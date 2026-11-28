@@ -53,6 +53,13 @@ fn is_tools_sync_route(method: &Method, segments: &[String]) -> bool {
         && segments.get(2).map(String::as_str) == Some("sync-mcp")
 }
 
+/// `PUT /v1/plugins/order` exactly; no extra path segments.
+fn is_reorder_route(method: &Method, segments: &[String]) -> bool {
+    method == &Method::PUT
+        && segments.len() == 2
+        && segments.get(1).map(String::as_str) == Some("order")
+}
+
 pub async fn dispatch(
     context: &ServerContext,
     method: &Method,
@@ -144,6 +151,9 @@ pub async fn dispatch(
             Ok(redacted(serde_json::to_value(settings)?))
         }
         (&Method::PUT, "settings") => save_settings(context, &body).await,
+        (&Method::PUT, "order") if is_reorder_route(method, segments) => {
+            reorder(context, body).await
+        }
         (&Method::GET, "pages") => {
             let pages = plugin_commands::plugins_list_pages(manager_state(context))
                 .map_err(ApiError::from)?;
@@ -618,6 +628,60 @@ fn validate_link_cli(
     Ok(())
 }
 
+/// `PUT /v1/plugins/order`: persist the user's middleware order and refresh the
+/// runtimes. The store drops unknown/duplicate ids and keeps unlisted plugins
+/// behind the listed ones, so the route only validates the payload shape.
+async fn reorder(context: &ServerContext, body: Value) -> ApiResult<Value> {
+    let plugin_ids = parse_plugin_order(&body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.reorder",
+        "Reorder installed plugins and middleware execution order",
+        None,
+        false,
+    )
+    .await?;
+    let records = plugin_commands::plugins_reorder_plugins(
+        manager_state(context),
+        context.app.clone(),
+        plugin_ids,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(records)?))
+}
+
+/// `{ "pluginIds": ["id1", "id2", ...] }` with at least one non-empty string.
+/// Duplicates and ids that are not installed are handled by the store, not here.
+fn parse_plugin_order(body: &Value) -> ApiResult<Vec<String>> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    let ids = object
+        .get("pluginIds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad_request("'pluginIds' must be a non-empty array of strings"))?;
+    if ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "'pluginIds' must be a non-empty array of strings",
+        ));
+    }
+    let mut plugin_ids = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id.as_str().ok_or_else(|| {
+            ApiError::bad_request("'pluginIds' must be a non-empty array of strings")
+        })?;
+        if id.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "'pluginIds' entries must not be empty",
+            ));
+        }
+        plugin_ids.push(id.to_string());
+    }
+    Ok(plugin_ids)
+}
+
 async fn refresh_models(context: &ServerContext, provider: Option<&str>) -> ApiResult<Value> {
     let summary = match provider {
         Some(provider) => format!("Refresh models for plugin provider '{provider}'"),
@@ -1074,5 +1138,52 @@ mod tests {
             &Method::POST,
             &segments(&["plugins", "other", "sync-mcp"])
         ));
+    }
+
+    #[test]
+    fn reorder_route_is_exact() {
+        assert!(is_reorder_route(
+            &Method::PUT,
+            &segments(&["plugins", "order"])
+        ));
+        for (method, parts) in [
+            (Method::POST, vec!["plugins", "order"]),
+            (Method::GET, vec!["plugins", "order"]),
+            (Method::PUT, vec!["plugins"]),
+            (Method::PUT, vec!["plugins", "order", "extra"]),
+            (Method::PUT, vec!["plugins", "settings"]),
+        ] {
+            assert!(
+                !is_reorder_route(&method, &segments(&parts)),
+                "{method} /{}",
+                parts.join("/")
+            );
+        }
+    }
+
+    #[test]
+    fn reorder_body_requires_a_non_empty_string_array() {
+        assert_eq!(
+            parse_plugin_order(&json!({"pluginIds": ["b", "a"]})).unwrap(),
+            vec!["b".to_string(), "a".to_string()]
+        );
+        assert_eq!(
+            parse_plugin_order(&json!({"pluginIds": ["a"], "extra": true})).unwrap(),
+            vec!["a".to_string()]
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"pluginIds": null}),
+            json!({"pluginIds": "demo"}),
+            json!({"pluginIds": []}),
+            json!({"pluginIds": ["demo", 42]}),
+            json!({"pluginIds": [""]}),
+            json!({"pluginIds": ["   "]}),
+        ] {
+            let error = parse_plugin_order(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
     }
 }

@@ -70,8 +70,8 @@ use crate::plugins::gateway_bridge::{
     self, PluginAccountStrategy, PluginGatewayBody, PluginProviderRef,
 };
 use crate::plugins::middleware_rt::{
-    AccountCandidate, AccountOutcome, EventOutcome, EventSession, MiddlewareState, ProviderTarget,
-    RequestInfo, RequestOutcome,
+    AccountCandidate, AccountOutcome, EventOutcome, EventSession, HeaderMutations, MiddlewareState,
+    ProviderTarget, RequestInfo, RequestOutcome,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -260,7 +260,7 @@ fn captured_plugin_request(
         request_headers: (settings.request_log_enabled
             && settings.store_headers
             && !wire.headers.is_empty())
-            .then(|| sorted_header_pairs(wire.headers.clone())),
+        .then(|| sorted_header_pairs(wire.headers.clone())),
         plugin_body: body_changed.then(|| wire.body.clone().unwrap_or_default()),
         plugin_body_bytes: if body_changed { wire.body_bytes } else { 0 },
         plugin_body_truncated: body_changed && wire.truncated,
@@ -1083,6 +1083,76 @@ fn privacy_error_value(route: &GatewayRoute, status: u16, code: &str, message: &
     }
 }
 
+/// Request-side middleware result for one request: the shared state later
+/// stages read/write, the asynchronous hook run still to settle, and the body
+/// after any rewrite. One helper drives both the CLI takeover routes and the
+/// direct `/plugin/<provider_id>` routes so neither can silently drop a
+/// rewritten body.
+struct RequestMiddlewareRun {
+    state: MiddlewareState,
+    hook_run: Option<GatewayHookRun>,
+    rewritten_request: Option<DebugHttpRequest>,
+}
+
+/// Run `magpie.hooks` (Bun), then in-process `onRequest` on the body the hooks
+/// left. A `ctx.reject` returns the client-facing rejection here; its run is
+/// closed by dropping the guard.
+async fn begin_request_middleware(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    is_loopback_peer: bool,
+) -> Result<RequestMiddlewareRun, DebugHttpResponse> {
+    let state = MiddlewareState::new();
+    let mut hook_run: Option<GatewayHookRun> = None;
+    let mut rewritten_request: Option<DebugHttpRequest> = None;
+    if let Some(manager) = context
+        .plugin_manager
+        .as_ref()
+        .filter(|manager| manager.host().has_enabled_gateway_hooks())
+    {
+        if let Some((rewritten, run)) =
+            begin_gateway_hooks(manager, request, route, is_loopback_peer).await
+        {
+            if rewritten.is_some() {
+                state.record_gateway_hook_rewrite(GATEWAY_HOOK_REWRITE_LABEL);
+            }
+            rewritten_request = rewritten;
+            hook_run = Some(run);
+        }
+    }
+    let current = rewritten_request.as_ref().unwrap_or(request);
+    if let Some(middleware) = context.middleware() {
+        if middleware.has_request_hooks() {
+            let info = middleware_request_info(current, route, source_protocol_from_route(route));
+            match middleware
+                .run_on_request(&current.body, &info, &state)
+                .await
+            {
+                RequestOutcome::Continue(body) => {
+                    if body != current.body {
+                        let mut rewritten = current.clone();
+                        rewritten.body = body;
+                        rewritten_request = Some(rewritten);
+                    }
+                }
+                RequestOutcome::Reject { status, message } => {
+                    // The guard's Drop closes the host-side run in the
+                    // background; the rejection still carries the rewrite
+                    // markers recorded so far.
+                    drop(hook_run);
+                    return Err(middleware_reject_response(route, status, &message, &state));
+                }
+            }
+        }
+    }
+    Ok(RequestMiddlewareRun {
+        state,
+        hook_run,
+        rewritten_request,
+    })
+}
+
 pub(super) async fn route_request_with_options(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
@@ -1109,7 +1179,8 @@ pub(super) async fn route_request_with_options(
     }
 
     if let Some(plugin_route) = match_plugin_route(&request.path) {
-        return route_plugin_request(request, context, &plugin_route).await;
+        return route_plugin_request(request, context, &plugin_route, options.is_loopback_peer)
+            .await;
     }
 
     let Some(route) = match_gateway_route(&request.path) else {
@@ -1154,45 +1225,14 @@ pub(super) async fn route_request_with_options(
     // Asynchronous gateway hooks run first (they may await I/O), then the
     // in-process middleware sees the body they left. A plugin-free
     // installation pays one atomic read here.
-    let middleware_state = MiddlewareState::new();
-    let mut gateway_hook_run: Option<GatewayHookRun> = None;
-    let mut gateway_hook_request: Option<DebugHttpRequest> = None;
-    if let Some(manager) = context
-        .plugin_manager
-        .as_ref()
-        .filter(|manager| manager.host().has_enabled_gateway_hooks())
-    {
-        if let Some((rewritten, run)) = begin_gateway_hooks(manager, request, &route).await {
-            gateway_hook_request = rewritten;
-            gateway_hook_run = Some(run);
-        }
-    }
-    if gateway_hook_request.is_some() {
-        middleware_state.record_gateway_hook_rewrite(GATEWAY_HOOK_REWRITE_LABEL);
-    }
-    let request = gateway_hook_request.as_ref().unwrap_or(request);
-
-    let mut middleware_request: Option<DebugHttpRequest> = None;
-    if let Some(middleware) = context.middleware() {
-        if middleware.has_request_hooks() {
-            let info = middleware_request_info(request, &route, source_protocol_from_route(&route));
-            match middleware
-                .run_on_request(&request.body, &info, &middleware_state)
-                .await
-            {
-                RequestOutcome::Continue(body) => {
-                    if body != request.body {
-                        let mut rewritten = request.clone();
-                        rewritten.body = body;
-                        middleware_request = Some(rewritten);
-                    }
-                }
-                RequestOutcome::Reject { status, message } => {
-                    return middleware_reject_response(&route, status, &message, &middleware_state);
-                }
-            }
-        }
-    }
+    let RequestMiddlewareRun {
+        state: middleware_state,
+        hook_run: gateway_hook_run,
+        rewritten_request: middleware_request,
+    } = match begin_request_middleware(context, request, &route, options.is_loopback_peer).await {
+        Ok(run) => run,
+        Err(response) => return response,
+    };
     let request = middleware_request.as_ref().unwrap_or(request);
 
     // Count external arrivals once, before provider selection/retries and completion.
@@ -1339,9 +1379,9 @@ pub(super) async fn route_request_with_options(
         response.privacy = Some(privacy);
     }
     apply_response_middleware(context, request, &route, &mut response, &middleware_state).await;
-    let response =
+    let mut response =
         finalize_middleware_response(response, middleware_request.as_ref(), &middleware_state);
-    settle_gateway_hook_run(gateway_hook_run, request, &response);
+    settle_gateway_hook_run(gateway_hook_run, request, &route, &mut response);
     response
 }
 
@@ -1424,6 +1464,7 @@ async fn route_plugin_request(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
     plugin_route: &PluginRoute,
+    is_loopback_peer: bool,
 ) -> DebugHttpResponse {
     let route = plugin_gateway_route(plugin_route);
     if plugin_route.kind == PluginRouteKind::Probe {
@@ -1447,9 +1488,7 @@ async fn route_plugin_request(
         );
     }
 
-    if matches!(plugin_route.kind, PluginRouteKind::Inference { .. })
-        && request.method != "POST"
-    {
+    if matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) && request.method != "POST" {
         // A count_tokens / compact / messages path is an inference action, not
         // a health probe; only POST may reach a provider.
         return json_response(
@@ -1509,7 +1548,8 @@ async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
-            forward_plugin_inference(request, db, context, &route, plugin_route).await
+            forward_plugin_inference(request, db, context, &route, plugin_route, is_loopback_peer)
+                .await
         }
     }
 }
@@ -1620,46 +1660,16 @@ async fn forward_plugin_inference(
     context: &GatewayRuntimeContext,
     route: &GatewayRoute,
     plugin_route: &PluginRoute,
+    is_loopback_peer: bool,
 ) -> DebugHttpResponse {
-    let middleware_state = MiddlewareState::new();
-    let mut gateway_hook_run: Option<GatewayHookRun> = None;
-    let mut gateway_hook_request: Option<DebugHttpRequest> = None;
-    if let Some(manager) = context
-        .plugin_manager
-        .as_ref()
-        .filter(|manager| manager.host().has_enabled_gateway_hooks())
-    {
-        if let Some((rewritten, run)) = begin_gateway_hooks(manager, request, route).await {
-            gateway_hook_request = rewritten;
-            gateway_hook_run = Some(run);
-        }
-    }
-    if gateway_hook_request.is_some() {
-        middleware_state.record_gateway_hook_rewrite(GATEWAY_HOOK_REWRITE_LABEL);
-    }
-    let request = gateway_hook_request.as_ref().unwrap_or(request);
-
-    let mut middleware_request: Option<DebugHttpRequest> = None;
-    if let Some(middleware) = context.middleware() {
-        if middleware.has_request_hooks() {
-            let info = middleware_request_info(request, route, source_protocol_from_route(route));
-            match middleware
-                .run_on_request(&request.body, &info, &middleware_state)
-                .await
-            {
-                RequestOutcome::Continue(body) => {
-                    if body != request.body {
-                        let mut rewritten = request.clone();
-                        rewritten.body = body;
-                        middleware_request = Some(rewritten);
-                    }
-                }
-                RequestOutcome::Reject { status, message } => {
-                    return middleware_reject_response(route, status, &message, &middleware_state);
-                }
-            }
-        }
-    }
+    let RequestMiddlewareRun {
+        state: middleware_state,
+        hook_run: gateway_hook_run,
+        rewritten_request: middleware_request,
+    } = match begin_request_middleware(context, request, route, is_loopback_peer).await {
+        Ok(run) => run,
+        Err(response) => return response,
+    };
     let request = middleware_request.as_ref().unwrap_or(request);
 
     // Direct plugin routes are real inference traffic: the same privacy
@@ -1918,20 +1928,34 @@ async fn forward_plugin_inference(
         response.privacy = Some(privacy);
     }
     apply_response_middleware(context, request, route, &mut response, &middleware_state).await;
-    let response =
+    let mut response =
         finalize_middleware_response(response, middleware_request.as_ref(), &middleware_state);
-    settle_gateway_hook_run(gateway_hook_run, request, &response);
+    settle_gateway_hook_run(gateway_hook_run, request, route, &mut response);
     response
 }
 
 /// Build the middleware request context shared by every hook.
+///
+/// `protocol` is the dialect the current hook stage speaks: the client's
+/// source protocol for `onRequest` / `onEvent` / `onResponse`. `onProvider`
+/// runs on the already-converted upstream body, so it passes the provider's
+/// target protocol through [`middleware_request_info_for_protocol`].
 fn middleware_request_info(
     request: &DebugHttpRequest,
     route: &GatewayRoute,
     source_protocol: Option<AiProtocol>,
 ) -> RequestInfo {
+    middleware_request_info_for_protocol(request, route, source_protocol, source_protocol)
+}
+
+fn middleware_request_info_for_protocol(
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    protocol: Option<AiProtocol>,
+    source_protocol: Option<AiProtocol>,
+) -> RequestInfo {
     RequestInfo {
-        protocol: source_protocol
+        protocol: protocol
             .map(middleware_protocol_name)
             .unwrap_or_else(|| route.route_name.to_string()),
         model: extract_requested_model(request, route).unwrap_or_default(),
@@ -1940,6 +1964,10 @@ fn middleware_request_info(
         // Magpie's `ctx.agent` is the CLI family the request came from.
         agent: route.cli_key.as_str().to_string(),
         caller: Some(middleware_caller(request, route)),
+        source_protocol: source_protocol
+            .map(middleware_protocol_name)
+            .unwrap_or_default(),
+        headers: crate::plugins::middleware_rt::sanitize_inbound_headers(&request.headers),
     }
 }
 
@@ -2000,32 +2028,45 @@ struct GatewayHookRun {
 }
 
 impl GatewayHookRun {
+    /// The host call that records a completed run. Exposed as a future so
+    /// `GatewayHookCapture::settle` can do the SSE parsing and the host call
+    /// in the same background task.
+    async fn finish_now(self, reply: Value, success: bool, request: Option<Value>) {
+        let mut response = json!({ "reply": reply, "success": success });
+        if let (Some(object), Some(request)) = (response.as_object_mut(), request) {
+            object.insert("request".to_string(), request);
+        }
+        self.manager
+            .host()
+            .gateway_request_finish(&self.run_id, &self.token, response)
+            .await;
+    }
+
     fn finish(mut self, reply: Value, success: bool, request: Option<Value>) {
         self.settled = true;
-        let manager = self.manager.clone();
-        let run_id = self.run_id.clone();
-        let token = self.token.clone();
-        // Never hold the client's response while `onResponse` runs.
-        tokio::spawn(async move {
-            let mut response = json!({ "reply": reply, "success": success });
-            if let (Some(object), Some(request)) = (response.as_object_mut(), request) {
-                object.insert("request".to_string(), request);
-            }
-            manager
-                .host()
-                .gateway_request_finish(&run_id, &token, response)
-                .await;
-        });
+        // Never hold the client's response while `onResponse` runs, and never
+        // panic when this settles on a thread without a tokio runtime.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                self.finish_now(reply, success, request).await;
+            });
+        }
+    }
+
+    async fn close_now(self) {
+        self.manager
+            .host()
+            .gateway_request_close(&self.run_id, &self.token)
+            .await;
     }
 
     fn close(mut self) {
         self.settled = true;
-        let manager = self.manager.clone();
-        let run_id = self.run_id.clone();
-        let token = self.token.clone();
-        tokio::spawn(async move {
-            manager.host().gateway_request_close(&run_id, &token).await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                self.close_now().await;
+            });
+        }
     }
 }
 
@@ -2037,15 +2078,21 @@ impl Drop for GatewayHookRun {
         let manager = self.manager.clone();
         let run_id = self.run_id.clone();
         let token = self.token.clone();
-        tokio::spawn(async move {
-            manager.host().gateway_request_close(&run_id, &token).await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                manager.host().gateway_request_close(&run_id, &token).await;
+            });
+        }
     }
 }
 
 /// The identity a `magpie.hooks` context carries. Never headers or
 /// credentials: the body is the plugin's input, the context is who asked.
-fn gateway_hook_context(request: &DebugHttpRequest, route: &GatewayRoute) -> Value {
+fn gateway_hook_context(
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    is_loopback_peer: bool,
+) -> Value {
     json!({
         "protocol": source_protocol_from_route(route)
             .map(middleware_protocol_name)
@@ -2055,10 +2102,237 @@ fn gateway_hook_context(request: &DebugHttpRequest, route: &GatewayRoute) -> Val
         "path": route.forwarded_path,
         "agent": route.cli_key.as_str(),
         "session": gateway_hook_session(request),
-        "cwd": "",
-        "query": route.query.clone().unwrap_or_default(),
+        "origin": gateway_hook_origin(request, is_loopback_peer),
+        "kind": gateway_hook_kind(request),
+        "cwd": gateway_hook_working_directory(&request.body),
+        "query": gateway_hook_query(&request.body),
         "caller": middleware_caller(request, route),
     })
+}
+
+/// Whether the request really came from this machine. A loopback peer with a
+/// forwarding header was relayed by another proxy, so it is treated as remote.
+fn gateway_hook_origin(request: &DebugHttpRequest, is_loopback_peer: bool) -> &'static str {
+    const FORWARDING_HEADERS: [&str; 3] = ["x-forwarded-for", "forwarded", "x-real-ip"];
+    let forwarded = request.headers.iter().any(|(name, _)| {
+        FORWARDING_HEADERS
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header))
+    });
+    if is_loopback_peer && !forwarded {
+        "local"
+    } else {
+        "remote"
+    }
+}
+
+/// Magpie's `kind`: subagent traffic is identified by Claude Code's agent id
+/// or Codex's `collab_spawn` subagent marker; everything else is `""`.
+fn gateway_hook_kind(request: &DebugHttpRequest) -> &'static str {
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    if header("x-claude-code-agent-id").is_some_and(|value| !value.is_empty()) {
+        return "subagent";
+    }
+    if header("x-openai-subagent")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("collab_spawn"))
+    {
+        return "subagent";
+    }
+    ""
+}
+
+/// Pull the working directory out of the system/context text every supported
+/// dialect embeds in the request body. Only the well-known lines are read.
+fn gateway_hook_working_directory(body: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return String::new();
+    };
+    let mut strings = Vec::new();
+    collect_json_strings(&value, &mut strings);
+    strings
+        .iter()
+        .find_map(|text| working_directory_from_text(text))
+        .unwrap_or_default()
+}
+
+fn collect_json_strings<'a>(value: &'a Value, output: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => output.push(text),
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, output);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn working_directory_from_text(text: &str) -> Option<String> {
+    const PREFIXES: [&str; 4] = [
+        "Working directory:",
+        "Primary working directory:",
+        "Current working directory:",
+        "cwd:",
+    ];
+    for line in text.lines() {
+        let line = line.trim();
+        for prefix in PREFIXES {
+            if let Some(path) = line.strip_prefix(prefix) {
+                let path = path.trim().trim_matches(['`', '"', '\'']).trim();
+                if !path.is_empty() {
+                    return Some(path.to_string());
+                }
+            }
+        }
+        if let Some((_, rest)) = line.split_once("<cwd>") {
+            if let Some((path, _)) = rest.split_once("</cwd>") {
+                let path = path.trim();
+                if !path.is_empty() {
+                    return Some(path.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The natural-language query a hook should see: the last `user` message of
+/// the request body, in any of the four dialects, without Claude Code's
+/// injected `<system-reminder>` blocks. The HTTP query string is not a query.
+fn gateway_hook_query(body: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return String::new();
+    };
+    let text = last_user_message_text(&value).unwrap_or_default();
+    strip_system_reminder_blocks(&text)
+}
+
+fn last_user_message_text(body: &Value) -> Option<String> {
+    // Anthropic Messages and OpenAI Chat share `messages`.
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for message in messages.iter().rev() {
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            if let Some(text) = message_content_text(message.get("content")) {
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    // OpenAI Responses: `input` is a string or an item list.
+    match body.get("input") {
+        Some(Value::String(text)) if !text.trim().is_empty() => return Some(text.clone()),
+        Some(Value::Array(items)) => {
+            for item in items.iter().rev() {
+                let role = item.get("role").and_then(Value::as_str);
+                let item_type = item.get("type").and_then(Value::as_str);
+                let is_user = role == Some("user")
+                    || (role.is_none()
+                        && matches!(item_type, None | Some("message") | Some("input_text")));
+                if !is_user {
+                    continue;
+                }
+                if let Some(text) = message_content_text(item.get("content")) {
+                    if !text.trim().is_empty() {
+                        return Some(text);
+                    }
+                }
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    // Gemini Native: `contents[].parts[].text`.
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        for content in contents.iter().rev() {
+            let role = content
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            if role != "user" {
+                continue;
+            }
+            let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+                continue;
+            };
+            let text = parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// Text of a message `content` value: a plain string or a list of text
+/// blocks. Tool results, images and other non-text parts are skipped.
+fn message_content_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let text = parts
+                .iter()
+                .filter_map(|part| match part {
+                    Value::String(text) => Some(text.as_str()),
+                    Value::Object(_) => {
+                        let block_type = part.get("type").and_then(Value::as_str);
+                        let is_text = matches!(
+                            block_type,
+                            None | Some("text") | Some("input_text") | Some("output_text")
+                        );
+                        if !is_text {
+                            return None;
+                        }
+                        part.get("text").and_then(Value::as_str)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.trim().is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
+fn strip_system_reminder_blocks(text: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut rest = text;
+    let mut output = String::new();
+    while let Some(start) = rest.find(OPEN) {
+        output.push_str(&rest[..start]);
+        match rest[start..].find(CLOSE) {
+            Some(end) => rest = &rest[start + end + CLOSE.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    output.push_str(rest);
+    output.trim().to_string()
 }
 
 /// The session identifier the host may hand to a hook, from the same
@@ -2114,6 +2388,7 @@ async fn begin_gateway_hooks(
     manager: &crate::plugins::PluginManagerState,
     request: &DebugHttpRequest,
     route: &GatewayRoute,
+    is_loopback_peer: bool,
 ) -> Option<(Option<DebugHttpRequest>, GatewayHookRun)> {
     let body: Value = serde_json::from_slice(&request.body).ok()?;
     if !body.is_object() {
@@ -2121,7 +2396,7 @@ async fn begin_gateway_hooks(
     }
     let params = json!({
         "body": body.clone(),
-        "context": gateway_hook_context(request, route),
+        "context": gateway_hook_context(request, route, is_loopback_peer),
     });
     let reply = match manager
         .host()
@@ -2175,18 +2450,47 @@ async fn begin_gateway_hooks(
     }
 }
 
+/// Upper bound on the SSE bytes a streaming `onResponse` hook may inspect.
+/// A stream longer than this is reported as an unsuccessful reply instead of
+/// growing the gateway's memory with the whole turn.
+const GATEWAY_HOOK_CAPTURE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The dialect a streaming `onResponse` capture must parse. Some in-process
+/// paths never record `response.source_protocol`, so the route's own protocol
+/// is the fallback; without it a valid stream would silently be reported as a
+/// failed hook reply.
+fn gateway_capture_protocol(
+    response_source_protocol: Option<AiProtocol>,
+    route: &GatewayRoute,
+) -> Option<AiProtocol> {
+    response_source_protocol.or_else(|| source_protocol_from_route(route))
+}
+
 /// Hand the completed exchange to `onResponse`, or close the run when there
-/// is no whole JSON reply to show (streaming, a non-JSON body, a pre-upstream
-/// failure). Always non-blocking.
+/// is no whole JSON reply to show (a non-JSON body, a pre-upstream failure).
+/// A streaming response keeps the run alive until the client's stream ends:
+/// the byte tee is installed *after* `onEvent`, so the hook sees exactly what
+/// the client received. Always non-blocking.
 fn settle_gateway_hook_run(
     run: Option<GatewayHookRun>,
     request: &DebugHttpRequest,
-    response: &DebugHttpResponse,
+    route: &GatewayRoute,
+    response: &mut DebugHttpResponse,
 ) {
     let Some(run) = run else {
         return;
     };
-    if response.body_stream.is_some() || response.is_streaming {
+    if let Some(body_stream) = response.body_stream.take() {
+        let capture = GatewayHookCapture::new(
+            run,
+            response.status_code,
+            gateway_capture_protocol(response.source_protocol, route),
+            serde_json::from_slice::<Value>(&request.body).ok(),
+        );
+        response.body_stream = Some(tee_gateway_hook_stream(body_stream, capture));
+        return;
+    }
+    if response.is_streaming {
         run.close();
         return;
     }
@@ -2201,6 +2505,565 @@ fn settle_gateway_hook_run(
     let success = gateway_hook_reply_is_success(response.status_code, &reply);
     let request_value = serde_json::from_slice::<Value>(&request.body).ok();
     run.finish(reply, success, request_value);
+}
+
+/// Buffered tail of one streaming reply plus the hook run that must be settled
+/// exactly once when the stream ends, errors, or is dropped early.
+struct GatewayHookCapture {
+    run: Option<GatewayHookRun>,
+    buffer: Vec<u8>,
+    cut: bool,
+    stream_errored: bool,
+    settled: bool,
+    status_code: u16,
+    source_protocol: Option<AiProtocol>,
+    request_body: Option<Value>,
+}
+
+impl GatewayHookCapture {
+    fn new(
+        run: GatewayHookRun,
+        status_code: u16,
+        source_protocol: Option<AiProtocol>,
+        request_body: Option<Value>,
+    ) -> Self {
+        Self {
+            run: Some(run),
+            buffer: Vec::new(),
+            cut: false,
+            stream_errored: false,
+            settled: false,
+            status_code,
+            source_protocol,
+            request_body,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if self.cut {
+            return;
+        }
+        if self.buffer.len().saturating_add(chunk.len()) > GATEWAY_HOOK_CAPTURE_MAX_BYTES {
+            // Free the memory immediately: the reply is unusable for a hook,
+            // and the client still receives the original chunk unchanged.
+            self.cut = true;
+            self.buffer = Vec::new();
+            self.buffer.shrink_to_fit();
+            return;
+        }
+        self.buffer.extend_from_slice(chunk);
+    }
+
+    fn settle(&mut self, stream_errored: bool) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if stream_errored {
+            self.stream_errored = true;
+        }
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        // The run is moved into a task below. Mark it settled first so a task
+        // dropped at shutdown can never trigger a duplicate `close` from
+        // `GatewayHookRun::drop`.
+        run.settled = true;
+
+        let buffer = std::mem::take(&mut self.buffer);
+        let cut = self.cut;
+        let stream_errored = self.stream_errored;
+        let status_code = self.status_code;
+        let source_protocol = self.source_protocol;
+        let request_body = self.request_body.take();
+
+        // Never parse up to 8 MiB of SSE (or block) on the thread dropping the
+        // client's stream, and never panic when that thread has no runtime.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let reply = if status_code >= 400 || cut || stream_errored {
+                None
+            } else {
+                source_protocol.and_then(|protocol| consolidate_sse_reply(protocol, &buffer))
+            };
+            match reply {
+                Some(reply) => {
+                    let success = gateway_hook_reply_is_success(status_code, &reply);
+                    run.finish_now(reply, success, request_body).await;
+                }
+                None => run.finish_now(Value::Null, false, request_body).await,
+            }
+        });
+    }
+}
+
+impl Drop for GatewayHookCapture {
+    fn drop(&mut self) {
+        // An early client disconnect drops the wrapper without a final `None`.
+        self.settle(false);
+    }
+}
+
+fn tee_gateway_hook_stream(inner: DebugBodyStream, capture: GatewayHookCapture) -> DebugBodyStream {
+    Box::pin(futures_util::stream::unfold(
+        Some((inner, capture)),
+        |state| async move {
+            let (mut inner, mut capture) = state?;
+            match inner.next().await {
+                Some(Ok(chunk)) => {
+                    capture.push_chunk(&chunk);
+                    Some((Ok(chunk), Some((inner, capture))))
+                }
+                Some(Err(error)) => {
+                    capture.settle(true);
+                    Some((Err(error), None))
+                }
+                None => {
+                    capture.settle(false);
+                    None
+                }
+            }
+        },
+    ))
+}
+
+struct ParsedSseFrame {
+    event: String,
+    data: Vec<u8>,
+}
+
+/// Split an SSE payload into frames without losing multi-line `data:` bodies.
+/// Only whole frames terminated by a blank line (or the end of the buffer) are
+/// parsed; comments and unknown fields are ignored.
+fn parse_sse_frames(buffer: &[u8]) -> Vec<ParsedSseFrame> {
+    let text = String::from_utf8_lossy(buffer);
+    let mut frames = Vec::new();
+    let mut event = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let flush =
+        |event: &mut String, data_lines: &mut Vec<String>, frames: &mut Vec<ParsedSseFrame>| {
+            if data_lines.is_empty() {
+                event.clear();
+                return;
+            }
+            frames.push(ParsedSseFrame {
+                event: std::mem::take(event),
+                data: data_lines.join("\n").into_bytes(),
+            });
+            data_lines.clear();
+        };
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            flush(&mut event, &mut data_lines, &mut frames);
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+    }
+    // An unterminated tail still carries one frame's worth of data.
+    flush(&mut event, &mut data_lines, &mut frames);
+    frames
+}
+
+/// Reassemble one streaming reply into the whole JSON object `onResponse`
+/// expects, per protocol. `None` means the stream never reached its terminal
+/// event (or a truncated buffer), so the hook must not be told it succeeded.
+fn consolidate_sse_reply(protocol: AiProtocol, buffer: &[u8]) -> Option<Value> {
+    let frames = parse_sse_frames(buffer);
+    match protocol {
+        AiProtocol::OpenAiResponses => consolidate_responses_reply(&frames),
+        AiProtocol::AnthropicMessages => consolidate_anthropic_reply(&frames),
+        AiProtocol::OpenAiChat => consolidate_chat_reply(&frames),
+        AiProtocol::GeminiNative => consolidate_gemini_reply(&frames),
+    }
+}
+
+fn frame_json(frame: &ParsedSseFrame) -> Option<Value> {
+    let value: Value = serde_json::from_slice(&frame.data).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn frame_event_type<'a>(frame: &'a ParsedSseFrame, value: &'a Value) -> &'a str {
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.is_empty())
+        .or_else(|| {
+            let event = frame.event.trim();
+            (!event.is_empty()).then_some(event)
+        })
+        .unwrap_or_default()
+}
+
+/// OpenAI Responses: the terminal `response.*` event carries the reply.
+fn consolidate_responses_reply(frames: &[ParsedSseFrame]) -> Option<Value> {
+    for frame in frames.iter().rev() {
+        let Some(value) = frame_json(frame) else {
+            continue;
+        };
+        let kind = frame_event_type(frame, &value);
+        let terminal = matches!(
+            kind,
+            "response.completed"
+                | "response.failed"
+                | "response.incomplete"
+                | "response.cancelled"
+                | "response.canceled"
+        );
+        if !terminal {
+            continue;
+        }
+        if let Some(response) = value
+            .get("response")
+            .filter(|response| response.is_object())
+        {
+            return Some(response.clone());
+        }
+    }
+    None
+}
+
+/// Anthropic Messages: rebuild `message_start` + content blocks + final delta.
+fn consolidate_anthropic_reply(frames: &[ParsedSseFrame]) -> Option<Value> {
+    let mut message: Option<Value> = None;
+    let mut complete = false;
+    let mut tool_json: std::collections::BTreeMap<usize, String> =
+        std::collections::BTreeMap::new();
+    for frame in frames {
+        let Some(value) = frame_json(frame) else {
+            continue;
+        };
+        match frame_event_type(frame, &value) {
+            "message_start" => {
+                let Some(inner) = value.get("message").filter(|inner| inner.is_object()) else {
+                    continue;
+                };
+                let mut started = inner.clone();
+                started["type"] = json!("message");
+                started["role"] = json!("assistant");
+                if !started.get("content").is_some_and(Value::is_array) {
+                    started["content"] = json!([]);
+                }
+                message = Some(started);
+            }
+            "content_block_start" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let block = value
+                    .get("content_block")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(started) = message.as_mut() {
+                    let content = ensure_content_array(started);
+                    while content.len() <= index {
+                        content.push(json!({}));
+                    }
+                    content[index] = block;
+                }
+            }
+            "content_block_delta" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let Some(delta) = value.get("delta") else {
+                    continue;
+                };
+                let Some(started) = message.as_mut() else {
+                    continue;
+                };
+                let content = ensure_content_array(started);
+                while content.len() <= index {
+                    content.push(json!({}));
+                }
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            append_string_field(&mut content[index], "text", text);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                            append_string_field(&mut content[index], "thinking", text);
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
+                            content[index]["signature"] = json!(signature);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            tool_json.entry(index).or_default().push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                let Some(started) = message.as_mut() else {
+                    continue;
+                };
+                if let Some(delta) = value.get("delta") {
+                    for field in ["stop_reason", "stop_sequence"] {
+                        if let Some(found) = delta.get(field) {
+                            started[field] = found.clone();
+                        }
+                    }
+                }
+                if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+                    merge_json_object(started, "usage", usage.clone());
+                }
+            }
+            "message_stop" => complete = true,
+            _ => {}
+        }
+    }
+    if !complete {
+        return None;
+    }
+    let mut started = message?;
+    for (index, arguments) in tool_json {
+        let Some(content) = started.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let Some(block) = content.get_mut(index) else {
+            continue;
+        };
+        block["input"] = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
+    }
+    Some(started)
+}
+
+fn ensure_content_array(message: &mut Value) -> &mut Vec<Value> {
+    if !message.get("content").is_some_and(Value::is_array) {
+        message["content"] = json!([]);
+    }
+    message["content"]
+        .as_array_mut()
+        .expect("content array was just ensured")
+}
+
+fn append_string_field(target: &mut Value, field: &str, text: &str) {
+    let existing = target.get(field).and_then(Value::as_str).unwrap_or("");
+    target[field] = json!(format!("{existing}{text}"));
+}
+
+fn merge_json_object(target: &mut Value, field: &str, extra: Value) {
+    let Some(extra) = extra.as_object() else {
+        return;
+    };
+    if !target.get(field).is_some_and(Value::is_object) {
+        target[field] = json!({});
+    }
+    if let Some(object) = target[field].as_object_mut() {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// OpenAI Chat: concatenate `choices[].delta` until `[DONE]` or a finish.
+fn consolidate_chat_reply(frames: &[ParsedSseFrame]) -> Option<Value> {
+    let mut id = String::new();
+    let mut model = String::new();
+    let mut created = 0_u64;
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut done = false;
+    for frame in frames {
+        let data = String::from_utf8_lossy(&frame.data);
+        if data.trim() == "[DONE]" {
+            done = true;
+            continue;
+        }
+        let Some(value) = frame_json(frame) else {
+            continue;
+        };
+        if let Some(found) = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            id = found.to_string();
+        }
+        if let Some(found) = value.get("model").and_then(Value::as_str) {
+            model = found.to_string();
+        }
+        if let Some(found) = value.get("created").and_then(Value::as_u64) {
+            created = found;
+        }
+        if let Some(found) = value.get("usage").filter(|usage| usage.is_object()) {
+            usage = Some(found.clone());
+        }
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            continue;
+        };
+        for choice in choices {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                    content.push_str(text);
+                }
+                if let Some(text) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
+                    reasoning.push_str(text);
+                }
+                if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for delta_call in deltas {
+                        merge_chat_tool_call(&mut tool_calls, delta_call);
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                if !reason.is_empty() {
+                    finish_reason = Some(reason.to_string());
+                }
+            }
+        }
+    }
+    if !done && finish_reason.is_none() {
+        return None;
+    }
+    let mut message = json!({"role": "assistant"});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(tool_calls);
+        message["content"] = Value::Null;
+    } else {
+        message["content"] = json!(content);
+    }
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    let mut reply = json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason,
+        }],
+    });
+    if let Some(usage) = usage {
+        reply["usage"] = usage;
+    }
+    Some(reply)
+}
+
+fn merge_chat_tool_call(tool_calls: &mut Vec<Value>, delta: &Value) {
+    let index = delta.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    while tool_calls.len() <= index {
+        tool_calls.push(json!({
+            "id": "",
+            "type": "function",
+            "function": {"name": "", "arguments": ""},
+        }));
+    }
+    let target = &mut tool_calls[index];
+    if let Some(id) = delta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        target["id"] = json!(id);
+    }
+    if let Some(kind) = delta.get("type").and_then(Value::as_str) {
+        target["type"] = json!(kind);
+    }
+    let Some(function) = delta.get("function") else {
+        return;
+    };
+    if let Some(name) = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        target["function"]["name"] = json!(name);
+    }
+    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+        let existing = target["function"]["arguments"].as_str().unwrap_or_default();
+        target["function"]["arguments"] = json!(format!("{existing}{arguments}"));
+    }
+}
+
+/// Gemini Native: concatenate text parts and keep non-text parts (function
+/// calls) after them; a candidate must reach a real finish reason.
+fn consolidate_gemini_reply(frames: &[ParsedSseFrame]) -> Option<Value> {
+    let mut text = String::new();
+    let mut extra_parts: Vec<Value> = Vec::new();
+    let mut role = "model".to_string();
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut saw_candidate = false;
+    for frame in frames {
+        let Some(value) = frame_json(frame) else {
+            continue;
+        };
+        if let Some(found) = value.get("usageMetadata").filter(|usage| usage.is_object()) {
+            usage = Some(found.clone());
+        }
+        let Some(candidates) = value.get("candidates").and_then(Value::as_array) else {
+            continue;
+        };
+        for candidate in candidates {
+            saw_candidate = true;
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                if !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED" {
+                    finish_reason = Some(reason.to_string());
+                }
+            }
+            let Some(content) = candidate.get("content") else {
+                continue;
+            };
+            if let Some(found) = content.get("role").and_then(Value::as_str) {
+                role = found.to_string();
+            }
+            let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+                continue;
+            };
+            for part in parts {
+                match part.get("text").and_then(Value::as_str) {
+                    Some(found) => text.push_str(found),
+                    None => extra_parts.push(part.clone()),
+                }
+            }
+        }
+    }
+    if !saw_candidate {
+        return None;
+    }
+    let finish_reason = finish_reason?;
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(json!({"text": text}));
+    }
+    parts.extend(extra_parts);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut reply = json!({
+        "candidates": [{
+            "index": 0,
+            "content": {"role": role, "parts": parts},
+            "finishReason": finish_reason,
+        }],
+    });
+    if let Some(usage) = usage {
+        reply["usageMetadata"] = usage;
+    }
+    Some(reply)
 }
 
 /// Magpie's verdict on a reply: no error envelope and a completion status.
@@ -2219,25 +3082,28 @@ fn gateway_hook_reply_is_success(status: u16, reply: &Value) -> bool {
 
 /// Starting from `initial_account`, walk the provider's quota-preferred
 /// candidates until one middleware does not return `{ skip: true }`. A
-/// middleware that throws or times out counts as "use" (fail-open). If every
-/// candidate is passed over, the original choice still serves the request.
+/// middleware that throws or times out counts as "use" (fail-open).
+///
+/// Every candidate being skipped is a hard failure: falling back to the
+/// original choice would send the request through the very account a
+/// middleware just excluded.
 #[allow(clippy::too_many_arguments)]
 async fn account_after_middleware(
     manager: &crate::plugins::PluginManagerState,
     middleware: &crate::plugins::middleware_rt::MiddlewareRuntime,
     reference: &PluginProviderRef,
     provider_name: &str,
-    cli_key: GatewayCliKey,
+    kind: &str,
     model: &str,
     initial_account: String,
     info: &RequestInfo,
     state: &MiddlewareState,
-) -> String {
+) -> Result<String, String> {
     let Ok(candidates) = gateway_bridge::enabled_accounts(manager, &reference.provider_id) else {
-        return initial_account;
+        return Ok(initial_account);
     };
     if candidates.is_empty() {
-        return initial_account;
+        return Ok(initial_account);
     }
     let mut remaining = gateway_bridge::preferred_account_candidates(
         manager.db(),
@@ -2246,21 +3112,25 @@ async fn account_after_middleware(
         chrono::Utc::now(),
     );
     let mut account = initial_account.clone();
+    let mut last_skip: Option<String> = None;
     for _ in 0..candidates.len() {
         let candidate = AccountCandidate {
             provider_id: reference.provider_id.clone(),
             provider_name: provider_name.to_string(),
             account_key: account.clone(),
-            kind: cli_key.as_str().to_string(),
+            // `kind` is the plugin channel the account belongs to, not the
+            // calling CLI. `ctx.agent` still carries the caller.
+            kind: kind.to_string(),
             model: model.to_string(),
         };
         match middleware.run_on_account(info, &candidate, state).await {
-            AccountOutcome::Use => return account,
+            AccountOutcome::Use => return Ok(account),
             AccountOutcome::Skip { by } => {
                 log::debug!("gateway middleware '{by}' passed plugin account '{account}' over");
                 remaining.retain(|key| key != &account);
+                last_skip = Some(by);
                 if remaining.is_empty() {
-                    return initial_account;
+                    break;
                 }
                 account = manager.gateway().accounts.select(
                     &reference.provider_id,
@@ -2271,7 +3141,7 @@ async fn account_after_middleware(
             }
         }
     }
-    initial_account
+    Err(last_skip.unwrap_or_else(|| "onAccount".to_string()))
 }
 
 /// Decode one percent-encoded header value the way the host's
@@ -2441,6 +3311,23 @@ impl SseMiddlewareState {
         let end = delimiter.0 + delimiter.1;
         Some(self.buffer.drain(..end).collect())
     }
+
+    /// Comments (`: keepalive`) and blank separator lines are not frames;
+    /// flush them the moment a whole line is buffered instead of waiting for
+    /// the next `\n\n` (Magpie #2402). Without this a keepalive remains stuck
+    /// behind an idle upstream for the whole idle timeout.
+    fn take_leading_passthrough(&mut self) -> Option<Vec<u8>> {
+        let end = if self.buffer.starts_with(b"\r\n") {
+            2
+        } else if self.buffer.starts_with(b"\n") {
+            1
+        } else if self.buffer.first() == Some(&b':') {
+            self.buffer.iter().position(|byte| *byte == b'\n')? + 1
+        } else {
+            return None;
+        };
+        Some(self.buffer.drain(..end).collect())
+    }
 }
 
 pub(super) fn sse_middleware_stream(
@@ -2460,6 +3347,11 @@ pub(super) fn sse_middleware_stream(
             loop {
                 if let Some(chunk) = state.output.pop_front() {
                     return Some((Ok(chunk), state));
+                }
+                // Forward keepalives and blank separators immediately; they
+                // are not `onEvent` frames.
+                if let Some(passthrough) = state.take_leading_passthrough() {
+                    return Some((Ok(passthrough), state));
                 }
                 if let Some(frame) = state.take_frame() {
                     if let Some(rewritten) = rewrite_sse_frame(&state.session, &frame).await {
@@ -2485,40 +3377,79 @@ pub(super) fn sse_middleware_stream(
 }
 
 /// Run `onEvent` for one frame. `None` means the middleware dropped it.
+///
+/// A replacement is spliced into the exact byte range of the single `data:`
+/// line, so the frame's own `event:` / `id:` / `retry:` lines and its line
+/// endings survive untouched. Frames without an `event:` line (OpenAI Chat,
+/// Gemini) and frames whose payload is not a JSON object (`[DONE]`) are never
+/// rewritten, and `event: message` is never invented on the wire.
 async fn rewrite_sse_frame(session: &EventSession, frame: &[u8]) -> Option<Vec<u8>> {
-    let Ok(text) = std::str::from_utf8(frame) else {
+    if std::str::from_utf8(frame).is_err() {
+        return Some(frame.to_vec());
+    }
+    let mut event_name = String::new();
+    let mut payload_range: Option<(usize, usize)> = None;
+    let mut payload_lines = 0_usize;
+    let mut line_start = 0_usize;
+    while line_start <= frame.len() {
+        let line_end = frame[line_start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(frame.len());
+        let content_end = if line_end > line_start && frame[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let line = &frame[line_start..content_end];
+        if line.first() == Some(&b':') {
+            // Comment / keepalive.
+        } else if let Some(rest) = line.strip_prefix(b"event:") {
+            event_name = String::from_utf8_lossy(rest).trim().to_string();
+        } else if line.strip_prefix(b"data:").is_some() {
+            payload_lines += 1;
+            let after_prefix = line_start + b"data:".len();
+            let content_start = if frame.get(after_prefix) == Some(&b' ') {
+                after_prefix + 1
+            } else {
+                after_prefix
+            };
+            payload_range = Some((content_start.min(content_end), content_end));
+        }
+        if line_end >= frame.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    // Only a single object payload can be replaced in place. Multiple data
+    // lines and sentinels (`[DONE]`) keep their original bytes.
+    let Some((data_start, data_end)) = payload_range else {
         return Some(frame.to_vec());
     };
-    let mut event_name = String::new();
-    let mut data = String::new();
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
-            event_name = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-        }
+    if payload_lines != 1 {
+        return Some(frame.to_vec());
     }
-    if data.is_empty() {
+    let payload = &frame[data_start..data_end];
+    if payload.first() != Some(&b'{') {
         return Some(frame.to_vec());
     }
     let name = if event_name.is_empty() {
+        // Matching only: the output never gains an `event:` line.
         "message"
     } else {
         event_name.as_str()
     };
-    match session.run_frame(name, data.as_bytes()).await {
+    match session.run_frame(name, payload).await {
         EventOutcome::Keep => Some(frame.to_vec()),
         EventOutcome::Drop => None,
         EventOutcome::Replace(replacement) => {
-            let text = String::from_utf8_lossy(&replacement);
-            Some(format!("event: {name}\ndata: {text}\n\n").into_bytes())
+            let mut output =
+                Vec::with_capacity(frame.len() - (data_end - data_start) + replacement.len());
+            output.extend_from_slice(&frame[..data_start]);
+            output.extend_from_slice(&replacement);
+            output.extend_from_slice(&frame[data_end..]);
+            Some(output)
         }
     }
 }
@@ -3316,6 +4247,159 @@ fn plugin_upstream_model_id(
     (!user_mapped).then(|| vendor_model.to_string())
 }
 
+/// Fold the request-wide `onRequest` header edits and one attempt's
+/// `onProvider` edits into the headers actually sent upstream. The attempt
+/// patch is applied last so it wins, and it never leaks into another attempt.
+fn headers_with_middleware_mutations(
+    base: &UpstreamHeaders,
+    state: &MiddlewareState,
+    attempt: HeaderMutations,
+) -> UpstreamHeaders {
+    let mut merged = state.request_header_mutations();
+    merged.merge(attempt);
+    let mut headers = base.clone();
+    if !merged.is_empty() {
+        merged.apply_to(&mut headers.map);
+        // The header-preserving client writes `preserved` verbatim, so the same
+        // edits have to land there too or case-sensitive upstreams would miss
+        // every middleware header change.
+        apply_mutations_to_preserved(&mut headers.preserved, &merged);
+    }
+    headers
+}
+
+fn apply_mutations_to_preserved(preserved: &mut Vec<PreservedHeader>, mutations: &HeaderMutations) {
+    for name in &mutations.delete {
+        // Defence in depth: the JS API already refuses restricted headers, but
+        // a caller-built mutation set must not strip credentials here either.
+        if crate::plugins::middleware_rt::is_restricted_middleware_header(name) {
+            continue;
+        }
+        preserved.retain(|header| !header.name.eq_ignore_ascii_case(name));
+    }
+    for (name, value) in &mutations.set {
+        if crate::plugins::middleware_rt::is_restricted_middleware_header(name) {
+            continue;
+        }
+        let Ok(header_value) = HeaderValue::from_str(value) else {
+            continue;
+        };
+        preserved.retain(|header| !header.name.eq_ignore_ascii_case(name));
+        preserved.push(PreservedHeader {
+            name: name.clone(),
+            value: header_value,
+        });
+    }
+}
+
+/// Re-runs `onAccount` for every account the plugin host's 401/429 rotation
+/// would move to, and remembers the last account a middleware accepted so the
+/// response can report the account that really served the request.
+#[derive(Clone)]
+struct PluginAccountGuard {
+    middleware: Option<Arc<crate::plugins::middleware_rt::MiddlewareRuntime>>,
+    info: RequestInfo,
+    state: MiddlewareState,
+    provider_id: String,
+    provider_name: String,
+    model: String,
+    switched: Arc<Mutex<Option<String>>>,
+}
+
+impl PluginAccountGuard {
+    fn new(
+        context: &GatewayRuntimeContext,
+        request: &DebugHttpRequest,
+        route: &GatewayRoute,
+        source_protocol: Option<AiProtocol>,
+        target_protocol: AiProtocol,
+        state: &MiddlewareState,
+        provider_id: &str,
+        provider_name: &str,
+        model: &str,
+    ) -> Self {
+        Self {
+            middleware: context.middleware().cloned(),
+            // `onAccount` runs during an outbound attempt, so it speaks the
+            // provider's target protocol.
+            info: middleware_request_info_for_protocol(
+                request,
+                route,
+                Some(target_protocol),
+                source_protocol,
+            ),
+            state: state.clone(),
+            provider_id: provider_id.to_string(),
+            provider_name: provider_name.to_string(),
+            model: model.to_string(),
+            switched: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Remember the account this attempt settled on, even when no `onAccount`
+    /// middleware runs: the response must report the account that really
+    /// served a 401/429 rotation, not the one the request started on.
+    fn remember(&self, account: &str) {
+        if let Ok(mut slot) = self.switched.lock() {
+            *slot = Some(account.to_string());
+        }
+    }
+
+    /// Whether the rotation may move to `account`. Only an explicit
+    /// `{ skip: true }` vetoes it; other outcomes fail open inside
+    /// `run_on_account`.
+    async fn allows(&self, account: String) -> bool {
+        let Some(middleware) = self.middleware.as_ref() else {
+            self.remember(&account);
+            return true;
+        };
+        if !middleware.has_on_account_hooks() {
+            self.remember(&account);
+            return true;
+        }
+        let candidate = AccountCandidate {
+            provider_id: self.provider_id.clone(),
+            provider_name: self.provider_name.clone(),
+            account_key: account.clone(),
+            kind: self.provider_id.clone(),
+            model: self.model.clone(),
+        };
+        match middleware
+            .run_on_account(&self.info, &candidate, &self.state)
+            .await
+        {
+            AccountOutcome::Use => {
+                self.remember(&account);
+                true
+            }
+            AccountOutcome::Skip { by } => {
+                log::debug!(
+                    "gateway middleware '{by}' vetoed plugin account switch to '{account}'"
+                );
+                false
+            }
+        }
+    }
+
+    /// The last account this attempt rotated to, falling back to the account
+    /// the request started on.
+    fn selected(&self, fallback: Option<&String>) -> Option<String> {
+        self.switched
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .or_else(|| fallback.cloned())
+    }
+}
+
+fn with_plugin_account(
+    mut response: DebugHttpResponse,
+    plugin_account: Option<String>,
+) -> DebugHttpResponse {
+    response.plugin_account = plugin_account;
+    response
+}
+
 async fn send_upstream_request(
     context: &GatewayRuntimeContext,
     request: &DebugHttpRequest,
@@ -3360,12 +4444,10 @@ async fn send_upstream_request(
                 gateway_addrs.push(addr);
             }
         }
-        if let Some(provider_id) =
-            super::super::self_loop::extract_local_gateway_plugin_provider_id(
-                &provider.base_url,
-                &gateway_addrs,
-            )
-        {
+        if let Some(provider_id) = super::super::self_loop::extract_local_gateway_plugin_provider_id(
+            &provider.base_url,
+            &gateway_addrs,
+        ) {
             provider.plugin_provider = Some(PluginProviderRef {
                 plugin_spec: String::new(),
                 provider_id,
@@ -3406,6 +4488,11 @@ async fn send_upstream_request(
         provider.is_full_url = false;
         plugin_account = Some(gateway_bridge::select_plugin_account(manager, &reference));
         plugin_endpoint = Some(endpoint);
+    } else {
+        // A failover run can move from a plugin channel to a plain API-key
+        // provider. Forget the plugin account the earlier attempt put into
+        // `ctx.account` so it cannot leak into this provider's hooks.
+        middleware_state.clear_accounts();
     }
     // A plugin-declared vendor model id must reach the body, the Gemini path
     // model segment and the host call, not just the client-facing alias.
@@ -3482,46 +4569,89 @@ async fn send_upstream_request(
     }
     // An `onAccount` middleware may pass the selected account over before
     // anything is sent. The next candidate keeps the router's rotation and
-    // cooldown state; when every candidate is skipped the original selection
-    // still serves the request rather than failing it.
+    // cooldown state. If every candidate is vetoed the request must fail (or
+    // fail over to another provider): silently falling back to the original
+    // account would send through the account the middleware excluded.
     if let (Some(reference), Some(middleware), Some(manager)) = (
         provider.plugin_provider.clone(),
         context.middleware(),
         context.plugin_manager.as_ref(),
     ) {
         if middleware.has_on_account_hooks() {
-            let info = middleware_request_info(request, route, source_protocol);
-            plugin_account = Some(
-                account_after_middleware(
-                    manager,
-                    middleware,
-                    &reference,
-                    &provider.name,
-                    route.cli_key,
-                    upstream_model_id,
-                    plugin_account
-                        .take()
-                        .unwrap_or_else(|| reference.provider_id.clone()),
-                    &info,
-                    middleware_state,
-                )
-                .await,
+            let info = middleware_request_info_for_protocol(
+                request,
+                route,
+                Some(provider.target_protocol),
+                source_protocol,
             );
+            let initial_account = plugin_account
+                .take()
+                .unwrap_or_else(|| reference.provider_id.clone());
+            match account_after_middleware(
+                manager,
+                middleware,
+                &reference,
+                &provider.name,
+                reference.provider_id.as_str(),
+                upstream_model_id,
+                initial_account,
+                &info,
+                middleware_state,
+            )
+            .await
+            {
+                Ok(account) => plugin_account = Some(account),
+                Err(by) => {
+                    return Err(GatewayForwardError::new(
+                        format!(
+                            "All candidate accounts for plugin provider '{}' were skipped by middleware '{}'",
+                            provider.name, by
+                        ),
+                        GatewayFailureKind::Connection,
+                    ));
+                }
+            }
         }
     }
+    let plugin_account_guard = PluginAccountGuard::new(
+        context,
+        request,
+        route,
+        source_protocol,
+        provider.target_protocol,
+        middleware_state,
+        provider
+            .plugin_provider
+            .as_ref()
+            .map(|reference| reference.provider_id.as_str())
+            .unwrap_or(provider.id.as_str()),
+        &provider.name,
+        upstream_model_id,
+    );
     let pre_on_provider_body = upstream_body.clone();
+    let mut provider_header_mutations = HeaderMutations::default();
     if let Some(middleware) = context.middleware() {
         if middleware.has_provider_hooks() {
-            let info = middleware_request_info(request, route, source_protocol);
+            // `onProvider` runs on the already-converted upstream body, so the
+            // stage protocol is the provider's target protocol, not the
+            // client's.
+            let info = middleware_request_info_for_protocol(
+                request,
+                route,
+                Some(provider.target_protocol),
+                source_protocol,
+            );
             let target = ProviderTarget {
                 id: provider.id.clone(),
                 name: provider.name.clone(),
                 account: plugin_account.clone().unwrap_or_default(),
                 model: upstream_model_id.to_string(),
             };
-            upstream_body = middleware
-                .run_on_provider(&upstream_body, &info, &target, middleware_state)
+            let (next_body, mutations) = middleware
+                .run_on_provider_with_headers(&upstream_body, &info, &target, middleware_state)
                 .await;
+            upstream_body = next_body;
+            provider_header_mutations = mutations;
         }
     }
     if let Some(privacy) = privacy {
@@ -3549,7 +4679,7 @@ async fn send_upstream_request(
         provider.api_key = copilot_token;
         provider.auth_strategy = ProviderAuthStrategy::Bearer;
     }
-    let mut headers =
+    let base_headers =
         build_upstream_headers(request, provider, Some(&upstream_body)).map_err(|message| {
             GatewayForwardError {
                 message,
@@ -3559,6 +4689,21 @@ async fn send_upstream_request(
                 upstream_response_body_bytes: 0,
             }
         })?;
+    // Request-scoped `onRequest` header edits apply to every attempt; this
+    // attempt's `onProvider` edits are layered on top and never reach another
+    // failover attempt.
+    let mut headers = headers_with_middleware_mutations(
+        &base_headers,
+        middleware_state,
+        provider_header_mutations,
+    );
+    // A rectifier retry that never re-runs `onProvider` must not inherit the
+    // first attempt's provider header patch.
+    let request_scoped_headers = headers_with_middleware_mutations(
+        &base_headers,
+        middleware_state,
+        HeaderMutations::default(),
+    );
     if aux_shaping {
         force_aux_non_streaming_headers(&mut headers);
     }
@@ -3604,7 +4749,8 @@ async fn send_upstream_request(
             Some(Some(url)) => Some(url),
             _ => None,
         };
-        let reply = gateway_bridge::send_via_plugin_host_with_capture(
+        let account_check = plugin_account_guard.clone();
+        let reply = gateway_bridge::send_via_plugin_host_with_account_check(
             manager,
             reference,
             &endpoint.npm,
@@ -3616,6 +4762,10 @@ async fn send_upstream_request(
             plugin_proxy.as_deref(),
             plugin_account.as_deref().unwrap_or(&reference.provider_id),
             plugin_capture,
+            move |next_account| {
+                let account_check = account_check.clone();
+                async move { account_check.allows(next_account).await }
+            },
         )
         .await
         .map_err(|message| {
@@ -3626,6 +4776,9 @@ async fn send_upstream_request(
             error.upstream_request_body = Some(upstream_body_snapshot.clone());
             error
         })?;
+        // A 401/429 switch inside the host may have moved to another account;
+        // retries and the response detail must start from that one.
+        plugin_account = plugin_account_guard.selected(plugin_account.as_ref());
         captured_request = captured_plugin_request(
             reply.wire_request.as_ref(),
             &upstream_body,
@@ -3735,7 +4888,7 @@ async fn send_upstream_request(
             // upstream body is therefore the reassembled JSON rather than the
             // SSE it came in as — the same content, in the shape the rest of the
             // gateway reasons about.
-            return build_gateway_response(
+            let response = build_gateway_response(
                 request,
                 route,
                 provider,
@@ -3760,7 +4913,11 @@ async fn send_upstream_request(
                 observations.clone(),
                 captured_request.clone(),
             )
-            .await;
+            .await?;
+            return Ok(with_plugin_account(
+                response,
+                plugin_account_guard.selected(plugin_account.as_ref()),
+            ));
         }
 
         // The upstream does not understand the trigger. Remember that so the
@@ -3810,18 +4967,26 @@ async fn send_upstream_request(
             });
         };
         let mut retried_body = retried.body;
+        let mut retried_header_mutations = HeaderMutations::default();
         if let Some(middleware) = context.middleware() {
             if middleware.has_provider_hooks() {
-                let info = middleware_request_info(request, route, source_protocol);
+                let info = middleware_request_info_for_protocol(
+                    request,
+                    route,
+                    Some(provider.target_protocol),
+                    source_protocol,
+                );
                 let target = ProviderTarget {
                     id: provider.id.clone(),
                     name: provider.name.clone(),
                     account: plugin_account.clone().unwrap_or_default(),
                     model: upstream_model_id.to_string(),
                 };
-                retried_body = middleware
-                    .run_on_provider(&retried_body, &info, &target, middleware_state)
+                let (next_body, mutations) = middleware
+                    .run_on_provider_with_headers(&retried_body, &info, &target, middleware_state)
                     .await;
+                retried_body = next_body;
+                retried_header_mutations = mutations;
             }
         }
         let retried_body = match privacy {
@@ -3833,16 +4998,22 @@ async fn send_upstream_request(
                 })?,
             None => retried_body,
         };
+        let retried_headers = headers_with_middleware_mutations(
+            &base_headers,
+            middleware_state,
+            retried_header_mutations,
+        );
         let (response, captured_attempt) = send_retry_attempt(
             context,
             provider,
             plugin_endpoint.as_ref(),
             plugin_account.as_deref(),
+            &plugin_account_guard,
             &client,
             &method,
             upstream_model_id,
             &upstream_url,
-            &headers,
+            &retried_headers,
             &retried_body,
             non_streaming_timeout_secs,
             streaming_idle_timeout_secs,
@@ -3853,7 +5024,7 @@ async fn send_upstream_request(
             error.upstream_request_body = Some(retried_body.clone());
             error
         })?;
-        return build_gateway_response(
+        let response = build_gateway_response(
             request,
             route,
             provider,
@@ -3877,7 +5048,11 @@ async fn send_upstream_request(
             retried.observations,
             captured_attempt,
         )
-        .await;
+        .await?;
+        return Ok(with_plugin_account(
+            response,
+            plugin_account_guard.selected(plugin_account.as_ref()),
+        ));
     }
 
     let should_attempt_thinking_signature_rectifier = should_attempt_thinking_signature_rectifier(
@@ -3965,18 +5140,31 @@ async fn send_upstream_request(
                 &pre_on_provider_body,
             )? {
                 let mut rectified_body = rectified.body;
+                let mut rectified_header_mutations = HeaderMutations::default();
                 if let Some(middleware) = context.middleware() {
                     if middleware.has_provider_hooks() {
-                        let info = middleware_request_info(request, route, source_protocol);
+                        let info = middleware_request_info_for_protocol(
+                            request,
+                            route,
+                            Some(provider.target_protocol),
+                            source_protocol,
+                        );
                         let target = ProviderTarget {
                             id: provider.id.clone(),
                             name: provider.name.clone(),
                             account: plugin_account.clone().unwrap_or_default(),
                             model: upstream_model_id.to_string(),
                         };
-                        rectified_body = middleware
-                            .run_on_provider(&rectified_body, &info, &target, middleware_state)
+                        let (next_body, mutations) = middleware
+                            .run_on_provider_with_headers(
+                                &rectified_body,
+                                &info,
+                                &target,
+                                middleware_state,
+                            )
                             .await;
+                        rectified_body = next_body;
+                        rectified_header_mutations = mutations;
                     }
                 }
                 let rectified_body = match privacy {
@@ -3995,16 +5183,22 @@ async fn send_upstream_request(
                 let rectified_pipeline = rectified.pipeline;
                 let rectified_pipeline_context = rectified.pipeline_context;
                 let rectified_observations = rectified.observations;
+                let rectified_headers = headers_with_middleware_mutations(
+                    &base_headers,
+                    middleware_state,
+                    rectified_header_mutations,
+                );
                 let (response, captured_attempt) = send_retry_attempt(
                     context,
                     provider,
                     plugin_endpoint.as_ref(),
                     plugin_account.as_deref(),
+                    &plugin_account_guard,
                     &client,
                     &method,
                     upstream_model_id,
                     &upstream_url,
-                    &headers,
+                    &rectified_headers,
                     &rectified_body,
                     non_streaming_timeout_secs,
                     streaming_idle_timeout_secs,
@@ -4015,7 +5209,7 @@ async fn send_upstream_request(
                     error.upstream_request_body = Some(rectified_body.clone());
                     error
                 })?;
-                return build_gateway_response(
+                let response = build_gateway_response(
                     request,
                     route,
                     provider,
@@ -4036,7 +5230,11 @@ async fn send_upstream_request(
                     rectified_observations,
                     captured_attempt,
                 )
-                .await;
+                .await?;
+                return Ok(with_plugin_account(
+                    response,
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ));
             }
         }
 
@@ -4063,11 +5261,12 @@ async fn send_upstream_request(
                         provider,
                         plugin_endpoint.as_ref(),
                         plugin_account.as_deref(),
+                        &plugin_account_guard,
                         &client,
                         &method,
                         upstream_model_id,
                         &upstream_url,
-                        &headers,
+                        &request_scoped_headers,
                         &rectified_body,
                         non_streaming_timeout_secs,
                         streaming_idle_timeout_secs,
@@ -4078,7 +5277,7 @@ async fn send_upstream_request(
                         error.upstream_request_body = Some(rectified_body.clone());
                         error
                     })?;
-                    return build_gateway_response(
+                    let response = build_gateway_response(
                         request,
                         route,
                         provider,
@@ -4099,7 +5298,11 @@ async fn send_upstream_request(
                         observations.clone(),
                         captured_attempt,
                     )
-                    .await;
+                    .await?;
+                    return Ok(with_plugin_account(
+                        response,
+                        plugin_account_guard.selected(plugin_account.as_ref()),
+                    ));
                 }
             }
         }
@@ -4119,11 +5322,12 @@ async fn send_upstream_request(
                     provider,
                     plugin_endpoint.as_ref(),
                     plugin_account.as_deref(),
+                    &plugin_account_guard,
                     &client,
                     &method,
                     upstream_model_id,
                     &upstream_url,
-                    &headers,
+                    &request_scoped_headers,
                     &rectified_body,
                     non_streaming_timeout_secs,
                     streaming_idle_timeout_secs,
@@ -4134,7 +5338,7 @@ async fn send_upstream_request(
                     error.upstream_request_body = Some(rectified_body.clone());
                     error
                 })?;
-                return build_gateway_response(
+                let response = build_gateway_response(
                     request,
                     route,
                     provider,
@@ -4155,7 +5359,11 @@ async fn send_upstream_request(
                     observations.clone(),
                     captured_attempt,
                 )
-                .await;
+                .await?;
+                return Ok(with_plugin_account(
+                    response,
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ));
             }
         }
 
@@ -4170,11 +5378,12 @@ async fn send_upstream_request(
                     provider,
                     plugin_endpoint.as_ref(),
                     plugin_account.as_deref(),
+                    &plugin_account_guard,
                     &client,
                     &method,
                     upstream_model_id,
                     &upstream_url,
-                    &headers,
+                    &request_scoped_headers,
                     &rectified_body,
                     non_streaming_timeout_secs,
                     streaming_idle_timeout_secs,
@@ -4185,7 +5394,7 @@ async fn send_upstream_request(
                     error.upstream_request_body = Some(rectified_body.clone());
                     error
                 })?;
-                return build_gateway_response(
+                let response = build_gateway_response(
                     request,
                     route,
                     provider,
@@ -4206,7 +5415,11 @@ async fn send_upstream_request(
                     observations.clone(),
                     captured_attempt,
                 )
-                .await;
+                .await?;
+                return Ok(with_plugin_account(
+                    response,
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ));
             }
         }
         let upstream_response_body = body.clone();
@@ -4219,26 +5432,29 @@ async fn send_upstream_request(
         append_compact_compat_header(&mut response_headers, compact_compat);
         let stored_upstream_response_body =
             (upstream_response_body != body).then_some(upstream_response_body);
-        return Ok(buffered_gateway_response(
-            status_code,
-            status_text,
-            response_headers,
-            body,
-            provider,
-            route,
-            upstream_body_snapshot,
-            stored_upstream_response_body,
-            upstream_url.to_string(),
-            // This branch is the buffered *error* body: no `compaction` item was
-            // written by either side, so the label stays absent. The turn is
-            // still identifiable as a compaction turn by its path and category.
-            None,
-            observations,
-            captured_request.clone(),
+        return Ok(with_plugin_account(
+            buffered_gateway_response(
+                status_code,
+                status_text,
+                response_headers,
+                body,
+                provider,
+                route,
+                upstream_body_snapshot,
+                stored_upstream_response_body,
+                upstream_url.to_string(),
+                // This branch is the buffered *error* body: no `compaction` item was
+                // written by either side, so the label stays absent. The turn is
+                // still identifiable as a compaction turn by its path and category.
+                None,
+                observations,
+                captured_request.clone(),
+            ),
+            plugin_account_guard.selected(plugin_account.as_ref()),
         ));
     }
 
-    build_gateway_response(
+    let response = build_gateway_response(
         request,
         route,
         provider,
@@ -4259,7 +5475,11 @@ async fn send_upstream_request(
         observations,
         captured_request,
     )
-    .await
+    .await?;
+    Ok(with_plugin_account(
+        response,
+        plugin_account_guard.selected(plugin_account.as_ref()),
+    ))
 }
 
 /// Result of one WebSocket auxiliary turn sent through the HTTP Responses
@@ -4304,7 +5524,8 @@ fn websocket_aux_failure(
         upstream_response_body_bytes,
         upstream_url: None,
         served_service_tier: None,
-        observations: crate::coding::proxy_gateway::runtime::observations::RequestObservations::default(),
+        observations:
+            crate::coding::proxy_gateway::runtime::observations::RequestObservations::default(),
         auxiliary_shaped: false,
         error_category: Some(error_category.into()),
         error_message: Some(error_message.into()),
@@ -4431,7 +5652,9 @@ pub(super) async fn run_websocket_aux_http(
     .await;
 
     let mut response = match result {
-        Ok(response) => response,
+        // Keep the request-scoped rewrite markers even though this turn is
+        // reported as WebSocket metadata rather than an HTTP request detail.
+        Ok(response) => finalize_middleware_response(response, None, &middleware_state),
         Err(error) => {
             let mut kind = error.kind;
             let mut message = error.message;
@@ -4574,6 +5797,7 @@ async fn send_retry_attempt(
     provider: &UpstreamProvider,
     plugin_endpoint: Option<&gateway_bridge::PluginProviderEndpoint>,
     plugin_account: Option<&str>,
+    account_guard: &PluginAccountGuard,
     client: &reqwest::Client,
     method: &reqwest::Method,
     upstream_model_id: &str,
@@ -4594,7 +5818,8 @@ async fn send_retry_attempt(
             Some(Some(url)) => Some(url),
             _ => None,
         };
-        let reply = gateway_bridge::send_via_plugin_host_with_capture(
+        let account_check = account_guard.clone();
+        let reply = gateway_bridge::send_via_plugin_host_with_account_check(
             manager,
             reference,
             &endpoint.npm,
@@ -4606,6 +5831,10 @@ async fn send_retry_attempt(
             plugin_proxy.as_deref(),
             plugin_account.unwrap_or(&reference.provider_id),
             plugin_request_capture(&capture_settings),
+            move |next_account| {
+                let account_check = account_check.clone();
+                async move { account_check.allows(next_account).await }
+            },
         )
         .await
         .map_err(|message| {
@@ -5102,6 +6331,7 @@ async fn build_gateway_response(
             plugin_request_body: captured_request.plugin_body.clone(),
             plugin_request_body_bytes: captured_request.plugin_body_bytes,
             plugin_request_body_truncated: captured_request.plugin_body_truncated,
+            plugin_account: None,
             middleware_state: None,
             target_protocol: Some(provider.target_protocol),
             upstream_response_body: Some(upstream_response_body),
@@ -5222,6 +6452,7 @@ async fn build_gateway_response(
             plugin_request_body: captured_request.plugin_body.clone(),
             plugin_request_body_bytes: captured_request.plugin_body_bytes,
             plugin_request_body_truncated: captured_request.plugin_body_truncated,
+            plugin_account: None,
             middleware_state: None,
             target_protocol: Some(provider.target_protocol),
             upstream_response_body: None,
@@ -5481,6 +6712,7 @@ async fn build_gateway_response(
         plugin_request_body: captured_request.plugin_body.clone(),
         plugin_request_body_bytes: captured_request.plugin_body_bytes,
         plugin_request_body_truncated: captured_request.plugin_body_truncated,
+        plugin_account: None,
         middleware_state: None,
         target_protocol: Some(provider.target_protocol),
         upstream_response_body: stored_upstream_response_body,
@@ -7902,6 +9134,7 @@ fn buffered_gateway_response(
         plugin_request_body: captured_request.plugin_body.clone(),
         plugin_request_body_bytes: captured_request.plugin_body_bytes,
         plugin_request_body_truncated: captured_request.plugin_body_truncated,
+        plugin_account: None,
         middleware_state: None,
         target_protocol: Some(provider.target_protocol),
         upstream_response_body,
@@ -8001,6 +9234,7 @@ fn streaming_first_chunk_failure_response(
     failure_response.provider_attempt_count = provider_attempt_count;
     failure_response.failover = failover;
     failure_response.observations = response.observations;
+    failure_response.plugin_account = response.plugin_account.clone();
     // A failed request is exactly where a user wants to see which auxiliary
     // task it was and which route was chosen; carry the markers over like the
     // empty-success builder below does.
@@ -8051,6 +9285,7 @@ fn empty_success_failure_response(
     failure_response.attempt_count = attempt_count;
     failure_response.provider_attempt_count = provider_attempt_count;
     failure_response.failover = failover;
+    failure_response.plugin_account = response.plugin_account.clone();
     // The request-side markers were already collected before the failure, and a
     // failed request is exactly where a user wants to see what was rewritten.
     failure_response.observations = response.observations;
@@ -9968,14 +11203,16 @@ fn build_upstream_body_for_provider(
             pipeline: Pipeline::default(),
             pipeline_context: PipelineContext::default(),
             xai_namespace_restore_map: HashMap::new(),
-            observations: crate::coding::proxy_gateway::runtime::observations::RequestObservations::default(),
+            observations:
+                crate::coding::proxy_gateway::runtime::observations::RequestObservations::default(),
         });
     };
     // Declared tools are read from the body the client sent, before any
     // gateway rewrite. The forwarded side is read again at the end, from the
     // body actually sent upstream, so a declaration the gateway filtered is
     // visible in the detail dialog.
-    let mut observations = crate::coding::proxy_gateway::runtime::observations::RequestObservations::default();
+    let mut observations =
+        crate::coding::proxy_gateway::runtime::observations::RequestObservations::default();
     if let Some(source_protocol) = source_protocol {
         observations.observe_declared(source_protocol, &value);
     }
@@ -13418,7 +14655,10 @@ fn source_protocol_from_route(route: &GatewayRoute) -> Option<AiProtocol> {
         GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop => {
             if matches!(
                 route.forwarded_path.as_str(),
-                "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
+                "/v1/messages"
+                    | "/messages"
+                    | "/v1/messages/count_tokens"
+                    | "/messages/count_tokens"
             ) {
                 Some(AiProtocol::AnthropicMessages)
             } else {
@@ -18832,6 +20072,7 @@ data: {data}\r\n\r\n"
             plugin_request_body: None,
             plugin_request_body_bytes: 0,
             plugin_request_body_truncated: false,
+            plugin_account: None,
             middleware_state: None,
             upstream_response_body: None,
             upstream_response_body_bytes: 0,
@@ -21009,6 +22250,44 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
+    fn preserved_header_mutations_skip_restricted_headers() {
+        let mut preserved = vec![
+            PreservedHeader {
+                name: "Authorization".to_string(),
+                value: HeaderValue::from_static("Bearer keep-me"),
+            },
+            PreservedHeader {
+                name: "X-Title".to_string(),
+                value: HeaderValue::from_static("old"),
+            },
+        ];
+        let mut mutations = HeaderMutations::default();
+        mutations.delete.push("authorization".to_string());
+        mutations
+            .set
+            .insert("x-api-key".to_string(), "leaked".to_string());
+        mutations
+            .set
+            .insert("x-title".to_string(), "new".to_string());
+
+        apply_mutations_to_preserved(&mut preserved, &mutations);
+
+        assert!(preserved
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("authorization")));
+        assert!(!preserved
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("x-api-key")));
+        assert_eq!(
+            preserved
+                .iter()
+                .find(|header| header.name.eq_ignore_ascii_case("x-title"))
+                .map(|header| header.value.to_str().unwrap()),
+            Some("new")
+        );
+    }
+
+    #[test]
     fn custom_header_rename_moves_values() {
         let provider = UpstreamProvider {
             meta: ProviderGatewayMeta {
@@ -21321,6 +22600,7 @@ data: {data}\r\n\r\n"
             plugin_request_body: None,
             plugin_request_body_bytes: 0,
             plugin_request_body_truncated: false,
+            plugin_account: None,
             middleware_state: None,
             upstream_response_body: None,
             upstream_response_body_bytes: 0,
@@ -21696,6 +22976,7 @@ data: {data}\r\n\r\n"
             plugin_request_body: None,
             plugin_request_body_bytes: 0,
             plugin_request_body_truncated: false,
+            plugin_account: None,
             middleware_state: None,
             upstream_response_body: None,
             upstream_response_body_bytes: 0,
@@ -25799,8 +27080,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             "no provider",
         );
 
-        let finalized =
-            finalize_middleware_response(response, Some(&rewritten), &state);
+        let finalized = finalize_middleware_response(response, Some(&rewritten), &state);
         assert_eq!(
             finalized.upstream_request_body.as_deref(),
             Some(rewritten.body.as_slice())
@@ -25810,7 +27090,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
     #[test]
     fn middleware_rewrites_are_merged_once_per_stage() {
-        let mut observations = crate::coding::proxy_gateway::runtime::observations::RequestObservations::default();
+        let mut observations =
+            crate::coding::proxy_gateway::runtime::observations::RequestObservations::default();
         let request = vec!["rewrite-body".to_string()];
         let provider = vec!["provider-body".to_string()];
         let response = vec!["event-body".to_string()];
@@ -25870,15 +27151,18 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             ],
         );
         let route = match_gateway_route("/anthropic/v1/messages?beta=1").unwrap();
-        let context = gateway_hook_context(&request, &route);
+        let context = gateway_hook_context(&request, &route, true);
 
         assert_eq!(context["protocol"], "anthropic");
         assert_eq!(context["model"], "m");
         assert_eq!(context["stream"], true);
         assert_eq!(context["agent"], route.cli_key.as_str());
         assert_eq!(context["session"], "sess-1");
+        assert_eq!(context["origin"], "local");
+        assert_eq!(context["kind"], "");
         assert_eq!(context["cwd"], "");
-        assert_eq!(context["query"], "beta=1");
+        // The query is the last user message, never the HTTP query string.
+        assert_eq!(context["query"], "hi");
         assert_eq!(context["caller"]["agent"], route.cli_key.as_str());
         // Credentials never cross into a hook context.
         let serialized = context.to_string();
@@ -25906,6 +27190,40 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             &json!({"status": "failed"})
         ));
         assert!(!gateway_hook_reply_is_success(502, &json!({"output": []})));
+    }
+
+    #[test]
+    fn gateway_hook_capture_protocol_falls_back_to_the_route() {
+        let route = match_gateway_route("/anthropic/v1/messages").unwrap();
+        assert_eq!(
+            gateway_capture_protocol(None, &route),
+            source_protocol_from_route(&route)
+        );
+        assert!(gateway_capture_protocol(None, &route).is_some());
+        assert_eq!(
+            gateway_capture_protocol(Some(AiProtocol::OpenAiChat), &route),
+            Some(AiProtocol::OpenAiChat)
+        );
+    }
+
+    #[test]
+    fn gateway_hook_capture_dropped_without_a_runtime_does_not_panic() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().join("app-data"));
+        let run = GatewayHookRun {
+            manager,
+            run_id: "run-1".to_string(),
+            token: "token".to_string(),
+            settled: false,
+        };
+        let mut capture =
+            GatewayHookCapture::new(run, 200, Some(AiProtocol::AnthropicMessages), None);
+        capture.push_chunk(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+
+        // A `#[test]` thread has no tokio runtime: dropping must neither parse
+        // the buffered SSE nor panic trying to spawn the finish call.
+        drop(capture);
     }
 
     #[test]
@@ -26005,6 +27323,409 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             plugin_upstream_model_id(&no_vendor_id, "public-alias", "public-alias"),
             None
         );
+    }
+
+    // ---- onAccount / onEvent / magpie.hooks coverage ---------------------
+
+    fn gateway_middleware(
+        root: &std::path::Path,
+        source: &str,
+    ) -> crate::plugins::PluginManagerState {
+        use crate::plugins::types::{InstalledPluginRecord, PluginKind};
+
+        let directory = root.join("gateway-middleware-demo");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("package.json"),
+            json!({
+                "name": "gateway-middleware-demo",
+                "magpie": {"middleware": "index.middleware.js"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(directory.join("index.middleware.js"), source).unwrap();
+
+        let plugin_db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::store::upsert_installed_plugin(
+            &plugin_db,
+            &InstalledPluginRecord {
+                id: "gateway-middleware-demo".to_string(),
+                spec: "gateway-middleware-demo".to_string(),
+                package_name: "gateway-middleware-demo".to_string(),
+                display_name: "Gateway Middleware".to_string(),
+                version: "1.0.0".to_string(),
+                kind: PluginKind::Middleware,
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: directory.to_string_lossy().to_string(),
+                middleware_entry: "index.middleware.js".to_string(),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        let manager = crate::plugins::PluginManager::new(plugin_db, root.join("app-data"));
+        tauri::async_runtime::block_on(manager.middleware().reload());
+        manager
+    }
+
+    fn gateway_event_session(manager: &crate::plugins::PluginManagerState) -> EventSession {
+        let middleware = manager.middleware().clone();
+        let info = RequestInfo::default();
+        let state = MiddlewareState::new();
+        tauri::async_runtime::block_on(middleware.open_event_session(&info, &state))
+            .expect("event session")
+    }
+
+    #[test]
+    fn account_middleware_reports_the_plugin_channel_kind_and_accepts() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = gateway_middleware(
+            root.path(),
+            r#"export function onAccount(account) {
+                return { skip: account.kind !== "demo" || account.name !== "Demo" };
+            }"#,
+        );
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            json!({"demo": {"type": "oauth", "access": "a"}}).to_string(),
+        )
+        .unwrap();
+        let reference = PluginProviderRef {
+            plugin_spec: "gateway-middleware-demo".to_string(),
+            provider_id: "demo".to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        };
+        let middleware = manager.middleware().clone();
+        let info = RequestInfo::default();
+        let state = MiddlewareState::new();
+        let selected = tauri::async_runtime::block_on(account_after_middleware(
+            &manager,
+            &middleware,
+            &reference,
+            "Demo",
+            "demo",
+            "m",
+            "demo".to_string(),
+            &info,
+            &state,
+        ));
+        assert_eq!(selected, Ok("demo".to_string()));
+    }
+
+    #[test]
+    fn account_middleware_all_skipped_is_an_error_not_a_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = gateway_middleware(
+            root.path(),
+            r#"export function onAccount() { return { skip: true }; }"#,
+        );
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            json!({
+                "demo": {"type": "oauth", "access": "a"},
+                "demo#2": {"type": "oauth", "access": "b"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reference = PluginProviderRef {
+            plugin_spec: "gateway-middleware-demo".to_string(),
+            provider_id: "demo".to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        };
+        let middleware = manager.middleware().clone();
+        let info = RequestInfo::default();
+        let state = MiddlewareState::new();
+        let selected = tauri::async_runtime::block_on(account_after_middleware(
+            &manager,
+            &middleware,
+            &reference,
+            "Demo",
+            "demo",
+            "m",
+            "demo".to_string(),
+            &info,
+            &state,
+        ));
+        // The original account is never used again as a silent fallback.
+        assert_eq!(selected, Err("Gateway Middleware".to_string()));
+    }
+
+    #[test]
+    fn account_guard_remembers_a_rotation_without_on_account_middleware() {
+        let guard = PluginAccountGuard {
+            middleware: None,
+            info: RequestInfo::default(),
+            state: MiddlewareState::new(),
+            provider_id: "demo".to_string(),
+            provider_name: "Demo".to_string(),
+            model: "m".to_string(),
+            switched: Arc::new(Mutex::new(None)),
+        };
+        assert!(tauri::async_runtime::block_on(
+            guard.allows("rotated".to_string())
+        ));
+        // The response reports the account that actually served the request.
+        assert_eq!(
+            guard.selected(Some(&"initial".to_string())),
+            Some("rotated".to_string())
+        );
+    }
+
+    #[test]
+    fn sse_frame_replacement_preserves_an_absent_event_line() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = gateway_middleware(
+            root.path(),
+            "export function onEvent(data) { return { replaced: true }; }",
+        );
+        let session = gateway_event_session(&manager);
+        // OpenAI Chat / Gemini frames carry no `event:` line.
+        let frame = b"data: {\"a\":1}\n\n";
+        let output =
+            tauri::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "data: {\"replaced\":true}\n\n"
+        );
+    }
+
+    #[test]
+    fn sse_frame_replacement_keeps_event_lines_and_crlf() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = gateway_middleware(
+            root.path(),
+            "export function onEvent(data) { return { replaced: true }; }",
+        );
+        let session = gateway_event_session(&manager);
+        let frame = b"event: content_block_delta\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\n";
+        let output =
+            tauri::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "event: content_block_delta\r\nid: 7\r\ndata: {\"replaced\":true}\r\n\r\n"
+        );
+        // A sentinel payload and a multi-line payload are never rewritten.
+        let done = b"data: [DONE]\n\n";
+        assert_eq!(
+            tauri::async_runtime::block_on(rewrite_sse_frame(&session, done)).unwrap(),
+            done.to_vec()
+        );
+        let multiline = b"data: {\"a\":\ndata: 1}\n\n";
+        assert_eq!(
+            tauri::async_runtime::block_on(rewrite_sse_frame(&session, multiline)).unwrap(),
+            multiline.to_vec()
+        );
+    }
+
+    #[test]
+    fn sse_keepalive_comments_pass_through_before_the_next_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = gateway_middleware(
+            root.path(),
+            "export function onEvent(data) { return data; }",
+        );
+        let session = gateway_event_session(&manager);
+        let chunks: Vec<Result<Vec<u8>, String>> = vec![
+            Ok(b": keepalive\n".to_vec()),
+            Ok(b"data: {\"a\":1}\n\n".to_vec()),
+        ];
+        let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(chunks));
+        let wrapped = sse_middleware_stream(stream, session);
+        let output = tauri::async_runtime::block_on(async { wrapped.collect::<Vec<_>>().await });
+        let mut chunks = Vec::new();
+        for chunk in output {
+            chunks.push(chunk.expect("chunk"));
+        }
+        // The keepalive is emitted on its own, without waiting for a frame.
+        assert_eq!(chunks[0], b": keepalive\n".to_vec());
+        assert_eq!(
+            chunks.concat(),
+            b": keepalive\ndata: {\"a\":1}\n\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn gateway_hook_context_reports_origin_kind_cwd_and_last_user_query() {
+        let body = br#"{
+            "system": [{"type":"text","text":"Primary working directory: C:\\work\\demo"}],
+            "messages": [
+                {"role":"user","content":[{"type":"text","text":"first"}]},
+                {"role":"assistant","content":"ok"},
+                {"role":"user","content":[{"type":"text","text":"<system-reminder>ignore me</system-reminder>real question"}]}
+            ]
+        }"#;
+        let request = debug_request_with_headers(
+            body,
+            vec![
+                ("x-forwarded-for", "10.0.0.1"),
+                ("x-claude-code-agent-id", "agent-1"),
+            ],
+        );
+        let route = match_gateway_route("/anthropic/v1/messages").unwrap();
+        let context = gateway_hook_context(&request, &route, true);
+        assert_eq!(context["origin"], "remote");
+        assert_eq!(context["kind"], "subagent");
+        assert_eq!(context["cwd"], "C:\\work\\demo");
+        assert_eq!(context["query"], "real question");
+
+        // A loopback peer with no forwarding header is local; a non-loopback
+        // peer is remote even without one.
+        let plain = debug_request(b"{}");
+        assert_eq!(
+            gateway_hook_context(&plain, &route, true)["origin"],
+            "local"
+        );
+        assert_eq!(
+            gateway_hook_context(&plain, &route, false)["origin"],
+            "remote"
+        );
+        // Codex's subagent marker is matched case-insensitively.
+        let codex = debug_request_with_headers(b"{}", vec![("x-openai-subagent", "COLLAB_SPAWN")]);
+        assert_eq!(
+            gateway_hook_context(&codex, &route, true)["kind"],
+            "subagent"
+        );
+    }
+
+    #[test]
+    fn gateway_hook_query_reads_every_protocol_shape() {
+        let cases = [
+            (
+                br#"{"messages":[{"role":"user","content":"chat question"}]}"#.as_slice(),
+                "chat question",
+            ),
+            (
+                br#"{"input":[{"role":"user","content":[{"type":"input_text","text":"responses question"}]}]}"#
+                    .as_slice(),
+                "responses question",
+            ),
+            (
+                br#"{"contents":[{"role":"user","parts":[{"text":"gemini question"}]}]}"#.as_slice(),
+                "gemini question",
+            ),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(gateway_hook_query(body), expected);
+        }
+        // Tool results, images and system reminders never become the query.
+        let only_tools =
+            br#"{"messages":[{"role":"user","content":[{"type":"tool_result","content":"x"}]}]}"#;
+        assert_eq!(gateway_hook_query(only_tools), "");
+    }
+
+    #[test]
+    fn consolidate_anthropic_reply_requires_message_stop() {
+        let complete = br#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":10}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+        let reply = consolidate_sse_reply(AiProtocol::AnthropicMessages, complete).expect("reply");
+        assert_eq!(reply["id"], "msg_1");
+        assert_eq!(reply["content"][0]["text"], "hello");
+        assert_eq!(reply["stop_reason"], "end_turn");
+        assert_eq!(reply["usage"]["input_tokens"], 10);
+        assert_eq!(reply["usage"]["output_tokens"], 3);
+
+        // No `message_stop` means the stream was cut: no reply for onResponse.
+        let truncated = &complete[..complete.len() - 40];
+        assert!(consolidate_sse_reply(AiProtocol::AnthropicMessages, truncated).is_none());
+    }
+
+    #[test]
+    fn consolidate_chat_reply_handles_tool_calls_and_requires_terminal() {
+        let stream = br#"data: {"id":"chatcmpl","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"llo"}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        let reply = consolidate_sse_reply(AiProtocol::OpenAiChat, stream).expect("reply");
+        assert_eq!(reply["id"], "chatcmpl");
+        assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(reply["choices"][0]["message"]["content"], Value::Null);
+        assert_eq!(
+            reply["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":1}"
+        );
+
+        let unterminated = br#"data: {"id":"x","choices":[{"index":0,"delta":{"content":"hi"}}]}
+
+"#;
+        assert!(consolidate_sse_reply(AiProtocol::OpenAiChat, unterminated).is_none());
+    }
+
+    #[test]
+    fn consolidate_responses_reply_keeps_terminal_snapshots() {
+        let completed = br#"event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}
+
+"#;
+        let reply = consolidate_sse_reply(AiProtocol::OpenAiResponses, completed).expect("reply");
+        assert_eq!(reply["id"], "resp_1");
+        assert_eq!(reply["status"], "completed");
+
+        let failed = br#"data: {"type":"response.failed","response":{"id":"resp_2","status":"failed","error":{"message":"boom"}}}
+
+"#;
+        let reply = consolidate_sse_reply(AiProtocol::OpenAiResponses, failed).expect("reply");
+        assert_eq!(reply["status"], "failed");
+        assert!(!gateway_hook_reply_is_success(200, &reply));
+
+        let in_progress = br#"data: {"type":"response.in_progress","response":{"id":"resp_3"}}
+
+"#;
+        assert!(consolidate_sse_reply(AiProtocol::OpenAiResponses, in_progress).is_none());
+    }
+
+    #[test]
+    fn consolidate_gemini_reply_requires_finish_reason() {
+        let stream = br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]}}],"usageMetadata":{"promptTokenCount":2}}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":2}}
+
+"#;
+        let reply = consolidate_sse_reply(AiProtocol::GeminiNative, stream).expect("reply");
+        assert_eq!(
+            reply["candidates"][0]["content"]["parts"][0]["text"],
+            "hello"
+        );
+        assert_eq!(reply["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(reply["usageMetadata"]["candidatesTokenCount"], 2);
+
+        let unfinished =
+            br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}
+
+"#;
+        assert!(consolidate_sse_reply(AiProtocol::GeminiNative, unfinished).is_none());
     }
 }
 

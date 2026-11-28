@@ -404,32 +404,31 @@ fn maybe_write_request_detail(
         .error_category
         .as_deref()
         .is_some_and(|category| category.starts_with("privacy_"));
-    let store_body =
-        |body: &[u8], original_len: u64, enabled: bool, capture_truncated: bool| {
-            if !enabled {
-                return None;
-            }
-            if let Some(privacy) = &response.privacy {
-                let redacted = privacy.log_body(body, original_len);
-                return stored_body_text(
-                    redacted.as_bytes(),
-                    redacted.len() as u64,
-                    true,
-                    settings.log_max_body_size_kb,
-                    capture_truncated && (redacted.len() as u64) < original_len,
-                );
-            }
-            if privacy_blocked {
-                return Some("[privacy: blocked request body omitted]".into());
-            }
-            stored_body_text(
-                body,
-                original_len,
+    let store_body = |body: &[u8], original_len: u64, enabled: bool, capture_truncated: bool| {
+        if !enabled {
+            return None;
+        }
+        if let Some(privacy) = &response.privacy {
+            let redacted = privacy.log_body(body, original_len);
+            return stored_body_text(
+                redacted.as_bytes(),
+                redacted.len() as u64,
                 true,
                 settings.log_max_body_size_kb,
-                capture_truncated,
-            )
-        };
+                capture_truncated && (redacted.len() as u64) < original_len,
+            );
+        }
+        if privacy_blocked {
+            return Some("[privacy: blocked request body omitted]".into());
+        }
+        stored_body_text(
+            body,
+            original_len,
+            true,
+            settings.log_max_body_size_kb,
+            capture_truncated,
+        )
+    };
     detail.privacy = response
         .privacy
         .as_ref()
@@ -457,9 +456,7 @@ fn maybe_write_request_detail(
     detail.upstream_request_body = response
         .upstream_request_body
         .as_deref()
-        .and_then(|body| {
-            store_body(body, body.len() as u64, settings.store_request_body, false)
-        });
+        .and_then(|body| store_body(body, body.len() as u64, settings.store_request_body, false));
     // Headers actually sent upstream are *always* redacted: the values are
     // raw at this point, unlike `request_headers` which came from the client.
     detail.upstream_request_headers = if settings.store_headers && !privacy_blocked {
@@ -472,17 +469,14 @@ fn maybe_write_request_detail(
     };
     // The plugin's own body duplicates the gateway body in the common case;
     // keep it only when it explains a real difference.
-    detail.plugin_request_body = response
-        .plugin_request_body
-        .as_deref()
-        .and_then(|body| {
-            store_body(
-                body,
-                response.plugin_request_body_bytes,
-                settings.store_request_body,
-                response.plugin_request_body_truncated,
-            )
-        });
+    detail.plugin_request_body = response.plugin_request_body.as_deref().and_then(|body| {
+        store_body(
+            body,
+            response.plugin_request_body_bytes,
+            settings.store_request_body,
+            response.plugin_request_body_truncated,
+        )
+    });
     let effective_upstream_body = detail
         .upstream_request_body
         .as_ref()
@@ -495,12 +489,7 @@ fn maybe_write_request_detail(
         .then(|| request_log::redact_headers(&response.headers));
     detail.upstream_response_body =
         upstream_response_body_snapshot.and_then(|(body, original_len)| {
-            store_body(
-                body,
-                *original_len,
-                settings.store_response_body,
-                false,
-            )
+            store_body(body, *original_len, settings.store_response_body, false)
         });
     detail.response_body = store_body(
         &response.body,
@@ -593,6 +582,73 @@ fn should_skip_observability(method: &str, request_path: &str) -> bool {
         )
 }
 
+/// The USD cost of one request for the `onUsage` row, computed with the same
+/// synchronous pricing path `record_request_summary` uses. `None` when the
+/// model has no price entry (unpriced is not free).
+fn middleware_usage_cost(
+    context: &GatewayRuntimeContext,
+    response: &DebugHttpResponse,
+    usage: &TokenUsage,
+) -> Option<f64> {
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let db = context.db.as_ref()?;
+    let model = response
+        .upstream_model_id
+        .as_deref()
+        .or(response.requested_model.as_deref())
+        .filter(|model| !model.trim().is_empty())?;
+    let input_tokens = usage.input_tokens.unwrap_or(0);
+    let output_tokens = usage.output_tokens.unwrap_or(0);
+    let cache_read_tokens = usage.cache_read_tokens.unwrap_or(0);
+    let cache_creation_tokens = usage.cache_creation_tokens.unwrap_or(0);
+    let cache_creation_1h_tokens = usage.cache_creation_1h_tokens.unwrap_or(0);
+    let breakdown = db
+        .with_conn(|conn| {
+            if !usage_stats::session_model_has_pricing(conn, model) {
+                return Ok(None);
+            }
+            Ok(Some(usage_stats::calculate_session_costs_with_1h(
+                conn,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cache_creation_1h_tokens,
+            )))
+        })
+        .ok()
+        .flatten()?;
+    let cost_multiplier = response
+        .cost_multiplier
+        .as_deref()
+        .and_then(|value| Decimal::from_str(value.trim()).ok())
+        .unwrap_or(Decimal::ONE);
+    // Mirror the summary writer: the tier the upstream confirmed wins, the
+    // requested tier is the fallback, and only unset multipliers are 1.0.
+    let service_tier = response
+        .served_service_tier
+        .clone()
+        .or_else(|| final_upstream_service_tier(response).map(ToString::to_string));
+    let service_tier_multiplier = service_tier
+        .as_deref()
+        .map(|service_tier| {
+            service_tier_cost_multiplier(
+                response.fast_cost_multiplier.as_deref(),
+                response.ultrafast_cost_multiplier.as_deref(),
+                Some(service_tier),
+            )
+        })
+        .and_then(|value| Decimal::from_str(value.trim()).ok())
+        .unwrap_or(Decimal::ONE);
+    let formatted = usage_stats::format_decimal_cost(
+        breakdown.total() * cost_multiplier * service_tier_multiplier,
+    );
+    formatted.parse::<f64>().ok()
+}
+
 /// Hand the settled request to `onUsage` middlewares. Only safe, allowlisted
 /// usage fields reach a plugin: no bodies, headers or signed-in credentials.
 fn enqueue_middleware_usage(
@@ -614,24 +670,48 @@ fn enqueue_middleware_usage(
         GatewayStreamOutcome::NotStreaming => is_success_status(response.status_code),
         _ => response.stream_outcome.is_success(),
     };
+    let cost = middleware_usage_cost(context, response, usage);
+    middleware.enqueue_on_usage(middleware_usage_row(
+        response,
+        usage,
+        duration_ms,
+        &request_path,
+        success,
+        cost,
+    ));
+}
+
+/// The allowlisted row handed to `onUsage`. Pure so its field mapping (and the
+/// distinction between a rejected request and a real provider account) is
+/// directly testable.
+fn middleware_usage_row(
+    response: &DebugHttpResponse,
+    usage: &TokenUsage,
+    duration_ms: u64,
+    request_path: &str,
+    success: bool,
+    cost: Option<f64>,
+) -> Value {
     // Magpie's row fields come first, in its own vocabulary, so a Magpie
     // middleware reading `row.provider` / `row.ttftMs` works unchanged; the
     // gateway's original camelCase fields stay beside them for older plugins.
-    let agent = response
-        .cli_key
-        .map(|key| key.as_str())
-        .unwrap_or_default();
+    let agent = response.cli_key.map(|key| key.as_str()).unwrap_or_default();
     let model = response
         .upstream_model_id
         .clone()
         .or_else(|| response.requested_model.clone())
         .unwrap_or_default();
-    let row = serde_json::json!({
+    // Real request facts only. `TokenUsage` has no reasoning-token counter, so
+    // `reasoning` stays 0 rather than guessing from unrelated fields.
+    let reasoning_tokens = 0_u64;
+    let rejected = response.error_category.as_deref() == Some("middleware_rejected");
+    let provider_account = response.plugin_account.as_deref().unwrap_or("");
+    serde_json::json!({
         "time": chrono::Utc::now().timestamp_millis(),
         "operation": response.route_name,
         "agent": agent,
         "provider": response.provider_id,
-        "providerAccount": "",
+        "providerAccount": provider_account,
         "model": model,
         "requested": response.requested_model,
         "served": response.upstream_model_id,
@@ -639,15 +719,15 @@ fn enqueue_middleware_usage(
         "output": usage.output_tokens.unwrap_or(0),
         "cacheRead": usage.cache_read_tokens.unwrap_or(0),
         "cacheWrite": usage.cache_creation_tokens.unwrap_or(0),
-        "reasoning": 0,
+        "reasoning": reasoning_tokens,
         "ms": duration_ms,
         "ttftMs": response.first_token_ms.unwrap_or(0),
         "status": response.status_code,
         "errType": response.error_category,
         "kind": response.aux_task.map(|kind| kind.as_str()),
-        "rejected": false,
+        "rejected": rejected,
         "tries": response.attempt_count,
-        "cost": serde_json::Value::Null,
+        "cost": cost,
         // Gateway-native aliases.
         "cliKey": response.cli_key.map(|key| key.as_str()),
         "route": response.route_name,
@@ -665,8 +745,7 @@ fn enqueue_middleware_usage(
         "cacheCreationTokens": usage.cache_creation_tokens,
         "cacheCreation1hTokens": usage.cache_creation_1h_tokens,
         "totalTokens": usage.total_tokens(),
-    });
-    middleware.enqueue_on_usage(row);
+    })
 }
 
 fn process_local_trace_id(request: &DebugHttpRequest) -> String {
@@ -1216,9 +1295,8 @@ mod tests {
         paths: &ProxyGatewayPaths,
         provider_id: &str,
     ) -> crate::coding::proxy_gateway::types::GatewayRequestLogDetail {
-        let logs =
-            usage_stats::request_logs(db, &GatewayRequestLogFilters::default(), 0, 10, true)
-                .unwrap();
+        let logs = usage_stats::request_logs(db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .unwrap();
         let item = logs
             .data
             .iter()
@@ -1266,8 +1344,14 @@ mod tests {
 
         let detail = detail_for_provider(&db, &paths, "provider-headers");
         let stored = detail.upstream_request_headers.expect("upstream headers");
-        assert_eq!(stored.get("Authorization").map(String::as_str), Some("[REDACTED]"));
-        assert_eq!(stored.get("X-Api-Key").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(
+            stored.get("Authorization").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            stored.get("X-Api-Key").map(String::as_str),
+            Some("[REDACTED]")
+        );
         assert_eq!(
             stored.get("X-Goog-Api-Key").map(String::as_str),
             Some("[REDACTED]")
@@ -1357,7 +1441,10 @@ mod tests {
         let detail = detail_for_provider(&db, &paths, "provider-plugin-different");
         let stored = detail.plugin_request_body.expect("plugin body");
         assert!(stored.contains("[truncated: stored 1024 of 3000 bytes]"));
-        assert_eq!(stored.len(), 1024 + "\n[truncated: stored 1024 of 3000 bytes]".len());
+        assert_eq!(
+            stored.len(),
+            1024 + "\n[truncated: stored 1024 of 3000 bytes]".len()
+        );
 
         // Body storage off: nothing is written.
         let dir = tempfile::tempdir().unwrap();
@@ -1461,5 +1548,43 @@ mod tests {
         assert!(kinds.contains(&"plugin_middleware_provider"));
         assert!(kinds.contains(&"plugin_middleware_response"));
         assert_eq!(detail.rewrites.len(), 3);
+    }
+
+    #[test]
+    fn middleware_usage_row_marks_rejections_and_names_the_plugin_account() {
+        let mut response = json_response(
+            403,
+            "Forbidden",
+            json!({"error": "blocked"}),
+            "anthropic",
+            None,
+            "rejected",
+        );
+        response.cli_key = Some(GatewayCliKey::Claude);
+        response.provider_id = Some("plugin-provider".to_string());
+        response.plugin_account = Some("demo#2".to_string());
+        response.error_category = Some("middleware_rejected".to_string());
+        let usage = TokenUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+            ..TokenUsage::default()
+        };
+        let row = middleware_usage_row(&response, &usage, 42, "/v1/messages", false, Some(0.25));
+        assert_eq!(row["rejected"], true);
+        assert_eq!(row["providerAccount"], "demo#2");
+        assert_eq!(row["input"], 12);
+        assert_eq!(row["output"], 3);
+        // `TokenUsage` has no reasoning counter, so the row reports a real 0.
+        assert_eq!(row["reasoning"], 0);
+        assert_eq!(row["cost"], 0.25);
+
+        // A successful request is not rejected and keeps the empty account.
+        let mut ok = response;
+        ok.error_category = None;
+        ok.plugin_account = None;
+        let row = middleware_usage_row(&ok, &usage, 10, "/v1/messages", true, None);
+        assert_eq!(row["rejected"], false);
+        assert_eq!(row["providerAccount"], "");
+        assert!(row["cost"].is_null());
     }
 }

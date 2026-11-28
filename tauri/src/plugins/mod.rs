@@ -59,7 +59,20 @@ impl PluginManager {
         let paths = PluginPaths::new(app_data_dir);
         let bun = Arc::new(BunRuntime::new(db.clone(), paths.clone()));
         let host = Arc::new(BunHost::new(db.clone(), paths.clone(), bun.clone()));
-        let middleware = Arc::new(MiddlewareRuntime::new(db.clone(), paths.clone()));
+        // Middleware `console.*` output goes to the same runtime log ring the
+        // Bun host and diagnostics pane read, so plugin authors see it in one
+        // place.
+        let log_host = host.clone();
+        let log_sink: middleware_rt::MiddlewareLogSink = Arc::new(
+            move |source: &str, level: &str, message: &str| {
+                log_host.record_log(source, level, message);
+            },
+        );
+        let middleware = MiddlewareRuntime::new_shared(
+            db.clone(),
+            paths.clone(),
+            Some(log_sink),
+        );
         Arc::new(Self {
             db,
             paths,
@@ -178,6 +191,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_update_plugins,
         commands::plugins_set_enabled,
         commands::plugins_set_options,
+        commands::plugins_reorder_plugins,
         commands::plugins_list_markets,
         commands::plugins_add_market,
         commands::plugins_update_market,

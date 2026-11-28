@@ -183,6 +183,13 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 Some(&json!({})),
             )?
             .body),
+        PluginCommand::Reorder { plugin_ids } => {
+            let body = json!({ "pluginIds": plugin_ids });
+            let response = client
+                .request(Method::Put, "/v1/plugins/order", Some(&body))?
+                .body;
+            Ok(reorder_output(cli.json, response))
+        }
         PluginCommand::Remove { id, purge_data } => Ok(client
             .request(
                 Method::Delete,
@@ -1007,6 +1014,22 @@ fn check_cli_key(raw: &str) -> Result<(), Failure> {
 // Output
 // ---------------------------------------------------------------------------
 
+/// `--json` passes the server's plugin records through untouched; the human
+/// form wraps them so `print_human` can list the new order with ranks.
+fn reorder_output(json_mode: bool, response: Value) -> Value {
+    if json_mode {
+        return response;
+    }
+    match response.as_array() {
+        Some(items) => json!({ "order": items }),
+        None => response,
+    }
+}
+
+fn reorder_line(index: usize, item: &Value) -> String {
+    format!("#{} {}", index + 1, summarize_item(item))
+}
+
 fn print_value(json_mode: bool, value: &Value) {
     if json_mode {
         println!(
@@ -1065,6 +1088,16 @@ fn print_human(value: &Value) {
         }
         if let Some(server_id) = object.get("mcpServerId").and_then(Value::as_str) {
             println!("mcp server:     {server_id}");
+            return;
+        }
+        if let Some(items) = object.get("order").and_then(Value::as_array) {
+            if items.is_empty() {
+                println!("(none)");
+                return;
+            }
+            for (index, item) in items.iter().enumerate() {
+                println!("{}", reorder_line(index, item));
+            }
             return;
         }
         for key in ["clis", "providers", "plugins", "prompts", "models", "items"] {
@@ -1298,6 +1331,33 @@ mod tests {
         let patch = settings_patch(&fields).unwrap();
         assert_eq!(patch["autoUpdateEnabled"], true);
         assert_eq!(patch["autoUpdateIntervalHours"], 6);
+    }
+
+    #[test]
+    fn reorder_output_keeps_json_and_ranks_the_human_listing() {
+        let records = json!([
+            {"id": "second", "displayName": "Second"},
+            {"id": "first", "displayName": "First"},
+        ]);
+        // `--json` must be the server response verbatim.
+        assert_eq!(reorder_output(true, records.clone()), records);
+        assert_eq!(
+            reorder_output(false, records),
+            json!({
+                "order": [
+                    {"id": "second", "displayName": "Second"},
+                    {"id": "first", "displayName": "First"},
+                ]
+            })
+        );
+        assert_eq!(
+            reorder_line(0, &json!({"id": "second", "displayName": "Second"})),
+            "#1 second  Second"
+        );
+        assert_eq!(
+            reorder_line(1, &json!({"id": "first", "displayName": "First"})),
+            "#2 first  First"
+        );
     }
 
     #[test]

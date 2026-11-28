@@ -275,6 +275,25 @@ pub async fn plugins_set_options(
     Ok(record)
 }
 
+/// Persist the middleware order the user dragged into place and reload the
+/// runtimes so `onRequest` / `onProvider` run in the new order immediately.
+#[tauri::command]
+pub async fn plugins_reorder_plugins(
+    manager: State<'_, PluginManagerState>,
+    app: AppHandle,
+    plugin_ids: Vec<String>,
+) -> Result<Vec<InstalledPluginRecord>, String> {
+    let manager = manager.inner().clone();
+    let _update_guard = manager.update_lock.lock().await;
+    let records = store::reorder_installed_plugins(manager.db(), &plugin_ids)?;
+    reload_runtimes(&manager).await;
+    let _ = app.emit(
+        "plugins-updated",
+        json!({ "updatedCount": records.len(), "updatedIds": plugin_ids }),
+    );
+    Ok(records)
+}
+
 // ---- custom pages ----------------------------------------------------------
 
 #[tauri::command]

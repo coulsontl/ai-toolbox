@@ -48,6 +48,7 @@
 | `plugin list` / `get` / `providers` / `accounts` | 记录插件数与 provider 数 | 只读返回；凭据为 `***`；`hasApiKey` 保留 | 输出中无真实 Key；计数不变 | 无需 |
 | `plugin install <本地目录>`（L2） | 记录插件目录与 DB | 退出 0；插件出现；`plugin list` 计数 +1；reload 事件 | `plugin get`；插件目录存在；前端列表更新 | `plugin remove`；删除安装目录；恢复 DB 备份 |
 | `plugin enable/disable <id>` | 记录启用状态 | 状态翻转；reload 后页面路由 token 重新签发 | `plugin get` 状态；页面可打开/不可打开 | 反向命令；恢复状态 |
+| `plugin reorder <id>...`（L1） | 记录 `plugin list --json` 顺序、各插件 `sortOrder` 与 `plugin middleware` 顺序 | 退出 0；按入参顺序持久化 `sortOrder`；`plugin list` 与中间件执行顺序同步变化；未列出的插件排在后面；人类输出 `#1` / `#2`…，`--json` 原样返回记录数组；空数组/非字符串条目 400 且无写入 | `plugin list --json` 的 `sortOrder`；`plugin middleware --json`；再按原顺序执行一次 reorder | 反向 `plugin reorder` 原顺序，或恢复 DB 备份 |
 | `plugin options --set` | 记录原 options | 合并/替换符合 `--set`；非法 JSON 400 且不改 | `plugin options` 读回；DB 快照 | 回写原 options 或恢复 DB |
 | `plugin logs` / `clear-logs` | 有日志 | 读取分页；clear 后为空；不影响插件运行 | 再读 logs；插件仍 enabled | 无需（日志不可恢复，接受） |
 | `plugin link-cli` | 记录目标 CLI provider | URL provider 与 body `providerId` 不一致时 400；一致时创建链接 | `provider get`；CLI 列表出现插件 provider | 删除链接 provider；恢复 DB |
