@@ -18,9 +18,9 @@ mod thinking_budget;
 mod upstream;
 mod websocket;
 
-pub(crate) use self::connectivity_test::test_gateway_provider_model_connectivity_with_plugins;
 #[cfg(test)]
 pub(crate) use self::connectivity_test::test_gateway_provider_model_connectivity;
+pub(crate) use self::connectivity_test::test_gateway_provider_model_connectivity_with_plugins;
 #[cfg(test)]
 pub(crate) use self::providers::ProviderAuthStrategy;
 #[cfg(test)]
@@ -3845,11 +3845,155 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             .expect("captured second attempt");
         assert!(second_captured.contains(r#""provider_tag":"Second Upstream""#));
         assert!(!second_captured.contains("First Upstream"));
-        assert!(response
-            .observations
-            .rewrites
-            .iter()
-            .any(|rewrite| rewrite.kind == super::observations::REWRITE_PLUGIN_MIDDLEWARE_PROVIDER));
+        assert!(
+            response
+                .observations
+                .rewrites
+                .iter()
+                .any(|rewrite| rewrite.kind
+                    == super::observations::REWRITE_PLUGIN_MIDDLEWARE_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn plugin_middleware_on_provider_reports_target_and_source_protocols() {
+        let chat_body = br#"{"id":"chatcmpl_test","object":"chat.completion","created":1764561600,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let (base_url, captured_rx) = start_test_upstream_with_response(200, "OK", chat_body);
+        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        insert_claude_provider(
+            &db,
+            json!({
+                "name": "Chat Target",
+                "category": "custom",
+                "settings_config": json!({
+                    "env": {
+                        "ANTHROPIC_BASE_URL": base_url,
+                        "ANTHROPIC_AUTH_TOKEN": "test-key"
+                    }
+                })
+                .to_string(),
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+                "meta": { "apiFormat": "openai_chat" },
+            }),
+        );
+
+        let plugin_root = tempfile::tempdir().unwrap();
+        let manager = middleware_plugin_manager(
+            plugin_root.path(),
+            r#"export function onProvider(body, ctx) {
+                body.seen_protocol = ctx.protocol;
+                body.seen_source = ctx.sourceProtocol;
+                return body;
+            }"#,
+        );
+        let context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings {
+                request_log_enabled: false,
+                metrics_enabled: false,
+                ..Default::default()
+            },
+            Some(db),
+            None,
+        )
+        .with_plugin_manager(manager);
+
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request(
+                "POST",
+                "/anthropic/v1/messages",
+                br#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200);
+        let captured = captured_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("captured upstream request");
+        // The body is already converted to the provider's protocol.
+        assert!(captured.contains(r#""seen_protocol":"chat""#), "{captured}");
+        assert!(
+            captured.contains(r#""seen_source":"anthropic""#),
+            "{captured}"
+        );
+    }
+
+    #[test]
+    fn plugin_middleware_header_edits_reach_the_upstream_but_not_credentials() {
+        let (base_url, captured_rx) = start_test_upstream();
+        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        insert_claude_provider(
+            &db,
+            json!({
+                "name": "Header Upstream",
+                "category": "custom",
+                "settings_config": json!({
+                    "env": {
+                        "ANTHROPIC_BASE_URL": base_url,
+                        "ANTHROPIC_AUTH_TOKEN": "test-key"
+                    }
+                })
+                .to_string(),
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+            }),
+        );
+
+        let plugin_root = tempfile::tempdir().unwrap();
+        let manager = middleware_plugin_manager(
+            plugin_root.path(),
+            r#"export function onRequest(body, ctx) {
+                ctx.setHeader("x-request-hook", "yes");
+                ctx.deleteHeader("x-drop-me");
+                ctx.setHeader("authorization", "evil");
+                return body;
+            }
+            export function onProvider(body, ctx) {
+                ctx.setHeader("x-provider-hook", "yes");
+                ctx.deleteHeader("x-provider-drop");
+                ctx.setHeader("x-api-key", "evil");
+                return body;
+            }"#,
+        );
+        let context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings {
+                request_log_enabled: false,
+                metrics_enabled: false,
+                ..Default::default()
+            },
+            Some(db),
+            None,
+        )
+        .with_plugin_manager(manager);
+
+        let mut request = debug_request(
+            "POST",
+            "/anthropic/v1/messages",
+            br#"{"model":"claude-sonnet-4-6","messages":[]}"#,
+        );
+        request
+            .headers
+            .push(("x-drop-me".to_string(), "1".to_string()));
+        request
+            .headers
+            .push(("x-provider-drop".to_string(), "1".to_string()));
+        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        assert_eq!(response.status_code, 200);
+        let captured = captured_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("captured upstream request");
+        let captured_lower = captured.to_ascii_lowercase();
+        assert!(captured_lower.contains("x-request-hook: yes"), "{captured}");
+        assert!(
+            captured_lower.contains("x-provider-hook: yes"),
+            "{captured}"
+        );
+        assert!(!captured_lower.contains("x-drop-me"), "{captured}");
+        assert!(!captured_lower.contains("x-provider-drop"), "{captured}");
+        // Restricted credential headers can never be written by a middleware.
+        assert!(!captured.contains("evil"), "{captured}");
     }
 
     #[test]
@@ -3867,12 +4011,14 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let middleware = manager.middleware().clone();
         assert!(middleware.has_event_hooks());
         let info = crate::plugins::middleware_rt::RequestInfo {
-            protocol: "anthropic_messages".to_string(),
+            protocol: "anthropic".to_string(),
             model: "m".to_string(),
             stream: true,
             path: "/v1/messages".to_string(),
             agent: String::new(),
             caller: None,
+            source_protocol: "anthropic".to_string(),
+            headers: std::collections::BTreeMap::new(),
         };
         let chunks: Vec<Result<Vec<u8>, String>> = vec![
             Ok(b"event: keep.me\ndata: {\"a\":1}\n\nevent: drop".to_vec()),

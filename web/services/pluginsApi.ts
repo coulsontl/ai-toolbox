@@ -89,6 +89,8 @@ export interface InstalledPluginRecord {
   permissions?: string[];
   /** Declared capabilities and their support state; absent for older records. */
   contributions?: PluginContributions;
+  /** Position in the host-wide plugin order; `null`/absent means unordered. */
+  sortOrder?: number | null;
 }
 
 export interface MarketSourceRecord {
@@ -602,6 +604,11 @@ export const setPluginEnabled = (id: string, enabled: boolean): Promise<Installe
 
 export const setPluginOptions = (id: string, options: unknown): Promise<InstalledPluginRecord> =>
   invoke<InstalledPluginRecord>('plugins_set_options', { id, options });
+
+/** Persist the host-wide plugin order; answers the reordered records. */
+export async function reorderPlugins(pluginIds: string[]): Promise<InstalledPluginRecord[]> {
+  return invoke<InstalledPluginRecord[]>('plugins_reorder_plugins', { pluginIds });
+}
 
 // ---- plugin tools (Streamable HTTP MCP) ------------------------------------
 

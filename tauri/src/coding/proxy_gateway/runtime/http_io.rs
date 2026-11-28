@@ -301,6 +301,10 @@ pub(super) struct DebugHttpResponse {
     /// The host's capture cap cut `plugin_request_body`, so it is a prefix of
     /// the body the plugin really sent even when it fits the log size limit.
     pub(super) plugin_request_body_truncated: bool,
+    /// Identifier of the plugin account that actually served the request (the
+    /// host-side account key, never a credential). `None` for non-plugin
+    /// providers and for plugin attempts that failed before one was chosen.
+    pub(super) plugin_account: Option<String>,
     /// Kept so a streaming `onEvent` middleware's rewrites can be merged after
     /// the stream has been consumed, right before the detail row is written.
     pub(super) middleware_state: Option<crate::plugins::middleware_rt::MiddlewareState>,
@@ -655,6 +659,7 @@ pub(super) fn json_response(
         plugin_request_body: None,
         plugin_request_body_bytes: 0,
         plugin_request_body_truncated: false,
+        plugin_account: None,
         middleware_state: None,
         upstream_response_body: None,
         upstream_response_body_bytes: 0,
@@ -712,6 +717,7 @@ pub(super) fn empty_response(
         plugin_request_body: None,
         plugin_request_body_bytes: 0,
         plugin_request_body_truncated: false,
+        plugin_account: None,
         middleware_state: None,
         upstream_response_body: None,
         upstream_response_body_bytes: 0,
@@ -1441,6 +1447,7 @@ mod tests {
             plugin_request_body: None,
             plugin_request_body_bytes: 0,
             plugin_request_body_truncated: false,
+            plugin_account: None,
             middleware_state: None,
             upstream_response_body: None,
             upstream_response_body_bytes: 0,

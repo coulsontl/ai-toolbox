@@ -19,13 +19,13 @@
 pub mod stats;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use ring::rand::SecureRandom;
 use rquickjs::function::Opt;
@@ -64,6 +64,160 @@ pub struct RequestInfo {
     pub agent: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller: Option<JsonValue>,
+    /// The protocol the client spoke, when conversion turned it into
+    /// `protocol` for the provider (`onProvider` reads both).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_protocol: String,
+    /// Inbound headers after [`sanitize_inbound_headers`]: credentials,
+    /// cookies and framing headers never cross into JavaScript.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Header names (or fragments) a middleware may never read or write.
+///
+/// Exact matches are transport or credential headers. Fragments catch the
+/// vendor-specific credential spellings (`x-...-token`, `x-...-key`) while
+/// ordinary descriptive headers such as `anthropic-beta`, `x-title` or
+/// `x-stainless-*` stay available.
+pub fn is_restricted_middleware_header(name: &str) -> bool {
+    const EXACT: [&str; 15] = [
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "cookie",
+        "set-cookie",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-connection",
+    ];
+    const FRAGMENTS: [&str; 7] = [
+        "token",
+        "secret",
+        "api-key",
+        "apikey",
+        "password",
+        "credential",
+        "auth",
+    ];
+    let name = name.trim().to_ascii_lowercase();
+    EXACT.contains(&name.as_str()) || FRAGMENTS.iter().any(|fragment| name.contains(fragment))
+}
+
+/// The read-only header view a middleware sees as `ctx.headers`.
+///
+/// Names are lower-cased, and restricted headers, empty names and names with
+/// control characters are dropped before anything reaches the plugin.
+pub fn sanitize_inbound_headers(headers: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut sanitized = BTreeMap::new();
+    for (name, value) in headers {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|character| character.is_control() || character == '\0')
+            || is_restricted_middleware_header(&name)
+        {
+            continue;
+        }
+        sanitized.insert(name, value.clone());
+    }
+    sanitized
+}
+
+/// Header changes a hook asked for through `ctx.setHeader` /
+/// `ctx.deleteHeader`. The gateway applies them to the outbound attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderMutations {
+    pub set: BTreeMap<String, String>,
+    pub delete: Vec<String>,
+}
+
+impl HeaderMutations {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.delete.is_empty()
+    }
+
+    /// Apply the mutations to a `reqwest` header map. Invalid or restricted
+    /// headers are skipped; the hook could not produce them through the JS
+    /// API, but a caller-supplied struct may still be malformed.
+    pub fn apply_to(&self, headers: &mut reqwest::header::HeaderMap) {
+        for name in &self.delete {
+            if is_restricted_middleware_header(name) {
+                continue;
+            }
+            if let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(name);
+            }
+        }
+        for (name, value) in &self.set {
+            if is_restricted_middleware_header(name) {
+                continue;
+            }
+            let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) else {
+                continue;
+            };
+            headers.insert(name, value);
+        }
+    }
+
+    /// Fold `other` into this set. A later `set` cancels an earlier `delete`
+    /// of the same header and vice versa.
+    pub fn merge(&mut self, other: HeaderMutations) {
+        for name in other.delete {
+            self.set.remove(&name);
+            if !self.delete.contains(&name) {
+                self.delete.push(name);
+            }
+        }
+        for (name, value) in other.set {
+            self.delete.retain(|deleted| deleted != &name);
+            self.set.insert(name, value);
+        }
+    }
+}
+
+/// Whether a header name is a valid HTTP token of a sane length.
+fn is_legal_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+/// Whether a header value can be sent as-is.
+fn is_legal_header_value(value: &str) -> bool {
+    value.len() <= 8192 && !value.contains(['\r', '\n', '\0'])
 }
 
 /// Where a middleware actually changed the traffic of one request.
@@ -93,6 +247,9 @@ pub struct MiddlewareState {
     /// The account `onAccount` last saw, per plugin; later hooks of the same
     /// request get it as `ctx.account`, as Magpie does.
     accounts: Arc<StdMutex<BTreeMap<String, JsonValue>>>,
+    /// Headers `onRequest` asked to add, replace or drop for the outbound
+    /// request. `onProvider` returns its own per-attempt patch separately.
+    request_headers: Arc<StdMutex<HeaderMutations>>,
 }
 
 impl MiddlewareState {
@@ -178,6 +335,33 @@ impl MiddlewareState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(plugin_id.to_string(), account);
+    }
+
+    /// Forget every account a previous plugin tried.
+    ///
+    /// The gateway calls this before a provider that is not a plugin, so a
+    /// stale `ctx.account` from an earlier plugin provider never leaks into a
+    /// later hook of the same request.
+    pub fn clear_accounts(&self) {
+        self.accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Headers `onRequest` collected for the outbound request.
+    pub fn request_header_mutations(&self) -> HeaderMutations {
+        self.request_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn merge_request_headers(&self, mutations: HeaderMutations) {
+        self.request_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .merge(mutations);
     }
 
     fn ctx_json(
@@ -319,6 +503,174 @@ impl HookSet {
     }
 }
 
+/// Where `console.*` lines from middleware go: `(source, level, message)`.
+pub type MiddlewareLogSink = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// Source files of one middleware, kept in memory so a worker never touches
+/// the disk after the initial compile (and a save is picked up by a reload).
+#[derive(Clone, Debug, Default)]
+struct ModuleSources(Arc<StdMutex<HashMap<PathBuf, String>>>);
+
+impl ModuleSources {
+    fn get(&self, path: &Path) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(path)
+            .cloned()
+    }
+
+    fn insert(&self, path: PathBuf, source: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path, source);
+    }
+}
+
+/// One loaded file and the metadata a change is detected from.
+type WatchedFile = (PathBuf, Option<SystemTime>, u64);
+
+/// The result of probing one middleware entry file.
+#[derive(Debug)]
+struct DiscoveredModule {
+    hooks: HookSet,
+    sources: ModuleSources,
+    watched_files: Vec<WatchedFile>,
+}
+
+/// Per-module `console.*` budget: at most 60 log-panel lines per minute.
+struct ConsoleThrottle {
+    window: StdMutex<(Instant, u32)>,
+}
+
+impl ConsoleThrottle {
+    fn new() -> Self {
+        Self {
+            window: StdMutex::new((Instant::now(), 0)),
+        }
+    }
+
+    fn allow(&self) -> bool {
+        let mut window = self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if window.0.elapsed() >= Duration::from_secs(60) {
+            *window = (Instant::now(), 0);
+        }
+        if window.1 >= 60 {
+            return false;
+        }
+        window.1 += 1;
+        true
+    }
+}
+
+/// Frames a request-path worker may queue before a hook call waits.
+const HOOK_QUEUE_CAPACITY: usize = 64;
+/// Request-path workers per middleware. Two let a slow hook overlap the next
+/// request without turning every plugin into a thread farm.
+const HOOK_WORKERS: usize = 2;
+
+struct HookJob {
+    hook: Hook,
+    input: String,
+    ctx: String,
+    limit: Duration,
+    respond: tokio::sync::oneshot::Sender<Result<JsHookOutput, String>>,
+}
+
+/// Read-only fields one middleware's worker threads need.
+///
+/// A worker must never hold an `Arc<LoadedMiddleware>`: the middleware owns
+/// the hook-pool senders and the `onUsage` sender whose receivers live in
+/// those threads, so an `Arc<LoadedMiddleware>` in a worker would keep its own
+/// parent alive forever and `reload()` would leak one OS thread (and one
+/// QuickJS runtime) per swap. This struct carries no channel handles, so
+/// dropping a middleware closes its workers' receivers and the threads exit.
+struct WorkerConfig {
+    name: String,
+    entry: PathBuf,
+    root: PathBuf,
+    options: JsonValue,
+    stats: Arc<MiddlewareStats>,
+    sources: ModuleSources,
+    console_throttle: Arc<ConsoleThrottle>,
+    log_sink: Option<MiddlewareLogSink>,
+}
+
+/// A small pool of persistent request-path runtimes for one middleware.
+///
+/// Each worker compiles the module once and re-arms its deadline per call, so
+/// module top-level state survives across requests (a sliding window, a
+/// counter, a cached token) instead of being thrown away per hook.
+struct HookPool {
+    senders: StdMutex<Vec<mpsc::Sender<HookJob>>>,
+    cursor: AtomicUsize,
+}
+
+impl HookPool {
+    fn new() -> Self {
+        Self {
+            senders: StdMutex::new(Vec::new()),
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    /// Make sure up to [`HOOK_WORKERS`] live workers exist. Workers that lost
+    /// their receiver are dropped and replaced.
+    fn ensure_workers(&self, config: &Arc<WorkerConfig>) {
+        let mut senders = self
+            .senders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        senders.retain(|sender| !sender.is_closed());
+        while senders.len() < HOOK_WORKERS {
+            let (sender, receiver) = mpsc::channel(HOOK_QUEUE_CAPACITY);
+            let worker = config.clone();
+            std::thread::spawn(move || run_hook_worker(worker, receiver));
+            senders.push(sender);
+        }
+    }
+
+    async fn call(
+        &self,
+        config: &Arc<WorkerConfig>,
+        hook: Hook,
+        input: String,
+        ctx: String,
+        limit: Duration,
+    ) -> Result<JsHookOutput, String> {
+        self.ensure_workers(config);
+        let sender = {
+            let senders = self
+                .senders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if senders.is_empty() {
+                return Err("No middleware hook worker is available".to_string());
+            }
+            let index = self.cursor.fetch_add(1, Ordering::Relaxed) % senders.len();
+            senders[index].clone()
+        };
+        let (respond, response) = tokio::sync::oneshot::channel();
+        sender
+            .send(HookJob {
+                hook,
+                input,
+                ctx,
+                limit,
+                respond,
+            })
+            .await
+            .map_err(|_| "The middleware hook worker has stopped".to_string())?;
+        response
+            .await
+            .map_err(|_| "The middleware hook worker dropped the call".to_string())?
+    }
+}
+
 struct LoadedMiddleware {
     plugin_id: String,
     spec: String,
@@ -328,6 +680,29 @@ struct LoadedMiddleware {
     options: JsonValue,
     hooks: HookSet,
     stats: Arc<MiddlewareStats>,
+    sources: ModuleSources,
+    watched_files: Vec<WatchedFile>,
+    hook_pool: HookPool,
+    /// Dedicated `onUsage` queue; `None` when the module has no `onUsage`.
+    usage_tx: Option<mpsc::Sender<String>>,
+    console_throttle: Arc<ConsoleThrottle>,
+    log_sink: Option<MiddlewareLogSink>,
+    /// The channel-free snapshot its worker threads own.
+    worker_config: Arc<WorkerConfig>,
+}
+
+impl LoadedMiddleware {
+    /// Whether any source file changed since it was loaded (or vanished).
+    fn files_changed(&self) -> bool {
+        self.watched_files
+            .iter()
+            .any(|(path, mtime, size)| match std::fs::metadata(path) {
+                Ok(metadata) => {
+                    metadata.modified().ok() != *mtime || metadata.len() != *size
+                }
+                Err(_) => true,
+            })
+    }
 }
 
 struct LoadError {
@@ -372,34 +747,115 @@ pub struct MiddlewareRuntime {
     paths: PluginPaths,
     snapshot: Arc<RwLock<Arc<Snapshot>>>,
     reload_lock: tokio::sync::Mutex<()>,
-    usage_tx: mpsc::Sender<JsonValue>,
-    usage_rx: StdMutex<Option<mpsc::Receiver<JsonValue>>>,
-    usage_worker_started: AtomicBool,
     /// The HMAC key `onAccount` refs are made with, read from
     /// `account-ref.key` on first use and kept for the process lifetime.
     ref_key: StdMutex<Option<Vec<u8>>>,
+    /// `console.*` lines also go to the plugin runtime log, when configured.
+    log_sink: Option<MiddlewareLogSink>,
+    /// Throttles the mtime sweep to once per second on the hot path.
+    last_mtime_check: StdMutex<Instant>,
+    hot_reload_pending: AtomicBool,
+    /// Set only when the runtime is owned by an `Arc`, so a file change seen
+    /// on the hot path can schedule a background reload.
+    self_ref: StdMutex<Option<Weak<MiddlewareRuntime>>>,
 }
 
 impl MiddlewareRuntime {
     pub fn new(db: SqliteDbState, paths: PluginPaths) -> Self {
-        let (usage_tx, usage_rx) = mpsc::channel(USAGE_QUEUE_CAPACITY);
+        Self::build(db, paths, None, None)
+    }
+
+    /// Build an `Arc`-owned runtime that can schedule its own hot reload when
+    /// a local middleware file changes on disk.
+    pub fn new_shared(
+        db: SqliteDbState,
+        paths: PluginPaths,
+        log_sink: Option<MiddlewareLogSink>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self::build(db, paths, log_sink, Some(weak.clone())))
+    }
+
+    fn build(
+        db: SqliteDbState,
+        paths: PluginPaths,
+        log_sink: Option<MiddlewareLogSink>,
+        self_ref: Option<Weak<MiddlewareRuntime>>,
+    ) -> Self {
         Self {
             db,
             paths,
             snapshot: Arc::new(RwLock::new(Arc::new(Snapshot::empty()))),
             reload_lock: tokio::sync::Mutex::new(()),
-            usage_tx,
-            usage_rx: StdMutex::new(Some(usage_rx)),
-            usage_worker_started: AtomicBool::new(false),
             ref_key: StdMutex::new(None),
+            log_sink,
+            last_mtime_check: StdMutex::new(Instant::now()),
+            hot_reload_pending: AtomicBool::new(false),
+            self_ref: StdMutex::new(self_ref),
         }
     }
 
+    /// Route `console.*` output to the plugin runtime log as well.
+    pub fn with_log_sink(mut self, sink: MiddlewareLogSink) -> Self {
+        self.log_sink = Some(sink);
+        self
+    }
+
     fn current(&self) -> Arc<Snapshot> {
+        let snapshot = self.current_raw();
+        self.maybe_hot_reload(&snapshot);
+        snapshot
+    }
+
+    fn current_raw(&self) -> Arc<Snapshot> {
         self.snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// At most once a second, compare the loaded files' mtime/size against the
+    /// snapshot and schedule a background reload when something changed. This
+    /// makes "save the file, next request uses it" work without a manual
+    /// reload, while a plugin-free installation pays one `Vec::is_empty`.
+    fn maybe_hot_reload(&self, snapshot: &Snapshot) {
+        if snapshot.modules.is_empty() {
+            return;
+        }
+        {
+            let mut last = self
+                .last_mtime_check
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.elapsed() < Duration::from_secs(1) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        if !snapshot.modules.iter().any(|module| module.files_changed()) {
+            return;
+        }
+        if self.hot_reload_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let target = self
+            .self_ref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(target) = target else {
+            self.hot_reload_pending.store(false, Ordering::SeqCst);
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.hot_reload_pending.store(false, Ordering::SeqCst);
+            return;
+        };
+        handle.spawn(async move {
+            if let Some(runtime) = target.upgrade() {
+                log::info!("middleware source changed on disk; reloading");
+                runtime.reload().await;
+            }
+        });
     }
 
     /// Whether any enabled middleware wants a gateway hook. The gateway calls
@@ -440,6 +896,17 @@ impl MiddlewareRuntime {
     /// active set. Called at startup and after every plugin change.
     pub async fn reload(&self) -> Vec<MiddlewareStateView> {
         let _guard = self.reload_lock.lock().await;
+        self.hot_reload_pending.store(false, Ordering::SeqCst);
+        *self
+            .last_mtime_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+        let previous_stats: HashMap<String, Arc<MiddlewareStats>> = self
+            .current_raw()
+            .modules
+            .iter()
+            .map(|module| (module.plugin_id.clone(), module.stats.clone()))
+            .collect();
         let records = match store::list_installed_plugins(&self.db) {
             Ok(records) => records,
             Err(error) => {
@@ -475,16 +942,53 @@ impl MiddlewareRuntime {
             })
             .await;
             match discovered {
-                Ok(Ok(hooks)) => modules.push(Arc::new(LoadedMiddleware {
-                    plugin_id: record.id.clone(),
-                    spec: record.spec.clone(),
-                    name: display_name(&record),
-                    entry,
-                    root,
-                    options: record.options.clone(),
-                    hooks,
-                    stats: Arc::new(MiddlewareStats::default()),
-                })),
+                Ok(Ok(discovered)) => {
+                    // A reload must not reset the counters the settings pane
+                    // shows for a plugin that stayed installed.
+                    let stats = previous_stats
+                        .get(&record.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (usage_tx, usage_rx) = if discovered.hooks.on_usage {
+                        let (usage_tx, usage_rx) = mpsc::channel(USAGE_QUEUE_CAPACITY);
+                        (Some(usage_tx), Some(usage_rx))
+                    } else {
+                        (None, None)
+                    };
+                    let display_name = display_name(&record);
+                    let console_throttle = Arc::new(ConsoleThrottle::new());
+                    let worker_config = Arc::new(WorkerConfig {
+                        name: display_name.clone(),
+                        entry: entry.clone(),
+                        root: root.clone(),
+                        options: record.options.clone(),
+                        stats: stats.clone(),
+                        sources: discovered.sources.clone(),
+                        console_throttle: console_throttle.clone(),
+                        log_sink: self.log_sink.clone(),
+                    });
+                    let module = Arc::new(LoadedMiddleware {
+                        plugin_id: record.id.clone(),
+                        spec: record.spec.clone(),
+                        name: display_name,
+                        entry,
+                        root,
+                        options: record.options.clone(),
+                        hooks: discovered.hooks,
+                        stats,
+                        sources: discovered.sources,
+                        watched_files: discovered.watched_files,
+                        hook_pool: HookPool::new(),
+                        usage_tx,
+                        console_throttle,
+                        log_sink: self.log_sink.clone(),
+                        worker_config: worker_config.clone(),
+                    });
+                    if let Some(receiver) = usage_rx {
+                        std::thread::spawn(move || run_usage_worker(worker_config, receiver));
+                    }
+                    modules.push(module);
+                }
                 Ok(Err(error)) => errors.push(LoadError {
                     plugin_id: record.id.clone(),
                     spec: record.spec.clone(),
@@ -529,7 +1033,6 @@ impl MiddlewareRuntime {
             .snapshot
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(snapshot);
-        self.ensure_usage_worker();
         self.states()
     }
 
@@ -611,9 +1114,14 @@ impl MiddlewareRuntime {
                         value: hook_value,
                         reject,
                         state: next_state,
+                        headers,
                     } = output;
                     if let Some(next_state) = next_state {
                         state.set_plugin_state(&module.plugin_id, next_state);
+                    }
+                    if !headers.is_empty() {
+                        state.merge_request_headers(headers);
+                        state.record_rewrite(MiddlewareRewriteStage::Request, &module);
                     }
                     if let Some(reject) = reject {
                         return RequestOutcome::Reject {
@@ -658,6 +1166,22 @@ impl MiddlewareRuntime {
         target: &ProviderTarget,
         state: &MiddlewareState,
     ) -> Vec<u8> {
+        self.run_on_provider_with_headers(body, info, target, state)
+            .await
+            .0
+    }
+
+    /// `run_on_provider` plus the header patch this attempt's hooks asked for.
+    ///
+    /// Each provider try is independent, so the patch is returned to the
+    /// caller instead of being folded into the request-wide state.
+    pub async fn run_on_provider_with_headers(
+        &self,
+        body: &[u8],
+        info: &RequestInfo,
+        target: &ProviderTarget,
+        state: &MiddlewareState,
+    ) -> (Vec<u8>, HeaderMutations) {
         let snapshot = self.current();
         let modules: Vec<Arc<LoadedMiddleware>> = snapshot
             .modules
@@ -666,14 +1190,16 @@ impl MiddlewareRuntime {
             .cloned()
             .collect();
         if modules.is_empty() {
-            return body.to_vec();
+            return (body.to_vec(), HeaderMutations::default());
         }
         let mut value: JsonValue = match serde_json::from_slice::<JsonValue>(body) {
             Ok(value) if value.is_object() => value,
-            _ => return body.to_vec(),
+            _ => return (body.to_vec(), HeaderMutations::default()),
         };
+        let original_stream = value.get("stream").cloned();
         let request_json = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
         let target_json = serde_json::to_value(target).unwrap_or_else(|_| json!({}));
+        let mut mutations = HeaderMutations::default();
 
         for module in modules {
             let ctx_json =
@@ -683,8 +1209,13 @@ impl MiddlewareRuntime {
                     if let Some(next_state) = output.state {
                         state.set_plugin_state(&module.plugin_id, next_state);
                     }
+                    if !output.headers.is_empty() {
+                        mutations.merge(output.headers);
+                        state.record_rewrite(MiddlewareRewriteStage::Provider, &module);
+                    }
                     match output.value {
-                        JsHookValue::Object(next) => {
+                        JsHookValue::Object(mut next) => {
+                            protect_stream_field(&module, &original_stream, &mut next);
                             if next != value {
                                 state.record_rewrite(MiddlewareRewriteStage::Provider, &module);
                             }
@@ -700,7 +1231,10 @@ impl MiddlewareRuntime {
             }
         }
 
-        serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+        (
+            serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()),
+            mutations,
+        )
     }
 
     /// Ask every `onAccount` middleware about one candidate account, in
@@ -951,64 +1485,37 @@ impl MiddlewareRuntime {
 
     /// Queue one usage row. Never waits for a hook; a full queue drops the
     /// row and counts it on every middleware that wanted it.
+    ///
+    /// Every module has its own persistent worker, so its top-level state
+    /// (counters, sliding windows) survives across rows.
     pub fn enqueue_on_usage(&self, row: JsonValue) -> bool {
         let snapshot = self.current();
         if !snapshot.has_usage {
             return true;
         }
-        self.ensure_usage_worker();
-        match self.usage_tx.try_send(row) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                for module in snapshot
-                    .modules
-                    .iter()
-                    .filter(|module| module.hooks.on_usage)
-                {
+        let text = row.to_string();
+        let mut delivered = true;
+        for module in snapshot
+            .modules
+            .iter()
+            .filter(|module| module.hooks.on_usage)
+        {
+            let Some(usage_tx) = &module.usage_tx else {
+                continue;
+            };
+            match usage_tx.try_send(text.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
                     module.stats.record_usage_dropped();
+                    delivered = false;
                 }
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
-    }
-
-    fn ensure_usage_worker(&self) {
-        if self.usage_worker_started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if tokio::runtime::Handle::try_current().is_err() {
-            self.usage_worker_started.store(false, Ordering::SeqCst);
-            return;
-        }
-        let Some(receiver) = self
-            .usage_rx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        else {
-            return;
-        };
-        let snapshot = self.snapshot.clone();
-        tokio::spawn(async move {
-            let mut receiver = receiver;
-            while let Some(row) = receiver.recv().await {
-                let modules: Vec<Arc<LoadedMiddleware>> = snapshot
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .modules
-                    .iter()
-                    .filter(|module| module.hooks.on_usage)
-                    .cloned()
-                    .collect();
-                for module in modules {
-                    match invoke_usage(&module, &row).await {
-                        Ok(()) => module.stats.record_usage_row(),
-                        Err(_) => {}
-                    }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    module.stats.record_usage_dropped();
+                    delivered = false;
                 }
             }
-        });
+        }
+        delivered
     }
 }
 
@@ -1165,6 +1672,8 @@ struct JsHookOutput {
     reject: Option<Reject>,
     /// `ctx.state` after the hook, when the hook replaced or mutated it.
     state: Option<JsonValue>,
+    /// Headers the hook changed through `ctx.setHeader` / `ctx.deleteHeader`.
+    headers: HeaderMutations,
 }
 
 fn protect_stream_field(
@@ -1192,6 +1701,10 @@ fn protect_stream_field(
         .record_failure("changed the top-level stream flag; kept the request's original value");
 }
 
+/// Run one hook on this middleware's persistent worker pool.
+///
+/// The worker owns the JS runtime, so it records the call duration and the
+/// failure; this wrapper only forwards the payload.
 async fn invoke(
     module: &Arc<LoadedMiddleware>,
     hook: Hook,
@@ -1199,79 +1712,16 @@ async fn invoke(
     ctx_json: &JsonValue,
     limit: Duration,
 ) -> Result<JsHookOutput, String> {
-    let entry = module.entry.clone();
-    let root = module.root.clone();
-    let options = module.options.clone();
-    let label = module.name.clone();
-    let input_json = input.to_string();
-    let ctx_json = ctx_json.to_string();
-    let hook_name = hook.name();
-    let started = Instant::now();
-    let result = tokio::task::spawn_blocking(move || {
-        run_js_hook(
-            &entry,
-            &root,
-            &options,
-            &label,
-            hook_name,
-            &input_json,
-            &ctx_json,
+    module
+        .hook_pool
+        .call(
+            &module.worker_config,
+            hook,
+            input.to_string(),
+            ctx_json.to_string(),
             limit,
         )
-    })
-    .await;
-    let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    module.stats.record_call(micros);
-    match result {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => {
-            module.stats.record_failure(&error);
-            Err(error)
-        }
-        Err(error) => {
-            let message = format!("Middleware hook task failed: {error}");
-            module.stats.record_failure(&message);
-            Err(message)
-        }
-    }
-}
-
-async fn invoke_usage(module: &Arc<LoadedMiddleware>, row: &JsonValue) -> Result<(), String> {
-    let entry = module.entry.clone();
-    let root = module.root.clone();
-    let options = module.options.clone();
-    let label = module.name.clone();
-    let row_json = row.to_string();
-    let started = Instant::now();
-    let result = tokio::task::spawn_blocking(move || {
-        run_js_hook(
-            &entry,
-            &root,
-            &options,
-            &label,
-            "onUsage",
-            &row_json,
-            "{}",
-            USAGE_LIMIT,
-        )
-    })
-    .await;
-    let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    match result {
-        Ok(Ok(_)) => {
-            module.stats.record_call(micros);
-            Ok(())
-        }
-        Ok(Err(error)) => {
-            module.stats.record_failure(&error);
-            Err(error)
-        }
-        Err(error) => {
-            let message = format!("onUsage task failed: {error}");
-            module.stats.record_failure(&message);
-            Err(message)
-        }
-    }
+        .await
 }
 
 // ---- JavaScript execution --------------------------------------------------
@@ -1336,28 +1786,62 @@ impl Resolver for PluginPathResolver {
     }
 }
 
-struct PluginFileLoader;
+/// Serves module sources from the in-memory cache, falling back to the disk
+/// only for a file the cache does not know yet (the first compile after a
+/// reload, or a file added between the sweep and the compile).
+struct ModuleLoader {
+    sources: ModuleSources,
+    /// When set, every file the loader actually serves is recorded so the
+    /// runtime can watch it for changes and drop it from the hot path.
+    record: Option<Arc<StdMutex<Vec<PathBuf>>>>,
+}
 
-impl Loader for PluginFileLoader {
+impl Loader for ModuleLoader {
     fn load<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
-        let source = std::fs::read_to_string(name).map_err(|error| {
-            rquickjs::Error::new_loading_message(name, format!("cannot read module: {error}"))
-        })?;
+        let path = PathBuf::from(name);
+        let source = match self.sources.get(&path) {
+            Some(source) => source,
+            None => {
+                let source = std::fs::read_to_string(&path).map_err(|error| {
+                    rquickjs::Error::new_loading_message(
+                        name,
+                        format!("cannot read module: {error}"),
+                    )
+                })?;
+                self.sources.insert(path.clone(), source.clone());
+                source
+            }
+        };
+        if let Some(record) = &self.record {
+            let mut recorded = record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !recorded.contains(&path) {
+                recorded.push(path);
+            }
+        }
         Module::declare(ctx.clone(), name, source)
     }
 }
 
-fn prepare_runtime(root: &Path) -> Result<Runtime, String> {
+fn prepare_runtime(
+    root: &Path,
+    sources: ModuleSources,
+    record: Option<Arc<StdMutex<Vec<PathBuf>>>>,
+) -> Result<Runtime, String> {
     let runtime =
         Runtime::new().map_err(|error| format!("Failed to create JS runtime: {error}"))?;
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(STACK_LIMIT);
-    runtime.set_loader(PluginPathResolver::new(root), PluginFileLoader);
+    runtime.set_loader(
+        PluginPathResolver::new(root),
+        ModuleLoader { sources, record },
+    );
     Ok(runtime)
 }
 
@@ -1410,9 +1894,17 @@ impl HookDeadline {
 fn load_module<'js>(
     ctx: &Ctx<'js>,
     entry: &Path,
+    sources: &ModuleSources,
 ) -> Result<Module<'js, rquickjs::module::Evaluated>, String> {
-    let source = std::fs::read_to_string(entry)
-        .map_err(|error| format!("Failed to read '{}': {error}", entry.display()))?;
+    let source = match sources.get(entry) {
+        Some(source) => source,
+        None => {
+            let source = std::fs::read_to_string(entry)
+                .map_err(|error| format!("Failed to read '{}': {error}", entry.display()))?;
+            sources.insert(entry.to_path_buf(), source.clone());
+            source
+        }
+    };
     let (module, promise) =
         Module::declare(ctx.clone(), entry.to_string_lossy().to_string(), source)
             .map_err(|error| describe_js_error(ctx, error))?
@@ -1424,14 +1916,28 @@ fn load_module<'js>(
     Ok(module)
 }
 
-fn discover_module(entry: &Path, root: &Path) -> Result<HookSet, String> {
-    let runtime = prepare_runtime(root)?;
+/// The metadata a file change is detected from.
+fn watched_file(path: &Path) -> WatchedFile {
+    match std::fs::metadata(path) {
+        Ok(metadata) => (path.to_path_buf(), metadata.modified().ok(), metadata.len()),
+        Err(_) => (path.to_path_buf(), None, 0),
+    }
+}
+
+fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String> {
+    let sources = ModuleSources::default();
+    let recorded = Arc::new(StdMutex::new(Vec::new()));
+    let runtime = prepare_runtime(root, sources.clone(), Some(recorded.clone()))?;
     let deadline = HookDeadline::install(&runtime);
     deadline.arm(LOAD_LIMIT);
     let context =
         Context::full(&runtime).map_err(|error| format!("Failed to create JS context: {error}"))?;
+    let discover_throttle = Arc::new(ConsoleThrottle::new());
     let hooks = context.with(|ctx| -> Result<HookSet, String> {
-        let module = load_module(&ctx, entry)?;
+        // A module may log while it initializes; without `console` that would
+        // abort the probe with a `ReferenceError`.
+        let _ = install_console(&ctx, "", None, &discover_throttle);
+        let module = load_module(&ctx, entry, &sources)?;
         if deadline.expired() {
             return Err(format!(
                 "Middleware module load exceeded {} ms",
@@ -1474,7 +1980,26 @@ fn discover_module(entry: &Path, root: &Path) -> Result<HookSet, String> {
         }
         Ok(hooks)
     })?;
-    Ok(hooks)
+
+    // Watch the entry plus every relative import the resolver loaded. The
+    // loader recorded canonical paths, the same ones the worker cache keys.
+    let mut files = vec![entry.to_path_buf()];
+    {
+        let mut recorded = recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for path in recorded.drain(..) {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    let watched_files = files.iter().map(|path| watched_file(path)).collect();
+    Ok(DiscoveredModule {
+        hooks,
+        sources,
+        watched_files,
+    })
 }
 
 fn export_is_function(ctx: &Ctx<'_>, namespace: &Object<'_>, name: &str) -> Result<bool, String> {
@@ -1540,34 +2065,44 @@ const CONSOLE_LINE_CHARS: usize = 2_000;
 /// Give the module a `console` object. Magpie middleware use it freely, and
 /// without it a single `console.log` would throw `ReferenceError` and make an
 /// otherwise healthy hook fail open. Lines are rate limited, truncated and
-/// redacted before they reach the application log.
-fn install_console(ctx: &Ctx<'_>, label: &str) {
-    let budget = Rc::new(RefCell::new((0usize, label.to_string())));
+/// redacted before they reach the application log and the runtime log pane.
+fn install_console(
+    ctx: &Ctx<'_>,
+    label: &str,
+    log_sink: Option<&MiddlewareLogSink>,
+    throttle: &Arc<ConsoleThrottle>,
+) -> Option<Rc<RefCell<usize>>> {
+    let budget = Rc::new(RefCell::new(0usize));
     let sink = budget.clone();
+    let label = label.to_string();
+    let log_sink = log_sink.cloned();
+    let throttle = throttle.clone();
     let Ok(emit) = Function::new(ctx.clone(), move |level: String, message: String| {
-        let mut budget = sink.borrow_mut();
-        if budget.0 >= CONSOLE_LINE_LIMIT {
+        let mut used = sink.borrow_mut();
+        if *used >= CONSOLE_LINE_LIMIT {
             return;
         }
-        budget.0 += 1;
+        *used += 1;
+        let level = level.trim().to_string();
         let line: String = message.chars().take(CONSOLE_LINE_CHARS).collect();
         let line = super::bun_host::redact_secrets(&line);
-        log::debug!(
-            "plugin middleware {} console.{}: {line}",
-            budget.1,
-            level.trim()
-        );
+        log::debug!("plugin middleware {label} console.{level}: {line}");
+        if let Some(log_sink) = &log_sink {
+            if throttle.allow() {
+                log_sink(&format!("middleware:{label}"), level.as_str(), line.as_str());
+            }
+        }
     }) else {
-        return;
+        return None;
     };
     let Ok(console) = Object::new(ctx.clone()) else {
-        return;
+        return None;
     };
     if console.set("__emit", emit).is_err() {
-        return;
+        return None;
     }
     if ctx.globals().set("console", console).is_err() {
-        return;
+        return None;
     }
     let _ = ctx.eval::<(), _>(
         r#"
@@ -1591,92 +2126,333 @@ fn install_console(ctx: &Ctx<'_>, label: &str) {
         })();
         "#,
     );
+    Some(budget)
 }
 
-fn run_js_hook(
-    entry: &Path,
-    root: &Path,
-    options: &JsonValue,
-    label: &str,
-    hook_name: &str,
+/// Reset the per-invocation console budget on a long-lived worker runtime.
+fn reset_console_budget(budget: &Option<Rc<RefCell<usize>>>) {
+    if let Some(budget) = budget {
+        *budget.borrow_mut() = 0;
+    }
+}
+
+/// Bind `ctx.setHeader` and `ctx.deleteHeader` to one hook call.
+///
+/// The slots are per call — never shared with another request — so two
+/// concurrent hooks can neither see nor overwrite each other's headers. A
+/// restricted or malformed call counts as a failure and is ignored.
+fn install_header_functions<'js>(
+    ctx: &Ctx<'js>,
+    ctx_object: &Object<'js>,
+    slot: &Rc<RefCell<HeaderMutations>>,
+    config: &WorkerConfig,
+) -> Result<(), String> {
+    let set_slot = slot.clone();
+    let set_stats = config.stats.clone();
+    let set = Function::new(
+        ctx.clone(),
+        move |name: Opt<String>, value: Opt<String>| {
+            let name = name.0.unwrap_or_default().trim().to_ascii_lowercase();
+            if !is_legal_header_name(&name) || is_restricted_middleware_header(&name) {
+                set_stats.record_failure(&format!(
+                    "ctx.setHeader refused the header name '{}'",
+                    name
+                ));
+                return;
+            }
+            let value = value.0.unwrap_or_default();
+            if !is_legal_header_value(&value) {
+                set_stats.record_failure(&format!(
+                    "ctx.setHeader refused the value for '{name}'"
+                ));
+                return;
+            }
+            let mut mutations = set_slot.borrow_mut();
+            mutations.delete.retain(|deleted| deleted != &name);
+            mutations.set.insert(name, value);
+        },
+    )
+    .map_err(|error| describe_js_error(ctx, error))?;
+    ctx_object
+        .set("setHeader", set)
+        .map_err(|error| describe_js_error(ctx, error))?;
+
+    let delete_slot = slot.clone();
+    let delete_stats = config.stats.clone();
+    let delete = Function::new(ctx.clone(), move |name: Opt<String>| {
+        let name = name.0.unwrap_or_default().trim().to_ascii_lowercase();
+        if !is_legal_header_name(&name) || is_restricted_middleware_header(&name) {
+            delete_stats.record_failure(&format!(
+                "ctx.deleteHeader refused the header name '{}'",
+                name
+            ));
+            return;
+        }
+        let mut mutations = delete_slot.borrow_mut();
+        mutations.set.remove(&name);
+        if !mutations.delete.contains(&name) {
+            mutations.delete.push(name);
+        }
+    })
+    .map_err(|error| describe_js_error(ctx, error))?;
+    ctx_object
+        .set("deleteHeader", delete)
+        .map_err(|error| describe_js_error(ctx, error))?;
+    Ok(())
+}
+
+/// Call one request-shaped hook inside an already-prepared context.
+fn call_hook_in_context<'js>(
+    ctx: &Ctx<'js>,
+    namespace: &Object<'js>,
+    config: &WorkerConfig,
+    hook: Hook,
     input_json: &str,
     ctx_json: &str,
-    limit: Duration,
+    deadline: &HookDeadline,
 ) -> Result<JsHookOutput, String> {
-    let runtime = prepare_runtime(root)?;
-    let deadline = HookDeadline::install(&runtime);
-    deadline.arm(LOAD_LIMIT);
-    let context =
-        Context::full(&runtime).map_err(|error| format!("Failed to create JS context: {error}"))?;
+    let function = hook_function(namespace, hook.name())?;
+    let input: Value = ctx
+        .json_parse(input_json)
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let ctx_value: Value = ctx
+        .json_parse(ctx_json)
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let ctx_object = ctx_value
+        .into_object()
+        .ok_or_else(|| "Middleware ctx is not a JSON object".to_string())?;
 
-    context.with(|ctx| -> Result<JsHookOutput, String> {
-        install_console(&ctx, label);
-        let module = load_module(&ctx, entry)?;
-        if deadline.expired() {
-            return Err(format!(
-                "Middleware module load exceeded {} ms",
-                LOAD_LIMIT.as_millis()
-            ));
-        }
-        // The module is loaded; the hook gets its own deadline.
-        deadline.arm(limit);
+    let reject_slot: Rc<RefCell<Option<Reject>>> = Rc::new(RefCell::new(None));
+    let slots = reject_slot.clone();
+    let reject = Function::new(
+        ctx.clone(),
+        move |status: Opt<u16>, message: Opt<String>| {
+            let status = status
+                .0
+                .filter(|status| (400..=599).contains(status))
+                .unwrap_or(403);
+            let message = message
+                .0
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or_else(|| "turned away by a gateway middleware".to_string());
+            let mut slot = slots.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Reject { status, message });
+            }
+        },
+    )
+    .map_err(|error| describe_js_error(ctx, error))?;
+    ctx_object
+        .set("reject", reject)
+        .map_err(|error| describe_js_error(ctx, error))?;
 
-        let namespace = module
-            .namespace()
-            .map_err(|error| describe_js_error(&ctx, error))?;
-        let function = hook_function(&namespace, hook_name)?;
-        let input: Value = ctx
-            .json_parse(input_json)
-            .map_err(|error| describe_js_error(&ctx, error))?;
+    let headers: Rc<RefCell<HeaderMutations>> = Rc::new(RefCell::new(HeaderMutations::default()));
+    // Header edits are only meaningful on the two hooks the gateway applies
+    // them for; other hooks leave the object without the helpers.
+    if matches!(hook, Hook::OnRequest | Hook::OnProvider) {
+        install_header_functions(ctx, &ctx_object, &headers, config)?;
+    }
 
-        let reject_slot: Rc<RefCell<Option<Reject>>> = Rc::new(RefCell::new(None));
-        let ctx_object: Object = if hook_name == Hook::OnUsage.name() {
-            let options_value: Value = ctx
-                .json_parse(options.to_string())
-                .map_err(|error| describe_js_error(&ctx, error))?;
-            let result: Value = function
-                .call((input, options_value))
-                .map_err(|error| describe_js_error(&ctx, error))?;
-            return finish_hook_result(&ctx, &deadline, result, None, None);
-        } else {
-            let value: Value = ctx
-                .json_parse(ctx_json)
-                .map_err(|error| describe_js_error(&ctx, error))?;
-            value
-                .into_object()
-                .ok_or_else(|| "Middleware ctx is not a JSON object".to_string())?
+    let result: Value = function
+        .call((input, ctx_object.clone()))
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let reject = reject_slot.borrow().clone();
+    let state = read_ctx_state(ctx, &ctx_object);
+    let headers = headers.borrow().clone();
+    finish_hook_result(ctx, deadline, result, reject, state, headers)
+}
+
+/// Keep one request-path runtime alive for one middleware.
+///
+/// The module is compiled once and reused for every job, so top-level module
+/// state survives across requests. A hook that times out can leave QuickJS
+/// mid-exception, so the worker rebuilds the runtime and keeps serving.
+fn run_hook_worker(config: Arc<WorkerConfig>, mut jobs: mpsc::Receiver<HookJob>) {
+    loop {
+        let runtime = match prepare_runtime(&config.root, config.sources.clone(), None) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log::warn!("middleware '{}' worker cannot start: {error}", config.name);
+                config.stats.record_failure(&error);
+                return;
+            }
+        };
+        let deadline = HookDeadline::install(&runtime);
+        deadline.arm(LOAD_LIMIT);
+        let context = match Context::full(&runtime) {
+            Ok(context) => context,
+            Err(error) => {
+                let message = format!("Failed to create JS context: {error}");
+                log::warn!("middleware '{}' worker cannot start: {message}", config.name);
+                config.stats.record_failure(&message);
+                return;
+            }
         };
 
-        let slot = reject_slot.clone();
-        let reject = Function::new(
-            ctx.clone(),
-            move |status: Opt<u16>, message: Opt<String>| {
-                let status = status
-                    .0
-                    .filter(|status| (400..=599).contains(status))
-                    .unwrap_or(403);
-                let message = message
-                    .0
-                    .filter(|message| !message.trim().is_empty())
-                    .unwrap_or_else(|| "turned away by a gateway middleware".to_string());
-                let mut slot = slot.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(Reject { status, message });
-                }
-            },
-        )
-        .map_err(|error| describe_js_error(&ctx, error))?;
-        ctx_object
-            .set("reject", reject)
-            .map_err(|error| describe_js_error(&ctx, error))?;
+        let mut restart = false;
+        let outcome = context.with(|ctx| -> Result<(), String> {
+            let console_budget = install_console(
+                &ctx,
+                &config.name,
+                config.log_sink.as_ref(),
+                &config.console_throttle,
+            );
+            let loaded = load_module(&ctx, &config.entry, &config.sources)?;
+            if deadline.expired() {
+                return Err(format!(
+                    "Middleware module load exceeded {} ms",
+                    LOAD_LIMIT.as_millis()
+                ));
+            }
+            let namespace = loaded
+                .namespace()
+                .map_err(|error| describe_js_error(&ctx, error))?;
 
-        let result: Value = function
-            .call((input, ctx_object.clone()))
-            .map_err(|error| describe_js_error(&ctx, error))?;
-        let reject = reject_slot.borrow().clone();
-        let state = read_ctx_state(&ctx, &ctx_object);
-        finish_hook_result(&ctx, &deadline, result, reject, state)
-    })
+            loop {
+                let Some(job) = jobs.blocking_recv() else {
+                    return Ok(());
+                };
+                reset_console_budget(&console_budget);
+                deadline.arm(job.limit);
+                let started = Instant::now();
+                let result = call_hook_in_context(
+                    &ctx,
+                    &namespace,
+                    &config,
+                    job.hook,
+                    &job.input,
+                    &job.ctx,
+                    &deadline,
+                );
+                let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                config.stats.record_call(micros);
+                if let Err(error) = &result {
+                    config.stats.record_failure(error);
+                }
+                let expired = deadline.expired();
+                let _ = job.respond.send(result);
+                if expired {
+                    restart = true;
+                    return Ok(());
+                }
+            }
+        });
+
+        match outcome {
+            Ok(()) if restart => continue,
+            Ok(()) => return,
+            Err(error) => {
+                log::warn!("middleware '{}' worker stopped: {error}", config.name);
+                config.stats.record_failure(&error);
+                return;
+            }
+        }
+    }
+}
+
+/// Run every `onUsage` row of one middleware on its own persistent runtime.
+///
+/// This is where sliding-window counters and cumulative totals live, so the
+/// runtime (and the module's top-level state) is created once and only rebuilt
+/// when a timeout leaves it unusable.
+fn run_usage_worker(config: Arc<WorkerConfig>, mut rows: mpsc::Receiver<String>) {
+    loop {
+        let runtime = match prepare_runtime(&config.root, config.sources.clone(), None) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log::warn!("onUsage worker for '{}' cannot start: {error}", config.name);
+                config.stats.record_failure(&error);
+                return;
+            }
+        };
+        let deadline = HookDeadline::install(&runtime);
+        deadline.arm(LOAD_LIMIT);
+        let context = match Context::full(&runtime) {
+            Ok(context) => context,
+            Err(error) => {
+                let message = format!("Failed to create JS context: {error}");
+                config.stats.record_failure(&message);
+                return;
+            }
+        };
+
+        let mut restart = false;
+        let outcome = context.with(|ctx| -> Result<(), String> {
+            let console_budget = install_console(
+                &ctx,
+                &config.name,
+                config.log_sink.as_ref(),
+                &config.console_throttle,
+            );
+            let loaded = load_module(&ctx, &config.entry, &config.sources)?;
+            if deadline.expired() {
+                return Err(format!(
+                    "Middleware module load exceeded {} ms",
+                    LOAD_LIMIT.as_millis()
+                ));
+            }
+            let namespace = loaded
+                .namespace()
+                .map_err(|error| describe_js_error(&ctx, error))?;
+            let function = hook_function(&namespace, Hook::OnUsage.name())?;
+            let options = config.options.to_string();
+
+            loop {
+                let Some(row) = rows.blocking_recv() else {
+                    return Ok(());
+                };
+                reset_console_budget(&console_budget);
+                deadline.arm(USAGE_LIMIT);
+                let started = Instant::now();
+                let result = call_usage_hook(&ctx, &function, &options, &row);
+                let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                config.stats.record_call(micros);
+                match &result {
+                    Ok(()) => config.stats.record_usage_row(),
+                    Err(error) => config.stats.record_failure(error),
+                }
+                let expired = deadline.expired();
+                if expired {
+                    restart = true;
+                    return Ok(());
+                }
+            }
+        });
+
+        match outcome {
+            Ok(()) if restart => continue,
+            Ok(()) => return,
+            Err(error) => {
+                config.stats.record_failure(&error);
+                return;
+            }
+        }
+    }
+}
+
+fn call_usage_hook<'js>(
+    ctx: &Ctx<'js>,
+    function: &Function<'js>,
+    options_json: &str,
+    row_json: &str,
+) -> Result<(), String> {
+    let input: Value = ctx
+        .json_parse(row_json)
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let options: Value = ctx
+        .json_parse(options_json)
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let result: Value = function
+        .call((input, options))
+        .map_err(|error| describe_js_error(ctx, error))?;
+    if result.is_promise() {
+        result
+            .into_promise()
+            .ok_or_else(|| "Middleware returned an unreadable promise".to_string())?
+            .finish::<()>()
+            .map_err(|error| describe_js_error(ctx, error))?;
+    }
+    Ok(())
 }
 
 fn read_ctx_state<'js>(ctx: &Ctx<'js>, ctx_object: &Object<'js>) -> Option<JsonValue> {
@@ -1695,6 +2471,7 @@ fn finish_hook_result<'js>(
     result: Value<'js>,
     reject: Option<Reject>,
     state: Option<JsonValue>,
+    headers: HeaderMutations,
 ) -> Result<JsHookOutput, String> {
     let result = if result.is_promise() {
         result
@@ -1732,6 +2509,7 @@ fn finish_hook_result<'js>(
         value,
         reject,
         state,
+        headers,
     })
 }
 
@@ -1809,10 +2587,13 @@ impl EventSession {
                     return EventOutcome::Drop;
                 }
                 Ok(Some(next)) => {
-                    self.state
-                        .record_rewrite_label(MiddlewareRewriteStage::Response, &worker.label);
-                    value = next;
-                    changed = true;
+                    // Returning the frame object unchanged is not a rewrite.
+                    if next != value {
+                        self.state
+                            .record_rewrite_label(MiddlewareRewriteStage::Response, &worker.label);
+                        value = next;
+                        changed = true;
+                    }
                 }
                 Err(_) => {}
             }
@@ -1839,7 +2620,7 @@ fn run_event_session(
     mut jobs: mpsc::Receiver<EventJob>,
 ) {
     loop {
-        let runtime = match prepare_runtime(&module.root) {
+        let runtime = match prepare_runtime(&module.root, module.sources.clone(), None) {
             Ok(runtime) => runtime,
             Err(error) => {
                 fail_event_jobs(&mut jobs, &module, error);
@@ -1862,7 +2643,13 @@ fn run_event_session(
 
         let mut restart = false;
         let setup = context.with(|ctx| -> Result<(), String> {
-            let loaded = load_module(&ctx, &module.entry)?;
+            let console_budget = install_console(
+                &ctx,
+                &module.name,
+                module.log_sink.as_ref(),
+                &module.console_throttle,
+            );
+            let loaded = load_module(&ctx, &module.entry, &module.sources)?;
             if deadline.expired() {
                 return Err(format!(
                     "Middleware module load exceeded {} ms",
@@ -1877,6 +2664,7 @@ fn run_event_session(
                 let Some(job) = jobs.blocking_recv() else {
                     return Ok(());
                 };
+                reset_console_budget(&console_budget);
                 deadline.arm(EVENT_LIMIT);
                 match call_event_frame(&ctx, &function, &module, &info_json, &state, job.data) {
                     Ok(outcome) => {
@@ -2048,6 +2836,45 @@ mod tests {
             path: "/v1/messages".to_string(),
             agent: "claude".to_string(),
             caller: None,
+            source_protocol: String::new(),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    fn test_module(entry: PathBuf) -> LoadedMiddleware {
+        let root = entry
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stats = Arc::new(MiddlewareStats::default());
+        let sources = ModuleSources::default();
+        let console_throttle = Arc::new(ConsoleThrottle::new());
+        let worker_config = Arc::new(WorkerConfig {
+            name: "p".to_string(),
+            entry: entry.clone(),
+            root: root.clone(),
+            options: json!({}),
+            stats: stats.clone(),
+            sources: sources.clone(),
+            console_throttle: console_throttle.clone(),
+            log_sink: None,
+        });
+        LoadedMiddleware {
+            plugin_id: "p".to_string(),
+            spec: "p".to_string(),
+            name: "p".to_string(),
+            entry,
+            root,
+            options: json!({}),
+            hooks: HookSet::default(),
+            stats,
+            sources,
+            watched_files: Vec::new(),
+            hook_pool: HookPool::new(),
+            usage_tx: None,
+            console_throttle,
+            log_sink: None,
+            worker_config,
         }
     }
 
@@ -2463,6 +3290,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_budget_resets_for_each_request() {
+        let root = tempfile::tempdir().unwrap();
+        // 25 lines per call; the per-call cap stops at 20, but the shared
+        // worker runtime must give the next call a fresh budget.
+        let source = r#"
+            export function onRequest(body) {
+                for (let index = 0; index < 25; index += 1) console.log("line", index)
+                return body
+            }
+        "#;
+        let entry = write_plugin(root.path(), "console-budget", source);
+        std::fs::create_dir_all(root.path().join("data")).unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        install_record(&db, &entry, json!({}));
+        let paths = PluginPaths::new(root.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let logged = Arc::new(AtomicUsize::new(0));
+        let counter = logged.clone();
+        let sink: MiddlewareLogSink =
+            Arc::new(move |_source, _level, _message| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+        let runtime = MiddlewareRuntime::new_shared(db, paths, Some(sink));
+        runtime.reload().await;
+        for _ in 0..3 {
+            runtime
+                .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+                .await;
+        }
+        // Three calls of at most 20 lines each, under the 60-per-minute cap.
+        assert_eq!(logged.load(Ordering::Relaxed), 60);
+    }
+
+    #[tokio::test]
     async fn an_event_session_reuses_the_runtime_and_state_per_frame() {
         let root = tempfile::tempdir().unwrap();
         let source = r#"
@@ -2520,6 +3381,55 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "onUsage never ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `reload()` must not keep the replaced middleware alive: its worker
+    /// threads own only channel-free `WorkerConfig`s, so dropping the old
+    /// snapshot closes both receivers and the threads (plus their QuickJS
+    /// runtimes) exit instead of leaking on every reload.
+    #[tokio::test]
+    async fn reload_drops_old_workers_without_leaking() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onRequest(body) { body.model = "rewritten"; return body }
+            export function onUsage() {}
+        "#;
+        let entry = write_plugin(root.path(), "workers", source);
+        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        runtime.reload().await;
+
+        let old_module = runtime
+            .current_raw()
+            .modules
+            .first()
+            .cloned()
+            .expect("the middleware should be loaded");
+        let module_weak = Arc::downgrade(&old_module);
+        let config_weak = Arc::downgrade(&old_module.worker_config);
+
+        // Start both persistent worker kinds before the swap.
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        assert!(matches!(outcome, RequestOutcome::Continue(_)));
+        assert!(runtime.enqueue_on_usage(json!({ "model": "m" })));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while old_module.stats.usage_rows() == 0 {
+            assert!(Instant::now() < deadline, "the onUsage worker never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        runtime.reload().await;
+        drop(old_module);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while module_weak.upgrade().is_some() || config_weak.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "reload leaked the replaced middleware or one of its worker threads"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -2605,16 +3515,7 @@ mod tests {
 
     #[test]
     fn stream_field_protection_keeps_the_original() {
-        let module = LoadedMiddleware {
-            plugin_id: "p".to_string(),
-            spec: "p".to_string(),
-            name: "p".to_string(),
-            entry: PathBuf::from("/tmp/p.js"),
-            root: PathBuf::from("/tmp"),
-            options: json!({}),
-            hooks: HookSet::default(),
-            stats: Arc::new(MiddlewareStats::default()),
-        };
+        let module = test_module(PathBuf::from("/tmp/p.js"));
         let mut next = json!({ "stream": false, "model": "x" });
         protect_stream_field(&module, &Some(json!(true)), &mut next);
         assert_eq!(next["stream"], true);
@@ -2763,5 +3664,325 @@ mod tests {
 
         let second = load_or_create_ref_key(&paths).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn restricted_headers_are_named_explicitly() {
+        for name in [
+            "Authorization",
+            "proxy-authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "Cookie",
+            "Set-Cookie",
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "upgrade",
+            "te",
+            "trailer",
+            "proxy-connection",
+            "x-session-token",
+            "x-client-secret",
+            "apikey",
+            "x-password",
+            "credential",
+            "x-auth",
+        ] {
+            assert!(is_restricted_middleware_header(name), "{name}");
+        }
+        for name in [
+            "anthropic-beta",
+            "anthropic-version",
+            "x-title",
+            "http-referer",
+            "user-agent",
+            "accept",
+            "content-type",
+            "x-stainless-os",
+            "x-stainless-lang",
+        ] {
+            assert!(!is_restricted_middleware_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn inbound_headers_are_sanitized_before_reaching_javascript() {
+        let sanitized = sanitize_inbound_headers(&[
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("X-Title".to_string(), "my-app".to_string()),
+            ("x-stainless-os".to_string(), "Windows".to_string()),
+            ("anthropic-beta".to_string(), "tools-2024".to_string()),
+            ("x-session-token".to_string(), "abc".to_string()),
+            ("bad\nname".to_string(), "v".to_string()),
+            ("content-length".to_string(), "42".to_string()),
+            (String::new(), "v".to_string()),
+        ]);
+        assert!(!sanitized.contains_key("authorization"));
+        assert!(!sanitized.contains_key("x-session-token"));
+        assert!(!sanitized.contains_key("bad\nname"));
+        assert!(!sanitized.contains_key("content-length"));
+        assert_eq!(sanitized.get("x-title").map(String::as_str), Some("my-app"));
+        assert_eq!(
+            sanitized.get("x-stainless-os").map(String::as_str),
+            Some("Windows")
+        );
+        assert_eq!(
+            sanitized.get("anthropic-beta").map(String::as_str),
+            Some("tools-2024")
+        );
+        assert_eq!(sanitized.len(), 3);
+    }
+
+    #[test]
+    fn header_mutations_merge_and_apply() {
+        let mut mutations = HeaderMutations::default();
+        mutations
+            .set
+            .insert("x-extra".to_string(), "1".to_string());
+        mutations.delete.push("x-old".to_string());
+
+        let mut other = HeaderMutations::default();
+        other.delete.push("x-extra".to_string());
+        other
+            .set
+            .insert("x-old".to_string(), "back".to_string());
+        mutations.merge(other);
+        assert!(mutations.set.get("x-extra").is_none());
+        assert_eq!(mutations.delete, vec!["x-extra".to_string()]);
+        assert_eq!(mutations.set.get("x-old").map(String::as_str), Some("back"));
+        assert!(!mutations.delete.contains(&"x-old".to_string()));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-extra", reqwest::header::HeaderValue::from_static("old"));
+        headers.insert("x-old", reqwest::header::HeaderValue::from_static("old"));
+        mutations.apply_to(&mut headers);
+        assert!(headers.get("x-extra").is_none());
+        assert_eq!(headers.get("x-old").unwrap(), "back");
+    }
+
+    #[tokio::test]
+    async fn ctx_headers_are_read_only_and_legal_header_edits_apply() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onRequest(body, ctx) {
+                body.title = ctx.headers["x-title"] || "missing"
+                body.auth = ctx.headers["authorization"] ? "leaked" : "hidden"
+                ctx.setHeader("X-Extra", "1")
+                ctx.deleteHeader("x-title")
+                ctx.setHeader("authorization", "nope")
+                return body
+            }
+        "#;
+        let entry = write_plugin(root.path(), "headers", source);
+        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        runtime.reload().await;
+
+        let mut info = info();
+        info.headers = BTreeMap::from([
+            ("x-title".to_string(), "my-app".to_string()),
+            ("content-type".to_string(), "application/json".to_string()),
+        ]);
+        let state = MiddlewareState::new();
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info, &state)
+            .await;
+        match outcome {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["title"], "my-app");
+                assert_eq!(value["auth"], "hidden");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let mutations = state.request_header_mutations();
+        assert_eq!(mutations.set.get("x-extra").map(String::as_str), Some("1"));
+        assert_eq!(mutations.delete, vec!["x-title".to_string()]);
+        // Only the restricted write counts as a failure.
+        assert_eq!(runtime.states()[0].failures, 1);
+    }
+
+    #[tokio::test]
+    async fn an_event_session_accepts_console_and_read_only_frames() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onEvent(data) {
+                console.log("frame", data.a)
+                if (data.touch) data.touched = true
+                return data
+            }
+        "#;
+        let entry = write_plugin(root.path(), "console-events", source);
+        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        runtime.reload().await;
+
+        let state = MiddlewareState::new();
+        let session = runtime
+            .open_event_session(&info(), &state)
+            .await
+            .expect("event session");
+        // A read-only frame is not a rewrite, and `console.log` must not fail.
+        assert_eq!(
+            session.run_frame("message", br#"{"a":1}"#).await,
+            EventOutcome::Keep
+        );
+        assert!(state.response_rewrites().is_empty());
+        assert_eq!(runtime.states()[0].failures, 0);
+
+        assert!(matches!(
+            session.run_frame("message", br#"{"touch":true}"#).await,
+            EventOutcome::Replace(_)
+        ));
+        assert_eq!(state.response_rewrites(), vec!["Demo".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn on_provider_cannot_change_the_stream_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onProvider(body, ctx) {
+                body.stream = false
+                body.vendor = "v"
+                ctx.setHeader("x-trace", "abc")
+                ctx.deleteHeader("user-agent")
+                return body
+            }
+        "#;
+        let entry = write_plugin(root.path(), "provider-stream", source);
+        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        runtime.reload().await;
+
+        let state = MiddlewareState::new();
+        let (body, mutations) = runtime
+            .run_on_provider_with_headers(
+                br#"{"model":"m","stream":true}"#,
+                &info(),
+                &ProviderTarget::default(),
+                &state,
+            )
+            .await;
+        let value: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["vendor"], "v");
+        assert_eq!(mutations.set.get("x-trace").map(String::as_str), Some("abc"));
+        assert_eq!(mutations.delete, vec!["user-agent".to_string()]);
+        assert_eq!(runtime.states()[0].failures, 1);
+        assert_eq!(state.provider_rewrites(), vec!["Demo".to_string()]);
+    }
+
+    #[test]
+    fn clear_accounts_drops_a_previous_plugins_account() {
+        let state = MiddlewareState::new();
+        state.set_account("plugin-a", json!({ "ref": "abc" }));
+        assert!(state.account_json("plugin-a").is_some());
+        state.clear_accounts();
+        assert!(state.account_json("plugin-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_counters_of_a_surviving_plugin() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"export function onRequest(body) { body.touched = true; return body }"#;
+        let entry = write_plugin(root.path(), "counted", source);
+        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        runtime.reload().await;
+        runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        assert_eq!(runtime.states()[0].calls, 1);
+
+        runtime.reload().await;
+        assert_eq!(runtime.states()[0].calls, 1);
+        runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        assert_eq!(runtime.states()[0].calls, 2);
+    }
+
+    #[tokio::test]
+    async fn on_usage_keeps_module_top_level_state_across_rows() {
+        let root = tempfile::tempdir().unwrap();
+        // A fresh runtime per row would never reach the third call, so a
+        // failure here proves the worker reused one runtime.
+        let source = r#"
+            let rows = 0
+            export function onUsage(row) {
+                rows += 1
+                if (rows >= 3) throw new Error("third row")
+            }
+        "#;
+        let entry = write_plugin(root.path(), "usage-state", source);
+        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        runtime.reload().await;
+        for index in 0..3 {
+            assert!(runtime.enqueue_on_usage(json!({ "index": index })));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let states = runtime.states();
+            if states[0].calls == 3 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "onUsage never ran three times");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let states = runtime.states();
+        assert_eq!(states[0].usage_rows, 2);
+        assert_eq!(states[0].failures, 1);
+        assert!(states[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("third row")));
+    }
+
+    #[tokio::test]
+    async fn a_changed_source_file_hot_reloads_the_middleware() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"export function onRequest(body) { body.version = "one"; return body }"#;
+        let entry = write_plugin(root.path(), "hot", source);
+        std::fs::create_dir_all(root.path().join("data")).unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        install_record(&db, &entry, json!({}));
+        let paths = PluginPaths::new(root.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let runtime = MiddlewareRuntime::new_shared(db, paths, None);
+        runtime.reload().await;
+
+        let first = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        match first {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["version"], "one");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // A different size and mtime, then wait out the one-second sweep.
+        std::fs::write(
+            &entry,
+            r#"export function onRequest(body) { body.version = "two"; return body } // changed"#,
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let outcome = runtime
+                .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+                .await;
+            if let RequestOutcome::Continue(body) = &outcome {
+                let value: JsonValue = serde_json::from_slice(body).unwrap();
+                if value["version"] == "two" {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "hot reload never picked up the edit");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

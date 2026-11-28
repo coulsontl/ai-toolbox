@@ -855,6 +855,7 @@ const PluginsPage: React.FC = () => {
                 onCheckUpdates={handleCheckUpdates}
                 onSettingsSaved={setPluginSettings}
                 onBunStatusChange={setBunStatus}
+                onPluginsReordered={setInstalledPlugins}
               />
             </div>
           ) : null}

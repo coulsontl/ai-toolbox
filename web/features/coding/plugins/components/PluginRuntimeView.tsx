@@ -2,6 +2,8 @@ import React from 'react';
 import { App, Input, Select, Switch, Tooltip } from 'antd';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   Copy,
   Cpu,
   Download,
@@ -25,6 +27,7 @@ import {
   getPluginRuntimeLogs,
   getPluginSettings,
   probePluginBunPath,
+  reorderPlugins,
   restartPluginHost,
   savePluginSettings,
   type BunHostStatus,
@@ -49,6 +52,7 @@ import PluginPanelSlot from './PluginPanelSlot';
 import styles from './PluginRuntimeView.module.less';
 
 type LogFilter = 'all' | 'info' | 'warn' | 'error';
+type ReorderDirection = 'up' | 'down';
 
 interface PluginRuntimeViewProps {
   active: boolean;
@@ -65,6 +69,8 @@ interface PluginRuntimeViewProps {
   onCheckUpdates: () => Promise<PluginUpdateSummary>;
   onSettingsSaved: (settings: PluginSettings) => void;
   onBunStatusChange: (status: BunRuntimeStatus) => void;
+  /** Receives the reordered records so the page's installed list stays in step. */
+  onPluginsReordered?: (plugins: InstalledPluginRecord[]) => void;
 }
 
 const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
@@ -97,6 +103,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   onCheckUpdates,
   onSettingsSaved,
   onBunStatusChange,
+  onPluginsReordered,
 }) => {
   const { t, i18n } = useTranslation();
   const { message, modal } = App.useApp();
@@ -119,8 +126,11 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const [saving, setSaving] = React.useState(false);
   const [hostBusy, setHostBusy] = React.useState(false);
   const [logsBusy, setLogsBusy] = React.useState(false);
+  const [reorderBusy, setReorderBusy] = React.useState(false);
   const [logFilter, setLogFilter] = React.useState<LogFilter>('all');
   const settingsDirtyRef = React.useRef(false);
+  // Read by the polling tick, which must not race an in-flight reorder.
+  const reorderBusyRef = React.useRef(false);
 
   const loadAll = React.useCallback(async (): Promise<boolean> => {
     setLoading(true);
@@ -226,12 +236,15 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     }
     let disposed = false;
     const tick = async () => {
-      if (document.visibilityState === 'hidden') return;
-      const [hostResult, bunResult, logsResult] = await Promise.allSettled([
-        getPluginHostStatus(),
-        getPluginBunStatus(),
-        getPluginRuntimeLogs(300),
-      ]);
+      if (document.visibilityState === 'hidden' || reorderBusyRef.current) return;
+      const [hostResult, bunResult, logsResult, middlewareResult, hooksResult] =
+        await Promise.allSettled([
+          getPluginHostStatus(),
+          getPluginBunStatus(),
+          getPluginRuntimeLogs(300),
+          getPluginMiddlewareStates(),
+          getPluginGatewayHookStates(),
+        ]);
       if (disposed) return;
       if (hostResult.status === 'fulfilled') setHostStatus(hostResult.value);
       if (bunResult.status === 'fulfilled') {
@@ -239,6 +252,14 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         onBunStatusChange(bunResult.value);
       }
       if (logsResult.status === 'fulfilled') setLogs(redactLogEntries(logsResult.value));
+      // Middleware counters, console logs and hook stats move while the page
+      // is open; a failed poll keeps the last good snapshot.
+      if (middlewareResult.status === 'fulfilled') {
+        setMiddlewareStates(middlewareResult.value);
+      }
+      if (hooksResult.status === 'fulfilled') {
+        setGatewayHookStates(hooksResult.value);
+      }
     };
     const timer = window.setInterval(() => void tick(), 5000);
     return () => {
@@ -424,6 +445,62 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     }
   };
 
+  // Reordering one middleware above or below its neighbour swaps the two
+  // plugins inside the full installed order: the host persists a single global
+  // order, and these tables only show their own slice of it.
+  const handleReorder = async (
+    orderedPluginIds: string[],
+    index: number,
+    direction: ReorderDirection,
+  ) => {
+    if (reorderBusyRef.current) return;
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= orderedPluginIds.length) return;
+    const currentId = orderedPluginIds[index];
+    const targetId = orderedPluginIds[targetIndex];
+    if (!currentId || !targetId || currentId === targetId) return;
+
+    const order = installedPlugins?.length
+      ? installedPlugins.map((plugin) => plugin.id)
+      : [...orderedPluginIds];
+    // A table can briefly name a plugin the installed list has not loaded yet.
+    for (const pluginId of orderedPluginIds) {
+      if (!order.includes(pluginId)) order.push(pluginId);
+    }
+    const currentPosition = order.indexOf(currentId);
+    const targetPosition = order.indexOf(targetId);
+    if (currentPosition < 0 || targetPosition < 0) return;
+    order[currentPosition] = targetId;
+    order[targetPosition] = currentId;
+
+    reorderBusyRef.current = true;
+    setReorderBusy(true);
+    try {
+      const updated = await reorderPlugins(order);
+      onPluginsReordered?.(updated);
+      // Counters and the visible order come from the host, so re-read them
+      // rather than guessing where the two rows landed.
+      const [middlewareResult, hooksResult] = await Promise.allSettled([
+        getPluginMiddlewareStates(),
+        getPluginGatewayHookStates(),
+      ]);
+      if (middlewareResult.status === 'fulfilled') {
+        setMiddlewareStates(middlewareResult.value);
+      }
+      if (hooksResult.status === 'fulfilled') {
+        setGatewayHookStates(hooksResult.value);
+      }
+      message.success(t('plugins.runtime.reorderSuccess'));
+    } catch (reorderError) {
+      message.error(
+        t('plugins.runtime.reorderFailed', { error: formatPluginError(reorderError) }),
+      );
+    } finally {
+      reorderBusyRef.current = false;
+      setReorderBusy(false);
+    }
+  };
+
   const handleClearLogs = () => {
     modal.confirm({
       title: t('plugins.runtime.logsClearConfirmTitle'),
@@ -524,6 +601,52 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     }
     return value >= 10 ? value.toFixed(0) : value.toFixed(1);
   };
+
+  const middlewarePluginOrder = React.useMemo(
+    () => middlewareStates.map((state) => state.pluginId),
+    [middlewareStates],
+  );
+  const hookPluginOrder = React.useMemo(
+    () => gatewayHookStates.map((state) => state.pluginId),
+    [gatewayHookStates],
+  );
+
+  /**
+   * One compact order cell shared by both runtime tables: `#n` plus the two
+   * arrows. Arrows only appear when the table has more than one row, and the
+   * first/last row disables the arrow that would leave the table.
+   */
+  const renderOrderCell = (orderedPluginIds: string[], index: number) => (
+    <td className={styles.orderCell}>
+      <div className={styles.orderInner}>
+        <span className={styles.orderIndex}>#{index + 1}</span>
+        {orderedPluginIds.length > 1 ? (
+          <span className={styles.orderActions}>
+            <button
+              type="button"
+              className={styles.orderButton}
+              title={t('plugins.runtime.moveUp')}
+              aria-label={t('plugins.runtime.moveUp')}
+              disabled={reorderBusy || index === 0}
+              onClick={() => void handleReorder(orderedPluginIds, index, 'up')}
+            >
+              <ArrowUp size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className={styles.orderButton}
+              title={t('plugins.runtime.moveDown')}
+              aria-label={t('plugins.runtime.moveDown')}
+              disabled={reorderBusy || index === orderedPluginIds.length - 1}
+              onClick={() => void handleReorder(orderedPluginIds, index, 'down')}
+            >
+              <ArrowDown size={13} aria-hidden="true" />
+            </button>
+          </span>
+        ) : null}
+      </div>
+    </td>
+  );
 
   if (loading && !bunStatus && !hostStatus) {
     return (
@@ -847,6 +970,9 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           <span className={styles.sectionHint}>
             {t('plugins.runtime.middlewareCount', { count: middlewareStates.length })}
           </span>
+          <span className={styles.sectionHint}>
+            {t('plugins.runtime.middlewareOrderHint')}
+          </span>
         </div>
 
         {middlewareStates.length === 0 ? (
@@ -858,6 +984,9 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
             <table className={styles.statsTable}>
               <thead>
                 <tr>
+                  <th className={styles.orderHeader}>
+                    {t('plugins.runtime.columns.order')}
+                  </th>
                   <th>{t('plugins.runtime.columns.name')}</th>
                   <th>{t('plugins.runtime.columns.hooks')}</th>
                   <th className={styles.numeric}>{t('plugins.runtime.columns.calls')}</th>
@@ -868,10 +997,11 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {middlewareStates.map((state) => {
+                {middlewareStates.map((state, index) => {
                   const lastError = state.lastError || state.loadError || '';
                   return (
                     <tr key={state.pluginId}>
+                      {renderOrderCell(middlewarePluginOrder, index)}
                       <td>
                         <div className={styles.identity}>
                           <span className={styles.identityName} title={state.name || state.spec}>
@@ -920,11 +1050,17 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
             <span className={styles.sectionHint}>
               {t('plugins.runtime.hooksCount', { count: gatewayHookStates.length })}
             </span>
+            <span className={styles.sectionHint}>
+              {t('plugins.runtime.gatewayHookOrderHint')}
+            </span>
           </div>
           <div className={styles.tableCard}>
             <table className={styles.statsTable}>
               <thead>
                 <tr>
+                  <th className={styles.orderHeader}>
+                    {t('plugins.runtime.columns.order')}
+                  </th>
                   <th>{t('plugins.runtime.hookColumns.name')}</th>
                   <th className={styles.numeric}>{t('plugins.runtime.hookColumns.calls')}</th>
                   <th className={styles.numeric}>{t('plugins.runtime.hookColumns.failures')}</th>
@@ -933,8 +1069,9 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {gatewayHookStates.map((state) => (
+                {gatewayHookStates.map((state, index) => (
                   <tr key={`${state.pluginId}:${state.pluginSpec}`}>
+                    {renderOrderCell(hookPluginOrder, index)}
                     <td>
                       <div className={styles.identity}>
                         <span

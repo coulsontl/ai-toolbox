@@ -16,7 +16,7 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 |---|---|---|---|---|
 | **Provider 渠道插件** | `provider` | 按需 Bun 单子进程（`1.4.2` + SHA-256 校验） | 仅在安装/使用 Provider 插件时按需下载并启动 | 接入第三方订阅/OAuth 渠道、多账号额度/签到、自动续期、模型发现与流式转发 |
 | **Gateway 中间件插件** | `middleware` | 进程内 `rquickjs`（QuickJS-NG 沙箱） | 零外部依赖，网关热路径按需执行 | 请求改写、参数覆盖、模型重定向、系统提示词注入、敏感词过滤、SSE 帧改写、`onAccount` 账号过滤、用量观测 |
-| **Gateway 异步钩子** | `middleware` | 按需 Bun 宿主内窄版异步钩子 | 首次请求或 `gatewayStates` 诊断时按需启动 | `onRequest` / `onResponse` 观测与请求改写、跨步骤诊断 |
+| **Gateway 异步钩子** | `middleware` | 按需 Bun 宿主内窄版异步钩子 | 首次请求或 `gatewayStates` 诊断时按需启动 | `onRequest` / `onResponse` 观测与请求改写、`onSignIn` 登录失效通知、跨步骤诊断 |
 | **自定义页面插件** | `page` | 按需本机静态微服务器（`127.0.0.1:0`）+ 沙箱 `<iframe>` | **纯页面插件不启动 Bun**；仅当插件含代码入口（`main`/`exports`）且页面声明 `service` 时按需拉起 Bun | 在「插件中心」左侧菜单注册自定义页面（数据看板、分享卡片、工具页、内嵌 Chat 等） |
 | **菜单动作 / 内嵌面板** | 随页面 / `panels` | 宿主菜单 + 页面 Bridge / 沙箱 `<iframe>` | 页面打开或宿主插槽渲染时 | 从渠道/Agent 菜单打开插件页；在渠道或设置页嵌入轻量面板 |
 | **插件工具（MCP）** | 随 Provider 入口 | 按需 Bun 宿主 + 网关 MCP 服务端 | 首次 `tools/list` / `tools/call` 时按需启动 | 把插件 `tool` 钩子暴露给任意 Agent |
@@ -300,22 +300,28 @@ export const events = ["content_block_delta", "message_delta"];
 
 export function onRequest(body, ctx) {
   // ctx.protocol: "anthropic" | "chat" | "responses" | "gemini"
+  // ctx.sourceProtocol: 入站来源协议；onProvider 的 ctx.protocol 是转换后的目标协议
   // ctx.agent: CLI 标识（如 "claude" / "codex" / "grok" / "gemini" 等）
   // ctx.caller: { agent, name, via }，来自 x-magpie-caller-* 或由路由合成
+  // ctx.headers: 只读入站请求头（键名小写，已剔除鉴权/凭据/传输控制头）
   // ctx.model / ctx.stream / ctx.path / ctx.options / ctx.state（同一次请求内跨 Hook 共享）
-  // 支持限流且自动脱敏的 console.log / console.warn / console.error
+  // 支持限流且自动脱敏的 console.log / console.warn / console.error / console.debug
   // 返回新对象替换 body，或调用 ctx.reject(400, "reason") 直接拒绝请求
+  // ctx.setHeader / ctx.deleteHeader 在这里是请求级头改写，作用于所有上游尝试
   return body;
 }
 
 export function onProvider(body, ctx) {
-  // 每次尝试发送给上游前触发（ctx.provider: { id, name, account, model }）
+  // 协议转换之后、每次尝试发送给上游前触发（ctx.provider: { id, name, account, model }）
+  // 这里的 ctx.setHeader / ctx.deleteHeader 只作用于当前 attempt
   return body;
 }
 
 export function onAccount(account, ctx) {
   // account: { ref, provider, name, kind, model }
+  // kind 是上游渠道/账号类型，不是调用方 CLI
   // ref 是每中间件隔离的 HMAC 匿名标识；只有返回 { skip: true } 才跳过该账号
+  // 全部候选都被跳过时请求失败或切下一个供应商，不会静默回退原账号
   if (account.kind === "codex" && account.model === "blocked-model") {
     return { skip: true };
   }
@@ -323,7 +329,8 @@ export function onAccount(account, ctx) {
 
 export function onEvent(event, ctx) {
   // SSE 流式帧处理（同一流内复用已编译模块与 ctx.state，不逐帧重编译）
-  // 返回新对象替换、返回 null 丢弃、返回 undefined 保持原样
+  // 返回新对象原地替换、返回 null 丢弃、返回 undefined 保持原样
+  // 替换保留原始帧结构，不会凭空插入 event: message；: keepalive 直接透传
   return event;
 }
 
@@ -334,26 +341,34 @@ export function onResponse(body, ctx) {
 
 export function onUsage(row, options) {
   // 异步用量观测回调（1024 容量队列，不阻塞主链路）
-  // row 包含 Magpie 标准字段：time, operation, agent, provider, providerAccount,
-  // model, requested, served, input, output, cacheRead, cacheWrite, reasoning,
-  // ms, ttftMs, status, errType, kind, rejected, tries, cost
+  // 常驻单 Runtime，保留模块顶层状态；row 包含 Magpie 标准字段：
+  // time, operation, agent, provider, providerAccount, model, requested, served,
+  // input, output, cacheRead, cacheWrite, reasoning, ms, ttftMs, status, errType,
+  // kind, rejected, tries, cost
 }
 ```
 
 ### 4.3 沙箱硬性约束
 
 - **资源上限**：单次调用 `32 MiB` 内存、`512 KiB` 调用栈；模块加载 `1000 ms`、`onRequest`/`onProvider`/`onAccount`/`onResponse`/`onUsage` 上限 `250 ms`、`onEvent` 上限 `50 ms`。
-- **禁止篡改 `stream`**：`onRequest` / `onProvider` 若新增或修改顶层 `stream` 字段，改动会被立刻回滚并计入错误统计。
+- **禁止篡改 `stream`**：`onRequest` / `onProvider` 若新增或修改顶层 `stream` 字段，改动会被立刻回滚并计入错误统计。`onProvider` 运行在协议转换之后，`stream` 同样受保护。
+- **受控请求头读取**：`ctx.headers` 是只读对象，键名统一小写；鉴权、凭据、Cookie 与传输控制头在进入 JS 前已剔除（包括 `authorization`、`x-api-key`、`x-goog-api-key`、`cookie`、`host`、`content-length`、`connection`，以及任何名字含 `token` / `secret` / `api-key` / `apikey` / `password` / `credential` / `auth` 的头）。
+- **受控请求头改写**：`ctx.setHeader(name, value)` / `ctx.deleteHeader(name)` 只在 `onRequest` 与 `onProvider` 提供。`onRequest` 的改写作用于该请求的所有上游尝试；`onProvider` 的改写只作用于当前 attempt。受限头名或非法值会被拒绝并记一次 failure，钩子继续执行（fail-open）。
+- **与 `chat.headers` 的区别**：Provider 插件的 `chat.headers` 由插件作者在自己的 `fetch` 中追加请求头，运行在 Bun 宿主；`ctx.setHeader` / `ctx.deleteHeader` 由网关侧 `magpie.middleware` 改写任意上游尝试的请求头，两者互不替代，也不能用来覆盖真实凭据头。
+- **协议字段**：`ctx.protocol` 始终与传入该钩子的 `body` 实际协议一致；`onProvider` 在协议转换后运行，所以它看到的就是目标协议。`ctx.sourceProtocol` 是入站来源协议。
 - **Fail-open**：除显式 `ctx.reject(400..599, message)` 外，超时、抛错或非法返回值均自动放行原请求。
 - **仅允许包内相对 import**：无 `node_modules` 解析与网络 IO，第三方工具库请提前打包进入口文件。
+- **日志**：沙箱提供限流的 `console.*`；每次调用最多 20 行、每行 2000 字符，写入前自动脱敏，「运行时与日志」面板每分钟最多 60 行。
 
 ### 4.4 `onAccount` 账号过滤
 
 `onAccount(account, ctx)` 在网关选出候选账号后、真正发送前执行：
 
-- `account` = `{ ref, provider, name, kind, model }`。`ref` 是 16 字节 hex 的 HMAC-SHA256 匿名标识，按「中间件 + provider + 账号 key」隔离，同一账号在不同中间件里得到不同 `ref`，不能反推账号 key。
-- 只有返回对象且 `skip === true` 才跳过该账号；`null` / `undefined` / 抛错 / 超时 / 其它返回值一律 fail-open。
-- 同一请求的后续钩子可以通过 `ctx.account` 读到这次 `onAccount` 看到的账号对象。
+- `account` = `{ ref, provider, name, kind, model }`。`kind` 是上游渠道/账号类型，不是调用方 CLI；`ref` 是 16 字节 hex 的 HMAC-SHA256 匿名标识，按「中间件 + provider + 账号 key」隔离，同一账号在不同中间件里得到不同 `ref`，不能反推账号 key。
+- 只有返回对象且 `skip === true` 才跳过该账号；网关继续尝试其它候选。**全部候选都被跳过时不会静默回退原选号**，请求会失败或切换到下一个供应商。
+- `null` / `undefined` / 抛错 / 超时 / 其它返回值一律 fail-open。
+- 401 / 429 触发的自动切号同样先经过 `onAccount`，被跳过的账号不会因重试再次被选中。
+- 同一请求的后续钩子可以通过 `ctx.account` 读到这次 `onAccount` 看到的账号对象；非插件 API-Key 的普通供应商尝试会清空 `ctx.account`。
 - HMAC 密钥保存在 `<app_data>/plugins/account-ref.key`（32 字节 hex，首次创建、已有绝不覆盖）；读不到时退化为本次运行的随机密钥。
 
 ### 4.5 异步 `magpie.hooks`（Bun 宿主）
@@ -371,30 +386,42 @@ export function onUsage(row, options) {
 
 ```js
 export function onRequest(body, ctx) {
-  // ctx: { protocol, model, stream, path, agent, session, cwd, query, caller,
-  //        options, state, signal, report }
+  // ctx: { protocol, model, stream, path, agent, session, origin, kind, cwd,
+  //        query, caller, options, state, signal, report }
+  // origin: "local" | "remote"；kind: "subagent" | ""
+  // cwd: 请求方工作目录；query: 从用户消息提取的真实查询，而不是 URL query
   // 返回对象替换请求体；返回 undefined 保持原样。
   // 顶层 stream / tools / tool_choice / function_call / functions / toolConfig / model 不允许改。
   return body;
 }
 
 export function onResponse(reply, ctx) {
-  // ctx.success、ctx.request（请求体）。返回值不会被采用。
+  // ctx.success、ctx.request（请求体）、ctx.origin / kind / cwd / query。返回值不会被采用。
   // 用于观测、审计或外部记录；不要在这里尝试改写客户端响应。
 }
 ```
 
 - 遵循 Magpie 上游契约，模块必须至少导出 `onRequest` 或 `onSignIn`（宿主加载时会校验，缺失即报 `magpie.hooks exports no onRequest`）。仅需 `onResponse` 观测时，请同时导出空操作 `export function onRequest() {}`。
 - `magpie.hooks` 入口必须位于插件目录内；相对路径中的反斜杠 `\` 会先规范化为 `/`，随后拒绝绝对路径、`..` 与逃逸符号链接。
-- `onRequest` 的整条链预算为 2–10s（有钩子配置更大的 `gatewayTimeoutMs` 时按该钩子超时，最多 30s）；首次启动 Bun（含冷下载）在该预算之外，但会阻塞本次请求直到宿主就绪。`finish` / `close` 在后台执行，绝不阻塞客户端响应。
+- `onRequest` 的整条链预算为 2–10s（有钩子配置更大的 `gatewayTimeoutMs` 时按该钩子超时，最多 30s）；网关等待 begin 的上限为 30s。首次启动 Bun（含冷下载）在该预算之外，但会阻塞本次请求直到宿主就绪。
+- `finish` / `close` 在后台执行，绝不阻塞客户端响应；`finish` 的 RPC 超时为 35s，与 `onResponse` 钩子链最大预算对齐。
+- **流式 SSE 回复也会触发 `onResponse`**：网关对 SSE 正文做最多 8 MiB 的有界聚合，客户端 EOF 先返回，聚合完成后在后台调用 `onResponse`。超过上限、非 JSON 正文或早失败时退回 `close`，不会为了钩子阻塞或无限缓存。
 - 每个钩子可以设置 `options.gatewayTimeoutMs`（100–30000，默认 1000）。整链预算是各钩子超时之和，clamp 2–10s；单个钩子配置超过 10s 时按它自己的超时。
 - Rust 侧还会兜底回滚被改写的顶层 `stream`；`tools` / `tool_choice` / `function_call` / `functions` / `toolConfig` / `model` 的改动会被宿主拒绝并计为失败。
 - 同时最多 128 个 run，闲置 15 分钟回收；`GatewayHookRun` 的 Drop 会兜底 `close`。
 - `ctx.report(code, bytes?)` 只接受固定诊断码（`ready` / `empty` / `unbound` / `unauthorized` / `unavailable` / `invalid` / `skipped`）和 ≤32 KiB 的字节数；异常文本、查询、凭据不会进入诊断。
+- 渠道账号返回 `401` 且带 `x-magpie-sign-in: expired` 时，按「provider + account」去重触发一次 `onSignIn({ provider, providerName, account, state: "signed-out" })`；同一账号在后续请求成功前不会重复通知，事件只含标识。
 - `gatewayStates` 由宿主提供，`aitoolbox plugin hooks` 读取 `calls` / `failures` / `avgMillis` / `lastOutcome` / `lastBytes`；Bun 未运行时返回空表。
 - 纯 `magpie.hooks` 包（无 provider entry）归为 middleware kind，但只会被 Bun 宿主加载，不要写成 `magpie.middleware`。
 
-### 4.6 网关请求明细里的插件改写
+### 4.6 执行顺序、热重载与模块状态
+
+- 中间件按已安装插件的 `sortOrder` 升序执行；没有显式排序的插件排在已排序插件之后，并保持安装顺序。可在「插件中心 → 运行时设置」拖拽，或执行 `aitoolbox plugin reorder <id>...`（`#1` 最先执行），调整后立即重载运行时。
+- 本地目录插件的入口与相对 import 文件每秒最多比对一次 mtime/size，检测到变化后约 1 秒内自动热重载；`package.json` 的清单/权限/Provider 列表变化仍建议显式 reload。
+- 请求钩子使用常驻 worker 运行时，模块顶层状态在运行期间跨请求保留；`onUsage` 使用单常驻 Runtime 保留顶层状态，`plugin reload` 保留仍存在插件的历史统计。
+- `console.*` 日志自动脱敏并限流（单次 20 行、每行 2000 字符、面板每分钟 60 行），可在「运行时与日志」面板和 `aitoolbox plugin logs` 查看。
+
+### 4.7 网关请求明细里的插件改写
 
 插件相关诊断只存在于 JSONL 请求详情，不进入 SQLite 摘要：
 

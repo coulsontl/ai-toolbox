@@ -235,6 +235,8 @@ fn restore_user_owned_fields(
     updated.enabled = original.enabled;
     updated.installed_at = original.installed_at.clone();
     updated.market_id = original.market_id.clone();
+    // The user owns the middleware order; an update must never reset it.
+    updated.sort_order = original.sort_order;
 }
 
 fn base_item(record: &InstalledPluginRecord) -> PluginUpdateItem {

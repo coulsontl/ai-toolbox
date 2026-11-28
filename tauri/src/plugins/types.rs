@@ -252,6 +252,11 @@ pub struct InstalledPluginRecord {
     /// Items the package adds to the host's menus (`magpie.actions`).
     #[serde(default)]
     pub actions: Vec<PluginActionManifest>,
+    /// User-chosen middleware order. `None` keeps the plugin in install order
+    /// after every explicitly ordered plugin; an absent field keeps old
+    /// records compatible without a migration.
+    #[serde(default)]
+    pub sort_order: Option<i64>,
     /// Panels the package adds to the host's own pages (`magpie.panels`).
     #[serde(default)]
     pub panels: Vec<PluginPanelManifest>,
@@ -701,6 +706,7 @@ mod tests {
             panels: Vec::new(),
             permissions: Vec::new(),
             contributions: PluginContributions::default(),
+            sort_order: None,
             options: json!({ "region": "global" }),
             summary: BTreeMap::new(),
             icon: "demo".to_string(),

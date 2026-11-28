@@ -14,7 +14,8 @@
 //! Everything else stays in `coding::proxy_gateway::runtime`: conversion
 //! routes, headers, usage parsing and response shaping are reused unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -378,6 +379,11 @@ fn account_quota_exhausted(
 pub struct PluginGatewayState {
     pub accounts: PluginAccountRouter,
     provider_cache: Mutex<HashMap<String, (Instant, Vec<PluginProviderRow>)>>,
+    /// `(provider_id, account_key)` pairs already announced as `signed-out`,
+    /// so one expired sign-in does not spawn a hook notice per request. A
+    /// successful request of the same account removes the pair, making a
+    /// later expiry notify again.
+    notified_sign_in_expired: Mutex<HashSet<(String, String)>>,
 }
 
 impl Default for PluginGatewayState {
@@ -385,6 +391,7 @@ impl Default for PluginGatewayState {
         Self {
             accounts: PluginAccountRouter::new(),
             provider_cache: Mutex::new(HashMap::new()),
+            notified_sign_in_expired: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -392,6 +399,22 @@ impl Default for PluginGatewayState {
 impl PluginGatewayState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record a `signed-out` notice. `true` means this is the first time for
+    /// this `(provider, account)` pair.
+    fn mark_sign_in_notified(&self, provider_id: &str, account: &str) -> bool {
+        self.notified_sign_in_expired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((provider_id.to_string(), account.to_string()))
+    }
+
+    fn clear_sign_in_notified(&self, provider_id: &str, account: &str) {
+        self.notified_sign_in_expired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(provider_id.to_string(), account.to_string()));
     }
 
     /// Drop cached provider listings (plugin install / enable / option change).
@@ -831,6 +854,49 @@ pub async fn send_via_plugin_host_with_capture(
     initial_account: &str,
     capture: Option<PluginRequestCapture>,
 ) -> Result<PluginFetchReply, String> {
+    send_via_plugin_host_with_account_check(
+        manager,
+        reference,
+        npm,
+        upstream_model_id,
+        url,
+        method,
+        headers,
+        body,
+        proxy,
+        initial_account,
+        capture,
+        |_account| std::future::ready(true),
+    )
+    .await
+}
+
+/// Send one upstream request while letting the caller veto account switches.
+///
+/// `allow_account` is consulted for every candidate the 401/429 rotation
+/// would move to; `false` removes that account from this attempt's pool and
+/// the search continues with the next one. This is how `onAccount` skips an
+/// account that only becomes the next candidate after the first try failed.
+/// The initial account is chosen by the caller and is not re-checked here.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_via_plugin_host_with_account_check<F, Fut>(
+    manager: &PluginManagerState,
+    reference: &PluginProviderRef,
+    npm: &str,
+    upstream_model_id: &str,
+    url: &str,
+    method: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    proxy: Option<&str>,
+    initial_account: &str,
+    capture: Option<PluginRequestCapture>,
+    mut allow_account: F,
+) -> Result<PluginFetchReply, String>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = bool> + Send,
+{
     let capture = capture.filter(|capture| capture.headers || capture.body);
     let candidates = enabled_accounts(manager, &reference.provider_id)?;
     // Rotation prefers accounts whose cached quota is not used up; a fresh
@@ -884,17 +950,20 @@ pub async fn send_via_plugin_host_with_capture(
                     &account,
                     EXPIRED_SIGN_IN_COOLDOWN,
                 );
+                notify_sign_in_expired(manager, reference, &account);
                 if reference.account_strategy == PluginAccountStrategy::AutoRotate
                     && switches_left > 0
                 {
                     switches_left -= 1;
-                    let next = manager.gateway().accounts.select(
-                        &reference.provider_id,
-                        reference.account_strategy,
-                        reference.account_key.as_deref(),
+                    if let Some(next) = select_allowed_account(
+                        manager,
+                        reference,
                         &selectable,
-                    );
-                    if next != account {
+                        &account,
+                        &mut allow_account,
+                    )
+                    .await
+                    {
                         drop(response.body);
                         account = next;
                         continue;
@@ -930,21 +999,26 @@ pub async fn send_via_plugin_host_with_capture(
                 cooldown,
             );
             switches_left -= 1;
-            let next = manager.gateway().accounts.select(
-                &reference.provider_id,
-                reference.account_strategy,
-                reference.account_key.as_deref(),
+            if let Some(next) = select_allowed_account(
+                manager,
+                reference,
                 &selectable,
-            );
-            if next != account {
+                &account,
+                &mut allow_account,
+            )
+            .await
+            {
                 drop(response.body);
                 account = next;
                 continue;
             }
-            // Every account is cooling down; the caller keeps this 429 instead
-            // of paying for another request.
+            // Every account is cooling down (or vetoed); the caller keeps this
+            // 429 instead of paying for another request.
         }
 
+        manager
+            .gateway()
+            .clear_sign_in_notified(&reference.provider_id, &account);
         return Ok(PluginFetchReply {
             status: response.status,
             headers: plugin_headers(&response.headers),
@@ -956,6 +1030,83 @@ pub async fn send_via_plugin_host_with_capture(
             wire_request: response.wire_request,
         });
     }
+}
+
+/// Pick the next account the rotation may move to.
+///
+/// Candidates the caller vetoes (an `onAccount` middleware returned
+/// `{ skip: true }`) are removed from this attempt's pool, and the search
+/// continues until one is accepted or none is left. `None` means "keep the
+/// current reply": every remaining candidate is cooling down or vetoed.
+async fn select_allowed_account<F, Fut>(
+    manager: &PluginManagerState,
+    reference: &PluginProviderRef,
+    candidates: &[String],
+    current: &str,
+    allow_account: &mut F,
+) -> Option<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut pool: Vec<String> = candidates
+        .iter()
+        .filter(|candidate| candidate.as_str() != current)
+        .cloned()
+        .collect();
+    while !pool.is_empty() {
+        let next = manager.gateway().accounts.select(
+            &reference.provider_id,
+            reference.account_strategy,
+            reference.account_key.as_deref(),
+            &pool,
+        );
+        if !pool.iter().any(|account| account == &next) {
+            // `select` fell back to the provider key, which is not a stored
+            // account: there is nothing left to try.
+            return None;
+        }
+        if allow_account(next.clone()).await {
+            return Some(next);
+        }
+        pool.retain(|account| account != &next);
+    }
+    None
+}
+
+/// Announce `state: "signed-out"` for one account, at most once until a later
+/// request of the same account succeeds. The event carries only identifiers,
+/// never a token or credential.
+fn notify_sign_in_expired(
+    manager: &PluginManagerState,
+    reference: &PluginProviderRef,
+    account: &str,
+) {
+    if !manager.host().has_enabled_gateway_hooks() {
+        return;
+    }
+    if !manager
+        .gateway()
+        .mark_sign_in_notified(&reference.provider_id, account)
+    {
+        return;
+    }
+    let provider_name = manager
+        .gateway()
+        .cached_provider_rows()
+        .iter()
+        .find(|row| row.id == reference.provider_id)
+        .map(|row| row.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| reference.provider_id.clone());
+    let event = json!({
+        "provider": reference.provider_id,
+        "providerName": provider_name,
+        "account": account,
+        "state": "signed-out",
+    });
+    let host = manager.host().clone();
+    tokio::spawn(async move { host.gateway_request_sign_in(event).await });
 }
 
 /// The `Retry-After` of a plugin reply, as a cooldown. Accepts decimal
@@ -1342,6 +1493,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(select_plugin_account(&manager, &reference), "demo");
+    }
+
+    #[tokio::test]
+    async fn account_switches_honor_the_allow_callback() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        let reference = PluginProviderRef {
+            plugin_spec: "demo-plugin".to_string(),
+            provider_id: "demo".to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        };
+        let accounts = candidates();
+
+        // The plugin vetoes `demo#2`, so the rotation moves on to `demo#3`.
+        let mut veto_second = |account: String| async move { account != "demo#2" };
+        let picked =
+            select_allowed_account(&manager, &reference, &accounts, "demo", &mut veto_second).await;
+        assert_eq!(picked.as_deref(), Some("demo#3"));
+
+        // Every candidate vetoed: the caller keeps its current reply.
+        let mut veto_all = |_account: String| async move { false };
+        assert_eq!(
+            select_allowed_account(&manager, &reference, &accounts, "demo", &mut veto_all).await,
+            None
+        );
+    }
+
+    #[test]
+    fn sign_in_notices_are_deduplicated_until_the_next_success() {
+        let state = PluginGatewayState::new();
+        assert!(state.mark_sign_in_notified("demo", "demo#2"));
+        assert!(!state.mark_sign_in_notified("demo", "demo#2"));
+        assert!(state.mark_sign_in_notified("demo", "demo"));
+
+        state.clear_sign_in_notified("demo", "demo#2");
+        assert!(state.mark_sign_in_notified("demo", "demo#2"));
     }
 
     #[test]

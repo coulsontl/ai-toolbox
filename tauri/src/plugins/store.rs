@@ -4,7 +4,7 @@
 //! keyed, so `DbTable::PluginEntity(kind)` scopes every statement and one kind
 //! can never read another's rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -71,10 +71,65 @@ pub fn list_installed_plugins(db: &SqliteDbState) -> Result<Vec<InstalledPluginR
     let order = OrderSpec::single(OrderField::created_at(OrderDirection::Asc));
     let values =
         db.with_conn(|conn| db_list(conn, table(PluginEntityKind::InstalledPlugin), Some(&order)))?;
-    values
+    let mut records: Vec<InstalledPluginRecord> = values
         .into_iter()
         .map(|value| parse_value(value, "installed plugin"))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    // Explicit `sortOrder` first, ascending; plugins the user never ordered
+    // keep their install (`created_at`) order behind them. `sort_by` is
+    // stable, so equal or missing values keep the query's order.
+    records.sort_by_key(|record| {
+        (
+            record.sort_order.is_none(),
+            record.sort_order.unwrap_or(i64::MAX),
+        )
+    });
+    Ok(records)
+}
+
+/// Persist the user's middleware order.
+///
+/// `plugin_ids` is the display order the user chose; duplicates are ignored
+/// and ids that are not installed are dropped. Installed plugins missing from
+/// the list keep a stable position after the listed ones, in their current
+/// order. Returns the freshly sorted list.
+pub fn reorder_installed_plugins(
+    db: &SqliteDbState,
+    plugin_ids: &[String],
+) -> Result<Vec<InstalledPluginRecord>, String> {
+    let records = list_installed_plugins(db)?;
+    let installed: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();
+    let mut ordered: Vec<String> = Vec::with_capacity(records.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for id in plugin_ids {
+        let id = id.trim();
+        if id.is_empty() || !installed.contains(id) || !seen.insert(id.to_string()) {
+            continue;
+        }
+        ordered.push(id.to_string());
+    }
+    for record in &records {
+        if !seen.contains(&record.id) {
+            seen.insert(record.id.clone());
+            ordered.push(record.id.clone());
+        }
+    }
+
+    let now = now_rfc3339();
+    for (index, id) in ordered.iter().enumerate() {
+        db.with_conn(|conn| {
+            db_patch_fields(
+                conn,
+                table(PluginEntityKind::InstalledPlugin),
+                id,
+                &[
+                    ("sortOrder", Value::from(index as i64)),
+                    ("updatedAt", Value::String(now.clone())),
+                ],
+            )
+        })?;
+    }
+    list_installed_plugins(db)
 }
 
 pub fn get_installed_plugin(
@@ -771,6 +826,92 @@ mod tests {
 
         // Account meta and provider option must not leak into installed plugins.
         assert!(list_installed_plugins(&db).unwrap().is_empty());
+    }
+
+    fn plugin(id: &str) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: id.to_string(),
+            spec: id.to_string(),
+            package_name: id.to_string(),
+            display_name: id.to_string(),
+            version: "1.0.0".to_string(),
+            source_type: "npm".to_string(),
+            enabled: true,
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    #[test]
+    fn sort_order_is_persisted_and_orders_the_listing() {
+        let db = test_db();
+        upsert_installed_plugin(&db, &plugin("first")).unwrap();
+        upsert_installed_plugin(&db, &plugin("second")).unwrap();
+        upsert_installed_plugin(&db, &plugin("third")).unwrap();
+
+        // No explicit order yet: install order, all `None`.
+        let listed = list_installed_plugins(&db).unwrap();
+        assert_eq!(
+            listed.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec!["first", "second", "third"]
+        );
+        assert!(listed.iter().all(|record| record.sort_order.is_none()));
+
+        // An explicit order wins; the unlisted plugin stays after it.
+        let reordered = reorder_installed_plugins(
+            &db,
+            &["third".to_string(), "first".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            reordered
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["third", "first", "second"]
+        );
+        assert_eq!(
+            reordered
+                .iter()
+                .map(|record| record.sort_order)
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2)]
+        );
+
+        // The order survives a fresh read (the JSON field is camelCase).
+        let value = serde_json::to_value(&reordered[0]).unwrap();
+        assert_eq!(value["sortOrder"], 0);
+        let listed = list_installed_plugins(&db).unwrap();
+        assert_eq!(listed[1].sort_order, Some(1));
+        assert_eq!(
+            listed
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["third", "first", "second"]
+        );
+    }
+
+    #[test]
+    fn reorder_ignores_duplicate_and_unknown_ids() {
+        let db = test_db();
+        upsert_installed_plugin(&db, &plugin("alpha")).unwrap();
+        upsert_installed_plugin(&db, &plugin("beta")).unwrap();
+
+        let reordered = reorder_installed_plugins(
+            &db,
+            &[
+                "beta".to_string(),
+                "beta".to_string(),
+                "missing".to_string(),
+                "  ".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(reordered.len(), 2);
+        assert_eq!(reordered[0].id, "beta");
+        assert_eq!(reordered[0].sort_order, Some(0));
+        assert_eq!(reordered[1].id, "alpha");
+        assert_eq!(reordered[1].sort_order, Some(1));
     }
 
     #[test]

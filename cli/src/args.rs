@@ -99,6 +99,12 @@ pub enum PluginCommand {
     Disable {
         id: String,
     },
+    /// Set plugin / middleware execution order
+    Reorder {
+        /// Ordered plugin IDs (first runs first)
+        #[arg(required = true, num_args = 1..)]
+        plugin_ids: Vec<String>,
+    },
     /// Uninstall a plugin
     Remove {
         id: String,
@@ -635,6 +641,22 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn parses_plugin_reorder_ids() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "reorder", "second", "first", "third"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Reorder { ref plugin_ids }
+            } if plugin_ids == &["second".to_string(), "first".to_string(), "third".to_string()]
+        ));
+
+        // At least one id is required.
+        assert!(Cli::try_parse_from(["aitoolbox", "plugin", "reorder"]).is_err());
     }
 
     #[test]

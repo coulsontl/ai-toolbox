@@ -399,7 +399,7 @@
 
 .statsTable {
   width: 100%;
-  min-width: 760px;
+  min-width: 820px;
   border-collapse: collapse;
   font-size: 12px;
 
@@ -434,6 +434,66 @@
   font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
+}
+
+.orderHeader {
+  width: 1%;
+}
+
+.orderCell {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.orderInner {
+  display: inline-flex;
+  min-height: 24px;
+  align-items: center;
+  gap: 6px;
+}
+
+.orderIndex {
+  color: var(--pl-text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.orderActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.orderButton {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--pl-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover:not(:disabled) {
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 1px;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.35;
+  }
 }
 
 .identity {
@@ -775,6 +835,7 @@
   .actionButton,
   .segmentButton,
   .iconButton,
+  .orderButton,
   .hostRestartButton,
   .spin {
     transition: none;

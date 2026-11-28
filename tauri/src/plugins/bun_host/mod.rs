@@ -47,8 +47,11 @@ use stream::{FetchAbort, FetchBodyStream, PluginFetchResponse};
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const INIT_TIMEOUT: Duration = Duration::from_secs(120);
 const FETCH_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
-/// A finish/close notification is best-effort and must never hold a request.
+/// A close notification is best-effort and must never hold a request.
 const GATEWAY_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// `finish` runs the full `onResponse` hook chain, whose own per-hook budget
+/// is 30 s inside `host.js`; leave room for the reply.
+const GATEWAY_FINISH_TIMEOUT: Duration = Duration::from_secs(35);
 /// Diagnostics answer from an already running host; this only bounds a wedged
 /// one, the call never starts Bun.
 const GATEWAY_STATES_TIMEOUT: Duration = Duration::from_secs(2);
@@ -384,10 +387,34 @@ impl BunHost {
             }
         }
         if let Err(error) = self
-            .send_call("gatewayRequest", params, GATEWAY_NOTIFY_TIMEOUT)
+            .send_call("gatewayRequest", params, GATEWAY_FINISH_TIMEOUT)
             .await
         {
             log::debug!("gateway response hook did not run: {error}");
+        }
+    }
+
+    /// Tell enabled gateway hooks that a provider sign-in expired.
+    ///
+    /// Fire-and-forget: only the `state: "signed-out"` event is sent — never
+    /// a token or credential — and no Bun process is started for a plugin set
+    /// that contributes no hooks.
+    pub async fn gateway_request_sign_in(&self, event: Value) {
+        if !self.has_enabled_gateway_hooks() {
+            return;
+        }
+        if !self.is_process_running().await {
+            if let Err(error) = self.ensure_running().await {
+                log::debug!("plugin host could not start for a sign-in notice: {error}");
+                return;
+            }
+        }
+        let params = json!({ "operation": "signIn", "event": event });
+        if let Err(error) = self
+            .send_call("gatewayRequest", params, GATEWAY_FINISH_TIMEOUT)
+            .await
+        {
+            log::debug!("gateway sign-in hook did not run: {error}");
         }
     }
 
