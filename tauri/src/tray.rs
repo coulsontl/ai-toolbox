@@ -144,7 +144,7 @@ fn tray_texts(language: &str) -> TrayTexts {
     if language != "zh-CN" {
         TrayTexts {
             show_window: "Open Main Window",
-            plugins_accounts: "Plugins: Channels & Accounts  ›",
+            plugins_accounts: "Plugins: Channels & Accounts",
             quit: "Quit",
             lightweight_mode: "Lightweight Mode",
             main_model: "Main Model",
@@ -180,7 +180,7 @@ fn tray_texts(language: &str) -> TrayTexts {
     } else {
         TrayTexts {
             show_window: "打开主界面",
-            plugins_accounts: "插件：渠道与账号  ›",
+            plugins_accounts: "插件：渠道与账号",
             quit: "退出",
             lightweight_mode: "轻量模式",
             main_model: "主模型",
@@ -4268,10 +4268,10 @@ mod tests {
 
     #[test]
     fn plugins_accounts_entry_uses_the_requested_wording() {
-        assert_eq!(tray_texts("zh-CN").plugins_accounts, "插件：渠道与账号  ›");
+        assert_eq!(tray_texts("zh-CN").plugins_accounts, "插件：渠道与账号");
         assert_eq!(
             tray_texts("en-US").plugins_accounts,
-            "Plugins: Channels & Accounts  ›"
+            "Plugins: Channels & Accounts"
         );
     }
 
