@@ -468,17 +468,28 @@ async fn privacy_http_errors_use_each_clients_protocol_envelope() {
                 true,
             );
             enable_privacy(&context);
-            let upstream = if phase == "unknown_placeholder" {
-                Some(tokio::spawn(async move {
+            let upstream = match phase {
+                "unknown_placeholder" => Some(tokio::spawn(async move {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     super::super::super::http_io::read_http_request(&mut socket, 0)
                         .await
                         .unwrap();
-                    let body = upstream_json(source, "__AITB_PRIV_unknown__").to_string();
+                    let body = upstream_json(source, "__AITB_PRIV_0000000000000000__").to_string();
                     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                }))
-            } else {
-                None
+                    Vec::new()
+                })),
+                // A signed block keeps its opaque bytes and is forwarded rather
+                // than rejected; the upstream then answers normally.
+                "signed_history" => Some(tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+                        .await
+                        .unwrap();
+                    let body = upstream_json(source, "clean answer").to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    request.body
+                })),
+                _ => None,
             };
             let request_body = match phase {
                 "invalid_json" => "invalid JSON".to_string(),
@@ -495,29 +506,61 @@ async fn privacy_http_errors_use_each_clients_protocol_envelope() {
                 .send()
                 .await
                 .expect(&case);
-            let status = if phase == "unknown_placeholder" {
-                502
-            } else {
-                400
+            let status = match phase {
+                "unknown_placeholder" => 502,
+                "signed_history" => 200,
+                _ => 400,
             };
             assert_eq!(response.status(), status, "{case}");
             let body: Value = response.json().await.expect(&case);
-            assert!(
-                body.pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .is_some_and(|message| !message.is_empty()),
-                "{case}: {body}"
-            );
-            if source == "anthropic_messages" {
-                assert_eq!(body["type"], "error", "{case}");
-            }
-            if source == "gemini_native" {
-                assert_eq!(body["error"]["code"], status, "{case}");
+            if phase == "signed_history" {
+                assert!(body.get("error").is_none(), "{case}: {body}");
+                let upstream_body = upstream.unwrap().await.unwrap();
+                let upstream_text = String::from_utf8_lossy(&upstream_body);
+                let forwarded: Value = serde_json::from_slice(&upstream_body).unwrap();
+                let (text_pointer, signature_pointer) = if source == "anthropic_messages" {
+                    (
+                        "/messages/0/content/0/thinking",
+                        "/messages/0/content/0/signature",
+                    )
+                } else {
+                    (
+                        "/contents/0/parts/0/text",
+                        "/contents/0/parts/0/thoughtSignature",
+                    )
+                };
+                assert_eq!(
+                    forwarded.pointer(text_pointer).and_then(Value::as_str),
+                    Some(SECRET),
+                    "{case}: signed text changed: {upstream_text}"
+                );
+                assert_eq!(
+                    forwarded.pointer(signature_pointer).and_then(Value::as_str),
+                    Some("opaque-signature"),
+                    "{case}: signature changed: {upstream_text}"
+                );
+                assert!(
+                    !upstream_text.contains("__AITB_PRIV_"),
+                    "{case}: placeholder written into a signed block"
+                );
+            } else {
+                assert!(
+                    body.pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| !message.is_empty()),
+                    "{case}: {body}"
+                );
+                if source == "anthropic_messages" {
+                    assert_eq!(body["type"], "error", "{case}");
+                }
+                if source == "gemini_native" {
+                    assert_eq!(body["error"]["code"], status, "{case}");
+                }
+                if let Some(upstream) = upstream {
+                    upstream.await.unwrap();
+                }
             }
             gateway.await.unwrap();
-            if let Some(upstream) = upstream {
-                upstream.await.unwrap();
-            }
             assert!(
                 context
                     .health_items()

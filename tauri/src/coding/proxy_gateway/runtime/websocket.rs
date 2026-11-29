@@ -18,6 +18,7 @@ use super::providers::{GatewayProviderSelection, UpstreamProvider};
 use super::routes::{match_gateway_route, GatewayRoute};
 use super::{upstream, GatewayRuntimeContext, NEXT_REQUEST_ID};
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
+use crate::coding::proxy_gateway::privacy::PrivacyRequest;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
     GatewayCliKey, GatewayProviderAttempt, GatewayProxyMode, GatewayRequestKind,
@@ -52,8 +53,7 @@ use tokio_tungstenite::WebSocketStream;
 const MAX_MESSAGE_BYTES: usize = super::http_io::MAX_REQUEST_BODY_BYTES;
 const MAX_LOG_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_REQUESTS: usize = 64;
-const MAX_PENDING_BYTES: usize =
-    super::http_io::MAX_REQUEST_BODY_BYTES * 2 + 112 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = super::http_io::MAX_REQUEST_BODY_BYTES * 2 + 112 * 1024 * 1024;
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(50 * 60);
 const CONNECTION_MAX_LIFETIME: Duration = Duration::from_secs(55 * 60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -961,10 +961,7 @@ impl PendingTurn {
             let changed = match outcome {
                 GatewayStreamOutcome::Completed => upstream::record_health_success(context, &key),
                 GatewayStreamOutcome::Failed
-                    if !matches!(
-                        category,
-                        Some("request_schema" | "request_body_too_large")
-                    ) =>
+                    if !matches!(category, Some("request_schema" | "request_body_too_large")) =>
                 {
                     upstream::record_health_failure(
                         context,
@@ -1353,8 +1350,15 @@ impl PendingTurns {
 fn build_websocket_compaction_response(
     compaction: &CompactionStreamSummary,
     model: &str,
+    privacy: Option<&PrivacyRequest>,
 ) -> Option<Value> {
-    let summary = compaction.finish().ok()?;
+    let mut summary = compaction.finish().ok()?;
+    // The capsule is opaque to later response restoration; placeholders in the
+    // summary must be restored before sealing. Expanding it on the next turn
+    // puts the readable text through normal request redaction again.
+    if let Some(privacy) = privacy {
+        summary = privacy.restore_text(&summary, false).ok()?.0;
+    }
     let item = codex_remote_compaction::build_compaction_item(&summary, model)?;
     Some(
         codex_remote_compaction::build_websocket_compaction_response(
@@ -1473,8 +1477,8 @@ fn snapshot_push(snapshot: &mut Vec<u8>, bytes: &[u8], settings: &ProxyGatewaySe
         snapshot.clear();
         return;
     }
-    let limit = (settings.log_max_body_size_kb.saturating_mul(1024) as usize)
-        .min(MAX_LOG_SNAPSHOT_BYTES);
+    let limit =
+        (settings.log_max_body_size_kb.saturating_mul(1024) as usize).min(MAX_LOG_SNAPSHOT_BYTES);
     snapshot.truncate(limit);
     if snapshot.len() < limit {
         if !snapshot.is_empty() {
@@ -1537,8 +1541,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
     max_pending_bytes: usize,
 ) -> io::Result<()> {
     let mut pending = PendingTurns::with_max_pending_bytes(max_pending_bytes);
-    let (aux_completion_tx, mut aux_completion_rx) =
-        mpsc::unbounded_channel::<AuxHttpCompletion>();
+    let (aux_completion_tx, mut aux_completion_rx) = mpsc::unbounded_channel::<AuxHttpCompletion>();
     let mut shutdown = context.websocket_shutdown.subscribe();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
@@ -2520,8 +2523,11 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                         .upstream_model_id
                                         .clone()
                                         .unwrap_or_default();
-                                    let response =
-                                        build_websocket_compaction_response(&compaction.summary, &model)?;
+                                    let response = build_websocket_compaction_response(
+                                        &compaction.summary,
+                                        &model,
+                                        turn.response.privacy.as_ref(),
+                                    )?;
                                     // Only a sealed item has a side to attribute;
                                     // a turn that could not produce one stays
                                     // unlabelled.

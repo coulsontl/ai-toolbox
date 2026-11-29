@@ -28,7 +28,7 @@ pub(super) fn token(body: &[u8]) -> String {
         !text.contains("secret"),
         "outbound request leaked original text"
     );
-    regex::Regex::new(r"__AITB_PRIV_[a-z0-9]+_[a-f0-9]+__")
+    regex::Regex::new(r"__AITB_PRIV_[0-9a-f]{16}__")
         .unwrap()
         .find(text)
         .expect("outbound placeholder")
@@ -122,6 +122,54 @@ async fn privacy_http_converts_requests_before_redacting_and_restores_json_tools
             "{protocol}: log leaked text"
         );
     }
+}
+
+#[tokio::test]
+async fn privacy_http_restores_non_json_upstream_errors_and_keeps_the_real_status() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    enable_privacy(&context);
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let placeholder = token(&request.body);
+        let body = format!("<html><body>429 for {placeholder}</body></html>");
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let (address, gateway) = start_gateway(context.clone(), 1).await;
+    let response = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .json(&json!({"model":"test-model","input":SECRET}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    let body = response.text().await.unwrap();
+    assert!(body.contains(SECRET), "{body}");
+    assert!(!body.contains("__AITB_PRIV_"), "{body}");
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+    let details = recorded_details(&context);
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].summary.status_code, Some(429));
+    assert!(!details[0].summary.success);
+    assert!(!serde_json::to_string(&details).unwrap().contains("secret"));
 }
 
 #[tokio::test]
@@ -224,7 +272,7 @@ async fn privacy_websocket_bad_restoration_is_health_neutral_and_does_not_delive
             json!({"type":"response.created","response":{"id":"resp_ws_bad"}}),
         )
         .await;
-        send_json(&mut socket, json!({"type":"response.output_text.delta","response_id":"resp_ws_bad","delta":"__AITB_PRIV_lost"})).await;
+        send_json(&mut socket, json!({"type":"response.output_text.delta","response_id":"resp_ws_bad","delta":"__AITB_PRIV_0000000000000000__"})).await;
         send_json(&mut socket, json!({"type":"response.completed","response":{"id":"resp_ws_bad","status":"completed","usage":{"input_tokens":8,"output_tokens":1}}})).await;
         let _ = socket.next().await;
     });
@@ -242,7 +290,10 @@ async fn privacy_websocket_bad_restoration_is_health_neutral_and_does_not_delive
     let details = recorded_details(&context);
     assert_eq!(details.len(), 1);
     assert!(!details[0].summary.success);
-    assert_eq!(details[0].summary.total_tokens, Some(9));
+    // The privacy failure aborts the turn on the first damaged frame, so the
+    // later usage-bearing terminal is never read. Same-chunk usage retention
+    // is covered by the SSE regression test.
+    assert_eq!(details[0].summary.total_tokens, None);
     assert_eq!(
         details[0].summary.error_category.as_deref(),
         Some("privacy_restore_failed")
@@ -440,7 +491,7 @@ async fn privacy_websocket_rejects_unscoped_data_with_no_pending_turns() {
     let upstream = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-        send_json(&mut socket, json!({"type":"response.output_text.delta","response_id":"orphan","delta":"__AITB_PRIV_unknown__"})).await;
+        send_json(&mut socket, json!({"type":"response.output_text.delta","response_id":"orphan","delta":"__AITB_PRIV_0000000000000000__"})).await;
         let _ = socket.next().await;
     });
     let (mut client, gateway) = gateway_connection(context.clone()).await;
@@ -450,4 +501,57 @@ async fn privacy_websocket_rejects_unscoped_data_with_no_pending_turns() {
     let _ = client.close(None).await;
     gateway.await.unwrap();
     upstream.await.unwrap();
+}
+
+#[test]
+fn websocket_compaction_capsule_seals_restored_summary_text() {
+    use super::super::codex_remote_compaction::{open_compaction_summary, CompactionStreamSummary};
+    use crate::coding::proxy_gateway::privacy::PrivacyRuntime;
+
+    let runtime = PrivacyRuntime::new(None, None);
+    let settings = PrivacySettings {
+        enabled: true,
+        ..Default::default()
+    };
+    runtime.publish(CompiledPolicy::compile(&settings).unwrap());
+    let request = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
+    let masked: Value = serde_json::from_slice(
+        &request
+            .prepare(br#"{"input":"password=hunter2"}"#, "p")
+            .unwrap(),
+    )
+    .unwrap();
+    let token = masked["input"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("password=")
+        .unwrap();
+
+    let mut compaction = CompactionStreamSummary::default();
+    compaction.push(&json!({
+        "type": "response.output_text.delta",
+        "delta": format!("vault code is {token}")
+    }));
+    compaction.push(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_compaction",
+            "status": "completed",
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        }
+    }));
+    let response = super::super::build_websocket_compaction_response(
+        &compaction,
+        "test-model",
+        Some(&request),
+    )
+    .expect("compaction capsule");
+    let encrypted = response["output"][0]["encrypted_content"]
+        .as_str()
+        .expect("encrypted content");
+    assert!(!encrypted.contains("__AITB_PRIV_"));
+    assert_eq!(
+        open_compaction_summary(encrypted).unwrap(),
+        "vault code is hunter2"
+    );
 }

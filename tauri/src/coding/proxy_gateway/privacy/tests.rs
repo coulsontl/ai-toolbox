@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 
 fn runtime() -> PrivacyRuntime {
-    let runtime = PrivacyRuntime::new(None);
+    let runtime = PrivacyRuntime::new(None, None);
     let mut settings = PrivacySettings::default();
     settings.enabled = true;
     settings.rules.custom.push(PrivacyCustomRule {
@@ -31,14 +31,40 @@ fn request(runtime: &PrivacyRuntime, session: &str) -> PrivacyRequest {
         .unwrap()
 }
 
+/// Feeds Responses-style tool-argument deltas and returns the concatenated
+/// delta text (the events this test helper sends only carry `/delta`).
+fn stream_arguments(request: &PrivacyRequest, pieces: &[&str]) -> String {
+    let mut restorer = stream::EventRestorer::new(request.clone());
+    let mut restored = String::new();
+    for piece in pieces {
+        let event = json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "item",
+            "delta": piece,
+        });
+        for bytes in restorer
+            .push_json(&serde_json::to_vec(&event).unwrap())
+            .unwrap()
+        {
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            restored.push_str(value["delta"].as_str().unwrap());
+        }
+    }
+    for bytes in restorer.finish().unwrap() {
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        restored.push_str(value["delta"].as_str().unwrap());
+    }
+    restored
+}
+
 #[test]
 fn disabled_accepts_unparsed_payload_without_mapping() {
-    let runtime = PrivacyRuntime::new(None);
+    let runtime = PrivacyRuntime::new(None, None);
     assert!(runtime
         .begin("codex", &[], b"invalid JSON", None)
         .unwrap()
         .is_none());
-    assert!(runtime.mappings.lock().unwrap().sessions.is_empty());
+    assert!(runtime.mappings.lock().unwrap().by_token.is_empty());
 }
 
 #[test]
@@ -61,19 +87,45 @@ fn paths_preserve_protocol_fields_but_scan_business_name_url_and_nested_argument
 }
 
 #[test]
-fn no_matches_preserve_original_bytes_and_signed_matches_fail() {
-    let request = request(&runtime(), "one");
+fn no_matches_preserve_original_bytes_and_signed_blocks_only_remap_known_values() {
+    let runtime = runtime();
+    let request = request(&runtime, "one");
     let body = b"{ \"model\": \"x\", \"input\": \"hello {\" }";
     assert_eq!(request.prepare(body, "p").unwrap(), body);
+    // Generic rules must not rewrite a signature-bound block: only values that
+    // were already redacted in this session may be reverted to their tokens.
     let signed = json!({"contents":[{"role":"model","parts":[{"text":"user@example.com","thoughtSignature":"opaque"}]}]});
-    assert!(request
-        .prepare(&serde_json::to_vec(&signed).unwrap(), "p")
-        .unwrap_err()
-        .starts_with("privacy_signed_payload"));
+    let prepared: Value = serde_json::from_slice(
+        &request
+            .prepare(&serde_json::to_vec(&signed).unwrap(), "p")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prepared, signed);
+
+    let masked: Value = serde_json::from_slice(
+        &request
+            .prepare(br#"{"input":"user@example.com"}"#, "p")
+            .unwrap(),
+    )
+    .unwrap();
+    let token = masked["input"].as_str().unwrap().to_string();
+    let signed = json!({"contents":[{"role":"model","parts":[{"text":"user@example.com","thoughtSignature":"opaque"}]}]});
+    let prepared: Value = serde_json::from_slice(
+        &request
+            .prepare(&serde_json::to_vec(&signed).unwrap(), "p")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prepared["contents"][0]["parts"][0]["text"], token);
+    assert_eq!(
+        prepared["contents"][0]["parts"][0]["thoughtSignature"],
+        "opaque"
+    );
 }
 
 #[test]
-fn sessions_retries_previous_responses_and_disable_keep_correct_mapping_lifetime() {
+fn deterministic_tokens_survive_sessions_retries_and_previous_responses() {
     let runtime = runtime();
     let first = request(&runtime, "one");
     let body = br#"{"input":"user@example.com"}"#;
@@ -82,7 +134,11 @@ fn sessions_retries_previous_responses_and_disable_keep_correct_mapping_lifetime
     first.remember_response(&json!({"id":"resp_1"}));
     let second = request(&runtime, "one");
     assert_eq!(second.prepare(body, "p").unwrap(), masked);
-    assert_ne!(request(&runtime, "two").prepare(body, "p").unwrap(), masked);
+    // No session id at all: the HMAC placeholder is still stable, which is what
+    // keeps prompt caches alive for Claude Code/Kimi/Gemini/plain Chat.
+    assert_eq!(request(&runtime, "two").prepare(body, "p").unwrap(), masked);
+    let anonymous = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
+    assert_eq!(anonymous.prepare(body, "p").unwrap(), masked);
     let previous = runtime
         .begin(
             "codex",
@@ -184,12 +240,15 @@ fn websocket_terminal_waits_for_restoration_and_keeps_ordinary_braces() {
     let mut stream = stream::EventRestorer::new(request.clone());
     let plain = br#"{"type":"response.output_text.delta","item_id":"a","delta":"hello {"}"#;
     assert_eq!(stream.push_json(plain).unwrap(), vec![plain.to_vec()]);
+    // A plain literal prefix is not a malformed token and must pass through.
+    let literal =
+        br#"{"type":"response.output_text.delta","item_id":"a","delta":"__AITB_PRIV_missing"}"#;
+    assert_eq!(stream.push_json(literal).unwrap(), vec![literal.to_vec()]);
     assert!(stream
         .push_json(
-            br#"{"type":"response.output_text.delta","item_id":"a","delta":"__AITB_PRIV_missing"}"#
+            br#"{"type":"response.output_text.delta","item_id":"a","delta":"__AITB_PRIV_0000000000000000__"}"#
         )
-        .unwrap()
-        .is_empty());
+        .is_err());
     assert!(stream
         .push_json(br#"{"type":"response.completed","response":{"id":"r"}}"#)
         .is_err());
@@ -302,23 +361,30 @@ fn policy_changes_are_isolated_from_existing_requests_and_previous_privacy_epoch
 }
 
 #[test]
-fn mapping_limits_block_and_anonymous_requests_do_not_share_values() {
+fn global_mapping_is_bounded_and_anonymous_requests_share_the_same_token() {
     let runtime = runtime();
     let first = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
     let second = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
     let body = br#"{"input":"user@example.com"}"#;
-    assert_ne!(
-        first.prepare(body, "p").unwrap(),
-        second.prepare(body, "p").unwrap()
-    );
+    let token = first.prepare(body, "p").unwrap();
+    assert_eq!(second.prepare(body, "p").unwrap(), token);
+
+    // Overflowing the LRU evicts old values instead of erroring or growing
+    // without bound, and never evicts a value that is still in active use.
     let values = (0..=MAX_MAPPINGS)
         .map(|index| format!("user{index}@example.com"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(first
-        .prepare(&json!({"input":values}).to_string().into_bytes(), "p")
-        .unwrap_err()
-        .starts_with("privacy_mapping_limit"));
+        .collect::<Vec<_>>();
+    for chunk in values.chunks(7_000) {
+        first
+            .prepare(
+                &json!({"input": chunk.join(" ")}).to_string().into_bytes(),
+                "p",
+            )
+            .unwrap();
+    }
+    let mapping = runtime.mappings.lock().unwrap();
+    assert!(mapping.by_token.len() <= MAX_MAPPINGS);
+    assert!(mapping.bytes <= MAX_MAPPING_BYTES);
 }
 
 #[test]
@@ -452,7 +518,7 @@ async fn enabled_no_match_stream_preserves_sse_metadata_crlf_and_utf8() {
 }
 
 #[test]
-fn signed_thinking_deltas_fail_before_emitting_modified_text() {
+fn signed_thinking_deltas_restore_normally_instead_of_failing_the_turn() {
     let request = request(&runtime(), "one");
     let masked: Value = serde_json::from_slice(
         &request
@@ -461,33 +527,68 @@ fn signed_thinking_deltas_fail_before_emitting_modified_text() {
     )
     .unwrap();
     let token = masked["input"].as_str().unwrap();
-    for event in [
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":token}}),
-        json!({"candidates":[{"content":{"parts":[{"thought":true,"text":token}]}}]}),
+    for (event, pointer) in [
+        (
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":token}}),
+            "/delta/thinking",
+        ),
+        (
+            json!({"candidates":[{"content":{"parts":[{"thought":true,"text":token}]}}]}),
+            "/candidates/0/content/parts/0/text",
+        ),
     ] {
         let mut restorer = stream::EventRestorer::new(request.clone());
-        assert!(restorer
+        let output = restorer
             .push_json(&serde_json::to_vec(&event).unwrap())
-            .unwrap_err()
-            .starts_with("privacy_signed_payload"));
+            .unwrap();
+        let joined = output
+            .iter()
+            .map(|bytes| {
+                serde_json::from_slice::<Value>(bytes)
+                    .unwrap()
+                    .pointer(pointer)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<String>();
+        assert_eq!(joined, "user@example.com");
     }
+    // A placeholder split across thought fragments is held per channel and
+    // restored when the final fragment arrives.
     let mut restorer = stream::EventRestorer::new(request.clone());
+    let mut text = String::new();
     for (index, part) in token.as_bytes().chunks(4).enumerate() {
         let event = json!({"candidates":[{"content":{"parts":[{"thought":index == 0,"text":std::str::from_utf8(part).unwrap()}]}}]});
-        let result = restorer.push_json(&serde_json::to_vec(&event).unwrap());
-        if (index + 1) * 4 >= token.len() {
-            assert!(result.unwrap_err().starts_with("privacy_signed_payload"));
-        } else {
-            assert!(result.unwrap().is_empty());
+        for bytes in restorer
+            .push_json(&serde_json::to_vec(&event).unwrap())
+            .unwrap()
+        {
+            text.push_str(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["candidates"][0]["content"]
+                    ["parts"][0]["text"]
+                    .as_str()
+                    .unwrap(),
+            );
         }
     }
+    for bytes in restorer.finish().unwrap() {
+        text.push_str(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["candidates"][0]["content"]["parts"]
+                [0]["text"]
+                .as_str()
+                .unwrap(),
+        );
+    }
+    assert_eq!(text, "user@example.com");
 }
 
 #[tokio::test]
 async fn restoration_failure_keeps_usage_received_in_the_same_sse_chunk() {
     let request = request(&runtime(), "one");
     request.prepare(b"{}", "p").unwrap();
-    let wire = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"__AITB_PRIV_unknown__\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bad\",\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}}\n\n";
+    let wire = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"__AITB_PRIV_0000000000000000__\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bad\",\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}}\n\n";
     let stream = stream::restore_sse_stream(
         Box::pin(futures_util::stream::iter(vec![Ok(wire.to_vec())])),
         request.clone(),
@@ -583,6 +684,41 @@ fn streamed_tools_restore_nested_json_and_unicode_encoded_placeholders() {
             );
         }
     }
+}
+
+#[test]
+fn responses_done_events_flush_held_literal_tails() {
+    let request = request(&runtime(), "done-flush");
+    request.prepare(b"{}", "p").unwrap();
+    let mut restorer = stream::EventRestorer::new(request);
+    let delta = json!({
+        "type": "response.reasoning_text.delta",
+        "item_id": "item",
+        "delta": "hello __AITB_PRIV_"
+    });
+    assert!(restorer
+        .push_json(&serde_json::to_vec(&delta).unwrap())
+        .unwrap()
+        .is_empty());
+    let done = json!({
+        "type": "response.reasoning_text.done",
+        "item_id": "item",
+        "text": "hello __AITB_PRIV_"
+    });
+    let events = restorer
+        .push_json(&serde_json::to_vec(&done).unwrap())
+        .unwrap();
+    let delta_text = events
+        .iter()
+        .filter_map(|bytes| {
+            serde_json::from_slice::<Value>(bytes)
+                .unwrap()
+                .get("delta")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect::<String>();
+    assert_eq!(delta_text, "hello __AITB_PRIV_");
 }
 
 #[test]
@@ -689,18 +825,15 @@ fn logs_do_not_replace_inside_existing_or_new_placeholders() {
 }
 
 #[test]
-fn active_request_refreshes_idle_expiry_before_previous_response_continuation() {
+fn expired_previous_response_ids_are_rejected_but_active_tokens_still_restore() {
     let runtime = runtime();
     let first = request(&runtime, "long-running");
     let body = br#"{"input":"user@example.com"}"#;
     let masked = first.prepare(body, "p").unwrap();
-    for entry in runtime.mappings.lock().unwrap().sessions.values_mut() {
-        entry.touched = Instant::now() - SESSION_TTL - Duration::from_secs(1);
-    }
-    // Another request prunes the cache while the first request is still active.
-    request(&runtime, "other").prepare(b"{}", "p").unwrap();
     first.remember_response(&json!({"id":"resp-long"}));
-    drop(first);
+    for entry in runtime.responses.lock().unwrap().responses.values_mut() {
+        entry.touched = Instant::now() - RESPONSE_TTL - Duration::from_secs(1);
+    }
     let next = runtime
         .begin(
             "codex",
@@ -710,8 +843,14 @@ fn active_request_refreshes_idle_expiry_before_previous_response_continuation() 
         )
         .unwrap()
         .unwrap();
-    next.prepare(b"{}", "p").unwrap();
-    assert_eq!(next.restore(&masked).unwrap(), body);
+    assert!(next
+        .prepare(b"{}", "p")
+        .unwrap_err()
+        .contains("privacy_history_missing"));
+    // The deterministic mapping itself is not a session lease: an in-flight
+    // response still restores after other requests churned the cache.
+    request(&runtime, "other").prepare(b"{}", "p").unwrap();
+    assert_eq!(first.restore(&masked).unwrap(), body);
 }
 
 #[test]
@@ -757,10 +896,12 @@ fn anthropic_response_blocks_preserve_media_and_reject_signed_thinking() {
     }
     let body =
         json!({"type":"message","content":[{"type":"thinking","thinking":token}]}).to_string();
-    assert!(request
-        .restore(body.as_bytes())
-        .unwrap_err()
-        .starts_with("privacy_signed_payload"));
+    let restored: Value =
+        serde_json::from_slice(&request.restore(body.as_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        restored["content"][0]["thinking"], "user@example.com",
+        "response thinking blocks restore like any other visible text"
+    );
 }
 
 #[test]
@@ -798,9 +939,217 @@ fn tool_stream_preserves_json_keys_and_handles_split_escapes_and_long_values() {
         );
     }
     let restored: Value = serde_json::from_str(&restored).unwrap();
-    assert_eq!(restored[token], value.replace(token, "user@example.com"));
+    // Keys are business text too: a placeholder used as an object key is
+    // restored to the original key, while key identity stays unique.
+    assert_eq!(
+        restored["user@example.com"],
+        value.replace(token, "user@example.com")
+    );
+    assert!(restored.get(token).is_none());
     assert_eq!(restored["empty"], "");
     assert_eq!(restored["nested"]["key"], "plain");
+}
+
+#[test]
+fn streamed_arguments_decode_utf16_surrogate_pairs() {
+    const ARGUMENTS: &str = r#"{"value":"\uD83C\uDF89"}"#;
+    let request = request(&runtime(), "surrogates");
+    for pieces in [
+        vec![ARGUMENTS],
+        vec![r#"{"value":"\uD83C"#, r#"\uDF89"}"#],
+        vec![r#"{"value":"\uD8"#, r#"3C\uDF89"}"#],
+    ] {
+        let restored = stream_arguments(&request, &pieces);
+        let parsed: Value = serde_json::from_str(&restored).unwrap();
+        assert_eq!(parsed["value"], "🎉", "{pieces:?}");
+    }
+}
+
+#[test]
+fn streamed_arguments_restore_placeholders_in_object_keys() {
+    let request = request(&runtime(), "key-restore");
+    let masked = request
+        .prepare(br#"{"input":"user@example.com"}"#, "p")
+        .unwrap();
+    let token = serde_json::from_slice::<Value>(&masked).unwrap()["input"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let arguments = format!("{{{token:?}:\"value\"}}");
+    let split = 1 + token.len() / 2;
+    let restored = stream_arguments(&request, &[&arguments[..split], &arguments[split..]]);
+    let parsed: Value = serde_json::from_str(&restored).unwrap();
+    assert_eq!(parsed["user@example.com"], "value");
+    assert!(parsed.get(&token).is_none());
+}
+
+#[test]
+fn streamed_plain_container_prefix_keeps_single_escaping() {
+    let request = request(&runtime(), "pem-plain");
+    let private_key = "-----BEGIN RSA PRIVATE KEY-----\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----";
+    let masked = request
+        .prepare(json!({"input": private_key}).to_string().as_bytes(), "p")
+        .unwrap();
+    let token = serde_json::from_slice::<Value>(&masked).unwrap()["input"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // `[ -f ... ]` is a shell test, not a JSON array: the restored PEM needs
+    // exactly one escaping layer (the arguments JSON string itself).
+    let plain = format!("[ -f file ] && printf '%s' {token}");
+    let arguments = json!({"content": plain}).to_string();
+    let restored = stream_arguments(&request, &[&arguments]);
+    let parsed: Value = serde_json::from_str(&restored).unwrap();
+    assert_eq!(
+        parsed["content"],
+        plain.replace(&token, private_key),
+        "{restored}"
+    );
+}
+
+#[test]
+fn streamed_nested_json_restores_pem_with_double_escaping() {
+    let request = request(&runtime(), "pem-nested");
+    let private_key = "-----BEGIN RSA PRIVATE KEY-----\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----";
+    let masked = request
+        .prepare(json!({"input": private_key}).to_string().as_bytes(), "p")
+        .unwrap();
+    let token = serde_json::from_slice::<Value>(&masked).unwrap()["input"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inner = json!({"value": token}).to_string();
+    let arguments = json!({"content": inner}).to_string();
+    let restored = stream_arguments(&request, &[&arguments]);
+    let parsed: Value = serde_json::from_str(&restored).unwrap();
+    let inner: Value = serde_json::from_str(parsed["content"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["value"], private_key, "{restored}");
+}
+
+#[test]
+fn anthropic_start_to_delta_keeps_the_tail_on_the_current_pointer() {
+    let request = request(&runtime(), "anthropic-cross-pointer");
+    let masked = request
+        .prepare(br#"{"input":"user@example.com"}"#, "p")
+        .unwrap();
+    let token = serde_json::from_slice::<Value>(&masked).unwrap()["input"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (first, rest) = token.split_at(10);
+    let (second, third) = rest.split_at(10);
+
+    let mut restorer = stream::EventRestorer::new(request);
+    let mut events = restorer
+        .push_json(
+            &serde_json::to_vec(&json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": first},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    for piece in [second, third] {
+        events.extend(
+            restorer
+                .push_json(
+                    &serde_json::to_vec(&json!({
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": piece},
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+        );
+    }
+    events.extend(
+        restorer
+            .push_json(
+                &serde_json::to_vec(&json!({
+                    "type": "content_block_stop",
+                    "index": 0,
+                }))
+                .unwrap(),
+            )
+            .expect("the stop event must find the tail on the delta pointer"),
+    );
+    events.extend(restorer.finish().unwrap());
+
+    let joined = events
+        .iter()
+        .filter_map(|bytes| {
+            let value: Value = serde_json::from_slice(bytes).unwrap();
+            value
+                .pointer("/content_block/text")
+                .or_else(|| value.pointer("/delta/text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect::<String>();
+    assert_eq!(joined, "user@example.com");
+}
+
+#[test]
+fn multi_megabyte_tool_arguments_stream_past_the_frame_buffer_limit() {
+    let request = request(&runtime(), "big-arguments");
+    let masked: Value = serde_json::from_slice(
+        &request
+            .prepare(br#"{"input":"user@example.com"}"#, "p")
+            .unwrap(),
+    )
+    .unwrap();
+    let token = masked["input"].as_str().unwrap();
+    let big_value = format!("{}{token}", "x".repeat(3 * 1024 * 1024));
+    let arguments = json!({"content": big_value}).to_string();
+    assert!(arguments.len() > 2 * 1024 * 1024);
+
+    let mut restorer = stream::EventRestorer::new(request.clone());
+    let mut restored = String::new();
+    let mut emitted_before_finish = 0;
+    for piece in arguments.as_bytes().chunks(64 * 1024) {
+        let event = json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "big",
+            "delta": std::str::from_utf8(piece).unwrap()
+        });
+        for bytes in restorer
+            .push_json(&serde_json::to_vec(&event).unwrap())
+            .unwrap()
+        {
+            let delta = serde_json::from_slice::<Value>(&bytes).unwrap()["delta"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            emitted_before_finish += delta.len();
+            restored.push_str(&delta);
+        }
+    }
+    // Only the current chunk plus a short placeholder/escape tail is held.
+    assert!(emitted_before_finish > arguments.len() - 64 * 1024);
+    for bytes in restorer.finish().unwrap() {
+        restored.push_str(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["delta"]
+                .as_str()
+                .unwrap(),
+        );
+    }
+    let restored: Value = serde_json::from_str(&restored).unwrap();
+    let content = restored["content"].as_str().unwrap();
+    assert_eq!(
+        content.len(),
+        big_value.len() - token.len() + "user@example.com".len()
+    );
+    assert!(
+        content.ends_with("user@example.com"),
+        "tail={}",
+        &content[content.len().saturating_sub(200)..]
+    );
+    assert_eq!(
+        &content[..content.len() - "user@example.com".len()],
+        &big_value[..3 * 1024 * 1024]
+    );
 }
 
 #[test]

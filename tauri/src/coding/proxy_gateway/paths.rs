@@ -42,6 +42,12 @@ impl ProxyGatewayPaths {
         self.root.join("state").join("model-health.json")
     }
 
+    /// 32-byte HMAC key for deterministic privacy placeholders. Persisting it
+    /// keeps a redacted value's placeholder stable across Gateway restarts.
+    pub fn privacy_key_path(&self) -> PathBuf {
+        self.root.join("state").join("privacy-key")
+    }
+
     pub fn request_log_root(&self) -> PathBuf {
         self.root.join("request-logs")
     }

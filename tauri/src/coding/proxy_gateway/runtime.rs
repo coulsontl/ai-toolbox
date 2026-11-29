@@ -604,7 +604,7 @@ impl GatewayRuntimeContext {
             Arc::new(Mutex::new(registry))
         });
         Self {
-            privacy: super::privacy::PrivacyRuntime::new(db.as_ref()),
+            privacy: super::privacy::PrivacyRuntime::new(db.as_ref(), paths.as_ref()),
             db,
             paths,
             settings: Arc::new(RwLock::new(settings)),
