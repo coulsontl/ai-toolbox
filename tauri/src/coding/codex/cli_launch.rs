@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -374,6 +375,9 @@ pub(crate) fn launch_codex_provider_cli_session(
             }
             result
         }
+        // On non-Windows the arm returns before the Windows-only tail; that
+        // tail is intentionally unreachable there but must still type-check.
+        #[cfg_attr(not(target_os = "windows"), allow(unreachable_code))]
         RuntimeLocationMode::WslDirect => {
             let wsl = runtime_location
                 .wsl

@@ -239,6 +239,7 @@ fn unix_cd_line(cwd: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "windows")]
 fn random_temp_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }

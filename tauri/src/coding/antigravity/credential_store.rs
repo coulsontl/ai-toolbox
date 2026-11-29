@@ -29,11 +29,13 @@
 //! * `token.expiry` must stay RFC3339 (`+08:00` offset and `Z` are both fine).
 
 use base64::Engine;
+#[cfg(any(target_os = "windows", test))]
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
 const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
+#[cfg(any(target_os = "windows", test))]
 const WINDOWS_CREDENTIAL_MAX_BLOB_BYTES: usize = 5 * 512;
 const CLI_FALLBACK_TOKEN_FILE: &str = "antigravity-oauth-token";
 
