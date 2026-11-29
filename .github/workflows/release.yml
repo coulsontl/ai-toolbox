@@ -16,12 +16,13 @@ env:
   RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || 'beta' }}
 
 # Every rolling round moves the same `beta` tag and uploads into the same
-# `beta` release, so two overlapping dispatches would fight over the tag,
-# the archive tag and each other's asset purge. Queue instead of cancel:
-# cancelling mid-build would leave a half-uploaded asset set behind.
+# `beta` release. A new manual dispatch supersedes (cancels) the in-flight
+# round instead of queueing behind it. The cancelled round may leave a partial
+# asset set, but the new round reuses the draft, resets its body, and purges
+# assets that do not carry its version before publishing.
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && 'beta' || github.ref_name }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   create-release:
@@ -126,8 +127,12 @@ jobs:
             # matched the commit `beta` already pointed at. The tag is moved
             # separately below, and the release follows it because it is bound
             # by name and nothing reassigns the target.
+            # Reset the body so a superseded/cancelled round cannot leave its
+            # failure text on this round's release. Release notes are filled
+            # during the build (see the release-notes runbook).
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
               -f "name=AI Toolbox Beta ${BETA_VERSION}" \
+              -f "body=Built from commit ${GITHUB_SHA}" \
               -F prerelease=true -F draft=true >/dev/null
           else
             release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
@@ -654,12 +659,14 @@ jobs:
   # broken link. Record the failure on the release body so the next round (and
   # whoever reads the release page) knows this draft is not a shippable build.
   # `assemble-latest-json` cannot do this itself — its `needs` prevents it from
-  # running at all once build or test fails.
+  # running at all once build or test fails. A cancelled round is superseded by
+  # a newer dispatch, not failed: `!cancelled()` keeps its failure body off the
+  # new round's release.
   mark-beta-failed:
     name: Mark the beta round as failed
     runs-on: ubuntu-latest
     needs: [create-release, build, test]
-    if: github.event_name == 'workflow_dispatch' && failure()
+    if: github.event_name == 'workflow_dispatch' && failure() && !cancelled()
     permissions:
       contents: write
     steps:
