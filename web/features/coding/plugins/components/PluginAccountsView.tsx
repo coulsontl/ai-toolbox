@@ -124,6 +124,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [providerSearch, setProviderSearch] = React.useState('');
   const autoFetchedUsageRef = React.useRef(new Set<string>());
   const lastRefreshKeyRef = React.useRef(refreshKey);
+  const accountListRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
     if (lastRefreshKeyRef.current !== refreshKey) {
@@ -248,6 +249,47 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     }
     return next;
   }, [i18n.language, providerAccounts, usageByAccount]);
+
+  // A divider only separates quota groups that share a visual row: once the
+  // strip wraps, the first item on a line has no neighbour to its inline
+  // start. CSS cannot detect a flex line break, so measure the rendered items
+  // and flag the ones that start a row. This runs after every commit (no
+  // dependency array): the countdown text is recomputed during render and can
+  // change an item's width without changing the strip's outer size, which a
+  // ResizeObserver alone would miss. The observer still covers pure width
+  // changes (window resize, sidebar collapse, KeepAlive show/hide).
+  React.useLayoutEffect(() => {
+    const list = accountListRef.current;
+    if (!list) return;
+
+    const strips = Array.from(list.querySelectorAll<HTMLElement>('[data-quota-strip]'));
+    const markRowStarts = () => {
+      for (const strip of strips) {
+        let previousCenter: number | null = null;
+        for (const item of strip.querySelectorAll<HTMLElement>('[data-quota-item]')) {
+          const bounds = item.getBoundingClientRect();
+          const center = bounds.top + bounds.height / 2;
+          // Items on one flex line share a vertical centre because the strip
+          // centres them (`align-items: center`), even when their heights
+          // differ.
+          const startsRow = previousCenter === null || Math.abs(center - previousCenter) > 1.5;
+          if (startsRow) {
+            item.dataset.quotaRowStart = 'true';
+          } else {
+            delete item.dataset.quotaRowStart;
+          }
+          previousCenter = center;
+        }
+      }
+    };
+
+    markRowStarts();
+    const observer = new ResizeObserver(markRowStarts);
+    for (const strip of strips) {
+      observer.observe(strip);
+    }
+    return () => observer.disconnect();
+  });
 
   const filteredModels = React.useMemo(() => {
     const models = selectedProvider?.models ?? [];
@@ -948,7 +990,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                   </button>
                 </div>
               ) : (
-                <div className={styles.accountList}>
+                <div className={styles.accountList} ref={accountListRef}>
                   {providerAccounts.map((account) => {
                     const label = getAccountLabel(account);
                     const usage = usageByAccount[account.account];
@@ -1104,7 +1146,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                                 </div>
                               ) : null}
                               {usage.balance || quotaRows.length > 0 ? (
-                                <div className={styles.quotaStrip}>
+                                <div className={styles.quotaStrip} data-quota-strip="true">
                                   {usage.balance ? (
                                     <span className={styles.walletInline}>
                                       {t('plugins.accounts.walletBalance', {
@@ -1131,7 +1173,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                                       }`
                                       : row.amountText || row.balanceText || '';
                                     return (
-                                      <div key={row.key} className={styles.quotaItem}>
+                                      <div
+                                        key={row.key}
+                                        className={styles.quotaItem}
+                                        data-quota-item="true"
+                                      >
                                         <span className={styles.quotaName}>
                                           {row.name || t('plugins.accounts.quotaWindow')}
                                           {row.credits ? (

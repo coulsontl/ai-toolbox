@@ -587,11 +587,30 @@
 }
 
 .quotaItem {
+  position: relative;
   display: inline-flex;
   min-width: 0;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* Centred in the strip's 20px column gap. Absolute positioning keeps the
+   divider out of layout, so hiding it never changes where the strip wraps. */
+.quotaItem + .quotaItem::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  inset-inline-start: -10px;
+  width: 1px;
+  height: 12px;
+  background: var(--pl-border-strong);
+  transform: translateY(-50%);
+}
+
+/* The first group on a wrapped line has no neighbour to its inline start. */
+.quotaItem[data-quota-row-start='true']::before {
+  display: none;
 }
 
 .quotaName {
