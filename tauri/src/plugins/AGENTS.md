@@ -106,3 +106,47 @@ sequenceDiagram
 - `cd tauri && cargo test --lib plugins:: --jobs 2`（市场、安装、页面/菜单/面板清单探测与上限、页面与面板静态服务器及 token 吊销、页面读取权限、KV/文件持久化与配额、Bun 协议/背压/熔断、hooks 加载条件与 `gatewayStates` 不拉起 Bun、`rquickjs` 中间件与 `onAccount` HMAC ref、`sortOrder`/reorder、`gateway_bridge` 的配额感知选号、`tools_mcp` 命名与 JSON-RPC 契约、17 CLI 集成、`optionValues` 合并、`updater` 的 semver/候选/到期/字段恢复）
 - `cd tauri && cargo test --lib proxy_gateway::runtime:: --jobs 2`（网关直连路由、插件转发、中间件接线回归）
 - `cd tauri && cargo check`
+
+## 插件 CLI Agent（`agent_rt/` + `agent_commands.rs`）
+
+`magpie.agent` 包（或单文件 `*.agent.js/.mjs`）不再需要 Bun：宿主用进程内 `rquickjs` 只执行 `agent` 定义与 `connect()`（可选 `formatModels()` / `diagnose()`），文件读写全部由 Rust 完成。
+
+### 数据流
+
+```
+plugin_agents_list
+  -> discovery: builtin (include_str! 物化到 <app_data>/plugins/agents/builtin) + 已安装插件
+  -> AgentManifest { files[], model_key, ui, gateway, probes }
+plugin_cli_provider_apply
+  -> engage_agent(agent, gateway_origin):
+       sandbox.call_connect({gateway:{url,v1,key}, model, base:{files}})
+       -> parse_connect_result (files:{id:{set,delete,merge}} 或 Magpie 扁平 dotted map)
+       -> JSON/JSONC/TOML/YAML/ENV 字段级 patch（保留未知字段与注释）
+       -> 原值 + 文件是否存在记入 <root>/agent-cli/<id>/manifest.json，原文件备份到 backups/
+  -> gateway /agent/<id>/v1/{models,chat/completions,...}
+       -> load_agent_candidate_providers(cli_key = "agent:<id>")
+          按 provider.api_format 映射协议（openai_chat / openai_responses / anthropic / gemini）
+          单渠道只取已应用行；supportsFailover 时已应用行排最前
+       -> 复用现有协议转换与直连插件路由 /plugin/<provider>/v1
+```
+
+- Provider 存储在 `cli_provider` 的动态 scope `TableScope::dynamic_cli("agent:<id>")`，配置预设同表 `cli_config`；零 schema 迁移。
+- 启用状态在 `plugin_entity` 的 `AgentCli` kind；缺失记录默认启用。
+- 用量通过 `GatewayRequestLogSummary.app_type_override` 记为 manifest 的 `gateway.usageGroup`，未声明时回退 `agent:<id>`；不冒充任何原生 CLI。统计侧的 `GatewayUsageTool::Agent` 用 `app_type LIKE 'agent:%'` 匹配动态 id。
+
+### 安全与正确性约束
+
+- **JavaScript 禁止直接 FS/网络**：所有路径先 `expand_home` 限制在用户 home 内、拒绝 `..`；Rust 只写 manifest 声明过的文件。`rquickjs` 需保持内存/栈上限、deadline 中断和仅包内相对 import。
+- **恢复必须是字段级**：只回滚接管时写入的 key、恢复被删除的 key；用户后来改的其它字段与新增字段必须保留。新建的文件在恢复时删除；二次接管复用第一次备份并保留首轮的 `existed`/`created`、合并字段列表。目标文件被外部删除时从备份写回，`created` 视为已清理，不能让恢复永久失败。
+- **接管/恢复/删除必须维护 applied 状态**：删除或停用已应用 provider 前先 `restore_agent`，否则用户会留下指向已失效 provider 的配置。停止网关的 preflight 同时检查 `blocking_agent_takeovers`。
+- **路径显示与真实路径分开**：`AgentFileSpec.display_path` 用于前端展示 `~/...`，`path` 是展开后的绝对路径；不要把 display path 传给文件 API。
+- **`agent:<id>` 不得被小写化**：`agent_id_from_cli_key` 保留大小写，`normalize_cli_key` 只处理 17 个静态 CLI key；agent 分支必须在 normalize 之前识别。
+- **插件中心的 agent 目标**：`plugins_list_cli_targets` 追加启用 agent（mode `agent_cli`）；`plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 用 `plugin_provider_id` 幂等 upsert agent scope 的 provider，base_url 指向 `/plugin/<provider_id>/v1`。
+- **命令注册**：全部 `plugin_agents_*` / `plugin_cli_*` 命令仍然收口在 `plugins::invoke_handler`，不要加进 `lib.rs` 根 handler（Windows 1 MiB 栈）。
+- **前端路由只有一个 KeepAlive 实例**：`/coding/agent/:agentId` 的页面按 `location.pathname` 解析 id，不要依赖 `useParams`；切换 agent 时同一实例重新加载。动态 Tab 来自 `plugins_list_cli_targets`，监听 `config-changed` / `plugins-updated` 刷新。
+
+### 最小验证
+
+- `cd tauri && cargo test --lib plugins:: --jobs 2`
+- `cd tauri && cargo test --lib proxy_gateway:: --jobs 2`
+- `pnpm exec tsc --noEmit && pnpm run i18n:check`

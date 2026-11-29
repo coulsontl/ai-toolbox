@@ -322,6 +322,9 @@ export const getPluginKindCategory = (kind: string | null | undefined): PluginKi
   if (normalized === 'page') {
     return 'page';
   }
+  if (normalized === 'agent') {
+    return 'agent';
+  }
   if (normalized === 'unknown') {
     return 'unknown';
   }
@@ -335,6 +338,8 @@ export const isMiddlewarePluginKind = (kind: PluginKind): boolean =>
   kind === 'middleware' || kind === 'both';
 
 export const isPagePluginKind = (kind: PluginKind): boolean => kind === 'page';
+
+export const isAgentPluginKind = (kind: PluginKind): boolean => kind === 'agent';
 
 /** Human-readable protocol name from an AI SDK package (`@ai-sdk/anthropic`). */
 export const getProtocolLabel = (npm: string): string => {

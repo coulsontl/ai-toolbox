@@ -91,6 +91,13 @@ export interface ProviderCardActions {
    * `onManagePluginAccounts`.
    */
   onSyncPluginModels?: () => void;
+  /**
+   * Fetch the provider's model catalog. The compact card folds this into its
+   * "more" menu; list cards surface it on the model section instead.
+   */
+  onFetchModels?: () => void;
+  /** Probe the provider with a minimal request. */
+  onTestConnectivity?: () => void;
   /** Open the plugin account manager for this provider's channel. */
   onManagePluginAccounts?: () => void;
   /** Disables the delete button and explains why on hover. */

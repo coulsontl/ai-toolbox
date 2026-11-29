@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-app",
+  "version": "1.0.0",
+  "description": "Official AI Toolbox wiring for the Antigravity desktop app.",
+  "type": "module",
+  "private": true,
+  "magpie": {
+    "name": "Antigravity App",
+    "icon": "antigravity",
+    "agent": "./agent.js"
+  }
+}

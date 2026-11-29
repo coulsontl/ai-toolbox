@@ -1320,6 +1320,7 @@ mod tests {
             native_tools: Vec::new(),
             rewrites: Vec::new(),
             summary: GatewayRequestLogSummary {
+                app_type_override: None,
                 transport: Default::default(),
                 request_kind: Default::default(),
                 aux_task: None,

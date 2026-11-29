@@ -7,6 +7,104 @@ pub(super) struct GatewayRoute {
     pub(super) route_name: &'static str,
     pub(super) forwarded_path: String,
     pub(super) query: Option<String>,
+    /// Set for `/agent/<id>/...` routes. Provider selection reads the
+    /// `agent:<id>` scope instead of the CLI table, while `cli_key` still
+    /// names the protocol family whose pipeline handles the request.
+    pub(super) agent_id: Option<String>,
+}
+
+/// A `/agent/<id>/...` route served for a plugin CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AgentRoute {
+    pub(super) agent_id: String,
+    pub(super) forwarded_path: String,
+    pub(super) query: Option<String>,
+    pub(super) kind: AgentRouteKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentRouteKind {
+    Probe,
+    Models,
+    Inference {
+        source_protocol: AiProtocol,
+        cli_key: GatewayCliKey,
+    },
+}
+
+impl AgentRoute {
+    pub(super) fn into_gateway_route(self) -> GatewayRoute {
+        let cli_key = match self.kind {
+            AgentRouteKind::Inference { cli_key, .. } => cli_key,
+            // Probes and models never reach this path; using Chat keeps the
+            // conversion total for callers that only ask for a route.
+            AgentRouteKind::Probe | AgentRouteKind::Models => GatewayCliKey::Kimi,
+        };
+        GatewayRoute {
+            cli_key,
+            route_name: "agent",
+            forwarded_path: self.forwarded_path,
+            query: self.query,
+            agent_id: Some(self.agent_id),
+        }
+    }
+}
+
+pub(super) fn match_agent_route(request_target: &str) -> Option<AgentRoute> {
+    let (path, query) = split_request_target(request_target);
+    let rest = path.strip_prefix("/agent/")?;
+    let (agent_id, tail) = match rest.split_once('/') {
+        Some((agent_id, tail)) => (agent_id, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    if agent_id.trim().is_empty() || agent_id.contains("..") {
+        return None;
+    }
+    let (kind, forwarded_path) = match tail.as_str() {
+        "" | "/" | "/v1" | "/v1/" | "/v1beta" | "/v1beta/" => {
+            (AgentRouteKind::Probe, tail.clone())
+        }
+        "/v1/models" => (AgentRouteKind::Models, tail.clone()),
+        "/v1/chat/completions" => (
+            AgentRouteKind::Inference {
+                source_protocol: AiProtocol::OpenAiChat,
+                cli_key: GatewayCliKey::Kimi,
+            },
+            tail.clone(),
+        ),
+        "/v1/responses" | "/v1/responses/compact" => (
+            AgentRouteKind::Inference {
+                source_protocol: AiProtocol::OpenAiResponses,
+                cli_key: GatewayCliKey::Grok,
+            },
+            tail.clone(),
+        ),
+        "/v1/messages" | "/v1/messages/count_tokens" => (
+            AgentRouteKind::Inference {
+                source_protocol: AiProtocol::AnthropicMessages,
+                cli_key: GatewayCliKey::Claude,
+            },
+            tail.clone(),
+        ),
+        tail if is_gemini_versioned_path(tail)
+            && (tail.contains(":generateContent") || tail.contains(":streamGenerateContent")) =>
+        {
+            (
+                AgentRouteKind::Inference {
+                    source_protocol: AiProtocol::GeminiNative,
+                    cli_key: GatewayCliKey::Gemini,
+                },
+                tail.to_string(),
+            )
+        }
+        _ => return None,
+    };
+    Some(AgentRoute {
+        agent_id: agent_id.to_string(),
+        forwarded_path,
+        query,
+        kind,
+    })
 }
 
 pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> {
@@ -17,6 +115,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
             route_name: "claude_desktop",
             forwarded_path,
             query,
+            agent_id: None,
         }),
         None => match strip_cli_prefix(&path, "/anthropic") {
             Some(forwarded_path) => Some(GatewayRoute {
@@ -24,6 +123,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                 route_name: "anthropic",
                 forwarded_path,
                 query,
+                agent_id: None,
             }),
             None => match strip_cli_prefix(&path, "/openai") {
                 Some(forwarded_path)
@@ -34,6 +134,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                         route_name: "openai-compatible",
                         forwarded_path,
                         query,
+                        agent_id: None,
                     })
                 }
                 _ => match strip_cli_prefix(&path, "/grok") {
@@ -45,6 +146,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                             route_name: "grok",
                             forwarded_path,
                             query,
+                            agent_id: None,
                         })
                     }
                     _ => match strip_cli_prefix(&path, "/kimi") {
@@ -59,6 +161,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                 route_name: "kimi",
                                 forwarded_path,
                                 query,
+                                agent_id: None,
                             })
                         }
                         _ => match strip_cli_prefix(&path, "/gemini") {
@@ -68,6 +171,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                     route_name: "gemini",
                                     forwarded_path,
                                     query,
+                                    agent_id: None,
                                 })
                             }
                             _ => match strip_cli_prefix(&path, "/antigravity") {
@@ -79,6 +183,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                         route_name: "antigravity",
                                         forwarded_path,
                                         query,
+                                        agent_id: None,
                                     })
                                 }
                                 _ => match_openai_chat_route(
@@ -124,6 +229,7 @@ fn match_openai_chat_route(
         route_name,
         forwarded_path,
         query,
+        agent_id: None,
     })
 }
 
@@ -320,6 +426,45 @@ mod tests {
 
         assert!(match_gateway_route("/kimi/v1/responses").is_none());
         assert!(match_gateway_route("/kimi/v1/messages").is_none());
+    }
+
+    #[test]
+    fn agent_routes_carry_the_agent_id_and_protocol_family() {
+        let probe = match_agent_route("/agent/antigravity_app/v1").expect("agent probe");
+        assert_eq!(probe.agent_id, "antigravity_app");
+        assert_eq!(probe.kind, AgentRouteKind::Probe);
+
+        let models =
+            match_agent_route("/agent/antigravity_app/v1/models?format=antigravity_app")
+                .expect("agent models");
+        assert_eq!(models.forwarded_path, "/v1/models");
+        assert_eq!(models.query.as_deref(), Some("format=antigravity_app"));
+        assert_eq!(models.kind, AgentRouteKind::Models);
+
+        let chat = match_agent_route("/agent/my_agent/v1/chat/completions").expect("agent chat");
+        assert_eq!(
+            chat.kind,
+            AgentRouteKind::Inference {
+                source_protocol: AiProtocol::OpenAiChat,
+                cli_key: GatewayCliKey::Kimi,
+            }
+        );
+        let route = chat.into_gateway_route();
+        assert_eq!(route.agent_id.as_deref(), Some("my_agent"));
+
+        let messages =
+            match_agent_route("/agent/my_agent/v1/messages").expect("agent messages");
+        assert!(matches!(
+            messages.kind,
+            AgentRouteKind::Inference {
+                source_protocol: AiProtocol::AnthropicMessages,
+                ..
+            }
+        ));
+
+        assert!(match_agent_route("/agent/../v1/models").is_none());
+        assert!(match_agent_route("/agent/my_agent/v1/unknown").is_none());
+        assert!(match_gateway_route("/agent/my_agent/v1/models").is_none());
     }
 }
 

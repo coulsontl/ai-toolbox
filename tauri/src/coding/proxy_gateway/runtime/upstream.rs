@@ -37,8 +37,8 @@ use super::providers::{
     ProviderAuthStrategy, UpstreamModelMapping, UpstreamProvider,
 };
 use super::routes::{
-    build_target_url, match_gateway_route, match_plugin_route, split_request_target, GatewayRoute,
-    PluginRoute, PluginRouteKind,
+    build_target_url, match_agent_route, match_gateway_route, match_plugin_route,
+    split_request_target, AgentRoute, AgentRouteKind, GatewayRoute, PluginRoute, PluginRouteKind,
 };
 use super::side_stores::{
     record_gemini_sse_stream, record_responses_sse_stream, GeminiShadowSessionKey,
@@ -1192,6 +1192,169 @@ async fn begin_request_middleware(
     })
 }
 
+/// `GET /agent/<id>/v1/models`. Served locally: the model catalog is the union
+/// of the agent's enabled providers, optionally formatted by the plugin's
+/// `formatModels` export (`?format=<agent id>`).
+async fn route_agent_models_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    agent_route: &AgentRoute,
+) -> DebugHttpResponse {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return json_response(
+            405,
+            "Method Not Allowed",
+            json!({"error": "method_not_allowed"}),
+            "agent",
+            None,
+            "the agent model catalog only answers GET and HEAD",
+        );
+    }
+    let (Some(db), Some(manager)) = (context.db.as_ref(), context.plugin_manager.as_ref()) else {
+        return json_response(
+            503,
+            "Service Unavailable",
+            json!({"error": "plugin_state_missing"}),
+            "agent",
+            None,
+            "the gateway has no plugin manager to discover agent packages",
+        );
+    };
+    let discovery = match crate::plugins::agent_rt::discovery_for_manager(manager) {
+        Ok(discovery) => discovery,
+        Err(error) => {
+            return json_response(
+                500,
+                "Internal Server Error",
+                json!({"error": "agent_discovery_failed", "message": error}),
+                "agent",
+                None,
+                "failed to discover agent packages",
+            )
+        }
+    };
+    let Some(agent) = discovery
+        .agents
+        .iter()
+        .find(|agent| agent.id == agent_route.agent_id)
+    else {
+        return json_response(
+            404,
+            "Not Found",
+            json!({"error": "agent_not_found"}),
+            "agent",
+            None,
+            "no agent package declares this id",
+        );
+    };
+    let models = match crate::plugins::agent_rt::store::catalog_models(
+        db,
+        &agent.id,
+        agent.ui.supports_failover,
+    ) {
+        Ok(models) => models,
+        Err(error) => {
+            return json_response(
+                500,
+                "Internal Server Error",
+                json!({"error": "agent_models_failed", "message": error}),
+                "agent",
+                None,
+                "failed to read the agent model catalog",
+            )
+        }
+    };
+    let model_values: Vec<Value> = models
+        .iter()
+        .map(|model| {
+            // Fill whatever the provider record left blank from the bundled
+            // preset catalog, so apps receive usable limits and capabilities
+            // even for records imported without metadata.
+            let max_context_tokens = model
+                .max_context_tokens
+                .or_else(|| crate::coding::preset_models::context_limit_for_model_id(&model.id));
+            let max_output_tokens = model
+                .max_output_tokens
+                .or_else(|| crate::coding::preset_models::output_limit_for_model_id(&model.id));
+            let preset_supports_images =
+                crate::coding::preset_models::input_modalities_for_model_id(&model.id)
+                    .is_some_and(|modalities| {
+                        modalities.iter().any(|modality| modality == "image")
+                    });
+            let supports_images = model.supports_images || preset_supports_images;
+            let supports_thinking = model.supports_thinking
+                || crate::coding::preset_models::supports_reasoning_for_model_id(&model.id);
+            let name = if model.name.is_empty() || model.name == model.id {
+                crate::coding::preset_models::display_name_for_model_id(&model.id)
+                    .unwrap_or_else(|| model.name.clone())
+            } else {
+                model.name.clone()
+            };
+            json!({
+                "id": model.id,
+                "name": if name.is_empty() { model.id.clone() } else { name },
+                "context": max_context_tokens,
+                "output": max_output_tokens,
+                "images": supports_images,
+                "efforts": [],
+                "maxTokens": max_context_tokens,
+                "maxOutputTokens": max_output_tokens,
+                "supportsImages": supports_images,
+                "supportsThinking": supports_thinking,
+            })
+        })
+        .collect();
+    let query_has_format = agent_route
+        .query
+        .as_deref()
+        .is_some_and(|query| {
+            query.split('&').any(|pair| {
+                pair.split('=')
+                    .next()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("format"))
+            })
+        });
+    let formatted = if query_has_format {
+        crate::coding::proxy_gateway::cli_proxy::agent::format_models_for_agent(
+            agent,
+            &model_values,
+            agent_route.query.as_deref(),
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let value = formatted.unwrap_or_else(|| {
+        json!({
+            "object": "list",
+            "data": model_values
+                .iter()
+                .map(|model| json!({
+                    "id": model["id"],
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "ai-toolbox",
+                    "name": model["name"],
+                }))
+                .collect::<Vec<_>>(),
+        })
+    });
+    let mut response = json_response(
+        200,
+        "OK",
+        value,
+        "agent",
+        None,
+        "local agent model catalog",
+    );
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
+    }
+    response
+}
+
 pub(super) async fn route_request_with_options(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
@@ -1222,15 +1385,37 @@ pub(super) async fn route_request_with_options(
             .await;
     }
 
-    let Some(route) = match_gateway_route(&request.path) else {
-        return json_response(
-            404,
-            "Not Found",
-            json!({"error": "not_found"}),
-            "unknown",
-            None,
-            "no gateway route matched this path",
-        );
+    let route = if let Some(agent_route) = match_agent_route(&request.path) {
+        match agent_route.kind {
+            AgentRouteKind::Probe => {
+                let mut response = empty_response(
+                    204,
+                    "No Content",
+                    "agent",
+                    "local plugin CLI route probe endpoint",
+                );
+                if request.method == "HEAD" {
+                    response.body.clear();
+                }
+                return response;
+            }
+            AgentRouteKind::Models => {
+                return route_agent_models_request(request, context, &agent_route).await;
+            }
+            AgentRouteKind::Inference { .. } => agent_route.into_gateway_route(),
+        }
+    } else {
+        let Some(route) = match_gateway_route(&request.path) else {
+            return json_response(
+                404,
+                "Not Found",
+                json!({"error": "not_found"}),
+                "unknown",
+                None,
+                "no gateway route matched this path",
+            );
+        };
+        route
     };
 
     if is_cli_route_probe(request, &route) {
@@ -1495,6 +1680,7 @@ fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
         route_name: "plugin",
         forwarded_path: plugin_route.forwarded_path.clone(),
         query: plugin_route.query.clone(),
+        agent_id: None,
     }
 }
 
@@ -3557,7 +3743,20 @@ async fn forward_to_upstream(
             )
         })
         .flatten();
-    let mut provider_candidates = match context.load_candidate_providers(db, route.cli_key).await {
+    let route_label = route
+        .agent_id
+        .as_deref()
+        .map(|agent_id| format!("agent:{agent_id}"))
+        .unwrap_or_else(|| route.cli_key.as_str().to_string());
+    let candidates = match route.agent_id.as_deref() {
+        Some(agent_id) => {
+            context
+                .load_agent_candidate_providers(db, agent_id, route.cli_key)
+                .await
+        }
+        None => context.load_candidate_providers(db, route.cli_key).await,
+    };
+    let mut provider_candidates = match candidates {
         Ok(provider_candidates) if !provider_candidates.providers.is_empty() => provider_candidates,
         Ok(_) => {
             let mut response = json_response(
@@ -3565,7 +3764,7 @@ async fn forward_to_upstream(
                 "Bad Gateway",
                 json!({
                     "error": "gateway_provider_missing",
-                    "message": format!("No enabled provider for {}", route.cli_key.as_str()),
+                    "message": format!("No enabled provider for {route_label}"),
                 }),
                 route.route_name,
                 None,
@@ -3606,8 +3805,7 @@ async fn forward_to_upstream(
                     "error": "gateway_provider_missing",
                     "message": format!(
                         "Provider '{}' is not an enabled Gateway candidate for {}",
-                        provider_override_id,
-                        route.cli_key.as_str(),
+                        provider_override_id, route_label,
                     ),
                 }),
                 route.route_name,
@@ -17085,6 +17283,7 @@ mod tests {
             route_name: "test",
             forwarded_path: forwarded_path.to_string(),
             query: None,
+            agent_id: None,
         }
     }
 

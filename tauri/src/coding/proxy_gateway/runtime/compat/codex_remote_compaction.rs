@@ -1707,6 +1707,7 @@ mod tests {
             route_name: "test",
             forwarded_path: path.to_string(),
             query: None,
+            agent_id: None,
         }
     }
 

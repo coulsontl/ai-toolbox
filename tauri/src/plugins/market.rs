@@ -440,6 +440,7 @@ pub fn filter_market_listings(
                 }
                 "both" => matches!(entry_kind, PluginKind::Both),
                 "page" => matches!(entry_kind, PluginKind::Page),
+                "agent" => matches!(entry_kind, PluginKind::Agent),
                 other => listing.kind.eq_ignore_ascii_case(other),
             }
         })

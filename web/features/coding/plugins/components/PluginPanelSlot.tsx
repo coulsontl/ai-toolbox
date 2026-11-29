@@ -41,7 +41,7 @@ interface PanelBridgeError {
 const panelSessionGenerations = new Map<string, number>();
 
 interface PluginPanelSlotProps {
-  slot: 'provider' | 'settings';
+  slot: 'provider' | 'settings' | 'agents';
   panels: RegisteredPluginPanel[];
   active: boolean;
   theme: PluginBridgeTheme;

@@ -3,10 +3,10 @@ import { Tabs } from 'antd';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
-import { CodeOutlined, SettingOutlined } from '@ant-design/icons';
+import { CodeOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons';
 import { platform } from '@tauri-apps/plugin-os';
-import { takePendingTrayNavigation } from '@/services';
-import { MODULES } from '@/constants';
+import { listPluginCliTargets, takePendingTrayNavigation } from '@/services';
+import { MODULES, type SubTab } from '@/constants';
 import { useAppStore, useSettingsStore } from '@/stores';
 import { useThemeStore } from '@/stores/themeStore';
 import { WSLStatusIndicator } from '@/features/settings/components/WSLStatusIndicator';
@@ -172,19 +172,71 @@ const MainLayout: React.FC = () => {
   const isNonTabPage = isStandalonePage || routeChrome.mode !== 'default';
   const showCodingTabs = showAppHeader && routeChrome.mode === 'default';
 
+  // Plugin CLI agents are runtime tabs: installing/enabling an agent adds its
+  // entry without a static MODULES change. They follow the agent's own enabled
+  // switch rather than `visibleTabs`, which the plugin center owns.
+  const [agentTabs, setAgentTabs] = React.useState<SubTab[]>([]);
+  React.useEffect(() => {
+    let disposed = false;
+    const loadAgentTabs = async () => {
+      try {
+        const targets = await listPluginCliTargets();
+        if (disposed) {
+          return;
+        }
+        setAgentTabs(
+          targets
+            .filter((target) => target.mode === 'agent_cli' && target.supported)
+            .map((target) => ({
+              key: target.cliKey,
+              // The resolved label is always present; this fallback keeps the
+              // static-key scanner from seeing an empty translation key.
+              labelKey: 'agentCli.sourcePlugin',
+              label: target.label,
+              path: `/coding/agent/${encodeURIComponent(target.cliKey.slice('agent:'.length))}`,
+            })),
+        );
+      } catch {
+        // The static tabs must keep working when the plugin backend is
+        // unavailable; the next `config-changed` retries.
+      }
+    };
+    void loadAgentTabs();
+    const unlisteners: Array<() => void> = [];
+    void (async () => {
+      for (const eventName of ['config-changed', 'plugins-updated']) {
+        const dispose = await listen(eventName, () => {
+          void loadAgentTabs();
+        });
+        if (disposed) {
+          dispose();
+          return;
+        }
+        unlisteners.push(dispose);
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisteners.forEach((dispose) => dispose());
+    };
+  }, []);
+
   // Get coding module's subTabs, filtered and ordered by visibility settings
   const codingModule = MODULES.find((m) => m.key === 'coding');
   const subTabs = React.useMemo(
-    () => visibleTabs
-      .map((key) => (codingModule?.subTabs || []).find((tab) => tab.key === key))
-      .filter((tab): tab is NonNullable<typeof tab> => tab != null),
-    [codingModule?.subTabs, visibleTabs]
+    () => [
+      ...visibleTabs
+        .map((key) => (codingModule?.subTabs || []).find((tab) => tab.key === key))
+        .filter((tab): tab is NonNullable<typeof tab> => tab != null),
+      ...agentTabs,
+    ],
+    [agentTabs, codingModule?.subTabs, visibleTabs]
   );
 
   // Current active tab key
   const currentTabKey = React.useMemo(() => {
     for (const tab of subTabs) {
-      if (location.pathname.startsWith(tab.path)) {
+      if (location.pathname === tab.path || location.pathname.startsWith(`${tab.path}/`)) {
         return tab.key;
       }
     }
@@ -205,7 +257,9 @@ const MainLayout: React.FC = () => {
     }
 
     if (isStandalonePage) return;
-    const isOnVisibleTab = subTabs.some((tab) => location.pathname.startsWith(tab.path));
+    const isOnVisibleTab = subTabs.some(
+      (tab) => location.pathname === tab.path || location.pathname.startsWith(`${tab.path}/`),
+    );
     if (!isOnVisibleTab) {
       // A tray click that is still resolving owns the route; restoring the
       // last tab here would immediately navigate away from it.
@@ -338,10 +392,12 @@ const MainLayout: React.FC = () => {
                             <DeepSeek.Color size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'zcode' ? (
                             <Zhipu.Color size={16} className={styles.tabIconColor} />
+                          ) : tab.key.startsWith('agent:') ? (
+                            <RobotOutlined className={styles.tabIconColor} />
                           ) : TAB_ICONS[tab.key] ? (
                             <img src={TAB_ICONS[tab.key]} className={styles.tabIcon} alt="" />
                           ) : null}
-                          <span>{t(tab.labelKey)}</span>
+                          <span>{tab.label ?? t(tab.labelKey)}</span>
                         </span>
                       ),
                     }))}

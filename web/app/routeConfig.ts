@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react';
 import { NotesPage } from '@/features/daily';
-import { OpenCodePage, ClaudeCodePage, ClaudeDesktopPage, HermesPage, DshPage, CodexPage, GrokPage, KimiPage, GeminiCliPage, AntigravityPage, PiPage, OhMyPiPage, OmoNativePage, ZcodePage, WorkbuddyPage, CodebuddyPage } from '@/features/coding';
+import { OpenCodePage, ClaudeCodePage, ClaudeDesktopPage, HermesPage, DshPage, CodexPage, GrokPage, KimiPage, GeminiCliPage, AntigravityPage, PiPage, OhMyPiPage, OmoNativePage, ZcodePage, WorkbuddyPage, CodebuddyPage, PluginCliPage } from '@/features/coding';
 import { OpenClawPage } from '@/features/coding/openclaw';
 import { SettingsPage } from '@/features/settings';
 import { SkillsPage } from '@/features/coding/skills';
@@ -235,6 +235,15 @@ export const PAGE_ROUTES: RouteEntry[] = [
     },
   },
   { path: '/coding/codebuddy', component: CodebuddyPage, chrome: { contentPadding: 'compact' } },
+  // One KeepAlive instance serves every plugin agent; the page reads the id
+  // from the pathname instead of `useParams`, because the outlet caches routes
+  // by their configured `path`.
+  {
+    path: '/coding/agent',
+    routePath: '/coding/agent/:agentId',
+    component: PluginCliPage,
+    chrome: { contentPadding: 'compact' },
+  },
   {
     path: '/coding/codebuddy/sessions/detail',
     component: CodebuddySessionDetailPage,

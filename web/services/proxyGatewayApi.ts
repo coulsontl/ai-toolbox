@@ -1062,14 +1062,16 @@ export type GatewayUsageTool =
   | 'qoder_ide'
   | 'qoder_ide_cn'
   | 'qodercli'
-  | 'qodercli_cn';
+  | 'qodercli_cn'
+  /** Plugin CLI agents without a manifest `usageGroup` (`app_type = agent:<id>`). */
+  | 'agent';
 
 export const GATEWAY_USAGE_TOOLS: readonly GatewayUsageTool[] = [
   'claude', 'claude_desktop', 'codex', 'grok', 'kimi', 'gemini', 'antigravity', 'opencode',
   'pi', 'oh_my_pi', 'omo_native', 'dsh', 'hermes', 'openclaw', 'kimi_cli', 'zcode',
   'mimocode', 'prime_agent', 'devin', 'musecode', 'cmdcode', 'qwencode',
   'workbuddy', 'workbuddy_ai', 'codebuddy', 'minimax',
-  'qoder_ide', 'qoder_ide_cn', 'qodercli', 'qodercli_cn',
+  'qoder_ide', 'qoder_ide_cn', 'qodercli', 'qodercli_cn', 'agent',
 ];
 
 export interface SessionUsageMetadata {

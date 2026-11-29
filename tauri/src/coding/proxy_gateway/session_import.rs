@@ -905,6 +905,9 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             roots.extend(desktop::official_session_roots());
             return roots;
         }
+        // Plugin agents record usage through the gateway proxy; there is no
+        // native transcript tree to import.
+        GatewayUsageTool::Agent => return roots,
         GatewayUsageTool::Mimocode => {
             roots.extend(mimocode_db_paths());
             return roots;
@@ -1257,6 +1260,8 @@ fn session_files(cli_key: GatewayUsageTool, root: &Path) -> Vec<PathBuf> {
                 | GatewayUsageTool::Mimocode
                 | GatewayUsageTool::QoderIde
                 | GatewayUsageTool::QoderIdeCn => false,
+                // Agent usage comes from gateway proxy rows, not transcripts.
+                GatewayUsageTool::Agent => false,
             };
             accepted.then_some(path)
         })

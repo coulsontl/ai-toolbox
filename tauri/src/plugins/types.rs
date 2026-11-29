@@ -20,6 +20,9 @@ pub enum PluginKind {
     /// A package that only contributes a custom page (`magpie.page` /
     /// `magpie.pages`) with no provider or middleware entry.
     Page,
+    /// A package that only adds a CLI agent (`magpie.agent`). It runs in the
+    /// rquickjs agent sandbox and never starts Bun.
+    Agent,
     #[default]
     Unknown,
 }
@@ -31,6 +34,7 @@ impl PluginKind {
             Self::Middleware => "middleware",
             Self::Both => "both",
             Self::Page => "page",
+            Self::Agent => "agent",
             Self::Unknown => "unknown",
         }
     }
@@ -43,6 +47,7 @@ impl PluginKind {
             "middleware" => Self::Middleware,
             "both" => Self::Both,
             "page" => Self::Page,
+            "agent" => Self::Agent,
             _ => Self::Unknown,
         }
     }

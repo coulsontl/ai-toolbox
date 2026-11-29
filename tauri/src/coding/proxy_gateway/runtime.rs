@@ -777,6 +777,38 @@ impl GatewayRuntimeContext {
         })
     }
 
+    /// Plugin CLI candidates. The takeover manifest only contributes runtime
+    /// flags (`supports_failover`); provider selection still lives in the
+    /// `agent:<id>` provider rows.
+    async fn load_agent_candidate_providers(
+        &self,
+        db: &SqliteDbState,
+        agent_id: &str,
+        cli_key: GatewayCliKey,
+    ) -> Result<ProviderCandidates, String> {
+        let settings = self.settings_snapshot();
+        let supports_failover = self
+            .paths
+            .as_ref()
+            .and_then(|paths| {
+                super::cli_proxy::agent::manifest_runtime_metadata(paths, agent_id)
+            })
+            .map(|(_, supports_failover)| supports_failover)
+            .unwrap_or(false);
+        let providers = providers::load_agent_candidate_providers(
+            db,
+            agent_id,
+            cli_key,
+            Some(&settings),
+            supports_failover,
+        )
+        .await?;
+        Ok(ProviderCandidates {
+            selection: None,
+            providers,
+        })
+    }
+
     fn save_health_registry_async(&self) {
         let (Some(registry), Some(path)) =
             (self.health_registry.as_ref(), self.health_path.clone())

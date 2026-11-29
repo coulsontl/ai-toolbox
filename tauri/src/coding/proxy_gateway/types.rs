@@ -145,6 +145,9 @@ pub enum GatewayUsageTool {
     /// kept separate from `qodercli` so the two editions never merge.
     #[serde(rename = "qodercli_cn")]
     QoderCliCn,
+    /// Plugin CLI agents without a declared `gateway.usageGroup`. All
+    /// `agent:<id>` rows are grouped here so statistics never drop them.
+    Agent,
 }
 
 impl GatewayUsageTool {
@@ -180,6 +183,7 @@ impl GatewayUsageTool {
             Self::QoderIdeCn,
             Self::QoderCli,
             Self::QoderCliCn,
+            Self::Agent,
         ]
     }
 
@@ -215,6 +219,7 @@ impl GatewayUsageTool {
             Self::QoderIdeCn => "qoder_ide_cn",
             Self::QoderCli => "qodercli",
             Self::QoderCliCn => "qodercli_cn",
+            Self::Agent => "agent",
         }
     }
 
@@ -1080,6 +1085,11 @@ pub struct GatewayProviderWriteSnapshot {
 pub struct ProxyGatewayStopPreflight {
     pub allowed: bool,
     pub blocking_cli_takeovers: Vec<GatewayCliTakeoverStatus>,
+    /// Plugin CLI agents (`agent:<id>`) with an enabled takeover manifest.
+    /// These are not `GatewayCliKey` values, so they cannot ride in
+    /// `blocking_cli_takeovers`; the UI still blocks the stop when non-empty.
+    #[serde(default)]
+    pub blocking_agent_clis: Vec<String>,
     pub message: Option<String>,
 }
 
@@ -1346,6 +1356,12 @@ pub struct GatewayProjectStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct GatewayRequestLogSummary {
+    /// Row identity for usage storage. Built-in routes derive it from
+    /// `cli_key`; `/agent/<id>/` routes set `agent:<id>` so plugin usage keeps
+    /// its own `app_type` instead of being attributed to the protocol family
+    /// (`kimi` / `grok` / …) that served it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_type_override: Option<String>,
     #[serde(default)]
     pub transport: GatewayRequestTransport,
     #[serde(default)]

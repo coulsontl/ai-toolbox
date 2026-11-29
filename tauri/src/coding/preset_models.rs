@@ -243,6 +243,75 @@ fn build_preset_context_limit_index() -> HashMap<String, u64> {
     index
 }
 
+#[derive(Clone, Copy, Default)]
+struct PresetModelExtras {
+    output_limit: Option<u64>,
+    supports_reasoning: bool,
+}
+
+static PRESET_MODEL_EXTRAS: OnceLock<HashMap<String, PresetModelExtras>> = OnceLock::new();
+
+/// Declared output-token limit for one model id, used when a provider record
+/// does not carry its own value.
+pub fn output_limit_for_model_id(model_id: &str) -> Option<u64> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return None;
+    }
+    PRESET_MODEL_EXTRAS
+        .get_or_init(build_preset_model_extras_index)
+        .get(model_id)
+        .and_then(|extras| extras.output_limit)
+}
+
+/// Whether the preset declares the model as a reasoning model.
+pub fn supports_reasoning_for_model_id(model_id: &str) -> bool {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return false;
+    }
+    PRESET_MODEL_EXTRAS
+        .get_or_init(build_preset_model_extras_index)
+        .get(model_id)
+        .is_some_and(|extras| extras.supports_reasoning)
+}
+
+fn build_preset_model_extras_index() -> HashMap<String, PresetModelExtras> {
+    let mut index = HashMap::new();
+    let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
+        return index;
+    };
+    let Some(groups) = presets.as_object() else {
+        return index;
+    };
+    for models in groups.values() {
+        let Some(models) = models.as_array() else {
+            continue;
+        };
+        for model in models {
+            let Some(id) = model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            index.entry(id.to_string()).or_insert(PresetModelExtras {
+                output_limit: model
+                    .get("outputLimit")
+                    .and_then(Value::as_u64)
+                    .filter(|limit| *limit > 0),
+                supports_reasoning: model
+                    .get("reasoning")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+    index
+}
+
 // ============================================================================
 // File-based cache read / write
 // ============================================================================

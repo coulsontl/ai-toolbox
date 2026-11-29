@@ -996,6 +996,7 @@
         "qoder_ide_cn": "Qoder CN Desktop",
         "qodercli": "Qoder CLI",
         "qodercli_cn": "Qoder CN",
+        "agent": "CLI 插件代理",
         "workbuddy_desktop": "WorkBuddy",
         "codebuddy_cli": "CodeBuddy"
       },
@@ -6570,7 +6571,8 @@
       "middleware": "网关中间件",
       "both": "渠道与中间件",
       "unknown": "未知类型",
-      "page": "页面插件"
+      "page": "页面插件",
+      "agent": "CLI 代理插件"
     },
     "source": {
       "npm": "npm",
@@ -6587,7 +6589,8 @@
         "all": "全部",
         "provider": "渠道 Provider",
         "middleware": "网关中间件",
-        "page": "页面"
+        "page": "页面",
+        "agent": "CLI 代理"
       },
       "searchPlaceholder": "搜索插件名称或包名",
       "count": "{{count}} 个插件",
@@ -6796,7 +6799,8 @@
         "all": "全部",
         "provider": "渠道",
         "middleware": "中间件",
-        "page": "页面"
+        "page": "页面",
+        "agent": "CLI 代理"
       },
       "allMarkets": "全部市场",
       "marketDisabledSuffix": "（已停用）",
@@ -7085,7 +7089,8 @@
       "targetsHint": "可一次选择多个 CLI；不支持的项会说明原因。",
       "group": {
         "gatewayTakeover": "网关接管型",
-        "directPluginRoute": "网关直连型"
+        "directPluginRoute": "网关直连型",
+        "agentCli": "CLI 代理插件"
       },
       "selectable": "可添加",
       "loadFailed": "加载 CLI 列表失败：{{error}}",
@@ -7145,6 +7150,71 @@
         "manage": "管理",
         "pages": "插件页面"
       }
+    }
+  },
+  "agentCli": {
+    "sourceBuiltin": "内置",
+    "sourcePlugin": "插件",
+    "notFound": "找不到这个 CLI 插件",
+    "notFoundDesc": "该插件可能已被卸载或停用。",
+    "disabled": "已停用",
+    "addProvider": "添加供应商",
+    "editProvider": "编辑供应商",
+    "providerName": "名称",
+    "providerNameRequired": "请输入供应商名称",
+    "namePlaceholder": "供应商名称",
+    "baseUrl": "Base URL",
+    "baseUrlRequired": "请输入 Base URL",
+    "baseUrlPlaceholder": "https://...",
+    "apiKey": "API Key",
+    "apiFormat": "API 格式",
+    "apiFormatOptions": {
+      "openai_chat": "OpenAI Chat Completions",
+      "openai_responses": "OpenAI Responses",
+      "anthropic": "Anthropic Messages",
+      "gemini": "Gemini Native"
+    },
+    "defaultModel": "默认模型",
+    "defaultModelPlaceholder": "留空则使用第一个模型",
+    "models": "模型",
+    "modelsHint": "每行一个模型 ID",
+    "modelsPlaceholder": "model-a\nmodel-b",
+    "apply": "应用",
+    "applied": "已应用",
+    "restoreDirect": "恢复直连",
+    "syncModels": "同步模型",
+    "fetchModels": "获取模型",
+    "testConnectivity": "连通性测试",
+    "testOk": "连接成功（{{ms}} ms）",
+    "testFailed": "连接失败：{{message}}",
+    "saved": "已保存",
+    "deleted": "已删除",
+    "appliedNotice": "已接管该 CLI 的配置",
+    "restoredNotice": "已恢复直连",
+    "deleteTitle": "删除供应商",
+    "deleteConfirm": "确定删除「{{name}}」？",
+    "deleteApplied": "已应用的供应商不能直接删除，请先恢复直连",
+    "appliedCannotBatchDelete": "已应用的供应商不参与批量删除，请先恢复直连",
+    "reappliedNotice": "默认模型已更新，并已重新接管",
+    "emptyHint": "从插件市场导入渠道，或手动添加一个 OpenAI 兼容供应商。",
+    "providerHint": "供应商请求统一经由本地代理网关转发；应用后插件会把网关地址写入自己的配置文件。",
+    "pluginNotice": "插件提示",
+    "filesTitle": "配置文件",
+    "fileExists": "存在",
+    "fileMissing": "未创建",
+    "gatewayProtocol": "网关协议",
+    "gatewayOrigin": "网关地址",
+    "usageGroup": "用量分组",
+    "syncResult": "已同步 {{count}} 个模型（新增 {{added}} 个）",
+    "fetchEmpty": "供应商没有返回任何模型",
+    "fetchSuccess": "已获取 {{count}} 个模型",
+    "state": {
+      "notTakenOver": "未接管",
+      "takeoverApplied": "网关已接管",
+      "gatewayStopped": "网关已停止，配置仍指向本地网关",
+      "outdatedOrigin": "网关地址已变化，需重新应用",
+      "drifted": "配置文件被外部修改",
+      "restoreUnavailable": "备份不可用，无法自动恢复"
     }
   },
   "controlApiApproval": {

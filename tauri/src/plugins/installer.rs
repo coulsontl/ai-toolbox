@@ -35,6 +35,9 @@ const MIDDLEWARE_FILE_SUFFIXES: [&str; 4] = [
 ];
 /// Magpie asynchronous gateway hook entries, run in the Bun host.
 const HOOKS_FILE_SUFFIXES: [&str; 4] = [".hooks.js", ".hooks.mjs", ".hooks.ts", ".hooks.mts"];
+/// Single-file CLI agent packages (`magpie.agent`). They run in the rquickjs
+/// agent sandbox, never in Bun.
+const AGENT_FILE_SUFFIXES: [&str; 2] = [".agent.js", ".agent.mjs"];
 /// How many actions one plugin may add, matching Magpie's `maxActions`.
 const MAX_ACTIONS: usize = 8;
 /// How many panels one plugin may add, matching Magpie's `maxPanels`.
@@ -51,6 +54,10 @@ fn middleware_suffix(file_name: &str) -> Option<&'static str> {
 
 fn hooks_suffix(file_name: &str) -> Option<&'static str> {
     suffix_of(file_name, &HOOKS_FILE_SUFFIXES)
+}
+
+fn agent_suffix(file_name: &str) -> Option<&'static str> {
+    suffix_of(file_name, &AGENT_FILE_SUFFIXES)
 }
 
 fn suffix_of(file_name: &str, suffixes: &'static [&'static str]) -> Option<&'static str> {
@@ -293,10 +300,27 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
                 ..PackageInspection::default()
             });
         }
+        if let Some(suffix) = agent_suffix(file_name) {
+            // A single `.agent.*` file is a complete CLI agent package: no
+            // provider entry and no Bun involvement.
+            let package_name = file_name[..file_name.len() - suffix.len()].to_string();
+            return Ok(PackageInspection {
+                package_name: package_name.clone(),
+                display_name: package_name,
+                kind: PluginKind::Agent,
+                contributions: PluginContributions {
+                    has_agent: true,
+                    ..PluginContributions::default()
+                },
+                options: empty_json_object(),
+                ..PackageInspection::default()
+            });
+        }
         return Err(format!(
-            "Single-file plugins must be a middleware entry ({}) or a hooks entry ({}): {}",
+            "Single-file plugins must be a middleware entry ({}), a hooks entry ({}) or an agent entry ({}): {}",
             MIDDLEWARE_FILE_SUFFIXES.join(", "),
             HOOKS_FILE_SUFFIXES.join(", "),
+            AGENT_FILE_SUFFIXES.join(", "),
             path.display()
         ));
     }
@@ -337,6 +361,9 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         (true, _, _) => PluginKind::Provider,
         (false, _, true) => PluginKind::Middleware,
         (false, true, false) => PluginKind::Middleware,
+        // Agent-only packages never need Bun; a package that also serves a
+        // provider or middleware keeps that kind and still exposes the agent.
+        (false, false, false) if contributions.has_agent => PluginKind::Agent,
         (false, false, false) if !pages.is_empty() || !panels.is_empty() => PluginKind::Page,
         (false, false, false) => PluginKind::Unknown,
     };
@@ -472,9 +499,6 @@ fn package_contributions(magpie: &Value, dir: &Path) -> PluginContributions {
     let mut unsupported_features = Vec::new();
     if has_replaces {
         unsupported_features.push("replaces".to_string());
-    }
-    if has_agent {
-        unsupported_features.push("agent".to_string());
     }
     if has_privacy_models {
         unsupported_features.push("privacyModels".to_string());
@@ -1578,10 +1602,10 @@ mod tests {
         assert!(contributions.has_replaces);
         assert!(contributions.has_agent);
         assert!(contributions.has_privacy_models);
-        // Hooks, panels and actions are wired now; only the rest is reported.
+        // Hooks, panels, actions and agents are wired now; only the rest is reported.
         assert_eq!(
             contributions.unsupported_features,
-            vec!["replaces", "agent", "privacyModels"]
+            vec!["replaces", "privacyModels"]
         );
     }
 
