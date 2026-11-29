@@ -103,12 +103,6 @@
   color: var(--pl-accent-text);
 }
 
-.chipsEmpty {
-  padding: 4px 2px;
-  color: var(--pl-text-muted);
-  font-size: 12px;
-}
-
 .healthDot {
   width: 6px;
   height: 6px;
@@ -127,12 +121,6 @@
 
 .healthMuted {
   background: var(--pl-text-muted);
-}
-
-.providerSearch {
-  width: 180px;
-  flex: 0 0 auto;
-  max-width: 100%;
 }
 
 .iconButton {
@@ -444,7 +432,8 @@
   align-items: center;
   padding: 0 7px;
   border-radius: var(--pl-radius-tag);
-  background: var(--pl-surface-raised);
+  /* Not --pl-surface-raised: it matches the account card's hover background. */
+  background: var(--pl-border);
   color: var(--pl-text-secondary);
   font-size: 11px;
   font-weight: 500;
@@ -633,7 +622,9 @@
   flex: 0 0 auto;
   overflow: hidden;
   border-radius: 999px;
-  background: var(--pl-surface-raised);
+  /* Not --pl-surface-raised: the account card uses that as its hover
+     background, which made the empty track disappear on hover. */
+  background: var(--pl-border-strong);
 }
 
 .quotaFill {
@@ -1050,10 +1041,6 @@
 }
 
 @media (max-width: 760px) {
-  .providerSearch {
-    width: 140px;
-  }
-
   .detailActions,
   .accountControls {
     width: 100%;
