@@ -5,6 +5,7 @@ import {
   CalendarCheck,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Circle,
   CircleAlert,
   Eye,
@@ -121,7 +122,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     Record<string, Record<string, boolean>>
   >({});
   const [modelSearch, setModelSearch] = React.useState('');
-  const [providerSearch, setProviderSearch] = React.useState('');
+  const [showAllProviders, setShowAllProviders] = React.useState(false);
   const autoFetchedUsageRef = React.useRef(new Set<string>());
   const lastRefreshKeyRef = React.useRef(refreshKey);
   const accountListRef = React.useRef<HTMLDivElement>(null);
@@ -215,18 +216,6 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     [selectedProvider],
   );
 
-  const filteredProviders = React.useMemo(() => {
-    const needle = providerSearch.trim().toLowerCase();
-    if (!needle) {
-      return providers;
-    }
-    return providers.filter((provider) =>
-      `${provider.name} ${provider.id} ${provider.spec} ${provider.npm}`
-        .toLowerCase()
-        .includes(needle),
-    );
-  }, [providerSearch, providers]);
-
   React.useEffect(() => {
     setModelSearch('');
   }, [selectedProvider?.id]);
@@ -300,8 +289,24 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     );
   }, [modelSearch, selectedProvider?.models]);
 
-  const accountCountFor = (providerId: string) =>
-    accounts.filter((account) => account.provider === providerId).length;
+  const accountCountByProvider = React.useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const account of accounts) {
+      counts[account.provider] = (counts[account.provider] ?? 0) + 1;
+    }
+    return counts;
+  }, [accounts]);
+
+  // Collapse channels nobody has signed in to. When every channel is empty,
+  // keep the first three visible so the picker never becomes a blank strip.
+  const providersWithAccounts = providers.filter(
+    (provider) => (accountCountByProvider[provider.id] ?? 0) > 0,
+  );
+  const collapsedProviders = providersWithAccounts.length > 0
+    ? providersWithAccounts
+    : providers.slice(0, 3);
+  const visibleProviders = showAllProviders ? providers : collapsedProviders;
+  const hiddenProviderCount = providers.length - collapsedProviders.length;
 
   const getAccountLabel = (account: PluginAccountSummary) =>
     account.displayName || account.account;
@@ -734,14 +739,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     <div className={styles.view}>
       <div className={styles.providerPicker}>
         <div className={styles.providerChips}>
-          {filteredProviders.length === 0 ? (
-            <span className={styles.chipsEmpty}>
-              {t('plugins.accounts.providerSearchEmpty')}
-            </span>
-          ) : null}
-          {filteredProviders.map((provider) => {
+          {visibleProviders.map((provider) => {
             const health = getProviderHealth(provider);
-            const accountCount = accountCountFor(provider.id);
+            const accountCount = accountCountByProvider[provider.id] ?? 0;
             return (
               <button
                 key={provider.id}
@@ -770,14 +770,25 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             );
           })}
         </div>
-        <Input
-          allowClear
-          value={providerSearch}
-          onChange={(event) => setProviderSearch(event.target.value)}
-          prefix={<Search size={13} aria-hidden="true" />}
-          placeholder={t('plugins.accounts.providerSearch')}
-          className={styles.providerSearch}
-        />
+        {hiddenProviderCount > 0 ? (
+          <button
+            type="button"
+            className={styles.textButton}
+            aria-expanded={showAllProviders}
+            onClick={() => setShowAllProviders((current) => !current)}
+          >
+            <span>
+              {showAllProviders
+                ? t('plugins.accounts.hideHiddenProviders')
+                : t('plugins.accounts.showHiddenProviders', { count: hiddenProviderCount })}
+            </span>
+            {showAllProviders ? (
+              <ChevronUp size={13} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={13} aria-hidden="true" />
+            )}
+          </button>
+        ) : null}
         <Tooltip title={t('plugins.accounts.refresh')}>
           <button
             type="button"

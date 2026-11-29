@@ -286,7 +286,9 @@ export const buildPluginQuotaRows = (
       balanceText: window.balance == null
         ? ''
         : `${formatAmount(window.balance, language)} ${window.unit}`.trim(),
-      displayText: window.display,
+      // The host already renders the window's structured count; the vendor's
+      // display text is its fallback, so showing both duplicates the amount.
+      displayText: amountText ? '' : window.display,
       resetAt: window.resetsAt || derivedResetAt,
       runsOutAt: window.runsOutAt,
       credits: window.credits,

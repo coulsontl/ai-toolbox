@@ -104,6 +104,34 @@ test('buildPluginQuotaRows normalizes percent, amount and balance windows', () =
   assert.equal(rows[2].displayText, 'Credits left');
 });
 
+test('buildPluginQuotaRows prefers the structured amount over duplicate display text', () => {
+  const rows = buildPluginQuotaRows(
+    {
+      windows: [
+        windowOf({
+          name: 'Add-on credits',
+          amount: 0,
+          limit: 1200,
+          unit: 'credits',
+          display: '0 / 1200 credits',
+        }),
+        windowOf({
+          name: 'prepaid',
+          amount: 130,
+          unit: 'credits',
+          display: '130 credits',
+        }),
+      ],
+    } as unknown as PluginUsage,
+    'en-US',
+  );
+
+  assert.equal(rows[0].amountText, '0 / 1,200 credits');
+  assert.equal(rows[0].displayText, '');
+  assert.equal(rows[1].amountText, '130 credits');
+  assert.equal(rows[1].displayText, '');
+});
+
 test('buildPluginQuotaRows marks low remaining allowance as warning or error', () => {
   const rows = buildPluginQuotaRows(
     {

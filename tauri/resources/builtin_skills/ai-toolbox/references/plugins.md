@@ -229,6 +229,7 @@ export default async function plugin(input) {
 - `auth.methods` 的元素类型为 `api` 或 `oauth`。`api` 方法可以只用内置 Key 输入框；声明 `prompts` + `authorize` 时可以自己追问多个字段。
 - `magpie.providers` 是插件声明的 provider ID 列表；`auth.provider` 是其中实际负责登录的 ID。
 - `auth.usage` 的 `windows` 只返回真实额度窗口；窗口之间的视觉分隔（模型组竖线）由宿主按实际换行绘制，不要返回 `{ name: "│" }` 之类的伪窗口——它会污染额度快照，并在 `windows` 非空时挡住基于 `balance` 的耗尽判断。
+- `windows[]` 的额度优先用结构化 `amount` / `limit` / `unit` 表达；`display` 是宿主无法格式化额度时的兜底文本，不是与结构化额度并排显示的补充文案。宿主已经有结构化额度时不会再显示 `display`，不要用 `display` 重复同一份数字。
 - 不要手工修改 `plugin-auth.json`。凭据以 `0600` 权限保存在应用数据目录，日志会自动脱敏。
 
 ### 3.1 `npm` 与协议映射
