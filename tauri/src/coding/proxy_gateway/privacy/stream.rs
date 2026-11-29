@@ -1,4 +1,5 @@
 //! Per-logical-channel restoration shared by SSE and Responses WebSocket.
+use super::payload::{self, ClosureOps};
 use super::{PrivacyRequest, TOKEN_PREFIX};
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
@@ -6,6 +7,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 
 const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// A held tail only ever contains a partial placeholder or a partial escape.
+const MAX_TAIL_BYTES: usize = 256;
 type BodyStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, String>> + Send + 'static>>;
 
 struct Fragment {
@@ -13,17 +16,12 @@ struct Fragment {
     pointer: String,
     json: bool,
 }
+
 struct Tail {
     text: String,
     frame: u64,
     pointer: String,
-    json: bool,
-    string_scan: Option<JsonStringScan>,
-}
-
-struct JsonStringScan {
-    offset: usize,
-    escaped: bool,
+    argument: Option<ArgumentStream>,
 }
 
 struct Frame {
@@ -75,6 +73,578 @@ impl Frame {
     }
 }
 
+/// Incremental restorer for a tool-arguments JSON string. It emits complete
+/// prefixes immediately and holds only a few bytes that may still be an
+/// unfinished placeholder or escape, so a 100 KiB file write never blocks.
+struct ArgumentStream {
+    in_string: bool,
+    /// True when the current string is an object key.
+    string_is_key: bool,
+    /// Tracks whether the decoded value is itself a JSON object/array, so a
+    /// restored original needs one extra escaping layer. Plain text that merely
+    /// starts with `{`/`[` (TOML, shell tests, Rust blocks) stays single-layer.
+    inner_json: InnerJson,
+    /// A `\uD83C` half of a UTF-16 surrogate pair waits for its low half.
+    pending_high_surrogate: Option<u16>,
+    escaped: bool,
+    unicode_remaining: u8,
+    unicode_hex: String,
+    decoded_tail: String,
+    raw_key: String,
+    containers: Vec<bool>,
+    expecting_key: bool,
+}
+
+impl Default for ArgumentStream {
+    fn default() -> Self {
+        Self {
+            in_string: false,
+            string_is_key: false,
+            inner_json: InnerJson::default(),
+            pending_high_surrogate: None,
+            escaped: false,
+            unicode_remaining: 0,
+            unicode_hex: String::new(),
+            decoded_tail: String::new(),
+            raw_key: String::new(),
+            containers: Vec::new(),
+            expecting_key: false,
+        }
+    }
+}
+
+impl ArgumentStream {
+    fn in_object(&self) -> bool {
+        self.containers.last().copied().unwrap_or(false)
+    }
+
+    fn push(&mut self, text: &str, request: &PrivacyRequest) -> Result<String, String> {
+        let mut output = String::new();
+        for character in text.chars() {
+            if !self.in_string {
+                match character {
+                    '"' => {
+                        self.in_string = true;
+                        self.string_is_key = self.in_object() && self.expecting_key;
+                        self.inner_json = InnerJson::default();
+                        self.pending_high_surrogate = None;
+                        self.decoded_tail.clear();
+                        self.raw_key.clear();
+                        if self.string_is_key {
+                            self.raw_key.push('"');
+                        } else {
+                            output.push('"');
+                        }
+                    }
+                    '{' => {
+                        self.containers.push(true);
+                        self.expecting_key = true;
+                        output.push(character);
+                    }
+                    '[' => {
+                        self.containers.push(false);
+                        output.push(character);
+                    }
+                    '}' | ']' => {
+                        self.containers.pop();
+                        output.push(character);
+                    }
+                    ',' => {
+                        if self.in_object() {
+                            self.expecting_key = true;
+                        }
+                        output.push(character);
+                    }
+                    ':' => {
+                        self.expecting_key = false;
+                        output.push(character);
+                    }
+                    _ => output.push(character),
+                }
+                continue;
+            }
+            if self.string_is_key {
+                self.raw_key.push(character);
+                if character == '"' && !self.escaped {
+                    self.in_string = false;
+                    self.escaped = false;
+                    let literal = std::mem::take(&mut self.raw_key);
+                    let decoded: String = serde_json::from_str(&literal)
+                        .map_err(|_| "privacy_tool_arguments_invalid: invalid JSON key")?;
+                    let restored = request.restore_text(&decoded, false)?.0;
+                    if restored == decoded {
+                        // Preserve the exact original escape spelling when the
+                        // key did not contain a placeholder.
+                        output.push_str(&literal);
+                    } else {
+                        output.push_str(
+                            &serde_json::to_string(&restored)
+                                .map_err(|_| "privacy_tool_arguments_invalid: invalid JSON key")?,
+                        );
+                    }
+                } else if character == '\\' && !self.escaped {
+                    self.escaped = true;
+                } else {
+                    self.escaped = false;
+                }
+                continue;
+            }
+            if self.unicode_remaining > 0 {
+                self.unicode_hex.push(character);
+                self.unicode_remaining -= 1;
+                if self.unicode_remaining == 0 {
+                    let code = u32::from_str_radix(&self.unicode_hex, 16)
+                        .map_err(|_| "privacy_tool_arguments_invalid: invalid unicode escape")?;
+                    self.unicode_hex.clear();
+                    if let Some(high) = self.pending_high_surrogate.take() {
+                        if !(0xDC00..=0xDFFF).contains(&code) {
+                            return Err(
+                                "privacy_tool_arguments_invalid: invalid unicode surrogate pair"
+                                    .into(),
+                            );
+                        }
+                        let combined =
+                            0x10000 + ((u32::from(high) - 0xD800) << 10) + (code - 0xDC00);
+                        let decoded = char::from_u32(combined).ok_or(
+                            "privacy_tool_arguments_invalid: invalid unicode surrogate pair",
+                        )?;
+                        self.push_decoded(decoded);
+                        self.flush_safe(request, &mut output)?;
+                    } else if (0xD800..=0xDBFF).contains(&code) {
+                        // High half: wait for the following `\u` low half.
+                        self.pending_high_surrogate = Some(code as u16);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(
+                            "privacy_tool_arguments_invalid: unpaired unicode surrogate".into()
+                        );
+                    } else {
+                        let decoded = char::from_u32(code)
+                            .ok_or("privacy_tool_arguments_invalid: invalid unicode escape")?;
+                        self.push_decoded(decoded);
+                        self.flush_safe(request, &mut output)?;
+                    }
+                }
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+                if self.pending_high_surrogate.is_some() && character != 'u' {
+                    return Err(
+                        "privacy_tool_arguments_invalid: invalid unicode surrogate pair".into(),
+                    );
+                }
+                match character {
+                    'u' => {
+                        self.unicode_remaining = 4;
+                        self.unicode_hex.clear();
+                    }
+                    'n' => self.push_decoded('\n'),
+                    'r' => self.push_decoded('\r'),
+                    't' => self.push_decoded('\t'),
+                    'b' => self.push_decoded('\u{0008}'),
+                    'f' => self.push_decoded('\u{000c}'),
+                    '"' => self.push_decoded('"'),
+                    '\\' => self.push_decoded('\\'),
+                    '/' => self.push_decoded('/'),
+                    _ => {
+                        return Err("privacy_tool_arguments_invalid: invalid escape sequence".into())
+                    }
+                }
+                if self.unicode_remaining == 0 {
+                    self.flush_safe(request, &mut output)?;
+                }
+                continue;
+            }
+            if self.pending_high_surrogate.is_some() && character != '\\' {
+                return Err(
+                    "privacy_tool_arguments_invalid: incomplete unicode surrogate pair".into(),
+                );
+            }
+            match character {
+                '\\' => self.escaped = true,
+                '"' => {
+                    self.in_string = false;
+                    self.flush_all(request, &mut output)?;
+                    output.push('"');
+                }
+                _ => {
+                    self.push_decoded(character);
+                    self.flush_safe(request, &mut output)?;
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    /// Records decoded text and feeds the inner JSON prefix validator. A token
+    /// restored in a real inner JSON string needs one extra escaping layer.
+    fn push_decoded(&mut self, character: char) {
+        self.inner_json.push(character);
+        self.decoded_tail.push(character);
+    }
+
+    fn flush_safe(&mut self, request: &PrivacyRequest, output: &mut String) -> Result<(), String> {
+        let split = complete_prefix_len(&self.decoded_tail);
+        if split == 0 {
+            return Ok(());
+        }
+        let restored = request
+            .restore_text(&self.decoded_tail[..split], self.inner_json.nested())?
+            .0;
+        push_escaped(output, &restored);
+        self.decoded_tail.drain(..split);
+        if self.decoded_tail.len() > MAX_TAIL_BYTES {
+            return Err("privacy_stream_buffer_limit".into());
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self, request: &PrivacyRequest, output: &mut String) -> Result<(), String> {
+        if self.decoded_tail.is_empty() {
+            return Ok(());
+        }
+        let restored = request
+            .restore_text(&self.decoded_tail, self.inner_json.nested())?
+            .0;
+        push_escaped(output, &restored);
+        self.decoded_tail.clear();
+        Ok(())
+    }
+
+    fn finish(&mut self, request: &PrivacyRequest) -> Result<String, String> {
+        if self.in_string
+            || self.escaped
+            || self.unicode_remaining > 0
+            || self.pending_high_surrogate.is_some()
+        {
+            return Err("privacy_tool_arguments_invalid: incomplete JSON string".into());
+        }
+        let mut output = String::new();
+        self.flush_all(request, &mut output)?;
+        Ok(output)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InnerKind {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InnerNumber {
+    Minus,
+    Zero,
+    Integer,
+    Dot,
+    Fraction,
+    Exponent,
+    ExponentSign,
+    ExponentDigits,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InnerExpect {
+    Value { allow_close: bool },
+    Key { allow_close: bool },
+    Colon,
+    CommaOrEnd,
+    Number(InnerNumber),
+    Literal(&'static [u8], usize),
+}
+
+/// Validates a decoded string as a *prefix* of a JSON object/array. It only
+/// decides whether restoring a placeholder here needs an extra string-escape
+/// layer; it never rewrites anything. Plain text such as `[dependencies]`,
+/// `[ -f x ]` or `{ let x = 1; }` becomes invalid before any placeholder can be
+/// mistaken for an inner JSON value.
+struct InnerJson {
+    valid: bool,
+    started: bool,
+    complete: bool,
+    stack: Vec<InnerKind>,
+    expect: InnerExpect,
+    in_string: bool,
+    string_is_key: bool,
+    string_escaped: bool,
+    unicode_remaining: u8,
+}
+
+impl Default for InnerJson {
+    fn default() -> Self {
+        Self {
+            valid: true,
+            started: false,
+            complete: false,
+            stack: Vec::new(),
+            expect: InnerExpect::default(),
+            in_string: false,
+            string_is_key: false,
+            string_escaped: false,
+            unicode_remaining: 0,
+        }
+    }
+}
+
+impl Default for InnerExpect {
+    fn default() -> Self {
+        Self::Value { allow_close: false }
+    }
+}
+
+impl InnerJson {
+    fn nested(&self) -> bool {
+        self.valid && self.started
+    }
+
+    fn push(&mut self, character: char) {
+        if !self.valid {
+            return;
+        }
+        if self.complete {
+            if !character.is_whitespace() {
+                self.valid = false;
+            }
+            return;
+        }
+        if self.in_string {
+            if self.unicode_remaining > 0 {
+                self.unicode_remaining -= 1;
+                return;
+            }
+            if self.string_escaped {
+                self.string_escaped = false;
+                if character == 'u' {
+                    self.unicode_remaining = 4;
+                }
+                return;
+            }
+            match character {
+                '\\' => self.string_escaped = true,
+                '"' => {
+                    self.in_string = false;
+                    self.expect = if self.string_is_key {
+                        InnerExpect::Colon
+                    } else {
+                        InnerExpect::CommaOrEnd
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+        match self.expect {
+            InnerExpect::Value { allow_close } => {
+                if character.is_whitespace() {
+                    return;
+                }
+                if character == ']'
+                    && allow_close
+                    && matches!(self.stack.last(), Some(InnerKind::Array))
+                {
+                    self.close_container();
+                    return;
+                }
+                self.begin_value(character);
+            }
+            InnerExpect::Key { allow_close } => {
+                if character.is_whitespace() {
+                    return;
+                }
+                if character == '}'
+                    && allow_close
+                    && matches!(self.stack.last(), Some(InnerKind::Object))
+                {
+                    self.close_container();
+                    return;
+                }
+                if character == '"' {
+                    self.start_string(true);
+                } else {
+                    self.valid = false;
+                }
+            }
+            InnerExpect::Colon => {
+                if character.is_whitespace() {
+                    return;
+                }
+                if character == ':' {
+                    self.expect = InnerExpect::Value { allow_close: false };
+                } else {
+                    self.valid = false;
+                }
+            }
+            InnerExpect::CommaOrEnd => {
+                if character.is_whitespace() {
+                    return;
+                }
+                match character {
+                    ',' => {
+                        self.expect = match self.stack.last() {
+                            Some(InnerKind::Object) => InnerExpect::Key { allow_close: false },
+                            Some(InnerKind::Array) => InnerExpect::Value { allow_close: false },
+                            None => {
+                                self.valid = false;
+                                return;
+                            }
+                        };
+                    }
+                    '}' if matches!(self.stack.last(), Some(InnerKind::Object)) => {
+                        self.close_container()
+                    }
+                    ']' if matches!(self.stack.last(), Some(InnerKind::Array)) => {
+                        self.close_container()
+                    }
+                    _ => self.valid = false,
+                }
+            }
+            InnerExpect::Number(number) => match next_number(number, character) {
+                NumberStep::Continue(next) => self.expect = InnerExpect::Number(next),
+                NumberStep::Finish => {
+                    self.expect = InnerExpect::CommaOrEnd;
+                    self.push(character);
+                }
+                NumberStep::Invalid => self.valid = false,
+            },
+            InnerExpect::Literal(rest, index) => {
+                if character.is_ascii() && rest.get(index) == Some(&(character as u8)) {
+                    if index + 1 == rest.len() {
+                        self.expect = InnerExpect::CommaOrEnd;
+                    } else {
+                        self.expect = InnerExpect::Literal(rest, index + 1);
+                    }
+                } else {
+                    self.valid = false;
+                }
+            }
+        }
+    }
+
+    fn begin_value(&mut self, character: char) {
+        if !self.started {
+            match character {
+                '{' => {
+                    self.started = true;
+                    self.stack.push(InnerKind::Object);
+                    self.expect = InnerExpect::Key { allow_close: true };
+                }
+                '[' => {
+                    self.started = true;
+                    self.stack.push(InnerKind::Array);
+                    self.expect = InnerExpect::Value { allow_close: true };
+                }
+                _ => self.valid = false,
+            }
+            return;
+        }
+        match character {
+            '{' => {
+                self.stack.push(InnerKind::Object);
+                self.expect = InnerExpect::Key { allow_close: true };
+            }
+            '[' => {
+                self.stack.push(InnerKind::Array);
+                self.expect = InnerExpect::Value { allow_close: true };
+            }
+            '"' => self.start_string(false),
+            't' => self.expect = InnerExpect::Literal(b"true", 1),
+            'f' => self.expect = InnerExpect::Literal(b"false", 1),
+            'n' => self.expect = InnerExpect::Literal(b"null", 1),
+            '-' => self.expect = InnerExpect::Number(InnerNumber::Minus),
+            '0' => self.expect = InnerExpect::Number(InnerNumber::Zero),
+            '1'..='9' => self.expect = InnerExpect::Number(InnerNumber::Integer),
+            _ => self.valid = false,
+        }
+    }
+
+    fn start_string(&mut self, is_key: bool) {
+        self.in_string = true;
+        self.string_is_key = is_key;
+        self.string_escaped = false;
+        self.unicode_remaining = 0;
+    }
+
+    fn close_container(&mut self) {
+        self.stack.pop();
+        self.expect = InnerExpect::CommaOrEnd;
+        if self.stack.is_empty() {
+            self.complete = true;
+        }
+    }
+}
+
+enum NumberStep {
+    Continue(InnerNumber),
+    Finish,
+    Invalid,
+}
+
+fn next_number(state: InnerNumber, character: char) -> NumberStep {
+    let digit = character.is_ascii_digit();
+    match state {
+        InnerNumber::Minus => match character {
+            '0' => NumberStep::Continue(InnerNumber::Zero),
+            '1'..='9' => NumberStep::Continue(InnerNumber::Integer),
+            _ => NumberStep::Invalid,
+        },
+        InnerNumber::Zero => match character {
+            '.' => NumberStep::Continue(InnerNumber::Dot),
+            'e' | 'E' => NumberStep::Continue(InnerNumber::Exponent),
+            _ if digit => NumberStep::Invalid,
+            _ if json_delimiter(character) => NumberStep::Finish,
+            _ => NumberStep::Invalid,
+        },
+        InnerNumber::Integer => match character {
+            '0'..='9' => NumberStep::Continue(InnerNumber::Integer),
+            '.' => NumberStep::Continue(InnerNumber::Dot),
+            'e' | 'E' => NumberStep::Continue(InnerNumber::Exponent),
+            _ if json_delimiter(character) => NumberStep::Finish,
+            _ => NumberStep::Invalid,
+        },
+        InnerNumber::Dot => {
+            if digit {
+                NumberStep::Continue(InnerNumber::Fraction)
+            } else {
+                NumberStep::Invalid
+            }
+        }
+        InnerNumber::Fraction => match character {
+            '0'..='9' => NumberStep::Continue(InnerNumber::Fraction),
+            'e' | 'E' => NumberStep::Continue(InnerNumber::Exponent),
+            _ if json_delimiter(character) => NumberStep::Finish,
+            _ => NumberStep::Invalid,
+        },
+        InnerNumber::Exponent => match character {
+            '+' | '-' => NumberStep::Continue(InnerNumber::ExponentSign),
+            '0'..='9' => NumberStep::Continue(InnerNumber::ExponentDigits),
+            _ => NumberStep::Invalid,
+        },
+        InnerNumber::ExponentSign => {
+            if digit {
+                NumberStep::Continue(InnerNumber::ExponentDigits)
+            } else {
+                NumberStep::Invalid
+            }
+        }
+        InnerNumber::ExponentDigits => match character {
+            '0'..='9' => NumberStep::Continue(InnerNumber::ExponentDigits),
+            _ if json_delimiter(character) => NumberStep::Finish,
+            _ => NumberStep::Invalid,
+        },
+    }
+}
+
+fn json_delimiter(character: char) -> bool {
+    character.is_whitespace() || matches!(character, ',' | ']' | '}')
+}
+
+fn push_escaped(output: &mut String, text: &str) {
+    match serde_json::to_string(text) {
+        Ok(encoded) => output.push_str(&encoded[1..encoded.len() - 1]),
+        Err(_) => output.push_str(text),
+    }
+}
+
 pub(crate) struct EventRestorer {
     request: PrivacyRequest,
     tails: HashMap<String, Tail>,
@@ -82,8 +652,6 @@ pub(crate) struct EventRestorer {
     bytes: usize,
     sequence: u64,
     argument_channels: HashSet<String>,
-    signed_channels: HashSet<String>,
-    changed_channels: HashSet<String>,
 }
 
 impl EventRestorer {
@@ -95,8 +663,6 @@ impl EventRestorer {
             bytes: 0,
             sequence: 0,
             argument_channels: HashSet::new(),
-            signed_channels: HashSet::new(),
-            changed_channels: HashSet::new(),
         }
     }
 
@@ -113,6 +679,10 @@ impl EventRestorer {
     }
 
     fn push_inner(&mut self, raw: Vec<u8>, sse: bool) -> Result<Vec<Vec<u8>>, String> {
+        // Once a frame failed to restore, no later frame may be emitted: the
+        // caller has already been told the turn is broken. Usage is still
+        // observed below so a failed turn keeps the upstream token counts.
+        let already_failed = self.request.detail().failed;
         self.bytes = self.bytes.saturating_add(raw.len());
         if self.bytes > MAX_BUFFER_BYTES {
             return Err("privacy_stream_buffer_limit".into());
@@ -151,6 +721,9 @@ impl EventRestorer {
         if value.is_some() {
             self.request.observe_usage(data.as_bytes());
         }
+        if already_failed {
+            return Err("privacy_restore_failed: request already failed".into());
+        }
         let terminal = done
             || value.as_ref().is_some_and(|value| {
                 matches!(
@@ -175,23 +748,12 @@ impl EventRestorer {
         self.sequence += 1;
         if let Some(value) = &mut value {
             self.request.remember_response(value);
-            for channel in signed_channels(value) {
-                if self.changed_channels.contains(&channel) {
-                    return Err(
-                        "privacy_signed_payload: signature arrived after changed content".into(),
-                    );
-                }
-                self.signed_channels.insert(channel);
-            }
-            if self.signed_channels.len() > 1024 || self.changed_channels.len() > 1024 {
-                return Err("privacy_stream_channel_limit".into());
-            }
             let mut fragments = fragments(value);
             for fragment in &mut fragments {
                 if fragment.channel.starts_with("gemini:") {
                     if let Some(prefix) = fragment.channel.strip_suffix(":text") {
                         let thinking_channel = format!("{prefix}:thinking");
-                        // A missing thought flag cannot turn an unfinished signed token
+                        // A missing thought flag cannot turn an unfinished token
                         // into public text midway through its fragments.
                         if self.tails.contains_key(&thinking_channel) {
                             fragment.channel = thinking_channel;
@@ -212,62 +774,58 @@ impl EventRestorer {
                 })
                 .collect::<Vec<_>>();
             self.request.transform_value(value, true)?;
-            for (channel, pointer) in gemini_part_paths(value) {
-                let pointer = format!("{pointer}/functionCall");
-                if value.pointer(&pointer)
-                    != original.as_ref().and_then(|value| value.pointer(&pointer))
-                {
-                    self.changed_channels.insert(channel);
-                }
-            }
             for (fragment, string) in fragments.into_iter().zip(strings) {
-                let (mut combined, string_scan) =
-                    if let Some(tail) = self.tails.remove(&fragment.channel) {
-                        (tail.text + &string, tail.string_scan)
-                    } else {
-                        (string, None)
-                    };
-                let (restored, split, string_scan) = if fragment.json {
+                let emitted = if fragment.json {
                     if self.argument_channels.len() >= 1024
                         && !self.argument_channels.contains(&fragment.channel)
                     {
                         return Err("privacy_stream_channel_limit".into());
                     }
                     self.argument_channels.insert(fragment.channel.clone());
-                    restore_argument_fragment(&combined, false, &self.request, string_scan)?
-                } else {
-                    let split = complete_prefix_len(&combined);
-                    (
-                        self.request.restore_text(&combined[..split], false)?.0,
-                        split,
-                        None,
-                    )
-                };
-                if restored != combined[..split] {
-                    if self.signed_channels.contains(&fragment.channel)
-                        || (fragment.channel.starts_with("anthropic:")
-                            && fragment.channel.ends_with(":thinking"))
-                    {
-                        return Err("privacy_signed_payload: cannot restore signed deltas".into());
-                    }
-                    self.changed_channels.insert(fragment.channel.clone());
-                }
-                *value
-                    .pointer_mut(&fragment.pointer)
-                    .expect("fragment retained") = Value::String(restored);
-                if split < combined.len() {
-                    combined.drain(..split);
+                    let mut argument = self
+                        .tails
+                        .remove(&fragment.channel)
+                        .and_then(|tail| tail.argument)
+                        .unwrap_or_default();
+                    let emitted = argument.push(&string, &self.request)?;
                     self.tails.insert(
                         fragment.channel,
                         Tail {
-                            text: combined,
+                            text: String::new(),
                             frame: self.sequence,
-                            pointer: fragment.pointer,
-                            json: fragment.json,
-                            string_scan,
+                            pointer: fragment.pointer.clone(),
+                            argument: Some(argument),
                         },
                     );
-                }
+                    emitted
+                } else {
+                    let mut combined = if let Some(tail) = self.tails.remove(&fragment.channel) {
+                        tail.text + &string
+                    } else {
+                        string
+                    };
+                    let split = complete_prefix_len(&combined);
+                    let restored = self.request.restore_text(&combined[..split], false)?.0;
+                    if split < combined.len() {
+                        combined.drain(..split);
+                        // The held suffix now belongs to this fragment. Keeping
+                        // the previous pointer would make flush_tails look for
+                        // an old pointer in the new frame (Anthropic start→delta).
+                        self.tails.insert(
+                            fragment.channel,
+                            Tail {
+                                text: combined,
+                                frame: self.sequence,
+                                pointer: fragment.pointer.clone(),
+                                argument: None,
+                            },
+                        );
+                    }
+                    restored
+                };
+                *value
+                    .pointer_mut(&fragment.pointer)
+                    .expect("fragment retained") = Value::String(emitted);
             }
         }
         self.frames.push_back(Frame {
@@ -310,31 +868,49 @@ impl EventRestorer {
                     }
                 }
             }
-            if value.get("type").and_then(Value::as_str) == Some("content_block_stop") {
-                self.flush_tails(Some(&format!(
-                    "anthropic:{}:",
-                    value
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default()
-                )))?;
+            match value.get("type").and_then(Value::as_str) {
+                Some("content_block_stop") => {
+                    self.flush_tails(Some(&format!(
+                        "anthropic:{}:",
+                        value
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default()
+                    )))?;
+                }
+                // Every Responses `*.done` event flushes the matching logical
+                // channel, even when no finish reason or response.completed
+                // follows. The item-level event closes all response channels.
+                Some(event) if event.starts_with("response.") && event.ends_with(".done") => {
+                    if let Some(prefix) = event.strip_suffix(".done") {
+                        if prefix == "response.output_item" {
+                            self.flush_tails(Some("responses:"))?;
+                        } else {
+                            self.flush_tails(Some(&format!("responses:{prefix}.delta:")))?;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         self.drain_ready()
     }
 
     fn flush_tails(&mut self, channel_prefix: Option<&str>) -> Result<(), String> {
-        for (channel, tail) in &self.tails {
-            if channel_prefix.is_some_and(|prefix| !channel.starts_with(prefix)) {
+        let channels = self
+            .tails
+            .keys()
+            .filter(|channel| channel_prefix.is_none_or(|prefix| channel.starts_with(prefix)))
+            .cloned()
+            .collect::<Vec<_>>();
+        for channel in channels {
+            let Some(tail) = self.tails.remove(&channel) else {
                 continue;
-            }
-            let remainder = if tail.json {
-                restore_argument_fragment(&tail.text, true, &self.request, None)?.0
+            };
+            let remainder = if let Some(mut argument) = tail.argument {
+                argument.finish(&self.request)?
             } else {
-                if tail.text.contains(TOKEN_PREFIX) {
-                    return Err("privacy_token_incomplete".into());
-                }
-                tail.text.clone()
+                self.request.restore_text(&tail.text, false)?.0
             };
             let field = self
                 .frames
@@ -350,17 +926,26 @@ impl EventRestorer {
                 + &remainder;
             *field = Value::String(string);
         }
-        self.tails
-            .retain(|channel, _| channel_prefix.is_some_and(|prefix| !channel.starts_with(prefix)));
         Ok(())
     }
 
     fn drain_ready(&mut self) -> Result<Vec<Vec<u8>>, String> {
-        if !self.tails.is_empty() {
-            return Ok(Vec::new());
+        let first_blocked = self
+            .frames
+            .iter()
+            .filter(|frame| self.tails.values().any(|tail| tail.frame == frame.sequence))
+            .map(|frame| frame.sequence)
+            .min();
+        let mut ready = Vec::new();
+        while let Some(frame) = self.frames.front() {
+            if Some(frame.sequence) == first_blocked {
+                break;
+            }
+            let frame = self.frames.pop_front().expect("front checked");
+            ready.push(frame.render()?);
         }
-        self.bytes = 0;
-        self.frames.drain(..).map(Frame::render).collect()
+        self.bytes = self.frames.iter().map(|frame| frame.raw.len()).sum();
+        Ok(ready)
     }
 
     pub(crate) fn finish(&mut self) -> Result<Vec<Vec<u8>>, String> {
@@ -372,112 +957,28 @@ impl EventRestorer {
     }
 }
 
-/// Buffer a JSON string until it can be decoded. Tool values may themselves contain JSON,
-/// and a placeholder's underscores can be unicode-escaped across arbitrary event boundaries.
-fn restore_argument_fragment(
-    text: &str,
-    final_fragment: bool,
-    request: &PrivacyRequest,
-    mut string_scan: Option<JsonStringScan>,
-) -> Result<(String, usize, Option<JsonStringScan>), String> {
-    let mut output = String::new();
-    let mut offset = 0;
-    while let Some(start) = text[offset..].find('"') {
-        let start = offset + start;
-        let prefix = &text[offset..start];
-        if prefix.contains(TOKEN_PREFIX) {
-            return Err(
-                "privacy_tool_arguments_invalid: placeholder is outside a JSON string".into(),
-            );
-        }
-        output.push_str(prefix);
-        let scan = string_scan.take().unwrap_or(JsonStringScan {
-            offset: 1,
-            escaped: false,
-        });
-        let mut escaped = scan.escaped;
-        let end = text[start + scan.offset..]
-            .char_indices()
-            .find_map(|(index, character)| {
-                if escaped {
-                    escaped = false;
-                } else if character == '\\' {
-                    escaped = true;
-                } else if character == '"' {
-                    return Some(start + scan.offset + index + 1);
-                }
-                None
-            });
-        let Some(end) = end else {
-            if final_fragment {
-                return Err("privacy_tool_arguments_invalid: incomplete JSON string".into());
-            }
-            return Ok((
-                output,
-                start,
-                Some(JsonStringScan {
-                    offset: text.len() - start,
-                    escaped,
-                }),
-            ));
-        };
-        let next = text[end..]
-            .chars()
-            .find(|character| !character.is_whitespace());
-        if next.is_none() && !final_fragment {
-            return Ok((
-                output,
-                start,
-                Some(JsonStringScan {
-                    offset: end - start - 1,
-                    escaped: false,
-                }),
-            ));
-        }
-        let literal = &text[start..end];
-        let decoded: String = serde_json::from_str(literal)
-            .map_err(|_| "privacy_tool_arguments_invalid: invalid JSON string")?;
-        let mut value = Value::String(decoded);
-        let changed = next != Some(':')
-            && super::payload::transform_business(
-                &mut value,
-                &mut |text, _| request.restore_text(text, false).map(|restored| restored.0),
-                true,
-            )?;
-        if changed {
-            output.push_str(&value.to_string());
-        } else {
-            output.push_str(literal);
-        }
-        offset = end;
-    }
-    let remainder = &text[offset..];
-    if remainder.contains(TOKEN_PREFIX) {
-        return Err("privacy_tool_arguments_invalid: placeholder is outside a JSON string".into());
-    }
-    let split = if final_fragment {
-        remainder.len()
-    } else {
-        complete_prefix_len(remainder)
-    };
-    output.push_str(&remainder[..split]);
-    Ok((output, offset + split, None))
-}
-
-/// Find only an unfinished token/prefix; ordinary braces and completed token suffixes are not held.
+/// Find only an unfinished legal token/prefix; ordinary literals and completed
+/// tokens are not held.
 fn complete_prefix_len(text: &str) -> usize {
     let mut offset = 0;
-    while let Some(start) = text[offset..].find(TOKEN_PREFIX) {
-        let start = offset + start;
-        let suffix = start + TOKEN_PREFIX.len();
-        let Some(end) = text[suffix..].find("__") else {
-            return start;
-        };
-        offset = suffix + end + 2;
+    while let Some(start) = super::next_placeholder_start(text, offset) {
+        match super::parse_placeholder(text, start) {
+            super::PlaceholderParse::Valid { end, .. } => offset = end,
+            super::PlaceholderParse::Incomplete => return start,
+            super::PlaceholderParse::NotPlaceholder { consumed } => {
+                offset = start + consumed.max(1)
+            }
+        }
     }
     let remainder = &text[offset..];
     for count in (1..TOKEN_PREFIX.len()).rev() {
         if remainder.ends_with(&TOKEN_PREFIX[..count]) {
+            return text.len() - count;
+        }
+    }
+    const ESCAPED: &str = "\\_\\_AITB\\_PRIV\\_";
+    for count in (1..ESCAPED.len()).rev() {
+        if remainder.ends_with(&ESCAPED[..count]) {
             return text.len() - count;
         }
     }
@@ -615,62 +1116,6 @@ fn gemini_part_channel(candidate: u64, position: usize, part: &Value) -> String 
     format!("gemini:{candidate}:{position}:{kind}")
 }
 
-fn gemini_part_paths(value: &Value) -> Vec<(String, String)> {
-    let mut paths = Vec::new();
-    for (position, candidate) in value
-        .get("candidates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let index = candidate
-            .get("index")
-            .and_then(Value::as_u64)
-            .unwrap_or(position as u64);
-        for (part, value) in candidate
-            .pointer("/content/parts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            paths.push((
-                gemini_part_channel(index, part, value),
-                format!("/candidates/{position}/content/parts/{part}"),
-            ));
-        }
-    }
-    paths
-}
-
-fn signed_channels(value: &Value) -> Vec<String> {
-    let mut channels = Vec::new();
-    if value.pointer("/content_block/type").and_then(Value::as_str) == Some("thinking")
-        || value.pointer("/delta/type").and_then(Value::as_str) == Some("signature_delta")
-    {
-        channels.push(format!(
-            "anthropic:{}:thinking",
-            value
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or_default()
-        ));
-    }
-    for (channel, pointer) in gemini_part_paths(value) {
-        if value.pointer(&pointer).is_some_and(|part| {
-            part.get("thought").and_then(Value::as_bool) == Some(true)
-                || ["thoughtSignature", "thought_signature"].iter().any(|key| {
-                    part.get(*key)
-                        .is_some_and(|value| super::payload::is_binding_signature(key, value))
-                })
-        }) {
-            channels.push(channel);
-        }
-    }
-    channels
-}
-
 fn frame_len(buffer: &[u8]) -> Option<usize> {
     (0..buffer.len()).find_map(|index| {
         if buffer[index..].starts_with(b"\n\n") {
@@ -772,7 +1217,8 @@ pub(super) fn redact_log(
         let replacement = if json {
             let mut value: Value =
                 serde_json::from_str(&text).map_err(|_| "privacy_log_incomplete_arguments")?;
-            super::payload::transform_business(&mut value, redact, true)?;
+            let mut ops = ClosureOps::new(&mut *redact);
+            payload::transform_business(&mut value, &mut ops, true)?;
             value.to_string()
         } else {
             redact(&text, false)?
@@ -782,7 +1228,8 @@ pub(super) fn redact_log(
             .ok_or("privacy_log_invalid")? = Value::String(replacement);
     }
     for value in &mut values {
-        super::payload::transform_business(value, redact, true)?;
+        let mut ops = ClosureOps::new(&mut *redact);
+        payload::transform_business(value, &mut ops, true)?;
     }
     // This is a diagnostic JSON copy, not an executable wire replay.
     Ok(serde_json::json!({"privacy_log":"redacted_stream", "events":values}).to_string())
@@ -817,15 +1264,24 @@ pub(crate) fn restore_sse_stream(inner: BodyStream, request: PrivacyRequest) -> 
                 }
                 match state.inner.next().await {
                     Some(Ok(chunk)) => {
-                        // Keep usage already received even when an earlier event in this
-                        // same chunk fails restoration before its terminal can be emitted.
-                        state.request.observe_usage(&chunk);
                         state.buffer.extend_from_slice(&chunk);
+                        // Standard SSE delimiters win; flattened relay events are
+                        // only a fallback when the buffer has no `\n\n` boundary.
                         while let Some(length) =
-                            flattened_frame_len(&state.buffer).or_else(|| frame_len(&state.buffer))
+                            frame_len(&state.buffer).or_else(|| flattened_frame_len(&state.buffer))
                         {
                             let frame = state.buffer.drain(..length).collect();
-                            state.ready.extend(state.restorer.push(frame, true)?);
+                            match state.restorer.push(frame, true) {
+                                Ok(messages) => state.ready.extend(messages),
+                                Err(error) => {
+                                    // Usage already observed in consumed frames is
+                                    // kept; scan the unconsumed remainder once.
+                                    if !state.buffer.is_empty() {
+                                        state.request.observe_usage(&state.buffer);
+                                    }
+                                    return Err(error);
+                                }
+                            }
                         }
                         if state.buffer.len() > MAX_BUFFER_BYTES {
                             state.request.fail();
@@ -835,11 +1291,11 @@ pub(crate) fn restore_sse_stream(inner: BodyStream, request: PrivacyRequest) -> 
                     Some(Err(error)) => return Err(error),
                     None => {
                         if !state.buffer.is_empty() {
-                            state.ready.extend(
-                                state
-                                    .restorer
-                                    .push(std::mem::take(&mut state.buffer), true)?,
-                            );
+                            let frame = std::mem::take(&mut state.buffer);
+                            match state.restorer.push(frame, true) {
+                                Ok(messages) => state.ready.extend(messages),
+                                Err(error) => return Err(error),
+                            }
                         }
                         state.ready.extend(state.restorer.finish()?);
                         state.done = true;

@@ -1,6 +1,7 @@
 use super::compat::codex_aux_task::classify_codex_aux_task;
 use super::http_io::{DebugHttpRequest, DebugHttpResponse};
 use super::routes::split_request_target;
+use super::upstream::request_skips_privacy;
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
 use crate::coding::proxy_gateway::request_log;
@@ -149,6 +150,11 @@ pub(super) fn record_gateway_observability_with_transport(
         .signed_duration_since(started_at)
         .num_milliseconds()
         .max(0) as u64;
+    // Any path that reaches observability after `privacy.begin` must attach the
+    // request mapping. If a local early return forgot it, fail closed: omit
+    // every body/header and never log an unredacted error string.
+    let privacy_unavailable =
+        response.privacy.is_none() && context.privacy.enabled() && !request_skips_privacy(request);
     let privacy_usage = response.privacy.as_ref().map(|privacy| {
         let mut usage = response.token_usage.clone();
         usage.merge_max(privacy.usage());
@@ -292,11 +298,13 @@ pub(super) fn record_gateway_observability_with_transport(
                 success,
                 error_category: response.error_category.clone(),
                 error_message: (!success).then(|| {
-                    response
-                        .privacy
-                        .as_ref()
-                        .map(|privacy| privacy.log_text(&response.note))
-                        .unwrap_or_else(|| response.note.clone())
+                    if let Some(privacy) = response.privacy.as_ref() {
+                        privacy.log_text(&response.note)
+                    } else if privacy_unavailable {
+                        context.privacy.redact_log_text(&response.note)
+                    } else {
+                        response.note.clone()
+                    }
                 }),
                 stream_outcome: (response.stream_outcome != GatewayStreamOutcome::NotStreaming)
                     .then_some(response.stream_outcome),
@@ -404,6 +412,8 @@ fn maybe_write_request_detail(
         .error_category
         .as_deref()
         .is_some_and(|category| category.starts_with("privacy_"));
+    let privacy_unavailable =
+        response.privacy.is_none() && context.privacy.enabled() && !request_skips_privacy(request);
     let store_body = |body: &[u8], original_len: u64, enabled: bool, capture_truncated: bool| {
         if !enabled {
             return None;
@@ -418,7 +428,7 @@ fn maybe_write_request_detail(
                 capture_truncated && (redacted.len() as u64) < original_len,
             );
         }
-        if privacy_blocked {
+        if privacy_blocked || privacy_unavailable {
             return Some("[privacy: blocked request body omitted]".into());
         }
         stored_body_text(
@@ -438,14 +448,13 @@ fn maybe_write_request_detail(
             detail
         })
         .or_else(|| {
-            privacy_blocked.then(|| super::super::privacy::PrivacyDetail {
+            (privacy_blocked || privacy_unavailable).then(|| super::super::privacy::PrivacyDetail {
                 failed: true,
                 log_redacted: true,
                 ..Default::default()
             })
         });
-    detail.request_headers = settings
-        .store_headers
+    detail.request_headers = (settings.store_headers && !privacy_unavailable)
         .then(|| request_log::redact_headers(&request.headers));
     detail.request_body = store_body(
         &request.body,
@@ -459,14 +468,15 @@ fn maybe_write_request_detail(
         .and_then(|body| store_body(body, body.len() as u64, settings.store_request_body, false));
     // Headers actually sent upstream are *always* redacted: the values are
     // raw at this point, unlike `request_headers` which came from the client.
-    detail.upstream_request_headers = if settings.store_headers && !privacy_blocked {
-        response
-            .upstream_request_headers
-            .as_ref()
-            .map(|headers| request_log::redact_headers(headers))
-    } else {
-        None
-    };
+    detail.upstream_request_headers =
+        if settings.store_headers && !privacy_blocked && !privacy_unavailable {
+            response
+                .upstream_request_headers
+                .as_ref()
+                .map(|headers| request_log::redact_headers(headers))
+        } else {
+            None
+        };
     // The plugin's own body duplicates the gateway body in the common case;
     // keep it only when it explains a real difference.
     detail.plugin_request_body = response.plugin_request_body.as_deref().and_then(|body| {
@@ -484,8 +494,7 @@ fn maybe_write_request_detail(
     if detail.plugin_request_body.as_ref() == effective_upstream_body {
         detail.plugin_request_body = None;
     }
-    detail.response_headers = settings
-        .store_headers
+    detail.response_headers = (settings.store_headers && !privacy_unavailable)
         .then(|| request_log::redact_headers(&response.headers));
     detail.upstream_response_body =
         upstream_response_body_snapshot.and_then(|(body, original_len)| {
@@ -515,9 +524,16 @@ fn maybe_write_request_detail(
                 *message = privacy.log_text(message);
             }
         }
-    } else if privacy_blocked {
+    } else if privacy_blocked || privacy_unavailable {
         detail.request_headers = None;
         detail.response_headers = None;
+        if privacy_unavailable {
+            for attempt in &mut detail.provider_attempts {
+                if let Some(message) = &mut attempt.error_message {
+                    *message = context.privacy.redact_log_text(message);
+                }
+            }
+        }
     }
 
     let record = request_log::new_request_log_record(detail.clone());
@@ -1111,6 +1127,100 @@ mod tests {
         assert_eq!(auxiliary.configured_mode, None);
     }
 
+    #[test]
+    fn observability_fails_closed_when_a_privacy_turn_forgot_its_request_mapping() {
+        use crate::coding::proxy_gateway::privacy::{CompiledPolicy, PrivacySettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            store_request_body: true,
+            store_response_body: true,
+            store_headers: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths));
+        let mut privacy_settings = PrivacySettings {
+            enabled: true,
+            ..Default::default()
+        };
+        privacy_settings.rules.builtins.push("email".into());
+        context
+            .privacy
+            .publish(CompiledPolicy::compile(&privacy_settings).unwrap());
+        let started_at = Utc::now();
+
+        let mut request = request_with_id(91);
+        request.headers = vec![("x-client".into(), "user@example.com".into())];
+        request.body = br#"{"input":"user@example.com"}"#.to_vec();
+        let mut response = response_with_upstream_body(json!({"echo": "user@example.com"}));
+        response.provider_id = Some("provider-private".to_string());
+        response.status_code = 502;
+        response.note = "upstream refused user@example.com".to_string();
+        response.error_category = Some("upstream_failed".to_string());
+        response.body = br#"{"error":"user@example.com"}"#.to_vec();
+        response.response_body_bytes = response.body.len() as u64;
+        response.upstream_request_body = Some(br#"{"input":"user@example.com"}"#.to_vec());
+        response.upstream_request_headers = Some(vec![(
+            "authorization".into(),
+            "Bearer user@example.com".into(),
+        )]);
+        response.upstream_response_body = Some(br#"{"error":"user@example.com"}"#.to_vec());
+        response.upstream_response_body_bytes =
+            response.upstream_response_body.as_ref().unwrap().len() as u64;
+        assert!(response.privacy.is_none());
+
+        record_gateway_observability(
+            &request,
+            &response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(50),
+        );
+
+        let logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.provider_id == "provider-private")
+            .expect("failed privacy turn was recorded");
+        let detail =
+            request_log::get_request_log_detail(context.paths.as_ref().unwrap(), &item.trace_id)
+                .unwrap()
+                .expect("JSONL detail");
+
+        // The missing request mapping is reported as a failed privacy detail,
+        // and every raw body/header is replaced instead of being written.
+        let privacy = detail.privacy.as_ref().expect("fail-closed privacy detail");
+        assert!(privacy.failed);
+        for body in [
+            &detail.request_body,
+            &detail.upstream_request_body,
+            &detail.response_body,
+            &detail.upstream_response_body,
+        ] {
+            assert_eq!(
+                body.as_deref(),
+                Some("[privacy: blocked request body omitted]")
+            );
+        }
+        assert!(detail.request_headers.is_none());
+        assert!(detail.upstream_request_headers.is_none());
+        assert!(detail.response_headers.is_none());
+        assert!(!serde_json::to_string(&detail)
+            .unwrap()
+            .contains("user@example.com"));
+        assert!(!item
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("user@example.com"));
+    }
+
     /// The upstream's own confirmation wins, and an echo that carries no premium
     /// tier falls back to the requested one instead of billing full price.
     #[test]
@@ -1586,5 +1696,66 @@ mod tests {
         assert_eq!(row["rejected"], false);
         assert_eq!(row["providerAccount"], "");
         assert!(row["cost"].is_null());
+    }
+
+    #[test]
+    fn empty_get_model_list_does_not_mark_privacy_failed() {
+        use crate::coding::proxy_gateway::privacy::{CompiledPolicy, PrivacySettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            store_request_body: true,
+            store_response_body: true,
+            store_headers: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths.clone()));
+        let mut privacy_settings = PrivacySettings {
+            enabled: true,
+            ..Default::default()
+        };
+        privacy_settings.rules.builtins.push("email".into());
+        context
+            .privacy
+            .publish(CompiledPolicy::compile(&privacy_settings).unwrap());
+        let started_at = Utc::now();
+
+        // Model discovery is a GET with no body: privacy is enabled globally,
+        // but there is nothing to map and no request mapping is expected.
+        let mut request = request_with_id(92);
+        request.method = "GET".to_string();
+        request.path = "/openai/v1/models".to_string();
+        request.headers = vec![("authorization".into(), "Bearer test".into())];
+        assert!(request.body.is_empty());
+        assert!(request_skips_privacy(&request));
+
+        let mut response = response_with_upstream_body(json!({"data": [{"id": "gpt-test"}]}));
+        response.provider_id = Some("provider-models".to_string());
+        response.body = br#"{"data":[{"id":"gpt-test"}]}"#.to_vec();
+        response.response_body_bytes = response.body.len() as u64;
+        assert!(response.privacy.is_none());
+
+        record_gateway_observability(
+            &request,
+            &response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(20),
+        );
+
+        let detail = detail_for_provider(&db, &paths, "provider-models");
+        assert!(
+            detail.privacy.is_none(),
+            "a body-less GET must not be reported as a failed privacy turn"
+        );
+        assert_eq!(detail.request_body.as_deref(), Some(""));
+        assert!(detail.request_headers.is_some());
+        assert_eq!(
+            detail.response_body.as_deref(),
+            Some(r#"{"data":[{"id":"gpt-test"}]}"#)
+        );
     }
 }

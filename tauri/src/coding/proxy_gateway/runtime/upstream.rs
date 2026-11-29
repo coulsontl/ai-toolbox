@@ -1065,6 +1065,45 @@ pub(super) async fn route_request(
     route_request_with_options(request, context, &GatewayRequestOptions::default()).await
 }
 
+/// Restores placeholders in a non-streaming response.
+///
+/// JSON bodies keep the strict structural restore (a mid-stream tool argument
+/// must never be guessed). Error pages from CDNs and gateways are often HTML
+/// or plain text, so those fall back to a text restore instead of replacing
+/// the upstream's real 429/502/503 with a synthetic privacy error.
+fn restore_response_body(
+    privacy: &PrivacyRequest,
+    body: &[u8],
+    status_code: u16,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    if body.is_empty() {
+        return Ok(body.to_vec());
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        privacy.remember_response(&value);
+        return privacy.restore(body);
+    }
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let looks_non_json =
+        status_code >= 400 || (!content_type.is_empty() && !content_type.contains("json"));
+    if looks_non_json {
+        if let Ok(text) = std::str::from_utf8(body) {
+            return privacy
+                .restore_text(text, false)
+                .map(|(restored, _)| restored.into_bytes());
+        }
+        // Opaque binary error pages cannot carry a textual placeholder; keep
+        // the upstream bytes and status instead of synthesizing a 502.
+        return Ok(body.to_vec());
+    }
+    privacy.restore(body)
+}
+
 fn privacy_error_value(route: &GatewayRoute, status: u16, code: &str, message: &str) -> Value {
     match source_protocol_from_route(route) {
         Some(AiProtocol::AnthropicMessages) => json!({
@@ -1259,36 +1298,35 @@ pub(super) async fn route_request_with_options(
         );
     };
 
-    let privacy =
-        match if matches!(request.method.as_str(), "GET" | "HEAD") && request.body.is_empty() {
-            Ok(None)
-        } else {
-            context.privacy.begin(
-                route.cli_key.as_str(),
-                &request.headers,
-                &request.body,
+    let privacy = match if request_skips_privacy(request) {
+        Ok(None)
+    } else {
+        context.privacy.begin(
+            route.cli_key.as_str(),
+            &request.headers,
+            &request.body,
+            None,
+        )
+    } {
+        Ok(privacy) => privacy,
+        Err(error) => {
+            let mut response = json_response(
+                400,
+                "Bad Request",
+                privacy_error_value(&route, 400, "privacy_request_blocked", &error),
+                route.route_name,
                 None,
-            )
-        } {
-            Ok(privacy) => privacy,
-            Err(error) => {
-                let mut response = json_response(
-                    400,
-                    "Bad Request",
-                    privacy_error_value(&route, 400, "privacy_request_blocked", &error),
-                    route.route_name,
-                    None,
-                    &error,
-                );
-                response.cli_key = Some(route.cli_key);
-                response.error_category = Some("privacy_request_blocked".into());
-                return finalize_middleware_response(
-                    response,
-                    middleware_request.as_ref(),
-                    &middleware_state,
-                );
-            }
-        };
+                &error,
+            );
+            response.cli_key = Some(route.cli_key);
+            response.error_category = Some("privacy_request_blocked".into());
+            return finalize_middleware_response(
+                response,
+                middleware_request.as_ref(),
+                &middleware_state,
+            );
+        }
+    };
     let mut response = forward_to_upstream(
         request,
         db,
@@ -1342,10 +1380,12 @@ pub(super) async fn route_request_with_options(
                 ),
             );
         } else {
-            if let Ok(value) = serde_json::from_slice(&response.body) {
-                privacy.remember_response(&value);
-            }
-            match privacy.restore(&response.body) {
+            match restore_response_body(
+                &privacy,
+                &response.body,
+                response.status_code,
+                &response.headers,
+            ) {
                 Ok(body) => {
                     let original = std::mem::replace(&mut response.body, body);
                     if original != response.body && response.upstream_response_body.is_none() {
@@ -1501,18 +1541,20 @@ async fn route_plugin_request(
         );
     }
 
-    let Some(manager) = context.plugin_manager.as_ref() else {
+    let manager = context.plugin_manager.as_ref();
+    if manager.is_none() && !matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) {
         return plugin_failure_response(
             &route,
             503,
             "plugin_runtime_missing",
             "The plugin runtime is not available in this build session.",
         );
-    };
+    }
 
     match plugin_route.kind {
         PluginRouteKind::Probe => unreachable!("probe handled above"),
         PluginRouteKind::Models { gemini } => {
+            let manager = manager.expect("checked above");
             if !matches!(request.method.as_str(), "GET" | "HEAD") {
                 return json_response(
                     405,
@@ -1651,6 +1693,12 @@ fn status_text_for(status: u16) -> &'static str {
     }
 }
 
+/// Empty-body GET/HEAD probes carry no business text; both the request path
+/// and observability must agree that they legitimately skip privacy setup.
+pub(super) fn request_skips_privacy(request: &DebugHttpRequest) -> bool {
+    matches!(request.method.as_str(), "GET" | "HEAD") && request.body.is_empty()
+}
+
 /// Forward one `/plugin/<provider_id>` inference request. The provider is
 /// synthesized from the plugin listing; conversion, SSE rewriting, usage
 /// parsing and response shaping all come from `send_upstream_request`.
@@ -1674,45 +1722,48 @@ async fn forward_plugin_inference(
 
     // Direct plugin routes are real inference traffic: the same privacy
     // policy, blocking and restore path as the CLI takeover routes applies.
-    let privacy =
-        match if matches!(request.method.as_str(), "GET" | "HEAD") && request.body.is_empty() {
-            Ok(None)
-        } else {
-            context.privacy.begin(
-                route.cli_key.as_str(),
-                &request.headers,
-                &request.body,
+    let privacy = match if request_skips_privacy(request) {
+        Ok(None)
+    } else {
+        context.privacy.begin(
+            route.cli_key.as_str(),
+            &request.headers,
+            &request.body,
+            None,
+        )
+    } {
+        Ok(privacy) => privacy,
+        Err(error) => {
+            let mut response = json_response(
+                400,
+                "Bad Request",
+                privacy_error_value(route, 400, "privacy_request_blocked", &error),
+                route.route_name,
                 None,
-            )
-        } {
-            Ok(privacy) => privacy,
-            Err(error) => {
-                let mut response = json_response(
-                    400,
-                    "Bad Request",
-                    privacy_error_value(route, 400, "privacy_request_blocked", &error),
-                    route.route_name,
-                    None,
-                    &error,
-                );
-                response.cli_key = Some(route.cli_key);
-                response.error_category = Some("privacy_request_blocked".to_string());
-                return finalize_middleware_response(
-                    response,
-                    middleware_request.as_ref(),
-                    &middleware_state,
-                );
-            }
-        };
+                &error,
+            );
+            response.cli_key = Some(route.cli_key);
+            response.error_category = Some("privacy_request_blocked".to_string());
+            return finalize_middleware_response(
+                response,
+                middleware_request.as_ref(),
+                &middleware_state,
+            );
+        }
+    };
 
     let Some(manager) = context.plugin_manager.as_ref() else {
+        let mut response = plugin_failure_response(
+            route,
+            503,
+            "plugin_runtime_missing",
+            "The plugin runtime is not available in this build session.",
+        );
+        // The request may already contain redacted values: never let a local
+        // early return write the raw client body to the JSONL request detail.
+        response.privacy = privacy;
         return finalize_middleware_response(
-            plugin_failure_response(
-                route,
-                503,
-                "plugin_runtime_missing",
-                "The plugin runtime is not available in this build session.",
-            ),
+            response,
             middleware_request.as_ref(),
             &middleware_state,
         );
@@ -1730,11 +1781,14 @@ async fn forward_plugin_inference(
     {
         Ok(endpoint) => endpoint,
         Err(message) => {
+            let mut response =
+                plugin_failure_response(route, 502, "plugin_provider_unavailable", &message);
+            response.privacy = privacy;
             return finalize_middleware_response(
-                plugin_failure_response(route, 502, "plugin_provider_unavailable", &message),
+                response,
                 middleware_request.as_ref(),
                 &middleware_state,
-            )
+            );
         }
     };
 
@@ -1745,17 +1799,19 @@ async fn forward_plugin_inference(
     if raw_request_path.ends_with("/count_tokens")
         && endpoint.target_protocol != AiProtocol::AnthropicMessages
     {
-        return finalize_middleware_response(
-            plugin_failure_response(
-                route,
-                501,
-                "unsupported_endpoint",
-                &format!(
-                    "Plugin provider '{}' uses {} protocol and does not support /v1/messages/count_tokens.",
-                    endpoint.provider_id,
-                    endpoint.target_protocol.as_str()
-                ),
+        let mut response = plugin_failure_response(
+            route,
+            501,
+            "unsupported_endpoint",
+            &format!(
+                "Plugin provider '{}' uses {} protocol and does not support /v1/messages/count_tokens.",
+                endpoint.provider_id,
+                endpoint.target_protocol.as_str()
             ),
+        );
+        response.privacy = privacy;
+        return finalize_middleware_response(
+            response,
             middleware_request.as_ref(),
             &middleware_state,
         );
@@ -1891,10 +1947,12 @@ async fn forward_plugin_inference(
                 ),
             );
         } else {
-            if let Ok(value) = serde_json::from_slice(&response.body) {
-                privacy.remember_response(&value);
-            }
-            match privacy.restore(&response.body) {
+            match restore_response_body(
+                &privacy,
+                &response.body,
+                response.status_code,
+                &response.headers,
+            ) {
                 Ok(body) => {
                     let original = std::mem::replace(&mut response.body, body);
                     if original != response.body && response.upstream_response_body.is_none() {
@@ -4912,6 +4970,7 @@ async fn send_upstream_request(
                 xai_namespace_restore_map.clone(),
                 observations.clone(),
                 captured_request.clone(),
+                privacy,
             )
             .await?;
             return Ok(with_plugin_account(
@@ -5047,6 +5106,7 @@ async fn send_upstream_request(
             xai_namespace_restore_map.clone(),
             retried.observations,
             captured_attempt,
+            privacy,
         )
         .await?;
         return Ok(with_plugin_account(
@@ -5229,6 +5289,7 @@ async fn send_upstream_request(
                     xai_namespace_restore_map.clone(),
                     rectified_observations,
                     captured_attempt,
+                    privacy,
                 )
                 .await?;
                 return Ok(with_plugin_account(
@@ -5297,6 +5358,7 @@ async fn send_upstream_request(
                         xai_namespace_restore_map.clone(),
                         observations.clone(),
                         captured_attempt,
+                        privacy,
                     )
                     .await?;
                     return Ok(with_plugin_account(
@@ -5358,6 +5420,7 @@ async fn send_upstream_request(
                     xai_namespace_restore_map.clone(),
                     observations.clone(),
                     captured_attempt,
+                    privacy,
                 )
                 .await?;
                 return Ok(with_plugin_account(
@@ -5414,6 +5477,7 @@ async fn send_upstream_request(
                     xai_namespace_restore_map.clone(),
                     observations.clone(),
                     captured_attempt,
+                    privacy,
                 )
                 .await?;
                 return Ok(with_plugin_account(
@@ -5474,6 +5538,7 @@ async fn send_upstream_request(
         xai_namespace_restore_map,
         observations,
         captured_request,
+        privacy,
     )
     .await?;
     Ok(with_plugin_account(
@@ -6088,6 +6153,7 @@ async fn build_gateway_response(
     xai_namespace_restore_map: HashMap<String, NamespacedName>,
     mut observations: super::observations::RequestObservations,
     captured_request: CapturedUpstreamRequest,
+    privacy: Option<&PrivacyRequest>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     let status = response.status();
     // A plugin host may report a URL the SDK normalized or rewrote (and which
@@ -6214,7 +6280,7 @@ async fn build_gateway_response(
                 // Usage is read from the aggregated body (the provider's own
                 // protocol shape) — the raw bytes above are SSE text and carry
                 // no `usage` to find.
-                body = build_remote_compaction_response_body(&body, &target_response_body)
+                body = build_remote_compaction_response_body(&body, &target_response_body, privacy)
                     .map_err(|message| GatewayForwardError {
                         // A 2xx whose summary cannot be sealed is an upstream failure, not
                         // a client schema rejection. `GatewayParse` would answer 400 and
@@ -6587,17 +6653,16 @@ async fn build_gateway_response(
         .flatten();
     if remote_compaction.is_compaction_turn() && served {
         if !native_compaction {
-            body = build_remote_compaction_response_body(&body, &upstream_response_body).map_err(
-                |message| GatewayForwardError {
-                    // Same class as the aggregated path above: the upstream answered, but
-                    // not with a summary this Gateway can hand to Codex.
-                    message,
-                    kind: GatewayFailureKind::EmptyResponse,
-                    upstream_request_body: Some(upstream_body_snapshot.clone()),
-                    upstream_response_body: Some(upstream_response_body.clone()),
-                    upstream_response_body_bytes,
-                },
-            )?;
+            body = build_remote_compaction_response_body(&body, &upstream_response_body, privacy)
+                .map_err(|message| GatewayForwardError {
+                // Same class as the aggregated path above: the upstream answered, but
+                // not with a summary this Gateway can hand to Codex.
+                message,
+                kind: GatewayFailureKind::EmptyResponse,
+                upstream_request_body: Some(upstream_body_snapshot.clone()),
+                upstream_response_body: Some(upstream_response_body.clone()),
+                upstream_response_body_bytes,
+            })?;
         }
         set_response_content_type(&mut response_headers, "application/json");
     }
@@ -9529,26 +9594,37 @@ fn render_compaction_sse_if_streaming(
 fn build_remote_compaction_response_body(
     converted_body: &[u8],
     upstream_body: &[u8],
+    privacy: Option<&PrivacyRequest>,
 ) -> Result<Vec<u8>, String> {
     let converted: Value = serde_json::from_slice(converted_body)
         .map_err(|error| format!("Failed to parse compaction response: {error}"))?;
     let upstream: Value = serde_json::from_slice(upstream_body).unwrap_or(Value::Null);
 
-    let summary = codex_remote_compaction::extract_summary_text(&converted).map_err(|error| {
-        use codex_remote_compaction::CompactionSummaryError;
-        match error {
-            CompactionSummaryError::Truncated => {
-                "Upstream truncated the compaction summary".to_string()
+    let mut summary =
+        codex_remote_compaction::extract_summary_text(&converted).map_err(|error| {
+            use codex_remote_compaction::CompactionSummaryError;
+            match error {
+                CompactionSummaryError::Truncated => {
+                    "Upstream truncated the compaction summary".to_string()
+                }
+                CompactionSummaryError::Empty => {
+                    "Upstream returned an empty compaction summary".to_string()
+                }
+                // Reachable on a 2xx whose own status says the turn failed: the
+                // forced-stream aggregator hands an upstream `response.failed` back
+                // as a body, by which time the 200 headers are already out.
+                CompactionSummaryError::Failed => "Upstream failed the compaction turn".to_string(),
             }
-            CompactionSummaryError::Empty => {
-                "Upstream returned an empty compaction summary".to_string()
-            }
-            // Reachable on a 2xx whose own status says the turn failed: the
-            // forced-stream aggregator hands an upstream `response.failed` back
-            // as a body, by which time the 200 headers are already out.
-            CompactionSummaryError::Failed => "Upstream failed the compaction turn".to_string(),
-        }
-    })?;
+        })?;
+    // The capsule is opaque to the outer response restore, so placeholders must
+    // be restored before they are sealed into it. The next turn expands the
+    // capsule and runs the normal request redaction again.
+    if let Some(privacy) = privacy {
+        summary = privacy
+            .restore_text(&summary, false)
+            .map_err(|error| format!("Failed to restore the compaction summary: {error}"))?
+            .0;
+    }
 
     // Every target protocol's response carries its model, and the converted
     // body is always in the Responses shape by the time it gets here.
@@ -27726,6 +27802,156 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
 "#;
         assert!(consolidate_sse_reply(AiProtocol::GeminiNative, unfinished).is_none());
+    }
+
+    fn privacy_request_with_email() -> (PrivacyRequest, String) {
+        use crate::coding::proxy_gateway::privacy::{
+            CompiledPolicy, PrivacyRuntime, PrivacySettings,
+        };
+
+        let runtime = PrivacyRuntime::new(None, None);
+        let mut settings = PrivacySettings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.rules.builtins.push("email".into());
+        runtime.publish(CompiledPolicy::compile(&settings).unwrap());
+        let request = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
+        let masked: Value = serde_json::from_slice(
+            &request
+                .prepare(br#"{"input":"user@example.com"}"#, "p")
+                .unwrap(),
+        )
+        .unwrap();
+        let token = masked["input"].as_str().unwrap().to_string();
+        (request, token)
+    }
+
+    #[test]
+    fn non_json_error_pages_restore_placeholders_without_replacing_the_status() {
+        let (privacy, token) = privacy_request_with_email();
+        let html = format!("<html><body>429 for {token}</body></html>");
+        let restored = restore_response_body(
+            &privacy,
+            html.as_bytes(),
+            429,
+            &[("content-type".into(), "text/html; charset=utf-8".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(restored).unwrap(),
+            "<html><body>429 for user@example.com</body></html>"
+        );
+
+        let json_body = json!({"error":{"message":format!("blocked {token}")}}).to_string();
+        let restored = restore_response_body(
+            &privacy,
+            json_body.as_bytes(),
+            503,
+            &[("content-type".into(), "application/json".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&restored).unwrap()["error"]["message"],
+            "blocked user@example.com"
+        );
+
+        // An opaque binary error page must not be turned into a privacy failure.
+        let binary = [0xff_u8, 0xfe, 0x00, 0x41];
+        assert_eq!(
+            restore_response_body(
+                &privacy,
+                &binary,
+                502,
+                &[("content-type".into(), "application/octet-stream".into())]
+            )
+            .unwrap(),
+            binary
+        );
+    }
+
+    #[test]
+    fn remote_compaction_capsule_seals_restored_summary_text() {
+        use crate::coding::proxy_gateway::privacy::{
+            CompiledPolicy, PrivacyRuntime, PrivacySettings,
+        };
+
+        let runtime = PrivacyRuntime::new(None, None);
+        let settings = PrivacySettings {
+            enabled: true,
+            ..Default::default()
+        };
+        runtime.publish(CompiledPolicy::compile(&settings).unwrap());
+        let privacy = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
+        let masked: Value = serde_json::from_slice(
+            &privacy
+                .prepare(br#"{"input":"password=hunter2"}"#, "p")
+                .unwrap(),
+        )
+        .unwrap();
+        let token = masked["input"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("password=")
+            .unwrap();
+
+        let converted = json!({
+            "model": "test-model",
+            "output": [{"type":"message","content":[{"type":"output_text","text":format!("vault code is {token}")}]}]
+        });
+        let upstream = json!({
+            "id": "resp_compaction",
+            "status": "completed",
+            "usage": {"input_tokens": 4, "output_tokens": 2}
+        });
+        let body = build_remote_compaction_response_body(
+            converted.to_string().as_bytes(),
+            upstream.to_string().as_bytes(),
+            Some(&privacy),
+        )
+        .unwrap();
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        let encrypted = response["output"][0]["encrypted_content"]
+            .as_str()
+            .expect("capsule");
+        assert!(!encrypted.contains("__AITB_PRIV_"));
+        let summary = codex_remote_compaction::open_compaction_summary(encrypted).unwrap();
+        assert_eq!(summary, "vault code is hunter2");
+    }
+
+    #[tokio::test]
+    async fn plugin_early_return_keeps_the_privacy_mapping() {
+        use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
+        use crate::coding::proxy_gateway::privacy::{CompiledPolicy, PrivacySettings};
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(directory.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context =
+            GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), Some(paths));
+        let settings = PrivacySettings {
+            enabled: true,
+            ..Default::default()
+        };
+        context
+            .privacy
+            .publish(CompiledPolicy::compile(&settings).unwrap());
+        assert!(context.plugin_manager.is_none());
+
+        let mut request = debug_request(br#"{"model":"claude","input":"password=hunter2"}"#);
+        request.path = "/plugin/demo/v1/messages".to_string();
+        let response = route_request(&request, &context).await;
+
+        assert_eq!(response.status_code, 503);
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("plugin_runtime_missing")
+        );
+        let privacy = response
+            .privacy
+            .as_ref()
+            .expect("early return must carry the privacy mapping");
+        assert!(!privacy.detail().failed);
     }
 }
 
