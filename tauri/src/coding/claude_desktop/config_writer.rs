@@ -204,11 +204,12 @@ fn windows_claude_data_dirs(local_app_data: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// `LocalCache` directories of Claude Desktop's MSIX packages, matching both
-/// the download package (`Claude_<publisher>`) and the Store one
-/// (`AnthropicPBC.Claude_<publisher>`).
+/// Package containers of Claude Desktop's MSIX installs, matching both the
+/// download package (`Claude_<publisher>`) and the Store one
+/// (`AnthropicPBC.Claude_<publisher>`). The `LocalCache` directory is not
+/// required: a packaged app that has never run has none yet.
 #[cfg(any(target_os = "windows", test))]
-fn windows_msix_local_cache_dirs(local_app_data: &Path) -> Vec<PathBuf> {
+fn windows_claude_package_dirs(local_app_data: &Path) -> Vec<PathBuf> {
     let packages = local_app_data.join("Packages");
     let mut dirs: Vec<PathBuf> = fs::read_dir(&packages)
         .map(|entries| {
@@ -221,13 +222,21 @@ fn windows_msix_local_cache_dirs(local_app_data: &Path) -> Vec<PathBuf> {
                         .and_then(|name| name.to_str())
                         .is_some_and(is_claude_package_dir_name)
                 })
-                .map(|path| path.join("LocalCache"))
-                .filter(|path| path.is_dir())
                 .collect()
         })
         .unwrap_or_default();
     dirs.sort();
     dirs
+}
+
+/// `LocalCache` directories of Claude Desktop's MSIX packages.
+#[cfg(any(target_os = "windows", test))]
+fn windows_msix_local_cache_dirs(local_app_data: &Path) -> Vec<PathBuf> {
+    windows_claude_package_dirs(local_app_data)
+        .into_iter()
+        .map(|package| package.join("LocalCache"))
+        .filter(|path| path.is_dir())
+        .collect()
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -409,6 +418,79 @@ pub fn standard_data_dirs() -> Vec<PathBuf> {
     }
 }
 
+/// Every 3P root a write must reach. A Claude Desktop MSIX package may or may
+/// not redirect `%LOCALAPPDATA%\Claude-3p` into its container depending on the
+/// build's virtualization exclusions, and that cannot be told from the folder
+/// layout. Write the selected root, the classic root, and every Claude
+/// package's 3P root so whichever one the running app reads is covered.
+fn write_targets(paths: &ClaudeDesktopPaths) -> Vec<ClaudeDesktopPaths> {
+    #[cfg(windows)]
+    {
+        let local_app_data = windows_local_app_data_dir();
+        if paths
+            .threep_config_path
+            .parent()
+            .is_some_and(|dir| is_windows_threep_dir(dir, &local_app_data))
+        {
+            return write_targets_from_roots(paths, &local_app_data);
+        }
+    }
+
+    vec![paths.clone()]
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn write_targets_from_roots(
+    paths: &ClaudeDesktopPaths,
+    local_app_data: &Path,
+) -> Vec<ClaudeDesktopPaths> {
+    let Some(primary_dir) = paths.threep_config_path.parent() else {
+        return vec![paths.clone()];
+    };
+
+    let mut threep_dirs = vec![primary_dir.to_path_buf(), local_app_data.join("Claude-3p")];
+    for package in windows_claude_package_dirs(local_app_data) {
+        threep_dirs.push(package.join("LocalCache").join("Local").join("Claude-3p"));
+    }
+
+    let mut targets: Vec<ClaudeDesktopPaths> = Vec::with_capacity(threep_dirs.len());
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for threep_dir in threep_dirs {
+        if seen.contains(&threep_dir) {
+            continue;
+        }
+        seen.push(threep_dir.clone());
+        targets.push(retarget_threep(paths, &threep_dir));
+    }
+    targets
+}
+
+fn retarget_threep(paths: &ClaudeDesktopPaths, threep_dir: &Path) -> ClaudeDesktopPaths {
+    let config_library_path = threep_dir.join(CONFIG_LIBRARY_DIR);
+    ClaudeDesktopPaths {
+        normal_config_path: paths.normal_config_path.clone(),
+        threep_config_path: threep_dir.join(CONFIG_FILE),
+        profile_path: config_library_path.join(format!("{PROFILE_ID}.json")),
+        meta_path: config_library_path.join("_meta.json"),
+        config_library_path,
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_threep_dir(dir: &Path, local_app_data: &Path) -> bool {
+    if dir == local_app_data.join("Claude-3p") {
+        return true;
+    }
+    if dir.starts_with(local_app_data.join("Packages")) {
+        return true;
+    }
+    dir.parent() == Some(local_app_data)
+        && dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("claude-3p-"))
+}
+
 /// Read the provider's mode from its `meta.claude_desktop_mode`.
 pub fn provider_mode(meta: Option<&Value>) -> ClaudeDesktopMode {
     let raw = meta
@@ -451,9 +533,18 @@ pub fn apply_provider_to_paths(
     meta: Option<&Value>,
     paths: &ClaudeDesktopPaths,
 ) -> Result<(), String> {
+    let targets = write_targets(paths);
+    apply_provider_to_targets(settings_config, meta, &targets)
+}
+
+fn apply_provider_to_targets(
+    settings_config: Value,
+    meta: Option<&Value>,
+    targets: &[ClaudeDesktopPaths],
+) -> Result<(), String> {
     validate_provider(&settings_config, meta)?;
-    with_rollback(paths, || {
-        apply_provider_to_paths_inner(&settings_config, meta, paths)
+    with_rollback(targets, || {
+        apply_provider_to_targets_inner(&settings_config, meta, targets)
     })
 }
 
@@ -473,16 +564,14 @@ pub fn apply_gateway_proxy_profile(
         "[desktop-config] apply_gateway_proxy_profile entry: specs={:?}",
         model_specs.map(|s| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>())
     );
-    let result = with_rollback(paths, || {
+    let targets = write_targets(paths);
+    let result = with_rollback(&targets, || {
         let profile = build_gateway_profile(gateway_base_url, gateway_api_key, model_specs);
         log::warn!(
             "[desktop-config] built profile inferenceModels={:?}",
             profile.get("inferenceModels")
         );
-        write_deployment_mode(&paths.normal_config_path, "3p")?;
-        write_deployment_mode(&paths.threep_config_path, "3p")?;
-        atomic_write_json(&paths.profile_path, &profile)?;
-        write_meta(&paths.meta_path, Some(PROFILE_ID))?;
+        write_gateway_profile_to_targets(&targets, &profile)?;
         log::warn!("[desktop-config] all writes OK");
         Ok(())
     });
@@ -493,9 +582,29 @@ pub fn apply_gateway_proxy_profile(
     result
 }
 
+fn write_gateway_profile_to_targets(
+    targets: &[ClaudeDesktopPaths],
+    profile: &Value,
+) -> Result<(), String> {
+    // deploymentMode is read from the 3P root, so the normal config is only a
+    // compatibility write and needs the primary target alone.
+    write_deployment_mode(&targets[0].normal_config_path, "3p")?;
+    for target in targets {
+        write_deployment_mode(&target.threep_config_path, "3p")?;
+        atomic_write_json(&target.profile_path, profile)?;
+        write_meta(&target.meta_path, Some(PROFILE_ID))?;
+    }
+    Ok(())
+}
+
 /// Restore the official (1P) mode, with rollback.
 pub fn restore_official(paths: &ClaudeDesktopPaths) -> Result<(), String> {
-    with_rollback(paths, || restore_official_inner(paths))
+    let targets = write_targets(paths);
+    restore_official_targets(&targets)
+}
+
+fn restore_official_targets(targets: &[ClaudeDesktopPaths]) -> Result<(), String> {
+    with_rollback(targets, || restore_official_inner(targets))
 }
 
 fn validate_provider(settings_config: &Value, meta: Option<&Value>) -> Result<(), String> {
@@ -516,10 +625,10 @@ fn validate_provider(settings_config: &Value, meta: Option<&Value>) -> Result<()
     }
 }
 
-fn apply_provider_to_paths_inner(
+fn apply_provider_to_targets_inner(
     settings_config: &Value,
     meta: Option<&Value>,
-    paths: &ClaudeDesktopPaths,
+    targets: &[ClaudeDesktopPaths],
 ) -> Result<(), String> {
     // Proxy mode is rejected earlier in validation; only Direct reaches here today.
     let (base_url, api_key) = direct_gateway_credentials(settings_config)?;
@@ -530,28 +639,25 @@ fn apply_provider_to_paths_inner(
         (!model_specs.is_empty()).then_some(model_specs.as_slice()),
     );
 
-    write_deployment_mode(&paths.normal_config_path, "3p")?;
-    write_deployment_mode(&paths.threep_config_path, "3p")?;
-    atomic_write_json(&paths.profile_path, &profile)?;
-    write_meta(&paths.meta_path, Some(PROFILE_ID))?;
-
-    Ok(())
+    write_gateway_profile_to_targets(targets, &profile)
 }
 
-fn restore_official_inner(paths: &ClaudeDesktopPaths) -> Result<(), String> {
-    write_deployment_mode(&paths.normal_config_path, "1p")?;
-    write_deployment_mode(&paths.threep_config_path, "1p")?;
-    remove_managed_enterprise_config(&paths.threep_config_path)?;
+fn restore_official_inner(targets: &[ClaudeDesktopPaths]) -> Result<(), String> {
+    write_deployment_mode(&targets[0].normal_config_path, "1p")?;
+    for target in targets {
+        write_deployment_mode(&target.threep_config_path, "1p")?;
+        remove_managed_enterprise_config(&target.threep_config_path)?;
 
-    if paths.profile_path.exists() {
-        fs::remove_file(&paths.profile_path).map_err(|error| {
-            format!(
-                "Failed to delete profile file {}: {error}",
-                paths.profile_path.display()
-            )
-        })?;
+        if target.profile_path.exists() {
+            fs::remove_file(&target.profile_path).map_err(|error| {
+                format!(
+                    "Failed to delete profile file {}: {error}",
+                    target.profile_path.display()
+                )
+            })?;
+        }
+        write_meta(&target.meta_path, None)?;
     }
-    write_meta(&paths.meta_path, None)?;
 
     Ok(())
 }
@@ -1026,10 +1132,10 @@ fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
 // ============================================================================
 
 fn with_rollback(
-    paths: &ClaudeDesktopPaths,
+    targets: &[ClaudeDesktopPaths],
     op: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let snapshots = snapshot_files(paths)?;
+    let snapshots = snapshot_files(targets)?;
     match op() {
         Ok(()) => Ok(()),
         Err(error) => match restore_snapshots(&snapshots) {
@@ -1044,29 +1150,38 @@ fn with_rollback(
     }
 }
 
-fn snapshot_files(paths: &ClaudeDesktopPaths) -> Result<Vec<FileSnapshot>, String> {
-    [
-        &paths.normal_config_path,
-        &paths.threep_config_path,
-        &paths.profile_path,
-        &paths.meta_path,
-    ]
-    .into_iter()
-    .map(|path| {
-        let content = if path.exists() {
-            Some(
-                fs::read(path)
-                    .map_err(|error| format!("Failed to snapshot {}: {error}", path.display()))?,
-            )
-        } else {
-            None
-        };
-        Ok(FileSnapshot {
-            path: path.clone(),
-            content,
+fn snapshot_files(targets: &[ClaudeDesktopPaths]) -> Result<Vec<FileSnapshot>, String> {
+    let mut paths: Vec<&Path> = Vec::new();
+    for target in targets {
+        for path in [
+            &target.normal_config_path,
+            &target.threep_config_path,
+            &target.profile_path,
+            &target.meta_path,
+        ] {
+            if !paths.contains(&path.as_path()) {
+                paths.push(path);
+            }
+        }
+    }
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let content =
+                if path.exists() {
+                    Some(fs::read(path).map_err(|error| {
+                        format!("Failed to snapshot {}: {error}", path.display())
+                    })?)
+                } else {
+                    None
+                };
+            Ok(FileSnapshot {
+                path: path.to_path_buf(),
+                content,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 fn restore_snapshots(snapshots: &[FileSnapshot]) -> Result<(), String> {
@@ -1349,6 +1464,140 @@ mod tests {
             paths.threep_config_path,
             local.join("Claude-3p").join(CONFIG_FILE)
         );
+    }
+
+    #[test]
+    fn windows_write_targets_cover_classic_and_every_package() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (local, roaming) = windows_roots(temp.path());
+        let download_package = local.join("Packages").join("Claude_pzs8sxrjxfjjc");
+        let store_package = local
+            .join("Packages")
+            .join("AnthropicPBC.Claude_fnn82j28hfe8t");
+        fs::create_dir_all(&download_package).expect("download package");
+        fs::create_dir_all(&store_package).expect("store package");
+        let paths = windows_paths_from_roots(&local, &roaming);
+
+        let targets = write_targets_from_roots(&paths, &local);
+        let dirs: Vec<PathBuf> = targets
+            .iter()
+            .map(|target| {
+                target
+                    .threep_config_path
+                    .parent()
+                    .expect("threep dir")
+                    .to_path_buf()
+            })
+            .collect();
+
+        assert_eq!(dirs[0], local.join("Claude-3p"));
+        assert!(dirs.contains(
+            &download_package
+                .join("LocalCache")
+                .join("Local")
+                .join("Claude-3p")
+        ));
+        assert!(dirs.contains(
+            &store_package
+                .join("LocalCache")
+                .join("Local")
+                .join("Claude-3p")
+        ));
+        assert_eq!(dirs.len(), 3);
+    }
+
+    #[test]
+    fn windows_write_targets_start_from_selected_package() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (local, roaming) = windows_roots(temp.path());
+        let package_threep = local
+            .join("Packages")
+            .join("Claude_pzs8sxrjxfjjc")
+            .join("LocalCache")
+            .join("Local")
+            .join("Claude-3p");
+        write_marker(&package_threep.join("Local State"), 10);
+        let paths = windows_paths_from_roots(&local, &roaming);
+        assert_eq!(paths.threep_config_path, package_threep.join(CONFIG_FILE));
+
+        let targets = write_targets_from_roots(&paths, &local);
+
+        assert_eq!(
+            targets[0].threep_config_path,
+            package_threep.join(CONFIG_FILE)
+        );
+        assert_eq!(
+            targets[1].threep_config_path,
+            local.join("Claude-3p").join(CONFIG_FILE)
+        );
+        assert_eq!(targets.len(), 2);
+    }
+
+    #[test]
+    fn apply_writes_profile_to_every_target() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (local, roaming) = windows_roots(temp.path());
+        fs::create_dir_all(
+            local
+                .join("Packages")
+                .join("Claude_pzs8sxrjxfjjc")
+                .join("LocalCache"),
+        )
+        .expect("package local cache");
+        let paths = windows_paths_from_roots(&local, &roaming);
+        let targets = write_targets_from_roots(&paths, &local);
+        let (settings, meta) = direct_provider();
+
+        apply_provider_to_targets(settings, meta.as_ref(), &targets).expect("apply");
+
+        for target in &targets {
+            let threep: Value =
+                read_json_file_or_empty(&target.threep_config_path).expect("threep");
+            let profile = read_profile_json(&target.profile_path);
+            let meta_path: Value = read_json_file_or_empty(&target.meta_path).expect("meta");
+            assert_eq!(threep["deploymentMode"], json!("3p"));
+            assert_eq!(profile["inferenceProvider"], json!("gateway"));
+            assert_eq!(meta_path["appliedId"], json!(PROFILE_ID));
+        }
+    }
+
+    #[test]
+    fn restore_clears_every_target() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (local, roaming) = windows_roots(temp.path());
+        fs::create_dir_all(
+            local
+                .join("Packages")
+                .join("Claude_pzs8sxrjxfjjc")
+                .join("LocalCache"),
+        )
+        .expect("package local cache");
+        let paths = windows_paths_from_roots(&local, &roaming);
+        let targets = write_targets_from_roots(&paths, &local);
+        let (settings, meta) = direct_provider();
+
+        apply_provider_to_targets(settings, meta.as_ref(), &targets).expect("apply");
+        restore_official_targets(&targets).expect("restore");
+
+        for target in &targets {
+            let threep: Value =
+                read_json_file_or_empty(&target.threep_config_path).expect("threep");
+            let meta_path: Value = read_json_file_or_empty(&target.meta_path).expect("meta");
+            assert_eq!(threep["deploymentMode"], json!("1p"));
+            assert!(!target.profile_path.exists());
+            assert!(meta_path.get("appliedId").is_none());
+        }
+    }
+
+    #[test]
+    fn write_targets_ignores_unrelated_paths() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(temp.path());
+
+        let targets = write_targets(&paths);
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].threep_config_path, paths.threep_config_path);
     }
 
     #[test]

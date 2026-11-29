@@ -29,7 +29,9 @@
 
 **不要**再假设 `%LOCALAPPDATA%\Claude` 是应用的配置目录：它只是 cc-switch 时代留下的 `deploymentMode` 存根。Claude Desktop 1.30096 的 app.asar 已确认 `deploymentMode` / `configLibrary` 只从 3P 根目录读取。
 
-**从未启动过的 MSIX 安装**不会产生任何 `LocalCache` 数据，此时无法判断虚拟化是否生效，解析会按经典路径（`%APPDATA%\Claude` + `%LOCALAPPDATA%\Claude-3p`）写入；Claude Desktop 首次运行、包内出现 `LocalCache\Roaming\Claude` / `LocalCache\Local\Claude-3p` 后，下一次解析会自动切到包内路径。
+**从未启动过的 MSIX 安装**不会产生任何 `LocalCache` 用户数据，标记解析会回退到经典路径；但写入走下面的双写，包容器路径同样会被创建，首次启动即可读到。
+
+**3P 双写（关键）**：Claude Desktop 的 `V7()` 总是计算真实的 `%LOCALAPPDATA%\Claude-3p`，但 MSIX 是否把它重定向进包容器取决于该版本 `AppxManifest.xml` 的虚拟化排除规则：1.30096 明确排除 `Claude-3p`（应用读真实路径），更早的包会重定向到 `LocalCache\Local`。仅凭目录布局无法判断，因此 `config_writer::write_targets` 在所有 Windows 写入路径上同时覆盖：当前解析出的 3P 根、经典 `%LOCALAPPDATA%\Claude-3p`、以及每个 `Packages\Claude_*` / `AnthropicPBC.Claude_*` 的 `LocalCache\Local\Claude-3p`（即使 `LocalCache` 还不存在）。`current_platform_paths` 选出的主目录仍用于状态判定、备份显示和会话读取；双写保证无论应用读哪一份，切换都生效；`restore_official` 同样清理全部目标。
 
 四个关键路径(均由 `config_writer::current_platform_paths` 解析):
 - `normal_config = <normal>/claude_desktop_config.json`
@@ -39,20 +41,17 @@
 - `PROFILE_ID = "00000000-0000-4000-8000-000000157210"`, `PROFILE_NAME = "AI Toolbox"`(不要用 cc-switch 的 "CC Switch")。
 
 **apply(非官方 provider)写盘顺序**(必须保持):
-1. 两个 config 写 `deploymentMode="3p"`(读原 JSON 或 `{}`,只改 `deploymentMode`,保留其它字段含 `mcpServers`)。
-2. 写 `profile_path` 为 gateway profile(`coworkEgressAllowedHosts` / `disableDeploymentModeChooser` / `inferenceGatewayApiKey` / `inferenceGatewayAuthScheme` / `inferenceGatewayBaseUrl` / `inferenceProvider`;`inferenceModels` 仅在有模型时存在)。
-3. 写 `meta_path` 维护 `appliedId` + `entries`(数组中增删本 profile id,保留其它条目)。
+1. 主 normal config 写 `deploymentMode="3p"`(读原 JSON 或 `{}`,只改 `deploymentMode`,保留其它字段含 `mcpServers`)。`deploymentMode` 实际从 3P 根读取,normal 只是兼容写。
+2. 对 `write_targets` 返回的**每个** 3P 目标：threep config 写 `deploymentMode="3p"`；写 `profile_path` 为 gateway profile(`coworkEgressAllowedHosts` / `disableDeploymentModeChooser` / `inferenceGatewayApiKey` / `inferenceGatewayAuthScheme` / `inferenceGatewayBaseUrl` / `inferenceProvider`;`inferenceModels` 仅在有模型时存在)；写 `meta_path` 维护 `appliedId` + `entries`(数组中增删本 profile id,保留其它条目)。
 
 **restore_official(切回官方 / 官方 provider)写盘顺序**:
-1. 两个 config 写 `deploymentMode="1p"`。
-2. 从 threep_config 的 `enterpriseConfig` 删除 5 个受管键;删空则删除整个 `enterpriseConfig`。
-3. 删除 `profile_path`(存在才删)。
-4. 写 `meta_path` 传 None(清 `appliedId`,entries 去重)。
+1. 主 normal config 写 `deploymentMode="1p"`。
+2. 对每个 3P 目标：threep config 写 `deploymentMode="1p"`；从 `enterpriseConfig` 删除 5 个受管键(删空则删除整个 `enterpriseConfig`)；删除 `profile_path`(存在才删)；写 `meta_path` 传 None(清 `appliedId`,entries 去重)。
 
 ## 核心设计决策（Why）
 
 - `config_writer` 是纯文件逻辑层,不依赖 `tauri` / DB,便于测试与网关接管时复用。`commands` 负责 DB 与事件。
-- 网关接管(engage single / engage failover / restore direct)由 `proxy_gateway` 的 `GatewayCliKey::ClaudeDesktop` 驱动(见 `cli_proxy`);它直接调 `config_writer::apply_gateway_proxy_profile` / `restore_official` 改写 3 个文件,并维护 gateway manifest 与备份。UI 不再写 per-provider 的 `claude_desktop_mode`,因此 `validate_provider` 的 Proxy 分支基本不可达(保留作为防御)。`commands::apply_claude_desktop_provider` 仍保留一个按 provider 模式的 Proxy 分支,作为网关接管之外的替代入口。
+- 网关接管(engage single / engage failover / restore direct)由 `proxy_gateway` 的 `GatewayCliKey::ClaudeDesktop` 驱动(见 `cli_proxy`);它直接调 `config_writer::apply_gateway_proxy_profile` / `restore_official` 改写 `write_targets` 覆盖的每个 3P 目标,并维护 gateway manifest 与备份。UI 不再写 per-provider 的 `claude_desktop_mode`,因此 `validate_provider` 的 Proxy 分支基本不可达(保留作为防御)。`commands::apply_claude_desktop_provider` 仍保留一个按 provider 模式的 Proxy 分支,作为网关接管之外的替代入口。
 - Direct 模式凭据取自 provider `settings_config.env` 的 `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`;模型必须通过 `is_claude_safe_model_id`(`claude-*` / `anthropic/claude-*` 前缀 + `sonnet-/opus-/haiku-/fable-` 角色后缀),Direct 不允许模型映射(upstream 必须等于 route_id)。
 - 模型路由来源是 provider `meta.claude_desktop_model_routes`(HashMap<route_id, {model,labelOverride,supports1m}>);前端表单按角色(sonnet/opus/fable/haiku)填上游模型,route_id 用固定 claude-safe 名(`claude-sonnet-5` 等,照 cc-switch `CLAUDE_DESKTOP_ROLE_ROUTE_IDS`)。读取方统一走 `config_writer::effective_desktop_routes`:meta routes 优先;**从 Claude Code 导入的行在重新保存前,角色模型在 `settings_config.env`(Claude Code 惯用的 `ANTHROPIC_DEFAULT_*_MODEL`/`_NAME`),故各消费点都回退从 env 派生同一 routes**,保证已导入行无需重存即可卡片显示、网关映射、菜单 inferenceModels 端到端可用。
 - 直连模式 `inferenceModels` 由 `direct_inference_model_specs`(读 effective routes,要求上游==route_id);**网关接管**(engage)也把 model routes 经 `desktop_proxy_model_specs` 写进 profile 的 `inferenceModels`(cli_proxy 从 DB 读主 provider meta + settings,`apply_desktop_gateway_config` 传 `apply_gateway_proxy_profile`),保证走网关时 Claude Desktop 菜单仍显示映射模型。
@@ -62,7 +61,7 @@
 - **只有第一条 official 行不可删**。`delete_claude_desktop_provider` 按列表顺序找第一条 `category=="official"` 行并拒绝删除它;更靠后的 official 行(历史重复、或用户复制出来的)是普通记录,照常可删——否则复制品永远删不掉。拒绝删第一条是因为下次列表会把它原样 seed 回来,「删除」看起来毫无效果。
 - **直连 apply 会拒绝需要网关的渠道**(`ensure_claude_desktop_provider_native_for_direct`):`provider_needs_gateway_proxy` 为真时直接报错,引导用「应用并代理」。此前 `apply_provider_to_sqlite_provider` 会静默改写网关 profile 却不 engage 网关,得到一个看起来已应用、实际无法服务的渠道。托盘 `apply_claude_desktop_provider` 改走 `provider_switch::apply_or_switch_provider`,并按同一谓词把需要网关但网关未运行的渠道置灰(对齐 Claude Code 托盘)。
 - `inferenceModels` 项支持三个可选字段:`labelOverride`(菜单显示名)、`supports1m`(声明 1M 变体)、`anthropicFamilyTier`(声明该模型代替哪个 Claude tier,合法值 `haiku`/`sonnet`/`opus`/`fable`/`mythos`)。它们来自 `meta.claudeDesktopModelRoutes` 的 `labelOverride`/`supports1m`/`tierAlias`;`config_writer::inference_model_json` 把 `tierAlias` 写成 wire 键 `anthropicFamilyTier`。表单 1M 复选框通过 `[1m]` marker 表达意图,`ClaudeDesktopPage.buildClaudeDesktopModelRoutes` 剥离 marker 存 `supports1m`(避免 marker 进 model 导致 direct 模式误判为 mapping、或被 `is_claude_safe_model_id` 拒收)。
-- 文件写入统一原子写(临时文件 + rename)+ JSON 键排序(确定性输出),回滚前先对 4 个受管文件做快照,失败时原字节写回(存在→原子写回,不存在→删除)。
+- 文件写入统一原子写(临时文件 + rename)+ JSON 键排序(确定性输出),回滚前先对 `write_targets` 覆盖的全部受管文件做快照(主 normal config + 各 3P 目标的 config/profile/meta,按路径去重),失败时原字节写回(存在→原子写回,不存在→删除)。
 
 ## 关键流程
 
@@ -89,7 +88,7 @@ sequenceDiagram
 - `is_claude_safe_model_id` 必须拒绝 `[1m]` 标记与 `claude-sonnet-` 这类退化值,否则写进 profile 会被 Claude Desktop 拒收整组。
 - common config 保存后要重新 apply 当前已应用 provider,保证磁盘 base 字段与 DB 一致。
 - Direct 写凭据时 `settings_config.env` 必须是对象,`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 都要非空。
-- 网关接管(经 `GatewayCliKey::ClaudeDesktop`)会改写本模块的 4 个受管文件;接管期间任何 `apply_claude_desktop_provider`(direct)都会被 `ensure_claude_desktop_gateway_direct` 拒绝,避免从网关脚下改写 profile。
+- 网关接管(经 `GatewayCliKey::ClaudeDesktop`)会改写本模块 `write_targets` 覆盖的全部受管文件;接管期间任何 `apply_claude_desktop_provider`(direct)都会被 `ensure_claude_desktop_gateway_direct` 拒绝,避免从网关脚下改写 profile。
 
 ## 跨模块依赖
 
