@@ -826,6 +826,7 @@ fn push_command_candidate(
 
 /// Append `<root>/<version-or-hash>/<command>` candidates. Desktop bundles keep
 /// one directory per build, so the CLI is one level below the known root.
+#[cfg(target_os = "windows")]
 fn append_versioned_command_candidates(
     candidates: &mut Vec<PathBuf>,
     root: &Path,
