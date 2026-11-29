@@ -32,6 +32,8 @@ use crate::db::helpers::{db_get, db_list, db_put};
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
 
+use super::agent_rt::store::{self as agent_store, AgentModelRecord};
+use super::agent_rt::{self, AgentManifest};
 use super::gateway_bridge::{
     self, npm_to_ai_protocol, PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
     PluginProviderRow,
@@ -42,7 +44,7 @@ use super::PluginManagerState;
 /// replaces the auth header before the request reaches the plugin host, so the
 /// value is never used upstream; it only has to be non-empty for CLIs that
 /// refuse to start without an API key.
-const PLUGIN_API_KEY: &str = "ai-toolbox-plugin";
+pub(crate) const PLUGIN_API_KEY: &str = "ai-toolbox-plugin";
 
 /// One coding CLI tab as far as plugin integration is concerned.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -51,7 +53,7 @@ pub struct PluginCliTarget {
     /// Frontend `MODULES` sub-tab key.
     pub cli_key: String,
     pub label: String,
-    /// `gateway_takeover` | `direct_plugin_route`.
+    /// `gateway_takeover` | `direct_plugin_route` | `agent_cli`.
     pub mode: String,
     pub supported: bool,
     pub reason: Option<String>,
@@ -158,8 +160,67 @@ pub fn cli_targets() -> Vec<PluginCliTarget> {
 }
 
 #[tauri::command]
-pub fn plugins_list_cli_targets() -> Vec<PluginCliTarget> {
-    cli_targets()
+pub fn plugins_list_cli_targets(
+    manager: State<'_, PluginManagerState>,
+) -> Vec<PluginCliTarget> {
+    let mut targets = cli_targets();
+    let Ok(discovery) = agent_rt::discovery_for_manager(manager.inner()) else {
+        return targets;
+    };
+    let enabled = agent_store::load_agent_enabled_map(manager.db()).unwrap_or_default();
+    for agent in discovery.agents {
+        if !enabled.get(&agent.id).copied().unwrap_or(true) {
+            continue;
+        }
+        targets.push(PluginCliTarget {
+            cli_key: agent.cli_key(),
+            label: agent.name.clone(),
+            mode: "agent_cli".to_string(),
+            supported: true,
+            reason: None,
+        });
+    }
+    targets
+}
+
+const AGENT_CLI_PREFIX: &str = "agent:";
+
+fn agent_id_from_cli_key(cli_key: &str) -> Option<String> {
+    let id = cli_key.trim().strip_prefix(AGENT_CLI_PREFIX)?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn require_enabled_agent(
+    manager: &PluginManagerState,
+    agent_id: &str,
+) -> Result<AgentManifest, String> {
+    let discovery = agent_rt::discovery_for_manager(manager)?;
+    let agent = discovery
+        .agents
+        .into_iter()
+        .find(|agent| agent.id == agent_id)
+        .ok_or_else(|| format!("Unknown agent CLI '{agent_id}'"))?;
+    if !agent_store::is_agent_enabled(manager.db(), &agent.id)? {
+        return Err(format!("Agent CLI '{}' is disabled", agent.name));
+    }
+    Ok(agent)
+}
+
+fn agent_models_from_plugin(models: &[PluginModelInfo]) -> Vec<AgentModelRecord> {
+    models
+        .iter()
+        .map(|model| AgentModelRecord {
+            id: model.id.clone(),
+            name: model_label(model),
+            max_context_tokens:
+                crate::coding::preset_models::context_limit_for_model_id(&model.id),
+            max_output_tokens: None,
+            supports_images:
+                crate::coding::preset_models::input_modalities_for_model_id(&model.id)
+                    .is_some_and(|modalities| modalities.iter().any(|kind| kind == "image")),
+            supports_thinking: false,
+        })
+        .collect()
 }
 
 fn normalize_cli_key(cli_key: &str) -> Result<String, String> {
@@ -890,7 +951,14 @@ pub async fn plugins_add_provider_to_cli(
     gateway: State<'_, ProxyGatewayState>,
     input: AddPluginProviderToCliInput,
 ) -> Result<AddPluginProviderToCliResult, String> {
-    let cli_key = normalize_cli_key(&input.cli_key)?;
+    let agent = match agent_id_from_cli_key(&input.cli_key) {
+        Some(agent_id) => Some(require_enabled_agent(manager.inner(), &agent_id)?),
+        None => None,
+    };
+    let cli_key = match &agent {
+        Some(agent) => agent.cli_key(),
+        None => normalize_cli_key(&input.cli_key)?,
+    };
     if cli_key == "antigravity" {
         return Err(ANTIGRAVITY_REASON.to_string());
     }
@@ -941,6 +1009,27 @@ pub async fn plugins_add_provider_to_cli(
     let (origin, gateway_running) = gateway_origin(&settings, Some(&gateway));
     let plugin_origin = plugin_root_url(&origin, &row.id);
     let endpoint = plugin_direct_base_url(&origin, &row.id);
+
+    if let Some(agent) = &agent {
+        let record = agent_store::upsert_plugin_provider(
+            &db,
+            &agent.id,
+            &row.id,
+            &display_name,
+            &endpoint,
+            agent_models_from_plugin(&models),
+        )?;
+        let _ = app.emit("config-changed", "window");
+        return Ok(AddPluginProviderToCliResult {
+            cli_key: agent.cli_key(),
+            provider_id: row.id.clone(),
+            provider_name: record.name,
+            mode: "agent_cli".to_string(),
+            endpoint_url: endpoint,
+            model_count: models.len(),
+            gateway_running,
+        });
+    }
 
     let mode = if let Some(cli) = takeover_cli(&cli_key) {
         let protocol = plugin_protocol(row);
@@ -1417,7 +1506,14 @@ pub async fn plugins_sync_cli_provider_models(
     cli_provider_id: String,
     plugin_provider_id: String,
 ) -> Result<SyncPluginModelsResult, String> {
-    let cli_key = normalize_cli_key(&cli_key)?;
+    let agent = match agent_id_from_cli_key(&cli_key) {
+        Some(agent_id) => Some(require_enabled_agent(manager.inner(), &agent_id)?),
+        None => None,
+    };
+    let cli_key = match &agent {
+        Some(agent) => agent.cli_key(),
+        None => normalize_cli_key(&cli_key)?,
+    };
     if cli_key == "antigravity" {
         return Err(ANTIGRAVITY_REASON.to_string());
     }
@@ -1431,6 +1527,51 @@ pub async fn plugins_sync_cli_provider_models(
 
     let settings = load_settings_from_sqlite_state(&db)?;
     let (origin, _) = gateway_origin(&settings, Some(&gateway));
+
+    if let Some(agent) = &agent {
+        let models = gateway_bridge::models_for_cli(row, PluginAccountStrategy::AutoRotate, None);
+        let existing = agent_store::list_agent_providers(&db, &agent.id)?
+            .into_iter()
+            .find(|provider| provider.plugin_provider_id.as_deref() == Some(row.id.as_str()));
+        let old = existing
+            .as_ref()
+            .map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .map(|model| model.id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let name = existing
+            .as_ref()
+            .map(|provider| provider.name.clone())
+            .unwrap_or_else(|| {
+                if row.name.trim().is_empty() {
+                    row.id.clone()
+                } else {
+                    row.name.clone()
+                }
+            });
+        let endpoint = plugin_direct_base_url(&origin, &row.id);
+        let record = agent_store::upsert_plugin_provider(
+            &db,
+            &agent.id,
+            &row.id,
+            &name,
+            &endpoint,
+            agent_models_from_plugin(&models),
+        )?;
+        let _ = app.emit("config-changed", "window");
+        let (added, updated) = count_model_changes(&old, &models);
+        return Ok(SyncPluginModelsResult {
+            cli_key: agent.cli_key(),
+            cli_provider_id: record.id,
+            model_count: models.len(),
+            added,
+            updated,
+        });
+    }
 
     let (old, models) = if let Some(cli) = takeover_cli(&cli_key) {
         let provider_id = if cli_provider_id.trim().is_empty() {
@@ -1528,6 +1669,29 @@ mod tests {
             .iter()
             .filter(|target| target.cli_key != "antigravity")
             .all(|target| target.supported && target.reason.is_none()));
+    }
+
+    #[test]
+    fn agent_cli_keys_keep_the_plugin_id_case() {
+        assert_eq!(
+            agent_id_from_cli_key(" agent:Antigravity_App "),
+            Some("Antigravity_App".to_string())
+        );
+        assert_eq!(agent_id_from_cli_key("agent:"), None);
+        assert_eq!(agent_id_from_cli_key("codex"), None);
+    }
+
+    #[test]
+    fn plugin_models_keep_their_ids_when_added_to_an_agent() {
+        let models = vec![PluginModelInfo {
+            id: "claude-sonnet".to_string(),
+            name: String::new(),
+            ..PluginModelInfo::default()
+        }];
+        let records = agent_models_from_plugin(&models);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "claude-sonnet");
+        assert_eq!(records[0].name, "claude-sonnet");
     }
 
     #[test]

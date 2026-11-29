@@ -260,6 +260,10 @@ pub(super) fn record_gateway_observability_with_transport(
             native_tools: detail_observations.native_tools.clone(),
             rewrites: detail_observations.rewrites.clone(),
             summary: GatewayRequestLogSummary {
+                app_type_override: agent_app_type_from_path(
+                    &request.path,
+                    context.paths.as_ref(),
+                ),
                 transport,
                 request_kind,
                 aux_task,
@@ -558,6 +562,30 @@ fn maybe_write_request_detail(
             log::warn!("Failed to record proxy gateway request detail: {error}");
         }
     }
+}
+
+/// `/agent/<id>/...` requests are attributed to the agent package's declared
+/// `gateway.usageGroup` when present, otherwise to the opaque `agent:<id>`
+/// bucket. They never masquerade as the protocol family that served them.
+fn agent_app_type_from_path(
+    request_target: &str,
+    paths: Option<&crate::coding::proxy_gateway::paths::ProxyGatewayPaths>,
+) -> Option<String> {
+    let (path, _) = split_request_target(request_target);
+    let rest = path.strip_prefix("/agent/")?;
+    let agent_id = rest.split('/').next()?;
+    if agent_id.is_empty() {
+        return None;
+    }
+    if let Some((Some(usage_group), _)) = paths.and_then(|paths| {
+        crate::coding::proxy_gateway::cli_proxy::agent::manifest_runtime_metadata(paths, agent_id)
+    }) {
+        let usage_group = usage_group.trim();
+        if !usage_group.is_empty() {
+            return Some(usage_group.to_string());
+        }
+    }
+    Some(format!("agent:{agent_id}"))
 }
 
 fn emit_usage_recorded_event(context: &GatewayRuntimeContext, summary: &GatewayRequestLogSummary) {

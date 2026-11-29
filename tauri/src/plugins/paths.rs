@@ -49,6 +49,12 @@ impl PluginPaths {
         self.root().join("account-ref.key")
     }
 
+    /// `<app_data>/plugins/agents/builtin` — embedded official agent packages,
+    /// materialised so users can read the source the host actually runs.
+    pub fn builtin_agents_dir(&self) -> PathBuf {
+        self.root().join("agents").join("builtin")
+    }
+
     /// `<app_data>/plugins/cache/markets`.
     pub fn market_cache_dir(&self) -> PathBuf {
         self.root().join("cache").join("markets")

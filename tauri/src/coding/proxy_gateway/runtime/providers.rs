@@ -19,7 +19,9 @@ use crate::coding::proxy_gateway::{
 };
 use crate::coding::{antigravity, claude_code, claude_desktop, codex, gemini_cli, grok, kimi};
 use crate::db::helpers::db_list;
-use crate::db::schema::{Cli, DbTable, OrderDirection, OrderField, OrderSpec};
+use crate::db::schema::{
+    Cli, DbTable, OrderDirection, OrderField, OrderSpec, ScopedTable, TableScope,
+};
 use crate::db::SqliteDbState;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -179,6 +181,110 @@ pub(crate) async fn load_candidate_providers_with_settings_and_selection(
     }
 
     apply_provider_selection(providers, selection)
+}
+
+/// Candidate providers for a plugin CLI (`/agent/<id>/...`).
+///
+/// The records live in `cli_provider` under the dynamic `agent:<id>` scope and
+/// use the agent-specific shape (base URL + key + model catalog). Each record
+/// declares the wire protocol of its upstream (`api_format`); the route's
+/// `cli_key` still selects the pipeline the caller speaks.
+///
+/// Single-provider agents only ever talk to the applied row. Failover agents
+/// may fall back to the other enabled rows, with the applied row first.
+pub(crate) async fn load_agent_candidate_providers(
+    db: &SqliteDbState,
+    agent_id: &str,
+    cli_key: GatewayCliKey,
+    settings: Option<&ProxyGatewaySettings>,
+    supports_failover: bool,
+) -> Result<Vec<UpstreamProvider>, String> {
+    let table = ScopedTable::new(
+        "cli_provider",
+        TableScope::dynamic_cli(format!("agent:{agent_id}")),
+    );
+    let order = OrderSpec::new(vec![
+        OrderField::json_integer("sort_index", OrderDirection::Asc)?,
+        OrderField::json_text("created_at", OrderDirection::Asc)?,
+    ]);
+    let records = db.with_conn(|conn| db_list(conn, table, Some(&order)))?;
+    let mut providers = Vec::new();
+    let mut parse_errors = Vec::new();
+    let mut applied_provider_ids = std::collections::HashSet::new();
+    let gateway_addrs =
+        super::super::self_loop::gateway_addrs_from_status_and_settings(None, settings);
+    for record in records {
+        let record: crate::plugins::agent_rt::store::AgentProviderRecord =
+            match serde_json::from_value(record) {
+                Ok(record) => record,
+                Err(error) => {
+                    parse_errors.push(format!("Invalid agent provider record: {error}"));
+                    continue;
+                }
+            };
+        if record.is_disabled || record.base_url.trim().is_empty() {
+            continue;
+        }
+        if !supports_failover && !record.is_applied {
+            continue;
+        }
+        if record.is_applied {
+            applied_provider_ids.insert(record.id.clone());
+        }
+        let (base_url, is_full_url) = normalize_provider_base_url(record.base_url, false);
+        // A provider added from the plugin center points at this gateway's own
+        // `/plugin/<id>/v1`. Resolve it through the Bun host in-process instead
+        // of sending an HTTP request back into this listener.
+        let plugin_provider = super::super::self_loop::extract_local_gateway_plugin_provider_id(
+            &base_url,
+            &gateway_addrs,
+        )
+        .map(|plugin_provider_id| crate::plugins::gateway_bridge::PluginProviderRef {
+            plugin_spec: String::new(),
+            provider_id: plugin_provider_id,
+            account_key: None,
+            account_strategy: crate::plugins::gateway_bridge::PluginAccountStrategy::AutoRotate,
+        });
+        let target_protocol =
+            AiProtocol::from_api_format(&record.api_format).unwrap_or(AiProtocol::OpenAiChat);
+        let default_auth = match target_protocol {
+            AiProtocol::AnthropicMessages => ProviderAuthStrategy::AnthropicApiKey,
+            AiProtocol::GeminiNative => gemini_auth_strategy(&record.api_key),
+            AiProtocol::OpenAiChat | AiProtocol::OpenAiResponses => ProviderAuthStrategy::Bearer,
+        };
+        let auth_strategy =
+            auth_strategy_for_target_protocol(target_protocol, None, &record.api_key, default_auth);
+        let default_model = record
+            .default_model
+            .trim()
+            .to_string();
+        providers.push(UpstreamProvider {
+            cli_key,
+            id: record.id,
+            name: record.name,
+            base_url,
+            api_key: record.api_key,
+            target_protocol,
+            supports_websockets: None,
+            auth_strategy,
+            is_full_url,
+            sort_index: Some(record.sort_index as i32),
+            meta: ProviderGatewayMeta::default(),
+            model_mapping: UpstreamModelMapping {
+                default_model: (!default_model.is_empty()).then_some(default_model),
+                ..UpstreamModelMapping::default()
+            },
+            plugin_provider,
+        });
+    }
+    sort_candidate_providers(&mut providers);
+    if supports_failover {
+        providers.sort_by_key(|provider| !applied_provider_ids.contains(&provider.id));
+    }
+    if providers.is_empty() && !parse_errors.is_empty() {
+        return Err(parse_errors.join("; "));
+    }
+    Ok(providers)
 }
 
 pub(crate) async fn load_provider_by_id_for_connectivity_test(
@@ -3774,5 +3880,63 @@ base_url = "https://api.anthropic.com"
 
         assert!(codex_native_memory_models_from_config("not toml").is_empty());
         assert!(codex_native_memory_models_from_config("model = \"x\"\n").is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_candidates_respect_applied_state_and_api_format() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = |name: &str, api_format: &str, model: &str| AgentProviderInput {
+            name: name.to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: "k".to_string(),
+            api_format: api_format.to_string(),
+            default_model: model.to_string(),
+            models: vec![AgentModelDto {
+                id: model.to_string(),
+                ..AgentModelDto::default()
+            }],
+        };
+        let anthropic =
+            store::create_agent_provider(&db, "demo", &input("Anthropic", "anthropic", "claude"))
+                .unwrap();
+        let gemini =
+            store::create_agent_provider(&db, "demo", &input("Gemini", "gemini", "gemini-pro"))
+                .unwrap();
+        store::set_applied_agent_provider(&db, "demo", Some(&anthropic.id)).unwrap();
+
+        let single = load_agent_candidate_providers(
+            &db,
+            "demo",
+            GatewayCliKey::Claude,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(single.len(), 1, "single mode only talks to the applied row");
+        assert_eq!(single[0].id, anthropic.id);
+        assert_eq!(single[0].target_protocol, AiProtocol::AnthropicMessages);
+        assert_eq!(single[0].auth_strategy, ProviderAuthStrategy::AnthropicApiKey);
+
+        let failover = load_agent_candidate_providers(
+            &db,
+            "demo",
+            GatewayCliKey::Claude,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            failover
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![anthropic.id.as_str(), gemini.id.as_str()]
+        );
+        assert_eq!(failover[1].target_protocol, AiProtocol::GeminiNative);
+        assert_eq!(failover[1].auth_strategy, ProviderAuthStrategy::GoogleApiKey);
     }
 }

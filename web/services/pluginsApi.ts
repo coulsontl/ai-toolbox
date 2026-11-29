@@ -8,7 +8,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-export type PluginKind = 'provider' | 'middleware' | 'both' | 'page' | 'unknown';
+export type PluginKind = 'provider' | 'middleware' | 'both' | 'page' | 'agent' | 'unknown';
 
 /** One custom page a plugin's package declares. */
 export interface PluginPageManifest {
@@ -370,7 +370,7 @@ export interface PluginProviderRow {
 export interface PluginCliTarget {
   cliKey: string;
   label: string;
-  mode: 'gateway_takeover' | 'direct_plugin_route';
+  mode: 'gateway_takeover' | 'direct_plugin_route' | 'agent_cli';
   supported: boolean;
   reason?: string | null;
 }
@@ -389,7 +389,7 @@ export interface AddPluginProviderToCliResult {
   cliKey: string;
   providerId: string;
   providerName: string;
-  mode: 'gateway_takeover' | 'direct_plugin_route';
+  mode: 'gateway_takeover' | 'direct_plugin_route' | 'agent_cli';
   endpointUrl: string;
   modelCount: number;
   gatewayRunning: boolean;

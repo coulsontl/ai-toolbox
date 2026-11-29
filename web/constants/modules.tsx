@@ -5,6 +5,8 @@ export interface SubTab {
   key: string;
   labelKey: string;
   path: string;
+  /** Already-resolved label, used by runtime tabs (plugin CLI agents). */
+  label?: string;
 }
 
 export interface Module {

@@ -251,7 +251,19 @@ pub fn record_request_summary(
     detail: &GatewayRequestLogDetail,
 ) -> Result<RecordRequestSummaryOutcome, String> {
     let summary = &detail.summary;
-    let Some(cli_key) = summary.cli_key.and_then(GatewayUsageTool::gateway_cli) else {
+    let app_type = summary
+        .app_type_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            summary
+                .cli_key
+                .and_then(GatewayUsageTool::gateway_cli)
+                .map(|cli_key| cli_key.as_str().to_string())
+        });
+    let Some(app_type) = app_type else {
         return Ok(RecordRequestSummaryOutcome::Skipped);
     };
 
@@ -322,7 +334,7 @@ pub fn record_request_summary(
             .unwrap_or_default();
 
         let semantic = UsageSemantic {
-            app_type: cli_key.as_str().to_string(),
+            app_type: app_type.clone(),
             provider_id: provider_id.to_string(),
             model: upstream_model.to_string(),
             input_tokens,
@@ -426,7 +438,7 @@ pub fn record_request_summary(
                 rusqlite::params![
                     request_id,
                     provider_id,
-                    cli_key.as_str(),
+                    app_type,
                     upstream_model,
                     summary.requested_model,
                     input_tokens,
@@ -1293,16 +1305,7 @@ pub fn project_stats(
             params.push(Box::new(end));
         }
         if let Some(cli_key) = cli_key {
-            let values = app_type_filter_values(cli_key);
-            let placeholders = values
-                .iter()
-                .map(|value| {
-                    params.push(Box::new(value.to_string()));
-                    format!("?{}", params.len())
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            conditions.push(format!("l.app_type IN ({placeholders})"));
+            push_app_type_filter(&mut conditions, &mut params, "l.app_type", cli_key);
         }
         let where_clause = format!("WHERE {}", conditions.join(" AND "));
         let refs = to_param_refs(&params);
@@ -1443,16 +1446,7 @@ fn merge_project_rollups(
         params.push(Box::new(end));
     }
     if let Some(cli_key) = cli_key {
-        let values = app_type_filter_values(cli_key);
-        let placeholders = values
-            .iter()
-            .map(|value| {
-                params.push(Box::new(value.to_string()));
-                format!("?{}", params.len())
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        conditions.push(format!("r.app_type IN ({placeholders})"));
+        push_app_type_filter(&mut conditions, &mut params, "r.app_type", cli_key);
     }
     let where_clause = format!("WHERE {}", conditions.join(" AND "));
     let refs = to_param_refs(&params);
@@ -1994,16 +1988,7 @@ fn build_detail_where(
         );
     }
     if let Some(cli_key) = filters.cli_key {
-        let values = app_type_filter_values(cli_key);
-        let placeholders = values
-            .iter()
-            .map(|value| {
-                params.push(Box::new(value.to_string()));
-                format!("?{}", params.len())
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        conditions.push(format!("l.app_type IN ({placeholders})"));
+        push_app_type_filter(&mut conditions, params, "l.app_type", cli_key);
     }
     if let Some(status_code) = filters.status_code {
         conditions.push("COALESCE(l.data_source, 'proxy') = 'proxy'".to_string());
@@ -2159,16 +2144,7 @@ fn build_stats_conditions(
         params.push(Box::new(end));
     }
     if let Some(cli_key) = cli_key {
-        let values = app_type_filter_values(cli_key);
-        let placeholders = values
-            .iter()
-            .map(|value| {
-                params.push(Box::new(value.to_string()));
-                format!("?{}", params.len())
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        conditions.push(format!("{alias}.app_type IN ({placeholders})"));
+        push_app_type_filter(&mut conditions, params, &format!("{alias}.app_type"), cli_key);
     }
     conditions
 }
@@ -2215,16 +2191,7 @@ fn build_rollup_where(
         params.push(Box::new(end));
     }
     if let Some(cli_key) = cli_key {
-        let values = app_type_filter_values(cli_key);
-        let placeholders = values
-            .iter()
-            .map(|value| {
-                params.push(Box::new(value.to_string()));
-                format!("?{}", params.len())
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        conditions.push(format!("{prefix}app_type IN ({placeholders})"));
+        push_app_type_filter(&mut conditions, params, &format!("{prefix}app_type"), cli_key);
     }
     // Native imports have a reserved provider identity even when their
     // transcript does not record a model name. Rollups retain that identity.
@@ -2344,6 +2311,33 @@ fn push_condition<T: ToSql + 'static>(
 ) {
     conditions.push(format!("{field} = ?{}", params.len() + 1));
     params.push(Box::new(value));
+}
+
+/// Filter a usage table by the selected tool.
+///
+/// Plugin CLI agents write `app_type = "agent:<id>"` (or a manifest
+/// `usage_group`). A static `IN (...)` cannot match every agent id, so the
+/// agent group uses a prefix match instead.
+fn push_app_type_filter(
+    conditions: &mut Vec<String>,
+    params: &mut Vec<Box<dyn ToSql>>,
+    column: &str,
+    tool: GatewayUsageTool,
+) {
+    if tool == GatewayUsageTool::Agent {
+        conditions.push(format!("{column} LIKE 'agent:%'"));
+        return;
+    }
+    let values = app_type_filter_values(tool);
+    let placeholders = values
+        .iter()
+        .map(|value| {
+            params.push(Box::new(value.to_string()));
+            format!("?{}", params.len())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    conditions.push(format!("{column} IN ({placeholders})"));
 }
 
 /// Resolve `(app_type, provider_id) -> display name` for the usage tables.
@@ -2466,6 +2460,9 @@ fn cli_key_from_app_type(app_type: &str) -> Option<GatewayUsageTool> {
     {
         return Some(tool);
     }
+    if app_type.starts_with("agent:") {
+        return Some(GatewayUsageTool::Agent);
+    }
     match app_type {
         "workbuddy_desktop" => Some(GatewayUsageTool::Workbuddy),
         "codebuddy_cli" => Some(GatewayUsageTool::Codebuddy),
@@ -2480,6 +2477,9 @@ fn cli_key_from_app_type(app_type: &str) -> Option<GatewayUsageTool> {
 /// transcripts write `workbuddy` / `codebuddy`, takeover proxy rows write
 /// `workbuddy_desktop` / `codebuddy_cli`. Filtering by only `tool.as_str()`
 /// hides every proxied request from the statistics and request pages.
+///
+/// `GatewayUsageTool::Agent` is intentionally absent: its ids are dynamic and
+/// matched by `push_app_type_filter` with `LIKE 'agent:%'` instead.
 pub(crate) fn app_type_filter_values(tool: GatewayUsageTool) -> Vec<&'static str> {
     match tool {
         GatewayUsageTool::Workbuddy => vec!["workbuddy", "workbuddy_desktop"],
@@ -3041,6 +3041,7 @@ pub fn request_log_detail_from_summary(
                         .collect(),
                     rewrites: Vec::new(),
                     summary: GatewayRequestLogSummary {
+                        app_type_override: None,
                         transport: super::types::GatewayRequestTransport::from_str(&row.get::<_, String>(34)?),
                         request_kind: super::types::GatewayRequestKind::from_str(&row.get::<_, String>(35)?),
                         aux_task: row
@@ -3374,6 +3375,7 @@ mod tests {
             native_tools: Vec::new(),
             rewrites: Vec::new(),
             summary: GatewayRequestLogSummary {
+                app_type_override: None,
                 transport: Default::default(),
                 request_kind: Default::default(),
                 aux_task: None,
@@ -3698,6 +3700,65 @@ mod tests {
         let summary = usage_summary(&db, None, None, Some(GatewayUsageTool::Workbuddy), true)
             .expect("filtered usage summary");
         assert_eq!(summary.total_requests, 2, "the summary agrees with the list");
+    }
+
+    /// Plugin agents without a `usage_group` write `app_type = "agent:<id>"`.
+    /// The dynamic id cannot be enumerated in a static `IN (...)`, so every
+    /// usage query must match the prefix or the rows vanish from the UI.
+    #[test]
+    fn agent_usage_rows_survive_request_logs_and_statistics() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+
+        let mut ungrouped = make_detail("trace-agent-ungrouped", "provider-alpha", 200, 10, 5);
+        ungrouped.summary.app_type_override = Some("agent:antigravity_app".to_string());
+        record_request_summary(&db, &settings, &ungrouped).expect("record ungrouped agent row");
+
+        // A community agent with its own id exercises the wildcard match; a
+        // grouped agent resolves to its declared usage group instead.
+        let mut community = make_detail("trace-agent-community", "provider-alpha", 200, 7, 3);
+        community.summary.app_type_override = Some("agent:aider".to_string());
+        record_request_summary(&db, &settings, &community).expect("record community agent row");
+
+        // A declared `usageGroup` is written verbatim; Antigravity routes its
+        // agent traffic into the existing native Antigravity bucket.
+        let mut grouped = make_detail("trace-agent-grouped", "provider-alpha", 200, 4, 2);
+        grouped.summary.app_type_override = Some("antigravity".to_string());
+        record_request_summary(&db, &settings, &grouped).expect("record grouped agent row");
+
+        let filters = GatewayRequestLogFilters {
+            cli_key: Some(GatewayUsageTool::Agent),
+            ..Default::default()
+        };
+        let logs = request_logs(&db, &filters, 0, 100, true).expect("agent request logs");
+        let mut trace_ids = logs
+            .data
+            .iter()
+            .map(|entry| entry.trace_id.as_str())
+            .collect::<Vec<_>>();
+        trace_ids.sort_unstable();
+        assert_eq!(trace_ids, vec!["trace-agent-community", "trace-agent-ungrouped"]);
+
+        let summary = usage_summary(&db, None, None, Some(GatewayUsageTool::Agent), true)
+            .expect("agent usage summary");
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.total_tokens, 25);
+
+        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Agent), true)
+            .expect("agent provider stats");
+        assert_eq!(
+            providers
+                .iter()
+                .map(|stats| stats.request_count)
+                .sum::<u64>(),
+            2
+        );
+
+        let grouped_summary =
+            usage_summary(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
+                .expect("grouped agent summary");
+        assert_eq!(grouped_summary.total_requests, 1);
+        assert_eq!(grouped_summary.total_tokens, 6);
     }
 
     #[test]

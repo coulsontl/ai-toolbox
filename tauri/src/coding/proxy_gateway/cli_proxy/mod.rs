@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod family_sync;
 pub mod manifest;
 
@@ -1498,7 +1499,8 @@ pub async fn stop_preflight(
     let statuses = cli_takeover_statuses(db, paths, gateway_status).await;
     let blocking_cli_takeovers: Vec<GatewayCliTakeoverStatus> =
         statuses.into_iter().filter(blocks_gateway_stop).collect();
-    let allowed = blocking_cli_takeovers.is_empty();
+    let blocking_agent_clis = agent::blocking_agent_takeovers(paths);
+    let allowed = blocking_cli_takeovers.is_empty() && blocking_agent_clis.is_empty();
 
     ProxyGatewayStopPreflight {
         allowed,
@@ -1506,11 +1508,12 @@ pub async fn stop_preflight(
             None
         } else {
             Some(
-                "Restore gateway-taken-over CLIs to direct mode before stopping the gateway"
+                "Restore gateway-taken-over CLIs and agent plugins to direct mode before stopping the gateway"
                     .to_string(),
             )
         },
         blocking_cli_takeovers,
+        blocking_agent_clis,
     }
 }
 

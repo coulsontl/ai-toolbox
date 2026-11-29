@@ -34,5 +34,10 @@ const PLUGIN_CLI_PATHS: Record<string, string> = {
   codebuddy: '/coding/codebuddy',
 };
 
-export const getPluginCliPath = (cliKey: string): string | null =>
-  PLUGIN_CLI_PATHS[cliKey.trim().toLowerCase()] ?? null;
+export const getPluginCliPath = (cliKey: string): string | null => {
+  const trimmed = cliKey.trim();
+  if (trimmed.toLowerCase().startsWith('agent:')) {
+    return `/coding/agent/${encodeURIComponent(trimmed.slice('agent:'.length))}`;
+  }
+  return PLUGIN_CLI_PATHS[trimmed.toLowerCase()] ?? null;
+};

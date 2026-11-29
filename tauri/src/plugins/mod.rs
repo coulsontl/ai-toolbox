@@ -6,6 +6,8 @@
 //! pages. Commands reach them through the manager so there is exactly one
 //! host process, one compiled middleware set and one page server.
 
+pub mod agent_commands;
+pub mod agent_rt;
 pub mod background_tasks;
 pub mod bun_host;
 pub mod bun_runtime;
@@ -250,6 +252,22 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         cli_integration::plugins_list_cli_targets,
         cli_integration::plugins_add_provider_to_cli,
         cli_integration::plugins_sync_cli_provider_models,
+        // Plugin CLI agents (`magpie.agent`)
+        agent_commands::plugin_agents_list,
+        agent_commands::plugin_agents_set_enabled,
+        agent_commands::plugin_cli_providers_list,
+        agent_commands::plugin_cli_provider_create,
+        agent_commands::plugin_cli_provider_update,
+        agent_commands::plugin_cli_provider_delete,
+        agent_commands::plugin_cli_provider_set_disabled,
+        agent_commands::plugin_cli_providers_reorder,
+        agent_commands::plugin_cli_provider_apply,
+        agent_commands::plugin_cli_restore_direct,
+        agent_commands::plugin_cli_takeover_status,
+        agent_commands::plugin_cli_diagnose,
+        agent_commands::plugin_cli_list_models,
+        agent_commands::plugin_cli_fetch_models,
+        agent_commands::plugin_cli_test_connectivity,
     ];
     handler(invoke)
 }

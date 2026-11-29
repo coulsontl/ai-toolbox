@@ -43,6 +43,7 @@ const TARGET_GROUPS: Array<{
 }> = [
   { mode: 'gateway_takeover', labelKey: 'plugins.addToCli.group.gatewayTakeover' },
   { mode: 'direct_plugin_route', labelKey: 'plugins.addToCli.group.directPluginRoute' },
+  { mode: 'agent_cli', labelKey: 'plugins.addToCli.group.agentCli' },
 ];
 
 /**
@@ -189,9 +190,12 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
     setFailures([]);
 
     const settled = await Promise.allSettled(selectedTargets.map((target) => {
-      const strategy = target.mode === 'direct_plugin_route'
-        ? 'auto_rotate'
-        : gatewayAccountStrategy;
+      // Agent CLIs own their provider list in the database; account rotation
+      // is decided by the gateway when the request reaches the plugin, so the
+      // strategy selector does not apply.
+      const strategy = target.mode === 'gateway_takeover'
+        ? gatewayAccountStrategy
+        : 'auto_rotate';
       return addPluginProviderToCli({
         cliKey: target.cliKey,
         pluginSpec: provider.spec || provider.npm,

@@ -3,6 +3,7 @@ import { App, Checkbox, Dropdown, Input, Modal, Spin, Tooltip } from 'antd';
 import {
   ArrowDownAZ,
   ArrowUpAZ,
+  Bot,
   CircleAlert,
   Combine,
   Copy,
@@ -47,6 +48,7 @@ import {
   getPluginKindCategory,
   getPluginPageTitle,
   getPluginSummary,
+  isAgentPluginKind,
   isMiddlewarePluginKind,
   isPagePluginKind,
   isProviderPluginKind,
@@ -54,7 +56,7 @@ import {
 import PluginIcon from './PluginIcon';
 import styles from './InstalledPluginsView.module.less';
 
-type PluginFilter = 'all' | 'provider' | 'middleware' | 'page';
+type PluginFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent';
 type SortDirection = 'asc' | 'desc';
 
 interface InstalledPluginsViewProps {
@@ -156,12 +158,13 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   }, [toolsSummary]);
 
   const counts = React.useMemo(() => {
-    const next = { all: plugins.length, provider: 0, middleware: 0, page: 0 };
+    const next = { all: plugins.length, provider: 0, middleware: 0, page: 0, agent: 0 };
     for (const plugin of plugins) {
       const category = getPluginKindCategory(plugin.kind);
       if (isProviderPluginKind(category)) next.provider += 1;
       if (isMiddlewarePluginKind(category)) next.middleware += 1;
       if (isPagePluginKind(category)) next.page += 1;
+      if (isAgentPluginKind(category)) next.agent += 1;
     }
     return next;
   }, [plugins]);
@@ -177,6 +180,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
         return false;
       }
       if (filter === 'page' && !isPagePluginKind(category)) {
+        return false;
+      }
+      if (filter === 'agent' && !isAgentPluginKind(category)) {
         return false;
       }
       if (!needle) {
@@ -432,6 +438,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     if (category === 'page') {
       return t('plugins.kind.page');
     }
+    if (category === 'agent') {
+      return t('plugins.kind.agent');
+    }
     if (category === 'unknown') {
       return t('plugins.kind.unknown');
     }
@@ -447,6 +456,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     }
     if (category === 'page') {
       return <PanelsTopLeft size={12} aria-hidden="true" />;
+    }
+    if (category === 'agent') {
+      return <Bot size={12} aria-hidden="true" />;
     }
     if (category === 'unknown') {
       return <PackageCheck size={12} aria-hidden="true" />;
@@ -480,6 +492,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     provider: t('plugins.installed.filter.provider'),
     middleware: t('plugins.installed.filter.middleware'),
     page: t('plugins.installed.filter.page'),
+    agent: t('plugins.installed.filter.agent'),
   };
 
   if (loading && plugins.length === 0) {
@@ -536,7 +549,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     <div className={styles.view}>
       <div className={styles.toolbar}>
         <div className={styles.segmented}>
-          {(['all', 'provider', 'middleware', 'page'] as PluginFilter[]).map((key) => (
+          {(['all', 'provider', 'middleware', 'page', 'agent'] as PluginFilter[]).map((key) => (
             <button
               key={key}
               type="button"

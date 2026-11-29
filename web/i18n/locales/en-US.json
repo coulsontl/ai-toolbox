@@ -996,6 +996,7 @@
         "qoder_ide_cn": "Qoder CN Desktop",
         "qodercli": "Qoder CLI",
         "qodercli_cn": "Qoder CN",
+        "agent": "CLI agent proxy",
         "workbuddy_desktop": "WorkBuddy",
         "codebuddy_cli": "CodeBuddy"
       },
@@ -6573,7 +6574,8 @@
       "middleware": "Gateway middleware",
       "both": "Provider + middleware",
       "unknown": "Unknown type",
-      "page": "Page plugin"
+      "page": "Page plugin",
+      "agent": "CLI agent plugin"
     },
     "source": {
       "npm": "npm",
@@ -6590,7 +6592,8 @@
         "all": "All",
         "provider": "Provider channels",
         "middleware": "Gateway middleware",
-        "page": "Pages"
+        "page": "Pages",
+        "agent": "CLI agents"
       },
       "searchPlaceholder": "Search plugin name or package",
       "count": "{{count}} plugins",
@@ -6799,7 +6802,8 @@
         "all": "All",
         "provider": "Channels",
         "middleware": "Middleware",
-        "page": "Pages"
+        "page": "Pages",
+        "agent": "CLI agents"
       },
       "allMarkets": "All markets",
       "marketDisabledSuffix": " (disabled)",
@@ -7088,7 +7092,8 @@
       "targetsHint": "Select several CLIs at once; unsupported entries state why.",
       "group": {
         "gatewayTakeover": "Gateway takeover",
-        "directPluginRoute": "Direct plugin route"
+        "directPluginRoute": "Direct plugin route",
+        "agentCli": "CLI agent plugins"
       },
       "selectable": "Available",
       "loadFailed": "Failed to load CLI targets: {{error}}",
@@ -7148,6 +7153,71 @@
         "manage": "Manage",
         "pages": "Plugin pages"
       }
+    }
+  },
+  "agentCli": {
+    "sourceBuiltin": "Built-in",
+    "sourcePlugin": "Plugin",
+    "notFound": "This CLI plugin was not found",
+    "notFoundDesc": "The plugin may have been uninstalled or disabled.",
+    "disabled": "Disabled",
+    "addProvider": "Add provider",
+    "editProvider": "Edit provider",
+    "providerName": "Name",
+    "providerNameRequired": "Enter a provider name",
+    "namePlaceholder": "Provider name",
+    "baseUrl": "Base URL",
+    "baseUrlRequired": "Enter a Base URL",
+    "baseUrlPlaceholder": "https://...",
+    "apiKey": "API Key",
+    "apiFormat": "API format",
+    "apiFormatOptions": {
+      "openai_chat": "OpenAI Chat Completions",
+      "openai_responses": "OpenAI Responses",
+      "anthropic": "Anthropic Messages",
+      "gemini": "Gemini Native"
+    },
+    "defaultModel": "Default model",
+    "defaultModelPlaceholder": "Leave empty to use the first model",
+    "models": "Models",
+    "modelsHint": "One model ID per line",
+    "modelsPlaceholder": "model-a\nmodel-b",
+    "apply": "Apply",
+    "applied": "Applied",
+    "restoreDirect": "Restore direct",
+    "syncModels": "Sync models",
+    "fetchModels": "Fetch models",
+    "testConnectivity": "Test connection",
+    "testOk": "Connected ({{ms}} ms)",
+    "testFailed": "Connection failed: {{message}}",
+    "saved": "Saved",
+    "deleted": "Deleted",
+    "appliedNotice": "The CLI configuration is now taken over",
+    "restoredNotice": "Direct connection restored",
+    "deleteTitle": "Delete provider",
+    "deleteConfirm": "Delete \"{{name}}\"?",
+    "deleteApplied": "Restore direct connection before deleting the applied provider",
+    "appliedCannotBatchDelete": "The applied provider cannot be batch-deleted; restore direct connection first",
+    "reappliedNotice": "Default model updated and the agent re-applied",
+    "emptyHint": "Import a channel from the plugin market, or add an OpenAI-compatible provider manually.",
+    "providerHint": "Provider requests go through the local proxy gateway; applying writes the gateway address into the plugin's config files.",
+    "pluginNotice": "Plugin notice",
+    "filesTitle": "Configuration files",
+    "fileExists": "Exists",
+    "fileMissing": "Not created",
+    "gatewayProtocol": "Gateway protocol",
+    "gatewayOrigin": "Gateway origin",
+    "usageGroup": "Usage group",
+    "syncResult": "Synced {{count}} models ({{added}} added)",
+    "fetchEmpty": "The provider returned no models",
+    "fetchSuccess": "Fetched {{count}} models",
+    "state": {
+      "notTakenOver": "Not taken over",
+      "takeoverApplied": "Gateway takeover active",
+      "gatewayStopped": "Gateway stopped; config still points at the local gateway",
+      "outdatedOrigin": "Gateway origin changed; apply again",
+      "drifted": "Configuration files were modified externally",
+      "restoreUnavailable": "Backup unavailable; cannot restore automatically"
     }
   },
   "controlApiApproval": {

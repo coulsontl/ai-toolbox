@@ -180,5 +180,7 @@ export function dispatchProviderCardMenuClick(
   else if (key === 'share') actions?.onShare?.();
   else if (key === 'delete') actions?.onDelete?.();
   else if (key === 'syncPluginModels') actions?.onSyncPluginModels?.();
+  else if (key === 'fetchModels') actions?.onFetchModels?.();
+  else if (key === 'testConnectivity') actions?.onTestConnectivity?.();
   else if (key === 'managePluginAccounts') actions?.onManagePluginAccounts?.();
 }

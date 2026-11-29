@@ -557,5 +557,119 @@ export default async function plugin(input) {
 }
 ```
 
-- `kind` 支持：`provider`（缺省默认）、`middleware`、`page`、`both`；
+- `kind` 支持：`provider`（缺省默认）、`middleware`、`page`、`both`、`agent`；
 - 多市场源自动按 `package` 合并去重；离线自动回退到本地缓存（内置源 `magpie-community` 另带编译期离线快照）。
+
+---
+
+## 8. CLI Agent 插件（`magpie.agent`）
+
+CLI Agent 插件把一个 AI Toolbox 尚未原生支持的 Coding CLI 接到本机代理网关：插件只描述“配置文件在哪、写哪些 key、模型字段叫什么”，实际文件读写、备份与恢复全部由 Rust 完成。
+
+### 8.1 声明方式
+
+两种形态：
+
+- 普通包：`package.json#magpie.agent` 指向入口文件（默认 `agent.js`，也可是 `*.agent.js/.mjs`）；
+- 单文件包：直接把 `*.agent.js` / `*.agent.mjs` 拖进安装入口。
+
+```js
+export const agent = {
+  id: "aider_like",            // ^[a-z0-9][a-z0-9_-]{0,39}$
+  name: "Aider",
+  icon: "aider",
+  description: "Aider through the AI Toolbox gateway",
+  version: "1.0.0",
+  config: "~/.aider.conf.yml", // 单文件简写；与 files 同时存在时 files 优先
+  model: "model",              // 接管时额外写入的模型字段（可省略）
+  prefix: "",                  // 写入模型 id 的前缀，例如 "openai/"
+  files: [
+    { id: "main", path: "~/.aider.conf.yml", format: "yaml", primary: true }
+  ],
+  ui: {
+    cardStyle: "codex",        // codex | claude | opencode
+    supportsModelCatalog: true,
+    supportsModelFetch: false,
+    supportsFailover: false
+  },
+  gateway: {
+    protocol: "chat",          // chat | responses | anthropic | gemini
+    modelRouting: "passthrough", // passthrough | mapped
+    usageGroup: "aider"
+  },
+  probes: [
+    { id: "login", kind: "file", path: "~/.aider/auth.json" },
+    { id: "env_override", kind: "env", names: ["AIDER_GATEWAY_URL"] }
+  ]
+};
+
+export function connect({ gateway, model, base }) {
+  // 返回 { files: { <fileId>: { set: {...}, delete: [...] } } }
+  // 也可以返回 Magpie 的扁平 dotted-key map，落到 primary 文件。
+  return {
+    set: {
+      "gateway.enabled": true,
+      // `gateway.url` 是不带 `/v1` 的根地址；只有确实需要完整版本化
+      // base（如 models.listSource）时才用 `gateway.v1`。
+      "gateway.url": gateway.url,
+      "gateway.apiKey": gateway.key,
+    },
+    delete: ["models.list"]
+  };
+}
+
+export function formatModels({ models }) {
+  return { list: models.map((m) => ({ modelId: m.id, displayName: m.name })) };
+}
+
+export function diagnose({ probes }) {
+  return [];
+}
+```
+
+### 8.2 运行契约
+
+- `agent` 定义与 `connect()` 在进程内 `rquickjs` 沙箱执行，**禁止**直接读写文件或发网络请求；只允许包内相对 import。
+- 宿主传入：
+
+  ```js
+  {
+    gateway: { url: "http://127.0.0.1:<port>/agent/<id>", v1: ".../v1", key: "..." },
+    model: "<prefix + 默认模型>",
+    models: [],
+    config: <primary 文件当前解析出的对象>,
+    base: { files: { <id>: { path, exists, config } } },
+    agent: { id, name, config: "<primary display path>" }
+  }
+  ```
+
+- 返回 `files` 时每项支持 `set` / `merge` / `delete`；`set` 的 key 是 dotted path。未知 file id 会直接让接管失败。
+- 支持格式：`json`、`jsonc`（json5）、`toml`（`toml_edit` 保留注释）、`yaml`、`env`。
+- **可写文件**必须位于用户 home 内；`~`、`$HOME`、`%VAR%`、`$VAR` 会被展开，`..` 会被拒绝，`.ssh` / `.aws` / `.gnupg` / `.kube` / `.bashrc` / `.zshrc` / `.profile` / `.gitconfig` / Windows `Start Menu` / `Startup` 一律拒绝，指向 home 外的符号链接也会拒绝。
+- **只读 probes** 允许使用 home 外的绝对路径（例如管理员策略文件），同样拒绝 `..`；未知环境变量保持原样，便于跨平台路径在其它系统上自然判定为“不存在”。
+- `diagnose()` 的每条 notice 使用 `title` / `message`，值可为字符串或 `{ zh, en }`，宿主界面按当前语言选择；不要把 `code` 当作标题。
+
+### 8.3 接管与恢复
+
+- 第一次接管把每个文件的原始值与被管理字段写入 `<app_data>/plugins/../agent-cli/<id>/manifest.json`，并把原文件备份到 `backups/`。
+- 恢复只回滚被管理字段与被删除的 key，用户后来新增/修改的其它字段保留；接管时新建的文件会被删除；二次接管复用第一份备份，并保留首轮的“原本是否存在”状态与字段清单。
+- 目标文件在接管后被外部删除时，恢复会从备份把原文件写回；接管时新建的文件视为已清理，不会把恢复卡死。
+- 配置文件被外部修改后状态显示为 `drifted`，不会静默覆盖；恢复时按字段级 patch 尽量保留用户改动。
+- 应用/恢复通过插件页完成；删除已应用的 provider 或停用 agent 会先恢复直连。
+
+### 8.4 网关路由
+
+接管后 CLI 只认识 `http://127.0.0.1:<port>/agent/<id>/v1`：
+
+- `GET /agent/<id>/v1/models`：返回该 agent 作用域的模型目录；`?format=<id>` 会调用插件的 `formatModels()`；
+- `POST /agent/<id>/v1/chat/completions|responses|messages|...`：复用网关现有协议转换与失败转移；
+- 每个 provider 记录的 `api_format` 决定上游协议：`openai_chat`、`openai_responses`、`anthropic`、`gemini`，默认 `openai_chat`；
+- `supportsFailover: false` 时只使用已应用的 provider；`true` 时已应用的 provider 排在最前，其余启用项作为失败转移候选；模型目录在单渠道下只发布已应用 provider 的模型，模型列表为空时回退 `default_model`；
+- 用量优先归入 manifest 的 `gateway.usageGroup`（例如 Antigravity App 归入 `antigravity`），未声明时归入 `agent:<id>`，不会冒充任何原生 CLI。
+
+### 8.5 最小验证
+
+1. 安装后打开对应 Tab，添加一个供应商并应用；
+2. 检查配置文件中 `gateway.url` 指向 `/agent/<id>/v1`，`gateway.enabled` 为真；
+3. 在 CLI 里发一条消息，确认网关请求日志的 app type 是 `agent:<id>`（声明了 `usageGroup` 时是该分组）；
+4. 点击“恢复直连”，确认原文件其余字段未变化。

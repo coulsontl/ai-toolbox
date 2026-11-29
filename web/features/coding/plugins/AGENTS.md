@@ -69,3 +69,10 @@
 - `pnpm run test:css-module-classes`
 - `node --test web/test/features/coding/shared/gateway/providerProtocol.test.ts web/test/features/coding/plugins/utils/pluginFormatters.test.ts`
 - `pnpm build`
+
+## CLI Agent 插件（`agent_cli`）
+
+- 已安装列表新增 `agent` 分类：`getPluginKindCategory('agent')` / `isAgentPluginKind`，徽标文案 `plugins.kind.agent`，筛选项 `plugins.installed.filter.agent`；市场页同理（`plugins.market.filter.agent`）。
+- 「添加到 CLI」弹窗把 `mode === 'agent_cli'` 的目标放进独立分组 `plugins.addToCli.group.agentCli`。agent 目标的账号策略不生效（网关选号），提交时统一传 `auto_rotate`。
+- 结果列表的「打开 CLI」链接由 `getPluginCliPath` 解析：`agent:<id>` -> `/coding/agent/<encodeURIComponent(id)>`，不要把它 lowercase。
+- Agent 页面本身在 `web/features/coding/agent_cli/`，不放进本目录；本目录只负责分类、市场与"添加到 CLI"入口。

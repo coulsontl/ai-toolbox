@@ -3,7 +3,7 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension, ToSql};
 use serde_json::{Map, Number, Value};
 
 use super::schema::{
-    sql_string_literal, DbTable, JsonFieldPath, OrderSpec, TableScope, ValidatedTableName,
+    sql_string_literal, JsonFieldPath, OrderSpec, ScopedTable, TableScope, ValidatedTableName,
 };
 
 /// `cli_key = ?1 AND kind = ?2` predicates for the scope's columns.
@@ -28,7 +28,7 @@ fn where_clause(predicates: &[String]) -> String {
 /// These stay `&str` rather than `&dyn ToSql`: `ToSql` is implemented for `str`,
 /// not for `&str`, so there is no `&'static str as &dyn ToSql` coercion to hand
 /// to `query_row`. Callers bind them through [`params_from_iter`].
-fn scope_values(scope: &TableScope) -> Vec<&'static str> {
+fn scope_values(scope: &TableScope) -> Vec<&str> {
     scope.values().collect()
 }
 
@@ -49,9 +49,14 @@ fn with_scope<'a>(
     all
 }
 
-pub fn db_get(conn: &Connection, table: DbTable, id: &str) -> Result<Option<Value>, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+pub fn db_get(
+    conn: &Connection,
+    table: impl Into<ScopedTable>,
+    id: &str,
+) -> Result<Option<Value>, String> {
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let mut predicates = scope_predicates(&scope);
     predicates.push(format!("id = ?{}", predicates.len() + 1));
     let sql = format!(
@@ -79,11 +84,12 @@ pub fn db_get(conn: &Connection, table: DbTable, id: &str) -> Result<Option<Valu
 
 pub fn db_list(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     order: Option<&OrderSpec>,
 ) -> Result<Vec<Value>, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let sql = format!(
         "SELECT id, json(data) AS data_json, created_at, updated_at FROM {table_name}{}{}",
         where_clause(&scope_predicates(&scope)),
@@ -92,25 +98,39 @@ pub fn db_list(
     query_rows(conn, &sql, params_from_iter(scope_values(&scope)))
 }
 
-pub fn db_put(conn: &Connection, table: DbTable, id: &str, data: &Value) -> Result<(), String> {
+pub fn db_put(
+    conn: &Connection,
+    table: impl Into<ScopedTable>,
+    id: &str,
+    data: &Value,
+) -> Result<(), String> {
     write_scoped_row(conn, table, id, data)
 }
 
-pub fn db_create(conn: &Connection, table: DbTable, data: &Value) -> Result<Value, String> {
+pub fn db_create(
+    conn: &Connection,
+    table: impl Into<ScopedTable>,
+    data: &Value,
+) -> Result<Value, String> {
+    let table = table.into();
     let id = uuid::Uuid::new_v4().simple().to_string();
-    db_put(conn, table, &id, data)?;
-    db_get(conn, table, &id)?.ok_or_else(|| {
+    db_put(conn, table.clone(), &id, data)?;
+    db_get(conn, table.clone(), &id)?.ok_or_else(|| {
         format!(
             "Failed to read newly created record '{}' from {}",
-            id,
-            table.name()
+            id, table.name
         )
     })
 }
 
-pub fn db_delete(conn: &Connection, table: DbTable, id: &str) -> Result<bool, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+pub fn db_delete(
+    conn: &Connection,
+    table: impl Into<ScopedTable>,
+    id: &str,
+) -> Result<bool, String> {
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let mut predicates = scope_predicates(&scope);
     predicates.push(format!("id = ?{}", predicates.len() + 1));
     let sql = format!("DELETE FROM {table_name}{}", where_clause(&predicates));
@@ -128,9 +148,10 @@ pub fn db_delete(conn: &Connection, table: DbTable, id: &str) -> Result<bool, St
 /// For a consolidated table this is `DELETE ... WHERE cli_key = ?`, never a
 /// truncate: the scope is part of the table identity, so "delete all" of
 /// `CliProvider(Codex)` must leave Kimi's providers alone.
-pub fn db_delete_all(conn: &Connection, table: DbTable) -> Result<usize, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+pub fn db_delete_all(conn: &Connection, table: impl Into<ScopedTable>) -> Result<usize, String> {
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let sql = format!(
         "DELETE FROM {table_name}{}",
         where_clause(&scope_predicates(&scope))
@@ -139,9 +160,10 @@ pub fn db_delete_all(conn: &Connection, table: DbTable) -> Result<usize, String>
         .map_err(|error| format!("Failed to delete all records from {table_name}: {error}"))
 }
 
-pub fn db_count(conn: &Connection, table: DbTable) -> Result<i64, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+pub fn db_count(conn: &Connection, table: impl Into<ScopedTable>) -> Result<i64, String> {
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let sql = format!(
         "SELECT COUNT(*) FROM {table_name}{}",
         where_clause(&scope_predicates(&scope))
@@ -152,14 +174,15 @@ pub fn db_count(conn: &Connection, table: DbTable) -> Result<i64, String> {
 
 pub fn db_query_by_field(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     field_path: &JsonFieldPath,
     expected: &Value,
     order: Option<&OrderSpec>,
     limit: Option<usize>,
 ) -> Result<Vec<Value>, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let field_expr = format!(
         "json_extract(data, {})",
         sql_string_literal(&field_path.to_sql_path())
@@ -216,7 +239,7 @@ pub fn db_query_by_field(
 
 pub fn db_query_by_bool(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     field_path: &JsonFieldPath,
     expected: bool,
     order: Option<&OrderSpec>,
@@ -234,11 +257,12 @@ pub fn db_query_by_bool(
 
 pub fn db_max_i64(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     field_path: &JsonFieldPath,
 ) -> Result<Option<i64>, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let path = sql_string_literal(&field_path.to_sql_path());
     let sql = format!(
         "SELECT MAX(CAST(json_extract(data, {path}) AS INTEGER)) FROM {table_name}{}",
@@ -259,12 +283,13 @@ pub fn db_max_i64(
 /// a large backlog is trimmed in one statement instead of row by row.
 pub fn db_prune_before(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     field_path: &JsonFieldPath,
     cutoff: i64,
 ) -> Result<usize, String> {
-    let table_name = table.name();
-    let scope = table.scope();
+    let table = table.into();
+    let table_name = table.name;
+    let scope = table.scope;
     let path = sql_string_literal(&field_path.to_sql_path());
     let cutoff_slot = scope_len(&scope) + 1;
     let mut predicates = scope_predicates(&scope);
@@ -282,11 +307,12 @@ pub fn db_prune_before(
 
 pub fn db_patch_fields(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     id: &str,
     patch: &[(&str, Value)],
 ) -> Result<Option<Value>, String> {
-    let Some(mut record) = db_get(conn, table, id)? else {
+    let table = table.into();
+    let Some(mut record) = db_get(conn, table.clone(), id)? else {
         return Ok(None);
     };
 
@@ -304,26 +330,28 @@ pub fn db_patch_fields(
     }
 
     remove_helper_metadata(&mut record);
-    db_put(conn, table, id, &record)?;
+    db_put(conn, table.clone(), id, &record)?;
     db_get(conn, table, id)
 }
 
 pub fn db_patch_where_bool(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     predicate_path: &JsonFieldPath,
     predicate_value: bool,
     patch: &[(&str, Value)],
 ) -> Result<usize, String> {
-    let records = db_query_by_bool(conn, table, predicate_path, predicate_value, None, None)?;
+    let table = table.into();
+    let records =
+        db_query_by_bool(conn, table.clone(), predicate_path, predicate_value, None, None)?;
     let mut changed = 0;
 
     for record in records {
         let id = record
             .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("Record in {} is missing id", table.name()))?;
-        if db_patch_fields(conn, table, id, patch)?.is_some() {
+            .ok_or_else(|| format!("Record in {} is missing id", table.name))?;
+        if db_patch_fields(conn, table.clone(), id, patch)?.is_some() {
             changed += 1;
         }
     }
@@ -333,14 +361,15 @@ pub fn db_patch_where_bool(
 
 pub fn db_update_applied_status(
     conn: &mut Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     target_id: Option<&str>,
     updated_at: &str,
 ) -> Result<(), String> {
+    let table = table.into();
     db_transaction(conn, |tx| {
         db_patch_where_bool(
             tx,
-            table,
+            table.clone(),
             &JsonFieldPath::new("is_applied")?,
             true,
             &[
@@ -352,14 +381,14 @@ pub fn db_update_applied_status(
         if let Some(target_id) = target_id {
             db_patch_fields(
                 tx,
-                table,
+                table.clone(),
                 target_id,
                 &[
                     ("is_applied", Value::Bool(true)),
                     ("updated_at", Value::String(updated_at.to_string())),
                 ],
             )?
-            .ok_or_else(|| format!("Record '{}' not found in {}", target_id, table.name()))?;
+            .ok_or_else(|| format!("Record '{}' not found in {}", target_id, table.name))?;
         }
 
         Ok(())
@@ -423,11 +452,12 @@ pub fn db_put_into_validated_table(
 
 fn write_scoped_row(
     conn: &Connection,
-    table: DbTable,
+    table: impl Into<ScopedTable>,
     id: &str,
     data: &Value,
 ) -> Result<(), String> {
-    write_row(conn, table.name(), &table.scope(), id, data)
+    let table = table.into();
+    write_row(conn, table.name, &table.scope, id, data)
 }
 
 /// Insert or replace one row, writing the scope columns alongside the payload.

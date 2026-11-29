@@ -616,6 +616,7 @@ mod tests {
         let paths = ProxyGatewayPaths::new(dir.path());
         let now = Utc::now();
         let summary = GatewayRequestLogSummary {
+            app_type_override: None,
             transport: Default::default(),
             request_kind: Default::default(),
             aux_task: Some(crate::coding::proxy_gateway::types::CodexAuxTaskKind::Title),

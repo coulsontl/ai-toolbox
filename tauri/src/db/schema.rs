@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 /// Every CLI that keeps preset records in the database.
@@ -278,6 +279,8 @@ pub enum PluginEntityKind {
     ProviderOption,
     AccountMeta,
     Settings,
+    /// Per-plugin-CLI enablement and ordering (`agent:<id>`).
+    AgentCli,
 }
 
 impl PluginEntityKind {
@@ -288,6 +291,7 @@ impl PluginEntityKind {
             Self::ProviderOption => "provider_option",
             Self::AccountMeta => "account_meta",
             Self::Settings => "settings",
+            Self::AgentCli => "agent_cli",
         }
     }
 }
@@ -300,10 +304,13 @@ impl PluginEntityKind {
 /// applies it — `db_update_applied_status` clears `is_applied` across the whole
 /// scope before setting the target, and a forgotten `cli_key` there would wipe
 /// every other CLI's applied flag without any error.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableScope {
-    pub cli_key: Option<&'static str>,
-    pub kind: Option<&'static str>,
+    /// Owned so plugin CLIs can scope rows by a runtime key (`agent:<id>`).
+    /// Built-in CLIs keep using the borrowed constructors below, so the
+    /// allocation only happens for dynamic scopes.
+    pub cli_key: Option<Cow<'static, str>>,
+    pub kind: Option<Cow<'static, str>>,
 }
 
 impl TableScope {
@@ -314,22 +321,42 @@ impl TableScope {
 
     pub const fn cli(cli_key: &'static str) -> Self {
         Self {
-            cli_key: Some(cli_key),
+            cli_key: Some(Cow::Borrowed(cli_key)),
             kind: None,
         }
     }
 
     pub const fn cli_kind(cli_key: &'static str, kind: &'static str) -> Self {
         Self {
-            cli_key: Some(cli_key),
-            kind: Some(kind),
+            cli_key: Some(Cow::Borrowed(cli_key)),
+            kind: Some(Cow::Borrowed(kind)),
         }
     }
 
     pub const fn kind(kind: &'static str) -> Self {
         Self {
             cli_key: None,
-            kind: Some(kind),
+            kind: Some(Cow::Borrowed(kind)),
+        }
+    }
+
+    /// Scope for a plugin CLI whose `cli_key` is only known at runtime
+    /// (`agent:<id>`). Reuses the consolidated per-CLI tables without a schema
+    /// migration; the string must still be a real scope value (never SQL).
+    pub fn dynamic_cli(cli_key: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            cli_key: Some(cli_key.into()),
+            kind: None,
+        }
+    }
+
+    pub fn dynamic_cli_kind(
+        cli_key: impl Into<Cow<'static, str>>,
+        kind: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            cli_key: Some(cli_key.into()),
+            kind: Some(kind.into()),
         }
     }
 
@@ -338,20 +365,47 @@ impl TableScope {
     /// Returned as an iterator rather than a slice because a slice would have to
     /// borrow from a temporary — and copying the pair list into a `Vec` at every
     /// SQL build site is noise for at most two entries.
-    pub fn bindings(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        let cli = self.cli_key.map(|value| ("cli_key", value));
-        let kind = self.kind.map(|value| ("kind", value));
+    pub fn bindings(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let cli = self.cli_key.as_deref().map(|value| ("cli_key", value));
+        let kind = self.kind.as_deref().map(|value| ("kind", value));
         cli.into_iter().chain(kind)
     }
 
     /// Column names the scope binds to, in binding order.
-    pub fn columns(&self) -> impl Iterator<Item = &'static str> {
+    pub fn columns(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.bindings().map(|(column, _)| column)
     }
 
     /// Values bound to [`Self::columns`], in the same order.
-    pub fn values(&self) -> impl Iterator<Item = &'static str> {
+    pub fn values(&self) -> impl Iterator<Item = &str> + '_ {
         self.bindings().map(|(_, value)| value)
+    }
+}
+
+/// A physical table plus an optional runtime scope.
+///
+/// The helpers accept `impl Into<ScopedTable>`, so every existing `DbTable`
+/// call site keeps compiling while plugin CLI storage can pass a dynamic
+/// scope (`agent:<id>`) without a `DbTable` variant that would have to carry a
+/// `String` through the whole codebase.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedTable {
+    pub name: &'static str,
+    pub scope: TableScope,
+}
+
+impl ScopedTable {
+    pub fn new(name: &'static str, scope: TableScope) -> Self {
+        Self { name, scope }
+    }
+}
+
+impl From<DbTable> for ScopedTable {
+    fn from(table: DbTable) -> Self {
+        Self {
+            name: table.name(),
+            scope: table.scope(),
+        }
     }
 }
 
@@ -729,7 +783,7 @@ mod tests {
 
     #[test]
     fn consolidated_tables_are_named_once_but_scoped_many_times() {
-        let provider_scopes: HashSet<_> = Cli::ALL
+        let provider_scopes: HashSet<String> = Cli::ALL
             .iter()
             .map(|cli| {
                 DbTable::CliProvider(*cli)
@@ -738,6 +792,7 @@ mod tests {
                     .next()
                     .unwrap()
                     .1
+                    .to_string()
             })
             .collect();
         assert_eq!(provider_scopes.len(), Cli::ALL.len());
@@ -765,8 +820,9 @@ mod tests {
             DbTable::RelayQuotaSnapshot,
         ];
         for table in cases {
-            let bindings: Vec<(&str, &str)> = table.scope().bindings().collect();
-            let columns: Vec<&str> = table.scope().columns().collect();
+            let scope = table.scope();
+            let bindings: Vec<(&str, &str)> = scope.bindings().collect();
+            let columns: Vec<&str> = scope.columns().collect();
             assert_eq!(bindings.len(), columns.len(), "{table:?} scope arity");
             assert!(bindings
                 .iter()
@@ -788,7 +844,7 @@ mod tests {
                 DbTable::CliOfficialAccount(*cli),
                 DbTable::CliConfig(*cli, CliConfigKind::Common),
             ] {
-                assert_eq!(table.scope().cli_key, Some(cli.as_str()));
+                assert_eq!(table.scope().cli_key.as_deref(), Some(cli.as_str()));
             }
         }
     }
@@ -854,7 +910,7 @@ mod tests {
                 assert_eq!(table.scope().cli_key, None);
                 let kind = table.scope().kind.expect("feature tables are kind-scoped");
                 assert!(
-                    kinds.insert(kind),
+                    kinds.insert(kind.clone()),
                     "duplicate kind {kind} in {expected_name}"
                 );
             }

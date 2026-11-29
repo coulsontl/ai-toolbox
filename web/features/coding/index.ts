@@ -15,6 +15,7 @@ export * from './zcode';
 export * from './dsh';
 export * from './workbuddy';
 export * from './codebuddy';
+export * from './agent_cli';
 export * from './skills';
 export * from './image';
 export * from './gateway';

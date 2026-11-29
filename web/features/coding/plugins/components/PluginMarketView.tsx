@@ -1,6 +1,7 @@
 import React from 'react';
 import { App, Dropdown, Input, Select, Spin, Tooltip, type MenuProps } from 'antd';
 import {
+  Bot,
   Check,
   Combine,
   Download,
@@ -37,7 +38,7 @@ import PluginMarketDetailModal from './PluginMarketDetailModal';
 import MarketRegistryModal from './MarketRegistryModal';
 import styles from './PluginMarketView.module.less';
 
-type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page';
+type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent';
 
 interface PluginMarketViewProps {
   refreshKey: number;
@@ -185,6 +186,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     provider: t('plugins.market.filter.provider'),
     middleware: t('plugins.market.filter.middleware'),
     page: t('plugins.market.filter.page'),
+    agent: t('plugins.market.filter.agent'),
   };
 
   const kindBadge = (kind: string) => {
@@ -197,6 +199,9 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     }
     if (category === 'page') {
       return { text: t('plugins.kind.page'), category };
+    }
+    if (category === 'agent') {
+      return { text: t('plugins.kind.agent'), category };
     }
     if (category === 'unknown') {
       return { text: t('plugins.kind.unknown'), category };
@@ -213,6 +218,9 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     }
     if (category === 'page') {
       return <PanelsTopLeft size={12} aria-hidden="true" />;
+    }
+    if (category === 'agent') {
+      return <Bot size={12} aria-hidden="true" />;
     }
     return <PlugZap size={12} aria-hidden="true" />;
   };
@@ -313,7 +321,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     <div className={styles.view}>
       <div className={styles.toolbar}>
         <div className={styles.segmented}>
-          {(['all', 'provider', 'middleware', 'page'] as MarketKindFilter[]).map((key) => (
+          {(['all', 'provider', 'middleware', 'page', 'agent'] as MarketKindFilter[]).map((key) => (
             <button
               key={key}
               type="button"

@@ -38,6 +38,22 @@ impl ProxyGatewayPaths {
         self.cli_proxy_dir(cli_key).join("backups")
     }
 
+    /// `<root>/agent-cli/<id>` — plugin CLI manifests and backups. The id is
+    /// sanitised again here even though callers validate it, so a malformed
+    /// record can never escape the directory.
+    pub fn agent_cli_dir(&self, agent_id: &str) -> PathBuf {
+        let safe: String = agent_id
+            .chars()
+            .filter(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || *character == '_'
+                    || *character == '-'
+            })
+            .collect();
+        self.root.join("agent-cli").join(safe)
+    }
+
     pub fn model_health_path(&self) -> PathBuf {
         self.root.join("state").join("model-health.json")
     }
