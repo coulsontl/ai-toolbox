@@ -135,6 +135,38 @@ pub fn anthropic_thinking_plan(
     })
 }
 
+/// Reserves half of the caller's output ceiling for the visible answer.
+///
+/// Anthropic requires `max_tokens > thinking.budget_tokens` and a thinking
+/// budget of at least 1024 tokens. Clamping here (instead of raising
+/// `max_tokens`) keeps an explicit ceiling intact; when the remaining budget
+/// is below the floor, the only legal representation is disabled thinking.
+pub fn clamp_anthropic_thinking_plan(
+    plan: AnthropicThinkingPlan,
+    max_tokens: i64,
+) -> AnthropicThinkingPlan {
+    match plan {
+        AnthropicThinkingPlan::Budget { budget_tokens } => {
+            let budget_tokens = budget_tokens.min(max_tokens / 2);
+            if budget_tokens < THINKING_BUDGET_MINIMAL {
+                AnthropicThinkingPlan::Disabled
+            } else {
+                AnthropicThinkingPlan::Budget { budget_tokens }
+            }
+        }
+        other => other,
+    }
+}
+
+/// Models that reject `thinking: {type: "disabled"}` at every effort level,
+/// so a forced `tool_choice` cannot be combined with a legal thinking config.
+pub fn anthropic_thinking_cannot_be_disabled(model: &str) -> bool {
+    let normalized = canonical_model_id(model);
+    ["fable-5", "mythos-5", "opus-5-5", "sonnet-5-5"]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+}
+
 /// Anthropic accepts `low`/`medium`/`high`/`xhigh`/`max`; `minimal` collapses
 /// to `low`, and `xhigh`/`max` fall back to `high` on models that do not list
 /// the levels above `high`.
@@ -340,5 +372,87 @@ mod thinking_plan_tests {
             plan("claude_opus_4_5", "none"),
             Some(AnthropicThinkingPlan::Disabled)
         );
+    }
+
+    #[test]
+    fn budget_plan_reserves_half_the_explicit_output_ceiling() {
+        assert_eq!(
+            clamp_anthropic_thinking_plan(
+                AnthropicThinkingPlan::Budget {
+                    budget_tokens: 32_768
+                },
+                4_096,
+            ),
+            AnthropicThinkingPlan::Budget {
+                budget_tokens: 2_048
+            }
+        );
+        assert_eq!(
+            clamp_anthropic_thinking_plan(
+                AnthropicThinkingPlan::Budget {
+                    budget_tokens: 32_768
+                },
+                32_000,
+            ),
+            AnthropicThinkingPlan::Budget {
+                budget_tokens: 16_000
+            }
+        );
+    }
+
+    #[test]
+    fn tiny_output_ceiling_disables_legacy_thinking() {
+        assert_eq!(
+            clamp_anthropic_thinking_plan(
+                AnthropicThinkingPlan::Budget {
+                    budget_tokens: 32_768
+                },
+                2_047,
+            ),
+            AnthropicThinkingPlan::Disabled
+        );
+        assert_eq!(
+            clamp_anthropic_thinking_plan(
+                AnthropicThinkingPlan::Budget {
+                    budget_tokens: 32_768
+                },
+                0,
+            ),
+            AnthropicThinkingPlan::Disabled
+        );
+    }
+
+    #[test]
+    fn adaptive_plans_are_not_clamped_by_the_output_ceiling() {
+        assert_eq!(
+            clamp_anthropic_thinking_plan(
+                AnthropicThinkingPlan::Adaptive { effort: "high" },
+                4_096,
+            ),
+            AnthropicThinkingPlan::Adaptive { effort: "high" }
+        );
+        assert_eq!(
+            clamp_anthropic_thinking_plan(
+                AnthropicThinkingPlan::EffortOnly { effort: "low" },
+                1_024,
+            ),
+            AnthropicThinkingPlan::EffortOnly { effort: "low" }
+        );
+    }
+
+    #[test]
+    fn recognizes_models_that_reject_disabled_thinking() {
+        for model in [
+            "claude-fable-5",
+            "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+        ] {
+            assert!(anthropic_thinking_cannot_be_disabled(model), "{model}");
+        }
+        for model in ["claude-opus-4-6", "claude-sonnet-5", "deepseek-v4-pro"] {
+            assert!(!anthropic_thinking_cannot_be_disabled(model), "{model}");
+        }
     }
 }

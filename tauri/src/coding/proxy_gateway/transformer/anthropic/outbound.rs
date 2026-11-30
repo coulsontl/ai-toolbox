@@ -4,7 +4,9 @@ use super::super::llm::{
     TOOL_TYPE_ANTHROPIC_NATIVE, TOOL_TYPE_ANTHROPIC_WEB_SEARCH, TOOL_TYPE_FUNCTION,
 };
 use super::super::shared::signature::{decode_signature_for, SignatureProvider};
-use super::super::shared::thinking_config::{anthropic_thinking_plan, AnthropicThinkingPlan};
+use super::super::shared::thinking_config::{
+    anthropic_thinking_plan, clamp_anthropic_thinking_plan, AnthropicThinkingPlan,
+};
 use super::super::shared::tool_media::{
     inline_image_data, plan_tool_result_images, ToolImageScope, TOOL_RESULT_MEDIA_ATTACHED_MARKER,
 };
@@ -20,6 +22,7 @@ use super::inbound::{
     ANTHROPIC_RAW_CONTENT_BLOCK_KEY, ANTHROPIC_RAW_TOOL_KEY,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub struct AnthropicOutbound;
 
@@ -29,7 +32,7 @@ impl OutboundTransformer for AnthropicOutbound {
     }
 
     fn request_from_llm(&self, request: Request) -> Result<Value, ProtocolConversionError> {
-        Ok(llm_request_to_anthropic(request))
+        llm_request_to_anthropic(request)
     }
 
     fn response_to_llm(
@@ -44,7 +47,7 @@ impl OutboundTransformer for AnthropicOutbound {
     }
 }
 
-pub fn llm_request_to_anthropic(request: Request) -> Value {
+pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConversionError> {
     let mut system_chunks = Vec::new();
     let mut messages = Vec::new();
     let preserve_system_array = request
@@ -102,6 +105,17 @@ pub fn llm_request_to_anthropic(request: Request) -> Value {
             .or(message.reasoning.as_deref())
         {
             content.insert(0, anthropic_thinking_block(message, reasoning));
+        } else if message
+            .reasoning_signature
+            .as_deref()
+            .is_some_and(|signature| {
+                decode_signature_for(SignatureProvider::Anthropic, signature).is_some()
+            })
+        {
+            // A signed thinking block with hidden text still has to be replayed
+            // before the tool call; an empty thinking body preserves the
+            // signature without inventing a summary.
+            content.insert(0, anthropic_thinking_block(message, ""));
         }
         if let Some(redacted) = message.redacted_reasoning_content.as_deref() {
             if !redacted.is_empty() {
@@ -152,24 +166,17 @@ pub fn llm_request_to_anthropic(request: Request) -> Value {
         }
     }
 
-    let explicit_max_tokens = request.max_tokens.or(request.max_completion_tokens);
-    let mut resolved_max_tokens =
+    let explicit_max_tokens = request
+        .max_tokens
+        .or(request.max_completion_tokens)
+        .filter(|max_tokens| *max_tokens > 0);
+    let resolved_max_tokens =
         explicit_max_tokens.unwrap_or_else(|| default_anthropic_max_tokens(&request.model));
     let thinking_plan = request
         .reasoning_effort
         .as_deref()
-        .and_then(|effort| anthropic_thinking_plan(&request.model, effort, resolved_max_tokens));
-    // Anthropic Messages strictly requires `max_tokens > thinking.budget_tokens`.
-    // When the caller omitted `max_tokens` and a legacy budget plan resolved to
-    // >= our default (e.g. `high` = 32_768 or `xhigh`/`max` = 32_000), raise
-    // the default `max_tokens` above the budget so the upstream does not 400.
-    if explicit_max_tokens.is_none() {
-        if let Some(AnthropicThinkingPlan::Budget { budget_tokens }) = thinking_plan {
-            if budget_tokens >= resolved_max_tokens {
-                resolved_max_tokens = budget_tokens.saturating_add(4_096);
-            }
-        }
-    }
+        .and_then(|effort| anthropic_thinking_plan(&request.model, effort, resolved_max_tokens))
+        .map(|plan| clamp_anthropic_thinking_plan(plan, resolved_max_tokens));
 
     let mut body = json!({
         "model": request.model,
@@ -264,7 +271,137 @@ pub fn llm_request_to_anthropic(request: Request) -> Value {
     if let Some(tool_choice) = tool_choice {
         body["tool_choice"] = tool_choice;
     }
-    body
+    normalize_anthropic_history(&mut body)?;
+    Ok(body)
+}
+
+/// Drops no-data messages, guarantees a user-first history, and fails closed
+/// when tool calls and results do not pair exactly. Anthropic rejects all of
+/// these shapes with a non-retryable 400; repairing them by dropping tool data
+/// would silently change the conversation.
+fn normalize_anthropic_history(body: &mut Value) -> Result<(), ProtocolConversionError> {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Err(ProtocolConversionError::Transform(
+            "Anthropic request has no messages array".to_string(),
+        ));
+    };
+    for message in messages.iter_mut() {
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        content.retain(|block| {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+            } else {
+                true
+            }
+        });
+    }
+    messages.retain(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|content| !content.is_empty())
+    });
+    if messages.is_empty() {
+        return Err(ProtocolConversionError::Transform(
+            "Anthropic request has no non-empty messages".to_string(),
+        ));
+    }
+    if messages
+        .first()
+        .and_then(|message| message.get("role"))
+        .and_then(Value::as_str)
+        != Some("user")
+    {
+        messages.insert(
+            0,
+            json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "(continuing the conversation)" }]
+            }),
+        );
+    }
+    validate_anthropic_tool_pairs(messages)
+}
+
+fn validate_anthropic_tool_pairs(messages: &[Value]) -> Result<(), ProtocolConversionError> {
+    for (index, message) in messages.iter().enumerate() {
+        match message.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                let tool_use_ids = anthropic_block_ids(message, "tool_use", "id");
+                if tool_use_ids.is_empty() {
+                    continue;
+                }
+                let tool_result_ids = messages
+                    .get(index + 1)
+                    .filter(|next| next.get("role").and_then(Value::as_str) == Some("user"))
+                    .map(|next| anthropic_block_ids(next, "tool_result", "tool_use_id"))
+                    .unwrap_or_default();
+                if !same_tool_ids(&tool_use_ids, &tool_result_ids) {
+                    return Err(ProtocolConversionError::Transform(format!(
+                        "tool_use/tool_result mismatch: tool_use=[{}] tool_result=[{}]",
+                        tool_use_ids.join(", "),
+                        tool_result_ids.join(", "),
+                    )));
+                }
+            }
+            Some("user") => {
+                let tool_result_ids = anthropic_block_ids(message, "tool_result", "tool_use_id");
+                if tool_result_ids.is_empty() {
+                    continue;
+                }
+                let tool_use_ids = index
+                    .checked_sub(1)
+                    .and_then(|previous| messages.get(previous))
+                    .filter(|previous| {
+                        previous.get("role").and_then(Value::as_str) == Some("assistant")
+                    })
+                    .map(|previous| anthropic_block_ids(previous, "tool_use", "id"))
+                    .unwrap_or_default();
+                if !same_tool_ids(&tool_use_ids, &tool_result_ids) {
+                    return Err(ProtocolConversionError::Transform(format!(
+                        "tool_result without a matching preceding tool_use: tool_use=[{}] tool_result=[{}]",
+                        tool_use_ids.join(", "),
+                        tool_result_ids.join(", "),
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn anthropic_block_ids<'a>(message: &'a Value, block_type: &str, id_field: &str) -> Vec<&'a str> {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some(block_type))
+        .map(|block| {
+            block
+                .get(id_field)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn same_tool_ids(tool_use_ids: &[&str], tool_result_ids: &[&str]) -> bool {
+    if tool_use_ids.is_empty() || tool_result_ids.is_empty() {
+        return false;
+    }
+    let tool_use_set = tool_use_ids.iter().copied().collect::<HashSet<_>>();
+    let tool_result_set = tool_result_ids.iter().copied().collect::<HashSet<_>>();
+    tool_use_set.len() == tool_use_ids.len()
+        && tool_result_set.len() == tool_result_ids.len()
+        && !tool_use_set.contains("")
+        && tool_use_set == tool_result_set
 }
 
 /// Writes the thinking fields the model's generation actually accepts.
@@ -544,6 +681,7 @@ fn tool_call_to_anthropic(tool_call: &ToolCall) -> Value {
 #[allow(dead_code)]
 pub fn roundtrip_request(body: Value) -> Value {
     llm_request_to_anthropic(anthropic_request_to_llm(body))
+        .expect("roundtrip request should convert")
 }
 
 #[allow(dead_code)]

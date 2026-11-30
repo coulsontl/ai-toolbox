@@ -5,7 +5,7 @@ use crate::coding::proxy_gateway::transformer::llm::{
     TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
 use crate::coding::proxy_gateway::transformer::shared::signature::{
-    decode_signature_for, encode_signature, SignatureProvider,
+    responses_encrypted_content_from_signature, signature_from_responses_encrypted_content,
 };
 use crate::coding::proxy_gateway::transformer::shared::tool_media::{
     plan_tool_result_images, ToolImageScope, ToolResultMediaPlan, TOOL_RESULT_MEDIA_ATTACHED_MARKER,
@@ -673,7 +673,7 @@ pub(super) fn responses_reasoning_message(item: &Value) -> Message {
             .get("encrypted_content")
             .and_then(Value::as_str)
             .filter(|signature| !signature.is_empty())
-            .map(|signature| encode_signature(SignatureProvider::OpenAiResponses, signature)),
+            .map(signature_from_responses_encrypted_content),
         ..Default::default()
     };
     // Preserve Responses-only reasoning.context for Responses↔Responses IR rebuild (T-1).
@@ -1377,7 +1377,7 @@ pub(super) fn responses_reasoning_item_from_message(message: &Message) -> Option
     let encrypted_content = message
         .reasoning_signature
         .as_deref()
-        .and_then(|signature| decode_signature_for(SignatureProvider::OpenAiResponses, signature));
+        .and_then(responses_encrypted_content_from_signature);
     if reasoning.is_none() && encrypted_content.is_none() {
         return None;
     }

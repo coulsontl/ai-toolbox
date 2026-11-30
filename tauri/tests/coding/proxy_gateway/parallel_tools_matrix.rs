@@ -150,17 +150,20 @@ fn single_batch_ids(protocol: AiProtocol, body: &Value) -> (Vec<String>, Vec<Str
         }
         AiProtocol::AnthropicMessages => {
             let messages = body["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 2, "{body}");
-            assert_eq!(messages[0]["role"], "assistant");
-            assert_eq!(messages[1]["role"], "user");
+            // These continuation fixtures start with an assistant turn, so the
+            // synthetic opening user turn is required by Anthropic.
+            assert_eq!(messages.len(), 3, "{body}");
+            assert_eq!(messages[0]["role"], "user");
+            assert_eq!(messages[1]["role"], "assistant");
+            assert_eq!(messages[2]["role"], "user");
             (
-                messages[0]["content"]
+                messages[1]["content"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|part| part["type"] == "tool_use")
                     .collect(),
-                messages[1]["content"]
+                messages[2]["content"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -1149,10 +1152,15 @@ fn gemini_anonymous_results_return_to_call_order_before_synthetic_ids_are_remove
         match client {
             AiProtocol::OpenAiChat => request["messages"].as_array_mut().unwrap().swap(1, 2),
             AiProtocol::OpenAiResponses => request["input"].as_array_mut().unwrap().swap(2, 3),
-            AiProtocol::AnthropicMessages => request["messages"][1]["content"]
-                .as_array_mut()
-                .unwrap()
-                .reverse(),
+            AiProtocol::AnthropicMessages => {
+                // Drop the synthetic user-first turn added by the forward
+                // conversion; this test only exercises Gemini result pairing.
+                request["messages"].as_array_mut().unwrap().remove(0);
+                request["messages"][1]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse();
+            }
             _ => unreachable!(),
         }
         let body = convert_request_value(

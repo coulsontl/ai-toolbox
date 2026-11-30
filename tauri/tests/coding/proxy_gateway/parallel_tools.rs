@@ -374,9 +374,12 @@ fn parallel_responses_to_anthropic_keep_one_tool_use_batch_before_results() {
     )
     .unwrap();
     let messages = body["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["role"], "assistant");
-    let calls = messages[0]["content"]
+    // The fixture opens with the assistant tool turn, so Anthropic's user-first
+    // requirement is satisfied by a synthetic opening turn.
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    let calls = messages[1]["content"]
         .as_array()
         .unwrap()
         .iter()
@@ -385,9 +388,9 @@ fn parallel_responses_to_anthropic_keep_one_tool_use_batch_before_results() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["id"], "tool_a");
     assert_eq!(calls[1]["id"], "tool_b");
-    assert_eq!(messages[1]["role"], "user");
-    assert_eq!(messages[1]["content"][0]["tool_use_id"], "tool_a");
-    assert_eq!(messages[1]["content"][1]["tool_use_id"], "tool_b");
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "tool_a");
+    assert_eq!(messages[2]["content"][1]["tool_use_id"], "tool_b");
 }
 
 #[test]

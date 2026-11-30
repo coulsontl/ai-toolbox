@@ -60,6 +60,50 @@ pub fn signature_provider(value: &str) -> SignatureProvider {
         .unwrap_or_else(|| guess_signature_provider(value))
 }
 
+/// Provider marker of an already-encoded signature. Unlike
+/// [`signature_provider`], this never guesses a provider from raw bytes.
+pub fn marked_signature_provider(value: &str) -> Option<SignatureProvider> {
+    parse_marked_signature(value).map(|signature| signature.provider)
+}
+
+/// Builds the opaque Responses `encrypted_content` payload for an IR signature.
+///
+/// Responses clients replay this value verbatim, so an Anthropic signature
+/// keeps its provider marker; the next Responses -> Anthropic hop can restore
+/// it. OpenAI ciphertext is unwrapped to its original form. Signatures from
+/// other providers are not forwarded through the Responses bridge.
+pub fn responses_encrypted_content_from_signature(signature: &str) -> Option<String> {
+    match marked_signature_provider(signature) {
+        Some(SignatureProvider::OpenAiResponses) => {
+            decode_signature_for(SignatureProvider::OpenAiResponses, signature)
+        }
+        Some(SignatureProvider::Anthropic) => Some(signature.to_string()),
+        Some(SignatureProvider::Gemini | SignatureProvider::Unknown) => None,
+        None => match signature_provider(signature) {
+            // Chat-compatible upstreams may hand us raw ciphertext without a
+            // marker; Responses can carry it unchanged.
+            SignatureProvider::OpenAiResponses => Some(signature.to_string()),
+            SignatureProvider::Anthropic => {
+                Some(encode_signature(SignatureProvider::Anthropic, signature))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Parses a Responses `encrypted_content` payload into an IR signature.
+///
+/// An existing provider marker is preserved (including the Anthropic marker
+/// written by [`responses_encrypted_content_from_signature`]); raw ciphertext
+/// is treated as OpenAI Responses content.
+pub fn signature_from_responses_encrypted_content(value: &str) -> String {
+    if marked_signature_provider(value).is_some() {
+        value.to_string()
+    } else {
+        encode_signature(SignatureProvider::OpenAiResponses, value)
+    }
+}
+
 pub fn metadata_signature(raw: &str) -> Value {
     json!(raw)
 }
@@ -351,6 +395,51 @@ mod tests {
                 "plain-unknown-signature"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn anthropic_signature_survives_the_responses_encrypted_content_bridge() {
+        let anthropic = encode_signature(SignatureProvider::Anthropic, "EqQabc");
+        let encrypted = responses_encrypted_content_from_signature(&anthropic)
+            .expect("Anthropic signatures are bridgeable");
+        assert_eq!(encrypted, anthropic);
+
+        let restored = signature_from_responses_encrypted_content(&encrypted);
+        assert_eq!(restored, anthropic);
+        assert_eq!(
+            decode_signature_for(SignatureProvider::Anthropic, &restored),
+            Some("EqQabc".to_string())
+        );
+        assert_eq!(
+            decode_signature_for(SignatureProvider::OpenAiResponses, &restored),
+            None
+        );
+    }
+
+    #[test]
+    fn openai_ciphertext_is_unwrapped_and_rewrapped_without_nesting() {
+        let raw = concat!("g", "AAAAABfixture-openai");
+        let encrypted = responses_encrypted_content_from_signature(&encode_signature(
+            SignatureProvider::OpenAiResponses,
+            raw,
+        ))
+        .expect("OpenAI signatures are Responses-native");
+        assert_eq!(encrypted, raw);
+        assert_eq!(
+            signature_from_responses_encrypted_content(&encrypted),
+            encode_signature(SignatureProvider::OpenAiResponses, raw)
+        );
+    }
+
+    #[test]
+    fn foreign_provider_signatures_do_not_enter_responses_encrypted_content() {
+        let gemini = encode_signature(SignatureProvider::Gemini, "CgR0ZXN0");
+        assert_eq!(responses_encrypted_content_from_signature(&gemini), None);
+        assert_eq!(
+            signature_from_responses_encrypted_content(&gemini),
+            gemini,
+            "an already-marked value is preserved rather than re-wrapped"
         );
     }
 }
