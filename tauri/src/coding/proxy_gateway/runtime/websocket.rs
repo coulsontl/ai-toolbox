@@ -867,9 +867,16 @@ impl PendingTurn {
     }
 
     fn record_delivered_event(&mut self, bytes: &[u8], settings: &ProxyGatewaySettings) {
-        self.response
-            .first_token_ms
-            .get_or_insert(self.started.elapsed().as_millis() as u64);
+        // WebSocket frames are Responses event JSON delivered directly. Count
+        // TTFT from the first frame carrying model output, not from
+        // `response.created` (same semantic rule as the HTTP SSE writer).
+        if self.response.first_token_ms.is_none() {
+            if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+                if super::first_output::value_starts_output(AiProtocol::OpenAiResponses, &value) {
+                    self.response.first_token_ms = Some(self.started.elapsed().as_millis() as u64);
+                }
+            }
+        }
         self.response.response_body_bytes = self
             .response
             .response_body_bytes

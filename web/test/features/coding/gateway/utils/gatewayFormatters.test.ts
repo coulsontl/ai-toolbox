@@ -201,6 +201,9 @@ test('TPS formats output speed with units and subtracts TTFT only for streaming 
     assert.equal(formatTps({ ...record, ...invalid }), null);
   }
   assert.equal(formatTps({ ...record, method: 'GET', path: '/openai/v1/models' }), null);
+  // A failed request can still report partial tokens; its rate is not meaningful.
+  assert.equal(formatTps({ ...record, success: false }), null);
+  assert.equal(formatTps({ ...record, success: true }), '22.5 tok/s');
 });
 
 test('session rows rate end-to-end without ≈ prefix and ignore first-token latency', () => {

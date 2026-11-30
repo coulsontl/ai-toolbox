@@ -11934,3 +11934,34 @@ fn gemini_thinking_config_per_generation_rules_and_level_suffix_skip() {
         .pointer("/generationConfig/thinkingConfig")
         .is_none());
 }
+
+/// A single upstream event that never terminates must fail the converted
+/// stream instead of growing the kernel buffer without bound (cc-switch
+/// `8b045ff7`, #9938).
+#[test]
+fn kernel_fails_a_stream_whose_single_event_exceeds_the_buffer_limit() {
+    use crate::coding::proxy_gateway::transformer::MAX_SSE_EVENT_BYTES;
+
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::OpenAiResponses,
+    ));
+    let chunk = vec![b'x'; 1024 * 1024];
+    let mut output = Vec::new();
+    for _ in 0..=MAX_SSE_EVENT_BYTES / chunk.len() {
+        output = kernel.push_chunk(&chunk);
+        if !output.is_empty() {
+            break;
+        }
+    }
+
+    let text = String::from_utf8(output.into_iter().flatten().collect()).expect("utf8 error event");
+    assert!(
+        text.contains("Upstream SSE event exceeds"),
+        "kernel must report the oversized event: {text}"
+    );
+    assert!(
+        kernel.push_chunk(b"data: more\n\n").is_empty(),
+        "kernel must stop consuming after the oversized event"
+    );
+}

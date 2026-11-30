@@ -19,6 +19,10 @@
 //! - Wraps Responses SSE streams with a protocol-violation-triggered adapter
 //!   that holds empty `function_call_arguments.done` / `output_item.done`
 //!   events and backfills them from late deltas or `response.completed`.
+//! - The same wrapper remembers `function_call` `name` / `call_id` from
+//!   `response.output_item.added` and fills the blanks in end events
+//!   (`output_item.done` item, `function_call_arguments.done` top-level name,
+//!   and terminal `response.output[]`), cc-switch #7912.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -30,7 +34,9 @@ use serde_json::{json, Map, Value};
 
 use super::super::http_io::DebugBodyStream;
 use super::provider_kind::ProviderBodyCompat;
-use crate::coding::proxy_gateway::transformer::{append_utf8_safe, strip_sse_field};
+use crate::coding::proxy_gateway::transformer::{
+    append_utf8_safe, strip_sse_field, MAX_SSE_EVENT_BYTES,
+};
 use crate::coding::proxy_gateway::usage_parser::flattened_flush_boundary;
 
 const CODEX_PRIVATE_INCLUDE_MARKERS: &[&str] = &["output.encrypted_content"];
@@ -592,7 +598,7 @@ pub(super) fn rewrite_sse_block_data_preserving_framing(
 /// (issue #318/#404: `event: ... data: {...}` or multiple `data:` tokens on one
 /// line without `\n`), NOT when a normal `data: {...}` chunk is merely waiting
 /// for its trailing `\n\n`.
-pub(super) fn is_degenerate_flattened_sse_line(buffer: &str) -> bool {
+pub(crate) fn is_degenerate_flattened_sse_line(buffer: &str) -> bool {
     if buffer.is_empty() || buffer.contains('\n') {
         return false;
     }
@@ -618,6 +624,9 @@ struct LateArgsBlock {
     raw: String,
     delimiter: &'static str,
     event: Option<Value>,
+    /// Set once `event` was actually rewritten. Untouched blocks re-emit the
+    /// exact upstream bytes, framing included.
+    patched: bool,
 }
 
 impl LateArgsBlock {
@@ -635,6 +644,7 @@ impl LateArgsBlock {
             raw: raw.to_string(),
             delimiter,
             event,
+            patched: false,
         }
     }
 
@@ -642,6 +652,11 @@ impl LateArgsBlock {
         self.event.as_ref()?.get("type")?.as_str()
     }
 
+    /// Empty-argument end events are paired by `item_id` for late repair.
+    /// Unlike the identity table, an empty `item_id` is still accepted here:
+    /// some relays omit it and there is normally a single pending call, so the
+    /// empty key pairs them. Two id-less calls in one turn can still borrow
+    /// each other's arguments; that is a pre-existing repair limitation.
     fn empty_function_call_end(&self) -> Option<(String, Option<String>)> {
         let event = self.event.as_ref()?;
         let (primary_id, call_id, arguments) = match self.event_type()? {
@@ -707,9 +722,41 @@ impl LateArgsBlock {
         Some((id, event.get("delta")?.as_str()?))
     }
 
-    fn with_arguments(mut self, arguments: &str) -> Vec<u8> {
+    /// Function-call identity announced by `response.output_item.added`,
+    /// keyed by the entry `id`. An empty entry `id` is not a usable key:
+    /// several such calls would share one slot and borrow each other's tool
+    /// names, so it is dropped (never guessed).
+    fn function_call_identity(&self) -> Option<(String, FunctionCallIdentity)> {
+        if self.event_type()? != "response.output_item.added" {
+            return None;
+        }
+        let item = self.event.as_ref()?.get("item")?;
+        if item.get("type")?.as_str()? != "function_call" {
+            return None;
+        }
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())?;
+        let identity = FunctionCallIdentity {
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            call_id: item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        (!identity.name.is_empty() || !identity.call_id.is_empty())
+            .then(|| (item_id.to_string(), identity))
+    }
+
+    fn set_arguments(&mut self, arguments: &str) {
         let Some(event) = self.event.as_mut() else {
-            return self.into_bytes();
+            return;
         };
         let target =
             if event.get("type").and_then(Value::as_str) == Some("response.output_item.done") {
@@ -718,19 +765,136 @@ impl LateArgsBlock {
                 Some(&mut *event)
             };
         let Some(target) = target.and_then(Value::as_object_mut) else {
-            return self.into_bytes();
+            return;
         };
         target.insert(
             "arguments".to_string(),
             Value::String(arguments.to_string()),
         );
-        let serialized = serde_json::to_string(event).unwrap_or_default();
-        rewrite_sse_block_data_preserving_framing(&self.raw, self.delimiter, &serialized)
+        self.patched = true;
+    }
+
+    /// Fill missing `name` / `call_id` from the identity recorded at
+    /// `output_item.added`. Walks the whole event tree so terminal
+    /// `response.output[]` snapshots are covered too; only blank fields are
+    /// filled and nothing is invented.
+    fn fill_identities(&mut self, identity: &HashMap<String, FunctionCallIdentity>) {
+        if identity.is_empty() {
+            return;
+        }
+        let arguments_done = self.event_type() == Some("response.function_call_arguments.done");
+        let Some(event) = self.event.as_mut() else {
+            return;
+        };
+        let mut changed = fill_function_call_identities(event, identity);
+        if arguments_done {
+            changed |= fill_arguments_done_name(event, identity);
+        }
+        self.patched |= changed;
     }
 
     fn into_bytes(self) -> Vec<u8> {
-        format!("{}{}", self.raw, self.delimiter).into_bytes()
+        let Some(event) = self.event.as_ref().filter(|_| self.patched) else {
+            return format!("{}{}", self.raw, self.delimiter).into_bytes();
+        };
+        let serialized = serde_json::to_string(event).unwrap_or_default();
+        rewrite_sse_block_data_preserving_framing(&self.raw, self.delimiter, &serialized)
     }
+}
+
+/// One function-call entry's identity, remembered from `output_item.added` so
+/// end events that drop these fields can be repaired. Only `function_call` is
+/// covered: `custom_tool_call` / `tool_search_call` carry the same fields by
+/// spec, but the observed upstream failure (#7671) is `function_call` only.
+#[derive(Default)]
+struct FunctionCallIdentity {
+    name: String,
+    call_id: String,
+}
+
+/// Recursively fill `type == "function_call"` entries (`output_item.done`'s
+/// `item`, terminal `response.output[]`) by their entry `id`.
+fn fill_function_call_identities(
+    value: &mut Value,
+    identity: &HashMap<String, FunctionCallIdentity>,
+) -> bool {
+    match value {
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                changed |= fill_function_call_identities(item, identity);
+            }
+            changed
+        }
+        Value::Object(obj) if obj.get("type").and_then(Value::as_str) == Some("function_call") => {
+            fill_one_identity(obj, identity)
+        }
+        Value::Object(obj) => {
+            let mut changed = false;
+            for child in obj.values_mut() {
+                changed |= fill_function_call_identities(child, identity);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn fill_one_identity(
+    obj: &mut Map<String, Value>,
+    identity: &HashMap<String, FunctionCallIdentity>,
+) -> bool {
+    let Some(record) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|item_id| !item_id.is_empty())
+        .and_then(|item_id| identity.get(item_id))
+    else {
+        return false;
+    };
+    let mut changed = false;
+    changed |= fill_text_field(obj, "name", &record.name);
+    changed |= fill_text_field(obj, "call_id", &record.call_id);
+    changed
+}
+
+/// `response.function_call_arguments.done` keys its entry by top-level
+/// `item_id` and carries `name` but not `call_id`; only the name is filled.
+fn fill_arguments_done_name(
+    event: &mut Value,
+    identity: &HashMap<String, FunctionCallIdentity>,
+) -> bool {
+    let Some(name) = event
+        .get("item_id")
+        .and_then(Value::as_str)
+        .filter(|item_id| !item_id.is_empty())
+        .and_then(|item_id| identity.get(item_id))
+        .map(|record| record.name.clone())
+    else {
+        return false;
+    };
+    let Some(obj) = event.as_object_mut() else {
+        return false;
+    };
+    fill_text_field(obj, "name", &name)
+}
+
+/// Only blank fields are filled: an existing non-empty value stays untouched
+/// (it may be an intentional upstream rename), and an empty record never
+/// writes a value that did not exist.
+fn fill_text_field(obj: &mut Map<String, Value>, key: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let occupied = obj
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|current| !current.is_empty());
+    if occupied {
+        return false;
+    }
+    obj.insert(key.to_string(), Value::String(value.to_string()));
+    true
 }
 
 struct HeldLateArgsBlock {
@@ -742,6 +906,10 @@ struct HeldLateArgsBlock {
 #[derive(Default)]
 struct LateArgumentsRepair {
     arguments: HashMap<String, String>,
+    /// Per-entry identity from `output_item.added`, keyed by the entry `id`.
+    /// End events are matched back by their own `id`; an upstream that blanks
+    /// the `id` too is left untouched rather than guessed.
+    identity: HashMap<String, FunctionCallIdentity>,
     tracked_arg_bytes: usize,
     held: Vec<HeldLateArgsBlock>,
 }
@@ -751,6 +919,20 @@ impl LateArgumentsRepair {
         let block = LateArgsBlock::parse(raw, delimiter);
         let mut out = Vec::new();
 
+        // Record identity before dispatching: `added` normally precedes the
+        // end events, and a late `added` still fills a held block on release.
+        // Merge field by field — first-wins per whole entry would let an early
+        // half-empty identity permanently block the missing field.
+        if let Some((item_id, incoming)) = block.function_call_identity() {
+            let record = self.identity.entry(item_id).or_default();
+            if record.name.is_empty() {
+                record.name = incoming.name;
+            }
+            if record.call_id.is_empty() {
+                record.call_id = incoming.call_id;
+            }
+        }
+
         if let Some((item_id, delta)) = block.arguments_delta() {
             if self.tracked_arg_bytes.saturating_add(delta.len()) <= MAX_TRACKED_LATE_ARG_BYTES {
                 self.arguments
@@ -759,7 +941,7 @@ impl LateArgumentsRepair {
                     .push_str(delta);
                 self.tracked_arg_bytes = self.tracked_arg_bytes.saturating_add(delta.len());
             }
-            out.push(block.into_bytes());
+            out.push(self.emit(block, None));
             return out;
         }
 
@@ -801,7 +983,7 @@ impl LateArgumentsRepair {
                 .filter(|_| block.event_type() == Some("response.completed"));
             out.extend(self.flush(completed));
         }
-        out.push(block.into_bytes());
+        out.push(self.emit(block, None));
         out
     }
 
@@ -824,10 +1006,7 @@ impl LateArgumentsRepair {
                     .or_else(|| {
                         completed_arguments(completed?, &entry.item_id, entry.call_id.as_deref())
                     });
-                match arguments {
-                    Some(arguments) => entry.block.with_arguments(&arguments),
-                    None => entry.block.into_bytes(),
-                }
+                self.emit(entry.block, arguments.as_deref())
             })
             .collect();
         if completed.is_some() {
@@ -835,6 +1014,18 @@ impl LateArgumentsRepair {
             self.tracked_arg_bytes = 0;
         }
         out
+    }
+
+    /// The single release point: fill arguments and identity as needed, and
+    /// keep the upstream bytes when nothing changed. End events that already
+    /// carry complete arguments never enter `held`, so this is also the only
+    /// place that can repair their identity.
+    fn emit(&self, mut block: LateArgsBlock, arguments: Option<&str>) -> Vec<u8> {
+        if let Some(arguments) = arguments {
+            block.set_arguments(arguments);
+        }
+        block.fill_identities(&self.identity);
+        block.into_bytes()
     }
 }
 
@@ -864,6 +1055,13 @@ fn completed_arguments(
 /// `function_call_arguments.done` / `output_item.done` events are held until
 /// late deltas or `response.completed` supply the arguments.
 pub(crate) fn wrap_late_arguments_repair_sse_stream(stream: DebugBodyStream) -> DebugBodyStream {
+    wrap_late_arguments_repair_sse_stream_with_limit(stream, MAX_SSE_EVENT_BYTES)
+}
+
+fn wrap_late_arguments_repair_sse_stream_with_limit(
+    stream: DebugBodyStream,
+    max_event_bytes: usize,
+) -> DebugBodyStream {
     struct State {
         inner: DebugBodyStream,
         buffer: String,
@@ -882,7 +1080,7 @@ pub(crate) fn wrap_late_arguments_repair_sse_stream(stream: DebugBodyStream) -> 
             pending: VecDeque::new(),
             finished: false,
         },
-        |mut state| async move {
+        move |mut state| async move {
             loop {
                 if let Some(chunk) = state.pending.pop_front() {
                     return Some((chunk, state));
@@ -922,6 +1120,22 @@ pub(crate) fn wrap_late_arguments_repair_sse_stream(stream: DebugBodyStream) -> 
                                 let passthrough: String = state.buffer.drain(..boundary).collect();
                                 state.pending.push_back(Ok(passthrough.into_bytes()));
                             }
+                        }
+                        if state
+                            .buffer
+                            .len()
+                            .saturating_add(state.utf8_remainder.len())
+                            > max_event_bytes
+                        {
+                            // Queue the failure after the complete blocks
+                            // already parsed from this read: the consumer
+                            // stops at the first error and would drop them.
+                            // The unfinished tail is discarded.
+                            state.finished = true;
+                            state.pending.push_back(Err(format!(
+                                "Upstream SSE event exceeds {max_event_bytes} bytes"
+                            )));
+                            continue;
                         }
                     }
                     Some(Err(error)) => return Some((Err(error), state)),
@@ -1130,5 +1344,245 @@ mod tests {
             out.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(String::from_utf8(out).unwrap(), flattened);
+    }
+
+    fn late_arguments_sse(event: Value) -> String {
+        format!(
+            "event: {}\ndata: {}",
+            event["type"].as_str().unwrap(),
+            event
+        )
+    }
+
+    /// Drive `LateArgumentsRepair` with complete blocks and decode its output.
+    fn run_late_arguments_repair(events: Vec<Value>) -> Vec<Value> {
+        let mut repair = LateArgumentsRepair::default();
+        let mut out: Vec<Vec<u8>> = events
+            .into_iter()
+            .flat_map(|event| repair.push(&late_arguments_sse(event), "\n\n"))
+            .collect();
+        out.extend(repair.flush(None));
+        out.iter()
+            .map(|bytes| {
+                let text = std::str::from_utf8(bytes).unwrap();
+                let data = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                serde_json::from_str(data).unwrap()
+            })
+            .collect()
+    }
+
+    fn function_call_item(arguments: &str, name: &str, call_id: &str) -> Value {
+        json!({
+            "type": "function_call",
+            "id": "fc_identity",
+            "name": name,
+            "call_id": call_id,
+            "arguments": arguments
+        })
+    }
+
+    /// #7671: `output_item.added` has the identity, while the end events blank
+    /// `name` / `call_id` but keep complete arguments. Both end events and the
+    /// terminal `output[]` snapshot get the identity back.
+    #[test]
+    fn late_arguments_repair_carries_identity_into_function_call_end_events() {
+        let events = run_late_arguments_repair(vec![
+            json!({
+                "type": "response.output_item.added",
+                "item": function_call_item("", "shell", "call_a08838cd")
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_identity",
+                "name": "",
+                "arguments": "{\"command\":\"ls\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "item": function_call_item("{\"command\":\"ls\"}", "", "")
+            }),
+            json!({
+                "type": "response.completed",
+                "response": { "output": [function_call_item("{\"command\":\"ls\"}", "", "")] }
+            }),
+        ]);
+        assert_eq!(events[1]["name"], "shell");
+        assert!(
+            events[1].get("call_id").is_none(),
+            "arguments.done has no call_id field to fill"
+        );
+        assert_eq!(events[2]["item"]["name"], "shell");
+        assert_eq!(events[2]["item"]["call_id"], "call_a08838cd");
+        assert_eq!(events[2]["item"]["arguments"], "{\"command\":\"ls\"}");
+        assert_eq!(events[3]["response"]["output"][0]["name"], "shell");
+        assert_eq!(
+            events[3]["response"]["output"][0]["call_id"],
+            "call_a08838cd"
+        );
+    }
+
+    /// Terminal snapshots other than `response.completed` are covered too.
+    #[test]
+    fn late_arguments_repair_carries_identity_into_terminal_output_snapshots() {
+        let events = run_late_arguments_repair(vec![
+            json!({
+                "type": "response.output_item.added",
+                "item": function_call_item("{\"a\":1}", "shell", "call_9")
+            }),
+            json!({
+                "type": "response.incomplete",
+                "response": { "output": [function_call_item("{\"a\":1}", "", "")] }
+            }),
+        ]);
+        assert_eq!(events[1]["response"]["output"][0]["name"], "shell");
+        assert_eq!(events[1]["response"]["output"][0]["call_id"], "call_9");
+    }
+
+    /// An empty entry `id` is never a key: two such calls would borrow each
+    /// other's identity. Everything stays byte-identical.
+    #[test]
+    fn late_arguments_repair_never_keys_identity_by_an_empty_item_id() {
+        let item = |name: &str, call_id: &str| {
+            json!({
+                "type": "function_call",
+                "id": "",
+                "name": name,
+                "call_id": call_id,
+                "arguments": "{\"path\":\"a\"}"
+            })
+        };
+        let events = run_late_arguments_repair(vec![
+            json!({ "type": "response.output_item.added", "item": item("shell", "call_a") }),
+            json!({ "type": "response.output_item.added", "item": item("read_file", "call_b") }),
+            json!({ "type": "response.output_item.done", "item": item("", "") }),
+            json!({
+                "type": "response.completed",
+                "response": { "output": [item("", "")] }
+            }),
+        ]);
+        assert_eq!(events[2]["item"]["name"], "");
+        assert_eq!(events[2]["item"]["call_id"], "");
+        assert_eq!(events[3]["response"]["output"][0]["name"], "");
+        assert_eq!(events[3]["response"]["output"][0]["call_id"], "");
+    }
+
+    /// A non-empty upstream `name` / `call_id` is never overwritten, even when
+    /// it disagrees with `output_item.added`.
+    #[test]
+    fn late_arguments_repair_keeps_non_empty_upstream_identity() {
+        let events = run_late_arguments_repair(vec![
+            json!({
+                "type": "response.output_item.added",
+                "item": function_call_item("", "shell", "call_9")
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "item": function_call_item("{\"a\":1}", "exec_command", "call_other")
+            }),
+        ]);
+        assert_eq!(events[1]["item"]["name"], "exec_command");
+        assert_eq!(events[1]["item"]["call_id"], "call_other");
+    }
+
+    /// MiniMax out-of-order stream combined with blank identity: the held
+    /// release point fills both arguments and identity.
+    #[test]
+    fn late_arguments_repair_fills_identity_on_a_held_event() {
+        let events = run_late_arguments_repair(vec![
+            json!({
+                "type": "response.output_item.added",
+                "item": function_call_item("", "shell", "call_7")
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_identity",
+                "arguments": ""
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "item": function_call_item("", "", "")
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_identity",
+                "delta": "{\"cmd\":\"ls\"}"
+            }),
+            json!({
+                "type": "response.completed",
+                "response": { "output": [function_call_item("{\"cmd\":\"ls\"}", "", "")] }
+            }),
+        ]);
+        assert_eq!(events[1]["type"], "response.function_call_arguments.delta");
+        assert_eq!(events[2]["name"], "shell");
+        assert_eq!(events[2]["arguments"], "{\"cmd\":\"ls\"}");
+        assert_eq!(events[3]["item"]["name"], "shell");
+        assert_eq!(events[3]["item"]["call_id"], "call_7");
+        assert_eq!(events[3]["item"]["arguments"], "{\"cmd\":\"ls\"}");
+        assert_eq!(events[4]["response"]["output"][0]["call_id"], "call_7");
+    }
+
+    /// A block that needs no field change is re-emitted as the exact upstream
+    /// bytes; the spacing and the `id:` line prove no re-serialization.
+    #[test]
+    fn late_arguments_repair_leaves_untouched_blocks_byte_identical() {
+        let blocks = [
+            r#"event: response.output_item.added
+data: {"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_identity", "name": "shell", "call_id": "call_9", "arguments": "{}"}}"#,
+            r#"id: 3
+event: response.output_item.done
+data: {"type": "response.output_item.done", "item": {"type": "function_call", "id": "fc_identity", "name": "shell", "call_id": "call_9", "arguments": "{}"}}"#,
+            r#"event: response.output_text.delta
+data: {"type": "response.output_text.delta", "item_id": "m1", "delta": "hi"}"#,
+            r#"event: response.completed
+data: {"type": "response.completed", "response": {"output": [{"type": "function_call", "id": "fc_identity", "name": "shell", "call_id": "call_9", "arguments": "{}"}]}}"#,
+        ];
+        let mut repair = LateArgumentsRepair::default();
+        for raw in blocks {
+            let out = repair.push(raw, "\n\n");
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0], format!("{raw}\n\n").into_bytes());
+        }
+    }
+
+    /// An unfinished event above the configured limit terminates the wrapper
+    /// with its usual `Err(String)` form (cc-switch `8b045ff7`, #9938).
+    #[tokio::test]
+    async fn late_arguments_repair_stream_fails_when_an_event_exceeds_the_limit() {
+        let oversized = format!("data: {}", "x".repeat(32));
+        let input = Box::pin(stream::iter(vec![Ok(oversized.into_bytes())]));
+        let mut wrapped = wrap_late_arguments_repair_sse_stream_with_limit(input, 16);
+        let error = wrapped.next().await.unwrap().unwrap_err();
+        assert!(
+            error.contains("Upstream SSE event exceeds 16 bytes"),
+            "{error}"
+        );
+        assert!(wrapped.next().await.is_none());
+    }
+
+    /// Complete events parsed from the same read must reach the client before
+    /// the limit error; the writer stops at the first `Err`.
+    #[tokio::test]
+    async fn late_arguments_repair_stream_delivers_parsed_events_before_the_limit_error() {
+        let complete = late_arguments_sse(json!({
+            "type": "response.output_text.delta",
+            "item_id": "m1",
+            "delta": "hi"
+        }));
+        let input = format!("{complete}\n\ndata: {}", "x".repeat(32));
+        let input = Box::pin(stream::iter(vec![Ok(input.into_bytes())]));
+        let mut wrapped = wrap_late_arguments_repair_sse_stream_with_limit(input, 16);
+        let first = wrapped.next().await.unwrap().unwrap();
+        assert!(String::from_utf8(first)
+            .unwrap()
+            .contains("response.output_text.delta"));
+        let error = wrapped.next().await.unwrap().unwrap_err();
+        assert!(
+            error.contains("Upstream SSE event exceeds 16 bytes"),
+            "{error}"
+        );
+        assert!(wrapped.next().await.is_none());
     }
 }

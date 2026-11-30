@@ -191,6 +191,8 @@ pub(super) fn strip_decoded_entity_headers(headers: &mut Vec<(String, String)>) 
         !name.eq_ignore_ascii_case("content-encoding")
             && !name.eq_ignore_ascii_case("content-length")
             && !name.eq_ignore_ascii_case("transfer-encoding")
+            && !name.eq_ignore_ascii_case("etag")
+            && !name.eq_ignore_ascii_case("content-md5")
     });
 }
 

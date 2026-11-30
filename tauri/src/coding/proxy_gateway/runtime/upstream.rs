@@ -17,8 +17,8 @@ use super::compat::xai_responses::{
     rewrite_xai_hosted_web_search_tool_choice, wrap_namespace_restore_sse_stream, NamespacedName,
 };
 use super::content_encoding::{
-    get_content_encoding_from_header_map, maybe_decompress_encoded_body,
-    strip_decoded_entity_headers, MAX_DECOMPRESSED_BODY_BYTES,
+    get_content_encoding_from_header_map, get_content_encoding_from_pairs,
+    maybe_decompress_encoded_body, strip_decoded_entity_headers, MAX_DECOMPRESSED_BODY_BYTES,
 };
 use super::header_preserving_client::{
     append_preserved_header, append_preserved_header_value, global_hyper_client,
@@ -53,6 +53,7 @@ use crate::coding::proxy_gateway::transformer::{
     convert_response_body_with_context, convert_sse_stream_with_context,
     merge_gemini_function_call_part, normalize_chat_system_messages, placement_for_protocol,
     strip_sse_field, AiProtocol, ConversionContext, ConversionRoute, InstructionPlacement,
+    MAX_SSE_EVENT_BYTES,
 };
 use crate::coding::proxy_gateway::types::{
     normalize_service_tier, service_tier_wire_value, CodexChatReasoningMeta,
@@ -616,6 +617,14 @@ async fn validate_streaming_first_chunk(
     let Some(mut body_stream) = response.body_stream.take() else {
         return Ok(());
     };
+    // A compressed body is relayed verbatim and cannot be parsed as SSE text:
+    // the semantic probe would reject it as "no meaningful content" and the
+    // error-envelope scan would read gzip/zstd bytes. Skip the probe; the
+    // streaming writer still bounds the stream with its own idle timeout.
+    if get_content_encoding_from_pairs(&response.headers).is_some() {
+        response.body_stream = Some(body_stream);
+        return Ok(());
+    }
     let timeout_duration = Duration::from_secs(first_byte_timeout_secs.max(1));
     let deadline = tokio::time::Instant::now() + timeout_duration;
     let semantic_probe = response_is_sse_header_pairs(&response.headers);
@@ -5240,13 +5249,25 @@ async fn send_upstream_request(
         relay_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         relay_headers.remove(CONTENT_ENCODING);
         relay_headers.remove(CONTENT_LENGTH);
+        // The relayed body is a reassembled JSON document, so validators for
+        // the original SSE entity no longer describe it.
+        relay_headers.remove("etag");
+        relay_headers.remove("content-md5");
         let body = if response_is_sse_body {
             // A native item may arrive as SSE: Codex always asks for streaming
             // and the trigger rides along in that same request. Reassemble it
-            // into the one-piece JSON the native check reads.
+            // into the one-piece JSON the native check reads. A compressed
+            // reply is decoded first — the aggregator parses text.
+            let (aggregation_stream, _) =
+                sse_aggregation_body_stream(response, non_streaming_timeout_secs)
+                    .await
+                    .map_err(|mut error| {
+                        error.upstream_request_body = Some(upstream_body_snapshot.clone());
+                        error
+                    })?;
             let (_, aggregated) = aggregate_sse_stream_for_non_streaming_client(
                 SseAggregateKind::from_protocol(provider.target_protocol),
-                response.bytes_stream(),
+                aggregation_stream,
                 upstream_response_snapshot_limit,
             )
             .await
@@ -6575,9 +6596,22 @@ async fn build_gateway_response(
         )
     });
     if let Some(aggregate_kind) = aggregation_kind {
+        // Aggregation parses the stream as text; compressed bytes would be
+        // read as lossy UTF-8. Decode them first with the same bound as every
+        // other buffered body read, and drop the now-stale entity headers.
+        let (aggregation_stream, decompressed) =
+            sse_aggregation_body_stream(response, body_read_timeout_secs)
+                .await
+                .map_err(|mut error| {
+                    error.upstream_request_body = Some(upstream_body_snapshot.clone());
+                    error
+                })?;
+        if decompressed {
+            strip_decoded_entity_headers(&mut response_headers);
+        }
         let (upstream_response_body, mut body) = aggregate_sse_stream_for_non_streaming_client(
             aggregate_kind,
-            response.bytes_stream(),
+            aggregation_stream,
             upstream_response_snapshot_limit,
         )
         .await
@@ -6782,55 +6816,95 @@ async fn build_gateway_response(
             .then(|| upstream_response_snapshot_limit)
             .flatten()
             .map(SharedBodySnapshot::new);
+        // Streaming bodies are forwarded verbatim, not decompressed (the
+        // non-stream path already decompresses and strips the entity headers).
+        // A compressed SSE body cannot be parsed as UTF-8 by any text wrapper:
+        // same-protocol routes skip every wrapper and pass it through with its
+        // Content-Encoding intact; routes that need to convert it fail closed
+        // below instead of silently corrupting the client stream.
+        let stream_is_content_encoded =
+            get_content_encoding_from_header_map(response.headers()).is_some();
         let raw_body_stream = match upstream_response_body_stream_snapshot.clone() {
             Some(snapshot) => snapshot_response_stream(response.bytes_stream(), snapshot),
             None => response.bytes_stream(),
         };
         // Repair late tool-call arguments on third-party native Responses SSE streams.
-        let raw_body_stream = if should_repair_late_responses_args {
+        let raw_body_stream = if should_repair_late_responses_args && !stream_is_content_encoded {
             wrap_late_arguments_repair_sse_stream(raw_body_stream)
         } else {
             raw_body_stream
         };
         // Restore before other stream wrappers (native Responses passthrough only).
-        let raw_body_stream = if should_restore_xai_namespaces {
+        let raw_body_stream = if should_restore_xai_namespaces && !stream_is_content_encoded {
             wrap_namespace_restore_sse_stream(raw_body_stream, xai_namespace_restore_map)
         } else {
             raw_body_stream
         };
-        let raw_body_stream = maybe_record_gemini_sse_stream(
-            raw_body_stream,
-            context,
-            provider,
-            request,
-            &upstream_body_snapshot,
-        );
-        let raw_body_stream =
-            maybe_filter_bailian_openai_chat_sse_stream(raw_body_stream, provider);
-        let raw_body_stream = maybe_filter_xai_openai_chat_sse_stream(raw_body_stream, provider);
-        let raw_body_stream = if converts_ollama_stream {
-            convert_ollama_ndjson_stream_to_openai_chat_sse(raw_body_stream)
-        } else {
+        let raw_body_stream = if stream_is_content_encoded {
             raw_body_stream
+        } else {
+            maybe_record_gemini_sse_stream(
+                raw_body_stream,
+                context,
+                provider,
+                request,
+                &upstream_body_snapshot,
+            )
         };
-        let body_stream = match response_conversion_route {
-            Some(route) => {
-                convert_sse_stream_with_context(route, raw_body_stream, conversion_context.clone())
+        let body_stream = if stream_is_content_encoded {
+            if response_conversion_route.is_some() || converts_ollama_stream {
+                // The upstream ignored `Accept-Encoding: identity` (or a custom
+                // header overrode it). Converting compressed bytes is not
+                // possible without a streaming decoder; the writer renders this
+                // error event in the client dialect. Drop the upstream entity
+                // headers because the replacement body is plaintext.
+                response_headers.retain(|(name, _)| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "content-encoding" | "etag" | "content-md5"
+                    )
+                });
+                Box::pin(futures_util::stream::once(async {
+                    Err("upstream SSE response is content-encoded; cross-protocol conversion requires identity encoding".to_string())
+                }))
+            } else {
+                raw_body_stream
             }
-            None => raw_body_stream,
+        } else {
+            let stream = maybe_filter_bailian_openai_chat_sse_stream(raw_body_stream, provider);
+            let stream = maybe_filter_xai_openai_chat_sse_stream(stream, provider);
+            let stream = if converts_ollama_stream {
+                convert_ollama_ndjson_stream_to_openai_chat_sse(stream)
+            } else {
+                stream
+            };
+            match response_conversion_route {
+                Some(route) => {
+                    convert_sse_stream_with_context(route, stream, conversion_context.clone())
+                }
+                None => stream,
+            }
         };
-        let body_stream = maybe_record_codex_responses_sse_stream(
-            body_stream,
-            context,
-            request,
-            response_conversion_route,
-        );
+        let body_stream = if stream_is_content_encoded {
+            body_stream
+        } else {
+            maybe_record_codex_responses_sse_stream(
+                body_stream,
+                context,
+                request,
+                response_conversion_route,
+            )
+        };
         // Client-facing reverse stream middleware (same request-scoped pipeline + context).
-        let body_stream = wrap_pipeline_outbound_sse_stream(
-            body_stream,
-            pipeline.clone(),
-            pipeline_context.clone(),
-        );
+        let body_stream = if stream_is_content_encoded {
+            body_stream
+        } else {
+            wrap_pipeline_outbound_sse_stream(
+                body_stream,
+                pipeline.clone(),
+                pipeline_context.clone(),
+            )
+        };
         let gateway_response = DebugHttpResponse {
             privacy: None,
             status_code: status.as_u16(),
@@ -7349,6 +7423,47 @@ async fn aggregate_sse_stream_for_non_streaming_client(
         }
         SseAggregateKind::GeminiNative => aggregate_gemini_sse_stream(stream, raw_body_limit).await,
     }
+}
+
+/// Decode a compressed upstream SSE body before aggregation.
+///
+/// Aggregation always consumes the whole stream, so a compressed body is read
+/// and decompressed in one piece with the same size cap as every other
+/// buffered read. Feeding gzip/zstd bytes to the text aggregators would parse
+/// them as lossy UTF-8 and corrupt the reply; an unsupported coding fails
+/// closed instead of being aggregated as opaque bytes.
+async fn sse_aggregation_body_stream(
+    response: UpstreamResponse,
+    read_timeout_secs: u64,
+) -> Result<(DebugBodyStream, bool), GatewayForwardError> {
+    let Some(encoding) = get_content_encoding_from_header_map(response.headers()) else {
+        return Ok((response.bytes_stream(), false));
+    };
+    let raw_body = response
+        .bytes_with_timeout(Some(Duration::from_secs(read_timeout_secs.max(1))))
+        .await?;
+    let (body, decompressed) =
+        maybe_decompress_encoded_body(Some(&encoding), raw_body, MAX_DECOMPRESSED_BODY_BYTES)
+            .map_err(|error| GatewayForwardError {
+                message: format!("Failed to decompress upstream response body: {error}"),
+                kind: GatewayFailureKind::GatewayParse,
+                upstream_request_body: None,
+                upstream_response_body: None,
+                upstream_response_body_bytes: 0,
+            })?;
+    if !decompressed {
+        return Err(GatewayForwardError {
+            message: "Upstream SSE response uses an unsupported content-encoding".to_string(),
+            kind: GatewayFailureKind::GatewayParse,
+            upstream_request_body: None,
+            upstream_response_body: None,
+            upstream_response_body_bytes: 0,
+        });
+    }
+    Ok((
+        Box::pin(futures_util::stream::once(async move { Ok(body) })),
+        true,
+    ))
 }
 
 async fn aggregate_openai_responses_sse_stream(
@@ -12148,6 +12263,20 @@ fn wrap_pipeline_outbound_sse_stream(
     pipeline: Pipeline,
     pipeline_context: PipelineContext,
 ) -> DebugBodyStream {
+    wrap_pipeline_outbound_sse_stream_with_limit(
+        stream,
+        pipeline,
+        pipeline_context,
+        MAX_SSE_EVENT_BYTES,
+    )
+}
+
+fn wrap_pipeline_outbound_sse_stream_with_limit(
+    stream: DebugBodyStream,
+    pipeline: Pipeline,
+    pipeline_context: PipelineContext,
+    max_event_bytes: usize,
+) -> DebugBodyStream {
     if !pipeline.needs_outbound_stream(&pipeline_context) {
         return stream;
     }
@@ -12172,7 +12301,7 @@ fn wrap_pipeline_outbound_sse_stream(
             pending: VecDeque::new(),
             finished: false,
         },
-        |mut state| async move {
+        move |mut state| async move {
             loop {
                 if let Some(chunk) = state.pending.pop_front() {
                     return Some((chunk, state));
@@ -12192,6 +12321,21 @@ fn wrap_pipeline_outbound_sse_stream(
                                 Ok(bytes) => state.pending.push_back(Ok(bytes)),
                                 Err(error) => state.pending.push_back(Err(error)),
                             }
+                        }
+                        if state
+                            .buffer
+                            .len()
+                            .saturating_add(state.utf8_remainder.len())
+                            > max_event_bytes
+                        {
+                            // Queue the failure after the complete blocks
+                            // already parsed from this read; skip the tail
+                            // flush so the unfinished event is not rewritten.
+                            state.finished = true;
+                            state.pending.push_back(Err(format!(
+                                "Upstream SSE event exceeds {max_event_bytes} bytes"
+                            )));
+                            continue;
                         }
                     }
                     Some(Err(error)) => {
@@ -12979,13 +13123,17 @@ fn apply_provider_body_compat_after_generic(
     target_protocol: AiProtocol,
     provider_kind: Option<ProviderBodyCompat>,
 ) {
-    let Value::Object(object) = value else {
+    if target_protocol != AiProtocol::OpenAiChat {
         return;
-    };
-
-    if target_protocol == AiProtocol::OpenAiChat {
+    }
+    if let Value::Object(object) = value {
         apply_openai_chat_provider_body_compat_after_generic(object, provider_kind);
     }
+    // Gemini-backed Chat endpoints reject non-string `enum` members, and the
+    // Codex multi-agent `encrypted` schema marker is not standard JSON Schema;
+    // both break the turn upstream. Enum adaptation is gated by the resolved
+    // upstream model and every other tool schema stays byte-identical.
+    super::compat::gemini_chat_schema::apply_chat_tool_schema_compat(value);
 }
 
 fn apply_openai_chat_provider_body_compat_before_generic(
@@ -18453,6 +18601,33 @@ data: {data}\r\n\r\n"
         assert_eq!(
             output.next().await.unwrap().unwrap_err(),
             "error decoding response body"
+        );
+        assert!(output.next().await.is_none());
+    }
+
+    /// Complete blocks parsed from the same read must reach the client before
+    /// the limit error; the unfinished tail is discarded.
+    #[tokio::test]
+    async fn reverse_sse_stream_delivers_parsed_blocks_before_the_limit_error() {
+        let pipeline = build_provider_pipeline(None, None, AiProtocol::AnthropicMessages, true);
+        let context = PipelineContext {
+            target_protocol: Some(AiProtocol::AnthropicMessages),
+            billing_cch: Some("abc".to_string()),
+            ..PipelineContext::default()
+        };
+        let complete = b"event: message_stop\ndata: {\"type\":\"message_stop\",\"system\":\"x-anthropic-billing-header: \"}";
+        let mut chunk = complete.to_vec();
+        chunk.extend_from_slice(b"\n\ndata: ");
+        chunk.extend_from_slice(&[b'x'; 32]);
+        let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(vec![Ok(chunk)]));
+        let mut output =
+            wrap_pipeline_outbound_sse_stream_with_limit(stream, pipeline, context, 16);
+        let first = String::from_utf8(output.next().await.unwrap().unwrap()).unwrap();
+        assert!(first.contains("message_stop"));
+        let error = output.next().await.unwrap().unwrap_err();
+        assert!(
+            error.contains("Upstream SSE event exceeds 16 bytes"),
+            "{error}"
         );
         assert!(output.next().await.is_none());
     }
@@ -24631,6 +24806,41 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
+    fn chat_tool_schema_compat_reaches_the_outbound_adapter_for_gemini() {
+        let body = br#"{
+            "model":"google/gemini-4-argon",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"apply_patch","parameters":{
+                "type":"object",
+                "properties":{
+                    "allowAsync":{"type":"boolean","enum":[true]},
+                    "history":{"type":"string","encrypted":true}
+                }
+            }}}]
+        }"#;
+
+        let body = apply_outbound_adapter_compat_for_provider_type(
+            body.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            "openai",
+        )
+        .unwrap();
+        let value = serde_json::from_slice::<Value>(&body).unwrap();
+        let parameters = &value["tools"][0]["function"]["parameters"];
+
+        assert_eq!(parameters["properties"]["allowAsync"]["type"], "boolean");
+        assert!(parameters["properties"]["allowAsync"].get("enum").is_none());
+        assert_eq!(
+            parameters["properties"]["allowAsync"]["description"],
+            "Allowed values: true"
+        );
+        assert!(parameters["properties"]["history"]
+            .get("encrypted")
+            .is_none());
+    }
+
+    #[test]
     fn provider_body_compat_zai_chat_moves_metadata_and_forces_auto_tool_choice() {
         let body = br#"{
             "model":"glm-4.7",
@@ -28598,6 +28808,51 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             )
         })
         .expect("insert codex provider");
+    }
+
+    /// SSE aggregation parses text; a compressed body must be decoded first or
+    /// it is read as lossy UTF-8. The decoded stream feeds the aggregator.
+    #[tokio::test]
+    async fn sse_aggregation_body_stream_decodes_compressed_bodies_first() {
+        use std::io::Write as _;
+
+        let plaintext = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plaintext).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let response = UpstreamResponse::Buffered {
+            status: reqwest::StatusCode::OK,
+            headers,
+            body: compressed,
+        };
+        let (mut stream, decompressed) = sse_aggregation_body_stream(response, 5).await.unwrap();
+        let mut collected = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            collected.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(decompressed);
+        assert_eq!(collected, plaintext);
+    }
+
+    /// An unknown coding cannot be decoded into text; fail closed instead of
+    /// handing compressed bytes to the aggregator.
+    #[tokio::test]
+    async fn sse_aggregation_body_stream_rejects_unsupported_encodings() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("snappy"));
+        let response = UpstreamResponse::Buffered {
+            status: reqwest::StatusCode::OK,
+            headers,
+            body: b"compressed-bytes".to_vec(),
+        };
+        let error = match sse_aggregation_body_stream(response, 5).await {
+            Ok(_) => panic!("unsupported encoding must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("unsupported content-encoding"));
     }
 }
 
