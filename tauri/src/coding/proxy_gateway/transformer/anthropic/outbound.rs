@@ -5,10 +5,11 @@ use super::super::llm::{
 };
 use super::super::shared::signature::{decode_signature_for, SignatureProvider};
 use super::super::shared::thinking_config::{
+    anthropic_accepts_unsigned_tool_history, anthropic_thinking_cannot_be_disabled,
     anthropic_thinking_plan, clamp_anthropic_thinking_plan, AnthropicThinkingPlan,
 };
 use super::super::shared::tool_media::{
-    inline_image_data, plan_tool_result_images, ToolImageScope, TOOL_RESULT_MEDIA_ATTACHED_MARKER,
+    inline_image_data, plan_tool_result_blocks, ToolImage, ToolImageScope, ToolResultBlock,
 };
 use super::super::shared::{
     normalize_function_parameters_owned, stop_to_value, tool_arguments_value,
@@ -99,23 +100,25 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         }
 
         let mut content = message_content_to_anthropic(&message.content);
-        if let Some(reasoning) = message
+        let reasoning = message
             .reasoning_content
             .as_deref()
-            .or(message.reasoning.as_deref())
-        {
-            content.insert(0, anthropic_thinking_block(message, reasoning));
-        } else if message
+            .or(message.reasoning.as_deref());
+        let signed_thinking = message
             .reasoning_signature
             .as_deref()
-            .is_some_and(|signature| {
-                decode_signature_for(SignatureProvider::Anthropic, signature).is_some()
-            })
-        {
-            // A signed thinking block with hidden text still has to be replayed
-            // before the tool call; an empty thinking body preserves the
-            // signature without inventing a summary.
-            content.insert(0, anthropic_thinking_block(message, ""));
+            .and_then(|signature| decode_signature_for(SignatureProvider::Anthropic, signature));
+        if signed_thinking.is_some() {
+            // Only a signature Anthropic can verify may be replayed. Unsigned
+            // or foreign-provider reasoning is dropped instead of being sent
+            // as a thinking block, because Anthropic rejects it and a
+            // fabricated signature would be invalid. A signed block with
+            // hidden text still has to precede the tool call; an empty
+            // thinking body preserves the signature without inventing text.
+            content.insert(
+                0,
+                anthropic_thinking_block(message, reasoning.unwrap_or("")),
+            );
         }
         if let Some(redacted) = message.redacted_reasoning_content.as_deref() {
             if !redacted.is_empty() {
@@ -137,6 +140,12 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         }
         for tool_call in &message.tool_calls {
             content.push(tool_call_to_anthropic(tool_call));
+        }
+        // Dropping unsigned reasoning can leave a message with no representable
+        // content at all. Anthropic rejects empty content arrays, so skip it.
+        if content.is_empty() {
+            index += 1;
+            continue;
         }
         messages.push(json!({
             "role": if message.role == "assistant" { "assistant" } else { "user" },
@@ -172,11 +181,6 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         .filter(|max_tokens| *max_tokens > 0);
     let resolved_max_tokens =
         explicit_max_tokens.unwrap_or_else(|| default_anthropic_max_tokens(&request.model));
-    let thinking_plan = request
-        .reasoning_effort
-        .as_deref()
-        .and_then(|effort| anthropic_thinking_plan(&request.model, effort, resolved_max_tokens))
-        .map(|plan| clamp_anthropic_thinking_plan(plan, resolved_max_tokens));
 
     let mut body = json!({
         "model": request.model,
@@ -202,6 +206,16 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
     {
         body["metadata"] = json!({ "user_id": user_id });
     }
+    // Normalize before choosing the thinking fields: the trailing-turn check
+    // must see the final message order (synthetic leading user, dropped empties).
+    normalize_anthropic_history(&mut body)?;
+    let thinking_plan = request
+        .reasoning_effort
+        .as_deref()
+        .and_then(|effort| anthropic_thinking_plan(&request.model, effort, resolved_max_tokens))
+        .map(|plan| clamp_anthropic_thinking_plan(plan, resolved_max_tokens));
+    let thinking_plan =
+        adjust_thinking_plan_for_unsigned_history(&request.model, thinking_plan, &body)?;
     apply_anthropic_thinking(&mut body, thinking_plan);
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
@@ -271,8 +285,114 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
     if let Some(tool_choice) = tool_choice {
         body["tool_choice"] = tool_choice;
     }
-    normalize_anthropic_history(&mut body)?;
     Ok(body)
+}
+
+/// A tool-result continuation may keep thinking enabled only when the
+/// immediately preceding assistant turn replays a signed thinking /
+/// redacted-thinking block. Unsigned or foreign reasoning is dropped earlier,
+/// so without this check the request would ask for thinking while the last
+/// assistant tool turn cannot legally carry a thinking block.
+///
+/// Mirrors cc-switch `trailing_turn_supports_thinking`:
+/// - fresh user prompt → thinking allowed;
+/// - trailing tool result without a signed thinking block → disable thinking
+///   (or omit the legacy budget spelling);
+/// - model cannot disable thinking → keep it only for models that accept
+///   unsigned tool history, otherwise fail closed.
+fn adjust_thinking_plan_for_unsigned_history(
+    model: &str,
+    plan: Option<AnthropicThinkingPlan>,
+    body: &Value,
+) -> Result<Option<AnthropicThinkingPlan>, ProtocolConversionError> {
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    if matches!(plan, AnthropicThinkingPlan::Disabled) {
+        return Ok(Some(plan));
+    }
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return Ok(Some(plan));
+    };
+    if trailing_tool_turn_has_signed_thinking(messages) {
+        return Ok(Some(plan));
+    }
+    if anthropic_thinking_cannot_be_disabled(model) {
+        if anthropic_accepts_unsigned_tool_history(model) {
+            return Ok(Some(plan));
+        }
+        return Err(ProtocolConversionError::Transform(format!(
+            "Anthropic model {model:?} requires thinking, but the trailing tool turn has no signed thinking block to replay"
+        )));
+    }
+    Ok(match plan {
+        // Already disabled; nothing to degrade.
+        AnthropicThinkingPlan::Disabled => Some(plan),
+        // Legacy `enabled + budget_tokens` models default to thinking off when
+        // the field is omitted; writing `disabled` is unnecessary.
+        AnthropicThinkingPlan::Budget { .. } => None,
+        // Adaptive models need an explicit `disabled` to override an adaptive
+        // default.
+        AnthropicThinkingPlan::Adaptive { .. } | AnthropicThinkingPlan::EffortOnly { .. } => {
+            Some(AnthropicThinkingPlan::Disabled)
+        }
+    })
+}
+
+fn trailing_tool_turn_has_signed_thinking(messages: &[Value]) -> bool {
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let mut tool_result_ids = Vec::new();
+    if let Some(blocks) = last.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                return false;
+            };
+            tool_result_ids.push(id.to_string());
+        }
+    }
+    if tool_result_ids.is_empty() {
+        // A text-only user turn starts a new thinking turn.
+        return true;
+    }
+
+    let Some(paired_assistant) = messages.get(messages.len().saturating_sub(2)) else {
+        return false;
+    };
+    if paired_assistant.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    let Some(blocks) = paired_assistant.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    let has_signed_thinking = blocks.iter().any(|block| {
+        matches!(
+            block.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        )
+    });
+    if !has_signed_thinking {
+        return false;
+    }
+    let paired_tool_use_ids: HashSet<&str> = blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|block| block.get("id").and_then(Value::as_str))
+        .collect();
+    tool_result_ids
+        .iter()
+        .all(|id| paired_tool_use_ids.contains(id.as_str()))
 }
 
 /// Drops no-data messages, guarantees a user-first history, and fails closed
@@ -509,33 +629,27 @@ fn tool_result_to_anthropic(message: &Message) -> Value {
 }
 
 fn tool_result_content_to_anthropic(content: &MessageContent) -> Value {
-    if let Some(plan) = plan_tool_result_images(
-        content,
-        ToolImageScope::AnyImage,
-        TOOL_RESULT_MEDIA_ATTACHED_MARKER,
-    ) {
-        let mut blocks = Vec::new();
-        append_cleaned_anthropic_tool_output(&plan.cleaned, &mut blocks);
-        blocks.extend(plan.images.into_iter().filter_map(|image| {
-            if let Some((media_type, data)) = inline_image_data(&image.url) {
-                return Some(json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": media_type,
-                        "data": data
+    // Anthropic `tool_result.content` accepts text and image blocks in order,
+    // so keep the original sequence instead of moving media behind a marker.
+    if let Some(blocks) = plan_tool_result_blocks(content, ToolImageScope::AnyImage) {
+        return Value::Array(
+            blocks
+                .into_iter()
+                .map(|block| match block {
+                    ToolResultBlock::Text {
+                        text,
+                        cache_control,
+                    } => {
+                        let mut value = json!({ "type": "text", "text": text });
+                        if let Some(cache_control) = cache_control {
+                            value["cache_control"] = cache_control;
+                        }
+                        value
                     }
-                }));
-            }
-            Some(json!({
-                "type": "image",
-                "source": {
-                    "type": "url",
-                    "url": image.url
-                }
-            }))
-        }));
-        return Value::Array(blocks);
+                    ToolResultBlock::Image(image) => anthropic_tool_image_block(&image),
+                })
+                .collect(),
+        );
     }
 
     match content {
@@ -550,47 +664,24 @@ fn tool_result_content_to_anthropic(content: &MessageContent) -> Value {
     }
 }
 
-fn append_cleaned_anthropic_tool_output(value: &Value, blocks: &mut Vec<Value>) {
-    match value {
-        Value::String(text) if !text.is_empty() => {
-            blocks.push(json!({ "type": "text", "text": text }));
-        }
-        Value::Array(parts) => {
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("text" | "input_text" | "output_text") => {
-                        let Some(text) = part.get("text").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let mut block = json!({ "type": "text", "text": text });
-                        if let Some(cache_control) = part.get("cache_control") {
-                            block["cache_control"] = cache_control.clone();
-                        }
-                        blocks.push(block);
-                    }
-                    _ => blocks.push(json!({
-                        "type": "text",
-                        "text": serde_json::to_string(part).unwrap_or_default()
-                    })),
-                }
+fn anthropic_tool_image_block(image: &ToolImage) -> Value {
+    if let Some((media_type, data)) = inline_image_data(&image.url) {
+        return json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data
             }
-        }
-        Value::Object(object)
-            if matches!(
-                object.get("type").and_then(Value::as_str),
-                Some("text" | "input_text" | "output_text")
-            ) =>
-        {
-            if let Some(text) = object.get("text").and_then(Value::as_str) {
-                blocks.push(json!({ "type": "text", "text": text }));
-            }
-        }
-        Value::Null | Value::String(_) => {}
-        other => blocks.push(json!({
-            "type": "text",
-            "text": serde_json::to_string(other).unwrap_or_default()
-        })),
+        });
     }
+    json!({
+        "type": "image",
+        "source": {
+            "type": "url",
+            "url": image.url
+        }
+    })
 }
 
 fn message_content_to_anthropic(content: &MessageContent) -> Vec<Value> {

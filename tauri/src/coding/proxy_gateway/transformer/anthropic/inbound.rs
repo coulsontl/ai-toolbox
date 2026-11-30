@@ -672,7 +672,7 @@ fn usage_to_anthropic(usage: Option<&Usage>) -> Value {
     let usage = usage.cloned().unwrap_or_default();
     let cache_write = usage.cache_write_tokens;
     let cached = usage.cached_tokens;
-    json!({
+    let mut value = json!({
         "input_tokens": usage
             .prompt_tokens
             .saturating_sub(cached)
@@ -680,7 +680,15 @@ fn usage_to_anthropic(usage: Option<&Usage>) -> Value {
         "output_tokens": usage.completion_tokens,
         "cache_creation_input_tokens": cache_write,
         "cache_read_input_tokens": cached,
-    })
+    });
+    // Thinking is already included in `output_tokens`; only expose the
+    // breakdown when the source actually reported a non-zero count.
+    if usage.reasoning_tokens > 0 {
+        value["output_tokens_details"] = json!({
+            "thinking_tokens": usage.reasoning_tokens
+        });
+    }
+    value
 }
 
 /// Anthropic requires `tool_use.id` to match `^[a-zA-Z0-9_-]+$`. Preserve valid
@@ -834,6 +842,12 @@ fn anthropic_usage_to_llm(usage: Option<&Value>) -> Usage {
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Anthropic counts thinking inside `output_tokens`; the details block is a
+    // breakdown, not an extra bucket.
+    let reasoning = usage
+        .pointer("/output_tokens_details/thinking_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Usage {
         prompt_tokens: input.saturating_add(cached).saturating_add(cache_creation),
         completion_tokens: output,
@@ -843,7 +857,7 @@ fn anthropic_usage_to_llm(usage: Option<&Value>) -> Usage {
             .saturating_add(output),
         cached_tokens: cached,
         cache_write_tokens: cache_creation,
-        ..Default::default()
+        reasoning_tokens: reasoning,
     }
 }
 

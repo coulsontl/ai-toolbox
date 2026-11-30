@@ -479,8 +479,19 @@ fn responses_commentary_before_between_and_after_calls_keeps_one_assistant_turn(
         let (calls, results) = single_batch_ids(target, &body);
         assert_eq!(calls, ["tool_a", "tool_b"]);
         assert_eq!(results, calls);
-        for text in ["before", "between", "after", "inspect both"] {
+        for text in ["before", "between", "after"] {
             assert_eq!(body.to_string().matches(text).count(), 1, "{body}");
+        }
+        // Unsigned reasoning cannot be replayed as an Anthropic thinking
+        // block, so it is dropped there; Chat/Gemini still carry it.
+        if target == AiProtocol::AnthropicMessages {
+            assert!(!body.to_string().contains("inspect both"), "{body}");
+        } else {
+            assert_eq!(
+                body.to_string().matches("inspect both").count(),
+                1,
+                "{body}"
+            );
         }
     }
 }

@@ -691,11 +691,14 @@ fn rewrite_responses_input_item_for_chat(value: &mut Value, context: &CodexToolC
                 }
                 "custom_tool_call_output" => {
                     let call_id = object.get("call_id").cloned().unwrap_or_else(|| json!(""));
-                    let output = canonical_json_string(&Value::Object(object.clone()));
+                    // Keep the output's original shape. Serializing the whole
+                    // item here buries text and inline media in JSON and makes
+                    // custom outputs behave differently from function outputs.
+                    let output = object.get("output").cloned().unwrap_or_else(|| json!(""));
                     object.clear();
                     object.insert("type".to_string(), json!("function_call_output"));
                     object.insert("call_id".to_string(), json!(call_id));
-                    object.insert("output".to_string(), json!(output));
+                    object.insert("output".to_string(), output);
                 }
                 // Tool outputs and user content can contain arbitrary JSON
                 // that happens to carry a `type` field. Only top-level input
@@ -1248,10 +1251,13 @@ fn parse_tool_arguments_object(arguments: &str) -> Value {
     if arguments.trim().is_empty() {
         return json!({});
     }
+    // Never invent a query from malformed JSON: a truncated stream or a
+    // provider that emits a bare string must not look like a valid
+    // tool_search call.
     serde_json::from_str::<Value>(arguments)
         .ok()
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({ "query": arguments }))
+        .unwrap_or_else(|| json!({}))
 }
 
 fn canonical_json_string(value: &Value) -> String {

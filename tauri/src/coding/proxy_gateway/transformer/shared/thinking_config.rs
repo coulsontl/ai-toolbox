@@ -167,6 +167,26 @@ pub fn anthropic_thinking_cannot_be_disabled(model: &str) -> bool {
         .any(|marker| normalized.contains(marker))
 }
 
+/// Adaptive-only models that accept a replayed tool turn without a thinking
+/// block (adaptive thinking may skip thinking before a tool call), so unsigned
+/// tool history keeps adaptive thinking instead of having to disable it.
+///
+/// Mirrors cc-switch `accepts_unsigned_tool_history`: Opus 5.5 / Sonnet 5.5 and
+/// Fable 5.2 only; earlier Fable / Mythos generations keep failing closed.
+pub fn anthropic_accepts_unsigned_tool_history(model: &str) -> bool {
+    let normalized = canonical_model_id(model);
+    ["opus-5-5", "sonnet-5-5"]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+        // `fable-5-2` is also a prefix of dated Fable 5 snapshots such as
+        // `fable-5-20260609`, so require a non-digit after the minor version.
+        || normalized
+            .match_indices("fable-5-2")
+            .any(|(at, needle)| {
+                !normalized[at + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+}
+
 /// Anthropic accepts `low`/`medium`/`high`/`xhigh`/`max`; `minimal` collapses
 /// to `low`, and `xhigh`/`max` fall back to `high` on models that do not list
 /// the levels above `high`.
@@ -438,6 +458,32 @@ mod thinking_plan_tests {
             ),
             AnthropicThinkingPlan::EffortOnly { effort: "low" }
         );
+    }
+
+    #[test]
+    fn recognizes_models_that_accept_unsigned_tool_history() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5-5[1m]",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "claude-fable-5.2",
+        ] {
+            assert!(anthropic_accepts_unsigned_tool_history(model), "{model}");
+        }
+        for model in [
+            "claude-fable-5",
+            "claude-fable-5-1",
+            // Dated Fable 5 snapshots start with `fable-5-2` but are a
+            // different (older) generation.
+            "claude-fable-5-20260609",
+            "claude-mythos-5",
+            "claude-sonnet-5",
+            "claude-opus-4-7",
+            "deepseek-v4-pro",
+        ] {
+            assert!(!anthropic_accepts_unsigned_tool_history(model), "{model}");
+        }
     }
 
     #[test]

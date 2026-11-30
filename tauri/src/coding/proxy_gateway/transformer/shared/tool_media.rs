@@ -5,6 +5,16 @@ pub(crate) const TOOL_RESULT_MEDIA_MOVED_MARKER: &str =
     "[ai-toolbox: tool result media moved to the following user message]";
 pub(crate) const TOOL_RESULT_MEDIA_ATTACHED_MARKER: &str =
     "[ai-toolbox: tool result media attached as native media]";
+/// Responses has no `is_error` field on tool outputs. cc-switch encodes it as
+/// a text marker; do the same so an Anthropic `tool_result.is_error` survives a
+/// Responses round trip. Also recognized with cc-switch's own marker so a
+/// conversation imported from there keeps the flag.
+pub(crate) const TOOL_RESULT_ERROR_MARKER: &str = "[ai-toolbox:tool-result-error]";
+pub(crate) const CC_SWITCH_TOOL_RESULT_ERROR_MARKER: &str = "[cc-switch:tool-result-error]";
+
+pub(crate) fn is_tool_result_error_marker(text: &str) -> bool {
+    text == TOOL_RESULT_ERROR_MARKER || text == CC_SWITCH_TOOL_RESULT_ERROR_MARKER
+}
 
 const WHOLE_DATA_URL_MIN_BYTES: usize = 8 * 1024;
 const BASE64ISH_MIN_BYTES: usize = 16 * 1024;
@@ -27,6 +37,169 @@ pub(crate) struct ToolResultMediaPlan {
     pub(crate) cleaned: Value,
     pub(crate) original_was_text: bool,
     pub(crate) images: Vec<ToolImage>,
+}
+
+/// One ordered piece of a tool result.
+///
+/// Anthropic `tool_result` and Responses `*_call_output` can both carry text
+/// and images natively, so those targets keep the original sequence instead of
+/// moving images behind a marker.
+#[derive(Debug, Clone)]
+pub(crate) enum ToolResultBlock {
+    Text {
+        text: String,
+        cache_control: Option<Value>,
+    },
+    Image(ToolImage),
+}
+
+/// Plans tool-result content as ordered text/image blocks.
+///
+/// Returns `None` when the content holds no extractable media, so callers keep
+/// their existing plain string/parts rendering for ordinary text results.
+pub(crate) fn plan_tool_result_blocks(
+    content: &MessageContent,
+    scope: ToolImageScope,
+) -> Option<Vec<ToolResultBlock>> {
+    let mut blocks = Vec::new();
+    let mut images = 0;
+    match content {
+        MessageContent::Text(text) => {
+            collect_tool_result_blocks_from_text(text, scope, &mut blocks, &mut images, 0);
+        }
+        MessageContent::Parts(parts) => {
+            let value = serde_json::to_value(parts).ok()?;
+            collect_tool_result_blocks_from_value(&value, scope, &mut blocks, &mut images, 0);
+        }
+        MessageContent::Empty => {}
+    }
+    if images == 0 {
+        return None;
+    }
+    // Residual inline media (video, audio, malformed images) stays as text,
+    // but must not drag an unbounded base64 payload into the prompt context.
+    for block in &mut blocks {
+        if let ToolResultBlock::Text { text, .. } = block {
+            *text = clamp_text_base64(text);
+        }
+    }
+    Some(blocks)
+}
+
+fn clamp_text_base64(text: &str) -> String {
+    let mut value = Value::String(text.to_string());
+    clamp_base64ish_strings(&mut value);
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn clamped_json_text(value: &Value) -> String {
+    let mut value = value.clone();
+    clamp_base64ish_strings(&mut value);
+    serde_json::to_string(&value).unwrap_or_default()
+}
+
+fn collect_tool_result_blocks_from_text(
+    text: &str,
+    scope: ToolImageScope,
+    blocks: &mut Vec<ToolResultBlock>,
+    images: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_MEDIA_TRAVERSAL_DEPTH {
+        return;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        if !text.is_empty() {
+            blocks.push(ToolResultBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            });
+        }
+        return;
+    }
+    if trimmed.len() >= WHOLE_DATA_URL_MIN_BYTES {
+        if let Some(image) = image_from_url(trimmed, None, scope) {
+            blocks.push(ToolResultBlock::Image(image));
+            *images += 1;
+            return;
+        }
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        let block_mark = blocks.len();
+        let image_mark = *images;
+        collect_tool_result_blocks_from_value(&parsed, scope, blocks, images, depth + 1);
+        if *images > image_mark {
+            return;
+        }
+        // No media inside: keep the caller's original text byte-for-byte
+        // instead of reformatting the JSON.
+        blocks.truncate(block_mark);
+    }
+    blocks.push(ToolResultBlock::Text {
+        text: text.to_string(),
+        cache_control: None,
+    });
+}
+
+fn collect_tool_result_blocks_from_value(
+    value: &Value,
+    scope: ToolImageScope,
+    blocks: &mut Vec<ToolResultBlock>,
+    images: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_MEDIA_TRAVERSAL_DEPTH {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            collect_tool_result_blocks_from_text(text, scope, blocks, images, depth + 1);
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_tool_result_blocks_from_value(item, scope, blocks, images, depth + 1);
+            }
+        }
+        Value::Object(object) => {
+            if let Some(image) = tool_image_from_value(value, scope) {
+                blocks.push(ToolResultBlock::Image(image));
+                *images += 1;
+                return;
+            }
+            if let Some(content) = object.get("content") {
+                collect_tool_result_blocks_from_value(content, scope, blocks, images, depth + 1);
+                // Wrapper metadata (MCP `isError`, structured status, ...) is
+                // not part of the content sequence but must not be dropped.
+                let mut metadata = object.clone();
+                metadata.remove("content");
+                if !metadata.is_empty() {
+                    blocks.push(ToolResultBlock::Text {
+                        text: clamped_json_text(&Value::Object(metadata)),
+                        cache_control: None,
+                    });
+                }
+                return;
+            }
+            match object.get("type").and_then(Value::as_str) {
+                Some("text" | "input_text" | "output_text") => {
+                    if let Some(text) = object.get("text").and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            blocks.push(ToolResultBlock::Text {
+                                text: text.to_string(),
+                                cache_control: object.get("cache_control").cloned(),
+                            });
+                        }
+                    }
+                }
+                _ => blocks.push(ToolResultBlock::Text {
+                    text: clamped_json_text(value),
+                    cache_control: None,
+                }),
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn plan_tool_result_images(
@@ -462,6 +635,40 @@ mod tests {
         assert!(cleaned.contains("ordinary OCR text with spaces"));
         assert!(cleaned.contains("[ai-toolbox: omitted 20000 bytes]"));
         assert!(!cleaned.contains(&"A".repeat(64)));
+    }
+
+    #[test]
+    fn ordered_blocks_keep_text_image_order_and_wrapper_metadata() {
+        let content = MessageContent::Text(
+            json!({
+                "content": [
+                    {"type": "text", "text": "caption"},
+                    {"type": "image", "mimeType": "image/webp", "data": "ZGF0YQ=="},
+                    {"type": "text", "text": "tail"}
+                ],
+                "isError": true
+            })
+            .to_string(),
+        );
+
+        let blocks = plan_tool_result_blocks(&content, ToolImageScope::AnyImage)
+            .expect("image should be extracted");
+
+        assert_eq!(blocks.len(), 4, "{blocks:?}");
+        assert!(matches!(
+            &blocks[0],
+            ToolResultBlock::Text { text, .. } if text == "caption"
+        ));
+        assert!(matches!(&blocks[1], ToolResultBlock::Image(image)
+            if image.url == "data:image/webp;base64,ZGF0YQ=="));
+        assert!(matches!(
+            &blocks[2],
+            ToolResultBlock::Text { text, .. } if text == "tail"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            ToolResultBlock::Text { text, .. } if text.contains("\"isError\":true")
+        ));
     }
 
     #[test]
