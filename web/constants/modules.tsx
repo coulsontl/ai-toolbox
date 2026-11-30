@@ -7,6 +7,8 @@ export interface SubTab {
   path: string;
   /** Already-resolved label, used by runtime tabs (plugin CLI agents). */
   label?: string;
+  /** Already-resolved icon, used by runtime tabs (plugin CLI agents). */
+  icon?: React.ReactNode;
 }
 
 export interface Module {

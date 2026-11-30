@@ -5,9 +5,9 @@ import { useTranslation } from 'react-i18next';
 import {
   OfficialAccountsSection,
   type OfficialAccountPendingAction,
-  type OfficialAccountRowView,
 } from '@/features/coding/shared/officialAccounts';
 import type { AntigravityOfficialAccount, AntigravityProvider } from '@/types/antigravity';
+import { buildAntigravityAccountRows } from '../utils/officialAccountRows';
 
 interface AntigravityProviderCardProps {
   provider: AntigravityProvider;
@@ -43,47 +43,7 @@ const AntigravityProviderCard: React.FC<AntigravityProviderCardProps> = ({
 
   const accountById = (id: string) => officialAccounts.find((account) => account.id === id);
 
-  const getPlanTag = (planType?: string): OfficialAccountRowView['planTag'] => {
-    const trimmed = planType?.trim();
-    if (!trimmed) return undefined;
-    const upper = trimmed.toUpperCase();
-    if (upper.includes('ULTRA')) {
-      return { label: trimmed, color: 'purple' };
-    }
-    if (upper.includes('PRO')) {
-      return { label: trimmed, color: 'blue' };
-    }
-    return { label: trimmed };
-  };
-
-  const accountRows: OfficialAccountRowView[] = officialAccounts.map((account) => {
-    const metaLines: string[] = [];
-    if (account.limit5hText) {
-      metaLines.push(`5h: ${account.limit5hText}`);
-    }
-    if (account.limitWeeklyText) {
-      metaLines.push(`Weekly: ${account.limitWeeklyText}`);
-    } else if (!account.limit5hText && account.limitShortLabel) {
-      metaLines.push(account.limitShortLabel);
-    }
-
-    return {
-      id: account.id,
-      label:
-        account.email
-        || (account.isVirtual
-          ? t('antigravity.provider.officialAccountLocal')
-          : account.name),
-      kindTag: account.isVirtual
-        ? t('antigravity.provider.officialAccountLocalTag')
-        : undefined,
-      planTag: getPlanTag(account.planType),
-      metaLines,
-      isApplied: account.isApplied,
-      isVirtual: account.isVirtual,
-      lastError: account.lastError || undefined,
-    };
-  });
+  const accountRows = buildAntigravityAccountRows(officialAccounts, t);
 
   const loginAction = onOfficialAccountLogin ? (
     <Button

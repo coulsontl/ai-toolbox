@@ -996,7 +996,7 @@
         "qoder_ide_cn": "Qoder CN Desktop",
         "qodercli": "Qoder CLI",
         "qodercli_cn": "Qoder CN",
-        "agent": "CLI 插件代理",
+        "agent": "Agent",
         "workbuddy_desktop": "WorkBuddy",
         "codebuddy_cli": "CodeBuddy"
       },
@@ -6572,12 +6572,13 @@
       "both": "渠道与中间件",
       "unknown": "未知类型",
       "page": "页面插件",
-      "agent": "CLI 代理插件"
+      "agent": "Agent 插件"
     },
     "source": {
       "npm": "npm",
       "github": "GitHub",
-      "local": "本地"
+      "local": "本地",
+      "builtin": "内置"
     },
     "units": {
       "day": "{{value}} 天",
@@ -6590,7 +6591,7 @@
         "provider": "渠道 Provider",
         "middleware": "网关中间件",
         "page": "页面",
-        "agent": "CLI 代理"
+        "agent": "Agent"
       },
       "searchPlaceholder": "搜索插件名称或包名",
       "count": "{{count}} 个插件",
@@ -6623,6 +6624,7 @@
       },
       "confirmUninstallTitle": "卸载插件",
       "confirmUninstallContent": "将卸载「{{name}}」。插件保存的本地数据（KV 与文件）默认保留，重新安装后可继续使用。",
+      "confirmUninstallBuiltinContent": "将卸载「{{name}}」。它会回到未安装状态并从顶部入口隐藏；已有配置、账号与登录状态都会保留，可随时在插件市场重新安装。",
       "toggleLabel": "启用或停用 {{name}}",
       "toggleSuccess": "已更新 {{name}} 的启用状态",
       "uninstallSuccess": "已卸载 {{name}}",
@@ -6800,7 +6802,7 @@
         "provider": "渠道",
         "middleware": "中间件",
         "page": "页面",
-        "agent": "CLI 代理"
+        "agent": "Agent"
       },
       "allMarkets": "全部市场",
       "marketDisabledSuffix": "（已停用）",
@@ -6826,6 +6828,7 @@
       "refreshed": "市场已刷新",
       "detail": {
         "title": "插件详情",
+        "builtinSource": "AI Toolbox 内置",
         "unknownSource": "未知来源",
         "version": "版本",
         "type": "类型",
@@ -7090,7 +7093,7 @@
       "group": {
         "gatewayTakeover": "网关接管型",
         "directPluginRoute": "网关直连型",
-        "agentCli": "CLI 代理插件"
+        "agentCli": "Agent 插件"
       },
       "selectable": "可添加",
       "loadFailed": "加载 CLI 列表失败：{{error}}",
@@ -7160,6 +7163,7 @@
     "disabled": "已停用",
     "addProvider": "添加供应商",
     "editProvider": "编辑供应商",
+    "copyProvider": "复制供应商",
     "providerName": "名称",
     "providerNameRequired": "请输入供应商名称",
     "namePlaceholder": "供应商名称",
@@ -7188,6 +7192,8 @@
     "testOk": "连接成功（{{ms}} ms）",
     "testFailed": "连接失败：{{message}}",
     "saved": "已保存",
+    "modelIdExists": "该模型 ID 已存在",
+    "modelIdRequired": "请填写模型 ID",
     "deleted": "已删除",
     "appliedNotice": "已接管该 CLI 的配置",
     "restoredNotice": "已恢复直连",
@@ -7198,6 +7204,7 @@
     "reappliedNotice": "默认模型已更新，并已重新接管",
     "emptyHint": "从插件市场导入渠道，或手动添加一个 OpenAI 兼容供应商。",
     "providerHint": "供应商请求统一经由本地代理网关转发；应用后插件会把网关地址写入自己的配置文件。",
+    "restartHint": "切换网关配置后需要重启 {{tool}} 才会生效。",
     "pluginNotice": "插件提示",
     "filesTitle": "配置文件",
     "fileExists": "存在",
@@ -7215,7 +7222,32 @@
       "outdatedOrigin": "网关地址已变化，需重新应用",
       "drifted": "配置文件被外部修改",
       "restoreUnavailable": "备份不可用，无法自动恢复"
-    }
+    },
+    "enabledLabel": "启用",
+    "filePrimary": "主文件",
+    "batchTestSummary": "测试完成：{{success}} 成功，{{failed}} 失败",
+    "batchTestNoProviders": "没有可测试的供应商",
+    "previewTitle": "当前配置预览",
+    "previewLoadFailed": "配置预览加载失败：{{error}}",
+    "officialAccountsTitle": "官方账号",
+    "officialSignedIn": "已登录",
+    "officialSignedOut": "未检测到登录",
+    "officialAccountCurrent": "Google 账号",
+    "officialAccountManagedByClient": "登录由 Antigravity 客户端管理",
+    "officialConflictHint": "官方登录与网关模式互斥；使用网关前请先在客户端中退出官方账号。",
+    "officialGenericHint": "此处只检测官方登录状态，不会修改账号。",
+    "officialCheckFailed": "官方账号状态检测失败：{{error}}",
+    "officialManagedHint": "托管模式复用 Antigravity 原生账号存储；切换账号会把对应 OAuth 凭据写入系统凭据库 gemini:antigravity，并替换当前登录。",
+    "officialApplyHint": "将 Antigravity 切换到该账号",
+    "officialLoginPending": "正在启动 Antigravity OAuth 登录...",
+    "officialLoginSuccess": "Antigravity 账号绑定成功！",
+    "officialLoadFailed": "官方账号加载失败：{{error}}",
+    "commonConfigTitle": "通用配置",
+    "commonConfigDescription": "只编辑网关未接管的字段：由 AI Toolbox 接管的字段不会显示，也不会被这里的保存覆盖。",
+    "commonConfigPath": "配置文件",
+    "commonConfigInvalidJson": "配置必须是 JSON 对象",
+    "commonConfigLoadFailed": "通用配置加载失败：{{error}}",
+    "commonConfigSaveFailed": "通用配置保存失败：{{error}}"
   },
   "controlApiApproval": {
     "title": "Agent 请求修改 AI Toolbox",

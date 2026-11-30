@@ -996,7 +996,7 @@
         "qoder_ide_cn": "Qoder CN Desktop",
         "qodercli": "Qoder CLI",
         "qodercli_cn": "Qoder CN",
-        "agent": "CLI agent proxy",
+        "agent": "Agent",
         "workbuddy_desktop": "WorkBuddy",
         "codebuddy_cli": "CodeBuddy"
       },
@@ -6575,12 +6575,13 @@
       "both": "Provider + middleware",
       "unknown": "Unknown type",
       "page": "Page plugin",
-      "agent": "CLI agent plugin"
+      "agent": "Agent plugin"
     },
     "source": {
       "npm": "npm",
       "github": "GitHub",
-      "local": "Local"
+      "local": "Local",
+      "builtin": "Built-in"
     },
     "units": {
       "day": "{{value}}d",
@@ -6593,7 +6594,7 @@
         "provider": "Provider channels",
         "middleware": "Gateway middleware",
         "page": "Pages",
-        "agent": "CLI agents"
+        "agent": "Agents"
       },
       "searchPlaceholder": "Search plugin name or package",
       "count": "{{count}} plugins",
@@ -6626,6 +6627,7 @@
       },
       "confirmUninstallTitle": "Uninstall plugin",
       "confirmUninstallContent": "Uninstall \"{{name}}\". The plugin's local data (KV and files) is kept by default and stays available after reinstalling.",
+      "confirmUninstallBuiltinContent": "Uninstall \"{{name}}\". It returns to the uninstalled state and its top-level entry is hidden; existing configuration, accounts and sign-in are kept, and you can reinstall it from the plugin market at any time.",
       "toggleLabel": "Enable or disable {{name}}",
       "toggleSuccess": "Updated the enabled state of {{name}}",
       "uninstallSuccess": "Uninstalled {{name}}",
@@ -6803,7 +6805,7 @@
         "provider": "Channels",
         "middleware": "Middleware",
         "page": "Pages",
-        "agent": "CLI agents"
+        "agent": "Agents"
       },
       "allMarkets": "All markets",
       "marketDisabledSuffix": " (disabled)",
@@ -6829,6 +6831,7 @@
       "refreshed": "Market refreshed",
       "detail": {
         "title": "Plugin details",
+        "builtinSource": "Built into AI Toolbox",
         "unknownSource": "Unknown source",
         "version": "Version",
         "type": "Type",
@@ -7093,7 +7096,7 @@
       "group": {
         "gatewayTakeover": "Gateway takeover",
         "directPluginRoute": "Direct plugin route",
-        "agentCli": "CLI agent plugins"
+        "agentCli": "Agent plugins"
       },
       "selectable": "Available",
       "loadFailed": "Failed to load CLI targets: {{error}}",
@@ -7163,6 +7166,7 @@
     "disabled": "Disabled",
     "addProvider": "Add provider",
     "editProvider": "Edit provider",
+    "copyProvider": "Copy provider",
     "providerName": "Name",
     "providerNameRequired": "Enter a provider name",
     "namePlaceholder": "Provider name",
@@ -7191,6 +7195,8 @@
     "testOk": "Connected ({{ms}} ms)",
     "testFailed": "Connection failed: {{message}}",
     "saved": "Saved",
+    "modelIdExists": "That model ID already exists",
+    "modelIdRequired": "Enter a model ID",
     "deleted": "Deleted",
     "appliedNotice": "The CLI configuration is now taken over",
     "restoredNotice": "Direct connection restored",
@@ -7201,6 +7207,7 @@
     "reappliedNotice": "Default model updated and the agent re-applied",
     "emptyHint": "Import a channel from the plugin market, or add an OpenAI-compatible provider manually.",
     "providerHint": "Provider requests go through the local proxy gateway; applying writes the gateway address into the plugin's config files.",
+    "restartHint": "Restart {{tool}} after changing the gateway settings.",
     "pluginNotice": "Plugin notice",
     "filesTitle": "Configuration files",
     "fileExists": "Exists",
@@ -7218,7 +7225,32 @@
       "outdatedOrigin": "Gateway origin changed; apply again",
       "drifted": "Configuration files were modified externally",
       "restoreUnavailable": "Backup unavailable; cannot restore automatically"
-    }
+    },
+    "enabledLabel": "Enabled",
+    "filePrimary": "Primary",
+    "batchTestSummary": "Test complete: {{success}} succeeded, {{failed}} failed",
+    "batchTestNoProviders": "No providers to test",
+    "previewTitle": "Current Config Preview",
+    "previewLoadFailed": "Failed to load the configuration preview: {{error}}",
+    "officialAccountsTitle": "Official accounts",
+    "officialSignedIn": "Signed in",
+    "officialSignedOut": "Not signed in",
+    "officialAccountCurrent": "Google account",
+    "officialAccountManagedByClient": "Sign-in is managed by the Antigravity client",
+    "officialConflictHint": "Official sign-in conflicts with gateway mode; sign out in the client before using the gateway.",
+    "officialGenericHint": "This section only detects official sign-in state; it never changes the account.",
+    "officialCheckFailed": "Failed to detect official account status: {{error}}",
+    "officialManagedHint": "Managed mode reuses Antigravity's native account storage. Switching accounts writes the OAuth credential to the system credential store gemini:antigravity and replaces the current sign-in.",
+    "officialApplyHint": "Switch Antigravity to this account",
+    "officialLoginPending": "Starting Antigravity OAuth sign-in...",
+    "officialLoginSuccess": "Antigravity account connected successfully!",
+    "officialLoadFailed": "Failed to load official accounts: {{error}}",
+    "commonConfigTitle": "Common config",
+    "commonConfigDescription": "Only fields not owned by the gateway are editable. Fields managed by AI Toolbox are hidden and are not overwritten by this save.",
+    "commonConfigPath": "Config file",
+    "commonConfigInvalidJson": "The config must be a JSON object",
+    "commonConfigLoadFailed": "Failed to load the common config: {{error}}",
+    "commonConfigSaveFailed": "Failed to save the common config: {{error}}"
   },
   "controlApiApproval": {
     "title": "An agent wants to change AI Toolbox",

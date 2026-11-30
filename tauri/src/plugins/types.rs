@@ -378,6 +378,14 @@ pub struct MarketPluginListing {
     pub homepage: Option<String>,
     #[serde(default)]
     pub license: Option<String>,
+    /// `Some(false)` only when npm explicitly answered 404; `None` means
+    /// "unknown" and must stay visible.
+    #[serde(default)]
+    pub npm_published: Option<bool>,
+    /// Set for host built-in agents; the UI installs them through the agent
+    /// commands instead of npm.
+    #[serde(default)]
+    pub builtin_agent_id: Option<String>,
 }
 
 /// The singleton plugin settings record (`plugin_entity` / `settings`).

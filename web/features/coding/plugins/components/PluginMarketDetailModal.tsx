@@ -34,6 +34,7 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
     return null;
   }
 
+  const builtin = Boolean(listing.builtinAgentId);
   const category = getPluginKindCategory(listing.kind);
   const kindLabel = category === 'middleware'
     ? t('plugins.kind.middleware')
@@ -148,7 +149,7 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
           </div>
         </div>
 
-        {listing.package ? (
+        {listing.package && !builtin ? (
           <button
             type="button"
             className={styles.npmLink}
@@ -178,12 +179,14 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
               </div>
             </div>
           ) : null}
-          <div className={styles.installCommand}>
-            <span className={styles.installCommandLabel}>
-              {t('plugins.market.detail.installCommand')}
-            </span>
-            <code className={styles.installCommandCode}>npm install {listing.package}</code>
-          </div>
+          {builtin ? null : (
+            <div className={styles.installCommand}>
+              <span className={styles.installCommandLabel}>
+                {t('plugins.market.detail.installCommand')}
+              </span>
+              <code className={styles.installCommandCode}>npm install {listing.package}</code>
+            </div>
+          )}
         </section>
 
         <footer className={styles.footer}>

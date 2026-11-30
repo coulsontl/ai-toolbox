@@ -160,6 +160,31 @@ impl AgentTakeoverStatus {
     }
 }
 
+/// One file as `connect()` would leave it. A preview never writes to disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigPreview {
+    pub file_id: String,
+    /// Manifest spelling (`~/.gemini/config/config.json`).
+    pub path: String,
+    pub format: String,
+    pub content: String,
+    pub exists: bool,
+}
+
+/// The agent's primary config file with gateway-managed fields hidden. The
+/// common-config editor only ever sees this view and can never write a managed
+/// field back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCommonConfig {
+    pub file_id: String,
+    /// Manifest spelling (`~/.gemini/config/config.json`).
+    pub path: String,
+    pub format: String,
+    pub value: Value,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct FilePatch {
     set: BTreeMap<String, Value>,
@@ -783,17 +808,13 @@ fn probe_values(agent: &AgentManifest) -> Value {
     )
 }
 
-/// Take over an agent CLI.
-///
-/// `gateway_origin` is the gateway root (for example
-/// `http://127.0.0.1:3425`). The agent endpoint root is
-/// `<origin>/agent/<id>` and its OpenAI-compatible base is `<root>/v1`.
-pub fn engage_agent(
-    paths: &ProxyGatewayPaths,
+/// Build the `connect()` input exactly as the takeover command does. Preview
+/// shares this so a previewed file matches what applying would write.
+fn connect_input(
     agent: &AgentManifest,
     gateway_origin: &str,
     model: &str,
-) -> Result<AgentTakeoverStatus, String> {
+) -> Result<Value, String> {
     let gateway_origin = gateway_origin.trim().trim_end_matches('/');
     if gateway_origin.is_empty() {
         return Err("The gateway is not running".to_string());
@@ -809,7 +830,7 @@ pub fn engage_agent(
     let primary = agent
         .primary_file()
         .ok_or_else(|| "The agent declares no config file".to_string())?;
-    let input = serde_json::json!({
+    Ok(serde_json::json!({
         "gateway": {
             "url": endpoint_root,
             "v1": gateway_v1,
@@ -828,9 +849,20 @@ pub fn engage_agent(
             "name": agent.name,
             "config": primary.display_path,
         },
-    });
+    }))
+}
+
+fn connect_patches(
+    agent: &AgentManifest,
+    gateway_origin: &str,
+    model: &str,
+) -> Result<BTreeMap<String, FilePatch>, String> {
+    let input = connect_input(agent, gateway_origin, model)?;
     let connected = sandbox::call_connect(&agent.entry, &input)
         .map_err(|error| format!("{CONNECT_FAILED_MESSAGE}: {error}"))?;
+    let primary = agent
+        .primary_file()
+        .ok_or_else(|| "The agent declares no config file".to_string())?;
     let known: BTreeSet<String> = agent.files.iter().map(|file| file.id.clone()).collect();
     let mut patches = match connected {
         Some(value) => parse_connect_result(&value, &primary.id, &known)?,
@@ -839,14 +871,235 @@ pub fn engage_agent(
 
     // The legacy `agent.model` field is written by the host, matching Magpie.
     if let Some(model_key) = &agent.model_key {
-        let patch = patches.entry(primary.id.clone()).or_default();
-        patch
+        patches
+            .entry(primary.id.clone())
+            .or_default()
             .set
             .insert(model_key.clone(), Value::String(format!("{}{}", agent.prefix, model)));
     }
     if patches.is_empty() {
         return Err("The agent plugin did not declare any field to write".to_string());
     }
+    Ok(patches)
+}
+
+/// Project what `connect()` would write without touching the disk.
+///
+/// With an applied provider this runs the same `connect()` input as
+/// `engage_agent` and applies the returned patch in memory; without one it
+/// returns each file's current contents. Missing files report `exists: false`
+/// and an empty body.
+pub fn preview_agent_config(
+    agent: &AgentManifest,
+    applied_provider: Option<(&str, &str)>,
+) -> Result<Vec<AgentConfigPreview>, String> {
+    let patches = match applied_provider {
+        Some((gateway_origin, model)) => connect_patches(agent, gateway_origin, model)?,
+        None => BTreeMap::new(),
+    };
+
+    let mut previews = Vec::with_capacity(agent.files.len());
+    for file in &agent.files {
+        crate::plugins::agent_rt::validate_writable_path(&file.path, &agent.home)?;
+        let original = read_file_if_exists(&file.path)?;
+        let original_text = original
+            .as_ref()
+            .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+            .unwrap_or_default();
+        let content = match patches.get(&file.id) {
+            Some(patch) if !patch.set.is_empty() || !patch.delete.is_empty() => {
+                apply_file_patch(&file.format, &original_text, patch)?
+            }
+            _ => original_text,
+        };
+        previews.push(AgentConfigPreview {
+            file_id: file.id.clone(),
+            path: file.display_path.clone(),
+            format: file.format.clone(),
+            content,
+            exists: original.is_some(),
+        });
+    }
+    Ok(previews)
+}
+
+fn common_config_file(agent: &AgentManifest) -> Result<&AgentFileSpec, String> {
+    let file = agent
+        .primary_file()
+        .ok_or_else(|| "Agent has no config file".to_string())?;
+    if file.format != "json" {
+        return Err("Common config editing is only supported for JSON files".to_string());
+    }
+    crate::plugins::agent_rt::validate_writable_path(&file.path, &agent.home)?;
+    Ok(file)
+}
+
+/// Parse the primary JSON document. A missing file reads as an empty object.
+fn read_common_document(path: &Path) -> Result<Value, String> {
+    let content = read_file_if_exists(path)?;
+    let text = content
+        .as_ref()
+        .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+        .unwrap_or_default();
+    let document = parse_config("json", &text)?;
+    if !document.is_object() {
+        return Err("Common config must be a JSON object".to_string());
+    }
+    Ok(document)
+}
+
+/// Managed paths the takeover currently owns for one file.
+fn managed_common_fields(
+    paths: &ProxyGatewayPaths,
+    agent: &AgentManifest,
+    file_id: &str,
+) -> Result<BTreeSet<String>, String> {
+    let mut fields = BTreeSet::new();
+    if let Some(manifest) = read_manifest(paths, &agent.id)? {
+        if let Some(record) = manifest.files.iter().find(|record| record.id == file_id) {
+            fields.extend(record.managed_fields.iter().cloned());
+            fields.extend(record.deleted_fields.iter().cloned());
+        }
+    }
+    Ok(fields)
+}
+
+/// Hide every managed path from a clone of the document.
+fn visible_common_view(
+    document: &Value,
+    managed: &BTreeSet<String>,
+) -> Result<Value, String> {
+    let mut view = document.clone();
+    for path in managed {
+        remove_json_dotted(&mut view, path)?;
+    }
+    Ok(view)
+}
+
+/// Dotted paths of every leaf. Objects recurse; arrays and scalars are leaves;
+/// an empty object produces no leaf.
+///
+/// Keys the dotted-path helpers cannot represent are rejected: an empty key or
+/// one containing `.`, `[` or `]` would be split into extra segments when the
+/// document is written back, corrupting the file.
+fn collect_leaf_paths(
+    value: &Value,
+    prefix: &str,
+    leaves: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if key.is_empty() || key.contains('.') || key.contains('[') || key.contains(']') {
+                    return Err(format!(
+                        "Config key '{key}' uses a character reserved by dotted paths and cannot be edited"
+                    ));
+                }
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_leaf_paths(child, &path, leaves)?;
+            }
+        }
+        Value::Array(_) | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            if !prefix.is_empty() {
+                leaves.insert(prefix.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A submitted leaf conflicts when it equals a managed path, is its ancestor
+/// or is its descendant.
+fn path_touches_managed(path: &str, managed: &BTreeSet<String>) -> bool {
+    managed.iter().any(|managed_path| {
+        path == managed_path
+            || path.starts_with(&format!("{managed_path}."))
+            || managed_path.starts_with(&format!("{path}."))
+    })
+}
+
+/// Read the primary JSON config with every gateway-managed field removed.
+pub fn read_common_config(
+    paths: &ProxyGatewayPaths,
+    agent: &AgentManifest,
+) -> Result<AgentCommonConfig, String> {
+    let file = common_config_file(agent)?;
+    let document = read_common_document(&file.path)?;
+    let managed = managed_common_fields(paths, agent, &file.id)?;
+    Ok(AgentCommonConfig {
+        file_id: file.id.clone(),
+        path: file.display_path.clone(),
+        format: file.format.clone(),
+        value: visible_common_view(&document, &managed)?,
+    })
+}
+
+/// Merge edited non-managed fields back onto the current file.
+///
+/// Leaves present in the current visible view but missing from `value` are
+/// removed; leaves in `value` are written. Managed fields stay untouched
+/// because they never appear in the visible view, and a submitted leaf that
+/// equals, contains or sits under a managed path is rejected.
+pub fn save_common_config(
+    paths: &ProxyGatewayPaths,
+    agent: &AgentManifest,
+    value: &Value,
+) -> Result<(), String> {
+    let file = common_config_file(agent)?;
+    if !value.is_object() {
+        return Err("Common config must be a JSON object".to_string());
+    }
+    let document = read_common_document(&file.path)?;
+    let managed = managed_common_fields(paths, agent, &file.id)?;
+    let visible = visible_common_view(&document, &managed)?;
+
+    let mut current_leaves = BTreeSet::new();
+    collect_leaf_paths(&visible, "", &mut current_leaves)?;
+    let mut submitted_leaves = BTreeSet::new();
+    collect_leaf_paths(value, "", &mut submitted_leaves)?;
+    for leaf in &submitted_leaves {
+        if path_touches_managed(leaf, &managed) {
+            return Err(format!(
+                "Field '{leaf}' is managed by the gateway and cannot be edited here"
+            ));
+        }
+    }
+
+    let mut merged = document;
+    for leaf in current_leaves.difference(&submitted_leaves) {
+        remove_json_dotted(&mut merged, leaf)?;
+    }
+    for leaf in &submitted_leaves {
+        let submitted = get_json_dotted(value, leaf)
+            .cloned()
+            .ok_or_else(|| format!("Invalid field path '{leaf}'"))?;
+        set_json_dotted(&mut merged, leaf, submitted)?;
+    }
+
+    let mut output = serde_json::to_string_pretty(&merged)
+        .map_err(|error| format!("Failed to serialize JSON: {error}"))?;
+    output.push('\n');
+    atomic_write(&file.path, &output)
+}
+
+/// Take over an agent CLI.
+///
+/// `gateway_origin` is the gateway root (for example
+/// `http://127.0.0.1:3425`). The agent endpoint root is
+/// `<origin>/agent/<id>` and its OpenAI-compatible base is `<root>/v1`.
+pub fn engage_agent(
+    paths: &ProxyGatewayPaths,
+    agent: &AgentManifest,
+    gateway_origin: &str,
+    model: &str,
+) -> Result<AgentTakeoverStatus, String> {
+    let patches = connect_patches(agent, gateway_origin, model)?;
+    let gateway_origin = gateway_origin.trim().trim_end_matches('/');
+    let model = model.trim();
 
     let existing = read_manifest(paths, &agent.id)?;
     let mut manifest = existing
@@ -1186,6 +1439,121 @@ mod tests {
         .unwrap()
     }
 
+    fn test_agent_with_connect(root: &Path, home: &Path) -> AgentManifest {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function connect({ gateway, model }) {
+  return {
+    files: {
+      main: {
+        set: {
+          "gateway.url": gateway.url,
+          "models.defaultModelId": model,
+        },
+        delete: ["models.list"],
+      },
+      legacy: { set: { "gateway.url": gateway.url } },
+    },
+  };
+}
+"#,
+        )
+        .unwrap();
+        let value = json!({
+            "id": "demo",
+            "name": "Demo",
+            "config": "~/.demo/config.json",
+            "model": "model",
+            "files": [
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true },
+                { "id": "legacy", "path": "~/.demo/legacy.json", "format": "json" }
+            ]
+        });
+        manifest_from_agent_value(
+            root,
+            &root.join("agent.js"),
+            &value,
+            home,
+            crate::plugins::agent_rt::AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preview_applies_the_connect_patch_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let config_path = home.join(".demo/config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"gateway":{"enabled":false},"keep":1,"models":{"list":["a"]}}"#,
+        )
+        .unwrap();
+        let before_bytes = std::fs::read(&config_path).unwrap();
+        let before_modified = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+        let agent = test_agent_with_connect(&temp.path().join("package"), &home);
+
+        let preview = preview_agent_config(
+            &agent,
+            Some(("http://127.0.0.1:3425", "demo-model")),
+        )
+        .unwrap();
+
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].file_id, "main");
+        assert_eq!(preview[0].path, "~/.demo/config.json");
+        assert!(preview[0].exists);
+        let patched: Value = serde_json::from_str(&preview[0].content).unwrap();
+        assert_eq!(
+            patched["gateway"]["url"],
+            "http://127.0.0.1:3425/agent/demo"
+        );
+        assert_eq!(patched["models"]["defaultModelId"], "demo-model");
+        // The host-applied legacy `model` key matches a real takeover.
+        assert_eq!(patched["model"], "demo-model");
+        assert_eq!(patched["keep"], 1);
+        assert!(patched["models"].get("list").is_none());
+        let legacy: Value = serde_json::from_str(&preview[1].content).unwrap();
+        assert_eq!(
+            legacy["gateway"]["url"],
+            "http://127.0.0.1:3425/agent/demo"
+        );
+
+        assert_eq!(std::fs::read(&config_path).unwrap(), before_bytes);
+        assert_eq!(
+            std::fs::metadata(&config_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before_modified
+        );
+        assert!(!home.join(".demo/legacy.json").exists());
+    }
+
+    #[test]
+    fn preview_without_an_applied_provider_returns_current_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        // Deliberately not valid JSON: without a provider the preview must not
+        // parse or normalize anything.
+        std::fs::write(home.join(".demo/config.json"), "{ not json").unwrap();
+        let agent = test_agent_with_connect(&temp.path().join("package"), &home);
+
+        let preview = preview_agent_config(&agent, None).unwrap();
+
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].content, "{ not json");
+        assert!(preview[0].exists);
+        assert_eq!(preview[1].content, "");
+        assert!(!preview[1].exists);
+    }
+
     #[test]
     fn json_patch_preserves_unrelated_fields_and_deletes_keys() {
         let content = r#"{"gateway":{"enabled":false},"keep":1,"models":{"list":[1]}}"#;
@@ -1380,6 +1748,180 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("ghost"));
+    }
+
+    fn write_common_config_manifest(
+        paths: &ProxyGatewayPaths,
+        agent: &AgentManifest,
+        file_id: &str,
+        managed: &[&str],
+        deleted: &[&str],
+    ) {
+        let primary = agent.primary_file().unwrap();
+        let mut manifest = AgentProxyManifest::new(
+            &agent.id,
+            &agent.name,
+            "http://127.0.0.1:3425",
+            "demo-model",
+        );
+        manifest.files.push(AgentProxyFileRecord {
+            id: file_id.to_string(),
+            format: primary.format.clone(),
+            path: primary.path.to_string_lossy().to_string(),
+            existed: true,
+            backup_rel_path: "backups/main.bak".to_string(),
+            backup_sha256: None,
+            backup_size: None,
+            managed_fields: managed.iter().map(|path| path.to_string()).collect(),
+            deleted_fields: deleted.iter().map(|path| path.to_string()).collect(),
+            expected: BTreeMap::new(),
+            created: false,
+        });
+        write_manifest(paths, &manifest).unwrap();
+    }
+
+    #[test]
+    fn read_common_config_hides_managed_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(
+            home.join(".demo/config.json"),
+            r#"{"gateway":{"url":"http://old","enabled":true},"models":{"list":["a"],"defaultModelId":"m"},"theme":"dark","other":1}"#,
+        )
+        .unwrap();
+        let agent = test_agent(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        write_common_config_manifest(&paths, &agent, "main", &["gateway.url"], &["models.list"]);
+
+        let config = read_common_config(&paths, &agent).unwrap();
+
+        assert_eq!(config.file_id, "main");
+        assert_eq!(config.path, "~/.demo/config.json");
+        assert_eq!(config.format, "json");
+        assert!(config.value["gateway"].get("url").is_none());
+        assert!(config.value["models"].get("list").is_none());
+        assert_eq!(config.value["gateway"]["enabled"], true);
+        assert_eq!(config.value["models"]["defaultModelId"], "m");
+        assert_eq!(config.value["theme"], "dark");
+        assert_eq!(config.value["other"], 1);
+    }
+
+    #[test]
+    fn save_common_config_keeps_managed_fields_and_applies_visible_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let config_path = home.join(".demo/config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"gateway":{"url":"http://old","enabled":true},"models":{"list":["a"],"defaultModelId":"m"},"theme":"dark","other":1}"#,
+        )
+        .unwrap();
+        let agent = test_agent(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        write_common_config_manifest(&paths, &agent, "main", &["gateway.url"], &["models.list"]);
+
+        save_common_config(
+            &paths,
+            &agent,
+            &json!({
+                "gateway": { "enabled": true },
+                "models": { "defaultModelId": "m" },
+                "theme": "light"
+            }),
+        )
+        .unwrap();
+
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(raw["gateway"]["url"], "http://old");
+        assert_eq!(raw["gateway"]["enabled"], true);
+        assert_eq!(raw["models"]["defaultModelId"], "m");
+        assert_eq!(raw["models"]["list"][0], "a");
+        assert_eq!(raw["theme"], "light");
+        assert!(raw.get("other").is_none());
+
+        let reread = read_common_config(&paths, &agent).unwrap();
+        assert_eq!(reread.value["theme"], "light");
+        assert!(reread.value.get("other").is_none());
+        assert!(reread.value["gateway"].get("url").is_none());
+    }
+
+    #[test]
+    fn save_common_config_rejects_managed_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let config_path = home.join(".demo/config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"gateway":{"url":"http://old"},"theme":"dark"}"#,
+        )
+        .unwrap();
+        let agent = test_agent(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        write_common_config_manifest(&paths, &agent, "main", &["gateway.url"], &[]);
+        let before = std::fs::read(&config_path).unwrap();
+
+        let error = save_common_config(
+            &paths,
+            &agent,
+            &json!({ "gateway": { "url": "http://new" } }),
+        )
+        .unwrap_err();
+        assert!(error.contains("gateway.url"));
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+
+        let error =
+            save_common_config(&paths, &agent, &json!({ "gateway": "oops" })).unwrap_err();
+        assert!(error.contains("gateway"));
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+    }
+
+    #[test]
+    fn save_common_config_rejects_keys_that_look_like_dotted_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let config_path = home.join(".demo/config.json");
+        std::fs::write(&config_path, r#"{"theme":"dark"}"#).unwrap();
+        let agent = test_agent(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        let before = std::fs::read(&config_path).unwrap();
+
+        // A submitted key containing `.` would be split into nested segments.
+        let error =
+            save_common_config(&paths, &agent, &json!({ "a.b": 1 })).unwrap_err();
+        assert!(error.contains("a.b"));
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+
+        // The same key already on disk must block a save as well.
+        std::fs::write(&config_path, r#"{"a.b":1,"theme":"dark"}"#).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+        let error =
+            save_common_config(&paths, &agent, &json!({ "theme": "light" })).unwrap_err();
+        assert!(error.contains("a.b"));
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+    }
+
+    #[test]
+    fn read_common_config_without_a_manifest_returns_the_whole_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(
+            home.join(".demo/config.json"),
+            r#"{"gateway":{"url":"http://old"},"theme":"dark"}"#,
+        )
+        .unwrap();
+        let agent = test_agent(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        let config = read_common_config(&paths, &agent).unwrap();
+
+        assert_eq!(config.value["gateway"]["url"], "http://old");
+        assert_eq!(config.value["theme"], "dark");
     }
 
     #[test]

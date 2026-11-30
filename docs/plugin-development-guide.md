@@ -576,10 +576,14 @@ CLI Agent 插件把一个 AI Toolbox 尚未原生支持的 Coding CLI 接到本�
 ```js
 export const agent = {
   id: "aider_like",            // ^[a-z0-9][a-z0-9_-]{0,39}$
-  name: "Aider",
+  name: "Aider",               // 也可写 { zh: "…", en: "…" }
   icon: "aider",
-  description: "Aider through the AI Toolbox gateway",
+  description: "Aider through the AI Toolbox gateway", // 同样支持 { zh, en }
   version: "1.0.0",
+  capabilities: {
+    docsUrl: "https://aider.chat/docs/",
+    providerList: { batchTest: true, dragSort: true }
+  },
   config: "~/.aider.conf.yml", // 单文件简写；与 files 同时存在时 files 优先
   model: "model",              // 接管时额外写入的模型字段（可省略）
   prefix: "",                  // 写入模型 id 的前缀，例如 "openai/"
@@ -665,7 +669,7 @@ export function diagnose({ probes }) {
 - `POST /agent/<id>/v1/chat/completions|responses|messages|...`：复用网关现有协议转换与失败转移；
 - 每个 provider 记录的 `api_format` 决定上游协议：`openai_chat`、`openai_responses`、`anthropic`、`gemini`，默认 `openai_chat`；
 - `supportsFailover: false` 时只使用已应用的 provider；`true` 时已应用的 provider 排在最前，其余启用项作为失败转移候选；模型目录在单渠道下只发布已应用 provider 的模型，模型列表为空时回退 `default_model`；
-- 用量优先归入 manifest 的 `gateway.usageGroup`（例如 Antigravity App 归入 `antigravity`），未声明时归入 `agent:<id>`，不会冒充任何原生 CLI。
+- 用量优先归入 manifest 的 `gateway.usageGroup`（例如 Antigravity 归入 `antigravity`），未声明时归入 `agent:<id>`，不会冒充任何原生 CLI。
 
 ### 8.5 最小验证
 
@@ -673,3 +677,42 @@ export function diagnose({ probes }) {
 2. 检查配置文件中 `gateway.url` 指向 `/agent/<id>/v1`，`gateway.enabled` 为真；
 3. 在 CLI 里发一条消息，确认网关请求日志的 app type 是 `agent:<id>`（声明了 `usageGroup` 时是该分组）；
 4. 点击“恢复直连”，确认原文件其余字段未变化。
+
+### 8.6 能力声明与暂不支持范围
+
+`agent.capabilities` 全部**保守默认关闭**，旧插件不声明时页面行为不变：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `docsUrl` | `null` | 页头官方文档链接 |
+| `sessionTool` | `null` | 会话管理要读取的 provider id；必须命中共享会话管理器已有、且实际解析该产品会话存储的工具，声明后页面出现「会话管理」区块。工具同名不等于数据同源：共享 `antigravity` 工具只读 CLI 的 `~/.gemini/antigravity-cli`，不是 App 的 `~/.gemini/antigravity` |
+| `previewConfig` / `customizeConfig` / `commonConfig` | `false` | 配置预览（已接入，只读）/ 自定义目录 / 通用配置 |
+| `prompt` | `false` | 全局提示词预设（已接入，见下）；必须同时声明 `library.instructions` |
+| `officialAccounts.mode` | `"none"` | `none` / `detect` / `managed`，首版只支持 `detect`（已接入状态检测） |
+| `officialAccounts.credentials` | `[]` | 官方账号凭据路径；只做 `exists()` 检测，绝不读取文件内容 |
+| `officialAccounts.conflictWithGateway` | `true` | 官方账号与网关模式互斥 |
+| `providerList.batchTest` | `false` | 供应商一键测试 |
+| `providerList.dragSort` | `false` | 自定义排序下拖拽供应商 |
+| `providerList.detailPanel` | `false` | 供应商详情面板（未接入） |
+| `providerList.connectivityStatus` | `false` | 卡片连通性状态（未接入） |
+| `models.management` | `"provider"` | `provider` / `full`，未知值回退 `provider`。`provider`：供应商弹窗内编辑模型 ID 列表与默认模型；`full`：弹窗只编辑连接字段，模型卡片区支持新增/编辑/复制/删除/设为主模型/拖拽排序/批量删除（已接入，内置 Antigravity 已声明 `full`） |
+
+`name` / `description` 可写字符串或 `{ zh, en }`；对象形态会同时下发 `nameI18n` / `descriptionI18n`，宿主兜底名取 `en`（为空回退 `zh`）。未知枚举值归一化为默认值，字段类型非法时整份 `capabilities` 回退默认，插件仍可加载。
+
+`previewConfig` 接入后，页头出现「预览配置」：有已应用 provider 时使用与「应用」相同的 `connect()` 输入，在内存中套用补丁；没有已应用 provider 时原样展示当前文件内容。预览**零写入**（不建目录、不备份、不写 manifest），网关未运行也可使用。该弹窗按文件分 Tab，是页面查看配置文件的唯一入口——页面本身不再有独立的「配置文件」区块；左侧栏固定有「供应商」「全局提示词」两个区块，声明 `sessionTool` 后再增加「会话管理」。
+
+`officialAccounts.mode = "detect"` 时，官方账号以**只读卡片**的形式出现在供应商列表中（与供应商卡同列、排在所有供应商之前，参考原生 agy CLI 的官方账号呈现；搜索时随供应商列表一起隐藏）：只对 `officialAccounts.credentials` 声明的路径做 `exists()` 检查，不读取凭据内容，也不提供登录/切换/删除，只有刷新按钮。因为拿不到邮箱/套餐/配额，卡片不展示凭据文件路径，而是用一行聚合账号（「Google 账号」+ 已登录/默认标记 + 「登录由客户端管理」说明）表达检测结果；未检测到时显示空态。官方登录与网关冲突时提示写在卡片内，页面顶部不再重复显示告警。
+
+`prompt` 接入后，供应商列表下方出现共享的「全局提示词」区块，语义与原生 CLI 一致：可保存多套预设、应用其中一套、禁用（清空目标文件）和拖拽排序。**目标文件只有一个，由 `library.instructions` 声明**（例如内置 Antigravity 的 `~/.gemini/config/GEMINI.md`，原生 CLI 与本 App 共用同一份全局规则文件）；`capabilities.prompt` 与 `library.instructions` 缺任意一个，页面不渲染该区块、命令直接报错。预设保存在 `cli_config` 的 `agent:<id>` 动态 scope（`kind = "prompt"`），与原生 CLI 同表不同 scope；写入路径复用 agent 的可写路径校验（必须在用户 home 内、拒绝 `.ssh` 等敏感路径与 symlink 逃逸）。
+
+`sessionTool` 接入后，供应商 / 提示词下方出现共享的 `SessionManagerPanel`，语义与原生 CLI 完全一致（本地/WSL 来源、时间筛选、列表、导出、导入、删除、详情）。它不新增插件专属 IPC，也不读取插件凭据：`sessionTool` 必须是共享会话管理器已支持、并且实际解析该产品会话存储的工具 id。共享 `antigravity` 工具只读取 Antigravity CLI（`agy`）的 `~/.gemini/antigravity-cli`（`conversations/*.db` 与 `brain/...`），而 Antigravity **App** 的会话在 `~/.gemini/antigravity`（`.pb` + `conversation_summaries.db`），两者数据完全不同；共享管理器没有 App 解析器，因此内置 Antigravity App 刻意不声明 `sessionTool`，声明它只会把 CLI 会话显示到 App 页面。未知 id 时页面隐藏该区块，避免挂载后每个列表请求都失败。
+
+`models.management = "full"` 接入后，模型列表从供应商弹窗移到卡片：「添加/编辑」使用共享 `ModelFormModal`（含「选择预设模型」入口，按供应商 `apiFormat` 选择预设目录），行上提供编辑、复制、删除、设为主模型与拖拽排序，工具栏提供批量删除。复制走「新增」流程并预填副本（id 为 `<原 id>-copy`、名称追加 ` copy`），由用户改成新 id，避免生成重复 id。供应商弹窗保留连接字段，保存时原样保留已存的 `models` / `defaultModel`。删除或改名正在使用的默认模型时，默认模型跟随调整；若该供应商已接管，前端会自动重新 apply，让 CLI 配置指向新模型。内置 Antigravity 已声明 `models: { management: "full" }`。
+
+当前版本**暂不支持**：
+
+- 系统托盘
+- WSL / SSH 同步
+- 备份 / 恢复
+- 官方账号 `managed` 模式（首版只 `detect`）
+- Gateway 多渠道路由 / failover（`supportsFailover = false`）

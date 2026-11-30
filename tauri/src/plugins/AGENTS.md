@@ -114,15 +114,27 @@ sequenceDiagram
 ### 数据流
 
 ```
-plugin_agents_list
+plugins_agents_list
   -> discovery: builtin (include_str! 物化到 <app_data>/plugins/agents/builtin) + 已安装插件
   -> AgentManifest { files[], model_key, ui, gateway, probes }
-plugin_cli_provider_apply
+plugins_cli_provider_apply
   -> engage_agent(agent, gateway_origin):
        sandbox.call_connect({gateway:{url,v1,key}, model, base:{files}})
        -> parse_connect_result (files:{id:{set,delete,merge}} 或 Magpie 扁平 dotted map)
        -> JSON/JSONC/TOML/YAML/ENV 字段级 patch（保留未知字段与注释）
        -> 原值 + 文件是否存在记入 <root>/agent-cli/<id>/manifest.json，原文件备份到 backups/
+plugins_cli_preview_config
+  -> preview_agent_config：有已应用 provider 时复用同一 connect 输入并在内存套用 patch，
+     没有时原样返回当前文件内容；不写文件、不建目录、不写 manifest
+plugins_cli_official_accounts_status
+  -> 只按 officialAccounts.credentials 的声明路径做 exists() 检测，绝不读取文件内容
+plugins_cli_prompt_configs_list / create / update / delete / apply / disable / reorder
+plugins_cli_prompt_local_save
+  -> 目标文件 = library.instructions（必须同时 capabilities.prompt = true），
+     require_prompt_target_path -> expand_probe_path -> validate_writable_path
+  -> 预设存 cli_config 的 agent:<id> 动态 scope（kind = prompt）
+  -> DB 为空时把磁盘现有文件合成为 __local__ / default 记录
+  -> apply 全 scope 清 applied 后写文件；disable 清 applied 并写空；delete 只删 DB
   -> gateway /agent/<id>/v1/{models,chat/completions,...}
        -> load_agent_candidate_providers(cli_key = "agent:<id>")
           按 provider.api_format 映射协议（openai_chat / openai_responses / anthropic / gemini）
@@ -130,19 +142,48 @@ plugin_cli_provider_apply
        -> 复用现有协议转换与直连插件路由 /plugin/<provider>/v1
 ```
 
-- Provider 存储在 `cli_provider` 的动态 scope `TableScope::dynamic_cli("agent:<id>")`，配置预设同表 `cli_config`；零 schema 迁移。
-- 启用状态在 `plugin_entity` 的 `AgentCli` kind；缺失记录默认启用。
+- Provider 存储在 `cli_provider` 的动态 scope `TableScope::dynamic_cli("agent:<id>")`，提示词预设同表 `cli_config` 的 `TableScope::dynamic_cli_kind("agent:<id>", "prompt")`；零 schema 迁移。
+- 启用状态在 `plugin_entity` 的 `AgentCli` kind；缺失 `enabled` 字段默认启用。内置 agent 另有 `installed` 字段：缺失/无记录视为未安装（安装=启用，卸载=停用并隐藏顶部入口）。
 - 用量通过 `GatewayRequestLogSummary.app_type_override` 记为 manifest 的 `gateway.usageGroup`，未声明时回退 `agent:<id>`；不冒充任何原生 CLI。统计侧的 `GatewayUsageTool::Agent` 用 `app_type LIKE 'agent:%'` 匹配动态 id。
+- 官方账号卡片排序：`plugin_entity` 的 `AgentCli` 记录还保存 `official_account_index`（默认 0，负数归零），由 `plugins_agents_set_official_account_index` 单独写入；`plugins_agents_list` / 启用 / 安装返回的 `AgentCliInfo.officialAccountIndex` 携带该值，决定官方账号卡片在供应商列表中的位置。
+- 供应商备注：agent scope 的 `cli_provider` 记录新增可选 `notes` 字符串（record / DTO 为字符串；create/update 输入为 `Option<String>`，缺省/`None` 保留已存备注，显式空串清空，保存时 trim），旧记录缺失时为空串；仅供页面展示，不参与网关路由或模型目录。模型保存、获取模型、插件同步等局部 update 不带 notes 时不得清空用户备注。
+
+### 能力声明（`agent.capabilities`）
+
+页面能力由 manifest 显式声明，**未声明一律视为关闭**，旧插件行为不变。`name` / `description` 可写字符串或 `{ zh, en }`；对象形态额外下发 `nameI18n` / `descriptionI18n`，宿主兜底名取 `en`（为空回退 `zh`）。
+
+| 字段 | 默认值 | 含义 |
+|---|---|---|
+| `docsUrl` | `null` | 页头「官方文档」链接 |
+| `sessionTool` | `null` | 会话管理 provider id；去空白并小写，前端仅对共享会话管理器已知的 id 渲染 `SessionManagerPanel`。id 必须指向能解析该产品会话存储的共享工具：`antigravity` 工具只读 CLI 的 `~/.gemini/antigravity-cli`，而 App 会话在 `~/.gemini/antigravity`（`.pb` + `conversation_summaries.db`），因此内置 Antigravity App 刻意不声明，避免把 CLI 会话显示到 App 页面 |
+| `previewConfig` | `false` | 只读配置预览（`plugins_cli_preview_config`，零写入）；页头「预览配置」弹窗按文件分 Tab，是页面查看配置文件的唯一入口（页面不再有独立「配置文件」区块） |
+| `customizeConfig` | `false` | 自定义配置目录（未接入） |
+| `commonConfig` | `false` | 通用配置（已接入）：只编辑 primary JSON 配置文件中未被网关接管的字段；`managed_fields ∪ deleted_fields` 里的路径从视图中移除，保存时若提交的叶子等于/包含/位于受管路径之下则报错；含 `.` / `[` / `]` 或为空的 key 同样拒绝（dotted-path 助手会误拆，写回会破坏原文件） |
+| `prompt` | `false` | 全局提示词预设（已接入）；目标文件由 `library.instructions` 声明，两者缺一命令报错 |
+| `officialAccounts.mode` | `"none"` | `none` / `detect` / `managed`；未知值回退 `none`；`detect` 接入状态检测，`managed` 已接入（由宿主实现，内置 Antigravity 通过 `tool: "antigravity"` 复用原生账号存储）。页面把它渲染为供应商列表内的卡片（与供应商卡同列，参考 agy CLI）；`detect` 模式不提供登录/切换/删除，`google_login_conflict` 警告由该卡片的 hint 承担，页面不再重复显示顶部告警 |
+| `officialAccounts.tool` | `null` | `managed` 模式下指向宿主可复用的原生官方账号实现；去空白并小写，空串归一化为 `null`，目前仅支持 `antigravity` |
+| `officialAccounts.credentials` | `[]` | 官方账号凭据路径；仅 `detect` 模式使用，只做 `exists()` 检测，绝不读取内容 |
+| `officialAccounts.conflictWithGateway` | `true` | 官方账号与网关模式互斥 |
+| `providerList.batchTest` | `false` | 供应商「一键测试」 |
+| `providerList.dragSort` | `false` | 自定义排序下拖拽供应商 |
+| `providerList.detailPanel` | `false` | 供应商详情面板（未接入） |
+| `providerList.connectivityStatus` | `false` | 卡片连通性状态（未接入） |
+| `models.management` | `"provider"` | `provider` / `full`；未知值回退 `provider`。`full` 时供应商弹窗不再编辑模型列表，卡片模型区接管新增/编辑/复制/删除/设主模型/拖拽/批量删除（页面侧实现）；内置 Antigravity 已声明 `full` |
+
+未知枚举值按上表归一化；字段类型不合法时整份 `capabilities` 回退默认，不让插件加载失败。
 
 ### 安全与正确性约束
 
 - **JavaScript 禁止直接 FS/网络**：所有路径先 `expand_home` 限制在用户 home 内、拒绝 `..`；Rust 只写 manifest 声明过的文件。`rquickjs` 需保持内存/栈上限、deadline 中断和仅包内相对 import。
+- **预览与官方账号检测严格只读**：`plugins_cli_preview_config` 复用 `connect()` 输入但只改内存、不写文件/目录/manifest，网关未运行时使用已持久化的监听地址（而非硬编码默认端口）生成预览；`plugins_cli_official_accounts_status` 只对 `officialAccounts.credentials` 做 `exists()`，路径复用 probe 展开规则（允许 `%ProgramData%` 等系统路径、拒绝 `..`，home 内再拒绝 symlink 逃逸），绝不读取凭据内容。
+- **提示词只写 `library.instructions` 声明的唯一目标**：`agent_rt::prompt_target_path` 要求 `capabilities.prompt = true` 且 `library.instructions` 非空，路径先按 probe 规则展开再走 `validate_writable_path`（home 内、拒绝 `.ssh` 等敏感路径与 symlink 逃逸）；`require_prompt_target_path` 把未声明变成错误，命令层绝不回退到别的文件。预设 scope 必须带 `kind = "prompt"`，否则会读到同一 agent 的其它 `cli_config` 记录。
 - **恢复必须是字段级**：只回滚接管时写入的 key、恢复被删除的 key；用户后来改的其它字段与新增字段必须保留。新建的文件在恢复时删除；二次接管复用第一次备份并保留首轮的 `existed`/`created`、合并字段列表。目标文件被外部删除时从备份写回，`created` 视为已清理，不能让恢复永久失败。
 - **接管/恢复/删除必须维护 applied 状态**：删除或停用已应用 provider 前先 `restore_agent`，否则用户会留下指向已失效 provider 的配置。停止网关的 preflight 同时检查 `blocking_agent_takeovers`。
+- **默认模型变化必须重新 apply**：`plugins_cli_provider_apply` 会把 `default_model` 写进 CLI 配置；已应用 provider 的默认模型被编辑/删除而改变时，前端会再次调用 apply。后端 `plugins_cli_provider_update` 不自动重放，避免普通字段保存产生隐式写盘。
 - **路径显示与真实路径分开**：`AgentFileSpec.display_path` 用于前端展示 `~/...`，`path` 是展开后的绝对路径；不要把 display path 传给文件 API。
 - **`agent:<id>` 不得被小写化**：`agent_id_from_cli_key` 保留大小写，`normalize_cli_key` 只处理 17 个静态 CLI key；agent 分支必须在 normalize 之前识别。
-- **插件中心的 agent 目标**：`plugins_list_cli_targets` 追加启用 agent（mode `agent_cli`）；`plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 用 `plugin_provider_id` 幂等 upsert agent scope 的 provider，base_url 指向 `/plugin/<provider_id>/v1`。
-- **命令注册**：全部 `plugin_agents_*` / `plugin_cli_*` 命令仍然收口在 `plugins::invoke_handler`，不要加进 `lib.rs` 根 handler（Windows 1 MiB 栈）。
+- **插件中心的 agent 目标**：`plugins_list_cli_targets` 追加 agent（mode `agent_cli`）；内置 agent 还必须已安装（`plugin_entity` kind=`agent_cli` 的 `installed` 字段，缺失/无记录视为未安装）且启用，第三方 agent 包只看启用状态。安装状态与启用状态都存 `plugin_entity` kind=`agent_cli`：`plugins_agents_install` 安装=写入 `installed`/`enabled` 为 true；`plugins_agents_uninstall` 卸载=先恢复接管、清除 applied，再写 `installed`/`enabled` 为 false。市场 Agent 页只展示内置 agent。`plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 用 `plugin_provider_id` 幂等 upsert agent scope 的 provider，base_url 指向 `/plugin/<provider_id>/v1`。
+- **命令注册**：全部 `plugins_agents_*` / `plugins_cli_*` 命令仍然收口在 `plugins::invoke_handler`，不要加进 `lib.rs` 根 handler（Windows 1 MiB 栈）。
 - **前端路由只有一个 KeepAlive 实例**：`/coding/agent/:agentId` 的页面按 `location.pathname` 解析 id，不要依赖 `useParams`；切换 agent 时同一实例重新加载。动态 Tab 来自 `plugins_list_cli_targets`，监听 `config-changed` / `plugins-updated` 刷新。
 
 ### 最小验证

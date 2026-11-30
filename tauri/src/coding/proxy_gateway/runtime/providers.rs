@@ -3897,6 +3897,7 @@ base_url = "https://api.anthropic.com"
                 id: model.to_string(),
                 ..AgentModelDto::default()
             }],
+            notes: None,
         };
         let anthropic =
             store::create_agent_provider(&db, "demo", &input("Anthropic", "anthropic", "claude"))

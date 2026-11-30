@@ -6,8 +6,9 @@
 //! existing helper still enforces the scope through SQL.
 //!
 //! Enablement lives in `plugin_entity` under the `agent_cli` kind. A missing
-//! record means "enabled": installing a marketplace agent or shipping a new
-//! built-in one should not require a second opt-in click.
+//! `enabled` field means "enabled": installing a marketplace agent should not
+//! require a second opt-in click. Built-in agents additionally carry an
+//! `installed` flag that is false until the user installs them from the market.
 
 use std::collections::BTreeMap;
 
@@ -81,6 +82,8 @@ pub struct AgentProviderRecord {
     pub api_format: String,
     pub default_model: String,
     pub models: Vec<AgentModelRecord>,
+    /// Free-form user note; display only, never used for routing.
+    pub notes: String,
     pub is_applied: bool,
     pub is_disabled: bool,
     pub sort_index: i64,
@@ -113,6 +116,7 @@ pub struct AgentProviderDto {
     pub api_format: String,
     pub default_model: String,
     pub models: Vec<AgentModelDto>,
+    pub notes: String,
     pub is_applied: bool,
     pub is_disabled: bool,
     pub sort_index: i64,
@@ -140,6 +144,7 @@ impl From<&AgentProviderRecord> for AgentProviderDto {
                     supports_thinking: model.supports_thinking,
                 })
                 .collect(),
+            notes: record.notes.clone(),
             is_applied: record.is_applied,
             is_disabled: record.is_disabled,
             sort_index: record.sort_index,
@@ -158,27 +163,27 @@ pub struct AgentProviderInput {
     pub api_format: String,
     pub default_model: String,
     pub models: Vec<AgentModelDto>,
+    /// `None` keeps the stored note, so partial updates (model save, model
+    /// fetch, plugin sync) cannot wipe it. `Some("")` clears it explicitly.
+    pub notes: Option<String>,
 }
 
 fn default_api_format() -> String {
     DEFAULT_AGENT_API_FORMAT.to_string()
 }
 
+struct NormalizedAgentProvider {
+    name: String,
+    base_url: String,
+    api_key: String,
+    api_format: String,
+    default_model: String,
+    models: Vec<AgentModelRecord>,
+    notes: Option<String>,
+}
+
 impl AgentProviderInput {
-    #[allow(clippy::type_complexity)]
-    fn normalized(
-        &self,
-    ) -> Result<
-        (
-            String,
-            String,
-            String,
-            String,
-            String,
-            Vec<AgentModelRecord>,
-        ),
-        String,
-    > {
+    fn normalized(&self) -> Result<NormalizedAgentProvider, String> {
         let name = self.name.trim().to_string();
         if name.is_empty() {
             return Err("Provider name is required".to_string());
@@ -215,14 +220,15 @@ impl AgentProviderInput {
         } else {
             self.default_model.trim().to_string()
         };
-        Ok((
+        Ok(NormalizedAgentProvider {
             name,
             base_url,
-            self.api_key.trim().to_string(),
+            api_key: self.api_key.trim().to_string(),
             api_format,
             default_model,
             models,
-        ))
+            notes: self.notes.as_deref().map(str::trim).map(str::to_string),
+        })
     }
 }
 
@@ -274,6 +280,90 @@ pub fn set_agent_enabled(
     })
 }
 
+/// Whether a built-in agent is installed.
+///
+/// Marketplace agent packages have their own installed-plugin record and never
+/// consult this flag. A missing record or field means "not installed", so a
+/// new database starts with no built-in agent tab.
+pub fn is_builtin_agent_installed(db: &SqliteDbState, agent_id: &str) -> Result<bool, String> {
+    let value = db.with_conn(|conn| db_get(conn, agent_state_table(), agent_id))?;
+    Ok(value
+        .and_then(|record| record.get("installed").and_then(Value::as_bool))
+        .unwrap_or(false))
+}
+
+/// Persist a built-in agent's installed state only.
+///
+/// Install and uninstall are separate from the enable switch, like a normal
+/// plugin's install row: the commands call [`set_agent_enabled`] explicitly so
+/// a first install starts enabled and an uninstall resets both flags.
+pub fn set_builtin_agent_installed(
+    db: &SqliteDbState,
+    agent_id: &str,
+    installed: bool,
+) -> Result<(), String> {
+    db.with_conn(|conn| {
+        if db_get(conn, agent_state_table(), agent_id)?.is_some() {
+            db_patch_fields(
+                conn,
+                agent_state_table(),
+                agent_id,
+                &[("installed", json!(installed))],
+            )
+            .map(|_| ())
+        } else {
+            db_put(
+                conn,
+                agent_state_table(),
+                agent_id,
+                &json!({ "agent_id": agent_id, "installed": installed }),
+            )
+        }
+    })
+}
+
+/// Sort position of the official-account card inside the agent's provider
+/// list. Missing records, missing fields and negative values all mean `0`.
+pub fn official_account_index(db: &SqliteDbState, agent_id: &str) -> Result<i64, String> {
+    let value = db.with_conn(|conn| db_get(conn, agent_state_table(), agent_id))?;
+    let index = value
+        .and_then(|record| {
+            record
+                .get("official_account_index")
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(0);
+    Ok(index.max(0))
+}
+
+/// Persist only the official-account card position. Existing `enabled` /
+/// `installed` flags are preserved by patching the one field.
+pub fn set_agent_official_account_index(
+    db: &SqliteDbState,
+    agent_id: &str,
+    index: i64,
+) -> Result<(), String> {
+    let index = index.max(0);
+    db.with_conn(|conn| {
+        if db_get(conn, agent_state_table(), agent_id)?.is_some() {
+            db_patch_fields(
+                conn,
+                agent_state_table(),
+                agent_id,
+                &[("official_account_index", json!(index))],
+            )
+            .map(|_| ())
+        } else {
+            db_put(
+                conn,
+                agent_state_table(),
+                agent_id,
+                &json!({ "agent_id": agent_id, "official_account_index": index }),
+            )
+        }
+    })
+}
+
 // ---- Providers --------------------------------------------------------------
 
 pub fn list_agent_providers(
@@ -313,7 +403,7 @@ pub fn create_agent_provider(
     agent_id: &str,
     input: &AgentProviderInput,
 ) -> Result<AgentProviderRecord, String> {
-    let (name, base_url, api_key, api_format, default_model, models) = input.normalized()?;
+    let normalized = input.normalized()?;
     let sort_index = list_agent_providers(db, agent_id)?
         .iter()
         .map(|provider| provider.sort_index)
@@ -322,12 +412,13 @@ pub fn create_agent_provider(
         + 1;
     let record = AgentProviderRecord {
         id: String::new(),
-        name,
-        base_url,
-        api_key,
-        api_format,
-        default_model,
-        models,
+        name: normalized.name,
+        base_url: normalized.base_url,
+        api_key: normalized.api_key,
+        api_format: normalized.api_format,
+        default_model: normalized.default_model,
+        models: normalized.models,
+        notes: normalized.notes.unwrap_or_default(),
         is_applied: false,
         is_disabled: false,
         sort_index,
@@ -348,18 +439,21 @@ pub fn update_agent_provider(
     let Some(existing) = get_agent_provider(db, agent_id, provider_id)? else {
         return Err("Provider not found".to_string());
     };
-    let (name, base_url, mut api_key, api_format, default_model, models) = input.normalized()?;
-    if api_key.is_empty() {
-        api_key = existing.api_key;
+    let mut normalized = input.normalized()?;
+    if normalized.api_key.is_empty() {
+        normalized.api_key = existing.api_key;
     }
     let record = AgentProviderRecord {
         id: existing.id,
-        name,
-        base_url,
-        api_key,
-        api_format,
-        default_model,
-        models,
+        name: normalized.name,
+        base_url: normalized.base_url,
+        api_key: normalized.api_key,
+        api_format: normalized.api_format,
+        default_model: normalized.default_model,
+        models: normalized.models,
+        notes: normalized
+            .notes
+            .unwrap_or_else(|| existing.notes.clone()),
         is_applied: existing.is_applied,
         is_disabled: existing.is_disabled,
         sort_index: existing.sort_index,
@@ -521,6 +615,10 @@ pub fn upsert_plugin_provider(
             default_model
         },
         models,
+        notes: existing
+            .as_ref()
+            .map(|row| row.notes.clone())
+            .unwrap_or_default(),
         is_applied: existing.as_ref().is_some_and(|row| row.is_applied),
         is_disabled: existing.as_ref().is_some_and(|row| row.is_disabled),
         sort_index: existing
@@ -568,6 +666,7 @@ mod tests {
                 name: "M".to_string(),
                 ..AgentModelRecord::default()
             }],
+            notes: "team channel".to_string(),
             is_applied: true,
             is_disabled: false,
             sort_index: 2,
@@ -579,6 +678,7 @@ mod tests {
         assert_eq!(value["apiFormat"], "openai_chat");
         assert_eq!(value["defaultModel"], "m");
         assert_eq!(value["models"][0]["id"], "m");
+        assert_eq!(value["notes"], "team channel");
     }
 
     #[test]
@@ -594,6 +694,47 @@ mod tests {
         let record: AgentProviderRecord = serde_json::from_value(value).unwrap();
         assert!(record.plugin_provider_id.is_none());
         assert_eq!(record.api_format, DEFAULT_AGENT_API_FORMAT);
+        assert!(record.notes.is_empty());
+    }
+
+    #[test]
+    fn provider_notes_are_trimmed_on_create_and_returned_by_the_dto() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut input = provider_input("With notes", "openai_chat", "", &["m1"]);
+        input.notes = Some("  team channel  ".to_string());
+
+        let record = create_agent_provider(&db, "agent_notes", &input).unwrap();
+
+        assert_eq!(record.notes, "team channel");
+        assert_eq!(AgentProviderDto::from(&record).notes, "team channel");
+    }
+
+    #[test]
+    fn provider_notes_survive_an_update_that_omits_them() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut input = provider_input("With notes", "openai_chat", "", &["m1"]);
+        input.notes = Some("team channel".to_string());
+        let record = create_agent_provider(&db, "agent_notes", &input).unwrap();
+
+        let mut update = provider_input("With notes", "openai_chat", "", &["m1"]);
+        update.notes = None;
+        let updated = update_agent_provider(&db, "agent_notes", &record.id, &update).unwrap();
+
+        assert_eq!(updated.notes, "team channel");
+    }
+
+    #[test]
+    fn provider_notes_can_be_cleared_with_an_explicit_empty_string() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut input = provider_input("With notes", "openai_chat", "", &["m1"]);
+        input.notes = Some("team channel".to_string());
+        let record = create_agent_provider(&db, "agent_notes", &input).unwrap();
+
+        let mut update = provider_input("With notes", "openai_chat", "", &["m1"]);
+        update.notes = Some(String::new());
+        let updated = update_agent_provider(&db, "agent_notes", &record.id, &update).unwrap();
+
+        assert!(updated.notes.is_empty());
     }
 
     #[test]
@@ -624,6 +765,7 @@ mod tests {
                     ..AgentModelDto::default()
                 })
                 .collect(),
+            notes: None,
         }
     }
 
@@ -648,6 +790,73 @@ mod tests {
             failover.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
             vec!["m1", "m2"]
         );
+    }
+
+    #[test]
+    fn builtin_install_state_defaults_to_uninstalled() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        assert!(!is_builtin_agent_installed(&db, "antigravity_app").unwrap());
+    }
+
+    /// Install and uninstall write both flags; disabling only writes `enabled`.
+    /// This mirrors `plugins_agents_install` / `plugins_agents_uninstall` and
+    /// the existing enable switch.
+    #[test]
+    fn installing_enabling_and_uninstalling_track_two_independent_flags() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        set_builtin_agent_installed(&db, "antigravity_app", true).unwrap();
+        set_agent_enabled(&db, "antigravity_app", true).unwrap();
+        assert!(is_builtin_agent_installed(&db, "antigravity_app").unwrap());
+        assert!(is_agent_enabled(&db, "antigravity_app").unwrap());
+
+        // Disabling an installed agent must not uninstall it.
+        set_agent_enabled(&db, "antigravity_app", false).unwrap();
+        assert!(is_builtin_agent_installed(&db, "antigravity_app").unwrap());
+        assert!(!is_agent_enabled(&db, "antigravity_app").unwrap());
+
+        // Uninstalling resets both flags.
+        set_builtin_agent_installed(&db, "antigravity_app", false).unwrap();
+        set_agent_enabled(&db, "antigravity_app", false).unwrap();
+        assert!(!is_builtin_agent_installed(&db, "antigravity_app").unwrap());
+        assert!(!is_agent_enabled(&db, "antigravity_app").unwrap());
+    }
+
+    #[test]
+    fn official_account_index_defaults_to_zero() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        assert_eq!(official_account_index(&db, "antigravity_app").unwrap(), 0);
+    }
+
+    #[test]
+    fn setting_the_official_account_index_preserves_enabled_and_installed() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        set_builtin_agent_installed(&db, "antigravity_app", true).unwrap();
+        set_agent_enabled(&db, "antigravity_app", true).unwrap();
+
+        set_agent_official_account_index(&db, "antigravity_app", 3).unwrap();
+
+        assert_eq!(official_account_index(&db, "antigravity_app").unwrap(), 3);
+        assert!(is_builtin_agent_installed(&db, "antigravity_app").unwrap());
+        assert!(is_agent_enabled(&db, "antigravity_app").unwrap());
+    }
+
+    #[test]
+    fn negative_official_account_index_is_clamped_to_zero() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        set_agent_official_account_index(&db, "antigravity_app", -2).unwrap();
+        assert_eq!(official_account_index(&db, "antigravity_app").unwrap(), 0);
+    }
+
+    #[test]
+    fn setting_installed_does_not_touch_the_enable_switch() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        set_agent_enabled(&db, "antigravity_app", false).unwrap();
+
+        set_builtin_agent_installed(&db, "antigravity_app", true).unwrap();
+
+        assert!(is_builtin_agent_installed(&db, "antigravity_app").unwrap());
+        assert!(!is_agent_enabled(&db, "antigravity_app").unwrap());
     }
 
     #[test]

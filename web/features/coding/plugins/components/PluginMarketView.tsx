@@ -27,6 +27,7 @@ import {
   type PluginKind,
   type PluginSettings,
 } from '@/services';
+import { installPluginAgent } from '@/services/pluginAgentsApi';
 import {
   formatPluginError,
   getPluginKindCategory,
@@ -159,7 +160,11 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     setInstallingPackage(listing.package);
     setError(null);
     try {
-      await installPlugin(listing.package, listing.marketIds[0] ?? null);
+      if (listing.builtinAgentId) {
+        await installPluginAgent(listing.builtinAgentId);
+      } else {
+        await installPlugin(listing.package, listing.marketIds[0] ?? null);
+      }
       message.success(
         t('plugins.market.installSuccess', { name: listing.name || listing.package }),
       );
@@ -175,6 +180,9 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   };
 
   const marketNameFor = (listing: MarketPluginListing) => {
+    if (listing.builtinAgentId) {
+      return t('plugins.market.detail.builtinSource');
+    }
     const name = listing.marketIds
       .map((marketId) => markets.find((market) => market.id === marketId)?.name)
       .find(Boolean);

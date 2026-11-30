@@ -1,21 +1,33 @@
-export type SessionTool =
-  | 'codex'
-  | 'grok'
-  | 'kimi'
-  | 'claudecode'
-  | 'claudedesktop'
-  | 'geminicli'
-  | 'antigravity'
-  | 'zcode'
-  | 'openclaw'
-  | 'opencode'
-  | 'pi'
-  | 'oh_my_pi'
-  | 'omo_native'
-  | 'hermes'
-  | 'dsh'
-  | 'workbuddy'
-  | 'codebuddy';
+/**
+ * Every tool the session manager backend knows. Kept as a runtime array so a
+ * plugin manifest's `sessionTool` can be validated before it reaches the
+ * backend (an unknown id would otherwise fail inside the session list).
+ */
+export const SESSION_TOOLS = [
+  'codex',
+  'grok',
+  'kimi',
+  'claudecode',
+  'claudedesktop',
+  'geminicli',
+  'antigravity',
+  'zcode',
+  'openclaw',
+  'opencode',
+  'pi',
+  'oh_my_pi',
+  'omo_native',
+  'hermes',
+  'dsh',
+  'workbuddy',
+  'codebuddy',
+] as const;
+
+export type SessionTool = (typeof SESSION_TOOLS)[number];
+
+export function isSessionTool(value: unknown): value is SessionTool {
+  return typeof value === 'string' && (SESSION_TOOLS as readonly string[]).includes(value);
+}
 
 export type SessionSourceMode = 'all' | 'local' | 'wsl';
 export type SessionTimeRange = 'all' | 'today' | '7d' | '30d' | 'older_30d';

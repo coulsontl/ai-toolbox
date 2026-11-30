@@ -6,7 +6,7 @@
 //! `diagnose`). The Rust host reads and writes every file after validating
 //! the declared paths; the JavaScript never touches the filesystem or network.
 //!
-//! The built-in Antigravity App package is embedded in the binary and
+//! The built-in Antigravity package is embedded in the binary and
 //! materialised under `<app_data>/plugins/agents/builtin/` so users can read
 //! its source while still getting the official wiring without a download.
 
@@ -174,12 +174,168 @@ pub struct AgentLibrary {
     pub skills: Option<String>,
 }
 
+/// A manifest text field that may be localized (`name` / `description`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentLocalizedText {
+    Text(String),
+    Localized {
+        #[serde(default)]
+        zh: String,
+        #[serde(default)]
+        en: String,
+    },
+}
+
+/// Optional plugin-page capabilities. Every switch defaults to `false` so an
+/// existing manifest keeps the current, minimal page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentCapabilities {
+    pub docs_url: Option<String>,
+    /// Session-manager provider id this agent's sessions belong to. The id
+    /// must name a shared tool that parses this agent's own storage layout;
+    /// `None` keeps the session section hidden. (The built-in Antigravity App
+    /// declares none: App sessions are not the CLI store `antigravity` reads.)
+    pub session_tool: Option<String>,
+    pub preview_config: bool,
+    pub customize_config: bool,
+    pub common_config: bool,
+    pub prompt: bool,
+    pub official_accounts: AgentOfficialAccountsCapability,
+    pub provider_list: AgentProviderListCapability,
+    pub models: AgentModelCapability,
+}
+
+impl Default for AgentCapabilities {
+    fn default() -> Self {
+        Self {
+            docs_url: None,
+            session_tool: None,
+            preview_config: false,
+            customize_config: false,
+            common_config: false,
+            prompt: false,
+            official_accounts: AgentOfficialAccountsCapability::default(),
+            provider_list: AgentProviderListCapability::default(),
+            models: AgentModelCapability::default(),
+        }
+    }
+}
+
+impl AgentCapabilities {
+    fn normalized(mut self) -> Self {
+        self.docs_url = self
+            .docs_url
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty());
+        self.session_tool = self
+            .session_tool
+            .map(|tool| tool.trim().to_ascii_lowercase())
+            .filter(|tool| !tool.is_empty());
+        self.official_accounts.mode = match self
+            .official_accounts
+            .mode
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "detect" => "detect".to_string(),
+            "managed" => "managed".to_string(),
+            _ => "none".to_string(),
+        };
+        self.official_accounts.tool = self
+            .official_accounts
+            .tool
+            .map(|tool| tool.trim().to_ascii_lowercase())
+            .filter(|tool| !tool.is_empty());
+        self.models.management = match self.models.management.trim().to_ascii_lowercase().as_str() {
+            "full" => "full".to_string(),
+            _ => "provider".to_string(),
+        };
+        self
+    }
+}
+
+/// How the page may manage an agent's official (vendor) accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentOfficialAccountsCapability {
+    /// `none` | `detect` | `managed`.
+    pub mode: String,
+    /// Native official-account implementation the host reuses in `managed`
+    /// mode. Currently only `antigravity` is supported.
+    pub tool: Option<String>,
+    pub credentials: Vec<String>,
+    pub conflict_with_gateway: bool,
+}
+
+impl Default for AgentOfficialAccountsCapability {
+    fn default() -> Self {
+        Self {
+            mode: "none".to_string(),
+            tool: None,
+            credentials: Vec::new(),
+            conflict_with_gateway: true,
+        }
+    }
+}
+
+/// Existence-only status of one declared official-account credential file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCredentialStatus {
+    /// Manifest spelling (`~/.gemini/oauth_creds.json`).
+    pub path: String,
+    pub exists: bool,
+}
+
+/// Official account detection result. The host only checks existence; it never
+/// reads credential contents and never signs in or out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOfficialAccountsStatus {
+    /// `none` | `detect` | `managed`.
+    pub mode: String,
+    pub signed_in: bool,
+    pub credentials: Vec<AgentCredentialStatus>,
+    pub conflict_with_gateway: bool,
+}
+
+/// Provider-list affordances the shared list section can enable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentProviderListCapability {
+    pub batch_test: bool,
+    pub drag_sort: bool,
+    pub detail_panel: bool,
+    pub connectivity_status: bool,
+}
+
+/// How much model management the page offers (`provider` | `full`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentModelCapability {
+    pub management: String,
+}
+
+impl Default for AgentModelCapability {
+    fn default() -> Self {
+        Self {
+            management: "provider".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentManifest {
     pub id: String,
     pub name: String,
+    pub name_i18n: Option<AgentLocalizedText>,
     pub icon: String,
     pub description: String,
+    pub description_i18n: Option<AgentLocalizedText>,
+    pub capabilities: AgentCapabilities,
     pub version: String,
     pub notice: String,
     pub source: AgentSource,
@@ -221,8 +377,11 @@ impl AgentManifest {
 pub struct AgentCliInfo {
     pub id: String,
     pub name: String,
+    pub name_i18n: Option<AgentLocalizedText>,
     pub icon: String,
     pub description: String,
+    pub description_i18n: Option<AgentLocalizedText>,
+    pub capabilities: AgentCapabilities,
     pub version: String,
     pub notice: String,
     pub source: String,
@@ -233,6 +392,8 @@ pub struct AgentCliInfo {
     pub files: Vec<AgentFileInfo>,
     pub probes: Vec<AgentProbeInfo>,
     pub library: Option<AgentLibrary>,
+    /// Sort position of the official-account card inside the provider list.
+    pub official_account_index: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,8 +423,11 @@ impl AgentCliInfo {
         Self {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
+            name_i18n: manifest.name_i18n.clone(),
             icon: manifest.icon.clone(),
             description: manifest.description.clone(),
+            description_i18n: manifest.description_i18n.clone(),
+            capabilities: manifest.capabilities.clone(),
             version: manifest.version.clone(),
             notice: manifest.notice.clone(),
             source: manifest.source.kind().to_string(),
@@ -298,7 +462,13 @@ impl AgentCliInfo {
                 })
                 .collect(),
             library: manifest.library.clone(),
+            official_account_index: 0,
         }
+    }
+
+    pub fn with_official_account_index(mut self, index: i64) -> Self {
+        self.official_account_index = index.max(0);
+        self
     }
 }
 
@@ -411,6 +581,80 @@ fn expand_probe_path(raw: &str, home: &Path) -> Result<PathBuf, String> {
     };
     let normalized = normalize_without_parent(absolute, raw.trim())?;
     Ok(normalized)
+}
+
+/// Expand an official-account credential path with the same rules as probes.
+/// The caller may only check whether the file exists; contents are never read.
+fn expand_credential_path(raw: &str, home: &Path) -> Result<PathBuf, String> {
+    let path = expand_probe_path(raw, home)?;
+    // Paths inside the home directory must not resolve elsewhere through a
+    // symlink. System paths (for example `%ProgramData%`) are read-only probes
+    // and keep the probe rules, which already reject `..`.
+    if path.starts_with(home) {
+        ensure_no_symlink_escape(&path, home)?;
+    }
+    Ok(path)
+}
+
+/// Report whether any declared official-account credential exists. The
+/// official accounts `mode` gates detection: `none` always reports signed-out.
+pub fn official_accounts_status(
+    agent: &AgentManifest,
+) -> Result<AgentOfficialAccountsStatus, String> {
+    let capability = &agent.capabilities.official_accounts;
+    let mut credentials = Vec::with_capacity(capability.credentials.len());
+    for raw in &capability.credentials {
+        let path = expand_credential_path(raw, &agent.home)?;
+        credentials.push(AgentCredentialStatus {
+            path: raw.clone(),
+            exists: path.exists(),
+        });
+    }
+    let signed_in = capability.mode != "none"
+        && credentials.iter().any(|credential| credential.exists);
+    Ok(AgentOfficialAccountsStatus {
+        mode: capability.mode.clone(),
+        signed_in,
+        credentials,
+        conflict_with_gateway: capability.conflict_with_gateway,
+    })
+}
+
+/// Resolve the writable prompt file for an agent that declares prompt
+/// management.
+///
+/// Both switches are required: `capabilities.prompt` gates the page section and
+/// `library.instructions` names the one file the host may write. `Ok(None)`
+/// means the package did not opt in; command callers turn that into an error.
+pub fn prompt_target_path(agent: &AgentManifest) -> Result<Option<PathBuf>, String> {
+    if !agent.capabilities.prompt {
+        return Ok(None);
+    }
+    let Some(raw) = agent
+        .library
+        .as_ref()
+        .and_then(|library| library.instructions.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let path = expand_probe_path(raw, &agent.home)?;
+    validate_writable_path(&path, &agent.home)?;
+    Ok(Some(path))
+}
+
+/// [`prompt_target_path`] with the declaration treated as mandatory. Used by
+/// the prompt commands so an undeclared package fails loudly instead of
+/// silently reading or writing somewhere unexpected.
+pub fn require_prompt_target_path(agent: &AgentManifest) -> Result<PathBuf, String> {
+    prompt_target_path(agent)?.ok_or_else(|| {
+        format!(
+            "Agent CLI '{}' does not declare prompt management \
+             (capabilities.prompt and library.instructions are both required)",
+            agent.id
+        )
+    })
 }
 
 /// Expand `%VAR%`, `$VAR`, and `${VAR}` in a probe path. Unknown variables are
@@ -624,6 +868,42 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Read a manifest text field that may be a plain string or `{ zh, en }`.
+/// Only objects produce a localized value; a plain string keeps the legacy
+/// `name` / `description` behaviour.
+fn localized_text_field(value: &Value, key: &str) -> Option<AgentLocalizedText> {
+    let raw = value.get(key)?;
+    if !raw.is_object() {
+        return None;
+    }
+    match serde_json::from_value::<AgentLocalizedText>(raw.clone()).ok()? {
+        AgentLocalizedText::Text(text) => {
+            let text = text.trim().to_string();
+            (!text.is_empty()).then_some(AgentLocalizedText::Text(text))
+        }
+        AgentLocalizedText::Localized { zh, en } => {
+            let zh = zh.trim().to_string();
+            let en = en.trim().to_string();
+            (!zh.is_empty() || !en.is_empty()).then_some(AgentLocalizedText::Localized { zh, en })
+        }
+    }
+}
+
+/// Host-side fallback text for a localized value: English, then Chinese.
+fn localized_text_display(value: &AgentLocalizedText) -> String {
+    match value {
+        AgentLocalizedText::Text(text) => text.trim().to_string(),
+        AgentLocalizedText::Localized { zh, en } => {
+            let en = en.trim();
+            if en.is_empty() {
+                zh.trim().to_string()
+            } else {
+                en.to_string()
+            }
+        }
+    }
+}
+
 /// Build a manifest from the exported `agent` object.
 pub fn manifest_from_agent_value(
     root: &Path,
@@ -639,7 +919,19 @@ pub fn manifest_from_agent_value(
             "agent.id '{id}' must match ^[a-z0-9][a-z0-9_-]{{0,39}}$"
         ));
     }
-    let name = string_field(agent, "name").unwrap_or_else(|| id.clone());
+    let name_i18n = localized_text_field(agent, "name");
+    let name = name_i18n
+        .as_ref()
+        .map(localized_text_display)
+        .filter(|name| !name.is_empty())
+        .or_else(|| string_field(agent, "name"))
+        .unwrap_or_else(|| id.clone());
+    let description_i18n = localized_text_field(agent, "description");
+    let description = description_i18n
+        .as_ref()
+        .map(localized_text_display)
+        .or_else(|| string_field(agent, "description"))
+        .unwrap_or_default();
     let mut files = Vec::new();
     if let Some(entries) = agent.get("files").and_then(Value::as_array) {
         for (index, entry) in entries.iter().enumerate() {
@@ -697,6 +989,11 @@ pub fn manifest_from_agent_value(
         .get("library")
         .cloned()
         .and_then(|value| serde_json::from_value::<AgentLibrary>(value).ok());
+    let capabilities = serde_json::from_value::<AgentCapabilities>(
+        agent.get("capabilities").cloned().unwrap_or(Value::Null),
+    )
+    .unwrap_or_default()
+    .normalized();
 
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let entry = entry
@@ -709,8 +1006,11 @@ pub fn manifest_from_agent_value(
     Ok(AgentManifest {
         id,
         name,
+        name_i18n,
         icon: string_field(agent, "icon").unwrap_or_default(),
-        description: string_field(agent, "description").unwrap_or_default(),
+        description,
+        description_i18n,
+        capabilities,
         version,
         notice: string_field(agent, "notice").unwrap_or_default(),
         source,
@@ -1020,6 +1320,354 @@ mod tests {
     }
 
     #[test]
+    fn undeclared_capabilities_are_conservative() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({ "id": "plain_agent", "name": "Plain", "config": "~/.plain.json" }),
+            &home,
+        )
+        .unwrap();
+
+        let capabilities = &manifest.capabilities;
+        assert_eq!(capabilities.docs_url, None);
+        assert_eq!(capabilities.session_tool, None);
+        assert!(!capabilities.preview_config);
+        assert!(!capabilities.customize_config);
+        assert!(!capabilities.common_config);
+        assert!(!capabilities.prompt);
+        assert_eq!(capabilities.official_accounts.mode, "none");
+        assert!(capabilities.official_accounts.tool.is_none());
+        assert!(capabilities.official_accounts.credentials.is_empty());
+        assert!(capabilities.official_accounts.conflict_with_gateway);
+        assert!(!capabilities.provider_list.batch_test);
+        assert!(!capabilities.provider_list.drag_sort);
+        assert!(!capabilities.provider_list.detail_panel);
+        assert!(!capabilities.provider_list.connectivity_status);
+        assert_eq!(capabilities.models.management, "provider");
+        assert!(manifest.name_i18n.is_none());
+        assert!(manifest.description_i18n.is_none());
+    }
+
+    #[test]
+    fn explicit_capabilities_are_parsed_and_normalized() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "capable_agent",
+                "config": "~/.capable.json",
+                "capabilities": {
+                    "docsUrl": " https://example.com/docs ",
+                    "sessionTool": " Antigravity ",
+                    "previewConfig": true,
+                    "customizeConfig": true,
+                    "commonConfig": true,
+                    "prompt": true,
+                    "officialAccounts": {
+                        "mode": "managed",
+                        "tool": " Antigravity ",
+                        "credentials": ["oauth"],
+                        "conflictWithGateway": false
+                    },
+                    "providerList": {
+                        "batchTest": true,
+                        "dragSort": true,
+                        "detailPanel": true,
+                        "connectivityStatus": true
+                    },
+                    "models": { "management": "full" }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        let capabilities = &manifest.capabilities;
+        assert_eq!(
+            capabilities.docs_url.as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert_eq!(capabilities.session_tool.as_deref(), Some("antigravity"));
+        assert!(capabilities.preview_config);
+        assert!(capabilities.customize_config);
+        assert!(capabilities.common_config);
+        assert!(capabilities.prompt);
+        assert_eq!(capabilities.official_accounts.mode, "managed");
+        assert_eq!(
+            capabilities.official_accounts.tool.as_deref(),
+            Some("antigravity")
+        );
+        assert_eq!(capabilities.official_accounts.credentials, vec!["oauth"]);
+        assert!(!capabilities.official_accounts.conflict_with_gateway);
+        assert!(capabilities.provider_list.batch_test);
+        assert!(capabilities.provider_list.drag_sort);
+        assert!(capabilities.provider_list.detail_panel);
+        assert!(capabilities.provider_list.connectivity_status);
+        assert_eq!(capabilities.models.management, "full");
+    }
+
+    #[test]
+    fn official_accounts_detect_declared_credentials_by_existence() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "account_agent",
+                "config": "~/.account/config.json",
+                "capabilities": {
+                    "officialAccounts": {
+                        "mode": "detect",
+                        "credentials": [
+                            "~/.account/creds.json",
+                            "~/.account/missing.json"
+                        ],
+                        "conflictWithGateway": true
+                    }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".account")).unwrap();
+        std::fs::write(home.join(".account/creds.json"), "not examined").unwrap();
+
+        let status = official_accounts_status(&manifest).unwrap();
+
+        assert_eq!(status.mode, "detect");
+        assert!(status.signed_in);
+        assert!(status.conflict_with_gateway);
+        assert_eq!(status.credentials[0].path, "~/.account/creds.json");
+        assert!(status.credentials[0].exists);
+        assert_eq!(status.credentials[1].path, "~/.account/missing.json");
+        assert!(!status.credentials[1].exists);
+    }
+
+    #[test]
+    fn official_accounts_are_signed_out_when_no_credential_exists_or_mode_is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let detect_manifest = parse(
+            json!({
+                "id": "account_agent",
+                "config": "~/.account/config.json",
+                "capabilities": {
+                    "officialAccounts": {
+                        "mode": "detect",
+                        "credentials": ["~/.account/creds.json"]
+                    }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(!official_accounts_status(&detect_manifest).unwrap().signed_in);
+
+        std::fs::create_dir_all(home.join(".account")).unwrap();
+        std::fs::write(home.join(".account/creds.json"), "x").unwrap();
+        let none_manifest = parse(
+            json!({
+                "id": "detect_off_agent",
+                "config": "~/.account/config.json",
+                "capabilities": {
+                    "officialAccounts": {
+                        "mode": "none",
+                        "credentials": ["~/.account/creds.json"]
+                    }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        let status = official_accounts_status(&none_manifest).unwrap();
+        assert_eq!(status.mode, "none");
+        assert!(!status.signed_in);
+        assert!(status.credentials[0].exists);
+    }
+
+    #[test]
+    fn credential_paths_reject_parent_directory_escape() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "escaping_agent",
+                "config": "~/.account/config.json",
+                "capabilities": {
+                    "officialAccounts": {
+                        "mode": "detect",
+                        "credentials": ["~/.account/../outside.json"]
+                    }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(official_accounts_status(&manifest).is_err());
+    }
+
+    #[test]
+    fn prompt_target_requires_both_the_capability_and_the_instructions_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+
+        let off = parse(
+            json!({
+                "id": "prompt_off",
+                "config": "~/.prompt.json",
+                "library": { "instructions": "~/.rules/RULES.md" }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(prompt_target_path(&off).unwrap().is_none());
+        assert!(require_prompt_target_path(&off).is_err());
+
+        let missing_target = parse(
+            json!({
+                "id": "prompt_no_target",
+                "config": "~/.prompt.json",
+                "capabilities": { "prompt": true }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(prompt_target_path(&missing_target).unwrap().is_none());
+        assert!(require_prompt_target_path(&missing_target).is_err());
+
+        let declared = parse(
+            json!({
+                "id": "prompt_declared",
+                "config": "~/.prompt.json",
+                "capabilities": { "prompt": true },
+                "library": { "instructions": "~/.rules/RULES.md" }
+            }),
+            &home,
+        )
+        .unwrap();
+        let target = prompt_target_path(&declared).unwrap().unwrap();
+        assert_eq!(target, home.join(".rules").join("RULES.md"));
+        assert_eq!(require_prompt_target_path(&declared).unwrap(), target);
+    }
+
+    #[test]
+    fn prompt_target_rejects_paths_outside_home_and_protected_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let outside = parse(
+            json!({
+                "id": "prompt_outside",
+                "config": "~/.prompt.json",
+                "capabilities": { "prompt": true },
+                "library": { "instructions": "/etc/passwd" }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(prompt_target_path(&outside).is_err());
+
+        let protected = parse(
+            json!({
+                "id": "prompt_protected",
+                "config": "~/.prompt.json",
+                "capabilities": { "prompt": true },
+                "library": { "instructions": "~/.ssh/config" }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(prompt_target_path(&protected).is_err());
+    }
+
+    #[test]
+    fn unknown_capability_values_fall_back_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let unknown = parse(
+            json!({
+                "id": "odd_agent",
+                "config": "~/.odd.json",
+                "capabilities": {
+                    "officialAccounts": { "mode": "automatic" },
+                    "models": { "management": "everything" }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(unknown.capabilities.official_accounts.mode, "none");
+        assert_eq!(unknown.capabilities.models.management, "provider");
+
+        // A malformed field drops the whole capability object back to defaults
+        // rather than failing the plugin.
+        let malformed = parse(
+            json!({
+                "id": "malformed_agent",
+                "config": "~/.malformed.json",
+                "capabilities": { "providerList": { "batchTest": "yes" } }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(malformed.capabilities.official_accounts.mode, "none");
+        assert_eq!(malformed.capabilities.models.management, "provider");
+        assert!(!malformed.capabilities.provider_list.batch_test);
+
+        let normalized = parse(
+            json!({
+                "id": "normalized_agent",
+                "config": "~/.normalized.json",
+                "capabilities": {
+                    "officialAccounts": { "mode": "DETECT" },
+                    "models": { "management": "FULL" }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(normalized.capabilities.official_accounts.mode, "detect");
+        assert_eq!(normalized.capabilities.models.management, "full");
+    }
+
+    #[test]
+    fn localized_name_and_description_fall_back_to_english() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "localized_agent",
+                "config": "~/.localized.json",
+                "name": { "zh": "本地化名称", "en": "Localized Name" },
+                "description": { "zh": "中文描述", "en": "English description" }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        assert_eq!(manifest.name, "Localized Name");
+        assert_eq!(manifest.description, "English description");
+        assert!(matches!(
+            manifest.name_i18n,
+            Some(AgentLocalizedText::Localized { .. })
+        ));
+        assert!(matches!(
+            manifest.description_i18n,
+            Some(AgentLocalizedText::Localized { .. })
+        ));
+
+        let chinese_only = parse(
+            json!({
+                "id": "chinese_agent",
+                "config": "~/.chinese.json",
+                "name": { "zh": "只有中文" }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(chinese_only.name, "只有中文");
+    }
+
+    #[test]
     fn invalid_ids_and_empty_paths_are_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
@@ -1048,6 +1696,47 @@ mod tests {
             .iter()
             .find(|agent| agent.id == "antigravity_app")
             .expect("builtin agent");
+        assert_eq!(agent.name, "Antigravity");
+        assert!(matches!(
+            agent.name_i18n,
+            Some(AgentLocalizedText::Localized { .. })
+        ));
+        assert!(matches!(
+            agent.description_i18n,
+            Some(AgentLocalizedText::Localized { .. })
+        ));
+        assert_eq!(
+            agent.capabilities.docs_url.as_deref(),
+            Some("https://antigravity.google/docs/overview/")
+        );
+        // The App's session store differs from the CLI store the shared
+        // `antigravity` session tool parses, so no sessionTool is declared.
+        assert!(agent.capabilities.session_tool.is_none());
+        assert!(agent.capabilities.provider_list.batch_test);
+        assert!(agent.capabilities.provider_list.drag_sort);
+        assert!(agent.capabilities.preview_config);
+        assert!(agent.capabilities.common_config);
+        assert!(agent.capabilities.prompt);
+        assert_eq!(
+            agent
+                .library
+                .as_ref()
+                .and_then(|library| library.instructions.as_deref()),
+            Some("~/.gemini/config/GEMINI.md")
+        );
+        assert_eq!(
+            prompt_target_path(agent).unwrap(),
+            Some(home.join(".gemini").join("config").join("GEMINI.md"))
+        );
+        assert_eq!(agent.capabilities.official_accounts.mode, "managed");
+        assert_eq!(
+            agent.capabilities.official_accounts.tool.as_deref(),
+            Some("antigravity")
+        );
+        assert!(agent.capabilities.official_accounts.credentials.is_empty());
+        assert!(agent.capabilities.official_accounts.conflict_with_gateway);
+        assert_eq!(agent.capabilities.models.management, "full");
+        assert_eq!(agent.icon, "antigravity");
         assert_eq!(agent.files.len(), 2);
         assert_eq!(agent.ui.card_style, "codex");
         assert!(agent.ui.supports_model_fetch);
@@ -1079,7 +1768,7 @@ mod tests {
                 "models": [],
                 "config": null,
                 "base": { "files": {} },
-                "agent": { "id": "antigravity_app", "name": "Antigravity App" }
+                "agent": { "id": "antigravity_app", "name": "Antigravity" }
             }),
         )
         .expect("builtin connect runs")

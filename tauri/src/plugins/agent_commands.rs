@@ -54,7 +54,10 @@ fn gateway_paths(manager: &PluginManagerState) -> ProxyGatewayPaths {
     ProxyGatewayPaths::new(manager.paths().app_data_dir().to_path_buf())
 }
 
-fn find_agent(manager: &PluginManagerState, agent_id: &str) -> Result<AgentManifest, String> {
+pub(crate) fn find_agent(
+    manager: &PluginManagerState,
+    agent_id: &str,
+) -> Result<AgentManifest, String> {
     let (agents, errors) = discover(manager)?;
     agents
         .into_iter()
@@ -79,27 +82,30 @@ fn gateway_origin(gateway_state: &ProxyGatewayState) -> Result<(bool, Option<Str
 }
 
 #[tauri::command]
-pub fn plugin_agents_list(
+pub fn plugins_agents_list(
     manager: tauri::State<'_, PluginManagerState>,
 ) -> Result<AgentCliListDto, String> {
     let (agents, errors) = discover(&manager)?;
     let enabled = store::load_agent_enabled_map(manager.db())?;
+    let mut infos = Vec::with_capacity(agents.len());
+    for agent in &agents {
+        let info = AgentCliInfo::from_manifest(
+            agent,
+            enabled.get(&agent.id).copied().unwrap_or(true),
+        );
+        infos.push(info.with_official_account_index(store::official_account_index(
+            manager.db(),
+            &agent.id,
+        )?));
+    }
     Ok(AgentCliListDto {
-        agents: agents
-            .iter()
-            .map(|agent| {
-                AgentCliInfo::from_manifest(
-                    agent,
-                    enabled.get(&agent.id).copied().unwrap_or(true),
-                )
-            })
-            .collect(),
+        agents: infos,
         errors,
     })
 }
 
 #[tauri::command]
-pub fn plugin_agents_set_enabled(
+pub fn plugins_agents_set_enabled(
     app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
@@ -113,11 +119,70 @@ pub fn plugin_agents_set_enabled(
     }
     store::set_agent_enabled(manager.db(), &agent.id, enabled)?;
     let _ = app.emit("config-changed", "window");
-    Ok(AgentCliInfo::from_manifest(&agent, enabled))
+    let index = store::official_account_index(manager.db(), &agent.id)?;
+    Ok(AgentCliInfo::from_manifest(&agent, enabled).with_official_account_index(index))
+}
+
+/// Install a built-in agent from the plugin market. Installing also enables
+/// it, so the top-level tab and the installed list appear immediately.
+#[tauri::command]
+pub fn plugins_agents_install(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<AgentCliInfo, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    if agent.source != agent_rt::AgentSource::Builtin {
+        return Err(
+            "Only built-in agents can be installed this way; install the plugin package instead"
+                .to_string(),
+        );
+    }
+    store::set_builtin_agent_installed(manager.db(), &agent.id, true)?;
+    store::set_agent_enabled(manager.db(), &agent.id, true)?;
+    let _ = app.emit("config-changed", "window");
+    let index = store::official_account_index(manager.db(), &agent.id)?;
+    Ok(AgentCliInfo::from_manifest(&agent, true).with_official_account_index(index))
+}
+
+/// Uninstall a built-in agent. It returns to the market's uninstalled state,
+/// its tab disappears, but its providers, accounts and configuration stay on
+/// disk so reinstalling resumes where the user left off.
+#[tauri::command]
+pub fn plugins_agents_uninstall(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<(), String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    if agent.source != agent_rt::AgentSource::Builtin {
+        return Err(
+            "Only built-in agents can be uninstalled this way; uninstall the plugin package instead"
+                .to_string(),
+        );
+    }
+    // Never leave an orphaned takeover behind a hidden tab.
+    let _ = agent_proxy::restore_agent(&gateway_paths(&manager), &agent);
+    store::set_applied_agent_provider(manager.db(), &agent.id, None)?;
+    store::set_builtin_agent_installed(manager.db(), &agent.id, false)?;
+    store::set_agent_enabled(manager.db(), &agent.id, false)?;
+    let _ = app.emit("config-changed", "window");
+    Ok(())
+}
+
+/// Persist where the official-account card sits inside the provider list.
+#[tauri::command]
+pub fn plugins_agents_set_official_account_index(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    index: i64,
+) -> Result<(), String> {
+    find_agent(&manager, &agent_id)?;
+    store::set_agent_official_account_index(manager.db(), &agent_id, index)
 }
 
 #[tauri::command]
-pub fn plugin_cli_providers_list(
+pub fn plugins_cli_providers_list(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentProviderDto>, String> {
@@ -129,7 +194,7 @@ pub fn plugin_cli_providers_list(
 }
 
 #[tauri::command]
-pub fn plugin_cli_provider_create(
+pub fn plugins_cli_provider_create(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     input: AgentProviderInput,
@@ -140,7 +205,7 @@ pub fn plugin_cli_provider_create(
 }
 
 #[tauri::command]
-pub fn plugin_cli_provider_update(
+pub fn plugins_cli_provider_update(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     provider_id: String,
@@ -152,7 +217,7 @@ pub fn plugin_cli_provider_update(
 }
 
 #[tauri::command]
-pub fn plugin_cli_provider_delete(
+pub fn plugins_cli_provider_delete(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     provider_id: String,
@@ -175,7 +240,7 @@ pub fn plugin_cli_provider_delete(
 }
 
 #[tauri::command]
-pub fn plugin_cli_provider_set_disabled(
+pub fn plugins_cli_provider_set_disabled(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     provider_id: String,
@@ -194,7 +259,7 @@ pub fn plugin_cli_provider_set_disabled(
 }
 
 #[tauri::command]
-pub fn plugin_cli_providers_reorder(
+pub fn plugins_cli_providers_reorder(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     ordered_ids: Vec<String>,
@@ -204,7 +269,7 @@ pub fn plugin_cli_providers_reorder(
 }
 
 #[tauri::command]
-pub fn plugin_cli_provider_apply(
+pub fn plugins_cli_provider_apply(
     manager: tauri::State<'_, PluginManagerState>,
     gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
@@ -235,8 +300,94 @@ pub fn plugin_cli_provider_apply(
     Ok(status)
 }
 
+/// The preview must work while the gateway is stopped. Fall back to the
+/// persisted listen address instead of a hard-coded default, so a custom port
+/// is reflected in the preview.
+fn preview_gateway_origin(
+    manager: &PluginManagerState,
+    gateway_state: &ProxyGatewayState,
+) -> Result<String, String> {
+    let (_, origin) = gateway_origin(gateway_state)?;
+    if let Some(origin) = origin {
+        return Ok(origin);
+    }
+    let settings =
+        crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state(manager.db())?;
+    Ok(
+        crate::coding::proxy_gateway::listen::format_listen_base_url(
+            &settings.listen_host,
+            settings.listen_port,
+        ),
+    )
+}
+
 #[tauri::command]
-pub fn plugin_cli_restore_direct(
+pub fn plugins_cli_preview_config(
+    manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    agent_id: String,
+) -> Result<Vec<agent_proxy::AgentConfigPreview>, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    let applied_input = match store::applied_agent_provider(manager.db(), &agent_id)? {
+        Some(provider) => {
+            let model = if provider.default_model.trim().is_empty() {
+                provider
+                    .models
+                    .first()
+                    .map(|model| model.id.clone())
+                    .unwrap_or_default()
+            } else {
+                provider.default_model.clone()
+            };
+            let origin = preview_gateway_origin(&manager, &gateway_state)?;
+            Some((origin, model))
+        }
+        None => None,
+    };
+    agent_proxy::preview_agent_config(
+        &agent,
+        applied_input
+            .as_ref()
+            .map(|(origin, model)| (origin.as_str(), model.as_str())),
+    )
+}
+
+#[tauri::command]
+pub fn plugins_cli_official_accounts_status(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<agent_rt::AgentOfficialAccountsStatus, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    agent_rt::official_accounts_status(&agent)
+}
+
+#[tauri::command]
+pub fn plugins_cli_common_config_get(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<agent_proxy::AgentCommonConfig, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    if !agent.capabilities.common_config {
+        return Err("This agent does not support common config editing".to_string());
+    }
+    agent_proxy::read_common_config(&gateway_paths(&manager), &agent)
+}
+
+#[tauri::command]
+pub fn plugins_cli_common_config_save(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    value: Value,
+) -> Result<(), String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    if !agent.capabilities.common_config {
+        return Err("This agent does not support common config editing".to_string());
+    }
+    agent_proxy::save_common_config(&gateway_paths(&manager), &agent, &value)
+}
+
+#[tauri::command]
+pub fn plugins_cli_restore_direct(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
@@ -247,7 +398,7 @@ pub fn plugin_cli_restore_direct(
 }
 
 #[tauri::command]
-pub fn plugin_cli_takeover_status(
+pub fn plugins_cli_takeover_status(
     manager: tauri::State<'_, PluginManagerState>,
     gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
@@ -263,7 +414,7 @@ pub fn plugin_cli_takeover_status(
 }
 
 #[tauri::command]
-pub fn plugin_cli_diagnose(
+pub fn plugins_cli_diagnose(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<Value>, String> {
@@ -272,7 +423,7 @@ pub fn plugin_cli_diagnose(
 }
 
 #[tauri::command]
-pub fn plugin_cli_list_models(
+pub fn plugins_cli_list_models(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentModelDto>, String> {
@@ -297,7 +448,7 @@ impl From<&AgentModelRecord> for AgentModelDto {
 }
 
 #[tauri::command]
-pub async fn plugin_cli_fetch_models(
+pub async fn plugins_cli_fetch_models(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     provider_id: String,
@@ -380,7 +531,7 @@ pub async fn plugin_cli_fetch_models(
 }
 
 #[tauri::command]
-pub async fn plugin_cli_test_connectivity(
+pub async fn plugins_cli_test_connectivity(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     input: AgentProviderConnectivityInput,
