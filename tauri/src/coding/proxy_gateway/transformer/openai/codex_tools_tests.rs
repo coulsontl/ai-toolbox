@@ -608,6 +608,76 @@ fn ir_tools_preserve_wrapper_schemas() {
 }
 
 #[test]
+fn custom_tool_outputs_keep_their_original_shape() {
+    let declarations = json!({
+        "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]
+    });
+    let context = build_codex_tool_context_from_request(&declarations).unwrap();
+    let body = json!({
+        "input": [
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_blocks",
+                "output": [
+                    {"type": "input_text", "text": "patched"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_text",
+                "output": "plain text"
+            }
+        ]
+    });
+
+    let rewritten = rewrite_responses_request_for_chat_context(body, &context);
+    let input = rewritten["input"].as_array().unwrap();
+    assert_eq!(input[0]["type"], "function_call_output");
+    assert_eq!(input[0]["call_id"], "call_blocks");
+    assert_eq!(
+        input[0]["output"],
+        json!([
+            {"type": "input_text", "text": "patched"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+        ])
+    );
+    // The whole item must not be serialized into `output`.
+    assert_eq!(input[0].as_object().unwrap().len(), 3);
+    assert_eq!(input[1]["type"], "function_call_output");
+    assert_eq!(input[1]["call_id"], "call_text");
+    assert_eq!(input[1]["output"], "plain text");
+}
+
+#[test]
+fn malformed_tool_search_arguments_never_become_a_query() {
+    assert_eq!(parse_tool_arguments_object(r#"{"query":"rust""#), json!({}));
+    assert_eq!(parse_tool_arguments_object(r#""rust""#), json!({}));
+    assert_eq!(parse_tool_arguments_object("null"), json!({}));
+    assert_eq!(parse_tool_arguments_object("  "), json!({}));
+    assert_eq!(
+        parse_tool_arguments_object(r#"{"query":"rust","limit":5}"#),
+        json!({"query": "rust", "limit": 5})
+    );
+
+    let context = build_codex_tool_context_from_request(&json!({
+        "tools": [{"type": "tool_search"}]
+    }))
+    .unwrap();
+    let truncated = response_tool_done_item_from_chat_name(
+        "item_1",
+        "incomplete",
+        "call_1",
+        "tool_search",
+        r#"{"query":"rust""#,
+        Some(&context),
+    );
+    assert_eq!(truncated["type"], "tool_search_call");
+    assert_eq!(truncated["arguments"], json!({}));
+    assert!(truncated.get("query").is_none());
+}
+
+#[test]
 fn carrier_tool_search_declarations_are_validated() {
     let server_loaded = json!({
         "input": [{

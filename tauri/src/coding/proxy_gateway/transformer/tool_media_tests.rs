@@ -275,14 +275,12 @@ fn anthropic_direct_mcp_tool_image_is_preserved_for_conversion() {
         .unwrap()["output"]
         .as_array()
         .unwrap();
-    assert_eq!(output[0]["type"], "input_text");
-    assert!(!output[0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("DIRECT_MCP_IMAGE"));
-    assert_eq!(output[1]["type"], "input_image");
+    // Native tool-result images keep their original position; no marker text
+    // is synthesized in front of them.
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "input_image");
     assert_eq!(
-        output[1]["image_url"],
+        output[0]["image_url"],
         "data:image/webp;base64,DIRECT_MCP_IMAGE"
     );
 }
@@ -638,4 +636,78 @@ fn no_media_anthropic_tool_result_keeps_exact_chat_text_and_no_synthetic_turn() 
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["role"], "tool");
     assert_eq!(messages[0]["content"], original);
+}
+
+#[test]
+fn custom_and_function_tool_outputs_share_ordered_media_blocks() {
+    let output = json!([
+        {"type": "input_text", "text": "before"},
+        {"type": "input_image", "image_url": "data:image/png;base64,ORDERED"},
+        {"type": "input_text", "text": "after"}
+    ]);
+    let converted = converted_request(
+        AiProtocol::OpenAiResponses,
+        AiProtocol::AnthropicMessages,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "custom", "name": "apply_patch", "description": "patch"},
+                {"type": "function", "name": "inspect", "parameters": {"type": "object"}}
+            ],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "go"}]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_custom",
+                    "name": "apply_patch",
+                    "input": "raw"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_custom",
+                    "output": output.clone()
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_fn",
+                    "name": "inspect",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_fn",
+                    "output": output
+                }
+            ]
+        }),
+    );
+
+    let tool_results = converted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_results.len(), 2);
+    for result in tool_results {
+        let blocks = result["content"].as_array().unwrap();
+        assert_eq!(
+            blocks.len(),
+            3,
+            "custom/function media must match: {result}"
+        );
+        assert_eq!(blocks[0], json!({"type": "text", "text": "before"}));
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(
+            blocks[1]["source"],
+            json!({"type": "base64", "media_type": "image/png", "data": "ORDERED"})
+        );
+        assert_eq!(blocks[2], json!({"type": "text", "text": "after"}));
+    }
 }

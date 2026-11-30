@@ -8,7 +8,8 @@ use crate::coding::proxy_gateway::transformer::shared::signature::{
     responses_encrypted_content_from_signature, signature_from_responses_encrypted_content,
 };
 use crate::coding::proxy_gateway::transformer::shared::tool_media::{
-    plan_tool_result_images, ToolImageScope, ToolResultMediaPlan, TOOL_RESULT_MEDIA_ATTACHED_MARKER,
+    is_tool_result_error_marker, plan_tool_result_blocks, ToolImageScope, ToolResultBlock,
+    TOOL_RESULT_ERROR_MARKER,
 };
 use crate::coding::proxy_gateway::transformer::shared::{
     flatten_namespace_tool_name, normalize_function_parameters_owned, tool_choice_from_openai,
@@ -580,23 +581,24 @@ fn responses_item_to_message(item: &Value) -> Option<Message> {
             tool_calls: vec![responses_call_to_tool_call(item, 0)],
             ..Default::default()
         }),
-        Some("function_call_output") | Some("custom_tool_call_output") => Some(Message {
-            role: "tool".to_string(),
-            name: item
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .map(ToString::to_string),
-            tool_call_id: item
-                .get("call_id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            content: item
-                .get("output")
-                .map(responses_value_to_message_content)
-                .unwrap_or_default(),
-            ..Default::default()
-        }),
+        Some("function_call_output") | Some("custom_tool_call_output") => {
+            let (content, is_error) = responses_tool_output_content(item.get("output"));
+            Some(Message {
+                role: "tool".to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(ToString::to_string),
+                tool_call_id: item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                content,
+                tool_call_is_error: is_error.then_some(true),
+                ..Default::default()
+            })
+        }
         Some("reasoning") => Some(responses_reasoning_message(item)),
         Some("compaction") | Some("compaction_summary") => Some(responses_compaction_message(item)),
         Some("input_image") => responses_input_image_part(item).map(|part| Message {
@@ -607,6 +609,53 @@ fn responses_item_to_message(item: &Value) -> Option<Message> {
         None | Some("message") => Some(responses_message_item_to_llm(item)),
         _ => None,
     }
+}
+
+/// Strips the `is_error` marker our Responses output carries and reports the
+/// flag separately, so the Anthropic `tool_result.is_error` survives a round
+/// trip. Its text never reaches the model or the upstream request.
+fn responses_tool_output_content(value: Option<&Value>) -> (MessageContent, bool) {
+    let Some(value) = value else {
+        return (MessageContent::Empty, false);
+    };
+    let mut is_error = false;
+    let stripped = match value {
+        Value::Array(parts) => Value::Array(
+            parts
+                .iter()
+                .filter(|part| {
+                    let is_marker = matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("input_text" | "output_text" | "text")
+                    ) && part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_tool_result_error_marker);
+                    is_error |= is_marker;
+                    !is_marker
+                })
+                .cloned()
+                .collect(),
+        ),
+        Value::String(text) if is_tool_result_error_marker(text) => {
+            is_error = true;
+            Value::Null
+        }
+        Value::Object(object)
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("input_text" | "output_text" | "text")
+            ) && object
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(is_tool_result_error_marker) =>
+        {
+            is_error = true;
+            Value::Null
+        }
+        other => other.clone(),
+    };
+    (responses_value_to_message_content(&stripped), is_error)
 }
 
 pub(super) fn responses_text_item_role(item: &Value) -> String {
@@ -1038,7 +1087,7 @@ pub(super) fn responses_string_or_compact_json(value: &Value) -> String {
     }
 }
 
-pub(super) fn sanitize_responses_function_arguments(name: &str, arguments: &str) -> String {
+pub(crate) fn sanitize_responses_function_arguments(name: &str, arguments: &str) -> String {
     if name != "Read" || arguments.is_empty() {
         return arguments.to_string();
     }
@@ -1197,21 +1246,24 @@ pub(super) fn append_llm_message_as_responses_input(
         } else {
             "function_call_output"
         };
-        let media_plan = plan_tool_result_images(
-            &message.content,
-            ToolImageScope::AnyImage,
-            TOOL_RESULT_MEDIA_ATTACHED_MARKER,
-        );
+        let is_error = message.tool_call_is_error == Some(true);
+        let media_blocks = plan_tool_result_blocks(&message.content, ToolImageScope::AnyImage);
+        let output = match media_blocks {
+            Some(blocks) => responses_tool_output_with_media(blocks),
+            None => match message.content {
+                MessageContent::Text(text) => Value::String(text),
+                other => Value::String(serde_json::to_string(&other).unwrap_or_default()),
+            },
+        };
+        let output = if is_error {
+            with_tool_result_error_marker(output)
+        } else {
+            output
+        };
         input.push(json!({
             "type": output_type,
             "call_id": call_id,
-            "output": match media_plan {
-                Some(plan) => responses_tool_output_with_media(plan),
-                None => match message.content {
-                    MessageContent::Text(text) => Value::String(text),
-                    other => Value::String(serde_json::to_string(&other).unwrap_or_default()),
-                },
-            }
+            "output": output
         }));
         return;
     }
@@ -1237,58 +1289,49 @@ pub(super) fn append_llm_message_as_responses_input(
     }
 }
 
-fn responses_tool_output_with_media(plan: ToolResultMediaPlan) -> Value {
-    let mut output = Vec::new();
-    append_cleaned_responses_tool_output(&plan.cleaned, &mut output);
-    output.extend(plan.images.into_iter().map(|image| {
-        let mut part = json!({
-            "type": "input_image",
-            "image_url": image.url
-        });
-        if let Some(detail) = image.detail {
-            part["detail"] = json!(detail);
+/// Responses has no `is_error` field, so carry the flag as a leading text part
+/// that the inbound path strips back into `tool_call_is_error`.
+fn with_tool_result_error_marker(output: Value) -> Value {
+    let marker = json!({"type": "input_text", "text": TOOL_RESULT_ERROR_MARKER});
+    match output {
+        Value::Array(mut parts) => {
+            parts.insert(0, marker);
+            Value::Array(parts)
         }
-        part
-    }));
-    Value::Array(output)
+        Value::String(text) if !text.is_empty() => {
+            Value::Array(vec![marker, json!({"type": "input_text", "text": text})])
+        }
+        Value::Null | Value::String(_) => Value::Array(vec![marker]),
+        other => Value::Array(vec![
+            marker,
+            json!({"type": "input_text", "text": other.to_string()}),
+        ]),
+    }
 }
 
-fn append_cleaned_responses_tool_output(value: &Value, output: &mut Vec<Value>) {
-    match value {
-        Value::String(text) if !text.is_empty() => {
-            output.push(json!({ "type": "input_text", "text": text }));
-        }
-        Value::Array(parts) => {
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("text" | "input_text" | "output_text") => {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            output.push(json!({ "type": "input_text", "text": text }));
-                        }
-                    }
-                    _ => output.push(json!({
-                        "type": "input_text",
-                        "text": serde_json::to_string(part).unwrap_or_default()
-                    })),
+fn responses_tool_output_with_media(blocks: Vec<ToolResultBlock>) -> Value {
+    // `*_call_output.output` accepts input_text/input_image items, so the
+    // original text/image order survives on the Responses side too.
+    Value::Array(
+        blocks
+            .into_iter()
+            .map(|block| match block {
+                ToolResultBlock::Text { text, .. } => {
+                    json!({ "type": "input_text", "text": text })
                 }
-            }
-        }
-        Value::Object(object)
-            if matches!(
-                object.get("type").and_then(Value::as_str),
-                Some("text" | "input_text" | "output_text")
-            ) =>
-        {
-            if let Some(text) = object.get("text").and_then(Value::as_str) {
-                output.push(json!({ "type": "input_text", "text": text }));
-            }
-        }
-        Value::Null | Value::String(_) => {}
-        other => output.push(json!({
-            "type": "input_text",
-            "text": serde_json::to_string(other).unwrap_or_default()
-        })),
-    }
+                ToolResultBlock::Image(image) => {
+                    let mut part = json!({
+                        "type": "input_image",
+                        "image_url": image.url
+                    });
+                    if let Some(detail) = image.detail {
+                        part["detail"] = json!(detail);
+                    }
+                    part
+                }
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn has_responses_message_content(
@@ -1498,12 +1541,16 @@ pub(super) fn tool_call_to_responses_item(tool_call: ToolCall) -> Value {
         });
     }
     let call_id = tool_call.id;
+    let arguments = sanitize_responses_function_arguments(
+        &tool_call.function.name,
+        &tool_call.function.arguments,
+    );
     json!({
         "type": "function_call",
         "id": responses_function_call_item_id(&call_id),
         "call_id": call_id,
         "name": tool_call.function.name,
-        "arguments": tool_call.function.arguments,
+        "arguments": arguments,
         "status": "completed"
     })
 }

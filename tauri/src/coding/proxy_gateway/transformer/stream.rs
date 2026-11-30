@@ -10,6 +10,7 @@ use super::openai::codex_tools::{
     response_tool_added_item_from_chat_name, response_tool_done_item_from_chat_name,
     response_tool_item_id_from_chat_name, CodexToolContext,
 };
+use super::openai::responses::shared::sanitize_responses_function_arguments;
 use super::shared::signature::{
     decode_signature_for, encode_signature, responses_encrypted_content_from_signature,
     SignatureProvider, DEFAULT_GEMINI_THOUGHT_SIGNATURE,
@@ -1834,6 +1835,12 @@ fn anthropic_usage_value_to_unified(usage: &Value) -> Value {
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Thinking is a breakdown of `output_tokens`, never an extra output
+    // count. Keep the total as reported and only carry the detail.
+    let reasoning = usage
+        .pointer("/output_tokens_details/thinking_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     llm_usage_to_unified_value(&Usage {
         prompt_tokens: input.saturating_add(cached).saturating_add(cache_creation),
         completion_tokens: output,
@@ -1843,7 +1850,7 @@ fn anthropic_usage_value_to_unified(usage: &Value) -> Value {
             .saturating_add(output),
         cached_tokens: cached,
         cache_write_tokens: cache_creation,
-        reasoning_tokens: 0,
+        reasoning_tokens: reasoning,
     })
 }
 
@@ -1957,12 +1964,20 @@ fn chat_usage_to_anthropic(usage: Option<&Value>) -> Value {
     let parsed = unified_value_to_usage(usage);
     let cache_write = parsed.cache_write_tokens;
     let cached_tokens = parsed.cached_tokens;
-    json!({
+    let mut value = json!({
         "input_tokens": parsed.prompt_tokens.saturating_sub(cached_tokens).saturating_sub(cache_write),
         "cache_creation_input_tokens": cache_write,
         "cache_read_input_tokens": cached_tokens,
         "output_tokens": parsed.completion_tokens
-    })
+    });
+    // `completion_tokens` already contains thinking; the Anthropic details
+    // block only breaks it down for consumers that read it.
+    if parsed.reasoning_tokens > 0 {
+        value["output_tokens_details"] = json!({
+            "thinking_tokens": parsed.reasoning_tokens
+        });
+    }
+    value
 }
 
 fn direct_custom_tool_item_id(call_id: &str) -> String {
@@ -2721,18 +2736,28 @@ impl TargetStreamState {
             };
             tool.done = true;
             tool.truncated = truncated;
+            if truncated {
+                // Codex dispatches every tool from `response.output_item.done`
+                // without checking `status`. A truncated call must not look
+                // executable: emit no done event at all. The item still shows
+                // up in the terminal response with `status: incomplete`.
+                continue;
+            }
             let tool_id = tool.id.clone();
             let output_index = tool.output_index;
             let tool_type = tool.tool_type.clone();
             let tool_name = tool.name.clone();
-            let tool_arguments = tool.arguments.clone();
+            // Claude sometimes emits `pages: ""` for `Read`; Codex rejects the
+            // empty value on replay, so the finalized arguments drop it (the
+            // streamed deltas stay verbatim, matching cc-switch).
+            let tool_arguments = sanitize_responses_function_arguments(&tool_name, &tool.arguments);
+            tool.arguments = tool_arguments.clone();
             let tool_reasoning_content = tool.reasoning_content.clone();
             let response_item_id = tool.response_item_id.clone();
-            let status = if truncated { "incomplete" } else { "completed" };
             let mut done_item = if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                 direct_custom_tool_done_item(
                     &response_item_id,
-                    status,
+                    "completed",
                     &tool_id,
                     &tool_name,
                     &tool_arguments,
@@ -2740,7 +2765,7 @@ impl TargetStreamState {
             } else {
                 response_tool_done_item_from_chat_name(
                     &response_item_id,
-                    status,
+                    "completed",
                     &tool_id,
                     &tool_name,
                     &tool_arguments,
@@ -2755,29 +2780,26 @@ impl TargetStreamState {
             if is_custom_tool {
                 let tool_input = custom_tool_input_from_chat_arguments(&tool_arguments);
                 // Emit one full-input delta then done (flush semantics; no per-fragment unpack).
-                // A truncated tool never emits the "complete input" pair.
-                if !truncated {
-                    if !tool_input.is_empty() {
-                        out.push(sse_event(
-                            Some("response.custom_tool_call_input.delta"),
-                            &json!({
-                                "type": "response.custom_tool_call_input.delta",
-                                "item_id": response_item_id.clone(),
-                                "output_index": output_index,
-                                "delta": tool_input
-                            }),
-                        ));
-                    }
+                if !tool_input.is_empty() {
                     out.push(sse_event(
-                        Some("response.custom_tool_call_input.done"),
+                        Some("response.custom_tool_call_input.delta"),
                         &json!({
-                            "type": "response.custom_tool_call_input.done",
+                            "type": "response.custom_tool_call_input.delta",
                             "item_id": response_item_id.clone(),
                             "output_index": output_index,
-                            "input": tool_input
+                            "delta": tool_input
                         }),
                     ));
                 }
+                out.push(sse_event(
+                    Some("response.custom_tool_call_input.done"),
+                    &json!({
+                        "type": "response.custom_tool_call_input.done",
+                        "item_id": response_item_id.clone(),
+                        "output_index": output_index,
+                        "input": tool_input
+                    }),
+                ));
                 out.push(sse_event(
                     Some("response.output_item.done"),
                     &json!({
@@ -2787,17 +2809,15 @@ impl TargetStreamState {
                     }),
                 ));
             } else {
-                if !truncated {
-                    out.push(sse_event(
-                        Some("response.function_call_arguments.done"),
-                        &json!({
-                            "type": "response.function_call_arguments.done",
-                            "item_id": response_item_id.clone(),
-                            "output_index": output_index,
-                            "arguments": tool_arguments.clone()
-                        }),
-                    ));
-                }
+                out.push(sse_event(
+                    Some("response.function_call_arguments.done"),
+                    &json!({
+                        "type": "response.function_call_arguments.done",
+                        "item_id": response_item_id.clone(),
+                        "output_index": output_index,
+                        "arguments": tool_arguments.clone()
+                    }),
+                ));
                 out.push(sse_event(
                     Some("response.output_item.done"),
                     &json!({
@@ -2895,7 +2915,7 @@ impl TargetStreamState {
             "model": self.model,
             "output": self.completed_responses_output()
         });
-        if let Some(reason) = incomplete_reason {
+        if let Some(reason) = incomplete_reason.as_ref() {
             response["incomplete_details"] = json!({ "reason": reason });
         }
         if let Some(usage) = usage.as_ref() {
@@ -2907,10 +2927,18 @@ impl TargetStreamState {
             // confirmed tier.
             response["service_tier"] = json!(service_tier);
         }
+        // OpenAI's Responses protocol reports truncated output as
+        // `response.incomplete`; `response.completed` with `status:
+        // "incomplete"` is treated as a normal finish by Codex.
+        let terminal_event = if incomplete_reason.is_some() {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
         out.push(sse_event(
-            Some("response.completed"),
+            Some(terminal_event),
             &json!({
-                "type": "response.completed",
+                "type": terminal_event,
                 "response": response
             }),
         ));
@@ -2957,6 +2985,7 @@ impl TargetStreamState {
     }
 
     fn responses_tool_output_item(&self, tool: &TargetResponseToolState) -> Value {
+        let arguments = sanitize_responses_function_arguments(&tool.name, &tool.arguments);
         let mut item = response_tool_done_item_from_chat_name(
             &tool.response_item_id,
             if tool.truncated {
@@ -2968,7 +2997,7 @@ impl TargetStreamState {
             },
             &tool.id,
             &tool.name,
-            &tool.arguments,
+            &arguments,
             self.codex_tool_context.as_ref(),
         );
         if !tool.reasoning_content.trim().is_empty() {

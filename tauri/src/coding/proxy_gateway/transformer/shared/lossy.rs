@@ -153,6 +153,7 @@ fn is_anthropic_content_block_lossy_for_non_anthropic(block_type: &str) -> bool 
             | "web_search_tool_result"
             | "mcp_tool_use"
             | "mcp_tool_result"
+            | "document"
     )
 }
 
@@ -251,6 +252,7 @@ fn is_openai_responses_item_lossy_for_target(item_type: &str, target: AiProtocol
         | "mcp_call"
         | "mcp_list_tools"
         | "mcp_approval_request"
+        | "input_file"
         | "compaction"
         | "compaction_summary" => true,
         _ => false,
@@ -502,6 +504,68 @@ mod tests {
             }),
         );
         assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn detects_responses_input_file_to_anthropic_as_lossy() {
+        let issues = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+            &json!({
+                "model": "gpt-5",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "read this"},
+                            {"type": "input_file", "file_id": "file_1"}
+                        ]
+                    },
+                    {
+                        "type": "input_file",
+                        "file_data": "ZGF0YQ==",
+                        "filename": "notes.pdf"
+                    }
+                ]
+            }),
+        );
+
+        assert_eq!(
+            issues
+                .iter()
+                .map(|issue| issue.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/input/0/content/1", "/input/1"]
+        );
+        assert!(issues[0].message.contains("input_file"));
+    }
+
+    #[test]
+    fn detects_anthropic_document_blocks_outside_anthropic_as_lossy() {
+        let issues = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+            &json!({
+                "model": "claude-sonnet",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "ZGF0YQ=="
+                            }
+                        },
+                        {"type": "text", "text": "summarize"}
+                    ]
+                }]
+            }),
+        );
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].path, "/messages/0/content/0");
+        assert!(issues[0].message.contains("document"));
     }
 
     #[test]

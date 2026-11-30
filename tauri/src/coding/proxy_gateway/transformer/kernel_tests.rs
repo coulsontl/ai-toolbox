@@ -2594,13 +2594,18 @@ fn reference_openai_reasoning_fields_convert_to_reasoning_targets() {
         source.clone(),
     )
     .unwrap();
+    // Anthropic only accepts thinking blocks with a signature it issued, so
+    // the unsigned reasoning is dropped while the visible text survives.
     assert_eq!(anthropic["messages"][0]["role"], "user");
-    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][1]["content"][0]["thinking"],
-        "I should inspect the inputs."
+        anthropic["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
-    assert_eq!(anthropic["messages"][1]["content"][1]["text"], "Done.");
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "text");
+    assert_eq!(anthropic["messages"][1]["content"][0]["text"], "Done.");
 
     let responses = convert_request_value(
         ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
@@ -2771,14 +2776,19 @@ fn reference_gemini_thought_text_converts_to_reasoning() {
         source.clone(),
     )
     .unwrap();
+    // Gemini thought text has no Anthropic signature; it cannot be replayed
+    // as thinking and is dropped.
     assert_eq!(anthropic["messages"][0]["role"], "user");
-    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][1]["content"][0]["thinking"],
-        "Plan first."
+        anthropic["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "text");
     assert_eq!(
-        anthropic["messages"][1]["content"][1]["text"],
+        anthropic["messages"][1]["content"][0]["text"],
         "Final answer."
     );
 
@@ -2917,6 +2927,430 @@ fn anthropic_json_signature_and_redacted_thinking_roundtrip_to_anthropic() {
         json!({"type": "redacted_thinking", "data": "redacted-payload"})
     );
     assert_eq!(roundtrip["messages"][1]["content"][2]["text"], "Done.");
+}
+
+#[test]
+fn foreign_reasoning_signatures_are_not_replayed_to_anthropic() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 1024,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "start"}]
+                },
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "foreign trace"}],
+                    "encrypted_content": "ai-toolbox.sig.gemini:CgR0ZXN0"
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "visible"}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "next"}]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let blocks: Vec<&Value> = converted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .collect();
+    assert!(
+        blocks
+            .iter()
+            .all(|block| block["type"] != "thinking" && block["type"] != "redacted_thinking"),
+        "foreign reasoning must not become an Anthropic thinking block: {converted}"
+    );
+    assert!(blocks
+        .iter()
+        .any(|block| block["type"] == "text" && block["text"] == "visible"));
+}
+
+#[test]
+fn unsigned_reasoning_is_dropped_but_tool_pairing_survives() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 1024,
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type": "object"}
+            }],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "start"}]
+                },
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "unsigned trace"}],
+                    "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_lookup",
+                    "name": "lookup",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_lookup",
+                    "output": "ok"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "next"}]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let messages = converted["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant turn");
+    let types = assistant["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(types, ["tool_use"]);
+
+    let tool_result = messages
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .expect("paired tool_result");
+    assert_eq!(tool_result["tool_use_id"], "call_lookup");
+}
+
+#[test]
+fn unsigned_tool_history_disables_thinking_on_adaptive_models() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-opus-4-7",
+            "max_output_tokens": 4096,
+            "temperature": 0.5,
+            "reasoning": {"effort": "high"},
+            "tools": [{
+                "type": "function",
+                "name": "Read",
+                "parameters": {"type": "object"}
+            }],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "read the file"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "Read",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_read",
+                    "output": "ok"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    // The trailing tool turn has no signed thinking block, so thinking is
+    // disabled instead of replaying an illegal unsigned tool turn.
+    assert_eq!(converted["thinking"], json!({"type": "disabled"}));
+    assert!(converted.get("output_config").is_none());
+    assert_eq!(converted["temperature"], 0.5);
+}
+
+#[test]
+fn unsigned_tool_history_keeps_thinking_on_models_that_accept_it() {
+    for model in [
+        "claude-opus-5-5",
+        "claude-opus-5-5[1m]",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+    ] {
+        let converted = convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+            json!({
+                "model": model,
+                "max_output_tokens": 4096,
+                "reasoning": {"effort": "high"},
+                "tools": [{
+                    "type": "function",
+                    "name": "Read",
+                    "parameters": {"type": "object"}
+                }],
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "read the file"}]
+                    },
+                    {
+                        "type": "function_call",
+                        "call_id": "call_read",
+                        "name": "Read",
+                        "arguments": "{}"
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_read",
+                        "output": "ok"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(converted["thinking"]["type"], "adaptive", "{model}");
+        assert_eq!(converted["output_config"]["effort"], "high", "{model}");
+    }
+}
+
+#[test]
+fn unsigned_tool_history_fails_closed_when_thinking_cannot_be_disabled() {
+    let error = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-fable-5",
+            "max_output_tokens": 4096,
+            "reasoning": {"effort": "high"},
+            "tools": [{
+                "type": "function",
+                "name": "Read",
+                "parameters": {"type": "object"}
+            }],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "read the file"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "Read",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_read",
+                    "output": "ok"
+                }
+            ]
+        }),
+    )
+    .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("signed thinking block"), "{message}");
+    assert!(message.contains("claude-fable-5"), "{message}");
+}
+
+#[test]
+fn signed_tool_continuation_keeps_thinking_enabled() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-opus-4-7",
+            "max_output_tokens": 4096,
+            "reasoning": {"effort": "high"},
+            "tools": [{
+                "type": "function",
+                "name": "Read",
+                "parameters": {"type": "object"}
+            }],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "read the file"}]
+                },
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "plan"}],
+                    "encrypted_content": "ai-toolbox.sig.anthropic:EqQabc"
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "Read",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_read",
+                    "output": "ok"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(converted["thinking"]["type"], "adaptive");
+    let assistant = converted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant turn");
+    assert_eq!(assistant["content"][0]["type"], "thinking");
+    assert_eq!(assistant["content"][0]["signature"], "EqQabc");
+}
+
+#[test]
+fn fresh_user_turn_reenables_thinking_after_a_tool_round() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-opus-4-7",
+            "max_output_tokens": 4096,
+            "reasoning": {"effort": "high"},
+            "tools": [{
+                "type": "function",
+                "name": "Read",
+                "parameters": {"type": "object"}
+            }],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "read the file"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "Read",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_read",
+                    "output": "ok"
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "done"}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "next question"}]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(converted["thinking"]["type"], "adaptive");
+}
+
+#[test]
+fn anthropic_tool_error_flag_survives_a_responses_round_trip() {
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "run it"}]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_err",
+                        "name": "run",
+                        "input": {}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_err",
+                        "is_error": true,
+                        "content": "command failed"
+                    }]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let output = responses["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        output[0],
+        json!({"type": "input_text", "text": "[ai-toolbox:tool-result-error]"})
+    );
+    assert_eq!(output[1]["text"], "command failed");
+
+    let mut replay_input = responses["input"].clone();
+    replay_input.as_array_mut().unwrap().push(json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "again"}]
+    }));
+    let back = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "tools": [{
+                "type": "function",
+                "name": "run",
+                "parameters": {"type": "object"}
+            }],
+            "input": replay_input
+        }),
+    )
+    .unwrap();
+
+    let tool_result = back["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .expect("replayed tool_result");
+    assert_eq!(tool_result["is_error"], true);
+    assert_eq!(tool_result["content"], "command failed");
 }
 
 #[test]
@@ -3898,6 +4332,88 @@ fn gemini_usage_includes_thought_tokens() {
 }
 
 #[test]
+fn anthropic_thinking_tokens_map_to_responses_reasoning_details() {
+    let converted = convert_response_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_think",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-6",
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 20,
+                "cache_creation_input_tokens": 5,
+                "output_tokens": 40,
+                "output_tokens_details": {"thinking_tokens": 25}
+            }
+        }),
+    )
+    .unwrap();
+
+    // Thinking is inside `output_tokens`; the detail must not grow the total.
+    assert_eq!(converted["usage"]["input_tokens"], 125);
+    assert_eq!(converted["usage"]["output_tokens"], 40);
+    assert_eq!(converted["usage"]["total_tokens"], 165);
+    assert_eq!(
+        converted["usage"]["output_tokens_details"]["reasoning_tokens"],
+        25
+    );
+}
+
+#[test]
+fn responses_reasoning_tokens_render_anthropic_thinking_details() {
+    let body = json!({
+        "id": "resp_think",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-5",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_think",
+            "call_id": "call_think",
+            "name": "Read",
+            "arguments": "{\"file_path\":\"/tmp/a.md\"}",
+            "status": "completed"
+        }],
+        "usage": {
+            "input_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 2},
+            "output_tokens": 40,
+            "output_tokens_details": {"reasoning_tokens": 25},
+            "total_tokens": 50
+        }
+    });
+    let converted = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        body.clone(),
+    )
+    .unwrap();
+    assert_eq!(converted["usage"]["output_tokens"], 40);
+    assert_eq!(
+        converted["usage"]["output_tokens_details"]["thinking_tokens"],
+        25
+    );
+
+    let mut without_details = body;
+    without_details["usage"]["output_tokens_details"] = json!({});
+    let converted_without_details = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        without_details,
+    )
+    .unwrap();
+    assert!(
+        converted_without_details["usage"]
+            .get("output_tokens_details")
+            .is_none(),
+        "missing reasoning must stay missing instead of becoming an explicit zero"
+    );
+}
+
+#[test]
 fn gemini_function_response_id_is_backfilled_from_previous_function_call() {
     let chat = convert_request_value(
         ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
@@ -4169,12 +4685,16 @@ fn chat_reasoning_field_syncs_into_llm_message() {
         }),
     )
     .unwrap();
+    // Unsigned reasoning cannot be replayed as an Anthropic thinking block;
+    // the visible answer is kept and the trace is dropped.
     assert_eq!(anthropic["messages"][0]["role"], "user");
-    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
-    assert_eq!(
-        anthropic["messages"][1]["content"][0]["thinking"],
-        "internal trace"
-    );
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "text");
+    assert_eq!(anthropic["messages"][1]["content"][0]["text"], "answer");
+    assert!(anthropic["messages"][1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|block| block["type"] != "thinking"));
 }
 
 #[test]
@@ -4191,15 +4711,19 @@ fn chat_inline_think_block_converts_to_reasoning() {
     )
     .unwrap();
 
+    // Inline `think` text is unsigned reasoning: it is dropped for Anthropic,
+    // and only the visible answer is replayed.
     assert_eq!(anthropic["messages"][0]["role"], "user");
-    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][1]["content"][0]["thinking"],
-        "inspect first"
+        anthropic["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
-    assert_eq!(anthropic["messages"][1]["content"][1]["type"], "text");
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "text");
     assert_eq!(
-        anthropic["messages"][1]["content"][1]["text"],
+        anthropic["messages"][1]["content"][0]["text"],
         "visible answer"
     );
 }
@@ -4335,6 +4859,158 @@ fn responses_read_tool_call_drops_empty_pages_when_converted_to_anthropic() {
     assert_eq!(converted["content"][0]["name"], "Read");
     assert_eq!(converted["content"][0]["input"]["file_path"], "/tmp/a.md");
     assert!(converted["content"][0]["input"].get("pages").is_none());
+}
+
+#[test]
+fn responses_read_history_drops_empty_pages_when_replayed_to_anthropic() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "tools": [{
+                "type": "function",
+                "name": "Read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string"},
+                        "pages": {"type": "string"}
+                    }
+                }
+            }],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "read the file"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "Read",
+                    "arguments": "{\"file_path\":\"/tmp/a.md\",\"pages\":\"\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_read",
+                    "output": "content"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "and again"}]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let tool_use = converted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_use")
+        .expect("replayed Read tool_use");
+    assert_eq!(tool_use["name"], "Read");
+    assert_eq!(tool_use["input"]["file_path"], "/tmp/a.md");
+    assert!(tool_use["input"].get("pages").is_none());
+}
+
+#[test]
+fn anthropic_read_tool_use_drops_empty_pages_in_responses_output() {
+    let converted = convert_response_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_read",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_read",
+                "name": "Read",
+                "input": {"file_path": "/tmp/a.md", "pages": ""}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }),
+    )
+    .unwrap();
+
+    let item = converted["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("responses function_call item");
+    assert_eq!(item["call_id"], "toolu_read");
+    let arguments: serde_json::Value =
+        serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments["file_path"], "/tmp/a.md");
+    assert!(arguments.get("pages").is_none());
+}
+
+#[test]
+fn codex_anthropic_stream_drops_empty_read_pages_from_finalized_arguments() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_read_pages","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_read","name":"Read","input":{"file_path":"/tmp/a.md","pages":""}}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let arguments_done = values
+        .iter()
+        .find(|value| value["type"] == "response.function_call_arguments.done")
+        .expect("function_call_arguments.done");
+    let done_arguments: serde_json::Value =
+        serde_json::from_str(arguments_done["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(done_arguments["file_path"], "/tmp/a.md");
+    assert!(done_arguments.get("pages").is_none());
+
+    let done_item = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["call_id"] == "toolu_read"
+        })
+        .map(|value| value["item"].clone())
+        .expect("function_call done item");
+    let item_arguments: serde_json::Value =
+        serde_json::from_str(done_item["arguments"].as_str().unwrap()).unwrap();
+    assert!(item_arguments.get("pages").is_none());
+
+    let terminal = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("terminal response");
+    let terminal_item = terminal["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("terminal function_call item");
+    let terminal_arguments: serde_json::Value =
+        serde_json::from_str(terminal_item["arguments"].as_str().unwrap()).unwrap();
+    assert!(terminal_arguments.get("pages").is_none());
 }
 
 #[test]
@@ -6689,6 +7365,85 @@ data: {"type":"message_stop"}
 }
 
 #[test]
+fn anthropic_thinking_tokens_reach_chat_and_responses_stream_usage() {
+    let wire = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_think","model":"claude","usage":{"input_tokens":17,"cache_creation_input_tokens":3,"cache_read_input_tokens":2,"output_tokens":1}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40,"output_tokens_details":{"thinking_tokens":25}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+    .to_string();
+
+    let chat_output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat),
+        wire.clone(),
+    );
+    let chat_values = sse_data_values(&chat_output);
+    let chat_usage = chat_values
+        .iter()
+        .find_map(|value| value.get("usage").filter(|usage| !usage.is_null()))
+        .expect("chat usage chunk");
+    assert_eq!(chat_usage["prompt_tokens"], 22);
+    assert_eq!(chat_usage["completion_tokens"], 40);
+    assert_eq!(
+        chat_usage["completion_tokens_details"]["reasoning_tokens"],
+        25
+    );
+    assert_eq!(chat_usage["prompt_tokens_details"]["cached_tokens"], 2);
+    assert_eq!(chat_usage["prompt_tokens_details"]["cache_write_tokens"], 3);
+
+    let responses_output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        wire,
+    );
+    let responses_values = sse_data_values(&responses_output);
+    let completed = responses_values
+        .iter()
+        .find(|value| value.get("type") == Some(&json!("response.completed")))
+        .expect("response.completed");
+    assert_eq!(completed["response"]["usage"]["output_tokens"], 40);
+    assert_eq!(completed["response"]["usage"]["input_tokens"], 22);
+    assert_eq!(
+        completed["response"]["usage"]["output_tokens_details"]["reasoning_tokens"],
+        25
+    );
+}
+
+#[test]
+fn chat_stream_reasoning_tokens_render_anthropic_thinking_details() {
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        r#"data: {"id":"chat_think","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}
+
+data: {"id":"chat_think","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":25}}}
+
+data: [DONE]
+
+"#
+        .to_string(),
+    );
+    let values = sse_data_values(&output);
+    let message_delta = values
+        .iter()
+        .find(|value| value.get("type") == Some(&json!("message_delta")))
+        .expect("message_delta");
+    assert_eq!(message_delta["usage"]["output_tokens"], 40);
+    assert_eq!(
+        message_delta["usage"]["output_tokens_details"]["thinking_tokens"],
+        25
+    );
+    assert_eq!(message_delta["usage"]["input_tokens"], 8);
+    assert_eq!(message_delta["usage"]["cache_read_input_tokens"], 2);
+}
+
+#[test]
 fn gemini_function_call_finish_maps_to_tool_calls_for_chat() {
     let output = collect_stream(
             ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
@@ -8740,38 +9495,12 @@ fn codex_anthropic_stream_flushes_unclosed_tools_at_eof() {
         context,
     );
     let values = sse_data_values(&output);
-    let done_items = values
-        .iter()
-        .filter(|value| value["type"] == "response.output_item.done")
-        .map(|value| value["item"].clone())
-        .collect::<Vec<_>>();
-
-    let search = done_items
-        .iter()
-        .find(|item| item["call_id"] == "toolu_search")
-        .expect("tool_search done item at EOF");
-    assert_eq!(search["type"], "tool_search_call");
-    assert_eq!(search["arguments"], json!({}));
-    assert_eq!(search["status"], "incomplete");
-
-    let patch = done_items
-        .iter()
-        .find(|item| item["call_id"] == "toolu_patch")
-        .expect("custom done item at EOF");
-    assert_eq!(patch["type"], "custom_tool_call");
-    assert_eq!(patch["input"], "*** Begin Patch\n*** End Patch");
-    assert_eq!(patch["status"], "incomplete");
-
-    let profiles = done_items
-        .iter()
-        .find(|item| item["call_id"] == "toolu_profiles")
-        .expect("delta-only tool done item at EOF");
-    assert_eq!(profiles["type"], "function_call");
-    assert_eq!(profiles["name"], "list_profiles");
-    assert_eq!(profiles["namespace"], "mcp__paseo");
-    assert_eq!(profiles["arguments"], "{\"profile\":\"dev\"}");
-    assert_eq!(profiles["status"], "incomplete");
-
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.output_item.done"),
+        "Codex dispatches any output_item.done, so truncated tools must not emit one"
+    );
     assert!(
         !values
             .iter()
@@ -8784,16 +9513,49 @@ fn codex_anthropic_stream_flushes_unclosed_tools_at_eof() {
             .any(|value| value["type"] == "response.custom_tool_call_input.done"),
         "truncated custom tools must not claim complete input"
     );
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.completed"),
+        "truncated streams must not end with response.completed"
+    );
 
-    let completed = values
+    let incomplete = values
         .iter()
-        .find(|value| value["type"] == "response.completed")
-        .expect("one terminal event");
-    assert_eq!(completed["response"]["status"], "incomplete");
+        .find(|value| value["type"] == "response.incomplete")
+        .expect("one terminal incomplete event");
+    assert_eq!(incomplete["response"]["status"], "incomplete");
     assert_eq!(
-        completed["response"]["incomplete_details"]["reason"],
+        incomplete["response"]["incomplete_details"]["reason"],
         "max_output_tokens"
     );
+
+    let output_items = incomplete["response"]["output"].as_array().unwrap();
+    let search = output_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_search")
+        .expect("tool_search item in terminal output");
+    assert_eq!(search["type"], "tool_search_call");
+    assert_eq!(search["arguments"], json!({}));
+    assert_eq!(search["status"], "incomplete");
+
+    let patch = output_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_patch")
+        .expect("custom item in terminal output");
+    assert_eq!(patch["type"], "custom_tool_call");
+    assert_eq!(patch["input"], "*** Begin Patch\n*** End Patch");
+    assert_eq!(patch["status"], "incomplete");
+
+    let profiles = output_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_profiles")
+        .expect("delta-only tool item in terminal output");
+    assert_eq!(profiles["type"], "function_call");
+    assert_eq!(profiles["name"], "list_profiles");
+    assert_eq!(profiles["namespace"], "mcp__paseo");
+    assert_eq!(profiles["arguments"], "{\"profile\":\"dev\"}");
+    assert_eq!(profiles["status"], "incomplete");
 }
 
 #[test]
@@ -8816,31 +9578,31 @@ fn codex_anthropic_stream_marks_truncated_tool_incomplete() {
     );
     let values = sse_data_values(&output);
 
-    let call = values
-        .iter()
-        .find(|value| {
-            value["type"] == "response.output_item.done" && value["item"]["call_id"] == "toolu_exec"
-        })
-        .map(|value| value["item"].clone())
-        .expect("truncated tool done item");
-    assert_eq!(call["status"], "incomplete");
-    assert_eq!(call["arguments"], json!("{\"cmd\":"));
-
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.output_item.done"),
+        "a truncated tool must not be presented as an executable done item"
+    );
     assert!(
         !values
             .iter()
             .any(|value| value["type"] == "response.function_call_arguments.done"),
         "partial arguments must not be reported as complete"
     );
-    let completed = values
+    let incomplete = values
         .iter()
-        .find(|value| value["type"] == "response.completed")
-        .expect("one terminal event");
-    assert_eq!(completed["response"]["status"], "incomplete");
+        .find(|value| value["type"] == "response.incomplete")
+        .expect("one terminal incomplete event");
+    assert_eq!(incomplete["response"]["status"], "incomplete");
     assert_eq!(
-        completed["response"]["incomplete_details"]["reason"],
+        incomplete["response"]["incomplete_details"]["reason"],
         "max_output_tokens"
     );
+    let call = &incomplete["response"]["output"][0];
+    assert_eq!(call["call_id"], "toolu_exec");
+    assert_eq!(call["status"], "incomplete");
+    assert_eq!(call["arguments"], json!("{\"cmd\":"));
 }
 
 #[test]
@@ -11076,7 +11838,8 @@ data: {"type":"response.incomplete","response":{"id":"resp_empty","model":"gpt-5
         "expected incomplete_empty_response stream error, got: {err_out}"
     );
 
-    // Chat stream: sensitive -> Responses stream keeps event response.completed + status=incomplete + incomplete_details.
+    // Chat stream: sensitive -> Responses stream ends with response.incomplete,
+    // which Codex surfaces as an incomplete response error.
     let chat_sens_sse = [
         r#"data: {"id":"chat_s","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}
 
@@ -11091,14 +11854,21 @@ data: {"type":"response.incomplete","response":{"id":"resp_empty","model":"gpt-5
         ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
         chat_sens_sse,
     );
-    let completed = sse_data_values(&resp_sse)
+    let responses_values = sse_data_values(&resp_sse);
+    assert!(
+        !responses_values
+            .iter()
+            .any(|v| v["type"] == "response.completed"),
+        "moderation truncation must not look completed: {resp_sse}"
+    );
+    let incomplete = responses_values
         .into_iter()
         .rev()
-        .find(|v| v["type"] == "response.completed")
-        .expect("outer event must remain response.completed");
-    assert_eq!(completed["response"]["status"], "incomplete");
+        .find(|v| v["type"] == "response.incomplete")
+        .expect("outer event must be response.incomplete");
+    assert_eq!(incomplete["response"]["status"], "incomplete");
     assert_eq!(
-        completed["response"]["incomplete_details"]["reason"],
+        incomplete["response"]["incomplete_details"]["reason"],
         "content_filter"
     );
 }
