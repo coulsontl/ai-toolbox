@@ -2062,10 +2062,11 @@ fn migrate_v39(conn: &Connection) -> Result<(), String> {
         .query_row(
             "SELECT json_extract(data, '$.visible_tabs') FROM settings WHERE id = 'app'",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .optional()
-        .map_err(|error| format!("Failed to read visible tabs for v39: {error}"))?;
+        .map_err(|error| format!("Failed to read visible tabs for v39: {error}"))?
+        .flatten();
     let Some(raw_tabs) = raw_tabs else {
         return Ok(());
     };
@@ -2293,5 +2294,51 @@ mod tests {
         settings_with_visible_tabs(&empty_conn, serde_json::json!([]));
         migrate_v39(&empty_conn).expect("migration");
         assert!(read_visible_tabs(&empty_conn).is_empty());
+    }
+
+    #[test]
+    fn migrate_v39_tolerates_settings_without_visible_tabs() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE settings (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .expect("create settings");
+        conn.execute(
+            "INSERT INTO settings (id, data, created_at, updated_at)
+             VALUES ('app', jsonb(?1), 'now', 'now')",
+            params![serde_json::json!({ "other": true }).to_string()],
+        )
+        .expect("insert settings");
+
+        // `json_extract` returns SQL NULL for a missing key; the migration must
+        // treat that as "nothing configured" instead of a read error.
+        migrate_v39(&conn).expect("missing visible_tabs must not fail the migration");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(data, '$.visible_tabs') FROM settings WHERE id = 'app'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read visible tabs");
+        assert_eq!(raw, None);
+
+        // A database without the settings row at all is equally a no-op.
+        let empty_conn = Connection::open_in_memory().expect("open in-memory database");
+        empty_conn
+            .execute_batch(
+                "CREATE TABLE settings (
+                    id TEXT PRIMARY KEY,
+                    data BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .expect("create settings");
+        migrate_v39(&empty_conn).expect("missing settings row must not fail the migration");
     }
 }
