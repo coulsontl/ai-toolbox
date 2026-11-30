@@ -4,9 +4,10 @@ use super::gemini::{GeminiInbound, GeminiOutbound};
 use super::openai::chat::{OpenAiChatInbound, OpenAiChatOutbound};
 use super::openai::codex_tools::{
     apply_codex_tool_context_to_chat_request, build_codex_tool_context_from_request,
-    build_namespace_tool_context_from_request, request_requires_codex_tool_context,
-    rewrite_response_with_codex_tool_context, rewrite_responses_request_for_chat_context,
-    rewrite_responses_request_for_namespace_context, validate_responses_namespace_tool_names,
+    build_namespace_tool_context_from_request, request_requires_anthropic_codex_tool_context,
+    request_requires_codex_tool_context, rewrite_response_with_codex_tool_context,
+    rewrite_responses_request_for_chat_context, rewrite_responses_request_for_namespace_context,
+    rewrite_responses_tool_choice_for_codex_context, validate_responses_namespace_tool_names,
     CodexToolContext,
 };
 use super::openai::responses::{
@@ -85,7 +86,7 @@ pub fn convert_responses_compact_request_value_to_target(
     validate_responses_namespace_tool_names(&value)?;
 
     if target == AiProtocol::OpenAiChat {
-        let codex_tool_context = build_codex_tool_context_from_request(&value);
+        let codex_tool_context = build_codex_tool_context_from_request(&value)?;
         let request_for_chat =
             rewrite_responses_request_for_chat_context(value.clone(), &codex_tool_context);
         let request = responses_compact_request_to_llm(request_for_chat);
@@ -101,7 +102,7 @@ pub fn convert_responses_compact_request_value_to_target(
         ));
     }
 
-    let namespace_tool_context = build_namespace_tool_context_from_request(&value);
+    let namespace_tool_context = build_namespace_tool_context_from_request(&value)?;
     let request_value =
         rewrite_responses_request_for_namespace_context(value, &namespace_tool_context);
     let request = responses_compact_request_to_llm(request_value);
@@ -226,7 +227,7 @@ pub fn convert_request_value_with_context(
         && route.target == AiProtocol::OpenAiChat
         && request_requires_codex_tool_context(&value)
     {
-        let codex_tool_context = build_codex_tool_context_from_request(&value);
+        let codex_tool_context = build_codex_tool_context_from_request(&value)?;
         let request_for_chat =
             rewrite_responses_request_for_chat_context(value.clone(), &codex_tool_context);
         let request = inbound_transformer(route.source).request_to_llm(request_for_chat)?;
@@ -241,8 +242,33 @@ pub fn convert_request_value_with_context(
             },
         ));
     }
+    if route.source == AiProtocol::OpenAiResponses
+        && route.target == AiProtocol::AnthropicMessages
+        && request_requires_anthropic_codex_tool_context(&value)
+    {
+        let codex_tool_context = build_codex_tool_context_from_request(&value)?;
+        let request_for_anthropic =
+            rewrite_responses_request_for_chat_context(value.clone(), &codex_tool_context);
+        let request_for_anthropic = rewrite_responses_tool_choice_for_codex_context(
+            request_for_anthropic,
+            &codex_tool_context,
+        );
+        let mut request =
+            inbound_transformer(route.source).request_to_llm(request_for_anthropic)?;
+        if !codex_tool_context.is_empty() {
+            request.tools = codex_tool_context.ir_tools();
+        }
+        let converted = outbound_transformer(route.target).request_from_llm(request)?;
+        let context = (!codex_tool_context.is_empty()).then_some(codex_tool_context);
+        return Ok((
+            converted,
+            ConversionContext {
+                codex_tool_context: context,
+            },
+        ));
+    }
     if route.source == AiProtocol::OpenAiResponses {
-        let namespace_tool_context = build_namespace_tool_context_from_request(&value);
+        let namespace_tool_context = build_namespace_tool_context_from_request(&value)?;
         let request_value =
             rewrite_responses_request_for_namespace_context(value, &namespace_tool_context);
         let request = inbound_transformer(route.source).request_to_llm(request_value)?;

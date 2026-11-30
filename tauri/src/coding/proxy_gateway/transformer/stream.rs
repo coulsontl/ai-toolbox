@@ -214,7 +214,7 @@ impl StreamKernel {
     }
 
     fn finish_source(&mut self) -> Vec<Vec<u8>> {
-        if self.terminated_by_error {
+        if self.terminated_by_error || self.target.finished {
             return Vec::new();
         }
         let target = self.target_protocol();
@@ -287,6 +287,9 @@ struct SourceToolState {
     emitted_arguments_len: usize,
     /// True after arguments.done / output_item.done flushed this tool.
     arguments_done: bool,
+    /// Anthropic `content_block_start` already carried the complete tool input,
+    /// so later `partial_json` deltas (if any) must not be appended.
+    arguments_from_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -566,8 +569,39 @@ impl SourceStreamState {
             AiProtocol::OpenAiChat => self.finish_chat(),
             AiProtocol::OpenAiResponses => self.finish_responses(),
             AiProtocol::GeminiNative => self.flush_gemini_tool_calls(),
-            AiProtocol::AnthropicMessages => Vec::new(),
+            AiProtocol::AnthropicMessages => self.finish_anthropic(),
         }
+    }
+
+    /// Flush Anthropic tool blocks whose stream ended without
+    /// `content_block_stop`. Tools that already emitted `partial_json` deltas
+    /// are left to the target writer (it owns their accumulated state);
+    /// complete-start-input and zero-argument tools need one event or they
+    /// would disappear at EOF.
+    fn finish_anthropic(&mut self) -> Vec<UnifiedStreamEvent> {
+        let mut indices = self
+            .anthropic_tool_by_block
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        let mut out = Vec::new();
+        for index in indices {
+            let Some(mut state) = self.anthropic_tool_by_block.remove(&index) else {
+                continue;
+            };
+            if !state.arguments_from_start && !state.arguments.is_empty() {
+                continue;
+            }
+            out.push(UnifiedStreamEvent::ToolCall {
+                index: state.index,
+                id: state.id,
+                tool_type: state.tool_type,
+                name: state.name,
+                arguments: std::mem::take(&mut state.arguments),
+            });
+        }
+        out
     }
 
     fn finish_responses(&mut self) -> Vec<UnifiedStreamEvent> {
@@ -985,6 +1019,7 @@ impl SourceStreamState {
                     arguments: String::new(),
                     emitted_arguments_len: 0,
                     arguments_done: false,
+                    arguments_from_start: false,
                 };
                 // Emit tool header (id+name) on added for both function and custom tools so
                 // sparse streams without deltas still surface the call to target writers.
@@ -1260,6 +1295,15 @@ impl SourceStreamState {
                 }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    // Some Anthropic-compatible providers put the complete input
+                    // in `content_block_start` and send no `partial_json` deltas;
+                    // keep it so the call is not lost at `content_block_stop`.
+                    let initial_arguments = block
+                        .get("input")
+                        .filter(|input| input.as_object().is_some_and(|object| !object.is_empty()))
+                        .and_then(|input| serde_json::to_string(input).ok())
+                        .unwrap_or_default();
+                    let arguments_from_start = !initial_arguments.is_empty();
                     self.anthropic_tool_by_block.insert(
                         index,
                         SourceToolState {
@@ -1275,9 +1319,10 @@ impl SourceStreamState {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string(),
-                            arguments: String::new(),
+                            arguments: initial_arguments,
                             emitted_arguments_len: 0,
                             arguments_done: false,
+                            arguments_from_start,
                         },
                     );
                 }
@@ -1300,6 +1345,9 @@ impl SourceStreamState {
                 {
                     let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     if let Some(state) = self.anthropic_tool_by_block.get_mut(&index) {
+                        if state.arguments_from_start {
+                            return Vec::new();
+                        }
                         state.arguments.push_str(partial_json);
                         return vec![UnifiedStreamEvent::ToolCall {
                             index: state.index,
@@ -1323,41 +1371,64 @@ impl SourceStreamState {
                     self.pending_anthropic_usage = Some(merged);
                     self.anthropic_usage_input_corrected |= corrected_input;
                 }
-                value
+                let Some(reason) = value
                     .pointer("/delta/stop_reason")
                     .and_then(Value::as_str)
                     .filter(|reason| !reason.trim().is_empty())
-                    .map(|reason| {
-                        let mapped_reason = match reason {
-                            "max_tokens" | "model_context_window_exceeded" => "length",
-                            "tool_use" => "tool_calls",
-                            "refusal" => "refusal",
-                            "pause_turn" => "pause_turn",
-                            "stop_sequence" => "stop_sequence",
-                            _ => "stop",
-                        };
-                        vec![UnifiedStreamEvent::Finish {
-                            reason: Some(mapped_reason.to_string()),
-                            usage: self
-                                .pending_anthropic_usage
-                                .take()
-                                .map(|usage| anthropic_usage_value_to_unified(&usage)),
-                            service_tier: None,
-                        }]
-                    })
-                    .unwrap_or_default()
+                else {
+                    return Vec::new();
+                };
+                let mapped_reason = match reason {
+                    "max_tokens" | "model_context_window_exceeded" => "length",
+                    "tool_use" => "tool_calls",
+                    "refusal" => "refusal",
+                    "pause_turn" => "pause_turn",
+                    "stop_sequence" => "stop_sequence",
+                    _ => "stop",
+                };
+                let usage = self
+                    .pending_anthropic_usage
+                    .take()
+                    .map(|usage| anthropic_usage_value_to_unified(&usage));
+                let mut out = self.finish_anthropic();
+                out.push(UnifiedStreamEvent::Finish {
+                    reason: Some(mapped_reason.to_string()),
+                    usage,
+                    service_tier: None,
+                });
+                out
             }
-            "message_stop" => self
-                .pending_anthropic_usage
-                .take()
-                .map(|usage| {
-                    vec![UnifiedStreamEvent::Finish {
+            "content_block_stop" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let Some(mut state) = self.anthropic_tool_by_block.remove(&index) else {
+                    return Vec::new();
+                };
+                // Deltas were already forwarded as ToolCall fragments; a
+                // complete input from `content_block_start` (or a tool with no
+                // arguments at all) still needs one event so the target writer
+                // creates the tool item.
+                if !state.arguments_from_start && !state.arguments.is_empty() {
+                    return Vec::new();
+                }
+                vec![UnifiedStreamEvent::ToolCall {
+                    index: state.index,
+                    id: state.id,
+                    tool_type: state.tool_type,
+                    name: state.name,
+                    arguments: std::mem::take(&mut state.arguments),
+                }]
+            }
+            "message_stop" => {
+                let mut out = self.finish_anthropic();
+                if let Some(usage) = self.pending_anthropic_usage.take() {
+                    out.push(UnifiedStreamEvent::Finish {
                         reason: None,
                         usage: Some(anthropic_usage_value_to_unified(&usage)),
                         service_tier: None,
-                    }]
-                })
-                .unwrap_or_default(),
+                    });
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }

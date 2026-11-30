@@ -38,6 +38,32 @@ pub fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String {
     format!("{prefix}{suffix}")
 }
 
+/// Build a stable, disambiguated wire name for a top-level tool whose original
+/// name exceeds [`CHAT_TOOL_NAME_MAX_LEN`].
+///
+/// Unlike [`flatten_namespace_tool_name`] this helper has no namespace input;
+/// it keeps the longest safe prefix of the original name and appends a sha256
+/// suffix. `attempt` is bumped only when two identities would otherwise share
+/// the same candidate, so the mapping stays deterministic for a given request.
+pub fn disambiguated_tool_name(name: &str, attempt: usize) -> String {
+    let seed = if attempt == 0 {
+        name.to_string()
+    } else {
+        format!("{name}#{attempt}")
+    };
+    let hash = short_sha256_hex(seed.as_bytes());
+    let suffix = format!("__{hash}");
+    let prefix_len = CHAT_TOOL_NAME_MAX_LEN.saturating_sub(suffix.len());
+    let mut prefix = String::new();
+    for ch in name.chars() {
+        if prefix.len() + ch.len_utf8() > prefix_len {
+            break;
+        }
+        prefix.push(ch);
+    }
+    format!("{prefix}{suffix}")
+}
+
 fn short_sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest

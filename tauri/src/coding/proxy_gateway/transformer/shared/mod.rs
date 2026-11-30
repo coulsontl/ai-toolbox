@@ -25,7 +25,8 @@ pub(crate) use system_messages::{
 };
 pub use thinking_config::{budget_tokens_to_reasoning_effort, reasoning_effort_to_budget_tokens};
 pub use tool_schema::{
-    flatten_namespace_tool_name, normalize_function_parameters, normalize_function_parameters_owned,
+    disambiguated_tool_name, flatten_namespace_tool_name, normalize_function_parameters,
+    normalize_function_parameters_owned, CHAT_TOOL_NAME_MAX_LEN,
 };
 
 pub(crate) fn should_emit_openai_request_metadata(api_format: Option<ApiFormat>) -> bool {
