@@ -1,8 +1,8 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 38;
+pub const TARGET_SCHEMA_VERSION: i32 = 39;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -268,6 +268,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 38 {
         run_migration_step(conn, 38, migrate_v38)?;
+    }
+    if current_version < 39 {
+        run_migration_step(conn, 39, migrate_v39)?;
     }
 
     Ok(())
@@ -2045,6 +2048,55 @@ fn migrate_v38(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// v39: existing installations should see the top-level "plugins" page by
+/// default.
+///
+/// `normalize_visible_tabs_order` only upgrades lists that exactly match a
+/// historical default; a user who had ever reordered tabs kept a custom list
+/// without `plugins`, so the page stayed hidden after the upgrade. Insert the
+/// tab once, before `image` (the current default position). This is a DB
+/// migration rather than an adapter rule so a user who turns the switch off
+/// afterwards keeps it off — the migration runs only once per database.
+fn migrate_v39(conn: &Connection) -> Result<(), String> {
+    let raw_tabs: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data, '$.visible_tabs') FROM settings WHERE id = 'app'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read visible tabs for v39: {error}"))?;
+    let Some(raw_tabs) = raw_tabs else {
+        return Ok(());
+    };
+    let Ok(mut tabs) = serde_json::from_str::<Vec<String>>(&raw_tabs) else {
+        return Ok(());
+    };
+    if tabs.is_empty() || tabs.iter().any(|tab| tab == "plugins") {
+        return Ok(());
+    }
+
+    let insert_at = tabs
+        .iter()
+        .position(|tab| tab == "image")
+        .or_else(|| tabs.iter().position(|tab| tab == "ssh"))
+        .or_else(|| tabs.iter().position(|tab| tab == "gateway").map(|index| index + 1))
+        .unwrap_or(tabs.len());
+    tabs.insert(insert_at, "plugins".to_string());
+    let serialized = serde_json::to_string(&tabs)
+        .map_err(|error| format!("Failed to serialize visible tabs for v39: {error}"))?;
+
+    conn.execute(
+        "UPDATE settings
+         SET data = json_set(data, '$.visible_tabs', jsonb(?1)), updated_at = ?2
+         WHERE id = 'app'",
+        params![serialized, chrono::Utc::now().to_rfc3339()],
+    )
+    .map_err(|error| format!("Failed to add plugins to visible tabs: {error}"))?;
+
+    Ok(())
+}
+
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {
     for (model_id, display_name, input, output, cache_read, cache_creation) in MODEL_PRICING_SEED {
         conn.execute(
@@ -2158,5 +2210,88 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM plugin_entity", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    fn settings_with_visible_tabs(conn: &Connection, tabs: serde_json::Value) {
+        conn.execute_batch(
+            "CREATE TABLE settings (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .expect("create settings");
+        let data = serde_json::json!({ "visible_tabs": tabs }).to_string();
+        conn.execute(
+            "INSERT INTO settings (id, data, created_at, updated_at)
+             VALUES ('app', jsonb(?1), 'now', 'now')",
+            params![data],
+        )
+        .expect("insert settings");
+    }
+
+    fn read_visible_tabs(conn: &Connection) -> Vec<String> {
+        let raw: String = conn
+            .query_row(
+                "SELECT json_extract(data, '$.visible_tabs') FROM settings WHERE id = 'app'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read visible tabs");
+        serde_json::from_str(&raw).expect("parse visible tabs")
+    }
+
+    #[test]
+    fn migrate_v39_adds_plugins_to_a_custom_tab_order() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(
+            &conn,
+            serde_json::json!(["claudecode", "codex", "gateway", "image", "wsl"]),
+        );
+
+        migrate_v39(&conn).expect("first migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["claudecode", "codex", "gateway", "plugins", "image", "wsl"]
+        );
+
+        // A rerun must not duplicate the tab.
+        migrate_v39(&conn).expect("second migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["claudecode", "codex", "gateway", "plugins", "image", "wsl"]
+        );
+    }
+
+    #[test]
+    fn migrate_v39_appends_plugins_when_no_later_module_exists() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(&conn, serde_json::json!(["claudecode", "codex"]));
+
+        migrate_v39(&conn).expect("migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["claudecode", "codex", "plugins"]
+        );
+    }
+
+    #[test]
+    fn migrate_v39_keeps_an_existing_plugins_entry_and_empty_lists() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(
+            &conn,
+            serde_json::json!(["codex", "plugins", "gateway"]),
+        );
+        migrate_v39(&conn).expect("migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["codex", "plugins", "gateway"]
+        );
+
+        let empty_conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(&empty_conn, serde_json::json!([]));
+        migrate_v39(&empty_conn).expect("migration");
+        assert!(read_visible_tabs(&empty_conn).is_empty());
     }
 }

@@ -96,6 +96,13 @@ export interface ProviderCardActions {
    * "more" menu; list cards surface it on the model section instead.
    */
   onFetchModels?: () => void;
+  /**
+   * Open the add-model form. Only the compact card's "more" menu uses it: the
+   * grid has no model section, so a full-management CLI would otherwise lose
+   * its add entry when the user switches layouts. List cards already show the
+   * action on the model section.
+   */
+  onAddModel?: () => void;
   /** Probe the provider with a minimal request. */
   onTestConnectivity?: () => void;
   /** Open the plugin account manager for this provider's channel. */

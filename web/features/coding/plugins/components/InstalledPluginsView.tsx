@@ -43,6 +43,10 @@ import {
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
+  setPluginAgentEnabled,
+  uninstallPluginAgent,
+} from '@/services/pluginAgentsApi';
+import {
   formatMicroseconds,
   formatPluginError,
   getPluginKindCategory,
@@ -109,10 +113,16 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [updatingAll, setUpdatingAll] = React.useState(false);
   const [updatingIds, setUpdatingIds] = React.useState<Set<string>>(() => new Set());
-  const availableUpdateItems = React.useMemo(
-    () => Object.values(updateItems),
-    [updateItems],
-  );
+  // Built-in agents are virtual rows with no package to update; keep them out
+  // of the "update all" target list even if a host reports one.
+  const availableUpdateItems = React.useMemo(() => {
+    const builtinIds = new Set(
+      plugins
+        .filter((plugin) => plugin.sourceType === 'builtin')
+        .map((plugin) => plugin.id),
+    );
+    return Object.values(updateItems).filter((item) => !builtinIds.has(item.pluginId));
+  }, [plugins, updateItems]);
   const [uninstallTarget, setUninstallTarget] = React.useState<InstalledPluginRecord | null>(null);
   const [purgeData, setPurgeData] = React.useState(false);
   const [uninstallBusy, setUninstallBusy] = React.useState(false);
@@ -269,7 +279,13 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const handleToggle = async (plugin: InstalledPluginRecord, enabled: boolean) => {
     setBusyId(plugin.id);
     try {
-      await setPluginEnabled(plugin.id, enabled);
+      // Built-in agents have no install row; their switch lives in the agent
+      // enablement map under the bare manifest id.
+      if (plugin.sourceType === 'builtin' && plugin.kind === 'agent') {
+        await setPluginAgentEnabled(plugin.id.replace(/^agent:/, ''), enabled);
+      } else {
+        await setPluginEnabled(plugin.id, enabled);
+      }
       await onDataChanged();
       message.success(
         t('plugins.installed.toggleSuccess', {
@@ -410,7 +426,13 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     const target = uninstallTarget;
     setUninstallBusy(true);
     try {
-      await uninstallPlugin(target.id, { purgeData });
+      // Built-in agents have no install row; uninstalling only flips their
+      // installed flag, and their providers and accounts stay on disk.
+      if (target.sourceType === 'builtin' && target.kind === 'agent') {
+        await uninstallPluginAgent(target.id.replace(/^agent:/, ''));
+      } else {
+        await uninstallPlugin(target.id, { purgeData });
+      }
       await onDataChanged();
       message.success(
         t('plugins.installed.uninstallSuccess', {
@@ -467,6 +489,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   };
 
   const sourceLabel = (sourceType: string) => {
+    if (sourceType === 'builtin') return t('plugins.source.builtin');
     if (sourceType === 'github') return t('plugins.source.github');
     if (sourceType === 'local') return t('plugins.source.local');
     return t('plugins.source.npm');
@@ -494,6 +517,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     page: t('plugins.installed.filter.page'),
     agent: t('plugins.installed.filter.agent'),
   };
+
+  const uninstallBuiltinAgent =
+    uninstallTarget?.sourceType === 'builtin' && uninstallTarget?.kind === 'agent';
 
   if (loading && plugins.length === 0) {
     return (
@@ -724,7 +750,8 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const middlewareState = getMiddlewareState(plugin);
             const canManageAccounts = isProviderPluginKind(category) && plugin.hasProviderEntry;
             const busy = busyId === plugin.id;
-            const updateItem = updateItems[plugin.id];
+            const isBuiltin = plugin.sourceType === 'builtin';
+            const updateItem = isBuiltin ? undefined : updateItems[plugin.id];
             const updating = updatingIds.has(plugin.id);
             const openablePages = plugin.enabled ? plugin.pages ?? [] : [];
             const providerStatuses = plugin.providers.map((provider) => ({
@@ -734,7 +761,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const unsupportedFeatures = plugin.contributions?.unsupportedFeatures ?? [];
             const pluginTools = getPluginTools(plugin);
             const showSourceTag =
-              plugin.sourceType === 'github' || plugin.sourceType === 'local';
+              plugin.sourceType === 'builtin'
+              || plugin.sourceType === 'github'
+              || plugin.sourceType === 'local';
             const providerList = plugin.providers.join(
               i18n.language.startsWith('zh') ? '、' : ', ',
             );
@@ -869,14 +898,16 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                           </button>
                         </Dropdown>
                       ) : null}
-                      <button
-                        type="button"
-                        className={styles.textButton}
-                        onClick={() => onEditOptions(plugin)}
-                      >
-                        <Settings2 size={14} aria-hidden="true" />
-                        <span>{t('plugins.installed.actions.options')}</span>
-                      </button>
+                      {isBuiltin ? null : (
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          onClick={() => onEditOptions(plugin)}
+                        >
+                          <Settings2 size={14} aria-hidden="true" />
+                          <span>{t('plugins.installed.actions.options')}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={styles.textButton}
@@ -896,15 +927,17 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                             : t('plugins.installed.actions.enable')}
                         </span>
                       </button>
-                      <button
-                        type="button"
-                        className={`${styles.textButton} ${styles.textButtonDanger}`}
-                        disabled={busy}
-                        onClick={() => openUninstallConfirm(plugin)}
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                        <span>{t('plugins.installed.actions.uninstall')}</span>
-                      </button>
+                      {isBuiltin && category !== 'agent' ? null : (
+                        <button
+                          type="button"
+                          className={`${styles.textButton} ${styles.textButtonDanger}`}
+                          disabled={busy}
+                          onClick={() => openUninstallConfirm(plugin)}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                          <span>{t('plugins.installed.actions.uninstall')}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                   {hasStatusRow ? (
@@ -1027,23 +1060,36 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
         onCancel={closeUninstallConfirm}
       >
         <div className={styles.uninstallBody}>
-          <p className={styles.uninstallText}>
-            {t('plugins.installed.confirmUninstallContent', {
-              name: uninstallTarget?.displayName
-                || uninstallTarget?.packageName
-                || uninstallTarget?.spec
-                || '',
-            })}
-          </p>
-          <Checkbox
-            checked={purgeData}
-            disabled={uninstallBusy}
-            onChange={(event) => setPurgeData(event.target.checked)}
-          >
-            <span className={styles.purgeLabel}>
-              {t('plugins.installed.purgeData')}
-            </span>
-          </Checkbox>
+          {uninstallBuiltinAgent ? (
+            <p className={styles.uninstallText}>
+              {t('plugins.installed.confirmUninstallBuiltinContent', {
+                name: uninstallTarget?.displayName
+                  || uninstallTarget?.packageName
+                  || uninstallTarget?.spec
+                  || '',
+              })}
+            </p>
+          ) : (
+            <p className={styles.uninstallText}>
+              {t('plugins.installed.confirmUninstallContent', {
+                name: uninstallTarget?.displayName
+                  || uninstallTarget?.packageName
+                  || uninstallTarget?.spec
+                  || '',
+              })}
+            </p>
+          )}
+          {uninstallBuiltinAgent ? null : (
+            <Checkbox
+              checked={purgeData}
+              disabled={uninstallBusy}
+              onChange={(event) => setPurgeData(event.target.checked)}
+            >
+              <span className={styles.purgeLabel}>
+                {t('plugins.installed.purgeData')}
+              </span>
+            </Checkbox>
+          )}
         </div>
       </Modal>
     </div>

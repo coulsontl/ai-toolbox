@@ -460,8 +460,15 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     const targetId = orderedPluginIds[targetIndex];
     if (!currentId || !targetId || currentId === targetId) return;
 
+    // Built-in agent rows are virtual plugin-center entries with no install
+    // record; they never take part in the persisted order.
+    const builtinPlugins = installedPlugins?.filter(
+      (plugin) => plugin.sourceType === 'builtin',
+    ) ?? [];
     const order = installedPlugins?.length
-      ? installedPlugins.map((plugin) => plugin.id)
+      ? installedPlugins
+        .filter((plugin) => plugin.sourceType !== 'builtin')
+        .map((plugin) => plugin.id)
       : [...orderedPluginIds];
     // A table can briefly name a plugin the installed list has not loaded yet.
     for (const pluginId of orderedPluginIds) {
@@ -477,7 +484,9 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     setReorderBusy(true);
     try {
       const updated = await reorderPlugins(order);
-      onPluginsReordered?.(updated);
+      // The backend only knows real install records; keep virtual built-ins in
+      // front so the installed view does not lose them after a reorder.
+      onPluginsReordered?.([...builtinPlugins, ...updated]);
       // Counters and the visible order come from the host, so re-read them
       // rather than guessing where the two rows landed.
       const [middlewareResult, hooksResult] = await Promise.allSettled([

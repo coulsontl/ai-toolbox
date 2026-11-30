@@ -469,6 +469,10 @@ pub struct NpmPackageInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct NpmCacheEntry {
     fetched_at: i64,
+    /// npm answered 404 for this package at `fetched_at`; old cache entries
+    /// default to "known" so they keep their previous behaviour.
+    #[serde(default)]
+    missing: bool,
     #[serde(default)]
     info: NpmPackageInfo,
 }
@@ -528,9 +532,21 @@ fn apply_npm_info(listing: &mut MarketPluginListing, info: &NpmPackageInfo) {
 }
 
 fn apply_cached_npm_info(listing: &mut MarketPluginListing, cache: &NpmInfoCache) {
-    if let Some(entry) = cache.packages.get(&listing.package) {
+    let Some(entry) = cache.packages.get(&listing.package) else {
+        return;
+    };
+    if entry.missing {
+        listing.npm_published = Some(false);
+    } else if !entry.info.version.is_empty() {
         apply_npm_info(listing, &entry.info);
+        listing.npm_published = Some(true);
     }
+}
+
+/// Hide listings npm explicitly reported as missing. Installed packages and
+/// unknown/unchecked ones stay visible.
+pub fn hide_unpublished_listings(listings: &mut Vec<MarketPluginListing>) {
+    listings.retain(|listing| !(listing.npm_published == Some(false) && !listing.installed));
 }
 
 /// Fill version / description / repository / weekly downloads from npm.
@@ -581,16 +597,32 @@ pub async fn enrich_listings_with_npm_info(
     .await;
 
     let mut changed = false;
-    for (package, info) in fetched {
-        if let Ok(info) = info {
-            cache.packages.insert(
-                package,
-                NpmCacheEntry {
-                    fetched_at: now,
-                    info,
-                },
-            );
-            changed = true;
+    for (package, result) in fetched {
+        match result {
+            Ok(Some(info)) => {
+                cache.packages.insert(
+                    package,
+                    NpmCacheEntry {
+                        fetched_at: now,
+                        missing: false,
+                        info,
+                    },
+                );
+                changed = true;
+            }
+            Ok(None) => {
+                cache.packages.insert(
+                    package,
+                    NpmCacheEntry {
+                        fetched_at: now,
+                        missing: true,
+                        info: NpmPackageInfo::default(),
+                    },
+                );
+                changed = true;
+            }
+            // Unknown outcomes are retried on the next refresh.
+            Err(_) => {}
         }
     }
     if changed {
@@ -606,7 +638,7 @@ async fn fetch_npm_info(
     client: &Client,
     registry: &str,
     package: &str,
-) -> Result<NpmPackageInfo, String> {
+) -> Result<Option<NpmPackageInfo>, String> {
     let path = npm_package_url_path(package);
     let latest_url = format!("{registry}/{path}/latest");
     let downloads_url = format!("{NPM_DOWNLOADS_BASE_URL}/downloads/point/last-week/{path}");
@@ -621,37 +653,52 @@ async fn fetch_npm_info(
         .send();
     let (latest, downloads) = tokio::join!(latest, downloads);
 
-    let mut info = NpmPackageInfo::default();
-    if let Ok(response) = latest {
-        if response.status().is_success() {
-            if let Ok(value) = response.json::<Value>().await {
-                info.version = value
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                info.description = value
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                info.homepage = value
-                    .get("homepage")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                info.license = value
-                    .get("license")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                info.repository = value
-                    .get("repository")
-                    .map(repository_url)
-                    .unwrap_or_default();
-            }
-        }
+    let latest =
+        latest.map_err(|error| format!("npm registry request for {package} failed: {error}"))?;
+    let status = latest.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
+    if !status.is_success() {
+        return Err(format!("npm registry answered {status} for {package}"));
+    }
+    let value = latest
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("npm returned invalid JSON for {package}: {error}"))?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if version.is_empty() {
+        return Err(format!("npm has no version for {package}"));
+    }
+
+    let mut info = NpmPackageInfo {
+        version,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        homepage: value
+            .get("homepage")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        license: value
+            .get("license")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        repository: value
+            .get("repository")
+            .map(repository_url)
+            .unwrap_or_default(),
+        weekly_downloads: 0,
+    };
     if let Ok(response) = downloads {
         if response.status().is_success() {
             if let Ok(value) = response.json::<Value>().await {
@@ -662,11 +709,7 @@ async fn fetch_npm_info(
             }
         }
     }
-
-    if info.version.is_empty() && info.weekly_downloads == 0 {
-        return Err(format!("npm has no metadata for {package}"));
-    }
-    Ok(info)
+    Ok(Some(info))
 }
 
 /// Lightweight `/latest` lookup for the updater: exactly one registry GET and
@@ -1051,6 +1094,105 @@ mod tests {
         let searched = filter_market_listings(listings, Some("PROVIDER"), None);
         assert_eq!(searched.len(), 1);
         assert_eq!(searched[0].package, "provider-one");
+    }
+
+    #[test]
+    fn npm_missing_cache_entry_marks_listing_unpublished() {
+        let mut cache = NpmInfoCache::default();
+        cache.packages.insert(
+            "@scope/missing".to_string(),
+            NpmCacheEntry {
+                fetched_at: 1,
+                missing: true,
+                info: NpmPackageInfo::default(),
+            },
+        );
+        let mut listing = MarketPluginListing {
+            package: "@scope/missing".to_string(),
+            ..MarketPluginListing::default()
+        };
+
+        apply_cached_npm_info(&mut listing, &cache);
+
+        assert_eq!(listing.npm_published, Some(false));
+        assert_eq!(listing.latest_version, None);
+    }
+
+    #[test]
+    fn successful_cache_entry_marks_listing_published() {
+        let mut cache = NpmInfoCache::default();
+        cache.packages.insert(
+            "published".to_string(),
+            NpmCacheEntry {
+                fetched_at: 1,
+                missing: false,
+                info: NpmPackageInfo {
+                    version: "1.2.3".to_string(),
+                    ..NpmPackageInfo::default()
+                },
+            },
+        );
+        let mut listing = MarketPluginListing {
+            package: "published".to_string(),
+            ..MarketPluginListing::default()
+        };
+
+        apply_cached_npm_info(&mut listing, &cache);
+
+        assert_eq!(listing.npm_published, Some(true));
+        assert_eq!(listing.latest_version.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn hide_unpublished_listings_keeps_installed_and_unknown_rows() {
+        let mut listings = vec![
+            MarketPluginListing {
+                package: "missing".to_string(),
+                npm_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "missing-installed".to_string(),
+                installed: true,
+                npm_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "unknown".to_string(),
+                npm_published: None,
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "published".to_string(),
+                npm_published: Some(true),
+                ..MarketPluginListing::default()
+            },
+        ];
+
+        hide_unpublished_listings(&mut listings);
+
+        let packages = listings
+            .iter()
+            .map(|listing| listing.package.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(packages, vec!["missing-installed", "unknown", "published"]);
+    }
+
+    #[test]
+    fn old_npm_cache_entries_default_to_known() {
+        let cache: NpmInfoCache = serde_json::from_value(json!({
+            "packages": {
+                "old": {
+                    "fetched_at": 1,
+                    "info": { "version": "2.0.0" }
+                }
+            }
+        }))
+        .unwrap();
+
+        let entry = cache.packages.get("old").expect("old cache entry");
+        assert!(!entry.missing);
+        assert_eq!(entry.info.version, "2.0.0");
     }
 
     #[test]

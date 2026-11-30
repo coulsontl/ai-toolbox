@@ -33,7 +33,7 @@ use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
 
 use super::agent_rt::store::{self as agent_store, AgentModelRecord};
-use super::agent_rt::{self, AgentManifest};
+use super::agent_rt::{self, AgentManifest, AgentSource};
 use super::gateway_bridge::{
     self, npm_to_ai_protocol, PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
     PluginProviderRow,
@@ -57,6 +57,9 @@ pub struct PluginCliTarget {
     pub mode: String,
     pub supported: bool,
     pub reason: Option<String>,
+    /// Brand key of a plugin agent's manifest icon; `None` for built-in tabs.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 /// Every coding sub-tab in sidebar order.
@@ -154,21 +157,28 @@ pub fn cli_targets() -> Vec<PluginCliTarget> {
                 mode: (*mode).to_string(),
                 supported,
                 reason: (!supported).then(|| ANTIGRAVITY_REASON.to_string()),
+                icon: None,
             }
         })
         .collect()
 }
 
-#[tauri::command]
-pub fn plugins_list_cli_targets(
-    manager: State<'_, PluginManagerState>,
-) -> Vec<PluginCliTarget> {
+/// Static coding tabs plus every enabled plugin CLI agent, in sidebar order.
+///
+/// Built-in agents also have to be installed: uninstalling one removes its tab
+/// while marketplace agent packages only follow their enable switch.
+fn cli_targets_for_manager(manager: &PluginManagerState) -> Vec<PluginCliTarget> {
     let mut targets = cli_targets();
-    let Ok(discovery) = agent_rt::discovery_for_manager(manager.inner()) else {
+    let Ok(discovery) = agent_rt::discovery_for_manager(manager) else {
         return targets;
     };
     let enabled = agent_store::load_agent_enabled_map(manager.db()).unwrap_or_default();
     for agent in discovery.agents {
+        if agent.source == AgentSource::Builtin
+            && !agent_store::is_builtin_agent_installed(manager.db(), &agent.id).unwrap_or(false)
+        {
+            continue;
+        }
         if !enabled.get(&agent.id).copied().unwrap_or(true) {
             continue;
         }
@@ -178,9 +188,17 @@ pub fn plugins_list_cli_targets(
             mode: "agent_cli".to_string(),
             supported: true,
             reason: None,
+            icon: Some(agent.icon.clone()),
         });
     }
     targets
+}
+
+#[tauri::command]
+pub fn plugins_list_cli_targets(
+    manager: State<'_, PluginManagerState>,
+) -> Vec<PluginCliTarget> {
+    cli_targets_for_manager(manager.inner())
 }
 
 const AGENT_CLI_PREFIX: &str = "agent:";
@@ -200,6 +218,11 @@ fn require_enabled_agent(
         .into_iter()
         .find(|agent| agent.id == agent_id)
         .ok_or_else(|| format!("Unknown agent CLI '{agent_id}'"))?;
+    if agent.source == AgentSource::Builtin
+        && !agent_store::is_builtin_agent_installed(manager.db(), &agent.id)?
+    {
+        return Err(format!("Agent CLI '{}' is not installed", agent.name));
+    }
     if !agent_store::is_agent_enabled(manager.db(), &agent.id)? {
         return Err(format!("Agent CLI '{}' is disabled", agent.name));
     }
@@ -1658,6 +1681,7 @@ mod tests {
                 target.mode.as_str(),
                 "gateway_takeover" | "direct_plugin_route"
             ));
+            assert!(target.icon.is_none(), "static tabs carry no agent icon");
         }
         let antigravity = targets
             .iter()
@@ -1669,6 +1693,34 @@ mod tests {
             .iter()
             .filter(|target| target.cli_key != "antigravity")
             .all(|target| target.supported && target.reason.is_none()));
+    }
+
+    #[test]
+    fn agent_cli_targets_carry_the_manifest_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, dir.path().join("app-data"));
+        agent_store::set_builtin_agent_installed(manager.db(), "antigravity_app", true).unwrap();
+
+        let targets = cli_targets_for_manager(&manager);
+        let agent = targets
+            .iter()
+            .find(|target| target.cli_key == "agent:antigravity_app")
+            .expect("built-in Antigravity agent target");
+        assert_eq!(agent.mode, "agent_cli");
+        assert_eq!(agent.icon.as_deref(), Some("antigravity"));
+    }
+
+    #[test]
+    fn uninstalled_builtin_agents_get_no_cli_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, dir.path().join("app-data"));
+
+        let targets = cli_targets_for_manager(&manager);
+        assert!(targets
+            .iter()
+            .all(|target| !target.cli_key.starts_with("agent:")));
     }
 
     #[test]

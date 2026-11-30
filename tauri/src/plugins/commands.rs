@@ -1,6 +1,6 @@
 //! Tauri commands for the gateway plugin system.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -20,9 +20,9 @@ use super::store;
 use super::tools_mcp;
 use super::types::{
     empty_json_object, GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing,
-    MarketSourceRecord, PluginAccountMetaRecord, PluginPageSession, PluginProviderOptionValue,
-    PluginSettings, PluginToolDto, PluginToolsSummaryDto, RegisteredPluginAction,
-    RegisteredPluginPage, RegisteredPluginPanel,
+    MarketSourceRecord, PluginAccountMetaRecord, PluginKind, PluginPageSession,
+    PluginProviderOptionValue, PluginSettings, PluginToolDto, PluginToolsSummaryDto,
+    RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel,
 };
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
@@ -197,6 +197,51 @@ pub async fn plugins_update_plugins(
     update_plugins(&manager, &app, plugin_id.as_deref()).await
 }
 
+/// Built-in agents ship inside the binary and never get an install row, so the
+/// plugin center receives virtual records for them, ahead of installed packages.
+/// They only appear once the user installed them from the market; the enable
+/// switch and the installed flag live in `plugin_entity` under the bare
+/// manifest id.
+fn list_installed_with_builtin_agents(
+    manager: &PluginManagerState,
+    mut installed: Vec<InstalledPluginRecord>,
+) -> Result<Vec<InstalledPluginRecord>, String> {
+    // Agent discovery is an enhancement, not a prerequisite: a broken agent
+    // package must never hide the real installed plugins.
+    let Ok(discovery) = super::agent_rt::discovery_for_manager(manager) else {
+        return Ok(installed);
+    };
+    let enabled = super::agent_rt::store::load_agent_enabled_map(manager.db()).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut records = discovery
+        .agents
+        .into_iter()
+        .filter(|agent| agent.source == super::agent_rt::AgentSource::Builtin)
+        .filter(|agent| {
+            super::agent_rt::store::is_builtin_agent_installed(manager.db(), &agent.id)
+                .unwrap_or(false)
+        })
+        .filter(|agent| seen.insert(agent.id.clone()))
+        .map(|agent| {
+            let id = agent.cli_key();
+            InstalledPluginRecord {
+                id: id.clone(),
+                spec: format!("builtin:{}", agent.id),
+                package_name: agent.id.clone(),
+                display_name: agent.name.clone(),
+                version: agent.version.clone(),
+                kind: PluginKind::Agent,
+                enabled: enabled.get(&agent.id).copied().unwrap_or(true),
+                source_type: "builtin".to_string(),
+                icon: agent.icon.clone(),
+                ..InstalledPluginRecord::default()
+            }
+        })
+        .collect::<Vec<_>>();
+    records.append(&mut installed);
+    Ok(records)
+}
+
 #[tauri::command]
 pub fn plugins_list_installed(
     manager: State<'_, PluginManagerState>,
@@ -205,7 +250,7 @@ pub fn plugins_list_installed(
     // The manifest refresh may have added or removed `magpie.hooks`, and the
     // gateway reads the cached flag on every request.
     manager.host().refresh_gateway_hooks_flag();
-    Ok(installed)
+    list_installed_with_builtin_agents(manager.inner(), installed)
 }
 
 #[tauri::command]
@@ -743,6 +788,60 @@ pub async fn plugins_refresh_markets(
     Ok(refreshed)
 }
 
+/// Third-party agent packages are installed from the plugins page, not the
+/// market; the market's Agent filter only offers the host's built-in agents.
+fn remove_third_party_agent_listings(listings: &mut Vec<MarketPluginListing>) {
+    listings.retain(|listing| PluginKind::from_listing_kind(&listing.kind) != PluginKind::Agent);
+}
+
+/// Built-in agents are host features rather than market packages, so the
+/// market view injects them itself. They are not tied to a market id and are
+/// built after npm enrichment, which must never see a `builtin:*` package.
+fn builtin_agent_market_listings(
+    manager: &PluginManagerState,
+    search: Option<&str>,
+    kind: Option<&str>,
+) -> Vec<MarketPluginListing> {
+    let Ok(discovery) = super::agent_rt::discovery_for_manager(manager) else {
+        return Vec::new();
+    };
+    let listings = discovery
+        .agents
+        .into_iter()
+        .filter(|agent| agent.source == super::agent_rt::AgentSource::Builtin)
+        .map(|agent| {
+            let installed =
+                super::agent_rt::store::is_builtin_agent_installed(manager.db(), &agent.id)
+                    .unwrap_or(false);
+            let mut summary = BTreeMap::new();
+            match &agent.description_i18n {
+                Some(super::agent_rt::AgentLocalizedText::Localized { zh, en }) => {
+                    summary.insert("zh".to_string(), zh.clone());
+                    summary.insert("en".to_string(), en.clone());
+                }
+                Some(super::agent_rt::AgentLocalizedText::Text(text)) => {
+                    summary.insert("en".to_string(), text.clone());
+                }
+                None => {}
+            }
+            MarketPluginListing {
+                package: format!("builtin:{}", agent.id),
+                name: agent.name.clone(),
+                icon: agent.icon.clone(),
+                kind: "agent".to_string(),
+                summary,
+                installed,
+                installed_version: installed.then(|| agent.version.clone()),
+                latest_version: Some(agent.version.clone()),
+                description: agent.description.clone(),
+                builtin_agent_id: Some(agent.id.clone()),
+                ..MarketPluginListing::default()
+            }
+        })
+        .collect();
+    market::filter_market_listings(listings, search, kind)
+}
+
 #[tauri::command]
 pub async fn plugins_market_listings(
     manager: State<'_, PluginManagerState>,
@@ -786,7 +885,16 @@ pub async fn plugins_market_listings(
 
     let installed = installed_by_package(db)?;
     let merged = market::merge_market_listings(&markets, &installed);
+    // npm search cannot tell an agent package from a provider package (it only
+    // sees keywords), so remember the registry's agent packages and keep the
+    // online search from adding them back as provider listings.
+    let hidden_agent_packages: HashSet<String> = merged
+        .iter()
+        .filter(|listing| PluginKind::from_listing_kind(&listing.kind) == PluginKind::Agent)
+        .map(|listing| listing.package.clone())
+        .collect();
     let mut listings = market::filter_market_listings(merged, search.as_deref(), kind.as_deref());
+    remove_third_party_agent_listings(&mut listings);
 
     market::enrich_listings_with_npm_info(
         &client,
@@ -795,6 +903,7 @@ pub async fn plugins_market_listings(
         &mut listings,
     )
     .await;
+    market::hide_unpublished_listings(&mut listings);
 
     if include_npm_search.unwrap_or(false) {
         if let Some(query) = search
@@ -804,10 +913,12 @@ pub async fn plugins_market_listings(
         {
             match market::search_npm(&client, &settings.npm_registry, query).await {
                 Ok(hits) => {
-                    let hits = market::filter_market_listings(hits, None, kind.as_deref());
+                    let mut hits = market::filter_market_listings(hits, None, kind.as_deref());
+                    remove_third_party_agent_listings(&mut hits);
                     let mut known: HashSet<String> = listings
                         .iter()
                         .map(|listing| listing.package.clone())
+                        .chain(hidden_agent_packages.iter().cloned())
                         .collect();
                     for mut hit in hits {
                         if !known.insert(hit.package.clone()) {
@@ -827,7 +938,11 @@ pub async fn plugins_market_listings(
         }
     }
 
-    Ok(listings)
+    // Built-in agents are not market packages, so they go first and skip npm
+    // enrichment; the filter above already applied the page's search/kind.
+    let mut builtin = builtin_agent_market_listings(&manager, search.as_deref(), kind.as_deref());
+    builtin.append(&mut listings);
+    Ok(builtin)
 }
 
 #[tauri::command]
@@ -1543,6 +1658,124 @@ pub async fn plugins_sync_tools_mcp_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_plugins_include_builtin_agents_as_virtual_records() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
+        crate::plugins::agent_rt::store::set_builtin_agent_installed(
+            &db,
+            "antigravity_app",
+            true,
+        )
+        .unwrap();
+        crate::plugins::agent_rt::store::set_agent_enabled(&db, "antigravity_app", false).unwrap();
+
+        let installed = vec![InstalledPluginRecord {
+            id: "demo".to_string(),
+            package_name: "demo".to_string(),
+            ..InstalledPluginRecord::default()
+        }];
+        let records = list_installed_with_builtin_agents(&manager, installed).unwrap();
+
+        assert_eq!(records.len(), 2);
+        let agent = &records[0];
+        assert_eq!(agent.id, "agent:antigravity_app");
+        assert_eq!(agent.spec, "builtin:antigravity_app");
+        assert_eq!(agent.package_name, "antigravity_app");
+        assert_eq!(agent.display_name, "Antigravity");
+        assert_eq!(agent.version, "1.0.0");
+        assert_eq!(agent.kind, PluginKind::Agent);
+        assert_eq!(agent.source_type, "builtin");
+        assert_eq!(agent.icon, "antigravity");
+        assert!(!agent.enabled);
+        assert_eq!(records[1].id, "demo");
+    }
+
+    #[test]
+    fn uninstalled_builtin_agents_are_hidden_from_the_installed_list() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db, root.path().join("app-data"));
+
+        let installed = vec![InstalledPluginRecord {
+            id: "demo".to_string(),
+            package_name: "demo".to_string(),
+            ..InstalledPluginRecord::default()
+        }];
+        let records = list_installed_with_builtin_agents(&manager, installed).unwrap();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "demo");
+    }
+
+    #[test]
+    fn market_listings_drop_third_party_agent_packages_only() {
+        let mut listings = vec![
+            MarketPluginListing {
+                package: "agent-package".to_string(),
+                kind: "agent".to_string(),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "provider-package".to_string(),
+                kind: String::new(),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "page-package".to_string(),
+                kind: "page".to_string(),
+                ..MarketPluginListing::default()
+            },
+        ];
+
+        remove_third_party_agent_listings(&mut listings);
+
+        assert_eq!(
+            listings
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["provider-package", "page-package"]
+        );
+    }
+
+    #[test]
+    fn builtin_agent_market_listing_describes_the_host_agent() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
+
+        let listings = builtin_agent_market_listings(&manager, None, None);
+        let listing = listings
+            .iter()
+            .find(|listing| listing.builtin_agent_id.as_deref() == Some("antigravity_app"))
+            .expect("built-in Antigravity listing");
+        assert_eq!(listing.package, "builtin:antigravity_app");
+        assert_eq!(listing.name, "Antigravity");
+        assert_eq!(listing.kind, "agent");
+        assert!(!listing.installed);
+        assert!(listing.installed_version.is_none());
+        assert_eq!(listing.latest_version.as_deref(), Some("1.0.0"));
+
+        crate::plugins::agent_rt::store::set_builtin_agent_installed(
+            &db,
+            "antigravity_app",
+            true,
+        )
+        .unwrap();
+        let listings = builtin_agent_market_listings(&manager, None, None);
+        let listing = listings
+            .iter()
+            .find(|listing| listing.builtin_agent_id.as_deref() == Some("antigravity_app"))
+            .expect("installed built-in Antigravity listing");
+        assert!(listing.installed);
+        assert_eq!(listing.installed_version.as_deref(), Some("1.0.0"));
+
+        // The market's provider filter must not surface the built-in agent.
+        assert!(builtin_agent_market_listings(&manager, None, Some("provider")).is_empty());
+    }
 
     #[test]
     fn provider_listing_carries_saved_option_values() {

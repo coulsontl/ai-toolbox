@@ -123,6 +123,10 @@ export interface MarketPluginListing {
   repository?: string | null;
   homepage?: string | null;
   license?: string | null;
+  /** `false` only when npm explicitly answered 404; `null` means unknown. */
+  npmPublished?: boolean | null;
+  /** Set for host built-in agents; install them through the agent commands. */
+  builtinAgentId?: string | null;
 }
 
 export interface PluginSettings {
@@ -373,6 +377,8 @@ export interface PluginCliTarget {
   mode: 'gateway_takeover' | 'direct_plugin_route' | 'agent_cli';
   supported: boolean;
   reason?: string | null;
+  /** Brand key the agent manifest declares; absent for built-in CLI tabs. */
+  icon?: string | null;
 }
 
 export interface AddPluginProviderToCliInput {

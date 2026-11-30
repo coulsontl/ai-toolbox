@@ -20,6 +20,7 @@ import { McpButton } from '@/features/coding/mcp';
 import { ImageButton } from '@/features/coding/image';
 import { GatewayButton } from '@/features/coding/gateway';
 import { PluginsButton } from '@/features/coding/plugins';
+import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import { MiniBrowserButton } from '@/features/mini-browser';
 import KeepAliveOutlet from '@/components/layout/KeepAliveOutlet';
 import { PAGE_ROUTES } from '@/app/routeConfig';
@@ -193,6 +194,9 @@ const MainLayout: React.FC = () => {
               // static-key scanner from seeing an empty translation key.
               labelKey: 'agentCli.sourcePlugin',
               label: target.label,
+              icon: target.icon
+                ? <ToolIcon toolKey={target.icon} label={target.label} size={16} />
+                : undefined,
               path: `/coding/agent/${encodeURIComponent(target.cliKey.slice('agent:'.length))}`,
             })),
         );
@@ -393,7 +397,7 @@ const MainLayout: React.FC = () => {
                           ) : tab.key === 'zcode' ? (
                             <Zhipu.Color size={16} className={styles.tabIconColor} />
                           ) : tab.key.startsWith('agent:') ? (
-                            <RobotOutlined className={styles.tabIconColor} />
+                            tab.icon ?? <RobotOutlined className={styles.tabIconColor} />
                           ) : TAB_ICONS[tab.key] ? (
                             <img src={TAB_ICONS[tab.key]} className={styles.tabIcon} alt="" />
                           ) : null}

@@ -60,6 +60,9 @@ export type ModelFormMessageKey =
 
 export type ModelFormMessageOverrides = Partial<Record<ModelFormMessageKey, string>>;
 
+/** One checkbox of the shared "capabilities" row. */
+export type ModelFormCapability = 'reasoning' | 'toolCall' | 'temperature' | 'attachment';
+
 
 
 // Modality options for input/output
@@ -133,6 +136,15 @@ interface ModelFormModalProps {
   apiOptions?: Array<{ value: string; label: string }>;
   /** Whether to show reasoning as a standalone model capability (Pi only) */
   showReasoning?: boolean;
+  /**
+   * Which capability checkboxes the form offers.
+   *
+   * Omit to keep the historical sets: the `showModalities` form renders all
+   * four capabilities, the `showReasoning`-only form renders `reasoning`.
+   * Callers that need another combination (plugin agents use reasoning +
+   * attachment without modalities) pass the list explicitly.
+   */
+  visibleCapabilities?: ModelFormCapability[];
   /** Whether to show Pi thinking level map JSON */
   showThinkingLevelMap?: boolean;
   /** Whether to show a single-value per-model thinking level Select (Hermes). */
@@ -199,6 +211,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   showApi = false,
   apiOptions = [],
   showReasoning = false,
+  visibleCapabilities,
   showThinkingLevelMap = false,
   showThinkingLevel = false,
   thinkingLevelOptions = [],
@@ -262,6 +275,22 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
       .filter(([type]) => type !== npmType)
       .flatMap(([, models]) => models);
   }, [npmType, presetModelsVersion]);
+
+  /**
+   * Capability checkboxes this form offers, and therefore the only capability
+   * fields it may write on submit. Omitted prop keeps the old behaviour.
+   */
+  const effectiveCapabilities = React.useMemo<ModelFormCapability[]>(() => {
+    if (visibleCapabilities) {
+      return visibleCapabilities;
+    }
+    return showModalities
+      ? ['reasoning', 'toolCall', 'temperature', 'attachment']
+      : ['reasoning'];
+  }, [visibleCapabilities, showModalities]);
+
+  const capabilityVisible = (capability: ModelFormCapability) =>
+    effectiveCapabilities.includes(capability);
 
   const handlePresetSelect = (preset: PresetModel) => {
     // When editing, don't override the model ID
@@ -329,14 +358,23 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
       }
     }
 
-    // Set capability fields from preset
+    // Set capability fields from preset — only for checkboxes this form shows,
+    // so a hidden capability never changes behind the scenes.
     if (showModalities || showReasoning) {
-      setCapReasoning(preset.reasoning !== undefined ? preset.reasoning : true);
+      if (capabilityVisible('reasoning')) {
+        setCapReasoning(preset.reasoning !== undefined ? preset.reasoning : true);
+      }
+      if (capabilityVisible('attachment')) {
+        setCapAttachment(preset.attachment !== undefined ? preset.attachment : false);
+      }
     }
     if (showModalities) {
-      setCapAttachment(preset.attachment !== undefined ? preset.attachment : false);
-      setCapToolCall(preset.tool_call !== undefined ? preset.tool_call : true);
-      setCapTemperature(preset.temperature !== undefined ? preset.temperature : true);
+      if (capabilityVisible('toolCall')) {
+        setCapToolCall(preset.tool_call !== undefined ? preset.tool_call : true);
+      }
+      if (capabilityVisible('temperature')) {
+        setCapTemperature(preset.temperature !== undefined ? preset.temperature : true);
+      }
     }
 
     setPresetsExpanded(false);
@@ -569,12 +607,20 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
 
         // Set capability fields (default to false when editing/copying existing model without values)
         if (showModalities || showReasoning) {
-          setCapReasoning(initialValues.reasoning !== undefined ? initialValues.reasoning : false);
+          if (capabilityVisible('reasoning')) {
+            setCapReasoning(initialValues.reasoning !== undefined ? initialValues.reasoning : false);
+          }
+          if (capabilityVisible('attachment')) {
+            setCapAttachment(initialValues.attachment !== undefined ? initialValues.attachment : false);
+          }
         }
         if (showModalities) {
-          setCapAttachment(initialValues.attachment !== undefined ? initialValues.attachment : false);
-          setCapToolCall(initialValues.tool_call !== undefined ? initialValues.tool_call : false);
-          setCapTemperature(initialValues.temperature !== undefined ? initialValues.temperature : false);
+          if (capabilityVisible('toolCall')) {
+            setCapToolCall(initialValues.tool_call !== undefined ? initialValues.tool_call : false);
+          }
+          if (capabilityVisible('temperature')) {
+            setCapTemperature(initialValues.temperature !== undefined ? initialValues.temperature : false);
+          }
         }
       } else {
         form.resetFields();
@@ -755,7 +801,17 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
       }
 
       if (showModalities || showReasoning) {
-        result.reasoning = capReasoning;
+        if (capabilityVisible('reasoning')) {
+          result.reasoning = capReasoning;
+        }
+        // The attachment checkbox belongs to the shared capability row, which
+        // also renders without the modalities editor (plugin agents use
+        // reasoning + attachment only). V2 has no attachment flag: there the
+        // input modality list is the source of truth and the field is neither
+        // shown nor submitted.
+        if (!attachmentViaModalities && capabilityVisible('attachment')) {
+          result.attachment = capAttachment;
+        }
       }
 
       if (showCost) {
@@ -766,14 +822,12 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
       }
 
       if (showModalities) {
-        // V2 has no attachment flag: the input modality list is the source of
-        // truth, so the field is neither shown nor submitted. The V1 checkbox
-        // state is `capAttachment`, seeded from presets/initial values above.
-        if (!attachmentViaModalities) {
-          result.attachment = capAttachment;
+        if (capabilityVisible('toolCall')) {
+          result.tool_call = capToolCall;
         }
-        result.tool_call = capToolCall;
-        result.temperature = capTemperature;
+        if (capabilityVisible('temperature')) {
+          result.temperature = capTemperature;
+        }
       }
 
       onSuccess(result);
@@ -795,6 +849,43 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
    */
   const getKey = (key: ModelFormMessageKey, params?: Record<string, unknown>) =>
     messageOverrides?.[key] ?? t(`common.model.${key}`, params);
+
+  /**
+   * The capability row, shared by the modalities form (inside advanced
+   * settings) and the reasoning-only form (standalone). Which checkboxes
+   * appear is `effectiveCapabilities`.
+   */
+  const capabilityCheckboxes = (
+    <>
+      {capabilityVisible('reasoning') && (
+        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capReasoning} onChange={(e) => setCapReasoning(e.target.checked)}>
+          {getKey('reasoning')}
+        </Checkbox>
+      )}
+      {capabilityVisible('toolCall') && (
+        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capToolCall} onChange={(e) => setCapToolCall(e.target.checked)}>
+          {getKey('toolCall')}
+        </Checkbox>
+      )}
+      {capabilityVisible('temperature') && (
+        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capTemperature} onChange={(e) => setCapTemperature(e.target.checked)}>
+          {getKey('temperatureSetting')}
+        </Checkbox>
+      )}
+      {capabilityVisible('attachment') && (
+        <Checkbox
+          styles={MODEL_FORM_CHECKBOX_STYLES}
+          checked={attachmentViaModalities
+            ? inputModalities.some((item) => item === 'image' || item === 'pdf')
+            : capAttachment}
+          disabled={attachmentViaModalities}
+          onChange={(event) => setCapAttachment(event.target.checked)}
+        >
+          {getKey('attachment')}
+        </Checkbox>
+      )}
+    </>
+  );
 
   const limitRules = limitRequired
     ? [
@@ -1022,9 +1113,9 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
             label={getKey('capabilities')}
             extra={<Text type="secondary" style={{ fontSize: 12 }}>{getKey('capabilitiesHint', { tool: toolName ?? '' })}</Text>}
           >
-            <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capReasoning} onChange={(e) => setCapReasoning(e.target.checked)}>
-              {getKey('reasoning')}
-            </Checkbox>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
+              {capabilityCheckboxes}
+            </div>
           </Form.Item>
         )}
 
@@ -1093,25 +1184,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                       extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('common.model.capabilitiesHint')}</Text>}
                     >
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
-                        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capReasoning} onChange={(e) => setCapReasoning(e.target.checked)}>
-                          {t('common.model.reasoning')}
-                        </Checkbox>
-                        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capToolCall} onChange={(e) => setCapToolCall(e.target.checked)}>
-                          {t('common.model.toolCall')}
-                        </Checkbox>
-                        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capTemperature} onChange={(e) => setCapTemperature(e.target.checked)}>
-                          {t('common.model.temperatureSetting')}
-                        </Checkbox>
-                        <Checkbox
-                          styles={MODEL_FORM_CHECKBOX_STYLES}
-                          checked={attachmentViaModalities
-                            ? inputModalities.some((item) => item === 'image' || item === 'pdf')
-                            : capAttachment}
-                          disabled={attachmentViaModalities}
-                          onChange={(event) => setCapAttachment(event.target.checked)}
-                        >
-                          {t('common.model.attachment')}
-                        </Checkbox>
+                        {capabilityCheckboxes}
                       </div>
                       {attachmentViaModalities && (
                         <Text type="secondary" style={{ fontSize: 12 }}>

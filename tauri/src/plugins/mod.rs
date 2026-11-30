@@ -7,6 +7,7 @@
 //! host process, one compiled middleware set and one page server.
 
 pub mod agent_commands;
+pub mod agent_prompt;
 pub mod agent_rt;
 pub mod background_tasks;
 pub mod bun_host;
@@ -253,21 +254,37 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         cli_integration::plugins_add_provider_to_cli,
         cli_integration::plugins_sync_cli_provider_models,
         // Plugin CLI agents (`magpie.agent`)
-        agent_commands::plugin_agents_list,
-        agent_commands::plugin_agents_set_enabled,
-        agent_commands::plugin_cli_providers_list,
-        agent_commands::plugin_cli_provider_create,
-        agent_commands::plugin_cli_provider_update,
-        agent_commands::plugin_cli_provider_delete,
-        agent_commands::plugin_cli_provider_set_disabled,
-        agent_commands::plugin_cli_providers_reorder,
-        agent_commands::plugin_cli_provider_apply,
-        agent_commands::plugin_cli_restore_direct,
-        agent_commands::plugin_cli_takeover_status,
-        agent_commands::plugin_cli_diagnose,
-        agent_commands::plugin_cli_list_models,
-        agent_commands::plugin_cli_fetch_models,
-        agent_commands::plugin_cli_test_connectivity,
+        agent_commands::plugins_agents_list,
+        agent_commands::plugins_agents_set_enabled,
+        agent_commands::plugins_agents_install,
+        agent_commands::plugins_agents_uninstall,
+        agent_commands::plugins_agents_set_official_account_index,
+        agent_commands::plugins_cli_providers_list,
+        agent_commands::plugins_cli_provider_create,
+        agent_commands::plugins_cli_provider_update,
+        agent_commands::plugins_cli_provider_delete,
+        agent_commands::plugins_cli_provider_set_disabled,
+        agent_commands::plugins_cli_providers_reorder,
+        agent_commands::plugins_cli_provider_apply,
+        agent_commands::plugins_cli_preview_config,
+        agent_commands::plugins_cli_official_accounts_status,
+        agent_commands::plugins_cli_common_config_get,
+        agent_commands::plugins_cli_common_config_save,
+        agent_commands::plugins_cli_restore_direct,
+        agent_commands::plugins_cli_takeover_status,
+        agent_commands::plugins_cli_diagnose,
+        agent_commands::plugins_cli_list_models,
+        agent_commands::plugins_cli_fetch_models,
+        agent_commands::plugins_cli_test_connectivity,
+        // Plugin CLI agent global prompt presets (`agent:<id>` scope)
+        agent_prompt::plugins_cli_prompt_configs_list,
+        agent_prompt::plugins_cli_prompt_config_create,
+        agent_prompt::plugins_cli_prompt_config_update,
+        agent_prompt::plugins_cli_prompt_config_delete,
+        agent_prompt::plugins_cli_prompt_config_apply,
+        agent_prompt::plugins_cli_prompt_config_disable,
+        agent_prompt::plugins_cli_prompt_configs_reorder,
+        agent_prompt::plugins_cli_prompt_local_save,
     ];
     handler(invoke)
 }

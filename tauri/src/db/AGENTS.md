@@ -12,6 +12,7 @@
 - **schema 版本的事实源是 SQLite 自己的 `PRAGMA user_version`，没有 `_migrations` 台账表**（`_migrations` 是 OMO 配置文件里的概念，别找错地方）。当前目标版本是常量 `migrations::TARGET_SCHEMA_VERSION`，历史版本号是冻结契约。
 - **没有应用层迁移台账表**：v34 已删除历史的 `app_migration`（SurrealDB 时代的一次性数据迁移记录，早已无读写点）。schema 版本只认 `PRAGMA user_version`。
 - v35 把剩余的功能域表收敛为四张 `(kind, id)` 作用域表：`skill_entity` / `mcp_entity` / `sync_entity` / `image_entity`。v38 新增 `plugin_entity`（kind 作用域，承载网关插件安装记录 / 市场源 / 供应商选项 / 账号元数据 / 设置），当前 `ALL_TABLES` 共 15 张 JSONB 表。
+- v39 是一次性设置数据迁移：只对已有 `settings.visible_tabs` 数组补入 `plugins`（优先插在 `image` 前），解决自定义排序用户升级后插件页默认不显示的问题。它必须留在 DB 迁移里而不是 adapter 归一化里——迁移只跑一次，用户之后在设置里关闭插件页仍然有效；空数组视为用户显式全部关闭，不补。
 - v36 预留计价基准与上下文分档，不接功能：`proxy_request_logs.pricing_model` / `pricing_tier`（均可空），`usage_daily_rollups.request_model` / `pricing_model` / `pricing_tier`（`NOT NULL DEFAULT ''`，追加进主键），`model_pricing.context_tiers`（`TEXT NOT NULL DEFAULT '[]'`，JSON 数组，存高于基础价的阈值档位）。所有现有写入都省略它们，因此值保持 `NULL` / `''` / `'[]'`，rollup 与查价逻辑不变。v36 同时把 `gateway_session_usage_state` 改名为 `usage_session_state`，与 `usage_daily_rollups` 的前缀保持一致。
 - 表名的唯一来源是 `schema::DbTable`；表名与 JSON 字段路径都要经过 identifier 校验（字母/数字/下划线，首字符必须是字母或下划线），外部输入不得直接 `format!` 进 SQL。
 - **`DbTable` 是「带作用域的表的引用」，不是表本身**：`CliProvider(Cli::Codex)` 与 `CliProvider(Cli::Kimi)` 都是 `cli_provider`；`SkillEntity(Skill)` 与 `SkillEntity(Group)` 都是 `skill_entity`。作用域由变体自己携带（`DbTable::scope()`），所有 helper 自动加 `cli_key` / `kind` 谓词，**不需要也不允许调用方另传**。

@@ -4,13 +4,56 @@
 // `~/.antigravity/settings.json`. Neither version reads the other file, so the
 // host patches both; a file that does not exist is created and removed again on
 // restore. This module is pure: it never reads or writes files.
+//
+// Official accounts reuse the native Antigravity account storage (OS credential
+// store `gemini:antigravity`); `managed` mode is implemented by the host.
 
 export const agent = {
   id: "antigravity_app",
-  name: "Antigravity App",
+  name: {
+    zh: "Antigravity",
+    en: "Antigravity",
+  },
   icon: "antigravity",
-  description: "Google Antigravity desktop app through the AI Toolbox gateway.",
+  description: {
+    zh: "⚠️ 当前版本正在开发中，请勿安装。\n\n通过 AI Toolbox 网关使用 Google Antigravity 桌面版。",
+    en: "⚠️ This version is still under development. Do not install it.\n\nGoogle Antigravity desktop app through the AI Toolbox gateway.",
+  },
   version: "1.0.0",
+  capabilities: {
+    docsUrl: "https://antigravity.google/docs/overview/",
+    // No `sessionTool`: the App stores sessions under `~/.gemini/antigravity`
+    // (`.pb` files plus `conversation_summaries.db`), while the shared session
+    // manager's `antigravity` tool only parses the CLI store
+    // (`~/.gemini/antigravity-cli`). They are different data sets and the
+    // shared SessionManagerPanel has no App parser, so declaring one here would
+    // show the CLI's sessions on the App page.
+    previewConfig: true,
+    // The common-config editor only touches the primary JSON file and hides
+    // every field the gateway takeover owns.
+    commonConfig: true,
+    // Global prompt presets write `library.instructions` below. The native
+    // Antigravity CLI reads the same shared rules file, so a preset applies to
+    // both the desktop app and the CLI.
+    prompt: true,
+    officialAccounts: {
+      // The host reuses the native Antigravity account storage; no credential
+      // paths are declared here.
+      mode: "managed",
+      tool: "antigravity",
+      conflictWithGateway: true,
+    },
+    providerList: {
+      batchTest: true,
+      dragSort: true,
+    },
+    // The card's model list owns add/edit/copy/delete/set-primary/drag order
+    // and batch delete; the provider dialog only edits connection fields.
+    models: {
+      management: "full",
+    },
+    // detailPanel / connectivityStatus are added in later stages.
+  },
   config: "~/.gemini/config/config.json",
   model: "models.defaultModelId",
   prefix: "",
@@ -77,7 +120,9 @@ export const agent = {
     },
   ],
   library: {
-    instructions: null,
+    // Shared global rules file: the native Antigravity CLI also reads this
+    // path, so prompt presets and hand-written rules stay in one place.
+    instructions: "~/.gemini/config/GEMINI.md",
     mcp: null,
     mcpFormat: null,
     skills: null,
@@ -139,7 +184,7 @@ export function diagnose({ probes }) {
         en: "Gateway mode and Google sign-in are mutually exclusive",
       },
       message: {
-        zh: "Antigravity 的网关配置与 Google 官方登录/官方模型不能同时使用。切换网关配置后必须重启 Antigravity App 才会生效。",
+        zh: "Antigravity 的网关配置与 Google 官方登录/官方模型不能同时使用。切换网关配置后必须重启 Antigravity 才会生效。",
         en: "Antigravity cannot use the gateway configuration and Google sign-in/official models at the same time. Restart Antigravity after changing the gateway settings.",
       },
     },
@@ -153,7 +198,7 @@ export function diagnose({ probes }) {
         en: "Google sign-in credentials detected",
       },
       message: {
-        zh: "检测到 Google 登录状态。请在 Antigravity 中退出 Google 账号，再重启 App 使用网关模型。",
+        zh: "检测到 Google 登录状态。请在 Antigravity 中退出 Google 账号，再重启 Antigravity 使用网关模型。",
         en: "Google sign-in was detected. Sign out of the Google account in Antigravity, then restart the app to use gateway models.",
       },
     });

@@ -76,3 +76,5 @@
 - 「添加到 CLI」弹窗把 `mode === 'agent_cli'` 的目标放进独立分组 `plugins.addToCli.group.agentCli`。agent 目标的账号策略不生效（网关选号），提交时统一传 `auto_rotate`。
 - 结果列表的「打开 CLI」链接由 `getPluginCliPath` 解析：`agent:<id>` -> `/coding/agent/<encodeURIComponent(id)>`，不要把它 lowercase。
 - Agent 页面本身在 `web/features/coding/agent_cli/`，不放进本目录；本目录只负责分类、市场与"添加到 CLI"入口。
+- 市场 Agent 页只展示内置 agent：`plugins_market_listings` 会清掉 registry / npm 搜索里的第三方 `kind=agent` 包，并在结果最前面注入 `builtin:<id>` 内置 agent listing（带 `builtinAgentId`）；内置 agent 不参与 npm 补全，也不受市场源筛选限制。
+- 内置 agent 的安装/卸载走 `plugins_agents_install` / `plugins_agents_uninstall`，不走 npm 安装；安装=启用，卸载=回到未安装并隐藏顶部入口，但保留 provider、账号与登录状态。已安装列表的内置 agent 行显示卸载按钮，确认弹窗不提供“同时删除本地数据”。

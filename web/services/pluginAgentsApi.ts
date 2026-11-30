@@ -47,11 +47,53 @@ export interface AgentLibrary {
   skills?: string | null;
 }
 
+export type AgentOfficialAccountsMode = 'none' | 'detect' | 'managed';
+export type AgentModelManagement = 'provider' | 'full';
+
+export interface AgentOfficialAccountsCapability {
+  mode?: AgentOfficialAccountsMode;
+  /** Native implementation reused in `managed` mode (currently `antigravity`). */
+  tool?: string | null;
+  credentials?: string[];
+  conflictWithGateway?: boolean;
+}
+
+export interface AgentProviderListCapability {
+  batchTest?: boolean;
+  dragSort?: boolean;
+  detailPanel?: boolean;
+  connectivityStatus?: boolean;
+}
+
+export interface AgentModelCapability {
+  management?: AgentModelManagement;
+}
+
+/** Manifest-declared page capabilities; omitted fields stay disabled. */
+export interface AgentCapabilities {
+  docsUrl?: string | null;
+  /**
+   * Shared session-manager tool id. It must parse this agent's own store:
+   * `antigravity` is the Antigravity CLI store, not the desktop App's.
+   */
+  sessionTool?: string | null;
+  previewConfig?: boolean;
+  customizeConfig?: boolean;
+  commonConfig?: boolean;
+  prompt?: boolean;
+  officialAccounts?: AgentOfficialAccountsCapability;
+  providerList?: AgentProviderListCapability;
+  models?: AgentModelCapability;
+}
+
 export interface AgentCliInfo {
   id: string;
   name: string;
+  nameI18n?: AgentLocalizedText | null;
   icon: string;
   description: string;
+  descriptionI18n?: AgentLocalizedText | null;
+  capabilities?: AgentCapabilities;
   version: string;
   notice: string;
   source: 'builtin' | 'plugin';
@@ -62,6 +104,8 @@ export interface AgentCliInfo {
   files: AgentFileInfo[];
   probes: AgentProbeInfo[];
   library?: AgentLibrary | null;
+  /** Sort position of the official-account card inside the provider list. */
+  officialAccountIndex: number;
 }
 
 export interface AgentLoadError {
@@ -94,6 +138,8 @@ export interface AgentProvider {
   apiFormat: AgentApiFormat;
   defaultModel: string;
   models: AgentModel[];
+  /** Free-form user note; display only, never used for routing. */
+  notes: string;
   isApplied: boolean;
   isDisabled: boolean;
   sortIndex: number;
@@ -108,6 +154,7 @@ export interface AgentProviderInput {
   apiFormat: AgentApiFormat;
   defaultModel: string;
   models: AgentModel[];
+  notes?: string;
 }
 
 /** Mirrors `AgentTakeoverState` (`snake_case` on the wire). */
@@ -138,6 +185,29 @@ export interface AgentTakeoverStatus {
   message?: string | null;
 }
 
+/** One config file as `connect()` would leave it; never written to disk. */
+export interface AgentConfigPreview {
+  fileId: string;
+  /** Manifest spelling, may contain `~`. */
+  path: string;
+  format: string;
+  content: string;
+  exists: boolean;
+}
+
+export interface AgentCredentialStatus {
+  /** Manifest spelling, may contain `~`. */
+  path: string;
+  exists: boolean;
+}
+
+export interface AgentOfficialAccountsStatus {
+  mode: AgentOfficialAccountsMode;
+  signedIn: boolean;
+  credentials: AgentCredentialStatus[];
+  conflictWithGateway: boolean;
+}
+
 export interface AgentProviderConnectivityInput {
   providerId?: string | null;
   baseUrl?: string | null;
@@ -154,54 +224,94 @@ export interface AgentProviderConnectivityResult {
 }
 
 export const listPluginAgents = (): Promise<AgentCliList> =>
-  invoke<AgentCliList>('plugin_agents_list');
+  invoke<AgentCliList>('plugins_agents_list');
 
 export const setPluginAgentEnabled = (agentId: string, enabled: boolean): Promise<AgentCliInfo> =>
-  invoke<AgentCliInfo>('plugin_agents_set_enabled', { agentId, enabled });
+  invoke<AgentCliInfo>('plugins_agents_set_enabled', { agentId, enabled });
+
+/** Install a built-in agent from the plugin market; installing also enables it. */
+export const installPluginAgent = (agentId: string): Promise<AgentCliInfo> =>
+  invoke<AgentCliInfo>('plugins_agents_install', { agentId });
+
+/** Uninstall a built-in agent without deleting its providers or accounts. */
+export const uninstallPluginAgent = (agentId: string): Promise<void> =>
+  invoke<void>('plugins_agents_uninstall', { agentId });
+
+/** Persist where the official-account card sits inside the provider list. */
+export const setPluginAgentOfficialAccountIndex = (
+  agentId: string,
+  index: number,
+): Promise<void> =>
+  invoke<void>('plugins_agents_set_official_account_index', { agentId, index });
 
 export const listAgentProviders = (agentId: string): Promise<AgentProvider[]> =>
-  invoke<AgentProvider[]>('plugin_cli_providers_list', { agentId });
+  invoke<AgentProvider[]>('plugins_cli_providers_list', { agentId });
 
 export const createAgentProvider = (
   agentId: string,
   input: AgentProviderInput,
 ): Promise<AgentProvider> =>
-  invoke<AgentProvider>('plugin_cli_provider_create', { agentId, input });
+  invoke<AgentProvider>('plugins_cli_provider_create', { agentId, input });
 
 export const updateAgentProvider = (
   agentId: string,
   providerId: string,
   input: AgentProviderInput,
 ): Promise<AgentProvider> =>
-  invoke<AgentProvider>('plugin_cli_provider_update', { agentId, providerId, input });
+  invoke<AgentProvider>('plugins_cli_provider_update', { agentId, providerId, input });
 
 export const deleteAgentProvider = (agentId: string, providerId: string): Promise<void> =>
-  invoke<void>('plugin_cli_provider_delete', { agentId, providerId });
+  invoke<void>('plugins_cli_provider_delete', { agentId, providerId });
 
 export const setAgentProviderDisabled = (
   agentId: string,
   providerId: string,
   disabled: boolean,
 ): Promise<void> =>
-  invoke<void>('plugin_cli_provider_set_disabled', { agentId, providerId, disabled });
+  invoke<void>('plugins_cli_provider_set_disabled', { agentId, providerId, disabled });
 
 export const reorderAgentProviders = (
   agentId: string,
   orderedIds: string[],
 ): Promise<void> =>
-  invoke<void>('plugin_cli_providers_reorder', { agentId, orderedIds });
+  invoke<void>('plugins_cli_providers_reorder', { agentId, orderedIds });
 
 export const applyAgentProvider = (
   agentId: string,
   providerId: string,
 ): Promise<AgentTakeoverStatus> =>
-  invoke<AgentTakeoverStatus>('plugin_cli_provider_apply', { agentId, providerId });
+  invoke<AgentTakeoverStatus>('plugins_cli_provider_apply', { agentId, providerId });
 
 export const restoreAgentDirect = (agentId: string): Promise<AgentTakeoverStatus> =>
-  invoke<AgentTakeoverStatus>('plugin_cli_restore_direct', { agentId });
+  invoke<AgentTakeoverStatus>('plugins_cli_restore_direct', { agentId });
 
 export const getAgentTakeoverStatus = (agentId: string): Promise<AgentTakeoverStatus> =>
-  invoke<AgentTakeoverStatus>('plugin_cli_takeover_status', { agentId });
+  invoke<AgentTakeoverStatus>('plugins_cli_takeover_status', { agentId });
+
+/** Read-only preview of what applying the current provider would write. */
+export const previewAgentConfig = (agentId: string): Promise<AgentConfigPreview[]> =>
+  invoke<AgentConfigPreview[]>('plugins_cli_preview_config', { agentId });
+
+/** Existence-only official-account detection; never reads credential contents. */
+export const getAgentOfficialAccountsStatus = (
+  agentId: string,
+): Promise<AgentOfficialAccountsStatus> =>
+  invoke<AgentOfficialAccountsStatus>('plugins_cli_official_accounts_status', { agentId });
+
+/** Primary config file with every gateway-managed field hidden. */
+export interface AgentCommonConfig {
+  fileId: string;
+  /** Manifest spelling, may contain `~`. */
+  path: string;
+  format: string;
+  value: unknown;
+}
+
+export const getAgentCommonConfig = (agentId: string): Promise<AgentCommonConfig> =>
+  invoke<AgentCommonConfig>('plugins_cli_common_config_get', { agentId });
+
+export const saveAgentCommonConfig = (agentId: string, value: unknown): Promise<void> =>
+  invoke<void>('plugins_cli_common_config_save', { agentId, value });
 
 /** A notice text, either already localized or keyed by language. */
 export type AgentLocalizedText =
@@ -220,19 +330,19 @@ export interface AgentDiagnosticNotice {
 }
 
 export const diagnoseAgent = (agentId: string): Promise<AgentDiagnosticNotice[]> =>
-  invoke<AgentDiagnosticNotice[]>('plugin_cli_diagnose', { agentId });
+  invoke<AgentDiagnosticNotice[]>('plugins_cli_diagnose', { agentId });
 
 export const listAgentCatalogModels = (agentId: string): Promise<AgentModel[]> =>
-  invoke<AgentModel[]>('plugin_cli_list_models', { agentId });
+  invoke<AgentModel[]>('plugins_cli_list_models', { agentId });
 
 export const fetchAgentProviderModels = (
   agentId: string,
   providerId: string,
 ): Promise<AgentModel[]> =>
-  invoke<AgentModel[]>('plugin_cli_fetch_models', { agentId, providerId });
+  invoke<AgentModel[]>('plugins_cli_fetch_models', { agentId, providerId });
 
 export const testAgentProviderConnectivity = (
   agentId: string,
   input: AgentProviderConnectivityInput,
 ): Promise<AgentProviderConnectivityResult> =>
-  invoke<AgentProviderConnectivityResult>('plugin_cli_test_connectivity', { agentId, input });
+  invoke<AgentProviderConnectivityResult>('plugins_cli_test_connectivity', { agentId, input });

@@ -3,17 +3,42 @@ import {
   Alert,
   App,
   Button,
-  Form,
-  Input,
-  Modal,
-  Select,
+  Card,
   Space,
   Spin,
   Switch,
   Tag,
   Typography,
 } from 'antd';
-import { SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import {
+  ApiOutlined,
+  CopyOutlined,
+  DatabaseOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  FileTextOutlined,
+  MessageOutlined,
+  PlusOutlined,
+  SyncOutlined,
+  ThunderboltOutlined,
+} from '@ant-design/icons';
+import {
+  DndContext,
+  closestCenter,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  rectSortingStrategy,
+  verticalListSortingStrategy,
+  arrayMove,
+} from '@dnd-kit/sortable';
+import { restrictToVerticalAxis, restrictToWindowEdges } from '@dnd-kit/modifiers';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -24,24 +49,49 @@ import {
   deleteAgentProvider,
   diagnoseAgent,
   fetchAgentProviderModels,
+  getAgentOfficialAccountsStatus,
   getAgentTakeoverStatus,
   listAgentProviders,
   listPluginAgents,
+  previewAgentConfig,
+  reorderAgentProviders,
   restoreAgentDirect,
   setAgentProviderDisabled,
   setPluginAgentEnabled,
+  setPluginAgentOfficialAccountIndex,
   testAgentProviderConnectivity,
   updateAgentProvider,
-  type AgentApiFormat,
   type AgentCliInfo,
+  type AgentConfigPreview,
   type AgentDiagnosticNotice,
   type AgentLocalizedText,
   type AgentModel,
+  type AgentOfficialAccountsStatus,
   type AgentProvider,
   type AgentProviderInput,
   type AgentTakeoverStatus,
 } from '@/services/pluginAgentsApi';
 import { syncPluginCliProviderModels } from '@/services/pluginsApi';
+import {
+  applyAntigravityOfficialAccount,
+  copyAntigravityOfficialAccountToken,
+  deleteAntigravityOfficialAccount,
+  getAntigravityOfficialProvider,
+  listAntigravityOfficialAccounts,
+  refreshAntigravityOfficialAccountLimits,
+  saveAntigravityOfficialLocalAccount,
+  startAntigravityOfficialAccountOauth,
+} from '@/services/antigravityApi';
+import type { AntigravityOfficialAccount, AntigravityProvider } from '@/types/antigravity';
+import AgentConfigPreviewModal from '@/features/coding/agent_cli/components/AgentConfigPreviewModal';
+import AgentCommonConfigModal from '@/features/coding/agent_cli/components/AgentCommonConfigModal';
+import AgentOfficialAccountCard from '@/features/coding/agent_cli/components/AgentOfficialAccountCard';
+import AgentOfficialAccountDetailsModal from '@/features/coding/agent_cli/components/AgentOfficialAccountDetailsModal';
+import AgentProviderFormModal from '@/features/coding/agent_cli/components/AgentProviderFormModal';
+import type { AgentProviderFormValues } from '@/features/coding/agent_cli/components/AgentProviderFormModal';
+import ModelFormModal from '@/components/common/ModelFormModal';
+import type { ModelFormCapability, ModelFormValues } from '@/components/common/ModelFormModal';
+import SectionSidebarLayout from '@/components/layout/SectionSidebarLayout/SectionSidebarLayout';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
 import ProviderListSection from '@/features/coding/shared/ProviderListSection';
 import {
@@ -58,68 +108,92 @@ import {
 import {
   ProviderCardGrid,
   ProviderCompactCard,
+  type ProviderDetailSection,
 } from '@/features/coding/shared/providerCardView';
 import {
   ClaudeStyleCard,
   CodexStyleCard,
+  InlineConnectivityButton,
   OpenCodeStyleCard,
   type ProviderCardActions,
+  type ProviderCardMetaEntry,
   type ProviderCardModel,
   type ProviderCardModels,
   type ProviderCardState,
 } from '@/features/coding/shared/providerCardVariants';
+import { renderProviderPrimaryAction } from '@/features/coding/shared/providerCardVariants/providerCardActions';
+import ProviderModelSection from '@/features/coding/shared/providerCardVariants/ProviderModelSection';
+import ProviderNameLink from '@/components/common/ProviderNameLink';
 import PluginPanelSlot from '@/features/coding/plugins/components/PluginPanelSlot';
 import { usePluginBridgeTheme } from '@/features/coding/plugins/utils/pluginPageTheme';
+import {
+  OfficialAccountsSection,
+  type OfficialAccountPendingAction,
+  type OfficialAccountRowView,
+} from '@/features/coding/shared/officialAccounts';
+import {
+  SessionManagerPanel,
+  isSessionTool,
+} from '@/features/coding/shared/sessionManager';
+import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
+import { createAgentPromptApi } from '@/services/agentPromptApi';
+import {
+  agentModelNpmType,
+  agentModelToFormValues,
+  formValuesToAgentModel,
+} from '../utils/agentModelForm';
+import { parseModelIds } from '../utils/agentProviderForm';
+import { resolveAgentId } from '../utils/agentRoute';
 
 const { Text } = Typography;
 
-const AGENT_ROUTE_PREFIX = '/coding/agent/';
-
-function agentIdFromPathname(pathname: string): string {
-  if (!pathname.startsWith(AGENT_ROUTE_PREFIX)) {
-    return '';
-  }
-  const raw = pathname.slice(AGENT_ROUTE_PREFIX.length).split('/')[0];
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function parseModelIds(value: string): string[] {
-  const seen = new Set<string>();
-  for (const line of value.split(/\r?\n/)) {
-    const id = line.trim();
-    if (id) {
-      seen.add(id);
-    }
-  }
-  return [...seen];
-}
+/**
+ * Agent models only expose these two capabilities; the other two checkboxes
+ * describe fields the runtime does not store.
+ */
+const AGENT_MODEL_CAPABILITIES: ModelFormCapability[] = ['reasoning', 'attachment'];
 
 interface ProviderModalState {
   provider?: AgentProvider;
+  /** The dialog is creating a copy; the source row must not be updated. */
+  isCopy?: boolean;
 }
 
-interface AgentProviderFormValues {
-  name: string;
-  baseUrl: string;
-  apiKey: string;
-  apiFormat: AgentApiFormat;
-  defaultModel?: string;
-  modelIds: string;
+interface AgentModelModalState {
+  providerId: string;
+  /** Editing this stored model id; absent for add/copy. */
+  modelId?: string;
+  /** Copy template: the "add" form opens with these values filled in. */
+  prefill?: AgentModel;
 }
 
-const API_FORMAT_VALUES: AgentApiFormat[] = [
-  'openai_chat',
-  'openai_responses',
-  'anthropic',
-  'gemini',
-];
+/**
+ * One cell of the provider collection: an official-account card is listed with
+ * the providers but is not a provider — it never joins batch operations. In
+ * `managed` mode the card is sortable (it persists its slot via
+ * `officialAccountIndex`); the older `detect` card stays a read-only member.
+ */
+type AgentProviderListItem =
+  | { kind: 'official' }
+  | { kind: 'detect-official' }
+  | { kind: 'provider'; provider: AgentProvider };
+
+/**
+ * Sortable id of the managed official-account card.
+ *
+ * The card is not a provider row, so it has no id of its own to sort by; this
+ * sentinel stands in for it in the one ordering that mixes the two.
+ */
+const OFFICIAL_ACCOUNT_CARD_ID = 'agent-official-account';
+
+/** `managed` accounts currently reuse the native Antigravity account storage. */
+function isManagedAntigravityAgent(target: AgentCliInfo | null): boolean {
+  const officialAccounts = target?.capabilities?.officialAccounts;
+  return officialAccounts?.mode === 'managed' && officialAccounts.tool === 'antigravity';
+}
 
 function localizedNoticeText(
-  value: AgentLocalizedText | undefined,
+  value: AgentLocalizedText | null | undefined,
   language: string,
 ): string {
   if (!value) {
@@ -136,38 +210,100 @@ const PluginCliPage: React.FC = () => {
   const { t, i18n } = useTranslation();
   const location = useLocation();
   const { message, modal } = App.useApp();
-  const agentId = React.useMemo(
-    () => agentIdFromPathname(location.pathname),
-    [location.pathname],
-  );
+  // KeepAlive keeps this component mounted while another tab is active, and
+  // `useLocation()` then reports the *other* route (`/coding/antigravity`, …),
+  // which parses to an empty id. `resolveAgentId` falls back to the last plugin
+  // route so the hidden page's agent-scoped services (prompt presets, model
+  // prefs) stay on the same agent instead of calling commands with `agent:`
+  // and firing a global "operation failed" toast from the inactive page.
+  const lastAgentIdRef = React.useRef('');
+  const agentId = resolveAgentId(location.pathname, lastAgentIdRef.current);
+  if (agentId) {
+    lastAgentIdRef.current = agentId;
+  }
+  const promptService = React.useMemo(() => createAgentPromptApi(agentId), [agentId]);
 
   const [agent, setAgent] = React.useState<AgentCliInfo | null>(null);
   const [providers, setProviders] = React.useState<AgentProvider[]>([]);
   const [status, setStatus] = React.useState<AgentTakeoverStatus | null>(null);
   const [diagnostics, setDiagnostics] = React.useState<AgentDiagnosticNotice[]>([]);
+  const [officialStatus, setOfficialStatus] = React.useState<AgentOfficialAccountsStatus | null>(null);
+  const [officialError, setOfficialError] = React.useState('');
+  const [officialBusy, setOfficialBusy] = React.useState(false);
+  const [officialCollapsed, setOfficialCollapsed] = React.useState(false);
+  // ---- Managed official accounts (native Antigravity account storage) ----
+  const [officialProvider, setOfficialProvider] = React.useState<AntigravityProvider | null>(null);
+  const [officialAccounts, setOfficialAccounts] = React.useState<AntigravityOfficialAccount[]>([]);
+  const [officialAccountsError, setOfficialAccountsError] = React.useState('');
+  const [officialAccountsLoading, setOfficialAccountsLoading] = React.useState(false);
+  const [officialPending, setOfficialPending] = React.useState<OfficialAccountPendingAction | null>(null);
+  const [officialOauthPending, setOfficialOauthPending] = React.useState(false);
+  const [officialDetails, setOfficialDetails] = React.useState<AntigravityOfficialAccount | null>(null);
+  /** Provider cards above the official-account card; UI state, not the agent's. */
+  const [officialAccountIndex, setOfficialAccountIndex] = React.useState(0);
+  const [commonConfigOpen, setCommonConfigOpen] = React.useState(false);
+  const [previewOpen, setPreviewOpen] = React.useState(false);
+  const [previewFiles, setPreviewFiles] = React.useState<AgentConfigPreview[]>([]);
+  const [previewBusy, setPreviewBusy] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState('');
   const [busyProviderId, setBusyProviderId] = React.useState<string | null>(null);
   const [restoreBusy, setRestoreBusy] = React.useState(false);
   const [toggleBusy, setToggleBusy] = React.useState(false);
   const [providerModal, setProviderModal] = React.useState<ProviderModalState | null>(null);
-  const [submitBusy, setSubmitBusy] = React.useState(false);
+  const [modelModal, setModelModal] = React.useState<AgentModelModalState | null>(null);
+  // Batch delete is scoped to one provider at a time; selections live per
+  // provider id so switching cards cannot carry a stale list across.
+  const [modelSelectionProviderId, setModelSelectionProviderId] = React.useState<string | null>(null);
+  const [selectedModelIdsByProvider, setSelectedModelIdsByProvider] = React.useState<
+    Record<string, string[]>
+  >({});
   const [collapsed, setCollapsed] = React.useState(false);
   const [keyword, setKeyword] = React.useState('');
   const [sortMode, setSortMode] = React.useState<ProviderSortMode>('custom');
   const { viewMode, setViewMode } = useProviderListViewPrefs(`agent:${agentId}`);
-  const [form] = Form.useForm<AgentProviderFormValues>();
   const [panels, setPanels] = React.useState<Awaited<ReturnType<typeof listPluginPanels>>>([]);
   const [installedPlugins, setInstalledPlugins] = React.useState<
     Awaited<ReturnType<typeof listInstalledPlugins>>
   >([]);
+  const [batchTestingProviders, setBatchTestingProviders] = React.useState(false);
   const bridgeTheme = usePluginBridgeTheme();
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 8 },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    }),
+  );
 
   const appliedProvider = React.useMemo(
     () => providers.find((provider) => provider.isApplied) ?? null,
     [providers],
   );
   const takeoverActive = Boolean(status && status.state !== 'not_taken_over');
+
+  /**
+   * Managed official accounts live in Antigravity's own storage, so they load
+   * through the native API rather than the agent's provider registry. A failure
+   * stays inside the account card: it must not turn the whole page into an
+   * error state, because the provider list is still usable.
+   */
+  const loadManagedOfficialAccounts = React.useCallback(async () => {
+    setOfficialAccountsLoading(true);
+    try {
+      const provider = await getAntigravityOfficialProvider();
+      setOfficialProvider(provider);
+      setOfficialAccounts(await listAntigravityOfficialAccounts(provider.id));
+      setOfficialAccountsError('');
+    } catch (error) {
+      setOfficialAccountsError(t('agentCli.officialLoadFailed', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    } finally {
+      setOfficialAccountsLoading(false);
+    }
+  }, [t]);
 
   const loadAll = React.useCallback(async (silent = false) => {
     if (!agentId) {
@@ -183,25 +319,47 @@ const PluginCliPage: React.FC = () => {
       const nextAgent = pluginList.agents.find((entry) => entry.id === agentId) ?? null;
       setAgent(nextAgent);
       setLoadError(nextAgent ? '' : t('agentCli.notFoundDesc'));
-      const [nextProviders, nextStatus, nextPanels, nextPlugins, nextDiagnostics] =
+      const [nextProviders, nextStatus, nextPanels, nextPlugins, nextDiagnostics, nextOfficial] =
         await Promise.all([
           listAgentProviders(agentId),
           getAgentTakeoverStatus(agentId),
           listPluginPanels().catch(() => []),
           listInstalledPlugins().catch(() => []),
           nextAgent ? diagnoseAgent(agentId).catch(() => []) : Promise.resolve([]),
+          nextAgent?.capabilities?.officialAccounts?.mode === 'detect'
+            ? getAgentOfficialAccountsStatus(agentId)
+                .then((nextStatus) => ({ status: nextStatus, error: '' }))
+                .catch((error: unknown) => ({
+                  status: null,
+                  error: t('agentCli.officialCheckFailed', {
+                    error: error instanceof Error ? error.message : String(error),
+                  }),
+                }))
+            : Promise.resolve({ status: null, error: '' }),
         ]);
       setProviders(nextProviders);
       setStatus(nextStatus);
       setPanels(nextPanels);
       setInstalledPlugins(nextPlugins);
       setDiagnostics(nextDiagnostics);
+      setOfficialStatus(nextOfficial.status);
+      setOfficialError(nextOfficial.error);
+      setOfficialAccountIndex(nextAgent?.officialAccountIndex ?? 0);
+      if (isManagedAntigravityAgent(nextAgent)) {
+        await loadManagedOfficialAccounts();
+      } else {
+        // Another agent's account list must not leak into this one.
+        setOfficialProvider(null);
+        setOfficialAccounts([]);
+        setOfficialAccountsError('');
+        setOfficialAccountsLoading(false);
+      }
     } catch (error) {
       setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
       setLoading(false);
     }
-  }, [agentId, t]);
+  }, [agentId, loadManagedOfficialAccounts, t]);
 
   React.useEffect(() => {
     void loadAll();
@@ -212,12 +370,33 @@ const PluginCliPage: React.FC = () => {
       provider.name,
       provider.baseUrl,
       provider.defaultModel,
+      provider.notes,
     ]);
+    // Agent providers carry no created/last-used timestamp, so the toolbar
+    // offers the basic sort set and the sorter only knows the name accessor.
     return sortProviderItems(matched, sortMode, {
       name: (provider) => provider.name,
-      createdAt: (provider) => String(provider.sortIndex),
     });
   }, [keyword, providers, sortMode]);
+
+  const managedAntigravity = isManagedAntigravityAgent(agent);
+  // The account card cannot answer a provider query, and leaving it in would
+  // make "no matches" look like a list that still has a member.
+  const showManagedOfficialCard = managedAntigravity && keyword.trim() === '';
+
+  /**
+   * The one ordering that mixes provider cards with the official-account card.
+   *
+   * `officialAccountIndex` counts providers, so it must be clamped before use:
+   * deleting providers can leave it pointing past the end.
+   */
+  const sortableItemIds = React.useMemo(() => {
+    const ids = providers.map((provider) => provider.id);
+    if (showManagedOfficialCard) {
+      ids.splice(Math.min(officialAccountIndex, ids.length), 0, OFFICIAL_ACCOUNT_CARD_ID);
+    }
+    return ids;
+  }, [providers, officialAccountIndex, showManagedOfficialCard]);
 
   // An applied provider owns the current takeover; deleting it in a batch
   // would silently drop the agent back to direct mode.
@@ -241,6 +420,33 @@ const PluginCliPage: React.FC = () => {
     },
   });
 
+  const previewConfigEnabled = agent?.capabilities?.previewConfig === true;
+  // `full` moves model editing out of the provider dialog and onto the model
+  // card section; the default `provider` keeps the historical layout.
+  const modelManagement = agent?.capabilities?.models?.management === 'full';
+  const modelModalProvider = modelModal
+    ? providers.find((provider) => provider.id === modelModal.providerId) ?? null
+    : null;
+  const modelModalInitialValues = React.useMemo<Partial<ModelFormValues> | undefined>(() => {
+    if (modelModal?.modelId) {
+      const model = modelModalProvider?.models.find((entry) => entry.id === modelModal.modelId);
+      return model ? agentModelToFormValues(model) : undefined;
+    }
+    return modelModal?.prefill ? agentModelToFormValues(modelModal.prefill) : undefined;
+  }, [modelModal, modelModalProvider]);
+  const officialAccountsMode = agent?.capabilities?.officialAccounts?.mode ?? 'none';
+  const commonConfigEnabled = agent?.capabilities?.commonConfig === true;
+  const providerListCapabilities = agent?.capabilities?.providerList;
+  const batchTestEnabled = providerListCapabilities?.batchTest === true;
+  const dragSortEnabled = providerListCapabilities?.dragSort === true;
+  // Search and non-custom sort modes bypass sort_index, so dragging would
+  // persist a stale custom order; dnd is only enabled in custom mode with no
+  // active search.
+  const canDragProviders = dragSortEnabled
+    && sortMode === 'custom'
+    && keyword.trim() === ''
+    && !batch.selectionMode;
+
   const openCreateModal = () => {
     setProviderModal({});
   };
@@ -249,107 +455,106 @@ const PluginCliPage: React.FC = () => {
     setProviderModal({ provider });
   };
 
-  React.useEffect(() => {
-    if (!providerModal) {
-      return;
-    }
-    const provider = providerModal.provider;
-    form.setFieldsValue({
-      name: provider?.name ?? '',
-      baseUrl: provider?.baseUrl ?? '',
-      apiKey: provider?.apiKey ?? '',
-      apiFormat: provider?.apiFormat ?? 'openai_chat',
-      defaultModel: provider?.defaultModel || undefined,
-      modelIds: provider?.models.map((model) => model.id).join('\n') ?? '',
+  /**
+   * Copy opens the same form as "add", pre-filled with the source row. The
+   * synthesized id is only a form key: the row is submitted as a create, so
+   * the backend assigns a real id and the copy never inherits `isApplied`.
+   */
+  const handleCopyProvider = (provider: AgentProvider) => {
+    setProviderModal({
+      provider: {
+        ...provider,
+        id: `${provider.id}_copy`,
+        name: `${provider.name}_copy`,
+      },
+      isCopy: true,
     });
-  }, [form, providerModal]);
-
-  const watchedModelIds = Form.useWatch('modelIds', form) ?? '';
-  const modelOptions = React.useMemo(
-    () => parseModelIds(watchedModelIds).map((id) => ({ value: id, label: id })),
-    [watchedModelIds],
-  );
-  const apiFormatOptions = React.useMemo(
-    () => API_FORMAT_VALUES.map((value) => ({
-      value,
-      label: t(`agentCli.apiFormatOptions.${value}`),
-    })),
-    [t],
-  );
+  };
 
   /**
-   * A fetch/sync action rewrites the stored row; while the edit dialog is open
-   * its textarea and default-model picker have to follow, otherwise the next
-   * save writes the stale list straight back.
+   * The app's config still points at the old model; re-engage so an applied
+   * takeover reflects the edit without a second manual click.
    */
-  const refreshProviderModal = React.useCallback(async (providerId: string) => {
-    if (providerModal?.provider?.id !== providerId) {
+  const reapplyAppliedProvider = React.useCallback(async (
+    saved: AgentProvider,
+    previousDefaultModel: string,
+  ) => {
+    if (!saved.isApplied || !takeoverActive || saved.defaultModel === previousDefaultModel) {
       return;
     }
-    const nextProviders = await listAgentProviders(agentId);
-    const updated = nextProviders.find((provider) => provider.id === providerId);
-    if (updated) {
-      setProviderModal({ provider: updated });
+    try {
+      setStatus(await applyAgentProvider(agentId, saved.id));
+      message.success(t('agentCli.reappliedNotice'));
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
     }
-  }, [agentId, providerModal]);
+  }, [agentId, message, t, takeoverActive]);
 
-  const handleSubmitProvider = async () => {
+  const handleSubmitProvider = async (values: AgentProviderFormValues) => {
     if (!providerModal) {
       return;
     }
-    const values = await form.validateFields();
-    const ids = parseModelIds(values.modelIds);
-    const existing = providerModal.provider;
+    const source = providerModal.provider;
+    // A copy is a create: it must not update the row it was cloned from (whose
+    // id was only borrowed to key the form).
+    const existing = providerModal.isCopy ? undefined : source;
+    // With `models.management = "full"` the dialog does not own the model list:
+    // preserve what the card section stored instead of sending a stale copy.
+    const ids = modelManagement ? [] : parseModelIds(values.modelIds);
     const input: AgentProviderInput = {
       name: values.name.trim(),
       baseUrl: values.baseUrl.trim(),
       apiKey: values.apiKey.trim(),
       apiFormat: values.apiFormat,
-      defaultModel: values.defaultModel ?? ids[0] ?? '',
-      models: ids.map<AgentModel>((id) => {
-        const known = existing?.models.find((model) => model.id === id);
-        return known ?? {
-          id,
-          name: id,
-          maxContextTokens: null,
-          maxOutputTokens: null,
-          supportsImages: false,
-          supportsThinking: false,
-        };
-      }),
+      defaultModel: modelManagement
+        ? existing?.defaultModel ?? source?.defaultModel ?? ''
+        : values.defaultModel ?? ids[0] ?? '',
+      models: modelManagement
+        ? existing?.models ?? source?.models ?? []
+        : ids.map<AgentModel>((id) => {
+          // Reuse the stored metadata of an id the provider already had; a
+          // newly typed id gets the same defaults the backend would apply.
+          const known = source?.models.find((model) => model.id === id);
+          return known ?? {
+            id,
+            name: id,
+            maxContextTokens: null,
+            maxOutputTokens: null,
+            supportsImages: false,
+            supportsThinking: false,
+          };
+        }),
+      notes: values.notes ?? '',
     };
-    setSubmitBusy(true);
     try {
       const saved = existing
         ? await updateAgentProvider(agentId, existing.id, input)
         : await createAgentProvider(agentId, input);
       message.success(t('agentCli.saved'));
       setProviderModal(null);
-      // The app's config still points at the old model; re-engage so the
-      // takeover reflects the edit without a second manual click.
-      if (
-        existing?.isApplied
-        && takeoverActive
-        && saved.defaultModel !== existing.defaultModel
-      ) {
-        const nextStatus = await applyAgentProvider(agentId, saved.id);
-        setStatus(nextStatus);
-        message.success(t('agentCli.reappliedNotice'));
-      }
+      await reapplyAppliedProvider(saved, source?.defaultModel ?? '');
       await loadAll(true);
     } catch (error) {
+      // The dialog stays open (the page keeps `providerModal`); the user can
+      // fix the input and retry.
       message.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSubmitBusy(false);
     }
   };
 
+  /**
+   * Persist a model-list change. A changed default model on the applied
+   * provider must be re-applied, otherwise the app keeps the old model id.
+   *
+   * `notes` is deliberately absent: the backend treats a missing `notes` as
+   * "keep the stored note", so model saves, model fetches and plugin syncs
+   * cannot wipe a note the user wrote in the provider dialog.
+   */
   const updateProviderModels = async (
     provider: AgentProvider,
     models: AgentModel[],
     defaultModel?: string,
   ) => {
-    await updateAgentProvider(agentId, provider.id, {
+    const saved = await updateAgentProvider(agentId, provider.id, {
       name: provider.name,
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
@@ -357,7 +562,171 @@ const PluginCliPage: React.FC = () => {
       defaultModel: defaultModel ?? provider.defaultModel,
       models,
     });
-    await loadAll(true);
+    try {
+      await reapplyAppliedProvider(saved, provider.defaultModel);
+    } finally {
+      await loadAll(true);
+    }
+    return saved;
+  };
+
+  // ---- Full model management (`capabilities.models.management = "full"`) ----
+
+  const openAddModelModal = (provider: AgentProvider) => {
+    setModelModal({ providerId: provider.id });
+  };
+
+  const openEditModelModal = (provider: AgentProvider, modelId: string) => {
+    setModelModal({ providerId: provider.id, modelId });
+  };
+
+  /** Copy opens the "add" form pre-filled so the user must pick a new id. */
+  const openCopyModelModal = (provider: AgentProvider, modelId: string) => {
+    const model = provider.models.find((entry) => entry.id === modelId);
+    if (!model) {
+      return;
+    }
+    setModelModal({
+      providerId: provider.id,
+      prefill: {
+        ...model,
+        id: `${model.id}-copy`,
+        name: `${model.name} copy`,
+      },
+    });
+  };
+
+  const handleSaveAgentModel = async (values: ModelFormValues) => {
+    if (!modelModal) {
+      return;
+    }
+    const provider = providers.find((entry) => entry.id === modelModal.providerId);
+    if (!provider) {
+      return;
+    }
+    const savedModel = formValuesToAgentModel(values);
+    const editingId = modelModal.modelId;
+    // The form requires an id but accepts whitespace; the backend silently
+    // drops empty-id models, which would look like a save that did nothing.
+    if (!savedModel.id) {
+      message.error(t('agentCli.modelIdRequired'));
+      return;
+    }
+    // ModelFormModal already blocks this for the add form; the guard also
+    // covers an edit whose id collides after the list changed behind the modal.
+    if (provider.models.some((model) => model.id === savedModel.id && model.id !== editingId)) {
+      message.error(t('agentCli.modelIdExists'));
+      return;
+    }
+    const nextModels = editingId
+      ? provider.models.map((model) => (model.id === editingId ? savedModel : model))
+      : [...provider.models, savedModel];
+    const nextDefaultModel = editingId && provider.defaultModel === editingId
+      ? savedModel.id
+      : provider.defaultModel || savedModel.id;
+    try {
+      await updateProviderModels(provider, nextModels, nextDefaultModel);
+      message.success(t('agentCli.saved'));
+      setModelModal(null);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleDeleteAgentModel = async (provider: AgentProvider, modelId: string) => {
+    // Confirmation comes from the shared ModelItem's Popconfirm.
+    const nextModels = provider.models.filter((model) => model.id !== modelId);
+    const nextDefaultModel = provider.defaultModel === modelId
+      ? nextModels[0]?.id ?? ''
+      : provider.defaultModel;
+    try {
+      await updateProviderModels(provider, nextModels, nextDefaultModel);
+      message.success(t('agentCli.deleted'));
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleReorderAgentModels = async (provider: AgentProvider, orderedModelIds: string[]) => {
+    const byId = new Map(provider.models.map((model) => [model.id, model]));
+    const nextModels = orderedModelIds
+      .map((id) => byId.get(id))
+      .filter((model): model is AgentModel => Boolean(model));
+    if (nextModels.length !== provider.models.length) {
+      return;
+    }
+    try {
+      await updateProviderModels(provider, nextModels, provider.defaultModel);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleToggleModelSelection = (providerId: string, modelId: string, selected: boolean) => {
+    setSelectedModelIdsByProvider((previous) => {
+      const current = previous[providerId] ?? [];
+      if (!selected) {
+        return { ...previous, [providerId]: current.filter((id) => id !== modelId) };
+      }
+      return current.includes(modelId)
+        ? previous
+        : { ...previous, [providerId]: [...current, modelId] };
+    });
+  };
+
+  const clearModelSelection = (providerId: string) => {
+    setSelectedModelIdsByProvider((previous) => {
+      if (!(providerId in previous)) {
+        return previous;
+      }
+      const next = { ...previous };
+      delete next[providerId];
+      return next;
+    });
+  };
+
+  const toggleModelBatchDeleteMode = (providerId: string) => {
+    const next = modelSelectionProviderId === providerId ? null : providerId;
+    // Leaving a provider's selection mode drops its ticks; switching to another
+    // provider must drop the previous one's too, or re-entering silently
+    // pre-selects models from an earlier session.
+    if (modelSelectionProviderId && modelSelectionProviderId !== providerId) {
+      clearModelSelection(modelSelectionProviderId);
+    }
+    if (next === null) {
+      clearModelSelection(providerId);
+    }
+    setModelSelectionProviderId(next);
+  };
+
+  const handleBatchDeleteAgentModels = (provider: AgentProvider) => {
+    const selected = selectedModelIdsByProvider[provider.id] ?? [];
+    if (selected.length === 0) {
+      return;
+    }
+    modal.confirm({
+      title: t('common.model.batchDeleteConfirmTitle'),
+      content: t('common.model.batchDeleteConfirmContent', { count: selected.length }),
+      okText: t('common.confirm'),
+      cancelText: t('common.cancel'),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        const selectedSet = new Set(selected);
+        const nextModels = provider.models.filter((model) => !selectedSet.has(model.id));
+        const nextDefaultModel = selectedSet.has(provider.defaultModel)
+          ? nextModels[0]?.id ?? ''
+          : provider.defaultModel;
+        try {
+          await updateProviderModels(provider, nextModels, nextDefaultModel);
+          message.success(t('agentCli.deleted'));
+        } catch (error) {
+          message.error(error instanceof Error ? error.message : String(error));
+        } finally {
+          setModelSelectionProviderId(null);
+          clearModelSelection(provider.id);
+        }
+      },
+    });
   };
 
   const handleApply = async (provider: AgentProvider) => {
@@ -422,7 +791,6 @@ const PluginCliPage: React.FC = () => {
         t('agentCli.syncResult', { count: result.modelCount, added: result.added }),
       );
       await loadAll(true);
-      await refreshProviderModal(provider.id);
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -439,7 +807,6 @@ const PluginCliPage: React.FC = () => {
         return;
       }
       await updateProviderModels(provider, fetched, provider.defaultModel || fetched[0]?.id);
-      await refreshProviderModal(provider.id);
       message.success(t('agentCli.fetchSuccess', { count: fetched.length }));
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
@@ -466,6 +833,251 @@ const PluginCliPage: React.FC = () => {
     }
   };
 
+  const handleBatchTestProviders = async () => {
+    const targets = providers.filter((provider) => !provider.isDisabled);
+    if (targets.length === 0) {
+      return;
+    }
+    setBatchTestingProviders(true);
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      let cursor = 0;
+      // Three concurrent probes keep a long provider list responsive without
+      // opening one upstream connection per row.
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const provider = targets[cursor];
+          cursor += 1;
+          if (!provider) {
+            return;
+          }
+          try {
+            const result = await testAgentProviderConnectivity(agentId, {
+              providerId: provider.id,
+            });
+            if (result.ok) {
+              succeeded += 1;
+            } else {
+              failed += 1;
+            }
+          } catch {
+            failed += 1;
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(3, targets.length) }, () => worker()),
+      );
+      const summary = t('agentCli.batchTestSummary', { success: succeeded, failed });
+      if (failed > 0) {
+        message.warning(summary);
+      } else {
+        message.success(summary);
+      }
+    } finally {
+      setBatchTestingProviders(false);
+    }
+  };
+
+  // ---- Managed official-account actions (native Antigravity storage) ----
+
+  const handleOfficialLogin = async () => {
+    if (!officialProvider) {
+      return;
+    }
+    setOfficialOauthPending(true);
+    message.loading({
+      content: t('agentCli.officialLoginPending'),
+      key: 'agent-official-oauth',
+      duration: 0,
+    });
+    try {
+      await startAntigravityOfficialAccountOauth(officialProvider.id);
+      await loadManagedOfficialAccounts();
+      message.success({
+        content: t('agentCli.officialLoginSuccess'),
+        key: 'agent-official-oauth',
+      });
+    } catch (error) {
+      message.error({
+        content: (error instanceof Error ? error.message : String(error)) || t('common.error'),
+        key: 'agent-official-oauth',
+      });
+    } finally {
+      setOfficialOauthPending(false);
+    }
+  };
+
+  const handleOfficialSaveCurrent = async () => {
+    if (!officialProvider) {
+      return;
+    }
+    const virtualAccount = officialAccounts.find((account) => account.isVirtual);
+    if (!virtualAccount) {
+      return;
+    }
+    setOfficialPending({ accountId: virtualAccount.id, action: 'save' });
+    try {
+      await saveAntigravityOfficialLocalAccount(officialProvider.id);
+      message.success(t('antigravity.officialAccounts.saveLocalSuccess'));
+      await loadManagedOfficialAccounts();
+    } catch (error) {
+      message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+    } finally {
+      setOfficialPending(null);
+    }
+  };
+
+  const handleOfficialApply = async (account: AntigravityOfficialAccount) => {
+    if (!officialProvider) {
+      return;
+    }
+    setOfficialPending({ accountId: account.id, action: 'apply' });
+    try {
+      await applyAntigravityOfficialAccount(officialProvider.id, account.id);
+      message.success(t('common.success'));
+      await loadManagedOfficialAccounts();
+    } catch (error) {
+      message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+    } finally {
+      setOfficialPending(null);
+    }
+  };
+
+  const handleOfficialDelete = (account: AntigravityOfficialAccount) => {
+    if (!officialProvider) {
+      return;
+    }
+    // The applied account is the live login; deleting it would leave the
+    // client signed out with no way back through this list.
+    if (account.isApplied) {
+      message.warning(t('antigravity.provider.appliedCannotDelete'));
+      return;
+    }
+    modal.confirm({
+      title: t('antigravity.provider.officialAccountDeleteConfirm', {
+        name: account.email || account.projectId || account.name,
+      }),
+      okText: t('common.delete'),
+      cancelText: t('common.cancel'),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        setOfficialPending({ accountId: account.id, action: 'delete' });
+        try {
+          await deleteAntigravityOfficialAccount(officialProvider.id, account.id);
+          message.success(t('common.success'));
+          await loadManagedOfficialAccounts();
+        } catch (error) {
+          message.error(
+            (error instanceof Error ? error.message : String(error)) || t('common.error'),
+          );
+        } finally {
+          setOfficialPending(null);
+        }
+      },
+    });
+  };
+
+  const handleOfficialRefresh = async (account: AntigravityOfficialAccount) => {
+    if (!officialProvider) {
+      return;
+    }
+    setOfficialPending({ accountId: account.id, action: 'refresh' });
+    try {
+      const refreshed = await refreshAntigravityOfficialAccountLimits(
+        officialProvider.id,
+        account.id,
+      );
+      if (account.isVirtual) {
+        // The virtual row is not stored, so a reload would not be able to
+        // return it; replace it in place instead.
+        setOfficialAccounts((previous) => previous.map((item) => (
+          item.id === account.id ? refreshed : item
+        )));
+      } else {
+        await loadManagedOfficialAccounts();
+      }
+      message.success(t('antigravity.officialAccounts.refreshSuccess'));
+    } catch (error) {
+      message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+    } finally {
+      setOfficialPending(null);
+    }
+  };
+
+  const handleOfficialViewDetails = (account: AntigravityOfficialAccount) => {
+    setOfficialDetails(account);
+  };
+
+  const handleOfficialCopyToken = async (
+    account: AntigravityOfficialAccount,
+    tokenKind: 'access' | 'refresh',
+  ) => {
+    if (!officialProvider) {
+      return;
+    }
+    try {
+      // The backend copies straight into the clipboard; the token value never
+      // enters this page's state, logs, or error text.
+      await copyAntigravityOfficialAccountToken(officialProvider.id, account.id, tokenKind);
+      message.success(t('common.copied'));
+    } catch (error) {
+      message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+    }
+  };
+
+  const handleProviderDragEnd = async (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) {
+      return;
+    }
+    // Indices come from the merged ordering, not from `providers`: the
+    // official-account card is one of the items and shifts every index below it.
+    const oldIndex = sortableItemIds.indexOf(String(active.id));
+    const newIndex = sortableItemIds.indexOf(String(over.id));
+    if (oldIndex < 0 || newIndex < 0) {
+      return;
+    }
+
+    const nextIds = arrayMove(sortableItemIds, oldIndex, newIndex);
+    const nextProviderIds = nextIds.filter((id) => id !== OFFICIAL_ACCOUNT_CARD_ID);
+    const nextCardIndex = nextIds.indexOf(OFFICIAL_ACCOUNT_CARD_ID);
+    const providerOrderChanged = nextProviderIds.some(
+      (id, index) => id !== providers[index]?.id,
+    );
+    const cardSlotChanged = showManagedOfficialCard
+      && nextCardIndex !== officialAccountIndex;
+
+    // Optimistic: the list resequences immediately and reloads from the backend
+    // afterwards; a failure restores both orders.
+    const previousProviders = providers;
+    const previousCardIndex = officialAccountIndex;
+    const providerById = new Map(providers.map((provider) => [provider.id, provider]));
+    setProviders(
+      nextProviderIds
+        .map((id) => providerById.get(id))
+        .filter((provider): provider is AgentProvider => Boolean(provider)),
+    );
+    if (showManagedOfficialCard) {
+      setOfficialAccountIndex(Math.max(nextCardIndex, 0));
+    }
+
+    try {
+      if (providerOrderChanged) {
+        await reorderAgentProviders(agentId, nextProviderIds);
+      }
+      if (cardSlotChanged) {
+        await setPluginAgentOfficialAccountIndex(agentId, nextCardIndex);
+      }
+      await loadAll(true);
+    } catch (error) {
+      setProviders(previousProviders);
+      setOfficialAccountIndex(previousCardIndex);
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const handleToggleAgentEnabled = async (enabled: boolean) => {
     setToggleBusy(true);
     try {
@@ -475,6 +1087,36 @@ const PluginCliPage: React.FC = () => {
       message.error(error instanceof Error ? error.message : String(error));
     } finally {
       setToggleBusy(false);
+    }
+  };
+
+  const handleOpenPreview = async () => {
+    setPreviewFiles([]);
+    setPreviewOpen(true);
+    setPreviewBusy(true);
+    try {
+      setPreviewFiles(await previewAgentConfig(agentId));
+    } catch (error) {
+      setPreviewOpen(false);
+      message.error(t('agentCli.previewLoadFailed', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleRefreshOfficialAccounts = async () => {
+    setOfficialBusy(true);
+    try {
+      setOfficialStatus(await getAgentOfficialAccountsStatus(agentId));
+      setOfficialError('');
+    } catch (error) {
+      message.error(t('agentCli.officialCheckFailed', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    } finally {
+      setOfficialBusy(false);
     }
   };
 
@@ -491,11 +1133,33 @@ const PluginCliPage: React.FC = () => {
     id: provider.id,
     name: provider.name,
     baseUrl: provider.baseUrl,
-    meta: [
-      { kind: 'code', value: provider.defaultModel || t('common.notSet') },
-      { kind: 'text', label: 'API Key', value: '••••' },
-    ],
   });
+
+  /**
+   * The second line of the list card.
+   *
+   * `ProviderCardModel.meta` is not the line's source — the three styles read
+   * `metaEntries`, which is why the row stayed empty when the facts lived in
+   * `meta`. The order reads endpoint → protocol → default model → key → note.
+   */
+  const buildMetaEntries = (provider: AgentProvider): ProviderCardMetaEntry[] => {
+    const entries: ProviderCardMetaEntry[] = [
+      { kind: 'code', value: provider.baseUrl },
+      { kind: 'tag', value: t(`agentCli.apiFormatOptions.${provider.apiFormat}`), color: 'blue' },
+      {
+        kind: 'code',
+        label: t('agentCli.defaultModel'),
+        value: provider.defaultModel || t('common.notSet'),
+      },
+    ];
+    if (provider.apiKey) {
+      entries.push({ kind: 'text', value: 'API Key: ••••' });
+    }
+    if (provider.notes) {
+      entries.push({ kind: 'text', value: provider.notes });
+    }
+    return entries;
+  };
 
   const buildCardState = (provider: AgentProvider): ProviderCardState => ({
     isDisabled: provider.isDisabled,
@@ -505,6 +1169,8 @@ const PluginCliPage: React.FC = () => {
       : undefined,
     dimmed: provider.isDisabled,
     accent: provider.isApplied ? 'applied' : undefined,
+    draggable: canDragProviders,
+    sortableId: provider.id,
     selectable: batch.selectionMode && batch.isSelectable(provider.id),
     selected: batch.selectedIds.has(provider.id),
     onSelectChange: (checked) => batch.toggleSelect(provider.id, checked),
@@ -516,6 +1182,7 @@ const PluginCliPage: React.FC = () => {
 
   const buildCardActions = (provider: AgentProvider): ProviderCardActions => ({
     onEdit: () => openEditModal(provider),
+    onCopy: () => handleCopyProvider(provider),
     onDelete: () => handleDelete(provider),
     deleteDisabledReason: provider.isApplied ? t('agentCli.deleteApplied') : undefined,
     onSyncPluginModels: provider.pluginProviderId
@@ -524,6 +1191,9 @@ const PluginCliPage: React.FC = () => {
     onFetchModels: agent?.ui.supportsModelFetch
       ? () => void handleFetchModels(provider)
       : undefined,
+    // The grid has no model section; without this the full-management model
+    // list would become unreachable after switching to the compact layout.
+    onAddModel: modelManagement ? () => openAddModelModal(provider) : undefined,
     onTestConnectivity: () => void handleTestConnectivity(provider),
     primaryAction: {
       label: takeoverActive && provider.isApplied
@@ -539,45 +1209,135 @@ const PluginCliPage: React.FC = () => {
     },
   });
 
-  const buildModelSection = (provider: AgentProvider): ProviderCardModels => ({
-    models: provider.models.map((model) => ({
-      id: model.id,
-      name: model.name,
-      contextLimit: model.maxContextTokens ?? undefined,
-      outputLimit: model.maxOutputTokens ?? undefined,
-      isPrimary: model.id === provider.defaultModel,
-    })),
-    onSetPrimaryModel: (modelId) => {
-      const models = provider.models;
-      void updateProviderModels(provider, models, modelId);
-    },
-    onFetchModels: agent?.ui.supportsModelFetch
-      ? () => void handleFetchModels(provider)
-      : undefined,
-    fetchDisabled: provider.isDisabled,
-    fetchDisabledTooltip: provider.isDisabled ? t('agentCli.disabled') : undefined,
-    aboveList: (
-      <Button
-        size="small"
-        icon={<ThunderboltOutlined />}
-        loading={busyProviderId === provider.id}
-        disabled={provider.isDisabled}
-        onClick={() => void handleTestConnectivity(provider)}
-      >
-        {t('agentCli.testConnectivity')}
-      </Button>
-    ),
-    onAddModel: () => openEditModal(provider),
-    onEditModel: () => openEditModal(provider),
-    onDeleteModel: (modelId) => {
-      const models = provider.models.filter((model) => model.id !== modelId);
-      void updateProviderModels(
-        provider,
-        models,
-        provider.defaultModel === modelId ? models[0]?.id : provider.defaultModel,
-      );
-    },
-  });
+  const buildModelSection = (provider: AgentProvider): ProviderCardModels => {
+    const shared: ProviderCardModels = {
+      models: provider.models.map((model) => ({
+        id: model.id,
+        name: model.name,
+        contextLimit: model.maxContextTokens ?? undefined,
+        outputLimit: model.maxOutputTokens ?? undefined,
+        isPrimary: model.id === provider.defaultModel,
+      })),
+      onSetPrimaryModel: (modelId) => {
+        void updateProviderModels(provider, provider.models, modelId);
+      },
+      onFetchModels: agent?.ui.supportsModelFetch
+        ? () => void handleFetchModels(provider)
+        : undefined,
+      fetchDisabled: provider.isDisabled,
+      fetchDisabledTooltip: provider.isDisabled ? t('agentCli.disabled') : undefined,
+      // The SOP's probe entry is the model toolbar, not an extra button above
+      // the rows: the card's inline action and this button are the same action.
+      onTestModels: () => void handleTestConnectivity(provider),
+      testModelsDisabled: provider.isDisabled,
+      testModelsDisabledTooltip: provider.isDisabled ? t('agentCli.disabled') : undefined,
+    };
+
+    if (!modelManagement) {
+      // Legacy `provider` tier: the provider dialog owns the model list, so
+      // these row actions only open that dialog (or rewrite the same list).
+      return {
+        ...shared,
+        onAddModel: () => openEditModal(provider),
+        onEditModel: () => openEditModal(provider),
+        onDeleteModel: (modelId) => {
+          const models = provider.models.filter((model) => model.id !== modelId);
+          void updateProviderModels(
+            provider,
+            models,
+            provider.defaultModel === modelId ? models[0]?.id ?? '' : provider.defaultModel,
+          );
+        },
+      };
+    }
+
+    return {
+      ...shared,
+      onAddModel: () => openAddModelModal(provider),
+      onEditModel: (modelId) => openEditModelModal(provider, modelId),
+      onCopyModel: (modelId) => openCopyModelModal(provider, modelId),
+      onDeleteModel: (modelId) => void handleDeleteAgentModel(provider, modelId),
+      onReorderModels: (orderedModelIds) => void handleReorderAgentModels(provider, orderedModelIds),
+      modelsDraggable: true,
+      modelSelectionMode: modelSelectionProviderId === provider.id,
+      selectedModelIds: selectedModelIdsByProvider[provider.id] ?? [],
+      onToggleModelSelection: (modelId, selected) =>
+        handleToggleModelSelection(provider.id, modelId, selected),
+      onToggleBatchDeleteMode: () => toggleModelBatchDeleteMode(provider.id),
+      onBatchDeleteModels: () => handleBatchDeleteAgentModels(provider),
+    };
+  };
+
+  /** The state tags of a provider, shared by both layouts. */
+  const renderProviderStatusTags = (provider: AgentProvider) => (
+    <>
+      {provider.isApplied ? <Tag color="blue">{t('agentCli.applied')}</Tag> : null}
+      {provider.isDisabled ? <Tag>{t('agentCli.disabled')}</Tag> : null}
+    </>
+  );
+
+  /**
+   * The detail sidebar's content, in the order a reader asks about a provider:
+   * where it points, what it can serve (the catalog), and the note the user
+   * left. The card view states one model and the primary action; everything
+   * else about the provider lives here.
+   */
+  const buildDetailSections = (
+    provider: AgentProvider,
+    modelSection: ProviderCardModels,
+  ): ProviderDetailSection[] => {
+    const sections: ProviderDetailSection[] = [{
+      key: 'connection',
+      title: t('common.provider.connectionTitle'),
+      fields: [
+        {
+          key: 'baseUrl',
+          label: t('agentCli.baseUrl'),
+          value: provider.baseUrl,
+          emptyText: t('common.provider.notConfigured'),
+          copyable: true,
+        },
+        {
+          key: 'apiFormat',
+          label: t('agentCli.apiFormat'),
+          value: t(`agentCli.apiFormatOptions.${provider.apiFormat}`),
+        },
+        {
+          key: 'apiKey',
+          label: t('agentCli.apiKey'),
+          value: provider.apiKey,
+          emptyText: t('common.provider.notConfigured'),
+          copyable: true,
+          elideMiddle: true,
+        },
+        {
+          key: 'defaultModel',
+          label: t('agentCli.defaultModel'),
+          value: provider.defaultModel,
+          emptyText: t('common.provider.notConfigured'),
+        },
+      ],
+    }, {
+      key: 'catalog',
+      // The section brings its own header and toolbar, so it carries no title
+      // of its own — same as the Codex detail sidebar.
+      content: (
+        <ProviderModelSection
+          providerId={provider.id}
+          modelSection={modelSection}
+          appearance="detail"
+        />
+      ),
+    }];
+    if (provider.notes) {
+      sections.push({
+        key: 'notes',
+        title: t('common.provider.notes'),
+        content: <Text type="secondary" style={{ fontSize: 12 }}>{provider.notes}</Text>,
+      });
+    }
+    return sections;
+  };
 
   const renderListCard = (provider: AgentProvider) => {
     const sharedProps = {
@@ -585,10 +1345,16 @@ const PluginCliPage: React.FC = () => {
       providerState: buildCardState(provider),
       actions: buildCardActions(provider),
       modelSection: buildModelSection(provider),
-      nameTags: (
+      nameTags: renderProviderStatusTags(provider),
+      metaEntries: buildMetaEntries(provider),
+      inlineActions: (
         <>
-          {provider.isApplied ? <Tag color="blue">{t('agentCli.applied')}</Tag> : null}
-          {provider.isDisabled ? <Tag>{t('agentCli.disabled')}</Tag> : null}
+          <Text type="secondary" style={{ fontSize: 11 }}>|</Text>
+          <InlineConnectivityButton
+            onClick={() => void handleTestConnectivity(provider)}
+            disabled={provider.isDisabled || busyProviderId === provider.id}
+            tooltip={provider.isDisabled ? t('agentCli.disabled') : undefined}
+          />
         </>
       ),
     };
@@ -601,31 +1367,94 @@ const PluginCliPage: React.FC = () => {
     return <CodexStyleCard {...sharedProps} />;
   };
 
-  const renderCompactCard = (provider: AgentProvider) => (
-    <ProviderCompactCard
-      provider={buildCardModel(provider)}
-      providerState={{ ...buildCardState(provider), sortableId: provider.id }}
-      actions={buildCardActions(provider)}
-      nameTags={provider.isApplied ? <Tag color="blue">{t('agentCli.applied')}</Tag> : null}
-      subtitle={[{ label: t('agentCli.defaultModel'), value: provider.defaultModel || '—' }]}
-      extraMenuItems={[
-        ...(agent?.ui.supportsModelFetch
-          ? [{
-              key: 'fetchModels',
-              label: t('agentCli.fetchModels'),
-              icon: <SyncOutlined />,
-              disabled: provider.isDisabled,
-            }]
-          : []),
-        {
-          key: 'testConnectivity',
-          label: t('agentCli.testConnectivity'),
-          icon: <ThunderboltOutlined />,
-          disabled: provider.isDisabled,
-        },
-      ]}
-    />
-  );
+  const renderCompactCard = (provider: AgentProvider) => {
+    // One actions object for the cell and its sidebar, so the two layouts
+    // cannot disagree about what the provider offers.
+    const actions = buildCardActions(provider);
+    const modelSection = buildModelSection(provider);
+    return (
+      <ProviderCompactCard
+        provider={buildCardModel(provider)}
+        providerState={buildCardState(provider)}
+        actions={actions}
+        nameTags={renderProviderStatusTags(provider)}
+        subtitle={[{ label: t('agentCli.defaultModel'), value: provider.defaultModel || '—' }]}
+        extraMenuItems={[
+          ...(modelManagement
+            ? [{
+                key: 'addModel',
+                label: t('common.model.addModel'),
+                icon: <PlusOutlined />,
+                disabled: provider.isDisabled,
+              }]
+            : []),
+          ...(agent?.ui.supportsModelFetch
+            ? [{
+                key: 'fetchModels',
+                label: t('agentCli.fetchModels'),
+                icon: <SyncOutlined />,
+                disabled: provider.isDisabled,
+              }]
+            : []),
+          {
+            key: 'testConnectivity',
+            label: t('agentCli.testConnectivity'),
+            icon: <ThunderboltOutlined />,
+            disabled: provider.isDisabled,
+          },
+        ]}
+        // Passing `detail` is what makes the cell clickable; without it the
+        // body has nowhere to open and the whole card is a dead surface.
+        detail={{
+          title: <ProviderNameLink name={provider.name} baseUrl={provider.baseUrl} />,
+          statusTags: renderProviderStatusTags(provider),
+          sections: buildDetailSections(provider, modelSection),
+          primaryActions: renderProviderPrimaryAction(actions.primaryAction),
+          secondaryActions: (
+            <Space size={4} wrap>
+              <Button
+                size="small"
+                type="text"
+                icon={<ApiOutlined />}
+                onClick={() => void handleTestConnectivity(provider)}
+                disabled={provider.isDisabled || busyProviderId === provider.id}
+                title={provider.isDisabled ? t('agentCli.disabled') : undefined}
+              >
+                {t('agentCli.testConnectivity')}
+              </Button>
+              <Button
+                size="small"
+                type="text"
+                icon={<EditOutlined />}
+                onClick={() => openEditModal(provider)}
+              >
+                {t('common.edit')}
+              </Button>
+              <Button
+                size="small"
+                type="text"
+                icon={<CopyOutlined />}
+                onClick={() => handleCopyProvider(provider)}
+              >
+                {t('common.copy')}
+              </Button>
+              <Button
+                size="small"
+                type="text"
+                danger
+                icon={<DeleteOutlined />}
+                onClick={() => handleDelete(provider)}
+                disabled={provider.isApplied}
+                title={provider.isApplied ? t('agentCli.deleteApplied') : undefined}
+              >
+                {t('common.delete')}
+              </Button>
+            </Space>
+          ),
+        }}
+      />
+    );
+  };
 
   if (loading) {
     return (
@@ -658,12 +1487,230 @@ const PluginCliPage: React.FC = () => {
     });
   };
 
+  const localizedName = localizedNoticeText(agent.nameI18n, i18n.language) || agent.name;
+  const localizedDescription =
+    localizedNoticeText(agent.descriptionI18n, i18n.language) || agent.description;
+  const promptInstructions = agent.library?.instructions?.trim() ?? '';
+  // The manifest must opt in twice: the capability gates the section and
+  // `library.instructions` names the one file the backend may write.
+  const promptEnabled = agent.capabilities?.prompt === true && promptInstructions !== '';
+  // `sessionTool` names a provider the shared session-manager backend knows
+  // (`antigravity`), so a manifest typo hides the section instead of mounting a
+  // panel that would fail every list call.
+  const sessionTool = agent.capabilities?.sessionTool;
+  const sessionManagerEnabled = isSessionTool(sessionTool);
+  const alertDiagnostics = diagnostics.filter(
+    (notice) =>
+      notice.level !== 'info'
+      // In detect mode the official-account card inside the provider list owns
+      // this sentence. A page-level banner on top of it repeats the same fact
+      // and dominates the page, so only the card explains the conflict.
+      && !(notice.code === 'google_login_conflict' && officialAccountsMode === 'detect'),
+  );
+  const hintLines: string[] = [];
+  const seenHints = new Set<string>();
+  const addHintLine = (text: string) => {
+    const line = text.trim();
+    if (!line || seenHints.has(line)) {
+      return;
+    }
+    seenHints.add(line);
+    hintLines.push(line);
+  };
+  addHintLine(agent.notice);
+  addHintLine(t('agentCli.providerHint'));
+  // The conflict warning stays inside the official-account card, but the
+  // restart requirement applies to every gateway apply and has no other home.
+  addHintLine(t('agentCli.restartHint', { tool: localizedName }));
+  addHintLine(
+    [
+      `${t('agentCli.gatewayProtocol')}: ${agent.gateway.protocol}`,
+      agent.gateway.usageGroup
+        ? `${t('agentCli.usageGroup')}: ${agent.gateway.usageGroup}`
+        : '',
+    ].filter(Boolean).join(' · '),
+  );
+
+  // The official-account block is a peer of the provider cards, so it lives
+  // inside the provider collection rather than in a card of its own below the
+  // list. A search hides it: it cannot answer a provider query, and leaving it
+  // in would make "no matches" look like a list that still has a member.
+  const showDetectOfficialCard = officialAccountsMode === 'detect' && keyword.trim() === '';
+  // `detect` is existence-only, so the page knows that a login exists but not
+  // which account it is. Show one aggregate row instead of exposing the raw
+  // credential file paths; the agy page's account rows need identity data the
+  // plugin runtime deliberately never reads.
+  const officialAccountRows: OfficialAccountRowView[] = officialStatus?.signedIn
+    ? [
+        {
+          id: 'current',
+          label: t('agentCli.officialAccountCurrent'),
+          kindTag: t('agentCli.officialSignedIn'),
+          metaLines: [t('agentCli.officialAccountManagedByClient')],
+          isApplied: true,
+          isVirtual: false,
+        },
+      ]
+    : [];
+  const detectOfficialAccountsCard = (
+    <Card size="small" style={{ height: '100%' }}>
+      {officialError ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={officialError}
+          action={(
+            <Button
+              size="small"
+              icon={<SyncOutlined />}
+              loading={officialBusy}
+              onClick={() => void handleRefreshOfficialAccounts()}
+            >
+              {t('common.refresh')}
+            </Button>
+          )}
+        />
+      ) : !officialStatus ? (
+        <div style={{ padding: 24, textAlign: 'center' }}>
+          <Spin />
+        </div>
+      ) : (
+        <OfficialAccountsSection
+          variant="standalone"
+          headingTitle={t('agentCli.officialAccountsTitle')}
+          listTitle={t('common.officialAccount.listTitle')}
+          hint={
+            officialStatus.conflictWithGateway
+              ? t('agentCli.officialConflictHint')
+              : t('agentCli.officialGenericHint')
+          }
+          emptyText={t('agentCli.officialSignedOut')}
+          accounts={officialAccountRows}
+          collapsed={officialCollapsed}
+          onToggleCollapsed={() => setOfficialCollapsed((current) => !current)}
+          loginAction={(
+            <Button
+              type="text"
+              size="small"
+              icon={<SyncOutlined />}
+              style={{ fontSize: 12 }}
+              loading={officialBusy}
+              onClick={() => void handleRefreshOfficialAccounts()}
+            >
+              {t('common.refresh')}
+            </Button>
+          )}
+        />
+      )}
+    </Card>
+  );
+
+  /**
+   * The managed account card is a sortable member of the collection, so it is
+   * rendered through the same list assembly as the provider cards. `viewMode`
+   * decides which of its two shapes it wears.
+   */
+  const managedOfficialAccountsCard = showManagedOfficialCard ? (
+    <AgentOfficialAccountCard
+      accounts={officialAccounts}
+      loading={officialAccountsLoading}
+      error={officialAccountsError}
+      takeoverActive={takeoverActive}
+      oauthPending={officialOauthPending}
+      pending={officialPending}
+      sortableId={OFFICIAL_ACCOUNT_CARD_ID}
+      dragDisabled={!canDragProviders}
+      viewMode={viewMode}
+      onLogin={() => void handleOfficialLogin()}
+      onSaveCurrent={() => void handleOfficialSaveCurrent()}
+      onApply={(account) => void handleOfficialApply(account)}
+      onDelete={(account) => handleOfficialDelete(account)}
+      onRefresh={(account) => void handleOfficialRefresh(account)}
+      onViewDetails={(account) => handleOfficialViewDetails(account)}
+      onRetry={() => void loadManagedOfficialAccounts()}
+    />
+  ) : null;
+
+  /**
+   * Where the card lands among the *visible* provider cards.
+   *
+   * A search filter hides providers the index still counts (and the card itself
+   * is hidden then), so the slot is the number of providers above the card that
+   * survived the filter.
+   */
+  const officialAccountSlot = (() => {
+    const visibleIds = new Set(filteredProviders.map((provider) => provider.id));
+    const above = providers
+      .slice(0, Math.min(officialAccountIndex, providers.length))
+      .filter((provider) => visibleIds.has(provider.id));
+    return Math.min(above.length, filteredProviders.length);
+  })();
+
+  const listItems: AgentProviderListItem[] = filteredProviders.map((provider) => ({
+    kind: 'provider' as const,
+    provider,
+  }));
+  if (showDetectOfficialCard) {
+    listItems.unshift({ kind: 'detect-official' });
+  }
+  if (showManagedOfficialCard) {
+    listItems.splice(Math.min(officialAccountSlot, listItems.length), 0, { kind: 'official' });
+  }
+
+  const officialMemberCount =
+    (showDetectOfficialCard ? 1 : 0) + (showManagedOfficialCard ? 1 : 0);
+  const providerListCount = providers.length + officialMemberCount;
+  const visibleProviderCount = filteredProviders.length + officialMemberCount;
+
+  const renderProviderListItem = (item: AgentProviderListItem) => {
+    if (item.kind === 'official') {
+      return managedOfficialAccountsCard;
+    }
+    if (item.kind === 'detect-official') {
+      return detectOfficialAccountsCard;
+    }
+    return viewMode === 'card' ? renderCompactCard(item.provider) : renderListCard(item.provider);
+  };
+
+  const providerCollection = viewMode === 'card' ? (
+    <ProviderCardGrid
+      items={listItems}
+      getKey={(item) => (item.kind === 'provider' ? item.provider.id : item.kind)}
+      renderItem={renderProviderListItem}
+    />
+  ) : (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {listItems.map((item) => (
+        <React.Fragment key={item.kind === 'provider' ? item.provider.id : item.kind}>
+          {renderProviderListItem(item)}
+        </React.Fragment>
+      ))}
+    </div>
+  );
+
   return (
     <div style={{ padding: '0 16px 24px' }}>
+      <SectionSidebarLayout
+        sidebarTitle={localizedName}
+        getIcon={(id) => {
+          if (id.endsWith('-providers')) {
+            return <DatabaseOutlined />;
+          }
+          if (id.endsWith('-prompt')) {
+            return <FileTextOutlined />;
+          }
+          if (id.endsWith('-sessions')) {
+            return <MessageOutlined />;
+          }
+          return null;
+        }}
+      >
       <CodingPageHeader
-        title={agent.name}
+        title={localizedName}
+        docsUrl={agent.capabilities?.docsUrl ?? undefined}
         configPath={primaryFile?.path ?? '—'}
         configPathKind="file"
+        onPreviewConfig={previewConfigEnabled ? () => void handleOpenPreview() : undefined}
         onOpenFolder={primaryFile ? openPrimaryFileFolder : undefined}
         onRefresh={() => void loadAll()}
         extraActions={
@@ -671,45 +1718,42 @@ const PluginCliPage: React.FC = () => {
             <Text type="secondary" style={{ fontSize: 12 }}>
               v{agent.version} · {agent.source === 'builtin' ? t('agentCli.sourceBuiltin') : t('agentCli.sourcePlugin')}
             </Text>
+            <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+              {t('agentCli.enabledLabel')}
+            </Text>
             <Switch
               size="small"
               checked={agent.enabled}
               loading={toggleBusy}
+              style={{ marginLeft: 4 }}
               onChange={(enabled) => void handleToggleAgentEnabled(enabled)}
             />
           </>
         }
       />
 
-      {agent.description ? (
-        <Text type="secondary" style={{ display: 'block', marginBottom: 12 }}>
-          {agent.description}
+      {localizedDescription ? (
+        <Text
+          type="secondary"
+          style={{ display: 'block', fontSize: 12, marginBottom: 16 }}
+        >
+          {localizedDescription}
         </Text>
       ) : null}
 
-      {agent.notice ? (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={t('agentCli.pluginNotice')}
-          description={agent.notice}
-        />
-      ) : null}
-
       {!agent.enabled ? (
-        <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={t('agentCli.disabled')} />
+        <Alert type="warning" showIcon style={{ marginBottom: 16 }} message={t('agentCli.disabled')} />
       ) : null}
 
-      {diagnostics.map((notice, index) => {
+      {alertDiagnostics.map((notice, index) => {
         const title = localizedNoticeText(notice.title, i18n.language);
         const description = localizedNoticeText(notice.message, i18n.language);
         return (
           <Alert
             key={`${notice.code}:${index}`}
-            type={notice.level === 'warning' ? 'warning' : notice.level === 'error' ? 'error' : 'info'}
+            type={notice.level === 'warning' ? 'warning' : 'error'}
             showIcon
-            style={{ marginBottom: 8 }}
+            style={{ marginBottom: 16 }}
             message={title || description || t('agentCli.pluginNotice')}
             description={title ? description : undefined}
           />
@@ -720,7 +1764,7 @@ const PluginCliPage: React.FC = () => {
         <Alert
           type={status.state === 'takeover_applied' ? 'success' : 'warning'}
           showIcon
-          style={{ marginBottom: 12 }}
+          style={{ marginBottom: 16 }}
           message={stateLabel(status.state, t)}
           description={[
             status.baseOrigin ? `${t('agentCli.gatewayOrigin')}: ${status.baseOrigin}` : '',
@@ -741,8 +1785,8 @@ const PluginCliPage: React.FC = () => {
         sectionId={`agent-cli-${agent.id}-providers`}
         collapsed={collapsed}
         onCollapsedChange={setCollapsed}
-        providerCount={providers.length}
-        visibleCount={filteredProviders.length}
+        providerCount={providerListCount}
+        visibleCount={visibleProviderCount}
         batch={batch}
         batchSelectableIds={batchSelectableIds}
         keyword={keyword}
@@ -750,9 +1794,18 @@ const PluginCliPage: React.FC = () => {
         sortMode={sortMode}
         sortModes={PROVIDER_SORT_MODES_BASIC}
         onSortModeChange={setSortMode}
+        dragDisabledBySort={dragSortEnabled && sortMode !== 'custom'}
+        onBatchTest={batchTestEnabled ? handleBatchTestProviders : undefined}
+        batchTesting={batchTestEnabled && batchTestingProviders}
+        batchTestDisabled={
+          batchTestEnabled
+          && providers.filter((provider) => !provider.isDisabled).length === 0
+        }
+        batchTestDisabledReason={t('agentCli.batchTestNoProviders')}
         locateProviderId={appliedProvider?.id ?? ''}
         viewMode={viewMode}
         onViewModeChange={(mode: ProviderViewMode) => setViewMode(mode)}
+        onOpenCommonConfig={commonConfigEnabled ? () => setCommonConfigOpen(true) : undefined}
         onAddProvider={openCreateModal}
         pluginCliKey={`agent:${agent.id}`}
         onPluginProviderChanged={() => loadAll(true)}
@@ -762,54 +1815,63 @@ const PluginCliPage: React.FC = () => {
           </span>
         }
         hint={
-          <div>
-            {t('agentCli.providerHint')}
-          </div>
+          hintLines.length > 0 ? (
+            <div>
+              {hintLines.map((line, index) => (
+                <div key={`${index}:${line}`}>{line}</div>
+              ))}
+            </div>
+          ) : undefined
         }
-        footer={
-          <Space wrap>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {t('agentCli.gatewayProtocol')}: {agent.gateway.protocol}
-            </Text>
-            {agent.gateway.usageGroup ? (
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {t('agentCli.usageGroup')}: {agent.gateway.usageGroup}
-              </Text>
-            ) : null}
-          </Space>
-        }
+        // The account card is also a member of `children`; the empty and
+        // search-empty branches replace `children` wholesale, so a managed card
+        // that only lived there would vanish exactly when it is the list's last
+        // member.
+        alwaysVisible={showManagedOfficialCard ? managedOfficialAccountsCard : undefined}
       >
-        {filteredProviders.length === 0 ? null : viewMode === 'card' ? (
-          <ProviderCardGrid
-            items={filteredProviders}
-            getKey={(provider) => provider.id}
-            renderItem={renderCompactCard}
-          />
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {filteredProviders.map((provider) => (
-              <React.Fragment key={provider.id}>
-                {renderListCard(provider)}
-              </React.Fragment>
-            ))}
-          </div>
+        {listItems.length === 0 ? null : (
+          <DndContext
+            sensors={canDragProviders ? sensors : []}
+            collisionDetection={closestCenter}
+            onDragEnd={handleProviderDragEnd}
+            modifiers={[viewMode === 'card' ? restrictToWindowEdges : restrictToVerticalAxis]}
+          >
+            <SortableContext
+              items={sortableItemIds}
+              strategy={viewMode === 'card' ? rectSortingStrategy : verticalListSortingStrategy}
+            >
+              {providerCollection}
+            </SortableContext>
+          </DndContext>
         )}
       </ProviderListSection>
 
-      <div style={{ marginTop: 16 }}>
-        <Text strong>{t('agentCli.filesTitle')}</Text>
-        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {agent.files.map((file) => (
-            <Space key={file.id} size={8}>
-              <Tag color={file.exists ? 'green' : 'default'}>
-                {file.exists ? t('agentCli.fileExists') : t('agentCli.fileMissing')}
-              </Tag>
-              <Text code style={{ fontSize: 12 }}>{file.path}</Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>{file.format}</Text>
-            </Space>
-          ))}
+      {promptEnabled ? (
+        <div
+          id={`agent-cli-${agent.id}-prompt`}
+          data-sidebar-section="true"
+          data-sidebar-title={t('common.prompt.title')}
+        >
+          <GlobalPromptSettings
+            service={promptService}
+            toolName={localizedName}
+            promptFileName={promptInstructions}
+            collapseKey={`agent-cli-prompt-${agent.id}`}
+            onUpdated={() => loadAll(true)}
+          />
         </div>
-      </div>
+      ) : null}
+
+      {sessionManagerEnabled ? (
+        <div
+          id={`agent-cli-${agent.id}-sessions`}
+          data-sidebar-section="true"
+          data-sidebar-title={t('sessionManager.title')}
+          style={{ marginTop: 16 }}
+        >
+          <SessionManagerPanel tool={sessionTool} />
+        </div>
+      ) : null}
 
       {panels.some((panel) => panel.slot === 'agents') ? (
         <div style={{ marginTop: 16 }}>
@@ -824,85 +1886,69 @@ const PluginCliPage: React.FC = () => {
         </div>
       ) : null}
 
-      <Modal
+      <AgentConfigPreviewModal
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        files={previewFiles}
+        loading={previewBusy}
+      />
+
+      <AgentProviderFormModal
         open={providerModal !== null}
-        title={providerModal?.provider ? t('agentCli.editProvider') : t('agentCli.addProvider')}
-        okText={t('common.save')}
-        cancelText={t('common.cancel')}
-        confirmLoading={submitBusy}
-        onOk={() => void handleSubmitProvider()}
+        provider={providerModal?.provider ?? null}
+        isCopy={providerModal?.isCopy === true}
+        modelManagement={modelManagement}
         onCancel={() => setProviderModal(null)}
-        destroyOnHidden
-        forceRender
-      >
-        <Form form={form} layout="vertical">
-          <Form.Item
-            name="name"
-            label={t('agentCli.providerName')}
-            rules={[{ required: true, message: t('agentCli.providerNameRequired') }]}
-          >
-            <Input placeholder={t('agentCli.namePlaceholder')} />
-          </Form.Item>
-          <Form.Item
-            name="baseUrl"
-            label={t('agentCli.baseUrl')}
-            rules={[{ required: true, message: t('agentCli.baseUrlRequired') }]}
-          >
-            <Input placeholder={t('agentCli.baseUrlPlaceholder')} />
-          </Form.Item>
-          <Form.Item name="apiKey" label={t('agentCli.apiKey')}>
-            <Input.Password autoComplete="off" />
-          </Form.Item>
-          <Form.Item
-            name="apiFormat"
-            label={t('agentCli.apiFormat')}
-            rules={[{ required: true }]}
-          >
-            <Select options={apiFormatOptions} />
-          </Form.Item>
-          <Form.Item
-            name="modelIds"
-            label={t('agentCli.models')}
-            extra={t('agentCli.modelsHint')}
-          >
-            <Input.TextArea rows={6} placeholder={t('agentCli.modelsPlaceholder')} />
-          </Form.Item>
-          <Form.Item name="defaultModel" label={t('agentCli.defaultModel')}>
-            <Select
-              allowClear
-              placeholder={t('agentCli.defaultModelPlaceholder')}
-              options={modelOptions}
-            />
-          </Form.Item>
-          {providerModal?.provider ? (
-            <Space wrap>
-              {providerModal.provider.pluginProviderId ? (
-                <Button
-                  size="small"
-                  icon={<SyncOutlined />}
-                  onClick={() => void handleSyncPluginModels(providerModal.provider as AgentProvider)}
-                >
-                  {t('agentCli.syncModels')}
-                </Button>
-              ) : null}
-              {agent?.ui.supportsModelFetch ? (
-                <Button
-                  size="small"
-                  onClick={() => void handleFetchModels(providerModal.provider as AgentProvider)}
-                >
-                  {t('agentCli.fetchModels')}
-                </Button>
-              ) : null}
-              <Button
-                size="small"
-                onClick={() => void handleTestConnectivity(providerModal.provider as AgentProvider)}
-              >
-                {t('agentCli.testConnectivity')}
-              </Button>
-            </Space>
-          ) : null}
-        </Form>
-      </Modal>
+        onSubmit={handleSubmitProvider}
+      />
+
+      <ModelFormModal
+        open={modelModal !== null && modelModalProvider !== null}
+        isEdit={Boolean(modelModal?.modelId)}
+        initialValues={modelModalInitialValues}
+        existingIds={modelModalProvider?.models
+          .map((model) => model.id)
+          .filter((id) => id !== modelModal?.modelId) ?? []}
+        showOptions={false}
+        showVariants={false}
+        showModalities={false}
+        showInputTypes={false}
+        showApi={false}
+        showReasoning
+        showThinkingLevelMap={false}
+        showThinkingLevel={false}
+        showOmpThinking={false}
+        showCompat={false}
+        showCost={false}
+        showExtraParams={false}
+        limitRequired={false}
+        nameRequired={false}
+        npmType={modelModalProvider ? agentModelNpmType(modelModalProvider.apiFormat) : undefined}
+        toolName={localizedName}
+        visibleCapabilities={AGENT_MODEL_CAPABILITIES}
+        onCancel={() => setModelModal(null)}
+        onSuccess={handleSaveAgentModel}
+        onDuplicateId={() => message.error(t('agentCli.modelIdExists'))}
+      />
+
+      <AgentOfficialAccountDetailsModal
+        open={officialDetails !== null}
+        account={officialDetails}
+        onClose={() => setOfficialDetails(null)}
+        onCopyToken={(kind) => {
+          if (officialDetails) {
+            void handleOfficialCopyToken(officialDetails, kind);
+          }
+        }}
+      />
+
+      <AgentCommonConfigModal
+        open={commonConfigOpen}
+        agentId={agent.id}
+        onClose={() => setCommonConfigOpen(false)}
+        onSaved={() => void loadAll(true)}
+      />
+      </SectionSidebarLayout>
     </div>
   );
 };

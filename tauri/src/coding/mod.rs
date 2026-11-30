@@ -85,7 +85,7 @@ pub(crate) mod test_env {
     }
 }
 
-mod prompt_file;
+pub(crate) mod prompt_file;
 pub use db_id::{
     db_build_id, db_clean_id, db_extract_id, db_extract_id_opt, db_new_id, db_record_id,
 };
