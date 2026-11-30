@@ -7962,6 +7962,1964 @@ fn responses_namespace_tool_name_collisions_fail_closed() {
     assert!(error.to_string().contains("namespace tool"));
 }
 
+fn anthropic_codex_mixed_request() -> Value {
+    json!({
+        "model": "claude-sonnet-5-5",
+        "input": [
+            {
+                "type": "tool_search_call",
+                "call_id": "call_search_1",
+                "status": "completed",
+                "execution": "client",
+                "arguments": {"query": "paseo", "limit": 5}
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "call_search_1",
+                "status": "completed",
+                "execution": "client",
+                "tools": [{
+                    "type": "function",
+                    "name": "search_result_tool",
+                    "description": "Loaded from search",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+                }]
+            },
+            {
+                "type": "custom_tool_call",
+                "call_id": "call_patch_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n*** End Patch"
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_patch_1",
+                "output": "patch applied"
+            },
+            {
+                "type": "custom_tool_call",
+                "call_id": "call_write_1",
+                "namespace": "mcp__paseo",
+                "name": "write_file",
+                "input": "file body"
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_write_1",
+                "output": "written"
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "do the work"}]
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "name": "shell",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "string"}},
+                    "required": ["cmd"]
+                },
+                "strict": true
+            },
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch to files.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: patch"
+                }
+            },
+            {"type": "tool_search"},
+            {
+                "type": "namespace",
+                "name": "mcp__paseo",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "list_profiles",
+                        "description": "List profiles",
+                        "parameters": {"type": "object"}
+                    },
+                    {
+                        "type": "custom",
+                        "name": "write_file",
+                        "description": "Write a file",
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": "start: /.+/"
+                        }
+                    }
+                ]
+            }
+        ],
+        "tool_choice": {"type": "custom", "name": "apply_patch"},
+        "parallel_tool_calls": true
+    })
+}
+
+fn anthropic_codex_mixed_context() -> ConversionContext {
+    convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        anthropic_codex_mixed_request(),
+    )
+    .expect("mixed Codex request converts to Anthropic")
+    .1
+}
+
+#[test]
+fn codex_anthropic_request_declares_search_custom_and_namespace_tools() {
+    let (request, context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        anthropic_codex_mixed_request(),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let tools = request["tools"].as_array().expect("anthropic tools");
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing Anthropic tool {name}: {tools:?}"))
+    };
+
+    assert_eq!(
+        tool("tool_search")["input_schema"]["required"],
+        json!(["query"])
+    );
+    assert_eq!(
+        tool("tool_search")["input_schema"]["properties"]["limit"]["type"],
+        "integer"
+    );
+
+    let patch_tool = tool("apply_patch");
+    assert_eq!(
+        patch_tool["input_schema"]["properties"]["input"]["type"],
+        "string"
+    );
+    assert_eq!(patch_tool["input_schema"]["required"], json!(["input"]));
+    let patch_description = patch_tool["description"].as_str().unwrap();
+    assert!(patch_description.contains("Original tool definition"));
+    assert!(patch_description.contains("\"format\""));
+    assert!(patch_description.contains("\"type\":\"grammar\""));
+
+    let namespace_custom = tool("mcp__paseo__write_file");
+    assert!(namespace_custom["description"]
+        .as_str()
+        .unwrap()
+        .contains("namespace \"mcp__paseo\""));
+
+    assert!(tools
+        .iter()
+        .any(|tool| tool["name"] == "mcp__paseo__list_profiles"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool["name"] == "search_result_tool"));
+    assert_eq!(tool("shell")["input_schema"]["required"], json!(["cmd"]));
+    assert_eq!(
+        tool("shell")["input_schema"]["properties"]["cmd"]["type"],
+        "string"
+    );
+    assert!(tool("shell").get("strict").is_none());
+
+    assert_eq!(
+        request["tool_choice"],
+        json!({"type": "tool", "name": "apply_patch"})
+    );
+
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message["content"].as_str().is_some_and(str::is_empty)),
+        "history carriers must not turn into empty messages: {messages:?}"
+    );
+    let tool_uses = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "tool_use")
+        .collect::<Vec<_>>();
+    let tool_use_names = tool_uses
+        .iter()
+        .filter_map(|part| part["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(tool_use_names.contains(&"tool_search"));
+    assert!(tool_use_names.contains(&"apply_patch"));
+    assert!(tool_use_names.contains(&"mcp__paseo__write_file"));
+
+    let patch_call = tool_uses
+        .iter()
+        .find(|part| part["name"] == "apply_patch")
+        .expect("apply_patch history call");
+    assert_eq!(
+        patch_call["input"]["input"],
+        "*** Begin Patch\n*** End Patch"
+    );
+
+    let tool_use_ids = tool_uses
+        .iter()
+        .filter_map(|part| part["id"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let tool_result_ids = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "tool_result")
+        .filter_map(|part| part["tool_use_id"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(tool_use_ids, tool_result_ids);
+
+    let tool_results = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "tool_result")
+        .map(|part| part["content"].to_string())
+        .collect::<Vec<_>>();
+    assert!(tool_results
+        .iter()
+        .any(|content| content.contains("search_result_tool")));
+}
+
+#[test]
+fn codex_anthropic_response_restores_native_items() {
+    let context = anthropic_codex_mixed_context();
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_mixed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_search",
+                    "name": "tool_search",
+                    "input": {"query": "paseo", "limit": 3}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_patch",
+                    "name": "apply_patch",
+                    "input": {"input": "*** Begin Patch\n*** End Patch"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_write",
+                    "name": "mcp__paseo__write_file",
+                    "input": {"input": "file body"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_profiles",
+                    "name": "mcp__paseo__list_profiles",
+                    "input": {}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_loaded",
+                    "name": "search_result_tool",
+                    "input": {"q": "x"}
+                }
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+
+    let output = response["output"].as_array().expect("responses output");
+    let item = |call_id: &str| {
+        output
+            .iter()
+            .find(|item| item["call_id"] == call_id)
+            .unwrap_or_else(|| panic!("missing output item {call_id}: {output:?}"))
+    };
+
+    let search = item("toolu_search");
+    assert_eq!(search["type"], "tool_search_call");
+    assert_eq!(search["execution"], "client");
+    assert_eq!(search["status"], "completed");
+    assert_eq!(search["arguments"], json!({"query": "paseo", "limit": 3}));
+
+    let patch = item("toolu_patch");
+    assert_eq!(patch["type"], "custom_tool_call");
+    assert_eq!(patch["name"], "apply_patch");
+    assert_eq!(patch["status"], "completed");
+    assert_eq!(patch["input"], "*** Begin Patch\n*** End Patch");
+    assert!(patch.get("namespace").is_none());
+
+    let write = item("toolu_write");
+    assert_eq!(write["type"], "custom_tool_call");
+    assert_eq!(write["name"], "write_file");
+    assert_eq!(write["status"], "completed");
+    assert_eq!(write["namespace"], "mcp__paseo");
+    assert_eq!(write["input"], "file body");
+
+    let profiles = item("toolu_profiles");
+    assert_eq!(profiles["type"], "function_call");
+    assert_eq!(profiles["status"], "completed");
+    assert_eq!(profiles["name"], "list_profiles");
+    assert_eq!(profiles["namespace"], "mcp__paseo");
+
+    let loaded = item("toolu_loaded");
+    assert_eq!(loaded["type"], "function_call");
+    assert_eq!(loaded["status"], "completed");
+    assert_eq!(loaded["name"], "search_result_tool");
+
+    assert_eq!(
+        output
+            .iter()
+            .filter_map(|item| item["call_id"].as_str())
+            .collect::<Vec<_>>(),
+        [
+            "toolu_search",
+            "toolu_patch",
+            "toolu_write",
+            "toolu_profiles",
+            "toolu_loaded"
+        ]
+    );
+}
+
+#[test]
+fn codex_anthropic_stream_restores_native_items() {
+    let context = anthropic_codex_mixed_context();
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_stream","model":"claude-sonnet-5-5","usage":{"input_tokens":11,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search","name":"tool_search","input":{}}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"paseo\",\"limit\":2}"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_patch","name":"apply_patch","input":{"input":"*** Begin Patch\n*** End Patch"}}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_write","name":"mcp__paseo__write_file","input":{"input":"file body"}}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":2}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"done"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":3}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+
+    let added_items = values
+        .iter()
+        .filter(|value| value["type"] == "response.output_item.added")
+        .map(|value| value["item"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        added_items
+            .iter()
+            .filter_map(|item| item["call_id"].as_str())
+            .collect::<Vec<_>>(),
+        ["toolu_search", "toolu_patch", "toolu_write"]
+    );
+    assert_eq!(added_items[0]["type"], "tool_search_call");
+    assert_eq!(added_items[0]["status"], "in_progress");
+    assert_eq!(added_items[1]["type"], "custom_tool_call");
+    assert_eq!(added_items[1]["status"], "in_progress");
+    assert_eq!(added_items[2]["namespace"], "mcp__paseo");
+    assert!(
+        !values.iter().any(|value| value["type"]
+            .as_str()
+            .is_some_and(|event_type| event_type.starts_with("response.tool_search_call"))),
+        "search execution must stay on output_item.done, not a private event family"
+    );
+
+    let done_items = values
+        .iter()
+        .filter(|value| value["type"] == "response.output_item.done")
+        .map(|value| value["item"].clone())
+        .collect::<Vec<_>>();
+    let item = |call_id: &str| {
+        done_items
+            .iter()
+            .find(|item| item["call_id"] == call_id)
+            .unwrap_or_else(|| panic!("missing done item {call_id}: {done_items:?}"))
+    };
+
+    let search = item("toolu_search");
+    assert_eq!(search["type"], "tool_search_call");
+    assert_eq!(search["execution"], "client");
+    assert_eq!(search["status"], "completed");
+    assert_eq!(search["arguments"], json!({"query": "paseo", "limit": 2}));
+
+    let patch = item("toolu_patch");
+    assert_eq!(patch["type"], "custom_tool_call");
+    assert_eq!(patch["status"], "completed");
+    assert_eq!(patch["input"], "*** Begin Patch\n*** End Patch");
+
+    let write = item("toolu_write");
+    assert_eq!(write["type"], "custom_tool_call");
+    assert_eq!(write["namespace"], "mcp__paseo");
+    assert_eq!(write["input"], "file body");
+
+    let added_search = added_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_search")
+        .expect("added search item");
+    assert!(added_search.get("id").is_none());
+    assert!(search.get("id").is_none());
+    let added_patch = added_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_patch")
+        .expect("added custom item");
+    assert_eq!(added_patch["id"], patch["id"]);
+    let added_write = added_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_write")
+        .expect("added namespace custom item");
+    assert_eq!(added_write["id"], write["id"]);
+    assert_eq!(
+        added_items
+            .iter()
+            .filter_map(|item| item["call_id"].as_str())
+            .collect::<Vec<_>>(),
+        done_items
+            .iter()
+            .filter_map(|item| item["call_id"].as_str())
+            .collect::<Vec<_>>(),
+        "added and done items must describe the same calls"
+    );
+
+    assert!(values.iter().any(|value| {
+        value["type"] == "response.custom_tool_call_input.done"
+            && value["input"] == "*** Begin Patch\n*** End Patch"
+    }));
+    assert_eq!(occurrence_count(&output, "event: response.completed"), 1);
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("response.completed");
+    let completed_output = completed["response"]["output"]
+        .as_array()
+        .expect("completed output");
+    assert!(completed_output
+        .iter()
+        .any(|item| item["type"] == "tool_search_call" && item["status"] == "completed"));
+    let completed_patch = completed_output
+        .iter()
+        .find(|item| item["type"] == "custom_tool_call" && item["name"] == "apply_patch")
+        .expect("completed custom tool item");
+    assert_eq!(completed_patch["id"], patch["id"]);
+    assert_eq!(
+        completed_output
+            .iter()
+            .filter(|item| matches!(
+                item["type"].as_str(),
+                Some("tool_search_call" | "custom_tool_call" | "function_call")
+            ))
+            .filter_map(|item| item["call_id"].as_str())
+            .collect::<Vec<_>>(),
+        ["toolu_search", "toolu_patch", "toolu_write"]
+    );
+    assert!(values.iter().any(|value| {
+        value["type"] == "response.output_text.delta" && value["delta"] == "done"
+    }));
+    assert!(completed_output
+        .iter()
+        .any(|item| { item["type"] == "message" && item["content"][0]["text"] == "done" }));
+}
+
+#[test]
+fn codex_anthropic_stream_flushes_unclosed_tools_at_eof() {
+    let context = anthropic_codex_mixed_context();
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_eof","model":"claude-sonnet-5-5","usage":{"input_tokens":4,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search","name":"tool_search","input":{}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_patch","name":"apply_patch","input":{"input":"*** Begin Patch\n*** End Patch"}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_profiles","name":"mcp__paseo__list_profiles","input":{}}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"profile\":\"dev\"}"}}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+    let done_items = values
+        .iter()
+        .filter(|value| value["type"] == "response.output_item.done")
+        .map(|value| value["item"].clone())
+        .collect::<Vec<_>>();
+
+    let search = done_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_search")
+        .expect("tool_search done item at EOF");
+    assert_eq!(search["type"], "tool_search_call");
+    assert_eq!(search["arguments"], json!({}));
+
+    let patch = done_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_patch")
+        .expect("custom done item at EOF");
+    assert_eq!(patch["type"], "custom_tool_call");
+    assert_eq!(patch["input"], "*** Begin Patch\n*** End Patch");
+
+    let profiles = done_items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_profiles")
+        .expect("delta-only tool done item at EOF");
+    assert_eq!(profiles["type"], "function_call");
+    assert_eq!(profiles["name"], "list_profiles");
+    assert_eq!(profiles["namespace"], "mcp__paseo");
+    assert_eq!(profiles["arguments"], "{\"profile\":\"dev\"}");
+
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| value["type"] == "response.completed")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn codex_anthropic_stream_flushes_unclosed_tools_before_terminal() {
+    let context = anthropic_codex_mixed_context();
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_terminal","model":"claude-sonnet-5-5","usage":{"input_tokens":4,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_patch","name":"apply_patch","input":{"input":"*** Begin Patch\n*** End Patch"}}}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+    let done_position = values
+        .iter()
+        .position(|value| value["type"] == "response.output_item.done")
+        .expect("custom done item before terminal");
+    let completed_position = values
+        .iter()
+        .position(|value| value["type"] == "response.completed")
+        .expect("response.completed");
+    assert!(done_position < completed_position);
+    let done_item = &values[done_position]["item"];
+    assert_eq!(done_item["type"], "custom_tool_call");
+    assert_eq!(done_item["call_id"], "toolu_patch");
+    assert_eq!(done_item["input"], "*** Begin Patch\n*** End Patch");
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| value["type"] == "response.completed")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn codex_anthropic_custom_only_request_keeps_the_wrapped_tool() {
+    let (request, context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": "patch a file",
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch to files.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: patch"
+                }
+            }]
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+    let tools = request["tools"].as_array().expect("anthropic tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "apply_patch");
+    assert_eq!(tools[0]["input_schema"]["required"], json!(["input"]));
+    assert_eq!(
+        tools[0]["input_schema"]["properties"]["input"]["type"],
+        "string"
+    );
+    assert!(tools[0]["description"]
+        .as_str()
+        .unwrap()
+        .contains("\"definition\":\"start: patch\""));
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_custom_only",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_patch",
+                "name": "apply_patch",
+                "input": {"input": "*** Begin Patch\n*** End Patch"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(response["output"][0]["type"], "custom_tool_call");
+    assert_eq!(response["output"][0]["name"], "apply_patch");
+    assert_eq!(
+        response["output"][0]["input"],
+        "*** Begin Patch\n*** End Patch"
+    );
+}
+
+#[test]
+fn codex_anthropic_tool_search_execution_is_validated() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+
+    let server_call = json!({
+        "model": "claude-sonnet-5-5",
+        "tools": [{"type": "tool_search"}],
+        "input": [{
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "execution": "server",
+            "arguments": {"query": "x"}
+        }]
+    });
+    let error = convert_request_value(route, server_call).unwrap_err();
+    assert!(error.to_string().contains("tool_search_call"));
+    assert!(error.to_string().contains("server"));
+
+    let unknown_output = json!({
+        "model": "claude-sonnet-5-5",
+        "input": [{
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "execution": "future-mode",
+            "tools": []
+        }]
+    });
+    let error = convert_request_value(route, unknown_output).unwrap_err();
+    assert!(error.to_string().contains("tool_search_output"));
+    assert!(error.to_string().contains("future-mode"));
+
+    let missing_call_id = json!({
+        "model": "claude-sonnet-5-5",
+        "tools": [{"type": "tool_search"}],
+        "input": [{
+            "type": "tool_search_call",
+            "execution": "client",
+            "arguments": {"query": "x"}
+        }]
+    });
+    let error = convert_request_value(route, missing_call_id).unwrap_err();
+    assert!(error.to_string().contains("non-empty call_id"));
+
+    let missing_execution_is_client = json!({
+        "model": "claude-sonnet-5-5",
+        "tools": [{"type": "tool_search"}],
+        "input": [{
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "x"}
+        }]
+    });
+    let (converted, context) =
+        convert_request_value_with_context(route, missing_execution_is_client).unwrap();
+    assert!(!context.is_empty());
+    assert!(converted["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "tool_search"));
+
+    let server_declaration = json!({
+        "model": "claude-sonnet-5-5",
+        "tools": [{"type": "tool_search", "execution": "server"}],
+        "input": "hi"
+    });
+    let error = convert_request_value(route, server_declaration).unwrap_err();
+    assert!(error.to_string().contains("tool_search declaration"));
+
+    let non_string_execution = json!({
+        "model": "claude-sonnet-5-5",
+        "tools": [{"type": "tool_search"}],
+        "input": [{
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "execution": 7,
+            "arguments": {"query": "x"}
+        }]
+    });
+    let error = convert_request_value(route, non_string_execution).unwrap_err();
+    assert!(error.to_string().contains("must be a string"));
+}
+
+#[test]
+fn codex_anthropic_same_named_function_is_not_classified_as_tool_search() {
+    let request = json!({
+        "model": "claude-sonnet-5-5",
+        "input": "hi",
+        "tools": [
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch"
+            },
+            {
+                "type": "function",
+                "name": "tool_search",
+                "description": "A user function that happens to share the proxy name",
+                "parameters": {"type": "object"}
+            }
+        ]
+    });
+    let (converted, context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        request,
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+    assert!(converted["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "tool_search"));
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_same_name",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_same",
+                "name": "tool_search",
+                "input": {"q": "x"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(response["output"][0]["type"], "function_call");
+    assert_eq!(response["output"][0]["name"], "tool_search");
+    assert_eq!(response["output"][0]["arguments"], "{\"q\":\"x\"}");
+}
+
+#[test]
+fn codex_anthropic_namespace_custom_only_request_keeps_scoped_identity() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_write",
+                    "namespace": "mcp__files",
+                    "name": "write_file",
+                    "input": "line one\nline two"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_write",
+                    "output": "ok"
+                }
+            ],
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__files",
+                "tools": [{
+                    "type": "custom",
+                    "name": "write_file",
+                    "description": "Write a file",
+                    "format": {
+                        "type": "grammar",
+                        "syntax": "lark",
+                        "definition": "start: /.+/"
+                    }
+                }]
+            }],
+            "tool_choice": {
+                "type": "custom",
+                "namespace": "mcp__files",
+                "name": "write_file"
+            }
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let tools = request["tools"].as_array().expect("anthropic tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "mcp__files__write_file");
+    assert_eq!(tools[0]["input_schema"]["required"], json!(["input"]));
+    let description = tools[0]["description"].as_str().expect("description");
+    assert!(description.contains("namespace \"mcp__files\""));
+    assert!(description.contains("\"definition\":\"start: /.+/\""));
+    assert_eq!(
+        request["tool_choice"],
+        json!({"type": "tool", "name": "mcp__files__write_file"})
+    );
+
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    let tool_use = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_use")
+        .expect("namespace custom history call");
+    assert_eq!(tool_use["id"], "call_write");
+    assert_eq!(tool_use["name"], "mcp__files__write_file");
+    assert_eq!(tool_use["input"], json!({"input": "line one\nline two"}));
+    let tool_result = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_result")
+        .expect("namespace custom history result");
+    assert_eq!(tool_result["tool_use_id"], "call_write");
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_namespace_custom",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_write",
+                "name": "mcp__files__write_file",
+                "input": {"input": "replacement body"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 4, "output_tokens": 2}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(response["output"][0]["type"], "custom_tool_call");
+    assert_eq!(response["output"][0]["name"], "write_file");
+    assert_eq!(response["output"][0]["namespace"], "mcp__files");
+    assert_eq!(response["output"][0]["input"], "replacement body");
+}
+
+#[test]
+fn codex_anthropic_long_function_name_is_hashed_and_restored() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let long_name = format!("long_{}", "x".repeat(80));
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_long",
+                    "name": long_name.clone(),
+                    "arguments": "{\"value\":1}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_long",
+                    "output": "ok"
+                }
+            ],
+            "tools": [{
+                "type": "function",
+                "name": long_name.clone(),
+                "description": "A very long tool name",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"value": {"type": "integer"}}
+                }
+            }],
+            "tool_choice": {"type": "function", "name": long_name.clone()}
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let anthropic_tools = request["tools"].as_array().expect("anthropic tools");
+    assert_eq!(anthropic_tools.len(), 1);
+    let wire_name = anthropic_tools[0]["name"]
+        .as_str()
+        .expect("anthropic tool name");
+    assert!(
+        wire_name.len() <= 64,
+        "Anthropic tool names cap at 64 bytes"
+    );
+    assert_ne!(wire_name, long_name);
+    assert_eq!(request["tool_choice"]["name"], wire_name);
+
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    let tool_use = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_use")
+        .expect("long-name history call");
+    assert_eq!(tool_use["name"], wire_name);
+    assert_eq!(tool_use["input"], json!({"value": 1}));
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_long_name",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_long",
+                "name": wire_name,
+                "input": {"value": 7}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 2, "output_tokens": 1}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(response["output"][0]["type"], "function_call");
+    assert_eq!(response["output"][0]["name"], long_name);
+    assert_eq!(response["output"][0]["arguments"], "{\"value\":7}");
+}
+
+#[test]
+fn codex_anthropic_long_namespace_tool_name_is_hashed_and_restored() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let namespace = format!("mcp__{}", "n".repeat(60));
+    let tool_name = "list_profiles";
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_profiles",
+                    "namespace": namespace.clone(),
+                    "name": tool_name,
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_profiles",
+                    "output": "profiles"
+                }
+            ],
+            "tools": [{
+                "type": "namespace",
+                "name": namespace.clone(),
+                "tools": [{
+                    "type": "function",
+                    "name": tool_name,
+                    "parameters": {"type": "object"}
+                }]
+            }],
+            "tool_choice": {
+                "type": "function",
+                "namespace": namespace.clone(),
+                "name": tool_name
+            }
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let anthropic_tools = request["tools"].as_array().expect("anthropic tools");
+    assert_eq!(anthropic_tools.len(), 1);
+    let wire_name = anthropic_tools[0]["name"]
+        .as_str()
+        .expect("anthropic tool name");
+    assert!(
+        wire_name.len() <= 64,
+        "Anthropic tool names cap at 64 bytes"
+    );
+    assert!(wire_name.starts_with("mcp__nnnn"));
+    assert_eq!(request["tool_choice"]["name"], wire_name);
+
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    let tool_use = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_use")
+        .expect("long namespace history call");
+    assert_eq!(tool_use["name"], wire_name);
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_long_namespace",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_profiles",
+                "name": wire_name,
+                "input": {}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 2, "output_tokens": 1}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(response["output"][0]["type"], "function_call");
+    assert_eq!(response["output"][0]["name"], tool_name);
+    assert_eq!(response["output"][0]["namespace"], namespace);
+}
+
+#[test]
+fn codex_anthropic_replays_mixed_parallel_history_as_one_turn() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "do the work"}]
+                },
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "status": "completed",
+                    "execution": "client",
+                    "arguments": {"query": "paseo"}
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": "patch body"
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_write",
+                    "namespace": "mcp__paseo",
+                    "name": "write_file",
+                    "input": "file body"
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "status": "completed",
+                    "execution": "client",
+                    "tools": [{
+                        "type": "function",
+                        "name": "loaded",
+                        "parameters": {"type": "object"}
+                    }]
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "patched"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_write",
+                    "output": "written"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "continue"}]
+                }
+            ],
+            "tools": [
+                {"type": "tool_search"},
+                {"type": "custom", "name": "apply_patch", "description": "Patch"},
+                {
+                    "type": "namespace",
+                    "name": "mcp__paseo",
+                    "tools": [{
+                        "type": "custom",
+                        "name": "write_file",
+                        "description": "Write"
+                    }]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    let tool_turns = messages
+        .iter()
+        .filter(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_use"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tool_turns.len(), 1, "one assistant turn: {messages:?}");
+    let call_ids = tool_turns[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "tool_use")
+        .map(|part| part["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(call_ids, ["call_search", "call_patch", "call_write"]);
+
+    let result_turns = messages
+        .iter()
+        .filter(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_result"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(result_turns.len(), 1, "one tool-result turn: {messages:?}");
+    let result_ids = result_turns[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "tool_result")
+        .map(|part| part["tool_use_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(result_ids, ["call_search", "call_patch", "call_write"]);
+    assert!(result_turns[0]["content"].to_string().contains("loaded"));
+}
+
+#[test]
+fn codex_anthropic_tool_search_name_collision_fails_closed() {
+    let error = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": "hi",
+            "tools": [
+                {"type": "tool_search"},
+                {
+                    "type": "function",
+                    "name": "tool_search",
+                    "parameters": {"type": "object"}
+                }
+            ]
+        }),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("tool_search"));
+    assert!(error.to_string().contains("both map to tool name"));
+}
+
+#[test]
+fn codex_anthropic_tool_choice_selectors_cover_search_and_namespace() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+
+    let (search_request, _) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": "hi",
+            "tools": [{"type": "tool_search"}],
+            "tool_choice": {"type": "tool_search"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        search_request["tool_choice"],
+        json!({"type": "tool", "name": "tool_search"})
+    );
+
+    let (namespace_request, _) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": "hi",
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__paseo",
+                "tools": [{
+                    "type": "function",
+                    "name": "list_profiles",
+                    "parameters": {"type": "object"}
+                }]
+            }],
+            "tool_choice": {"type": "namespace", "name": "mcp__paseo"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(namespace_request["tool_choice"], json!({"type": "auto"}));
+}
+
+#[test]
+fn responses_identity_preserves_tool_search_history_bytes() {
+    let body = br#"{"model":"claude-sonnet-5-5","input":[{"type":"tool_search_output","id":"ts_out","call_id":"call_search","status":"completed","execution":"client","tools":[{"type":"namespace","name":"mcp__loaded","tools":[{"type":"custom","name":"write","description":"Write"}]}]}],"tools":[{"type":"tool_search"}]}"#;
+    let converted = convert_request_body(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiResponses),
+        body,
+    )
+    .unwrap();
+    assert_eq!(converted, body);
+}
+
+#[test]
+fn codex_anthropic_two_phase_search_continuation_closes_the_loop() {
+    let request_route =
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let response_route =
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses);
+
+    let first_request = json!({
+        "model": "claude-sonnet-5-5",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "find a tool"}]
+        }],
+        "tools": [
+            {"type": "tool_search"},
+            {
+                "type": "namespace",
+                "name": "mcp__paseo",
+                "tools": [{
+                    "type": "function",
+                    "name": "list_profiles",
+                    "parameters": {"type": "object"}
+                }]
+            }
+        ]
+    });
+    let (first_converted, first_context) =
+        convert_request_value_with_context(request_route, first_request).unwrap();
+    let first_names = first_converted["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(first_names.contains(&"tool_search"));
+    assert!(first_names.contains(&"mcp__paseo__list_profiles"));
+
+    let first_response = convert_response_value_with_context(
+        response_route,
+        json!({
+            "id": "msg_phase_one",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_search",
+                "name": "tool_search",
+                "input": {"query": "paseo"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 6, "output_tokens": 2}
+        }),
+        Some(&first_context),
+    )
+    .unwrap();
+    let search_call = first_response["output"][0].clone();
+    assert_eq!(search_call["type"], "tool_search_call");
+    assert_eq!(search_call["call_id"], "toolu_search");
+    assert_eq!(search_call["arguments"], json!({"query": "paseo"}));
+
+    let second_request = json!({
+        "model": "claude-sonnet-5-5",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "find a tool"}]
+            },
+            search_call.clone(),
+            {
+                "type": "tool_search_output",
+                "call_id": search_call["call_id"].clone(),
+                "status": "completed",
+                "execution": "client",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "mcp__loaded",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "search",
+                            "description": "Search loaded tools",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"q": {"type": "string"}}
+                            }
+                        },
+                        {
+                            "type": "custom",
+                            "name": "write",
+                            "description": "Write loaded data",
+                            "format": {
+                                "type": "grammar",
+                                "syntax": "lark",
+                                "definition": "start: /.+/"
+                            }
+                        }
+                    ]
+                }]
+            }
+        ],
+        "tools": [{"type": "tool_search"}]
+    });
+    let (second_converted, second_context) =
+        convert_request_value_with_context(request_route, second_request).unwrap();
+    let second_names = second_converted["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(second_names.contains(&"tool_search"));
+    assert!(second_names.contains(&"mcp__loaded__search"));
+    assert!(second_names.contains(&"mcp__loaded__write"));
+
+    let messages = second_converted["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["user", "assistant", "user"]
+    );
+    let tool_use = messages[1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool_use")
+        .expect("replayed search call");
+    assert_eq!(tool_use["id"], "toolu_search");
+    assert_eq!(tool_use["name"], "tool_search");
+    assert_eq!(tool_use["input"], json!({"query": "paseo"}));
+    let tool_result = messages[2]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool_result")
+        .expect("replayed search result");
+    assert_eq!(tool_result["tool_use_id"], "toolu_search");
+    let search_output = tool_result["content"].to_string();
+    assert!(search_output.contains("mcp__loaded"));
+    assert!(search_output.contains("custom"));
+    assert!(search_output.contains("definition"));
+
+    let second_response = convert_response_value_with_context(
+        response_route,
+        json!({
+            "id": "msg_phase_two",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_loaded_search",
+                    "name": "mcp__loaded__search",
+                    "input": {"q": "profiles"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_loaded_write",
+                    "name": "mcp__loaded__write",
+                    "input": {"input": "loaded body"}
+                }
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 8, "output_tokens": 3}
+        }),
+        Some(&second_context),
+    )
+    .unwrap();
+    let output = second_response["output"].as_array().unwrap();
+    let loaded_search = output
+        .iter()
+        .find(|item| item["call_id"] == "toolu_loaded_search")
+        .expect("loaded namespace function");
+    assert_eq!(loaded_search["type"], "function_call");
+    assert_eq!(loaded_search["name"], "search");
+    assert_eq!(loaded_search["namespace"], "mcp__loaded");
+    assert_eq!(loaded_search["arguments"], "{\"q\":\"profiles\"}");
+    let loaded_write = output
+        .iter()
+        .find(|item| item["call_id"] == "toolu_loaded_write")
+        .expect("loaded namespace custom");
+    assert_eq!(loaded_write["type"], "custom_tool_call");
+    assert_eq!(loaded_write["name"], "write");
+    assert_eq!(loaded_write["namespace"], "mcp__loaded");
+    assert_eq!(loaded_write["input"], "loaded body");
+}
+
+#[test]
+fn codex_anthropic_additional_tools_carrier_declares_loaded_tools() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "use the plugin"}]
+                },
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "mcp__plugin",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "ping",
+                                "parameters": {"type": "object"}
+                            },
+                            {
+                                "type": "custom",
+                                "name": "write",
+                                "description": "Write plugin data"
+                            }
+                        ]
+                    }]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let tools = request["tools"].as_array().expect("anthropic tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "mcp__plugin__ping"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool["name"] == "mcp__plugin__write"));
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    assert!(messages.iter().all(|message| {
+        message["content"]
+            .as_array()
+            .is_some_and(|parts| !parts.is_empty())
+            && !message["content"].to_string().contains("additional_tools")
+    }));
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_additional_tools",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_plugin_write",
+                "name": "mcp__plugin__write",
+                "input": {"input": "plugin body"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(response["output"][0]["type"], "custom_tool_call");
+    assert_eq!(response["output"][0]["name"], "write");
+    assert_eq!(response["output"][0]["namespace"], "mcp__plugin");
+    assert_eq!(response["output"][0]["input"], "plugin body");
+}
+
+#[test]
+fn codex_anthropic_responses_lite_functions_namespace_roundtrips() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "run shell"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_shell",
+                    "namespace": "functions",
+                    "name": "shell",
+                    "arguments": "{\"cmd\":\"ls\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_shell",
+                    "output": "files"
+                },
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "description": "",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "shell",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {"cmd": {"type": "string"}}
+                                    }
+                                },
+                                {
+                                    "type": "custom",
+                                    "name": "apply_patch",
+                                    "description": "Apply a patch"
+                                }
+                            ]
+                        },
+                        {"type": "web_search"}
+                    ]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+
+    let tools = request["tools"].as_array().expect("anthropic tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "functions__shell"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool["name"] == "functions__apply_patch"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "web_search"));
+
+    let messages = request["messages"].as_array().expect("anthropic messages");
+    let tool_use = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_use")
+        .expect("default namespace history call");
+    assert_eq!(tool_use["name"], "functions__shell");
+    assert_eq!(tool_use["input"], json!({"cmd": "ls"}));
+    let tool_result = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_result")
+        .expect("default namespace history result");
+    assert_eq!(tool_result["tool_use_id"], "call_shell");
+
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_lite",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_shell",
+                    "name": "functions__shell",
+                    "input": {"cmd": "pwd"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_patch",
+                    "name": "functions__apply_patch",
+                    "input": {"input": "patch"}
+                }
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 6, "output_tokens": 2}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+    let output = response["output"].as_array().unwrap();
+    let shell = output
+        .iter()
+        .find(|item| item["call_id"] == "toolu_shell")
+        .expect("default namespace function call");
+    assert_eq!(shell["type"], "function_call");
+    assert_eq!(shell["name"], "shell");
+    assert_eq!(shell["namespace"], "functions");
+    assert_eq!(shell["arguments"], "{\"cmd\":\"pwd\"}");
+    let patch = output
+        .iter()
+        .find(|item| item["call_id"] == "toolu_patch")
+        .expect("default namespace custom call");
+    assert_eq!(patch["type"], "custom_tool_call");
+    assert_eq!(patch["name"], "apply_patch");
+    assert_eq!(patch["namespace"], "functions");
+    assert_eq!(patch["input"], "patch");
+}
+
+#[test]
+fn codex_anthropic_json_preserves_text_reasoning_and_parallel_order() {
+    let context = anthropic_codex_mixed_context();
+    let response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "msg_order",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "Plan first.",
+                    "signature": anthropic_signature_fixture("codex-tool-order")
+                },
+                {"type": "text", "text": "Calling tools now."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_search",
+                    "name": "tool_search",
+                    "input": {"query": "paseo"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_patch",
+                    "name": "apply_patch",
+                    "input": {"input": "patch body"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_profiles",
+                    "name": "mcp__paseo__list_profiles",
+                    "input": {}
+                }
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 12, "output_tokens": 6}
+        }),
+        Some(&context),
+    )
+    .unwrap();
+
+    let output = response["output"].as_array().expect("responses output");
+    assert_eq!(output[0]["type"], "reasoning");
+    assert_eq!(output[0]["summary"][0]["text"], "Plan first.");
+    assert_eq!(output[1]["type"], "message");
+    assert_eq!(output[1]["content"][0]["text"], "Calling tools now.");
+    assert_eq!(output[2]["type"], "tool_search_call");
+    assert_eq!(output[2]["call_id"], "toolu_search");
+    assert_eq!(output[3]["type"], "custom_tool_call");
+    assert_eq!(output[3]["call_id"], "toolu_patch");
+    assert_eq!(output[3]["input"], "patch body");
+    assert_eq!(output[4]["type"], "function_call");
+    assert_eq!(output[4]["name"], "list_profiles");
+    assert_eq!(output[4]["namespace"], "mcp__paseo");
+    assert_eq!(
+        output
+            .iter()
+            .filter_map(|item| item["call_id"].as_str())
+            .collect::<Vec<_>>(),
+        ["toolu_search", "toolu_patch", "toolu_profiles"]
+    );
+}
+
+#[test]
+fn codex_anthropic_stream_prefers_complete_start_input_over_duplicate_delta() {
+    let context = anthropic_codex_mixed_context();
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_start_input","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_patch","name":"apply_patch","input":{"input":"start body"}}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"input\":\"delta body\"}"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+    let done_item = values
+        .iter()
+        .find(|value| value["type"] == "response.output_item.done")
+        .map(|value| value["item"].clone())
+        .expect("custom done item");
+    assert_eq!(done_item["type"], "custom_tool_call");
+    assert_eq!(done_item["input"], "start body");
+    let custom_inputs = values
+        .iter()
+        .filter(|value| value["type"] == "response.custom_tool_call_input.done")
+        .map(|value| value["input"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(custom_inputs, ["start body"]);
+    assert!(!output.contains("delta body"));
+}
+
+#[test]
+fn codex_anthropic_stream_preserves_utf8_tool_input() {
+    let context = anthropic_codex_mixed_context();
+    let patch_input = "第一行 🚀\n第二行 ✅";
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_utf8","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        &format!(
+            "data: {}",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_patch",
+                    "name": "apply_patch",
+                    "input": {"input": patch_input}
+                }
+            })
+        ),
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"完成 ✅"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+    let done_item = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done"
+                && value["item"]["type"] == "custom_tool_call"
+        })
+        .map(|value| value["item"].clone())
+        .expect("custom done item");
+    assert_eq!(done_item["input"], patch_input);
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("response.completed");
+    let message = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .expect("final message item");
+    assert_eq!(message["content"][0]["text"], "完成 ✅");
+}
+
+#[test]
+fn codex_anthropic_stream_duplicate_terminal_events_emit_one_completion() {
+    let context = anthropic_codex_mixed_context();
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_duplicate_terminal","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search","name":"tool_search","input":{}}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"paseo\"}"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| value["type"] == "response.completed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| value["type"] == "response.output_item.done")
+            .count(),
+        1
+    );
+    assert_eq!(
+        values.last().map(|value| value["type"].clone()),
+        Some(json!("response.completed"))
+    );
+}
+
+#[test]
+fn codex_anthropic_stream_error_after_tool_call_is_terminal() {
+    let context = anthropic_codex_mixed_context();
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_error","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search","name":"tool_search","input":{}}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"paseo\"}"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: error\n",
+        r#"data: {"type":"error","error":{"type":"overloaded_error","message":"upstream busy"}}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        context,
+    );
+    let values = sse_data_values(&output);
+    let failed = values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("response.failed");
+    assert_eq!(failed["response"]["error"]["message"], "upstream busy");
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.completed"),
+        "an errored stream must not also complete: {values:?}"
+    );
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| {
+                matches!(
+                    value["type"].as_str(),
+                    Some("response.completed" | "response.failed" | "response.cancelled")
+                )
+            })
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn reference_stream_finish_and_tool_arguments_are_exact() {
     let responses_output = collect_stream(

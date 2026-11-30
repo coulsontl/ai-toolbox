@@ -205,17 +205,26 @@ pub(super) fn declared_tools(protocol: AiProtocol, body: &Value) -> Vec<GatewayN
     let mut kinds: Vec<&'static str> = Vec::new();
     match protocol {
         AiProtocol::OpenAiResponses => {
-            for tool in body
-                .get("tools")
+            if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+                collect_responses_declared_kinds(tools, &mut kinds);
+            }
+            // Responses Lite and tool-search continuations declare tools inside
+            // `input[]` carriers. They are declarations too; a hosted tool that
+            // the gateway filters from a carrier must still be observable.
+            for item in body
+                .get("input")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
             {
-                let Some(tool_type) = tool.get("type").and_then(Value::as_str) else {
+                if !matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("additional_tools" | "tool_search_output")
+                ) {
                     continue;
-                };
-                if let Some(kind) = responses_declared_kind(tool_type) {
-                    kinds.push(kind);
+                }
+                if let Some(tools) = item.get("tools").and_then(Value::as_array) {
+                    collect_responses_declared_kinds(tools, &mut kinds);
                 }
             }
         }
@@ -263,6 +272,17 @@ pub(super) fn declared_tools(protocol: AiProtocol, body: &Value) -> Vec<GatewayN
         forwarded: false,
         used: false,
     })
+}
+
+fn collect_responses_declared_kinds(tools: &[Value], kinds: &mut Vec<&'static str>) {
+    for tool in tools {
+        let Some(tool_type) = tool.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(kind) = responses_declared_kind(tool_type) {
+            kinds.push(kind);
+        }
+    }
 }
 
 fn responses_declared_kind(tool_type: &str) -> Option<&'static str> {
@@ -510,6 +530,57 @@ mod tests {
         assert_eq!(
             observations.rewrites[0].detail.as_deref(),
             Some(TOOL_WEB_SEARCH)
+        );
+    }
+
+    #[test]
+    fn carrier_declared_hosted_tools_are_tracked() {
+        let original = json!({
+            "tools": [],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [
+                        {"type": "web_search"},
+                        {"type": "function", "name": "shell"}
+                    ]
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "tools": [{"type": "image_generation"}]
+                }
+            ]
+        });
+        let forwarded = json!({
+            "tools": [{"name": "functions__shell", "input_schema": {"type": "object"}}]
+        });
+        let mut observations = RequestObservations::default();
+        observations.observe_declared(AiProtocol::OpenAiResponses, &original);
+        observations.observe_forwarded(AiProtocol::AnthropicMessages, &forwarded);
+        observations.push_filtered_tools();
+
+        assert_eq!(
+            observations
+                .native_tools
+                .iter()
+                .map(|record| record.kind.as_str())
+                .collect::<Vec<_>>(),
+            [TOOL_WEB_SEARCH, TOOL_IMAGE_GENERATION]
+        );
+        assert!(observations
+            .native_tools
+            .iter()
+            .all(|record| record.declared && !record.forwarded));
+        assert_eq!(observations.rewrites.len(), 2);
+        assert_eq!(
+            observations.rewrites[0].detail.as_deref(),
+            Some(TOOL_WEB_SEARCH)
+        );
+        assert_eq!(
+            observations.rewrites[1].detail.as_deref(),
+            Some(TOOL_IMAGE_GENERATION)
         );
     }
 

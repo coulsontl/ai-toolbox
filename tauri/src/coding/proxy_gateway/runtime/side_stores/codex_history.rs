@@ -614,6 +614,61 @@ mod tests {
     }
 
     #[test]
+    fn enriches_custom_and_tool_search_outputs_from_previous_response() {
+        let history = CodexHistoryStore::default();
+        history.record_response(&json!({
+            "id": "resp_codex_tools",
+            "output": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_write",
+                    "namespace": "mcp__paseo",
+                    "name": "write_file",
+                    "input": "file body",
+                    "status": "completed"
+                },
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "arguments": {"query": "paseo"},
+                    "status": "completed"
+                }
+            ]
+        }));
+
+        let mut request = json!({
+            "previous_response_id": "resp_codex_tools",
+            "input": [
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_write",
+                    "output": "ok"
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "tools": []
+                }
+            ]
+        });
+
+        assert_eq!(history.enrich_request(&mut request), 2);
+        let input = request["input"].as_array().unwrap();
+        // Missing calls are restored as one assistant group before the first
+        // output, matching Codex's same-turn call/result ordering.
+        assert_eq!(input[0]["type"], "custom_tool_call");
+        assert_eq!(input[0]["namespace"], "mcp__paseo");
+        assert_eq!(input[0]["name"], "write_file");
+        assert_eq!(input[0]["input"], "file body");
+        assert_eq!(input[1]["type"], "tool_search_call");
+        assert_eq!(input[1]["execution"], "client");
+        assert_eq!(input[1]["arguments"], json!({"query": "paseo"}));
+        assert_eq!(input[2]["type"], "custom_tool_call_output");
+        assert_eq!(input[3]["type"], "tool_search_output");
+    }
+
+    #[test]
     fn does_not_restore_ambiguous_call_id_without_previous_response() {
         let history = CodexHistoryStore::default();
         for response_id in ["resp_1", "resp_2"] {
