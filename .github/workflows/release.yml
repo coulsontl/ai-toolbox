@@ -767,6 +767,8 @@ jobs:
 
       - name: Generate latest.json
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           REPO: ${{ github.repository }}
           TAG: ${{ env.RELEASE_TAG }}
           VERSION: ${{ needs.create-release.outputs.version }}
@@ -775,6 +777,32 @@ jobs:
           VERSION="${VERSION}"
           PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           base_url="https://github.com/$REPO/releases/download/$TAG"
+
+          # `latest.json`'s notes field is the in-app changelog fallback for
+          # clients that cannot reach api.github.com (or predate the API
+          # fetch). Never ship the old "Release <tag>" placeholder: mirror the
+          # release body, and use GitHub's generated notes as a floor when the
+          # body is still the workflow template.
+          release_body=$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '.body // ""')
+          if ! grep -q '## What' <<<"$release_body"; then
+            echo "::warning::Release body has no What's Changed section; generating fallback notes"
+            generated_body=$(gh api -X POST "repos/$REPO/releases/generate-notes" \
+              -f tag_name="$TAG" \
+              --jq '.body // ""')
+            if [ -n "$generated_body" ]; then
+              if [ "$TAG" = "beta" ]; then
+                release_body="Built from commit $GITHUB_SHA"$'\n\n'"$generated_body"
+              else
+                release_body="$generated_body"
+              fi
+              printf '%s\n' "$release_body" > /tmp/release-body.md
+              gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" \
+                -F "body=@/tmp/release-body.md" >/dev/null
+            fi
+          fi
+          if [ -z "$release_body" ]; then
+            release_body="Release $TAG"
+          fi
 
           # 初始化空平台映射
           mac_intel_url=""; mac_intel_sig=""
@@ -843,6 +871,12 @@ jobs:
             echo '  }'
             echo '}'
           } > "$tmp_json"
+
+          # The release body can contain quotes and newlines; let jq encode it
+          # instead of interpolating it into the hand-built JSON above.
+          jq --arg notes "$release_body" '.notes = $notes' "$tmp_json" > "${tmp_json}.with-notes"
+          mv "${tmp_json}.with-notes" "$tmp_json"
+
           echo "Generated latest.json:" && cat "$tmp_json"
           mv "$tmp_json" latest.json
 
@@ -858,6 +892,28 @@ jobs:
             exit 1
           fi
           gh release upload "$RELEASE_TAG" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+
+      # Release notes can be written during the build, after the manifest was
+      # generated. Re-read the body at the last moment so `latest.json.notes`
+      # matches the release page when the round goes public; edits made after
+      # publish still need the release-notes skill's manifest sync.
+      - name: Re-sync latest.json notes from the final release body
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          release_body=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.body // ""')
+          if [ -z "$release_body" ]; then
+            exit 0
+          fi
+          tmp=$(mktemp -d)
+          gh release download "$TAG" --pattern latest.json --dir "$tmp" --repo "$GITHUB_REPOSITORY" --clobber
+          jq --arg notes "$release_body" '.notes = $notes' "$tmp/latest.json" > "$tmp/latest.json.new"
+          mv "$tmp/latest.json.new" "$tmp/latest.json"
+          gh release upload "$TAG" "$tmp/latest.json" --clobber --repo "$GITHUB_REPOSITORY"
 
       # The single visibility flip for the whole round: until now the beta
       # release was a draft and its asset URLs answered 404 to clients. Only
