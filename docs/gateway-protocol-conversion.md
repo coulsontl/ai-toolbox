@@ -384,15 +384,17 @@ pub struct ConversionContext {
 
 当前 `OpenAiResponses` 转其它协议时会按实际扩展生成两种粒度的 `CodexToolContext`：
 
-- 转 `OpenAiChat` 时，只有请求包含 `tool_search`、顶层 namespace tool，或历史 `tool_search_output`，才启用完整 Codex tool context。它把 `tool_search` 暴露为普通 Chat function、把 namespace child 展平成 flat function name，并把同一请求里的 custom tool 包装成 `{input:string}` function；Chat JSON/SSE 响应再用同一 context 还原 `tool_search_call`、带 namespace 的 `function_call` 或 `custom_tool_call`。
+- 转 `OpenAiChat` 时，请求包含 `tool_search`、顶层 namespace tool，或历史 `tool_search_output` / `additional_tools` carrier，才启用完整 Codex tool context。它把 `tool_search` 暴露为普通 Chat function、把 namespace function/custom child 展平成 flat function name、把顶层 custom tool 包装成 `{input:string}` function；Chat JSON/SSE 响应再用同一 context 还原 `tool_search_call`、带 namespace 的 `function_call` 或 `custom_tool_call`（包含 custom 的 namespace）。
 - 只有普通 function/custom tool、没有上述 Codex 扩展时，不启用专用 context，继续走通用 Responses -> Chat transformer。这样 Responses custom tool 会保留为 Chat 兼容扩展 `responses_custom_tool`，不会仅因构造了 context 就退化成普通 `function`。
-- 转 `AnthropicMessages` / `GeminiNative` 时只为顶层 namespace tool 生成 namespace-only context。请求转换先把历史中带 `namespace` 的 `function_call` 和具名 `tool_choice` 改成 flat name，namespace 类型 choice 降为 `auto`；JSON/SSE 返回再用同一 context 恢复 `{namespace,name}`。namespace 展开前必须校验最终 flat name 唯一性，覆盖顶层 function/custom、不同 namespace child 以及截断/hash 后的实际碰撞，冲突直接返回 `ProtocolConversionError::Transform`。普通 function/custom tool 仍走统一 IR 的通用映射。
+- 转 `AnthropicMessages` 时，只要 `tools` 非空就启用完整 Codex tool context（function-only 也走同一条路径，长名称同样被消歧）；`tools` 为空时，仅当 input 携带 `tool_search_call` / `tool_search_output` / `additional_tools` 才启用。请求转换先按同一身份映射改写历史 call/output 和具名 `tool_choice`，再由 `CodexToolContext::ir_tools()` 生成标准 IR function tools，交给 Anthropic outbound 输出：`tool_search` 为 `{query: string, limit?: integer}` 包装，custom 为 `{input: string}` 包装，namespace function/custom 使用展平名。JSON/SSE 返回用同一 context 恢复 Codex 原生 `tool_search_call`（`execution: "client"`、对象 arguments、真实 call_id）、`custom_tool_call`（原始字符串 input、可选 namespace）或带 namespace 的 `function_call`。声明、历史 call/output 和 carrier 内的 `tool_search` 都必须带 client execution；不支持 server/未知 execution 时返回 `ProtocolConversionError::Transform`；缺失 execution 按已核对的 Codex 客户端行为视为 client。
+- 转 `GeminiNative` 时仍只为顶层 namespace function 生成 namespace-only context。请求转换先把历史中带 `namespace` 的 `function_call` 和具名 `tool_choice` 改成 flat name，namespace 类型 choice 降为 `auto`；JSON/SSE 返回再用同一 context 恢复 `{namespace,name}`。
+- 两种完整 context 共用同一注册规则：工具身份为 `(kind, namespace, original name)`，同身份重复声明保留首个定义；不同身份映射到同一 wire name（顶层 function/custom、namespace function/custom、tool_search proxy、长名称截断/hash 结果）直接返回 `ProtocolConversionError::Transform`。顶层名称超过 64 字符时使用稳定 sha256 后缀消歧；namespace 继续使用 `flatten_namespace_tool_name`。carrier 只从顶层 input item 的 `tool_search_output` / `additional_tools` 读取，避免把工具结果或业务 JSON 中同形数据当作工具声明。声明、历史 call/output 和具名 `tool_choice` 全部走同一 `(namespace, original name)` 查表，长名称在历史中也会映射到 hash 后的 wire name。Anthropic 下所有声明工具都走该映射；Chat 的普通 function/custom（无上述 Codex 扩展）仍走通用 IR 映射。
 
 字段名 `codex_tool_context` 当前同时承载完整 Codex context 和 namespace-only context；两者都是 transformer 拥有的同请求映射状态，runtime 只负责透传。
 
 注意不要把 `CodexToolContext` 和 `CodexHistoryStore` 混在一起：
 
-- `CodexToolContext` 是同一次 HTTP request/response 内的工具定义和名称映射，服务 Responses -> Chat 的 Codex 扩展展平/还原，以及 Responses -> Anthropic/Gemini 的 namespace 名称还原。
+- `CodexToolContext` 是同一次 HTTP request/response 内的工具定义和名称映射，服务 Responses -> Chat 的 Codex 扩展展平/还原，以及 Responses -> Anthropic 的 search/custom/namespace 完整闭环和 Responses -> Gemini 的 namespace 名称还原。
 - `CodexHistoryStore` 是跨 HTTP 请求的 runtime side store，记录上一轮最终返回给 Codex 的 Responses call item，下一轮 Codex 只带 `previous_response_id` / `function_call_output` 时再补回缺失的 assistant call item。
 - 参考项目的 Codex history 实现主要覆盖 Codex Responses bridged to Chat Completions；AI Toolbox 这里扩到 Responses -> Anthropic 的依据是：补全发生在源 Responses body 上，补完后的 `function_call + function_call_output` 已能由现有 transformer 自然输出为 Anthropic `assistant tool_use + user tool_result`。
 
@@ -615,9 +617,9 @@ header/auth 由 `build_upstream_headers()` 处理：
 - 支持 `gzip` / `x-gzip` / `deflate` / `br` / `zstd` / `zst`，含堆叠编码（按 RFC 9110 反向解码）。
 - 每一解码层都通过 bounded `Read` helper 在读取过程中执行 16 MiB 输出上限；入站请求与非流式上游响应使用相同上限，禁止先无界 `read_to_end` / `decode_all` 再检查。
 - `deflate` 先按 RFC 9110 尝试 zlib wrapper；只有格式解码失败才回退 raw deflate，输出超限必须立即返回，不能重复解码。
-- 解压成功后剥离 `content-encoding`、`content-length`、`transfer-encoding`。
+- 解压成功后剥离 `content-encoding`、`content-length`、`transfer-encoding`、`etag`、`content-md5` 等已失效的实体头。
 - 不支持或解压失败时返回 `400 invalid_request`，不能把压缩字节透传给 JSON 解析或上游。
-- 非流式上游响应若仍带 content-encoding，runtime 在解析/转换前同样解压并清实体头；流式路径继续依赖 `Accept-Encoding: identity`。
+- 非流式上游响应与 SSE 聚合路径（非流客户端、compaction、aux）若仍带 content-encoding，runtime 在读 body 后先解压并清实体头；流式路径优先 `Accept-Encoding: identity`，上游仍返回压缩字节时按 §19.4 D 的同协议直通 / 跨协议 fail-closed 规则处理。
 
 ## 13. Runtime side stores
 
@@ -1274,10 +1276,10 @@ AxonHub 主要用于查询统一 IR、公共协议转换和完整生命周期：
 
 | 项目 | 相对路径 | 远端 ref | 基线 commit | 本次增量审阅范围 |
 |---|---|---|---|---|
-| cc-switch | `../cc-switch` | `origin/main` | `aa4a8c63365d1d3ed2eb27872a7da6a0709d0629` | `970a6e4fbc2f4f93e62d52634c1924651a23a406..aa4a8c63365d1d3ed2eb27872a7da6a0709d0629` |
-| AxonHub | `../axonhub` | `origin/unstable` | `69569658fa1399e193e76f9c0225a03b017fefd8` | `5653bf0ae7a60c5febb6bbaec94eb2442103f8cb..69569658fa1399e193e76f9c0225a03b017fefd8` |
+| cc-switch | `../cc-switch` | `origin/main` | `a5dd0c042f608fe2864307060ec4a015d25f5bc6` | `aa4a8c63365d1d3ed2eb27872a7da6a0709d0629..a5dd0c042f608fe2864307060ec4a015d25f5bc6` |
+| AxonHub | `../axonhub` | `origin/unstable` | `9264b39bac1463ad3936b73c59e92811c97f5d52` | `69569658fa1399e193e76f9c0225a03b017fefd8..9264b39bac1463ad3936b73c59e92811c97f5d52` |
 
-首次增量审阅范围（cc-switch 初始对齐）为 `a377d79303bc1e592d2783d559ca5bd6b8ba1417..878c26f31e012ba32b9772bd080bd4fa9e7d495e`；其后 2026-08-02 推进到 `ebbf141f`，2026-09-21 推进到 `970a6e4f`，2026-11-26 推进到 `aa4a8c63`。AxonHub 2026-09-22 推进到 `5653bf0a`，2026-11-26 推进到 `69569658`。表中“本次增量审阅范围”列始终记录最新一次推进，历史区间见对应日志条目。
+首次增量审阅范围（cc-switch 初始对齐）为 `a377d79303bc1e592d2783d559ca5bd6b8ba1417..878c26f31e012ba32b9772bd080bd4fa9e7d495e`；其后 2026-08-02 推进到 `ebbf141f`，2026-09-21 推进到 `970a6e4f`，2026-11-26 推进到 `aa4a8c63`，2026-11-30 推进到 `a5dd0c04`。AxonHub 2026-09-22 推进到 `5653bf0a`，2026-11-26 推进到 `69569658`，2026-11-30 推进到 `9264b39b`。表中“本次增量审阅范围”列始终记录最新一次推进，历史区间见对应日志条目。
 
 本次增量吸收结论：
 
@@ -1378,6 +1380,16 @@ AxonHub 主要用于查询统一 IR、公共协议转换和完整生命周期：
 
 - **2026-11-26 缓存断点策略演进（cc-switch `b9263a80`）**：把无客户端 message 断点时的 message anchor 从“最新一块 + 距末尾约 20 block 的窗口边界”改为 cc-switch 的“最新可缓存消息 + `messages.len() >= 4` 且预算有余时的倒数第 2 条 `user` 消息”。旧窗口索引随消息增长而移动，下一轮会移除上一轮的旧锚点；在把 `cache_control` 纳入序列化前缀哈希的上游链路上，这会把命中边界拉回旧锚点位置（实测 Codex→Anthropic 第三方链路只命中约 62k/86k）。新策略让上一轮的 latest 在下一轮成为 older anchor，断点始终靠近末尾。保留 `count_message_breakpoints(body) == 0` 门控、4 断点裁剪、结构断点数组级判重。回归：`continuous_tool_loop_anchors_latest_and_prior_user`、`long_history_ending_with_assistant_marks_latest_assistant_and_second_last_user`、`does_not_duplicate_when_latest_fallback_lands_on_prior_user`、`preserves_client_structural_breakpoints_and_fills_message_anchors`。
 
+- **2026-11-30 定点推进双参考项目 baseline（只审阅代理转换相关增量）**：cc-switch `aa4a8c63..a5dd0c04`（`origin/main`，124 个 no-merge 提交，其中 14 个触及 `src-tauri/src/proxy/**`）、AxonHub `69569658..9264b39b`（`origin/unstable`，6 个提交，全部与 Ollama/模型目录相关）；两个参考仓库工作树保持只读，未 checkout、未改动。本轮不重新分类与代理转换无关的 UI、文档、CI 提交，只核对上述 proxy 增量和相关源码。吸收六项：
+  - **A. 原生 Responses 迟到参数事件的函数身份回填（cc-switch `9c2a2b9d`，issue #7912）**：`runtime/compat/codex_responses.rs::LateArgumentsRepair` 从 `response.output_item.added` 按条目 `id` 记录 `function_call` 的 `name` / `call_id`，仅在字段为空时回填到 `output_item.done` 的 `item`、`function_call_arguments.done` 的顶层 `name`，以及 `response.completed` / `incomplete` 等终态的 `response.output[]`。空条目 `id` 不作键、已有非空值不覆盖、无匹配身份不造值、未改写块按原始字节输出；只处理 `function_call`，不改变原有空 arguments 补全行为。回归：`late_arguments_repair_carries_identity_into_function_call_end_events`、`late_arguments_repair_carries_identity_into_terminal_output_snapshots`、`late_arguments_repair_never_keys_identity_by_an_empty_item_id`、`late_arguments_repair_keeps_non_empty_upstream_identity`、`late_arguments_repair_fills_identity_on_a_held_event`、`late_arguments_repair_leaves_untouched_blocks_byte_identical`。
+  - **B. Claude 客户端响应 `model` 回写（cc-switch `50473613`，issue #10108）**：新增 `runtime/compat/anthropic_response_model.rs`，仅当响应成功、客户端为 Claude / Claude Desktop、客户端协议为 Anthropic Messages 时，把回给客户端的非流 JSON 与 SSE 事件中的顶层 `model` 和 `message.model` 改回请求模型。门控不比较网关转发的上游模型：中继可能在无映射时归一化或替换模型名，而回写函数在响应已匹配时不改字节；SSE 事件不含 `"model"` 时直接原字节透传，不解析 JSON。出站请求、usage 与定价仍使用真实上游模型（`requested_model` / `upstream_model_id` 分开记录）。非流改写后更新 `response_body_bytes` 并删除上游 `Content-Length` / `ETag` / `Content-MD5`，由 `write_response` 重新计算长度；SSE 保留 event/id/retry/comment 与换行风格，未变化事件原字节透传，非 identity `Content-Encoding` 的流跳过该包装器；包装器同样受 64 MiB 未完成事件上限保护。回归：`anthropic_response_model` 模块 9 个用例、`claude_json_model_rewrite_updates_body_bytes_and_drops_stale_entity_headers`。
+  - **C. 语义 TTFT（cc-switch `d4290287`，issue #9952）**：新增 `runtime/first_output.rs::FirstOutputProbe`，`write_streaming_body` 的 `first_token_ms` 改为首个真正携带模型输出的事件：Anthropic 跳过 `message_start` / `ping` / 空 `content_block_start` 等生命周期帧；Responses 跳过 `response.created` 与非工具 `output_item.added`；Chat 的 role-only delta 计入（隐藏推理模型会先发 role，输出 token 总数也包含该推理）；Gemini 只认非空 text / functionCall；未知协议保持任意非空 data 即输出。判定跨 chunk 且对多字节 UTF-8 安全；非 SSE 流保持首 chunk 语义；未完成事件超过 1 MiB 或检测到退化扁平 SSE（issue #318/#404 风格）时回退首 chunk 语义。Codex Responses WebSocket 的投递帧复用同一值判定（`value_starts_output`），不再以 `response.created` 首帧计时。前端 `formatTps` 对 `success === false` 的请求不再计算 TPS。回归：`first_output` 模块 8 个用例、`responses_values_count_only_semantic_output`、`degenerate_flattened_sse_falls_back_to_first_chunk`、`gatewayFormatters.test.ts` 37 passed。
+  - **D. SSE 单事件 64 MiB 上限（cc-switch `8b045ff7`，issue #9938）**：`transformer/sse.rs` 新增 `MAX_SSE_EVENT_BYTES` 与 `SseBuffer::pending_bytes()`（只统计未完成事件并含未解码 UTF-8 尾）；`StreamKernel::push_chunk` 在排空完整事件后若未完成事件超限，清空缓冲并以目标协议错误事件终止；`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、B 的 Anthropic 模型回写包装器与 pipeline 反向包装器（`wrap_pipeline_outbound_sse_stream`）在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后（`pending.push_back(Err)`）并以 `Err(String)` 终止，避免 writer 在首个错误处丢弃已排队的完整事件。非 identity `Content-Encoding` 的流式响应不做解压：同协议直通跳过全部文本 SSE 包装器、记录器与首块语义探测并原字节透传，writer 不向压缩流追加明文错误事件、干净 EOF 记为 Completed（首 chunk 计 TTFT、usage 留空）；需要跨协议转换或 Ollama NDJSON 转换时删除实体校验头并在首块送达客户端前以 502 fail-closed；非流客户端/compaction/aux 的 SSE 聚合先按缓冲上限解压再交给文本聚合器，不支持的编码 fail-closed。完整但超限的单事件仍走既有解析路径，不在本项范围。回归：`kernel_fails_a_stream_whose_single_event_exceeds_the_buffer_limit`、`late_arguments_repair_stream_fails_when_an_event_exceeds_the_limit`、`namespace_restore_stream_fails_when_an_event_exceeds_the_limit`、`sse_stream_fails_when_an_event_exceeds_the_limit`、`*_delivers_parsed_events_before_the_limit_error`、`sse_buffer_pending_bytes_*`，压缩流 `compressed_sse_http.rs` 的 `same_protocol_compressed_stream_is_forwarded_byte_identically`、`cross_protocol_compressed_stream_fails_closed_before_the_first_byte`、`compressed_sse_for_a_non_streaming_client_is_aggregated_after_decompression`、`compressed_sse_native_compaction_passthrough_survives_decompression`，writer 单测 `compressed_stream_is_forwarded_byte_identically_and_completes`，聚合解压单测 `sse_aggregation_body_stream_*`。
+  - **E. Claude `api-request` / `requestRef` 会话计时（cc-switch `9967927c`）**：`session_import/parsers.rs` 记录每个 `api-request` 行的 `id -> timestamp`，回复块 `requestRef` 能解析时起点取 `max(parentUuid 链起点, 发送时间)`；父链不可解析或缺失时回退到发送时间，只有两者都不可用才不估；引用缺失或未知时保持旧行为，引用时间早于链起点时保留链起点。Claude / ClaudeDesktop parser revision 升到 8，使既有会话重扫时刷新 `duration_ms` / `first_token_ms`。回归：`claude_reply_is_timed_from_the_request_that_produced_it`（重发、无 `requestRef`、未知引用、更早引用、无父链但有 `requestRef` 五种情形）。
+  - **F. Gemini-behind-Chat 工具 schema 适配（cc-switch `1963028e`，issue #9168/#10032）**：新增 `runtime/compat/gemini_chat_schema.rs`，在 Chat 目标 generic 之后的 `apply_provider_body_compat_after_generic` 挂载。只有解析后的上游模型为 Gemini（允许 relay 前缀、大小写不敏感）时才删除 schema 节点上的非字符串 `enum`（`type:"string"` 节点保留字符串成员；非字符串节点删除 `enum` 并把 `Allowed values: ...` 追加到 `description`）；所有 Chat 目标都删除 Codex multi-agent v2 的非标准 `encrypted` 关键字。递归只进入 schema 关键字，不进入 `default` / `examples` / `const`；除 `encrypted` 清理外，其它模型与不含 `encrypted` 的 schema、参数名保持字节不变（含 `encrypted` 的工具 schema 在升级后首次请求会有一次性前缀变化）。这是 schema-shape 变换，不改变路由、认证或请求方言，也不构成按 URL/模型名推断供应商身份的例外。回归：`gemini_chat_schema` 模块 7 个用例、`chat_tool_schema_compat_reaches_the_outbound_adapter_for_gemini`。
+  - **其余增量判定**：cc-switch 其它触及 proxy 的提交中，`de730a6d`（空 arguments done 不覆盖流式增量）与 `148c1005`（推理 item id 稳定性）本仓已有等价实现；其余为 cc-switch 自身的 UI / 会话面板 / 计费展示或与本仓 4×4 聊天矩阵无关的供应商特例。AxonHub 的 6 个提交仅涉及 Ollama 出站 `max_completion_tokens -> options.num_predict` 等本仓已覆盖的行为，不逐行移植。继续拒绝仅凭 URL 或模型名猜测供应商身份的启发式；F 的模型门控只决定 schema 形状适配，不改变 provider 身份判定。
+  - **验证（2026-11-30）**：`cargo test --no-default-features --lib --jobs 2` 4,127 passed / 0 failed / 16 ignored；`cargo test --no-default-features --test coding --jobs 2` 262 passed / 0 failed；`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/utils/gatewayFormatters.test.ts` 37 passed / 0 failed。新增代码经 `rustfmt --edition 2021 --config skip_children=true --check` 无差异；仓库既有文件级格式噪音未整文件重排。
+
 ### 19.5 行为同步策略
 
 | 同步对象 | 可自动化程度 | 当前建议 |
@@ -1444,6 +1456,7 @@ AxonHub 主要用于查询统一 IR、公共协议转换和完整生命周期：
 - `ReasoningField`、DeepSeek reasoning/tool_calls 门控、OpenRouter reasoning object、Codex -> Chat 多供应商 reasoning 矩阵：见 14 节 runtime provider compat。
 - Gemini `thoughtSignature` 跨请求回放、Codex Responses history 补全、invalid encrypted content 负缓存：见 13 节 runtime side stores。
 - `<think>` 标签、tool arguments JSON5/轻量 repair、Responses custom tool / namespace 展平、provider-local signature marker：见 7 到 10 节 transformer 内核和 stream。
+- Codex Responses → Anthropic 的 function/custom/tool_search/namespace 完整闭环：`openai/codex_tools.rs` 统一注册与身份映射，Anthropic 复用 `ir_tools()` 与响应还原；JSON/SSE 精确断言在 `kernel_tests.rs`，HTTP 级包装工具、`native_tool_filtered` 和续轮 carrier 断言在 `tests/coding/proxy_gateway/codex_tools_http.rs`。
 - 有损转换检测与 `X-Allow-Lossy` / `X-Transformer-Lossy` 策略：见 15 节。
 - OpenAI Responses `/responses/compact`、Codex official forced SSE 聚合、Copilot 动态 target、Ollama wire adapter：见 5、11、14、16 节。
 - xAI native Responses namespace passthrough 和参考项目职责层次：见 14、18 节。
