@@ -1,5 +1,10 @@
 use serde_json::Value;
 
+/// Upper bound for one SSE event buffered by incremental framers. A single
+/// event is a complete protocol message; anything larger is a broken or
+/// hostile upstream and must not grow the gateway's memory without bound.
+pub(crate) const MAX_SSE_EVENT_BYTES: usize = 64 * 1024 * 1024;
+
 pub(crate) fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, chunk: &[u8]) {
     if chunk.is_empty() {
         return;
@@ -133,6 +138,16 @@ impl SseBuffer {
     pub(crate) fn push_bytes(&mut self, chunk: &[u8]) {
         self.compact();
         append_utf8_safe(&mut self.text, &mut self.utf8_remainder, chunk);
+    }
+
+    /// Bytes buffered for the event currently being assembled, including an
+    /// incomplete UTF-8 tail. Complete events are drained by the caller via
+    /// [`Self::next_block`], so this only measures the unfinished tail.
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_sub(self.consumed)
+            .saturating_add(self.utf8_remainder.len())
     }
 
     pub(crate) fn next_block(&mut self) -> Option<&str> {
@@ -293,5 +308,34 @@ mod tests {
         assert_eq!(iter.next(), Some("data: two"));
         assert_eq!(iter.next(), None);
         assert_eq!(iter.remainder(), "data: three");
+    }
+
+    #[test]
+    fn sse_buffer_pending_bytes_accumulates_across_chunks_for_the_unfinished_event() {
+        let mut buf = SseBuffer::new();
+        buf.push_bytes(b"data: first\n\ndata: sec");
+        assert_eq!(buf.next_block(), Some("data: first"));
+        assert_eq!(buf.pending_bytes(), "data: sec".len());
+        buf.push_bytes(b"ond");
+        assert_eq!(buf.pending_bytes(), "data: second".len());
+
+        // The caller's limit check sees the accumulated length, not one chunk.
+        let mut buf = SseBuffer::new();
+        for _ in 0..4 {
+            buf.push_bytes(&[b'x'; 16]);
+        }
+        assert!(buf.pending_bytes() > 32);
+    }
+
+    #[test]
+    fn sse_buffer_pending_bytes_does_not_report_completed_events() {
+        let mut buf = SseBuffer::new();
+        for _ in 0..100 {
+            buf.push_bytes(b"data: one\n\n");
+            while buf.next_block().is_some() {}
+            assert!(buf.pending_bytes() <= 32);
+        }
+        buf.push_bytes(b"data: tail");
+        assert_eq!(buf.pending_bytes(), "data: tail".len());
     }
 }

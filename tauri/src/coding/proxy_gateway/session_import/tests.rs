@@ -4162,6 +4162,103 @@ fn session_timing_fixes_cover_real_world_cli_transcript_shapes() {
     assert_eq!(rows.data[0].duration_ms, 2_750);
 }
 
+#[test]
+fn claude_reply_is_timed_from_the_request_that_produced_it() {
+    // Newer Claude Code writes an off-chain `api-request` row for every send
+    // and tags each reply block with `requestRef`. A hung request that is
+    // resent must be timed from the resend, not from the stalled attempt.
+    let root = tempfile::tempdir().unwrap();
+    // Start an hour before `NOW` so the 50-minute spread below stays in the past.
+    let at = (THEN - 3_600) * 1000;
+    write_jsonl(
+        &root.path().join("claude-request-ref.jsonl"),
+        &[
+            // 1. First attempt hangs, the identical request is resent 15
+            // minutes later and answers in 5 seconds.
+            json!({"type":"user","uuid":"u-1","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at),"message":{"role":"user","content":"go"}}),
+            json!({"type":"api-request","id":"req-1","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 10),"querySource":"sdk"}),
+            json!({"type":"api-request","id":"req-2","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 900_000),"querySource":"sdk"}),
+            json!({"type":"assistant","uuid":"a-1","parentUuid":"u-1","apiBlockIndex":0,
+                "requestRef":"req-2","thinkingDurationMs":3_000,"sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 904_000),
+                "message":{"id":"msg_retry","model":"claude-opus-5-5",
+                    "content":[{"type":"thinking","thinking":"..."}],
+                    "stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"assistant","uuid":"a-2","parentUuid":"a-1","apiBlockIndex":1,
+                "requestRef":"req-2","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 905_000),
+                "message":{"id":"msg_retry","model":"claude-opus-5-5",
+                    "content":[{"type":"text","text":"done"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":500,"output_tokens":320}}}),
+            // 2. Old-style reply without `requestRef`: the chain start still
+            // times it.
+            json!({"type":"user","uuid":"u-2","parentUuid":"a-2","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 1_000_000),
+                "message":{"role":"user","content":"again"}}),
+            json!({"type":"assistant","uuid":"a-3","parentUuid":"u-2","apiBlockIndex":0,
+                "sessionId":"claude-ref","timestamp":rfc3339_millis(at + 1_004_000),
+                "message":{"id":"msg_plain","model":"claude-opus-5-5",
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":600,"output_tokens":120}}}),
+            // 3. `requestRef` names a request that was never logged.
+            json!({"type":"user","uuid":"u-3","parentUuid":"a-3","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 2_000_000),
+                "message":{"role":"user","content":"third"}}),
+            json!({"type":"assistant","uuid":"a-4","parentUuid":"u-3","apiBlockIndex":0,
+                "requestRef":"req-missing","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 2_003_000),
+                "message":{"id":"msg_unknown_ref","model":"claude-opus-5-5",
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":700,"output_tokens":140}}}),
+            // 4. `requestRef` resolves to a send earlier than the chain start:
+            // the later chain start wins.
+            json!({"type":"user","uuid":"u-4","parentUuid":"a-4","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 3_000_000),
+                "message":{"role":"user","content":"fourth"}}),
+            json!({"type":"assistant","uuid":"a-5","parentUuid":"u-4","apiBlockIndex":0,
+                "requestRef":"req-1","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 3_006_000),
+                "message":{"id":"msg_stale_ref","model":"claude-opus-5-5",
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":800,"output_tokens":150}}}),
+            // 5. No `parentUuid` at all, but a resolvable `requestRef`: the
+            // send time is the only usable start and must still time the reply.
+            json!({"type":"api-request","id":"req-orphan","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 3_500_000),"querySource":"sdk"}),
+            json!({"type":"assistant","uuid":"a-6","apiBlockIndex":0,
+                "requestRef":"req-orphan","sessionId":"claude-ref",
+                "timestamp":rfc3339_millis(at + 3_505_000),
+                "message":{"id":"msg_orphan_ref","model":"claude-opus-5-5",
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":900,"output_tokens":160}}}),
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    run_sync(&db, GatewayCliKey::Claude, root.path());
+    let rows =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(rows.data.len(), 5);
+    let row = |message_id: &str| {
+        rows.data
+            .iter()
+            .find(|row| row.trace_id.ends_with(&format!(":{message_id}")))
+            .unwrap()
+    };
+    // Resent: 5s from the second send, TTFT 1s after it.
+    assert_eq!(row("msg_retry").duration_ms, 5_000);
+    assert_eq!(row("msg_retry").first_token_ms, Some(1_000));
+    // Missing and unknown refs keep the old chain-start behaviour.
+    assert_eq!(row("msg_plain").duration_ms, 4_000);
+    assert_eq!(row("msg_unknown_ref").duration_ms, 3_000);
+    // An earlier referenced send cannot move the start before the chain.
+    assert_eq!(row("msg_stale_ref").duration_ms, 6_000);
+    // A broken chain does not discard a resolvable requestRef.
+    assert_eq!(row("msg_orphan_ref").duration_ms, 5_000);
+}
+
 /// `QODER_CONFIG_DIR` is process-global; serialize the one test that sets it
 /// so a parallel Qoder test can never observe another temp catalog.
 static QODER_CONFIG_DIR_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());

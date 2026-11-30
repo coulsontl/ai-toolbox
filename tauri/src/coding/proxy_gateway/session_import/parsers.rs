@@ -137,7 +137,9 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // 7: trace request start along Claude's `parentUuid` chain (skipping
         // `attachment` rows) and capture first-block timing before placeholder
         // filtering.
-        GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop => 7,
+        // 8: start a reply at its `requestRef`'s `api-request` send time when
+        // that is later than the chain start (a hung request that was resent).
+        GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop => 8,
         // 4: resolve a paginated parent through its whole `history_base` lineage
         // and key each page's events by rollout id, so a child no longer re-bills
         // a copied prefix and a rollover page no longer overwrites its sibling.
@@ -337,6 +339,7 @@ pub(super) fn parse_file(
 /// materializing large prompt/tool-result bodies.
 #[derive(Deserialize)]
 struct ClaudeLineMeta {
+    id: Option<String>,
     uuid: Option<String>,
     #[serde(rename = "parentUuid")]
     parent_uuid: Option<String>,
@@ -353,6 +356,9 @@ struct ClaudeChainNode {
 
 struct ClaudeMessageTiming {
     first_parent: Option<String>,
+    /// `requestRef` of the first block: the `api-request` row that sent this
+    /// reply. Older logs do not have it.
+    request_ref: Option<String>,
     starts_at_first_block: bool,
     first_output_ms: Option<i64>,
     end_ms: Option<i64>,
@@ -391,6 +397,25 @@ fn record_claude_chain_value(chain: &mut HashMap<String, ClaudeChainNode>, value
     );
 }
 
+/// Newer Claude Code writes an `api-request` row for every send (off the
+/// conversation chain) and tags each reply block with `requestRef`. Remember
+/// when each request was sent so a reply to a resent request is timed from the
+/// resend instead of the stalled first attempt.
+fn record_claude_api_request(api_requests: &mut HashMap<String, i64>, value: &Value) {
+    if value.get("type").and_then(Value::as_str) != Some("api-request") {
+        return;
+    }
+    let Some(id) = value.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(sent_ms) = value
+        .get("timestamp")
+        .and_then(parse_timestamp_value_millis)
+    {
+        api_requests.insert(id.to_string(), sent_ms);
+    }
+}
+
 fn record_claude_block_timing(
     cli_key: GatewayUsageTool,
     session_id: &str,
@@ -416,6 +441,10 @@ fn record_claude_block_timing(
         ClaudeMessageTiming {
             first_parent: value
                 .get("parentUuid")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            request_ref: value
+                .get("requestRef")
                 .and_then(Value::as_str)
                 .map(str::to_string),
             starts_at_first_block,
@@ -480,6 +509,8 @@ pub(super) fn parse_generic_file(
     let mut record_starts = HashMap::<String, i64>::new();
     let mut record_first_outputs = HashMap::<String, i64>::new();
     let mut claude_chain = HashMap::<String, ClaudeChainNode>::new();
+    // `api-request` id -> send time, read from the same lightweight rows.
+    let mut claude_api_requests = HashMap::<String, i64>::new();
     let mut claude_timings = HashMap::<String, ClaudeMessageTiming>::new();
     if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
         let prompt_pattern = user_prompt_line();
@@ -497,13 +528,19 @@ pub(super) fn parse_generic_file(
                 if !has_usage_marker
                     && (line.contains("\"uuid\"")
                         || line.contains("\"type\":\"user\"")
-                        || line.contains("\"type\": \"user\""))
+                        || line.contains("\"type\": \"user\"")
+                        || line.contains("\"api-request\""))
                 {
                     if let Ok(meta) = serde_json::from_str::<ClaudeLineMeta>(&line) {
                         let ts_ms = meta
                             .timestamp
                             .as_ref()
                             .and_then(parse_timestamp_value_millis);
+                        if meta.kind.as_deref() == Some("api-request") {
+                            if let (Some(id), Some(sent_ms)) = (meta.id.as_deref(), ts_ms) {
+                                claude_api_requests.insert(id.to_string(), sent_ms);
+                            }
+                        }
                         if meta.kind.as_deref() == Some("user") {
                             if let Some(at) = ts_ms {
                                 trigger_ms = Some(at);
@@ -548,6 +585,7 @@ pub(super) fn parse_generic_file(
                     session_id = id;
                 }
                 record_claude_chain_value(&mut claude_chain, &value);
+                record_claude_api_request(&mut claude_api_requests, &value);
                 // Capture first-block timing before `is_unsettled_message_start_usage`
                 // can drop an opening `1/1` placeholder block that still holds the
                 // reply's `parentUuid` and `thinkingDurationMs`.
@@ -572,7 +610,7 @@ pub(super) fn parse_generic_file(
                 let Some(timing) = claude_timings.get(&record.request_id) else {
                     continue;
                 };
-                if timing.first_parent.is_none() {
+                if timing.first_parent.is_none() && timing.request_ref.is_none() {
                     continue;
                 }
                 let complete = !timing.saw_stop_reason_key || timing.has_stop_reason;
@@ -581,9 +619,24 @@ pub(super) fn parse_generic_file(
                     record.first_token_ms = None;
                     continue;
                 }
-                let Some(start_ms) =
-                    resolve_claude_request_start_ms(&claude_chain, timing.first_parent.as_deref())
-                else {
+                // A hung request that Claude Code resends leaves the
+                // `parentUuid` chain at the first attempt, so the stall would
+                // be charged to the reply. When `requestRef` resolves to a
+                // later send, start there instead. A broken/missing chain
+                // still falls back to the send time; only when neither is
+                // available is the reply left untimed.
+                let chain_start_ms =
+                    resolve_claude_request_start_ms(&claude_chain, timing.first_parent.as_deref());
+                let sent_ms = timing
+                    .request_ref
+                    .as_deref()
+                    .and_then(|request_ref| claude_api_requests.get(request_ref))
+                    .copied();
+                let start_ms = match (chain_start_ms, sent_ms) {
+                    (Some(chain_start), Some(sent)) => Some(chain_start.max(sent)),
+                    (chain_start, sent) => chain_start.or(sent),
+                };
+                let Some(start_ms) = start_ms else {
                     continue;
                 };
                 let duration_ms = timing

@@ -737,12 +737,45 @@ pub(super) fn empty_response(
     }
 }
 
+/// Claude Code binds replayed signed thinking blocks to the model it asked
+/// for, so a successful Anthropic response echoes the requested model even
+/// when a relay or provider echoed a different one (cc-switch 50473613).
+fn rewrite_client_visible_anthropic_model(response: &mut DebugHttpResponse) {
+    if response.body_stream.is_some() {
+        return;
+    }
+    let Some(client_model) = super::compat::anthropic_response_model::should_rewrite_response_model(
+        response.cli_key,
+        response.source_protocol,
+        response.status_code,
+        response.requested_model.as_deref(),
+    ) else {
+        return;
+    };
+    if !super::compat::anthropic_response_model::rewrite_anthropic_response_body(
+        &mut response.body,
+        &client_model,
+    ) {
+        return;
+    }
+    response.response_body_bytes = response.body.len() as u64;
+    // The body changed: a stale length or entity validator would describe the
+    // upstream bytes, not what the client receives.
+    response.headers.retain(|(name, _)| {
+        !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "content-length" | "etag" | "content-md5"
+        )
+    });
+}
+
 pub(super) async fn write_response(
     stream: &mut TcpStream,
     response: &mut DebugHttpResponse,
     started_instant: Instant,
     settings: &ProxyGatewaySettings,
 ) -> std::io::Result<()> {
+    rewrite_client_visible_anthropic_model(response);
     let mut header = Vec::new();
     write!(
         &mut header,
@@ -841,6 +874,34 @@ async fn write_streaming_body(
         .max(1);
     let idle_timeout = Duration::from_secs(idle_timeout_secs);
     let is_sse = response_is_sse(&response.headers);
+    // Streaming bodies are forwarded verbatim, not decompressed. A compressed
+    // SSE body cannot be parsed as UTF-8 by the model rewrite or the first-
+    // output probe, so leave it untouched and fall back to first-chunk timing.
+    let content_encoded = get_content_encoding_from_pairs(&response.headers).is_some();
+    if is_sse && !content_encoded {
+        if let Some(client_model) =
+            super::compat::anthropic_response_model::should_rewrite_response_model(
+                response.cli_key,
+                response.source_protocol,
+                response.status_code,
+                response.requested_model.as_deref(),
+            )
+        {
+            body_stream =
+                super::compat::anthropic_response_model::wrap_anthropic_response_model_rewrite_sse_stream(
+                    body_stream,
+                    client_model,
+                );
+        }
+    }
+    // Count latency from the first event that actually carries model output;
+    // lifecycle frames (`message_start`, `response.created`, role-only deltas)
+    // arrive earlier and would understate TTFT. Chunks are read from the
+    // wrapped stream so this sees the client-facing protocol.
+    let mut first_output_probe = super::first_output::FirstOutputProbe::new(
+        is_sse && !content_encoded,
+        response.source_protocol.or(response.target_protocol),
+    );
 
     let mut write_result: std::io::Result<()> = Ok(());
     let mut client_write_failed = false;
@@ -912,7 +973,7 @@ async fn write_streaming_body(
         if chunk.is_empty() {
             continue;
         }
-        if response.first_token_ms.is_none() {
+        if response.first_token_ms.is_none() && first_output_probe.observe(&chunk) {
             response.first_token_ms = Some(
                 started_instant
                     .elapsed()
@@ -923,7 +984,11 @@ async fn write_streaming_body(
         response.response_body_bytes = response
             .response_body_bytes
             .saturating_add(chunk.len() as u64);
-        used_tool_scanner.push_chunk(&chunk);
+        // A compressed body cannot be scanned as text: parsing it as lossy
+        // UTF-8 could invent markers the payload never contained.
+        if !content_encoded {
+            used_tool_scanner.push_chunk(&chunk);
+        }
         append_body_snapshot(response, &chunk, settings);
         let chunk_header = format!("{:X}\r\n", chunk.len());
         let chunk_write_result: std::io::Result<()> = async {
@@ -937,9 +1002,11 @@ async fn write_streaming_body(
             usage_collector.drain_terminal();
             terminal_kind_delivered = usage_collector.terminal_kind();
         }
-        match response.cli_key {
-            Some(cli_key) => usage_collector.push_chunk(cli_key, &chunk),
-            None => usage_collector.observe_chunk(&chunk),
+        if !content_encoded {
+            match response.cli_key {
+                Some(cli_key) => usage_collector.push_chunk(cli_key, &chunk),
+                None => usage_collector.observe_chunk(&chunk),
+            }
         }
         if let Err(error) = chunk_write_result {
             client_write_failed = true;
@@ -987,19 +1054,30 @@ async fn write_streaming_body(
         }
     }
 
-    let outcome = classify_stream_outcome(
-        &write_result,
-        terminal_kind_delivered,
-        idle_timeout_hit,
-        upstream_stream_error,
-    );
+    // A compressed body cannot be parsed as SSE without a streaming decoder,
+    // so no terminal event can be observed. A clean transport EOF is the only
+    // evidence available and is not the "truncated without terminal" case the
+    // classifier reports; record the verbatim passthrough as completed.
+    let compressed_passthrough_completed =
+        content_encoded && write_result.is_ok() && !idle_timeout_hit && !upstream_stream_error;
+    let outcome = if compressed_passthrough_completed {
+        GatewayStreamOutcome::Completed
+    } else {
+        classify_stream_outcome(
+            &write_result,
+            terminal_kind_delivered,
+            idle_timeout_hit,
+            upstream_stream_error,
+        )
+    };
 
     // When the stream did not end normally and the client is still reachable,
     // render a protocol-dialect error event so the client sees an explicit
     // failure instead of a silently truncated chunked stream. Skip when a
     // terminal event was already delivered (the client saw the upstream's own
-    // terminal envelope) and when the client has disconnected (nobody left to
-    // receive it).
+    // terminal envelope), when the client has disconnected (nobody left to
+    // receive it), and for compressed bodies (appending plaintext would corrupt
+    // the stream the client is still decoding; the log already records it).
     let client_disconnected = write_result
         .as_ref()
         .err()
@@ -1007,6 +1085,7 @@ async fn write_streaming_body(
     if terminal_kind_delivered.is_none()
         && !client_disconnected
         && is_sse
+        && !content_encoded
         && !demoted_body_decode_error
     {
         let (code, message) = match outcome {
@@ -1388,6 +1467,40 @@ mod tests {
     }
 
     #[test]
+    fn claude_json_model_rewrite_updates_body_bytes_and_drops_stale_entity_headers() {
+        let mut response = json_response(
+            200,
+            "OK",
+            json!({"model": "upstream-model", "message": {"model": "upstream-model"}}),
+            "test",
+            None,
+            "",
+        );
+        response.cli_key = Some(GatewayCliKey::Claude);
+        response.source_protocol = Some(AiProtocol::AnthropicMessages);
+        response.requested_model = Some("claude-sonnet-5-5".to_string());
+        // A relay may echo a different model even when the forwarded id
+        // matches the request; the gate must not skip the rewrite.
+        response.upstream_model_id = Some("claude-sonnet-5-5".to_string());
+        response.headers.extend([
+            ("Content-Length".to_string(), "999".to_string()),
+            ("ETag".to_string(), "\"upstream\"".to_string()),
+            ("Content-MD5".to_string(), "abc".to_string()),
+        ]);
+
+        rewrite_client_visible_anthropic_model(&mut response);
+
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+        assert_eq!(body["message"]["model"], "claude-sonnet-5-5");
+        assert_eq!(response.response_body_bytes, response.body.len() as u64);
+        assert!(!response.headers.iter().any(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name == "content-length" || name == "etag" || name == "content-md5"
+        }));
+    }
+
+    #[test]
     fn demotable_stream_body_error_covers_both_upstream_http_paths() {
         // reqwest 0.12 wraps every hyper body-frame error as Kind::Decode.
         assert!(is_demotable_stream_body_error(
@@ -1586,6 +1699,46 @@ mod tests {
                 assert!(response.body.len() <= 1024);
             }
         }
+    }
+
+    /// A compressed body cannot be parsed as SSE, so a clean EOF is all the
+    /// writer can observe. It must forward the exact bytes (no appended
+    /// plaintext error event, which would break the client's decoder) and
+    /// record the verbatim passthrough as completed.
+    #[tokio::test]
+    async fn compressed_stream_is_forwarded_byte_identically_and_completes() {
+        use std::io::Write as _;
+
+        let plaintext = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plaintext).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let (mut client, reader) = connect_write_pair().await;
+        let mut response = test_streaming_response(vec![Ok(compressed.clone())]);
+        response
+            .headers
+            .push(("Content-Encoding".to_string(), "gzip".to_string()));
+        let result = write_streaming_body(
+            &mut client,
+            &mut response,
+            Instant::now(),
+            &ProxyGatewaySettings::default(),
+        )
+        .await;
+        drop(client);
+        let received = reader.await.unwrap();
+
+        let mut expected_wire = format!("{:X}\r\n", compressed.len()).into_bytes();
+        expected_wire.extend_from_slice(&compressed);
+        expected_wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(result.is_ok());
+        assert_eq!(received, expected_wire);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+        // Compressed bytes cannot be parsed for usage or semantic TTFT.
+        assert_eq!(response.token_usage.total_tokens(), None);
+        assert!(response.first_token_ms.is_some());
+        assert_eq!(response.error_category, None);
     }
 
     #[tokio::test]

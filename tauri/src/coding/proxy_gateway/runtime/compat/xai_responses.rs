@@ -16,7 +16,7 @@ use super::codex_responses::{
     take_sse_block_preserving_delimiter,
 };
 use crate::coding::proxy_gateway::transformer::{
-    append_utf8_safe, flatten_namespace_tool_name, strip_sse_field,
+    append_utf8_safe, flatten_namespace_tool_name, strip_sse_field, MAX_SSE_EVENT_BYTES,
 };
 use crate::coding::proxy_gateway::usage_parser::flattened_flush_boundary;
 use futures_util::StreamExt;
@@ -340,6 +340,14 @@ pub(crate) fn wrap_namespace_restore_sse_stream(
     stream: DebugBodyStream,
     map: HashMap<String, NamespacedName>,
 ) -> DebugBodyStream {
+    wrap_namespace_restore_sse_stream_with_limit(stream, map, MAX_SSE_EVENT_BYTES)
+}
+
+fn wrap_namespace_restore_sse_stream_with_limit(
+    stream: DebugBodyStream,
+    map: HashMap<String, NamespacedName>,
+    max_event_bytes: usize,
+) -> DebugBodyStream {
     struct State {
         inner: DebugBodyStream,
         map: HashMap<String, NamespacedName>,
@@ -358,7 +366,7 @@ pub(crate) fn wrap_namespace_restore_sse_stream(
             pending: VecDeque::new(),
             finished: false,
         },
-        |mut state| async move {
+        move |mut state| async move {
             loop {
                 if let Some(chunk) = state.pending.pop_front() {
                     return Some((chunk, state));
@@ -398,6 +406,22 @@ pub(crate) fn wrap_namespace_restore_sse_stream(
                                     state.buffer.drain(..boundary).collect();
                                 state.pending.push_back(Ok(passthrough.into_bytes()));
                             }
+                        }
+                        if state
+                            .buffer
+                            .len()
+                            .saturating_add(state.utf8_remainder.len())
+                            > max_event_bytes
+                        {
+                            // Queue the failure after the complete blocks
+                            // already parsed from this read: the consumer
+                            // stops at the first error and would drop them.
+                            // The unfinished tail is discarded.
+                            state.finished = true;
+                            state.pending.push_back(Err(format!(
+                                "Upstream SSE event exceeds {max_event_bytes} bytes"
+                            )));
+                            continue;
                         }
                     }
                     Some(Err(error)) => return Some((Err(error), state)),
@@ -1678,5 +1702,42 @@ mod tests {
             "delta": "{\"line\": 42.0}"
         });
         assert!(!normalize_xai_function_call_integer_arguments(&mut delta));
+    }
+
+    /// An unfinished event above the configured limit terminates the wrapper
+    /// with its usual `Err(String)` form (cc-switch `8b045ff7`, #9938).
+    #[tokio::test]
+    async fn namespace_restore_stream_fails_when_an_event_exceeds_the_limit() {
+        let oversized = format!("data: {}", "x".repeat(32));
+        let input: DebugBodyStream = Box::pin(stream::iter(vec![Ok(oversized.into_bytes())]));
+        let out = wrap_namespace_restore_sse_stream_with_limit(input, HashMap::new(), 16);
+        futures_util::pin_mut!(out);
+        let error = out.next().await.unwrap().unwrap_err();
+        assert!(
+            error.contains("Upstream SSE event exceeds 16 bytes"),
+            "{error}"
+        );
+        assert!(out.next().await.is_none());
+    }
+
+    /// Complete events parsed from the same read must reach the client before
+    /// the limit error; the writer stops at the first `Err`.
+    #[tokio::test]
+    async fn namespace_restore_stream_delivers_parsed_events_before_the_limit_error() {
+        let complete = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}";
+        let input = format!("{complete}\n\ndata: {}", "x".repeat(32));
+        let input: DebugBodyStream = Box::pin(stream::iter(vec![Ok(input.into_bytes())]));
+        let out = wrap_namespace_restore_sse_stream_with_limit(input, HashMap::new(), 16);
+        futures_util::pin_mut!(out);
+        let first = out.next().await.unwrap().unwrap();
+        assert!(String::from_utf8(first)
+            .unwrap()
+            .contains("response.output_text.delta"));
+        let error = out.next().await.unwrap().unwrap_err();
+        assert!(
+            error.contains("Upstream SSE event exceeds 16 bytes"),
+            "{error}"
+        );
+        assert!(out.next().await.is_none());
     }
 }

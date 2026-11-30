@@ -2,6 +2,7 @@ mod cache_injector;
 mod compat;
 mod connectivity_test;
 mod content_encoding;
+mod first_output;
 mod header_preserving_client;
 mod http_io;
 mod middleware;

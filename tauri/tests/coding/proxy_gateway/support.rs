@@ -191,12 +191,28 @@ pub(super) async fn write_mock_reply(
     body: &[u8],
     streaming: bool,
 ) {
+    write_mock_reply_with_headers(socket, status, &[], body, streaming).await;
+}
+
+/// Same as [`write_mock_reply`], plus extra response headers (for fixtures that
+/// exercise content-encoding handling).
+pub(super) async fn write_mock_reply_with_headers(
+    socket: &mut TcpStream,
+    status: u16,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    streaming: bool,
+) {
     let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let mut headers = String::new();
+    for (name, value) in extra_headers {
+        headers.push_str(&format!("{name}: {value}\r\n"));
+    }
     if streaming {
         socket
             .write_all(
                 format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\n\
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\n{headers}\
              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
@@ -216,7 +232,7 @@ pub(super) async fn write_mock_reply(
         socket
             .write_all(
                 format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{headers}\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )

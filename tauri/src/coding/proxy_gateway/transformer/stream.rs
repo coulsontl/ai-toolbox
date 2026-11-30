@@ -18,7 +18,7 @@ use super::shared::signature::{
 use super::shared::{
     extract_reasoning_field_text, split_leading_think_block, strip_leading_think_open_tag,
 };
-use super::sse::{parse_sse_block, sse_done, sse_event, SseBuffer};
+use super::sse::{parse_sse_block, sse_done, sse_event, SseBuffer, MAX_SSE_EVENT_BYTES};
 use super::types::{AiProtocol, ConversionRoute};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -108,6 +108,15 @@ impl StreamKernel {
                 self.sse_buffer.clear();
                 break;
             }
+        }
+        // A single event that never terminates must not grow the buffer without
+        // bound. Complete events were drained above, so this measures only the
+        // unfinished tail.
+        if !self.terminated_by_error && self.sse_buffer.pending_bytes() > MAX_SSE_EVENT_BYTES {
+            self.sse_buffer.clear();
+            out.extend(self.fail(&format!(
+                "Upstream SSE event exceeds {MAX_SSE_EVENT_BYTES} bytes"
+            )));
         }
         out
     }

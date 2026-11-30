@@ -84,10 +84,15 @@ interface GatewayTpsInput extends GatewayRequestDisplayInput {
   duration_ms: number;
   first_token_ms?: number | null;
   is_streaming: boolean;
+  /** Failed requests can still carry partial tokens; they have no valid generation rate. */
+  success?: boolean;
 }
 
 export const formatTps = (record: GatewayTpsInput): string | null => {
   const { output_tokens: outputTokens, duration_ms: durationMs, first_token_ms: firstTokenMs } = record;
+  if (record.success === false) {
+    return null;
+  }
   if (!isGatewayRequestUsageApplicable(record) || outputTokens == null
     || !Number.isFinite(outputTokens) || outputTokens <= 0
     || !Number.isFinite(durationMs) || durationMs <= 0) {
