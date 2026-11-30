@@ -1140,6 +1140,29 @@ fn reference_all_copied_fixtures_are_classified() {
     );
 }
 
+/// Reference fixtures that cannot produce a legal Anthropic request:
+/// - the captured Gemini turn contains two parallel calls but one response;
+/// - `llm-*` files are LLM-IR snapshots, not Gemini wire requests, so they
+///   carry no `contents`.
+/// Anthropic must fail closed instead of silently dropping data or sending an
+/// empty `messages` array.
+fn expected_request_conversion_error(
+    path: &str,
+    _source: AiProtocol,
+    target: AiProtocol,
+) -> Option<&'static str> {
+    if target != AiProtocol::AnthropicMessages {
+        return None;
+    }
+    if path == "gemini/gemini-tool-result.request.json" {
+        return Some("tool_use/tool_result mismatch");
+    }
+    if path.contains("/llm-") && path.ends_with(".request.json") {
+        return Some("no non-empty messages");
+    }
+    None
+}
+
 #[test]
 fn reference_all_supported_request_fixtures_convert_to_all_targets() {
     let entries = reference_fixture_entries()
@@ -1157,14 +1180,24 @@ fn reference_all_supported_request_fixtures_convert_to_all_targets() {
                 continue;
             }
             let converted =
-                convert_request_value(ConversionRoute::new(source, target), value.clone())
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "reference request fixture {path} route {} -> {} failed: {error}",
-                            source.as_str(),
-                            target.as_str()
-                        )
-                    });
+                convert_request_value(ConversionRoute::new(source, target), value.clone());
+            let converted = match converted {
+                Ok(converted) => converted,
+                Err(error) => match expected_request_conversion_error(&path, source, target) {
+                    Some(expected) => {
+                        assert!(
+                            error.to_string().contains(expected),
+                            "unexpected error for {path}: {error}"
+                        );
+                        continue;
+                    }
+                    None => panic!(
+                        "reference request fixture {path} route {} -> {} failed: {error}",
+                        source.as_str(),
+                        target.as_str()
+                    ),
+                },
+            };
             assert_request_shape(target, &converted);
         }
     }
@@ -1523,13 +1556,53 @@ fn responses_effort_to_anthropic(model: &str, effort: &str) -> Value {
 
 #[test]
 fn openai_reasoning_effort_maps_to_anthropic_budget_tokens_on_legacy_models() {
+    // The caller's 20_000 output ceiling reserves half for visible output.
     let medium = responses_effort_to_anthropic("claude-sonnet-4-5-20250929", "medium");
     assert_eq!(medium["thinking"]["type"], "enabled");
-    assert_eq!(medium["thinking"]["budget_tokens"], 10240);
+    assert_eq!(medium["thinking"]["budget_tokens"], 10_000);
+    assert_eq!(medium["max_tokens"], 20_000);
     assert!(medium.get("output_config").is_none());
 
     let xhigh = responses_effort_to_anthropic("claude-sonnet-4-5-20250929", "xhigh");
-    assert_eq!(xhigh["thinking"]["budget_tokens"], 20000);
+    assert_eq!(xhigh["thinking"]["budget_tokens"], 10_000);
+    assert_eq!(xhigh["max_tokens"], 20_000);
+}
+
+#[test]
+fn explicit_output_ceiling_clamps_the_anthropic_thinking_budget() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 4096,
+            "reasoning": {"effort": "high"},
+            "input": "think"
+        }),
+    )
+    .unwrap();
+
+    // The explicit ceiling must survive untouched: the thinking budget is
+    // clamped under it instead of max_tokens being raised to fit the budget.
+    assert_eq!(converted["max_tokens"], 4096);
+    assert_eq!(converted["thinking"]["type"], "enabled");
+    assert_eq!(converted["thinking"]["budget_tokens"], 2048);
+}
+
+#[test]
+fn tiny_output_ceiling_disables_anthropic_thinking_instead_of_conflicting() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "reasoning": {"effort": "high"},
+            "input": "think"
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(converted["max_tokens"], 1024);
+    assert_eq!(converted["thinking"], json!({"type": "disabled"}));
 }
 
 #[test]
@@ -2521,12 +2594,13 @@ fn reference_openai_reasoning_fields_convert_to_reasoning_targets() {
         source.clone(),
     )
     .unwrap();
-    assert_eq!(anthropic["messages"][0]["content"][0]["type"], "thinking");
+    assert_eq!(anthropic["messages"][0]["role"], "user");
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][0]["content"][0]["thinking"],
+        anthropic["messages"][1]["content"][0]["thinking"],
         "I should inspect the inputs."
     );
-    assert_eq!(anthropic["messages"][0]["content"][1]["text"], "Done.");
+    assert_eq!(anthropic["messages"][1]["content"][1]["text"], "Done.");
 
     let responses = convert_request_value(
         ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
@@ -2697,13 +2771,14 @@ fn reference_gemini_thought_text_converts_to_reasoning() {
         source.clone(),
     )
     .unwrap();
-    assert_eq!(anthropic["messages"][0]["content"][0]["type"], "thinking");
+    assert_eq!(anthropic["messages"][0]["role"], "user");
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][0]["content"][0]["thinking"],
+        anthropic["messages"][1]["content"][0]["thinking"],
         "Plan first."
     );
     assert_eq!(
-        anthropic["messages"][0]["content"][1]["text"],
+        anthropic["messages"][1]["content"][1]["text"],
         "Final answer."
     );
 
@@ -2718,7 +2793,7 @@ fn reference_gemini_thought_text_converts_to_reasoning() {
 }
 
 #[test]
-fn anthropic_thinking_signature_is_not_emitted_as_responses_encrypted_content() {
+fn anthropic_thinking_signature_is_bridged_through_responses_encrypted_content() {
     let converted = convert_response_value(
         ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
         json!({
@@ -2742,8 +2817,69 @@ fn anthropic_thinking_signature_is_not_emitted_as_responses_encrypted_content() 
 
     assert_eq!(converted["output"][0]["type"], "reasoning");
     assert_eq!(converted["output"][0]["summary"][0]["text"], "Plan first.");
-    assert!(converted.pointer("/output/0/encrypted_content").is_none());
+    assert_eq!(
+        converted["output"][0]["encrypted_content"],
+        "ai-toolbox.sig.anthropic:anthropic-private-signature"
+    );
     assert_eq!(converted["output"][1]["content"][0]["text"], "Done.");
+}
+
+#[test]
+fn responses_encrypted_content_restores_the_anthropic_signature_on_the_next_turn() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 2048,
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}}
+                }
+            }],
+            "input": [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Plan first."}],
+                    "encrypted_content": "ai-toolbox.sig.anthropic:anthropic-private-signature"
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_lookup",
+                    "name": "lookup",
+                    "arguments": "{\"query\":\"x\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_lookup",
+                    "output": "ok"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    // The assistant turn opened by the reasoning item is user-first once the
+    // synthetic continuation turn is inserted.
+    assert_eq!(converted["messages"][0]["role"], "user");
+    assert_eq!(converted["messages"][1]["role"], "assistant");
+    assert_eq!(converted["messages"][1]["content"][0]["type"], "thinking");
+    assert_eq!(
+        converted["messages"][1]["content"][0]["signature"],
+        "anthropic-private-signature"
+    );
+    assert_eq!(
+        converted["messages"][1]["content"][0]["thinking"],
+        "Plan first."
+    );
+    assert_eq!(converted["messages"][1]["content"][1]["type"], "tool_use");
+    assert_eq!(converted["messages"][2]["role"], "user");
+    assert_eq!(
+        converted["messages"][2]["content"][0]["tool_use_id"],
+        "call_lookup"
+    );
 }
 
 #[test]
@@ -2771,15 +2907,111 @@ fn anthropic_json_signature_and_redacted_thinking_roundtrip_to_anthropic() {
     let llm = anthropic_request_to_llm(source);
     let roundtrip = AnthropicOutbound.request_from_llm(llm).unwrap();
 
+    assert_eq!(roundtrip["messages"][0]["role"], "user");
     assert_eq!(
-        roundtrip["messages"][0]["content"][0]["signature"],
+        roundtrip["messages"][1]["content"][0]["signature"],
         "EqQanthropic-request-signature"
     );
     assert_eq!(
-        roundtrip["messages"][0]["content"][1],
+        roundtrip["messages"][1]["content"][1],
         json!({"type": "redacted_thinking", "data": "redacted-payload"})
     );
-    assert_eq!(roundtrip["messages"][0]["content"][2]["text"], "Done.");
+    assert_eq!(roundtrip["messages"][1]["content"][2]["text"], "Done.");
+}
+
+#[test]
+fn responses_history_with_an_orphan_tool_result_is_rejected() {
+    let error = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call_orphan",
+                "output": "result without a call"
+            }]
+        }),
+    )
+    .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("tool_result without a matching preceding tool_use"));
+    assert!(error.to_string().contains("call_orphan"));
+}
+
+#[test]
+fn responses_history_with_an_unpaired_tool_use_is_rejected() {
+    let error = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type": "object"}
+            }],
+            "input": [{
+                "type": "function_call",
+                "call_id": "call_unanswered",
+                "name": "lookup",
+                "arguments": "{}"
+            }]
+        }),
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("tool_use/tool_result mismatch"));
+    assert!(error.to_string().contains("call_unanswered"));
+}
+
+#[test]
+fn responses_history_with_only_empty_text_is_rejected() {
+    let error = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "   "}]
+            }]
+        }),
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("no non-empty messages"));
+}
+
+#[test]
+fn responses_history_starting_with_an_assistant_gets_a_synthetic_user_turn() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "input": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "earlier answer"}]
+            }]
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(converted["messages"][0]["role"], "user");
+    assert_eq!(
+        converted["messages"][0]["content"][0]["text"],
+        "(continuing the conversation)"
+    );
+    assert_eq!(converted["messages"][1]["role"], "assistant");
+    assert_eq!(
+        converted["messages"][1]["content"][0]["text"],
+        "earlier answer"
+    );
 }
 
 #[test]
@@ -3149,11 +3381,16 @@ fn anthropic_tool_results_group_when_converting_back_to_anthropic() {
         )
         .unwrap();
     let messages = converted["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["content"][0]["type"], "tool_use");
-    assert_eq!(messages[0]["content"][1]["type"], "tool_use");
-    assert_eq!(messages[1]["role"], "user");
-    let tool_results = messages[1]["content"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(
+        messages[0]["content"][0]["text"],
+        "(continuing the conversation)"
+    );
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+    assert_eq!(messages[2]["role"], "user");
+    let tool_results = messages[2]["content"].as_array().unwrap();
     assert_eq!(tool_results.len(), 2);
     assert_eq!(tool_results[0]["type"], "tool_result");
     assert_eq!(tool_results[0]["tool_use_id"], "call_weather");
@@ -3932,9 +4169,10 @@ fn chat_reasoning_field_syncs_into_llm_message() {
         }),
     )
     .unwrap();
-    assert_eq!(anthropic["messages"][0]["content"][0]["type"], "thinking");
+    assert_eq!(anthropic["messages"][0]["role"], "user");
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][0]["content"][0]["thinking"],
+        anthropic["messages"][1]["content"][0]["thinking"],
         "internal trace"
     );
 }
@@ -3953,14 +4191,15 @@ fn chat_inline_think_block_converts_to_reasoning() {
     )
     .unwrap();
 
-    assert_eq!(anthropic["messages"][0]["content"][0]["type"], "thinking");
+    assert_eq!(anthropic["messages"][0]["role"], "user");
+    assert_eq!(anthropic["messages"][1]["content"][0]["type"], "thinking");
     assert_eq!(
-        anthropic["messages"][0]["content"][0]["thinking"],
+        anthropic["messages"][1]["content"][0]["thinking"],
         "inspect first"
     );
-    assert_eq!(anthropic["messages"][0]["content"][1]["type"], "text");
+    assert_eq!(anthropic["messages"][1]["content"][1]["type"], "text");
     assert_eq!(
-        anthropic["messages"][0]["content"][1]["text"],
+        anthropic["messages"][1]["content"][1]["text"],
         "visible answer"
     );
 }
@@ -4104,22 +4343,25 @@ fn malformed_tool_arguments_are_repaired_or_preserved() {
         ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
         json!({
             "model": "claude-sonnet-4-6",
-            "messages": [{
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "call_read",
-                    "type": "function",
-                    "function": {
-                        "name": "Read",
-                        "arguments": "{\"path\":\"a\",}"
-                    }
-                }]
-            }]
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_read",
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"path\":\"a\",}"
+                        }
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_read", "content": "ok"}
+            ]
         }),
     )
     .unwrap();
     assert_eq!(
-        repaired["messages"][0]["content"][0]["input"],
+        repaired["messages"][1]["content"][0]["input"],
         json!({"path": "a"})
     );
 
@@ -4127,22 +4369,25 @@ fn malformed_tool_arguments_are_repaired_or_preserved() {
         ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
         json!({
             "model": "claude-sonnet-4-6",
-            "messages": [{
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "call_read",
-                    "type": "function",
-                    "function": {
-                        "name": "Read",
-                        "arguments": "{path:'a'}"
-                    }
-                }]
-            }]
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_read",
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{path:'a'}"
+                        }
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_read", "content": "ok"}
+            ]
         }),
     )
     .unwrap();
     assert_eq!(
-        single_quoted["messages"][0]["content"][0]["input"],
+        single_quoted["messages"][1]["content"][0]["input"],
         json!({"path": "a"})
     );
 
@@ -4150,22 +4395,25 @@ fn malformed_tool_arguments_are_repaired_or_preserved() {
         ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
         json!({
             "model": "claude-sonnet-4-6",
-            "messages": [{
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "call_read",
-                    "type": "function",
-                    "function": {
-                        "name": "Read",
-                        "arguments": "{\"path\":\"a\""
-                    }
-                }]
-            }]
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_read",
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": "{\"path\":\"a\""
+                        }
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_read", "content": "ok"}
+            ]
         }),
     )
     .unwrap();
     assert_eq!(
-        preserved["messages"][0]["content"][0]["input"],
+        preserved["messages"][1]["content"][0]["input"],
         "{\"path\":\"a\""
     );
 }
@@ -7846,8 +8094,9 @@ fn responses_namespace_tools_roundtrip_through_anthropic_and_gemini() {
             AiProtocol::AnthropicMessages => {
                 assert_eq!(converted_request["tools"][0]["name"], flat_name);
                 assert_eq!(converted_request["tool_choice"]["name"], flat_name);
+                assert_eq!(converted_request["messages"][0]["role"], "user");
                 assert_eq!(
-                    converted_request["messages"][0]["content"][0]["name"],
+                    converted_request["messages"][1]["content"][0]["name"],
                     flat_name
                 );
             }
@@ -8503,6 +8752,7 @@ fn codex_anthropic_stream_flushes_unclosed_tools_at_eof() {
         .expect("tool_search done item at EOF");
     assert_eq!(search["type"], "tool_search_call");
     assert_eq!(search["arguments"], json!({}));
+    assert_eq!(search["status"], "incomplete");
 
     let patch = done_items
         .iter()
@@ -8510,6 +8760,7 @@ fn codex_anthropic_stream_flushes_unclosed_tools_at_eof() {
         .expect("custom done item at EOF");
     assert_eq!(patch["type"], "custom_tool_call");
     assert_eq!(patch["input"], "*** Begin Patch\n*** End Patch");
+    assert_eq!(patch["status"], "incomplete");
 
     let profiles = done_items
         .iter()
@@ -8519,14 +8770,308 @@ fn codex_anthropic_stream_flushes_unclosed_tools_at_eof() {
     assert_eq!(profiles["name"], "list_profiles");
     assert_eq!(profiles["namespace"], "mcp__paseo");
     assert_eq!(profiles["arguments"], "{\"profile\":\"dev\"}");
+    assert_eq!(profiles["status"], "incomplete");
 
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.function_call_arguments.done"),
+        "truncated tools must not claim complete arguments"
+    );
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.custom_tool_call_input.done"),
+        "truncated custom tools must not claim complete input"
+    );
+
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("one terminal event");
+    assert_eq!(completed["response"]["status"], "incomplete");
+    assert_eq!(
+        completed["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+}
+
+#[test]
+fn codex_anthropic_stream_marks_truncated_tool_incomplete() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_truncated","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_exec","name":"exec","input":{}}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let call = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["call_id"] == "toolu_exec"
+        })
+        .map(|value| value["item"].clone())
+        .expect("truncated tool done item");
+    assert_eq!(call["status"], "incomplete");
+    assert_eq!(call["arguments"], json!("{\"cmd\":"));
+
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.function_call_arguments.done"),
+        "partial arguments must not be reported as complete"
+    );
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("one terminal event");
+    assert_eq!(completed["response"]["status"], "incomplete");
+    assert_eq!(
+        completed["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+}
+
+#[test]
+fn codex_anthropic_stream_without_output_or_terminal_fails() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_empty","model":"claude-sonnet-5-5","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    assert!(
+        !values
+            .iter()
+            .any(|value| value["type"] == "response.completed"),
+        "an empty truncated stream must not look completed"
+    );
+    let failed = values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("failed response");
+    assert_eq!(failed["response"]["error"]["code"], "stream_truncated");
+}
+
+#[test]
+fn codex_anthropic_stream_stop_reason_without_message_stop_completes_normally() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_stop_reason","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_exec","name":"exec","input":{}}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("one terminal event");
+    assert_eq!(completed["response"]["status"], "completed");
+    assert!(values
+        .iter()
+        .any(|value| value["type"] == "response.function_call_arguments.done"));
+    let call = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["call_id"] == "toolu_exec"
+        })
+        .expect("closed tool done item");
+    assert_eq!(call["item"]["status"], "completed");
+}
+
+#[test]
+fn codex_anthropic_stream_text_after_tool_creates_new_message_item() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_text_after_tool","model":"claude-sonnet-5-5","usage":{"input_tokens":4,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"before"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_exec","name":"exec","input":{"cmd":"ls"}}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"after"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":2}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let mut message_done_items = values
+        .iter()
+        .filter(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["type"] == "message"
+        })
+        .map(|value| value["item"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(message_done_items.len(), 2);
+    for item in &message_done_items {
+        assert_eq!(item["status"], "completed");
+    }
+    message_done_items.sort_by_key(|item| item["content"][0]["text"].as_str().unwrap().to_string());
+    assert_eq!(message_done_items[0]["content"][0]["text"], "after");
+    assert_eq!(message_done_items[1]["content"][0]["text"], "before");
+
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("one terminal event");
+    let output = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 3);
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[0]["content"][0]["text"], "before");
+    assert_eq!(output[1]["type"], "function_call");
+    assert_eq!(output[1]["arguments"], json!("{\"cmd\":\"ls\"}"));
+    assert_eq!(output[2]["type"], "message");
+    assert_eq!(output[2]["content"][0]["text"], "after");
+}
+
+#[test]
+fn codex_anthropic_stream_uses_start_input_without_deltas() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_start_input_only","model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_exec","name":"exec","input":{"cmd":"ls"}}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let call = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["call_id"] == "toolu_exec"
+        })
+        .map(|value| value["item"].clone())
+        .expect("start-input tool done item");
+    assert_eq!(call["arguments"], json!("{\"cmd\":\"ls\"}"));
+    assert_eq!(call["status"], "completed");
     assert_eq!(
         values
             .iter()
-            .filter(|value| value["type"] == "response.completed")
+            .filter(|value| value["type"] == "response.function_call_arguments.done")
             .count(),
         1
     );
+}
+
+#[test]
+fn codex_anthropic_stream_bridges_signed_thinking_to_responses() {
+    let stream = [
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg_signed","model":"claude-sonnet-4-5","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan first."}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_stream"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let reasoning = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["type"] == "reasoning"
+        })
+        .map(|value| value["item"].clone())
+        .expect("reasoning done item");
+    assert_eq!(reasoning["summary"][0]["text"], "Plan first.");
+    assert_eq!(
+        reasoning["encrypted_content"],
+        "ai-toolbox.sig.anthropic:sig_stream"
+    );
+    assert_eq!(reasoning["status"], "completed");
 }
 
 #[test]
@@ -8682,11 +9227,20 @@ fn codex_anthropic_tool_search_execution_is_validated() {
     let missing_execution_is_client = json!({
         "model": "claude-sonnet-5-5",
         "tools": [{"type": "tool_search"}],
-        "input": [{
-            "type": "tool_search_call",
-            "call_id": "call_search",
-            "arguments": {"query": "x"}
-        }]
+        "input": [
+            {
+                "type": "tool_search_call",
+                "call_id": "call_search",
+                "arguments": {"query": "x"}
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "call_search",
+                "status": "completed",
+                "execution": "client",
+                "tools": []
+            }
+        ]
     });
     let (converted, context) =
         convert_request_value_with_context(route, missing_execution_is_client).unwrap();

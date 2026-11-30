@@ -34,6 +34,7 @@ pub(crate) use shared::signature::DEFAULT_GEMINI_THOUGHT_SIGNATURE;
 pub(crate) use shared::system_messages::{
     normalize_chat_system_messages, placement_for_protocol, InstructionPlacement,
 };
+pub(crate) use shared::thinking_config::anthropic_thinking_cannot_be_disabled;
 pub use shared::tool_schema::flatten_namespace_tool_name;
 pub(crate) use sse::{append_utf8_safe, strip_sse_field, take_sse_block};
 pub use types::{AiProtocol, ConversionRoute};

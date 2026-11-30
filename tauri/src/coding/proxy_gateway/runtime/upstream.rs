@@ -48,11 +48,11 @@ use super::{cache_injector, thinking_budget};
 use crate::coding::proxy_gateway::model_health::{self, GatewayFailureKind};
 use crate::coding::proxy_gateway::privacy::PrivacyRequest;
 use crate::coding::proxy_gateway::transformer::{
-    append_utf8_safe, check_lossy_conversion, convert_error_response_body,
-    convert_request_body_with_context, convert_response_body_with_context,
-    convert_sse_stream_with_context, merge_gemini_function_call_part,
-    normalize_chat_system_messages, placement_for_protocol, strip_sse_field, AiProtocol,
-    ConversionContext, ConversionRoute, InstructionPlacement,
+    anthropic_thinking_cannot_be_disabled, append_utf8_safe, check_lossy_conversion,
+    convert_error_response_body, convert_request_body_with_context,
+    convert_response_body_with_context, convert_sse_stream_with_context,
+    merge_gemini_function_call_part, normalize_chat_system_messages, placement_for_protocol,
+    strip_sse_field, AiProtocol, ConversionContext, ConversionRoute, InstructionPlacement,
 };
 use crate::coding::proxy_gateway::types::{
     normalize_service_tier, service_tier_wire_value, CodexChatReasoningMeta,
@@ -12719,7 +12719,7 @@ fn apply_outbound_adapter_compat_value(
                 }
             }
             if target_protocol == AiProtocol::AnthropicMessages {
-                remove_anthropic_thinking_when_tool_choice_forces_tool_use(object);
+                remove_anthropic_thinking_when_tool_choice_forces_tool_use(object)?;
             }
         }
     }
@@ -14971,10 +14971,46 @@ fn remove_tool_controls_without_tools(
 
 fn remove_anthropic_thinking_when_tool_choice_forces_tool_use(
     object: &mut serde_json::Map<String, Value>,
-) {
-    if anthropic_tool_choice_forces_tool_use(object.get("tool_choice")) {
-        object.remove("thinking");
+) -> Result<(), GatewayForwardError> {
+    if !anthropic_tool_choice_forces_tool_use(object.get("tool_choice")) {
+        return Ok(());
     }
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // These models reject a forced `tool_choice` outright (thinking is always
+    // on), so fail before the upstream returns its own 400.
+    if anthropic_thinking_cannot_be_disabled(model) {
+        return Err(GatewayForwardError::new(
+            format!(
+                "Anthropic model {model} requires thinking and cannot honor a forced tool_choice"
+            ),
+            GatewayFailureKind::RequestSchema,
+        ));
+    }
+    let thinking_enabled = object
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|thinking| thinking.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|thinking_type| thinking_type != "disabled");
+    if thinking_enabled {
+        object.insert("thinking".to_string(), json!({ "type": "disabled" }));
+    }
+    // `output_config` may also carry provider-specific fields (for example
+    // DeepSeek's `temperature`); only the thinking effort has to go.
+    let should_remove_output_config = object
+        .get_mut("output_config")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|output_config| {
+            output_config.remove("effort");
+            output_config.is_empty()
+        });
+    if should_remove_output_config {
+        object.remove("output_config");
+    }
+    Ok(())
 }
 
 fn anthropic_tool_choice_forces_tool_use(value: Option<&Value>) -> bool {
@@ -21382,7 +21418,7 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
-    fn outbound_adapter_removes_anthropic_thinking_when_tool_choice_forces_tool_use() {
+    fn outbound_adapter_disables_anthropic_thinking_when_tool_choice_forces_tool_use() {
         let body = br#"{
             "model":"claude-sonnet-4-5",
             "max_tokens":8192,
@@ -21403,8 +21439,85 @@ data: {data}\r\n\r\n"
         .unwrap();
         let value = serde_json::from_slice::<Value>(&body).unwrap();
 
-        assert!(value.get("thinking").is_none());
+        assert_eq!(value["thinking"], json!({"type": "disabled"}));
         assert_eq!(value["tool_choice"]["type"], "any");
+    }
+
+    #[test]
+    fn outbound_adapter_disables_adaptive_thinking_and_drops_output_config_for_forced_tool_choice()
+    {
+        let body = br#"{
+            "model":"claude-sonnet-4-6",
+            "max_tokens":8192,
+            "messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],
+            "thinking":{"type":"adaptive"},
+            "output_config":{"effort":"high","custom_option":true},
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"tool","name":"lookup"}
+        }"#;
+
+        let body = apply_outbound_adapter_compat(
+            body.to_vec(),
+            Some(ConversionRoute::new(
+                AiProtocol::OpenAiChat,
+                AiProtocol::AnthropicMessages,
+            )),
+            AiProtocol::AnthropicMessages,
+        )
+        .unwrap();
+        let value = serde_json::from_slice::<Value>(&body).unwrap();
+
+        assert_eq!(value["thinking"], json!({"type": "disabled"}));
+        assert_eq!(value["output_config"], json!({"custom_option": true}));
+        assert!(value["output_config"].get("effort").is_none());
+        assert_eq!(value["tool_choice"]["type"], "tool");
+    }
+
+    #[test]
+    fn outbound_adapter_rejects_forced_tool_choice_for_models_that_require_thinking() {
+        let body = br#"{
+            "model":"claude-opus-5-5",
+            "max_tokens":8192,
+            "messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],
+            "thinking":{"type":"adaptive"},
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"any"}
+        }"#;
+
+        let error = apply_outbound_adapter_compat(
+            body.to_vec(),
+            Some(ConversionRoute::new(
+                AiProtocol::OpenAiChat,
+                AiProtocol::AnthropicMessages,
+            )),
+            AiProtocol::AnthropicMessages,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind, GatewayFailureKind::RequestSchema);
+        assert!(error.message.contains("requires thinking"));
+        assert!(error.message.contains("claude-opus-5-5"));
+
+        // The model rejects a forced tool_choice even when the client did not
+        // spell out a thinking config.
+        let body_without_thinking = br#"{
+            "model":"claude-opus-5-5",
+            "max_tokens":8192,
+            "messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"any"}
+        }"#;
+        let error = apply_outbound_adapter_compat(
+            body_without_thinking.to_vec(),
+            Some(ConversionRoute::new(
+                AiProtocol::OpenAiChat,
+                AiProtocol::AnthropicMessages,
+            )),
+            AiProtocol::AnthropicMessages,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, GatewayFailureKind::RequestSchema);
+        assert!(error.message.contains("claude-opus-5-5"));
     }
 
     #[test]
@@ -21488,18 +21601,19 @@ data: {data}\r\n\r\n"
         .unwrap();
         let value = serde_json::from_slice::<Value>(&prepared.body).unwrap();
 
-        assert_eq!(value["messages"][0]["role"], "assistant");
-        assert_eq!(value["messages"][0]["content"][0]["type"], "tool_use");
-        assert_eq!(value["messages"][0]["content"][0]["id"], "call_1");
-        assert_eq!(value["messages"][0]["content"][0]["name"], "read_file");
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][1]["role"], "assistant");
+        assert_eq!(value["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(value["messages"][1]["content"][0]["id"], "call_1");
+        assert_eq!(value["messages"][1]["content"][0]["name"], "read_file");
         assert_eq!(
-            value["messages"][0]["content"][0]["input"]["path"],
+            value["messages"][1]["content"][0]["input"]["path"],
             "README.md"
         );
-        assert_eq!(value["messages"][1]["role"], "user");
-        assert_eq!(value["messages"][1]["content"][0]["type"], "tool_result");
-        assert_eq!(value["messages"][1]["content"][0]["tool_use_id"], "call_1");
-        assert_eq!(value["messages"][1]["content"][0]["content"], "ok");
+        assert_eq!(value["messages"][2]["role"], "user");
+        assert_eq!(value["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(value["messages"][2]["content"][0]["tool_use_id"], "call_1");
+        assert_eq!(value["messages"][2]["content"][0]["content"], "ok");
     }
 
     #[test]

@@ -11,7 +11,8 @@ use super::openai::codex_tools::{
     response_tool_item_id_from_chat_name, CodexToolContext,
 };
 use super::shared::signature::{
-    decode_signature_for, encode_signature, SignatureProvider, DEFAULT_GEMINI_THOUGHT_SIGNATURE,
+    decode_signature_for, encode_signature, responses_encrypted_content_from_signature,
+    SignatureProvider, DEFAULT_GEMINI_THOUGHT_SIGNATURE,
 };
 use super::shared::{
     extract_reasoning_field_text, split_leading_think_block, strip_leading_think_open_tag,
@@ -117,15 +118,52 @@ impl StreamKernel {
         }
         let tail = self.sse_buffer.take_tail();
         if tail.trim().is_empty() {
-            let mut out = self.finish_source();
-            out.extend(self.target.finish(self.target_protocol()));
-            return out;
+            return self.finish_after_source();
         }
         let mut out = self.convert_block(&tail);
         if !self.done_received {
-            out.extend(self.finish_source());
-            out.extend(self.target.finish(self.target_protocol()));
+            out.extend(self.finish_after_source());
         }
+        out
+    }
+
+    /// Finalizes after the source bytes are exhausted. An Anthropic source
+    /// that ends without `message_stop`/`stop_reason` is truncated; report it
+    /// as incomplete instead of letting the target writer default to `stop`.
+    fn finish_after_source(&mut self) -> Vec<Vec<u8>> {
+        let target = self.target_protocol();
+        if target != AiProtocol::OpenAiResponses
+            || self.source_protocol() != AiProtocol::AnthropicMessages
+            || self.source.terminal_seen
+            || self.target.finished
+            || self.terminated_by_error
+        {
+            let mut out = self.finish_source();
+            out.extend(self.target.finish(target));
+            return out;
+        }
+
+        let has_output = self.target.has_substantive_responses_output()
+            || !self.source.anthropic_tool_by_block.is_empty();
+        if !has_output {
+            return self.target.write(
+                target,
+                UnifiedStreamEvent::StreamError {
+                    code: "stream_truncated".to_string(),
+                    message: "Upstream Anthropic stream ended before a terminal event".to_string(),
+                },
+            );
+        }
+
+        let open_tools = Some(
+            self.source
+                .anthropic_tool_by_block
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>(),
+        );
+        let mut out = self.finish_source();
+        out.extend(self.target.finish_truncated(target, open_tools));
         out
     }
 
@@ -186,6 +224,12 @@ impl StreamKernel {
         }
         let source = self.source_protocol();
         let events = self.source.parse(source, parsed.event.as_deref(), value);
+        if events
+            .iter()
+            .any(|event| matches!(event, UnifiedStreamEvent::Finish { .. }))
+        {
+            self.source.terminal_seen = true;
+        }
         if events
             .iter()
             .any(|event| matches!(event, UnifiedStreamEvent::StreamError { .. }))
@@ -274,6 +318,10 @@ struct SourceStreamState {
     /// allowed to bring the final cache counters instead of being dropped as a
     /// stale duplicate.
     anthropic_usage_input_corrected: bool,
+    /// True after the source emitted a protocol terminal event (`Finish` or
+    /// Anthropic `message_stop`). EOF without it is a truncation, not a normal
+    /// completion.
+    terminal_seen: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1419,6 +1467,7 @@ impl SourceStreamState {
                 }]
             }
             "message_stop" => {
+                self.terminal_seen = true;
                 let mut out = self.finish_anthropic();
                 if let Some(usage) = self.pending_anthropic_usage.take() {
                     out.push(UnifiedStreamEvent::Finish {
@@ -2167,6 +2216,15 @@ struct TargetStreamState {
     responses_message_output_index: Option<usize>,
     responses_message_done: bool,
     responses_message_text: String,
+    /// Message items already closed. A tool call closes the current message,
+    /// so text after the call must become a new item instead of appending to
+    /// the closed one.
+    responses_completed_messages: Vec<(usize, Value)>,
+    /// Set at EOF when the stream ended without a terminal event. Unclosed
+    /// tools are marked incomplete and their full-input done events are
+    /// suppressed.
+    responses_truncated: bool,
+    responses_truncated_tool_indices: Option<HashSet<usize>>,
     pending_responses_finish_reason: Option<String>,
     pending_responses_encrypted_content: Option<String>,
     /// Service tier the source stream confirmed, staged for the terminal
@@ -2198,6 +2256,9 @@ struct TargetResponseToolState {
     arguments: String,
     reasoning_content: String,
     done: bool,
+    /// The stream ended before this tool block closed; its arguments may be
+    /// partial, so the item is reported as incomplete.
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2258,6 +2319,33 @@ impl TargetStreamState {
                 service_tier: None,
             },
         )
+    }
+
+    fn has_substantive_responses_output(&self) -> bool {
+        self.responses_message_output_index.is_some()
+            || !self.responses_message_text.is_empty()
+            || !self.responses_completed_messages.is_empty()
+            || !self.seen_response_tools.is_empty()
+            || self.responses_reasoning_output_index.is_some()
+            || !self.responses_reasoning_summary.is_empty()
+            || self.pending_responses_encrypted_content.is_some()
+    }
+
+    /// Closes a truncated Responses stream: the response is incomplete and
+    /// tools still open at EOF are marked incomplete. Tools already closed by
+    /// `content_block_stop` keep their completed status.
+    fn finish_truncated(
+        &mut self,
+        target: AiProtocol,
+        truncated_tool_indices: Option<HashSet<usize>>,
+    ) -> Vec<Vec<u8>> {
+        if target != AiProtocol::OpenAiResponses || self.finished {
+            return self.finish(target);
+        }
+        self.responses_truncated = true;
+        self.responses_truncated_tool_indices = truncated_tool_indices;
+        self.pending_responses_finish_reason = Some("length".to_string());
+        self.finish_responses_response(None, None, true)
     }
 
     fn write_stream_error(
@@ -2521,6 +2609,8 @@ impl TargetStreamState {
         if self.responses_message_output_index.is_none() {
             let output_index = self.next_responses_output_index();
             self.responses_message_output_index = Some(output_index);
+            self.responses_message_done = false;
+            self.responses_message_text.clear();
             let item_id = self.responses_message_item_id();
             out.push(sse_event(
                 Some("response.output_item.added"),
@@ -2565,19 +2655,27 @@ impl TargetStreamState {
             return;
         };
         let item_id = self.responses_message_item_id();
+        let text = self.responses_message_text.clone();
         let content_part = json!({
             "type": "output_text",
             "annotations": [],
-            "text": self.responses_message_text
+            "text": text.clone()
+        });
+        let item = json!({
+            "id": item_id.clone(),
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [content_part.clone()]
         });
         out.push(sse_event(
             Some("response.output_text.done"),
             &json!({
                 "type": "response.output_text.done",
-                "item_id": item_id,
+                "item_id": item_id.clone(),
                 "output_index": output_index,
                 "content_index": 0,
-                "text": self.responses_message_text
+                "text": text
             }),
         ));
         out.push(sse_event(
@@ -2595,10 +2693,13 @@ impl TargetStreamState {
             &json!({
                 "type": "response.output_item.done",
                 "output_index": output_index,
-                "item": self.responses_message_output_item()
+                "item": item.clone()
             }),
         ));
-        self.responses_message_done = true;
+        self.responses_completed_messages.push((output_index, item));
+        self.responses_message_output_index = None;
+        self.responses_message_text.clear();
+        self.responses_message_done = false;
     }
 
     fn finish_responses_tool_items(&mut self, out: &mut Vec<Vec<u8>>) {
@@ -2610,10 +2711,16 @@ impl TargetStreamState {
         tools.sort_by_key(|(_, output_index)| *output_index);
 
         for (index, _) in tools {
+            let truncated = self.responses_truncated
+                && self
+                    .responses_truncated_tool_indices
+                    .as_ref()
+                    .is_none_or(|indices| indices.contains(&index));
             let Some(tool) = self.seen_response_tools.get_mut(&index) else {
                 continue;
             };
             tool.done = true;
+            tool.truncated = truncated;
             let tool_id = tool.id.clone();
             let output_index = tool.output_index;
             let tool_type = tool.tool_type.clone();
@@ -2621,10 +2728,11 @@ impl TargetStreamState {
             let tool_arguments = tool.arguments.clone();
             let tool_reasoning_content = tool.reasoning_content.clone();
             let response_item_id = tool.response_item_id.clone();
+            let status = if truncated { "incomplete" } else { "completed" };
             let mut done_item = if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                 direct_custom_tool_done_item(
                     &response_item_id,
-                    "completed",
+                    status,
                     &tool_id,
                     &tool_name,
                     &tool_arguments,
@@ -2632,7 +2740,7 @@ impl TargetStreamState {
             } else {
                 response_tool_done_item_from_chat_name(
                     &response_item_id,
-                    "completed",
+                    status,
                     &tool_id,
                     &tool_name,
                     &tool_arguments,
@@ -2647,26 +2755,29 @@ impl TargetStreamState {
             if is_custom_tool {
                 let tool_input = custom_tool_input_from_chat_arguments(&tool_arguments);
                 // Emit one full-input delta then done (flush semantics; no per-fragment unpack).
-                if !tool_input.is_empty() {
+                // A truncated tool never emits the "complete input" pair.
+                if !truncated {
+                    if !tool_input.is_empty() {
+                        out.push(sse_event(
+                            Some("response.custom_tool_call_input.delta"),
+                            &json!({
+                                "type": "response.custom_tool_call_input.delta",
+                                "item_id": response_item_id.clone(),
+                                "output_index": output_index,
+                                "delta": tool_input
+                            }),
+                        ));
+                    }
                     out.push(sse_event(
-                        Some("response.custom_tool_call_input.delta"),
+                        Some("response.custom_tool_call_input.done"),
                         &json!({
-                            "type": "response.custom_tool_call_input.delta",
+                            "type": "response.custom_tool_call_input.done",
                             "item_id": response_item_id.clone(),
                             "output_index": output_index,
-                            "delta": tool_input
+                            "input": tool_input
                         }),
                     ));
                 }
-                out.push(sse_event(
-                    Some("response.custom_tool_call_input.done"),
-                    &json!({
-                        "type": "response.custom_tool_call_input.done",
-                        "item_id": response_item_id.clone(),
-                        "output_index": output_index,
-                        "input": tool_input
-                    }),
-                ));
                 out.push(sse_event(
                     Some("response.output_item.done"),
                     &json!({
@@ -2676,15 +2787,17 @@ impl TargetStreamState {
                     }),
                 ));
             } else {
-                out.push(sse_event(
-                    Some("response.function_call_arguments.done"),
-                    &json!({
-                        "type": "response.function_call_arguments.done",
-                        "item_id": response_item_id.clone(),
-                        "output_index": output_index,
-                        "arguments": tool_arguments.clone()
-                    }),
-                ));
+                if !truncated {
+                    out.push(sse_event(
+                        Some("response.function_call_arguments.done"),
+                        &json!({
+                            "type": "response.function_call_arguments.done",
+                            "item_id": response_item_id.clone(),
+                            "output_index": output_index,
+                            "arguments": tool_arguments.clone()
+                        }),
+                    ));
+                }
                 out.push(sse_event(
                     Some("response.output_item.done"),
                     &json!({
@@ -2846,7 +2959,9 @@ impl TargetStreamState {
     fn responses_tool_output_item(&self, tool: &TargetResponseToolState) -> Value {
         let mut item = response_tool_done_item_from_chat_name(
             &tool.response_item_id,
-            if tool.done {
+            if tool.truncated {
+                "incomplete"
+            } else if tool.done {
                 "completed"
             } else {
                 "in_progress"
@@ -2889,6 +3004,7 @@ impl TargetStreamState {
                 output_items.push((output_index, item));
             }
         }
+        output_items.extend(self.responses_completed_messages.iter().cloned());
         if let Some(output_index) = self.responses_message_output_index {
             output_items.push((output_index, self.responses_message_output_item()));
         }
@@ -3440,7 +3556,7 @@ impl TargetStreamState {
             }
             UnifiedStreamEvent::ReasoningSignature { signature } => {
                 let Some(encrypted_content) =
-                    decode_signature_for(SignatureProvider::OpenAiResponses, &signature)
+                    responses_encrypted_content_from_signature(&signature)
                 else {
                     return Vec::new();
                 };
@@ -3498,6 +3614,7 @@ impl TargetStreamState {
                             arguments: String::new(),
                             reasoning_content: reasoning_for_tool,
                             done: false,
+                            truncated: false,
                         },
                     );
                     out.push(sse_event(

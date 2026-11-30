@@ -1,9 +1,7 @@
 use crate::coding::proxy_gateway::transformer::llm::{
     Choice, Message, MessageContent, MessageContentPart, Response, ResponseError,
 };
-use crate::coding::proxy_gateway::transformer::shared::signature::{
-    encode_signature, SignatureProvider,
-};
+use crate::coding::proxy_gateway::transformer::shared::signature::signature_from_responses_encrypted_content;
 use serde_json::{json, Value};
 
 use super::shared::*;
@@ -86,9 +84,7 @@ pub fn responses_response_to_llm(body: Value) -> Response {
                         .get("encrypted_content")
                         .and_then(Value::as_str)
                         .filter(|signature| !signature.is_empty())
-                        .map(|signature| {
-                            encode_signature(SignatureProvider::OpenAiResponses, signature)
-                        })
+                        .map(signature_from_responses_encrypted_content)
                     {
                         message.reasoning_signature = Some(signature);
                     }
