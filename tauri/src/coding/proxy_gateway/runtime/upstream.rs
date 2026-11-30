@@ -1355,6 +1355,148 @@ async fn route_agent_models_request(
     response
 }
 
+/// `GET/HEAD /openai/v1/models` answered from the gateway's own provider
+/// declarations when the first candidate is plugin-backed. The request would
+/// otherwise enter the inference/forwarding pipeline and fail with an error or
+/// an empty response, because plugin providers have no upstream catalog route.
+///
+/// Only the first candidate decides whether the route is taken over: a normal
+/// primary keeps the upstream `/v1/models` answer exactly as before. The
+/// catalog itself unions every candidate's declarations, which is also the set
+/// inference routing accepts under `skip_undeclared_models`.
+async fn route_local_openai_models(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    route: &GatewayRoute,
+    options: &GatewayRequestOptions,
+) -> Option<DebugHttpResponse> {
+    if !is_local_openai_models_route(request, route) {
+        return None;
+    }
+    let db = context.db.as_ref()?;
+    let mut candidates = context
+        .load_candidate_providers(db, route.cli_key)
+        .await
+        .ok()?;
+    if let Some(provider_override_id) = options.provider_override_id.as_deref() {
+        candidates
+            .providers
+            .retain(|provider| provider.id == provider_override_id);
+    }
+    // A normal primary keeps the upstream `/v1/models` answer exactly as
+    // before; only a plugin-backed primary needs the local catalog.
+    let primary = candidates.providers.first()?;
+    primary.plugin_provider.as_ref()?;
+    let response = if candidates
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.mode == GatewayProxyMode::Aggregate)
+    {
+        local_openai_models_aggregate_unsupported_response(route, request)
+    } else {
+        openai_models_catalog_response(route, request, &candidates.providers)
+    };
+    // Model list requests stay part of the documented external-arrival count;
+    // in-app connectivity tests using a provider override do not.
+    if options.provider_override_id.is_none() {
+        context.record_request_arrival(route.cli_key);
+    }
+    Some(response)
+}
+
+/// The generic OpenAI-compatible catalog route. `/v1/models/` and
+/// `/v1/models/{id}` deliberately keep the forwarded path.
+fn is_local_openai_models_route(request: &DebugHttpRequest, route: &GatewayRoute) -> bool {
+    matches!(request.method.as_str(), "GET" | "HEAD")
+        && route.cli_key == GatewayCliKey::Codex
+        && route.forwarded_path == "/v1/models"
+        && route.agent_id.is_none()
+}
+
+fn openai_models_catalog_response(
+    route: &GatewayRoute,
+    request: &DebugHttpRequest,
+    providers: &[UpstreamProvider],
+) -> DebugHttpResponse {
+    let mut seen = HashSet::new();
+    let mut data = Vec::new();
+    for provider in providers {
+        for model_id in &provider.meta.declared_models {
+            push_openai_model_entry(&mut data, &mut seen, model_id, &provider.id);
+        }
+    }
+    for provider in providers {
+        let default_model = provider
+            .model_mapping
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model_id| !model_id.is_empty());
+        if let Some(model_id) = default_model {
+            push_openai_model_entry(&mut data, &mut seen, model_id, &provider.id);
+        }
+    }
+    let mut response = json_response(
+        200,
+        "OK",
+        json!({"object": "list", "data": data}),
+        route.route_name,
+        None,
+        "local model catalog from gateway provider declarations",
+    );
+    response.cli_key = Some(route.cli_key);
+    if let [provider] = providers {
+        response.provider_id = Some(provider.id.clone());
+        response.provider_name = Some(provider.name.clone());
+    }
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
+    }
+    response
+}
+
+fn push_openai_model_entry(
+    data: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+    model_id: &str,
+    provider_id: &str,
+) {
+    if seen.insert(model_id.to_string()) {
+        data.push(json!({
+            "id": model_id,
+            "object": "model",
+            "created": 0,
+            "owned_by": provider_id,
+            "name": model_id,
+        }));
+    }
+}
+
+fn local_openai_models_aggregate_unsupported_response(
+    route: &GatewayRoute,
+    request: &DebugHttpRequest,
+) -> DebugHttpResponse {
+    let mut response = json_response(
+        501,
+        "Not Implemented",
+        json!({
+            "error": "models_catalog_unsupported_for_aggregate_mode",
+            "message": "The gateway does not serve a local model catalog for plugin providers while aggregate routing is enabled; use the model slugs generated for this CLI.",
+        }),
+        route.route_name,
+        None,
+        "plugin model catalog is unavailable while aggregate routing is enabled",
+    );
+    response.cli_key = Some(route.cli_key);
+    response.error_category = Some("models_catalog_unsupported".to_string());
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
+    }
+    response
+}
+
 pub(super) async fn route_request_with_options(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
@@ -1443,6 +1585,10 @@ pub(super) async fn route_request_with_options(
             "gateway hello probe answered locally",
         );
         response.cli_key = Some(route.cli_key);
+        return response;
+    }
+
+    if let Some(response) = route_local_openai_models(request, context, &route, options).await {
         return response;
     }
 
@@ -28151,6 +28297,193 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .as_ref()
             .expect("early return must carry the privacy mapping");
         assert!(!privacy.detail().failed);
+    }
+
+    fn request_with_method(method: &str, path: &str) -> DebugHttpRequest {
+        DebugHttpRequest {
+            id: 1,
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn codex_model_provider(
+        id: &str,
+        declared_models: &[&str],
+        default_model: Option<&str>,
+    ) -> UpstreamProvider {
+        let mut provider = provider_for_cli(GatewayCliKey::Codex);
+        provider.id = id.to_string();
+        provider.name = format!("Provider {id}");
+        provider.meta.declared_models = declared_models
+            .iter()
+            .map(|model| model.to_string())
+            .collect();
+        provider.model_mapping.default_model = default_model.map(str::to_string);
+        provider
+    }
+
+    #[test]
+    fn local_openai_models_catalog_unions_declarations_in_candidate_order() {
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/models");
+        let request = request_with_method("GET", "/openai/v1/models");
+        let providers = [
+            codex_model_provider("p1", &["a", "b"], Some("d")),
+            codex_model_provider("p2", &["b", "c"], None),
+        ];
+        let response = openai_models_catalog_response(&route, &request, &providers);
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let data = body["data"].as_array().unwrap();
+        let ids: Vec<&str> = data
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        let owners: Vec<&str> = data
+            .iter()
+            .map(|model| model["owned_by"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert_eq!(owners, ["p1", "p1", "p2", "p1"]);
+        assert_eq!(
+            response.provider_id, None,
+            "multi-candidate catalogs do not name a single provider"
+        );
+    }
+
+    #[test]
+    fn local_openai_models_catalog_head_has_no_body() {
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/models");
+        let request = request_with_method("HEAD", "/openai/v1/models");
+        let providers = [codex_model_provider("p1", &["a"], None)];
+        let response = openai_models_catalog_response(&route, &request, &providers);
+        assert_eq!(response.status_code, 200);
+        assert!(response.body.is_empty());
+        assert_eq!(response.response_body_bytes, 0);
+        assert_eq!(response.cli_key, Some(GatewayCliKey::Codex));
+        assert_eq!(response.provider_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn local_openai_models_aggregate_mode_is_an_explicit_error() {
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/models");
+        let request = request_with_method("HEAD", "/openai/v1/models");
+        let response = local_openai_models_aggregate_unsupported_response(&route, &request);
+        assert_eq!(response.status_code, 501);
+        assert!(response.body.is_empty());
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("models_catalog_unsupported")
+        );
+        assert_eq!(response.cli_key, Some(GatewayCliKey::Codex));
+    }
+
+    #[test]
+    fn local_openai_models_route_matches_only_codex_models() {
+        let models_route = gateway_route(GatewayCliKey::Codex, "/v1/models");
+        assert!(is_local_openai_models_route(
+            &request_with_method("GET", "/openai/v1/models"),
+            &models_route,
+        ));
+        assert!(is_local_openai_models_route(
+            &request_with_method("HEAD", "/openai/v1/models"),
+            &models_route,
+        ));
+        assert!(!is_local_openai_models_route(
+            &request_with_method("POST", "/openai/v1/models"),
+            &models_route,
+        ));
+        assert!(!is_local_openai_models_route(
+            &request_with_method("GET", "/anthropic/v1/models"),
+            &gateway_route(GatewayCliKey::Claude, "/v1/models"),
+        ));
+        assert!(!is_local_openai_models_route(
+            &request_with_method("GET", "/openai/v1/models/gpt-5"),
+            &gateway_route(GatewayCliKey::Codex, "/v1/models/gpt-5"),
+        ));
+        let mut agent_route = gateway_route(GatewayCliKey::Codex, "/v1/models");
+        agent_route.agent_id = Some("demo".to_string());
+        assert!(!is_local_openai_models_route(
+            &request_with_method("GET", "/agent/demo/v1/models"),
+            &agent_route,
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_openai_models_requires_a_plugin_primary_candidate() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_local_models_test_provider(&db, "normal", 0, None);
+        insert_local_models_test_provider(
+            &db,
+            "plugin",
+            1,
+            Some(PluginProviderRef {
+                plugin_spec: "demo-plugin".to_string(),
+                provider_id: "plugin".to_string(),
+                account_key: None,
+                account_strategy: PluginAccountStrategy::AutoRotate,
+            }),
+        );
+        let context =
+            GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db.clone()), None);
+        let candidates = context
+            .load_candidate_providers(&db, GatewayCliKey::Codex)
+            .await
+            .expect("candidates load");
+        assert_eq!(candidates.providers.len(), 2);
+        assert!(candidates.providers[0].plugin_provider.is_none());
+        assert!(candidates.providers[1].plugin_provider.is_some());
+
+        let response = route_local_openai_models(
+            &request_with_method("GET", "/openai/v1/models"),
+            &context,
+            &gateway_route(GatewayCliKey::Codex, "/v1/models"),
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert!(
+            response.is_none(),
+            "a normal primary must keep the forwarded /v1/models behavior"
+        );
+    }
+
+    fn insert_local_models_test_provider(
+        db: &SqliteDbState,
+        id: &str,
+        sort_index: i64,
+        plugin_provider: Option<PluginProviderRef>,
+    ) {
+        use crate::db::helpers::db_create;
+        use crate::db::schema::{Cli, DbTable};
+
+        let mut meta = json!({"apiFormat": "openai_chat"});
+        if let Some(plugin_provider) = plugin_provider {
+            meta["pluginProvider"] = serde_json::to_value(plugin_provider).unwrap();
+        }
+        db.with_conn(|conn| {
+            db_create(
+                conn,
+                DbTable::CliProvider(Cli::Codex),
+                &json!({
+                    "name": id,
+                    "category": "custom",
+                    "settings_config": json!({
+                        "auth": {"OPENAI_API_KEY": "key"},
+                        "config": "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"https://api.example.com/v1\"\nwire_api = \"chat\"\n",
+                        "modelCatalog": {"models": [{"model": "normal-model"}]},
+                    })
+                    .to_string(),
+                    "extra_settings_config": "{}",
+                    "is_applied": false,
+                    "is_disabled": false,
+                    "sort_index": sort_index,
+                    "meta": meta,
+                }),
+            )
+        })
+        .expect("insert codex provider");
     }
 }
 

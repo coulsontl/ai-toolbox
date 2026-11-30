@@ -4172,6 +4172,93 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     }
 
     #[test]
+    fn local_openai_models_serves_the_plugin_catalog() {
+        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let settings_config = json!({
+            "auth": {"OPENAI_API_KEY": "plugin-managed"},
+            "config": "model = \"alpha-model\"\nmodel_provider = \"custom\"\n\n[model_providers.custom]\nname = \"AI Toolbox Plugin\"\nbase_url = \"https://plugin.local\"\nwire_api = \"chat\"\n",
+            "modelCatalog": {
+                "models": [
+                    {"model": "alpha-model", "displayName": "Alpha"},
+                    {"model": "beta-model", "displayName": "Beta"},
+                ],
+            },
+        })
+        .to_string();
+        let provider_id = db
+            .with_conn(|conn| {
+                db_create(
+                    conn,
+                    DbTable::CliProvider(Cli::Codex),
+                    &json!({
+                        "name": "Plugin Codex",
+                        "category": "custom",
+                        "settings_config": settings_config,
+                        "extra_settings_config": "{}",
+                        "is_applied": false,
+                        "is_disabled": false,
+                        "sort_index": 0,
+                        "meta": {
+                            // The plugin upstream speaks Anthropic Messages; the
+                            // catalogue must still be OpenAI-shaped because the
+                            // client entered through /openai.
+                            "apiFormat": "anthropic_messages",
+                            "pluginProvider": {
+                                "pluginSpec": "demo-plugin",
+                                "providerId": "demo",
+                                "accountStrategy": "auto_rotate",
+                            },
+                        },
+                    }),
+                )
+            })
+            .expect("insert plugin provider")
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("provider id")
+            .to_string();
+        let context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings {
+                request_log_enabled: false,
+                metrics_enabled: false,
+                ..Default::default()
+            },
+            Some(db),
+            None,
+        );
+
+        let get_response = tauri::async_runtime::block_on(route_request(
+            &debug_request("GET", "/openai/v1/models", b""),
+            &context,
+        ));
+        assert_eq!(get_response.status_code, 200);
+        let body: Value = serde_json::from_slice(&get_response.body).unwrap();
+        let data = body["data"].as_array().unwrap();
+        let ids: Vec<&str> = data
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["alpha-model", "beta-model"]);
+        assert_eq!(data[0]["owned_by"].as_str(), Some(provider_id.as_str()));
+        assert_eq!(get_response.cli_key, Some(GatewayCliKey::Codex));
+        assert_eq!(
+            get_response.provider_id.as_deref(),
+            Some(provider_id.as_str())
+        );
+        // Model list requests stay part of the documented arrival count.
+        assert_eq!(context.requests_per_minute(), 1);
+
+        let head_response = tauri::async_runtime::block_on(route_request(
+            &debug_request("HEAD", "/openai/v1/models", b""),
+            &context,
+        ));
+        assert_eq!(head_response.status_code, 200);
+        assert!(head_response.body.is_empty());
+        assert_eq!(head_response.response_body_bytes, 0);
+        assert_eq!(context.requests_per_minute(), 2);
+    }
+
+    #[test]
     fn plugin_route_probe_is_answered_locally() {
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, None);
         for path in ["/plugin/demo", "/plugin/demo/v1", "/plugin/demo/v1beta"] {
