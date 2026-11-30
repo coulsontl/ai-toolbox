@@ -169,6 +169,34 @@ jobs:
           # build wins.
           git push origin "refs/tags/beta-${BETA_VERSION}" --force
 
+      # GitHub renames a draft release to `untagged-<uuid>` when the rolling
+      # `beta` tag is force-moved out from under it. The rename leaves the
+      # release orphaned: `gh release download/upload/edit beta` then misses it
+      # and the round dies in `assemble-latest-json`. Re-bind the release to
+      # the tag by id (a rename never changes the id), and retry briefly since
+      # the rename can land just after the tag push.
+      #
+      # Beta-only by construction: on a `v*` tag push the whole rolling-release
+      # branch is skipped, so stable publishing never reaches this step.
+      - name: Re-bind the beta release to the rolling tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.ensure_beta_release.outputs.id }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+              -f tag_name=beta >/dev/null
+            if gh release view beta --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $RELEASE_ID is bound to the beta tag"
+              exit 0
+            fi
+            echo "::warning::Release is still not bound to beta (attempt $attempt)"
+            sleep 5
+          done
+          echo "::error::Could not re-bind release $RELEASE_ID to the beta tag"
+          exit 1
 
       - name: Create Release
         if: github.event_name == 'push'
