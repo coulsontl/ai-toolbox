@@ -157,7 +157,7 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 6. target OpenAI Chat 时执行 Codex Chat reasoning 配置。
 7. target OpenAI Chat 时执行通用第三方 Chat 兼容清理。
 8. 有 conversion route 且非 Gemini source 时，无 tools 清理 `tool_choice/parallel_tool_calls` 或 Anthropic `tool_choice`；Anthropic target 且 tool_choice 强制 tool_use 时移除顶层 `thinking`。
-9. provider body compat after generic。
+9. provider body compat after generic；target OpenAI Chat 时接着执行 `gemini_chat_schema::apply_chat_tool_schema_compat()`（Gemini 模型 enum 适配与 `encrypted` 关键字清理，详见 §2.2）。
 10. target OpenAI Chat 时执行 reasoning field policy，再执行 DeepSeek final reasoning gate。
 11. 执行预测式图片/多模态兼容策略。
 12. Ollama target 最后投影到 Ollama `/api/chat` wire format。
@@ -177,13 +177,17 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 - 删除不支持 tool call 及对应 tool result。
 - 删除空 assistant message。
 
+- 工具 schema 适配（cc-switch `1963028e`）：在 provider body compat after generic 之后执行 `runtime/compat/gemini_chat_schema.rs::apply_chat_tool_schema_compat()`。解析后的上游模型为 Gemini（允许 relay 前缀、大小写不敏感）时，删除 schema 节点上的非字符串 `enum`：`type:"string"` 节点保留字符串成员；非字符串节点删除 `enum`，并把 `Allowed values: ...` 追加到 `description`。所有 Chat 目标的工具 schema 都删除 Codex multi-agent v2 的非标准 `encrypted` 关键字。递归只进入 schema 关键字，不进入 `default` / `examples` / `const`，也不改参数名；除 `encrypted` 清理外，其它模型与不含 `encrypted` 的 schema 保持字节不变（含 `encrypted` 的 schema 升级后首次请求会有一次性前缀变化）。这是 schema-shape 变换，不是供应商身份推断：不改变路由、认证、header 或协议方言，providerType 门控规则继续适用。回归：`gemini_chat_schema` 模块用例与 `chat_tool_schema_compat_reaches_the_outbound_adapter_for_gemini`。
+
 这些是 runtime provider compat，不属于 transformer roundtrip 语义。
 
 跨协议 `tool_choice` 的通用保真规则属于 transformer，不在本层：OpenAI `allowed_tools`（Chat 嵌套 `allowed_tools.mode/tools`、Responses 顶层 `mode`/`tools`）按 `ToolChoice::AllowedTools` 保留 mode 与工具子集，Chat/Responses writer 各写回本协议形态，非 function selector（如 MCP `server_label`）原样转发；Anthropic/Gemini target 没有白名单形态，只保留 mode（AxonHub `d5237439`，细节与回归见 `docs/gateway-protocol-conversion.md` §19.4）。本层的 `remove_tool_controls_without_tools`（无 tools 时清空 `tool_choice`）与 §5.5 的 Z.ai `force_tool_choice_auto` 仍按各自既有触发条件优先，不被该保真规则改写。
 
-Responses source 转 Chat 时有两条有意区分的 transformer 输入形态：custom-only 请求保留 `responses_custom_tool` Chat 兼容扩展，到本层再按第三方 Chat wire 能力过滤；请求包含 `tool_search`、namespace 或历史 `tool_search_output` 时，transformer 使用 request-scoped Codex context，提前把这些扩展和同请求 custom tool 投影成普通 Chat function，本层不会再把它们当成 `response_custom_tool` 删除。两条路径都必须保留现有回归，不能无条件构造完整 Codex context 把 custom-only roundtrip 静默降级成普通 function。
+Responses source 转 Chat 时有两条有意区分的 transformer 输入形态：custom-only 请求保留 `responses_custom_tool` Chat 兼容扩展，到本层再按第三方 Chat wire 能力过滤；请求包含 `tool_search`、namespace、历史 `tool_search_output` 或 `additional_tools` carrier 时，transformer 使用 request-scoped Codex context，提前把这些扩展和同请求 custom tool 投影成普通 Chat function，本层不会再把它们当成 `response_custom_tool` 删除。两条路径都必须保留现有回归，不能无条件构造完整 Codex context 把 custom-only roundtrip 静默降级成普通 function。
 
-Responses source 转 Anthropic Messages / Gemini Native 时，namespace child 声明使用与 Chat 相同的 `flatten_namespace_tool_name()` 投影为普通 function，并用 namespace-only `ConversionContext` 保持同一次请求/响应的身份映射。历史 `function_call` 与具名 `tool_choice` 必须同步改写 flat name，namespace 类型 choice 降为 `auto`；Anthropic/Gemini 的 JSON 和 SSE 工具调用转回 Responses 时恢复原 `namespace` 与子工具名。最终 flat name 与顶层 function/custom 或其它 namespace child 重名时在本地 fail closed，不向上游发送重复工具声明。该行为是所有 Responses→Anthropic/Gemini 转换的通用 wire 兼容，不受 providerType 开关控制。
+Responses source 转 Anthropic Messages 时只要 `tools` 非空就使用完整 Codex context（function-only 也走同一路径，长名称同样消歧）；`tools` 为空时，input 携带 `tool_search_call` / `tool_search_output` / `additional_tools` 也启用。function、namespace 内 function/custom、顶层 custom、`tool_search` 和 carrier 加载的工具统一注册，投影为普通 Anthropic function tools（`tool_search` 用 `{query,limit?}` 包装，custom 用 `{input:string}` 包装，原始定义写入 description），历史 call/output 和具名 `tool_choice` 同步改写 flat name。JSON/SSE 返回转回 Responses 时恢复原生 `tool_search_call`（`execution:"client"`、对象 arguments）、`custom_tool_call`（原始 input、可选 namespace）或带 namespace 的 `function_call`。声明、历史 call/output 和 carrier 内的 `tool_search` 都必须带 client execution；显式 server/未知 `execution` 或缺失 `call_id` 本地报错，缺失 execution 按已核对的 Codex 客户端行为视为 client；hosted tool 继续按既有边界过滤并记录 `native_tool_filtered`；`native_tool_filtered` 的声明扫描同时覆盖顶层 `tools` 与 `input[]` 的 `additional_tools` / `tool_search_output` carrier，避免 Responses Lite 的 carrier hosted tool 被静默丢弃。
+
+Responses source 转 Gemini Native 时仍只为 namespace function 生成 namespace-only context。namespace child 声明使用与 Chat 相同的 `flatten_namespace_tool_name()` 投影为普通 function；历史 `function_call` 与具名 `tool_choice` 同步改写 flat name，namespace 类型 choice 降为 `auto`；JSON/SSE 工具调用转回 Responses 时恢复原 `namespace` 与子工具名。最终 flat name 与顶层 function/custom 或其它 namespace child 重名时在本地 fail closed，不向上游发送重复工具声明。该行为是所有 Responses→Anthropic/Gemini 转换的通用 wire 兼容，不受 providerType 开关控制。
 
 Responses source 的并行工具批次在 transformer 入站统一归并（issue #352，架构文档 §8.4），不依赖 `providerType`：连续 function/custom 调用与调用前、中、后的 assistant commentary/reasoning 输出同一条 assistant，随后逐条输出所有结果。非 assistant 消息、工具结果、raw item 与 compaction 边界不跨越；原始 call ID、参数和结果正文保留，不补造缺失结果。namespace/tool search 的 context 路径和 custom-only 的原有扩展路径共用该规则，custom-only 最终 wire 过滤仍沿用上面的既有边界。
 
@@ -404,8 +408,15 @@ Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的�
 7. protocol SSE conversion。
 8. Codex Responses SSE record（按客户端 session/thread 头隔离作用域）。
 9. request-scoped reverse pipeline middleware。
+10. 客户端写入前：Claude / Claude Desktop 的成功 Anthropic Messages SSE `model` 回写（`runtime/compat/anthropic_response_model.rs`；不比较网关转发的上游模型，仅当响应体中的 `model` 与请求模型不同时才改写字节；保留 event/id/retry/comment 与换行风格，不含 `"model"` 的事件原字节透传；非 identity `Content-Encoding` 的流跳过该包装器）。
 
 provider raw stream filter 必须发生在 protocol SSE conversion 之前。
+
+StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、Anthropic model 回写包装器、pipeline 反向包装器 `wrap_pipeline_outbound_sse_stream`）的未完成事件缓冲受 `transformer/sse.rs::MAX_SSE_EVENT_BYTES`（64 MiB）约束：StreamKernel 以目标协议错误事件终止；四个 wrapper 在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后并以各自 `Err(String)` 形态终止，避免 writer 在首个错误处丢弃已排队的完整事件。provider 专用的 Bailian/xAI Chat raw filter 使用各自的既有缓冲，不在该上限内。完整但超限的单事件仍走既有解析路径。
+
+非 identity `Content-Encoding` 的流式响应（上游忽略 `Accept-Encoding: identity`，或自定义头覆盖了它）不做解压：同协议直通时跳过上述全部文本 SSE 包装器与记录器、跳过首块语义探测，原字节连同 `Content-Encoding` 透传；writer 不向压缩流追加明文错误事件，干净 EOF 记为 Completed（TTFT 回退首 chunk、usage 留空）。需要跨协议转换或 Ollama NDJSON→Chat SSE 时无法安全解析压缩字节，网关删除 `Content-Encoding`/`ETag`/`Content-MD5`，并在首块送达客户端前以 502 `upstream_stream_first_chunk_failed` fail-closed（流式客户端同样收到 HTTP 错误而不是损坏的流）。非流式路径与 SSE 聚合路径（非流客户端、compaction、aux）先解压并删除实体头再解析/转换，不支持的编码 fail-closed；不把压缩字节送进任何文本转换器或聚合器。
+
+`write_streaming_body` 的 `first_token_ms` 是语义首输出时间：只有首个真正携带模型输出的 SSE 事件才计时（`runtime/first_output.rs::FirstOutputProbe`），Anthropic 的 `message_start` / `ping` / 空 `content_block_start`、Responses 的 `response.created` 与非工具 `output_item.added`、usage-only chunk 等生命周期帧不计入；Chat 的 role-only delta 计入；非 SSE 流仍按首 chunk；退化扁平 SSE 回退首 chunk。Codex Responses WebSocket 的投递帧复用同一值判定（`value_starts_output`），不再以 `response.created` 首帧计时。前端对 `success === false` 的请求不展示 TPS。
 
 Codex history 与 Gemini shadow 的旁路 SSE 记录器也遵循同一 SSE 分帧不变量：当缓冲区同时出现 `\n\n` 和 `\r\n\r\n` 时，必须消费物理位置更早的 delimiter，不能因固定换行优先级把多个 provider event 合并。回归测试为两个 side store 模块中的 `takes_physically_earliest_sse_delimiter`。
 
@@ -421,6 +432,8 @@ Codex history 与 Gemini shadow 的旁路 SSE 记录器也遵循同一 SSE 分�
 6. 用最终 body 和原始 upstream body 共同做 failure/empty response 分类。
 
 Responses 非流 response output 中的多个 `reasoning` item 由 transformer 按出现顺序合并 summary 文本，最后一个有效 `encrypted_content` 作为 provider-local signature；runtime 只负责后续 provider wire 兼容，不覆盖该公共 IR 语义。回归测试：`responses_response_accumulates_multiple_reasoning_items`。
+
+客户端写入阶段（`runtime/http_io.rs::write_response`）对 Claude / Claude Desktop 的成功 Anthropic Messages 响应做 `model` 回写：不比较网关转发的上游模型，只要客户端可见 JSON 的顶层 `model` / `message.model` 与请求模型不同就改成请求模型（中继可能在无映射时归一化模型名）；改写后更新 `response_body_bytes` 并删除失效的 `Content-Length` / `ETag` / `Content-MD5`，由 writer 重新计算长度。上游请求、usage 与定价仍使用真实上游模型。SSE 同一行为见 §3.2。
 
 ### 3.4 rectifier 默认行为
 
@@ -942,6 +955,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 响应侧：
 
 - 没有平台专用 response wrapper；走 Anthropic response/SSE conversion 和通用 failure classification。
+- Claude / Claude Desktop 客户的成功 Anthropic Messages 响应在写回客户端前回写 `model`（cc-switch `50473613`，issue #10108）：不比较网关转发的上游模型，只要客户端可见 JSON/SSE 的顶层 `model` 与 `message.model` 与请求模型不同就改成请求模型；上游请求、usage 与定价仍用真实模型。非流改写后更新 `response_body_bytes` 并由 writer 重算 `Content-Length`，删除 `ETag` / `Content-MD5`；SSE 保留 framing，压缩流跳过。实现：`runtime/compat/anthropic_response_model.rs`。
 
 测试：
 
