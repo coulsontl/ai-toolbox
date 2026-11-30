@@ -2087,9 +2087,12 @@ fn migrate_v39(conn: &Connection) -> Result<(), String> {
     let serialized = serde_json::to_string(&tabs)
         .map_err(|error| format!("Failed to serialize visible tabs for v39: {error}"))?;
 
+    // `jsonb_set` (not `json_set`) is required here: the `settings.data`
+    // column's CHECK constraint (`json_valid(data, 4)`) only accepts JSONB,
+    // and `json_set` returns TEXT even when its input is JSONB.
     conn.execute(
         "UPDATE settings
-         SET data = json_set(data, '$.visible_tabs', jsonb(?1)), updated_at = ?2
+         SET data = jsonb_set(data, '$.visible_tabs', jsonb(?1)), updated_at = ?2
          WHERE id = 'app'",
         params![serialized, chrono::Utc::now().to_rfc3339()],
     )
@@ -2214,10 +2217,13 @@ mod tests {
     }
 
     fn settings_with_visible_tabs(conn: &Connection, tabs: serde_json::Value) {
+        // Mirror the production `settings` shape, including its JSONB-only
+        // CHECK: a migration that writes TEXT back would fail the real table
+        // while passing a constraint-less test fixture.
         conn.execute_batch(
             "CREATE TABLE settings (
                 id TEXT PRIMARY KEY,
-                data BLOB NOT NULL,
+                data BLOB NOT NULL CHECK (json_valid(data, 4)),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );",
@@ -2302,7 +2308,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE settings (
                 id TEXT PRIMARY KEY,
-                data BLOB NOT NULL,
+                data BLOB NOT NULL CHECK (json_valid(data, 4)),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );",
@@ -2333,7 +2339,7 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE settings (
                     id TEXT PRIMARY KEY,
-                    data BLOB NOT NULL,
+                    data BLOB NOT NULL CHECK (json_valid(data, 4)),
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );",
