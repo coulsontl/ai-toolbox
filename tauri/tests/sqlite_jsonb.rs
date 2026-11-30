@@ -3039,3 +3039,71 @@ fn v38_migration_adds_plugin_entity_to_a_real_v37_database() {
         .unwrap();
     assert_eq!(installed_rows, 1, "the v38 row must survive a reopen");
 }
+
+/// New JSONB tables must declare the JSONB-only CHECK, otherwise a migration
+/// can write TEXT back without the real table rejecting it (issue #478).
+/// `plugin_entity` predates the guard and is the single deliberate exception;
+/// adding another one should be a conscious change to this list.
+#[test]
+fn every_jsonb_table_keeps_the_jsonb_check_constraint() {
+    let conn = test_conn();
+    let mut missing: Vec<&str> = Vec::new();
+    for table in ai_toolbox_lib::db::schema::all_table_names() {
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| panic!("missing table {table}: {error}"));
+        if !ddl.contains("json_valid(data, 4)") {
+            missing.push(table);
+        }
+    }
+    assert_eq!(
+        missing,
+        vec!["plugin_entity"],
+        "JSONB tables without CHECK (json_valid(data, 4)): {missing:?}"
+    );
+}
+
+/// Guard every future migration (v40, v50, …) against the v39 failure mode:
+/// SQLite's `json_set` / `json_insert` / `json_remove` / `json_replace` return
+/// TEXT even when their input is JSONB, while JSONB columns carry
+/// `CHECK (json_valid(data, 4))`. A migration that writes such a result back
+/// fails at startup instead of at test time (issue #478). Scan the production
+/// part of `migrations.rs` so the rule does not depend on any one migration's
+/// fixture; use the `jsonb_*` variants instead.
+#[test]
+fn migrations_avoid_text_returning_json_mutators() {
+    const FORBIDDEN: [&str; 4] = ["json_set(", "json_insert(", "json_remove(", "json_replace("];
+
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/db/migrations.rs"
+    ))
+    .expect("read migrations.rs");
+    let production = source
+        .split("#[cfg(test)]")
+        .next()
+        .expect("migrations.rs has a production section");
+
+    let mut offenders: Vec<String> = Vec::new();
+    for (index, line) in production.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') {
+            continue;
+        }
+        if FORBIDDEN.iter().any(|function| line.contains(function)) {
+            offenders.push(format!("migrations.rs:{}: {}", index + 1, trimmed));
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "migrations must not use TEXT-returning JSON mutators; use jsonb_set / \
+         jsonb_insert / jsonb_remove / jsonb_replace instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
