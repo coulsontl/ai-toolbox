@@ -18,9 +18,9 @@ use super::constants::{
     DIRECT_BASE_URL_ENV_KEY, MANAGED_ENTERPRISE_CONFIG_KEYS, ONE_M_CONTEXT_MARKER, PROFILE_ID,
     PROFILE_NAME,
 };
-// `CONFIG_FILE` / `CONFIG_LIBRARY_DIR` are only read inside `paths_from_dirs`,
-// which is macOS/Windows/test-gated; gate the imports to match so non-target
-// lib builds don't warn about unused imports.
+// `CONFIG_FILE` / `CONFIG_LIBRARY_DIR` are only read inside `paths_from_dirs`
+// and `retarget_threep`, which are macOS/Windows/test-gated; gate the imports
+// to match so non-target lib builds don't warn about unused imports.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use super::constants::{CONFIG_FILE, CONFIG_LIBRARY_DIR};
 use super::types::{ClaudeDesktopMode, ClaudeDesktopPathInfo};
@@ -465,6 +465,11 @@ fn write_targets_from_roots(
     targets
 }
 
+/// Retarget the 3P-only paths at another 3P root. Its only caller is
+/// Windows/test-gated, and the constants it uses are imported under the
+/// macOS/Windows/test gate; on Linux lib builds both the caller and this
+/// helper must disappear or `CONFIG_FILE` / `CONFIG_LIBRARY_DIR` are unresolved.
+#[cfg(any(target_os = "windows", test))]
 fn retarget_threep(paths: &ClaudeDesktopPaths, threep_dir: &Path) -> ClaudeDesktopPaths {
     let config_library_path = threep_dir.join(CONFIG_LIBRARY_DIR);
     ClaudeDesktopPaths {
