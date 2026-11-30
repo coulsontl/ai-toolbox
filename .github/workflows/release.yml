@@ -312,6 +312,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: node scripts/set-tauri-version.mjs "${{ needs.create-release.outputs.version }}"
 
+      - name: Verify injected beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/check-versions.mjs "${{ needs.create-release.outputs.version }}"
+
       - name: Update models.dev.json from models.dev
         run: node scripts/update-models.mjs
         continue-on-error: true
