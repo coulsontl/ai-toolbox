@@ -64,6 +64,9 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
   onRetry,
 }) => {
   const { t } = useTranslation();
+  // The list card folds its account rows; the card view's detail sidebar keeps
+  // them open (the shared section's `withHeading=false` branch).
+  const [accountsCollapsed, setAccountsCollapsed] = React.useState(false);
 
   const accountRows = React.useMemo(
     () => buildAntigravityAccountRows(accounts, t),
@@ -124,6 +127,12 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
       variant="standalone"
       {...(withHeading ? { headingTitle: t('agentCli.officialAccountsTitle') } : {})}
       listTitle={t('common.officialAccount.listTitle')}
+      {...(withHeading
+        ? {
+            collapsed: accountsCollapsed,
+            onToggleCollapsed: () => setAccountsCollapsed((current) => !current),
+          }
+        : {})}
       hint={t('agentCli.officialManagedHint')}
       applyHint={t('agentCli.officialApplyHint')}
       emptyText={t('antigravity.officialAccounts.empty')}

@@ -452,6 +452,8 @@ pub fn default_sidebar_hidden_by_page() -> HashMap<String, bool> {
         ("dsh".to_string(), false),
         ("workbuddy".to_string(), false),
         ("codebuddy".to_string(), false),
+        // Shared by every plugin CLI agent (`/coding/agent/:agentId`).
+        ("agent_cli".to_string(), false),
     ])
 }
 

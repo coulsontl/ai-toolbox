@@ -6,7 +6,6 @@ import {
   Card,
   Space,
   Spin,
-  Switch,
   Tag,
   Typography,
 } from 'antd';
@@ -21,6 +20,7 @@ import {
   PlusOutlined,
   SyncOutlined,
   ThunderboltOutlined,
+  WarningOutlined,
 } from '@ant-design/icons';
 import {
   DndContext,
@@ -48,7 +48,6 @@ import {
   createAgentProvider,
   deleteAgentProvider,
   diagnoseAgent,
-  fetchAgentProviderModels,
   getAgentOfficialAccountsStatus,
   getAgentTakeoverStatus,
   listAgentProviders,
@@ -57,7 +56,6 @@ import {
   reorderAgentProviders,
   restoreAgentDirect,
   setAgentProviderDisabled,
-  setPluginAgentEnabled,
   setPluginAgentOfficialAccountIndex,
   testAgentProviderConnectivity,
   updateAgentProvider,
@@ -89,9 +87,15 @@ import AgentOfficialAccountCard from '@/features/coding/agent_cli/components/Age
 import AgentOfficialAccountDetailsModal from '@/features/coding/agent_cli/components/AgentOfficialAccountDetailsModal';
 import AgentProviderFormModal from '@/features/coding/agent_cli/components/AgentProviderFormModal';
 import type { AgentProviderFormValues } from '@/features/coding/agent_cli/components/AgentProviderFormModal';
+import FetchModelsModal from '@/components/common/FetchModelsModal';
+import type { FetchModelsApplyResult } from '@/components/common/FetchModelsModal/types';
 import ModelFormModal from '@/components/common/ModelFormModal';
 import type { ModelFormCapability, ModelFormValues } from '@/components/common/ModelFormModal';
+import ProviderConnectivityTestModal, {
+  type ProviderConnectivityInfo,
+} from '@/features/coding/shared/providerConnectivity/ProviderConnectivityTestModal';
 import SectionSidebarLayout from '@/components/layout/SectionSidebarLayout/SectionSidebarLayout';
+import SidebarSettingsModal from '@/components/common/SidebarSettingsModal';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
 import ProviderListSection from '@/features/coding/shared/ProviderListSection';
 import {
@@ -113,7 +117,6 @@ import {
 import {
   ClaudeStyleCard,
   CodexStyleCard,
-  InlineConnectivityButton,
   OpenCodeStyleCard,
   type ProviderCardActions,
   type ProviderCardMetaEntry,
@@ -137,10 +140,14 @@ import {
 } from '@/features/coding/shared/sessionManager';
 import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
 import { createAgentPromptApi } from '@/services/agentPromptApi';
+import { useSettingsStore } from '@/stores/settingsStore';
 import {
+  agentConnectivityNpmType,
   agentModelNpmType,
   agentModelToFormValues,
+  buildAgentProviderConnectivityInfo,
   formValuesToAgentModel,
+  mergeFetchedAgentModels,
 } from '../utils/agentModelForm';
 import { parseModelIds } from '../utils/agentProviderForm';
 import { resolveAgentId } from '../utils/agentRoute';
@@ -242,6 +249,11 @@ const PluginCliPage: React.FC = () => {
   /** Provider cards above the official-account card; UI state, not the agent's. */
   const [officialAccountIndex, setOfficialAccountIndex] = React.useState(0);
   const [commonConfigOpen, setCommonConfigOpen] = React.useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = React.useState(false);
+  const { sidebarHiddenByPage, setSidebarHidden } = useSettingsStore();
+  // One generic page serves every plugin agent, so they share the same
+  // sidebar-visibility preference (key `agent_cli`).
+  const sidebarHidden = sidebarHiddenByPage.agent_cli;
   const [previewOpen, setPreviewOpen] = React.useState(false);
   const [previewFiles, setPreviewFiles] = React.useState<AgentConfigPreview[]>([]);
   const [previewBusy, setPreviewBusy] = React.useState(false);
@@ -249,9 +261,12 @@ const PluginCliPage: React.FC = () => {
   const [loadError, setLoadError] = React.useState('');
   const [busyProviderId, setBusyProviderId] = React.useState<string | null>(null);
   const [restoreBusy, setRestoreBusy] = React.useState(false);
-  const [toggleBusy, setToggleBusy] = React.useState(false);
   const [providerModal, setProviderModal] = React.useState<ProviderModalState | null>(null);
   const [modelModal, setModelModal] = React.useState<AgentModelModalState | null>(null);
+  // Model fetch and connectivity open the shared dialogs, so the page only
+  // remembers which provider owns the open dialog; the dialog owns the rest.
+  const [fetchModelsProviderId, setFetchModelsProviderId] = React.useState<string | null>(null);
+  const [connectivityProviderId, setConnectivityProviderId] = React.useState<string | null>(null);
   // Batch delete is scoped to one provider at a time; selections live per
   // provider id so switching cards cannot carry a stale list across.
   const [modelSelectionProviderId, setModelSelectionProviderId] = React.useState<string | null>(null);
@@ -434,6 +449,18 @@ const PluginCliPage: React.FC = () => {
     }
     return modelModal?.prefill ? agentModelToFormValues(modelModal.prefill) : undefined;
   }, [modelModal, modelModalProvider]);
+  const fetchModelsProvider = fetchModelsProviderId
+    ? providers.find((provider) => provider.id === fetchModelsProviderId) ?? null
+    : null;
+  const connectivityProvider = connectivityProviderId
+    ? providers.find((provider) => provider.id === connectivityProviderId) ?? null
+    : null;
+  const connectivityInfo = React.useMemo<ProviderConnectivityInfo | null>(
+    () => (connectivityProvider
+      ? buildAgentProviderConnectivityInfo(connectivityProvider)
+      : null),
+    [connectivityProvider],
+  );
   const officialAccountsMode = agent?.capabilities?.officialAccounts?.mode ?? 'none';
   const commonConfigEnabled = agent?.capabilities?.commonConfig === true;
   const providerListCapabilities = agent?.capabilities?.providerList;
@@ -798,23 +825,81 @@ const PluginCliPage: React.FC = () => {
     }
   };
 
-  const handleFetchModels = async (provider: AgentProvider) => {
-    setBusyProviderId(provider.id);
+  /** "获取模型" opens the shared selection dialog instead of replacing the list. */
+  const handleOpenFetchModels = (provider: AgentProvider) => {
+    setFetchModelsProviderId(provider.id);
+  };
+
+  /**
+   * Apply the shared `FetchModelsModal` result.
+   *
+   * The dialog owns discovery and selection; this page only merges the chosen
+   * rows into the agent provider. Existing rows keep their edits and manual
+   * order; removed rows honor the dialog's "remove missing models" opt-in.
+   */
+  const handleFetchModelsApply = async (result: FetchModelsApplyResult) => {
+    const provider = fetchModelsProvider;
+    if (!provider) {
+      return;
+    }
+    if (result.selectedModels.length === 0 && result.removedModelIds.length === 0) {
+      setFetchModelsProviderId(null);
+      return;
+    }
+    const nextModels = mergeFetchedAgentModels(
+      provider.models,
+      result.selectedModels,
+      result.removedModelIds,
+      provider.apiFormat,
+    );
+    const removedIds = new Set(result.removedModelIds);
+    const keptCount = provider.models.filter((model) => !removedIds.has(model.id)).length;
+    const addedCount = Math.max(0, nextModels.length - keptCount);
+    const nextDefaultModel = nextModels.some((model) => model.id === provider.defaultModel)
+      ? provider.defaultModel
+      : nextModels[0]?.id ?? '';
     try {
-      const fetched = await fetchAgentProviderModels(agentId, provider.id);
-      if (fetched.length === 0) {
-        message.warning(t('agentCli.fetchEmpty'));
-        return;
-      }
-      await updateProviderModels(provider, fetched, provider.defaultModel || fetched[0]?.id);
-      message.success(t('agentCli.fetchSuccess', { count: fetched.length }));
+      await updateProviderModels(provider, nextModels, nextDefaultModel);
+      setFetchModelsProviderId(null);
+      message.success(
+        addedCount > 0
+          ? t('agentCli.fetchSuccess', { count: addedCount })
+          : t('common.success'),
+      );
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusyProviderId(null);
     }
   };
 
+  /** "模型测试" opens the shared per-model connectivity dialog. */
+  const handleOpenModelTest = (provider: AgentProvider) => {
+    if (provider.models.length === 0) {
+      message.warning(t('common.modelMissing'));
+      return;
+    }
+    setConnectivityProviderId(provider.id);
+  };
+
+  /**
+   * Remove the failed models the shared connectivity dialog selected.
+   *
+   * The dialog already asked for confirmation; errors propagate so it can show
+   * its own failure state.
+   */
+  const handleRemoveConnectivityModels = async (modelIds: string[]) => {
+    const provider = connectivityProvider;
+    if (!provider || modelIds.length === 0) {
+      return;
+    }
+    const removedIds = new Set(modelIds);
+    const nextModels = provider.models.filter((model) => !removedIds.has(model.id));
+    const nextDefaultModel = removedIds.has(provider.defaultModel)
+      ? nextModels[0]?.id ?? ''
+      : provider.defaultModel;
+    await updateProviderModels(provider, nextModels, nextDefaultModel);
+  };
+
+  /** Direct single-model probe used by the provider batch test. */
   const handleTestConnectivity = async (provider: AgentProvider) => {
     setBusyProviderId(provider.id);
     try {
@@ -1078,18 +1163,6 @@ const PluginCliPage: React.FC = () => {
     }
   };
 
-  const handleToggleAgentEnabled = async (enabled: boolean) => {
-    setToggleBusy(true);
-    try {
-      await setPluginAgentEnabled(agentId, enabled);
-      await loadAll(true);
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setToggleBusy(false);
-    }
-  };
-
   const handleOpenPreview = async () => {
     setPreviewFiles([]);
     setPreviewOpen(true);
@@ -1140,7 +1213,7 @@ const PluginCliPage: React.FC = () => {
    *
    * `ProviderCardModel.meta` is not the line's source — the three styles read
    * `metaEntries`, which is why the row stayed empty when the facts lived in
-   * `meta`. The order reads endpoint → protocol → default model → key → note.
+   * `meta`. The order reads endpoint → protocol → default model → note.
    */
   const buildMetaEntries = (provider: AgentProvider): ProviderCardMetaEntry[] => {
     const entries: ProviderCardMetaEntry[] = [
@@ -1152,9 +1225,6 @@ const PluginCliPage: React.FC = () => {
         value: provider.defaultModel || t('common.notSet'),
       },
     ];
-    if (provider.apiKey) {
-      entries.push({ kind: 'text', value: 'API Key: ••••' });
-    }
     if (provider.notes) {
       entries.push({ kind: 'text', value: provider.notes });
     }
@@ -1189,12 +1259,12 @@ const PluginCliPage: React.FC = () => {
       ? () => void handleSyncPluginModels(provider)
       : undefined,
     onFetchModels: agent?.ui.supportsModelFetch
-      ? () => void handleFetchModels(provider)
+      ? () => handleOpenFetchModels(provider)
       : undefined,
     // The grid has no model section; without this the full-management model
     // list would become unreachable after switching to the compact layout.
     onAddModel: modelManagement ? () => openAddModelModal(provider) : undefined,
-    onTestConnectivity: () => void handleTestConnectivity(provider),
+    onTestConnectivity: () => handleOpenModelTest(provider),
     primaryAction: {
       label: takeoverActive && provider.isApplied
         ? t('agentCli.restoreDirect')
@@ -1222,15 +1292,19 @@ const PluginCliPage: React.FC = () => {
         void updateProviderModels(provider, provider.models, modelId);
       },
       onFetchModels: agent?.ui.supportsModelFetch
-        ? () => void handleFetchModels(provider)
+        ? () => handleOpenFetchModels(provider)
         : undefined,
       fetchDisabled: provider.isDisabled,
       fetchDisabledTooltip: provider.isDisabled ? t('agentCli.disabled') : undefined,
-      // The SOP's probe entry is the model toolbar, not an extra button above
-      // the rows: the card's inline action and this button are the same action.
-      onTestModels: () => void handleTestConnectivity(provider),
-      testModelsDisabled: provider.isDisabled,
-      testModelsDisabledTooltip: provider.isDisabled ? t('agentCli.disabled') : undefined,
+      // The SOP's probe entry is the model toolbar, and it opens the shared
+      // per-model connectivity dialog (`ProviderConnectivityTestModal`).
+      onTestModels: () => handleOpenModelTest(provider),
+      testModelsDisabled: provider.isDisabled || provider.models.length === 0,
+      testModelsDisabledTooltip: provider.isDisabled
+        ? t('agentCli.disabled')
+        : provider.models.length === 0
+          ? t('common.modelMissing')
+          : undefined,
     };
 
     if (!modelManagement) {
@@ -1347,16 +1421,6 @@ const PluginCliPage: React.FC = () => {
       modelSection: buildModelSection(provider),
       nameTags: renderProviderStatusTags(provider),
       metaEntries: buildMetaEntries(provider),
-      inlineActions: (
-        <>
-          <Text type="secondary" style={{ fontSize: 11 }}>|</Text>
-          <InlineConnectivityButton
-            onClick={() => void handleTestConnectivity(provider)}
-            disabled={provider.isDisabled || busyProviderId === provider.id}
-            tooltip={provider.isDisabled ? t('agentCli.disabled') : undefined}
-          />
-        </>
-      ),
     };
     if (agent?.ui.cardStyle === 'claude') {
       return <ClaudeStyleCard {...sharedProps} />;
@@ -1499,14 +1563,18 @@ const PluginCliPage: React.FC = () => {
   // panel that would fail every list call.
   const sessionTool = agent.capabilities?.sessionTool;
   const sessionManagerEnabled = isSessionTool(sessionTool);
-  const alertDiagnostics = diagnostics.filter(
+  // Warnings are one-line facts, not banners: they sit directly under the
+  // manifest description so they stay visible without a full-width Alert
+  // pushing the provider list down the page. Errors keep the alert treatment.
+  const warningDiagnostics = diagnostics.filter(
     (notice) =>
-      notice.level !== 'info'
+      notice.level === 'warning'
       // In detect mode the official-account card inside the provider list owns
-      // this sentence. A page-level banner on top of it repeats the same fact
-      // and dominates the page, so only the card explains the conflict.
+      // this sentence. A page-level line on top of it repeats the same fact,
+      // so only the card explains the conflict.
       && !(notice.code === 'google_login_conflict' && officialAccountsMode === 'detect'),
   );
+  const alertDiagnostics = diagnostics.filter((notice) => notice.level === 'error');
   const hintLines: string[] = [];
   const seenHints = new Set<string>();
   const addHintLine = (text: string) => {
@@ -1689,22 +1757,22 @@ const PluginCliPage: React.FC = () => {
   );
 
   return (
-    <div style={{ padding: '0 16px 24px' }}>
-      <SectionSidebarLayout
-        sidebarTitle={localizedName}
-        getIcon={(id) => {
-          if (id.endsWith('-providers')) {
-            return <DatabaseOutlined />;
-          }
-          if (id.endsWith('-prompt')) {
-            return <FileTextOutlined />;
-          }
-          if (id.endsWith('-sessions')) {
-            return <MessageOutlined />;
-          }
-          return null;
-        }}
-      >
+    <SectionSidebarLayout
+      sidebarTitle={localizedName}
+      sidebarHidden={sidebarHidden}
+      getIcon={(id) => {
+        if (id.endsWith('-providers')) {
+          return <DatabaseOutlined />;
+        }
+        if (id.endsWith('-prompt')) {
+          return <FileTextOutlined />;
+        }
+        if (id.endsWith('-sessions')) {
+          return <MessageOutlined />;
+        }
+        return null;
+      }}
+    >
       <CodingPageHeader
         title={localizedName}
         docsUrl={agent.capabilities?.docsUrl ?? undefined}
@@ -1713,33 +1781,39 @@ const PluginCliPage: React.FC = () => {
         onPreviewConfig={previewConfigEnabled ? () => void handleOpenPreview() : undefined}
         onOpenFolder={primaryFile ? openPrimaryFileFolder : undefined}
         onRefresh={() => void loadAll()}
+        onMoreOptions={() => setSettingsModalOpen(true)}
         extraActions={
-          <>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              v{agent.version} · {agent.source === 'builtin' ? t('agentCli.sourceBuiltin') : t('agentCli.sourcePlugin')}
-            </Text>
-            <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-              {t('agentCli.enabledLabel')}
-            </Text>
-            <Switch
-              size="small"
-              checked={agent.enabled}
-              loading={toggleBusy}
-              style={{ marginLeft: 4 }}
-              onChange={(enabled) => void handleToggleAgentEnabled(enabled)}
-            />
-          </>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            v{agent.version} · {agent.source === 'builtin' ? t('agentCli.sourceBuiltin') : t('agentCli.sourcePlugin')}
+          </Text>
         }
       />
 
       {localizedDescription ? (
         <Text
           type="secondary"
-          style={{ display: 'block', fontSize: 12, marginBottom: 16 }}
+          style={{ display: 'block', fontSize: 12, marginBottom: warningDiagnostics.length > 0 ? 4 : 16 }}
         >
           {localizedDescription}
         </Text>
       ) : null}
+
+      {warningDiagnostics.map((notice, index) => {
+        const message = localizedNoticeText(notice.message, i18n.language);
+        if (!message) {
+          return null;
+        }
+        return (
+          <Text
+            key={`${notice.code}:${index}`}
+            type="warning"
+            style={{ display: 'block', fontSize: 12, marginBottom: 12 }}
+          >
+            <WarningOutlined style={{ marginRight: 6 }} />
+            {message}
+          </Text>
+        );
+      })}
 
       {!agent.enabled ? (
         <Alert type="warning" showIcon style={{ marginBottom: 16 }} message={t('agentCli.disabled')} />
@@ -1931,6 +2005,28 @@ const PluginCliPage: React.FC = () => {
         onDuplicateId={() => message.error(t('agentCli.modelIdExists'))}
       />
 
+      {fetchModelsProvider ? (
+        <FetchModelsModal
+          open
+          providerId={fetchModelsProvider.id}
+          providerName={fetchModelsProvider.name}
+          baseUrl={fetchModelsProvider.baseUrl}
+          apiKey={fetchModelsProvider.apiKey || undefined}
+          sdkType={agentConnectivityNpmType(fetchModelsProvider.apiFormat)}
+          existingModelIds={fetchModelsProvider.models.map((model) => model.id)}
+          onCancel={() => setFetchModelsProviderId(null)}
+          onSuccess={(result) => void handleFetchModelsApply(result)}
+        />
+      ) : null}
+
+      <ProviderConnectivityTestModal
+        open={connectivityInfo !== null}
+        connectivityInfo={connectivityInfo}
+        removableModelIds={connectivityInfo?.modelIds}
+        onRemoveModels={handleRemoveConnectivityModels}
+        onCancel={() => setConnectivityProviderId(null)}
+      />
+
       <AgentOfficialAccountDetailsModal
         open={officialDetails !== null}
         account={officialDetails}
@@ -1948,8 +2044,14 @@ const PluginCliPage: React.FC = () => {
         onClose={() => setCommonConfigOpen(false)}
         onSaved={() => void loadAll(true)}
       />
-      </SectionSidebarLayout>
-    </div>
+
+      <SidebarSettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        sidebarVisible={!sidebarHidden}
+        onSidebarVisibleChange={(visible) => setSidebarHidden('agent_cli', !visible)}
+      />
+    </SectionSidebarLayout>
   );
 };
 

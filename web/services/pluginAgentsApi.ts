@@ -335,12 +335,6 @@ export const diagnoseAgent = (agentId: string): Promise<AgentDiagnosticNotice[]>
 export const listAgentCatalogModels = (agentId: string): Promise<AgentModel[]> =>
   invoke<AgentModel[]>('plugins_cli_list_models', { agentId });
 
-export const fetchAgentProviderModels = (
-  agentId: string,
-  providerId: string,
-): Promise<AgentModel[]> =>
-  invoke<AgentModel[]>('plugins_cli_fetch_models', { agentId, providerId });
-
 export const testAgentProviderConnectivity = (
   agentId: string,
   input: AgentProviderConnectivityInput,

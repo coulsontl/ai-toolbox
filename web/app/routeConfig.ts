@@ -242,7 +242,9 @@ export const PAGE_ROUTES: RouteEntry[] = [
     path: '/coding/agent',
     routePath: '/coding/agent/:agentId',
     component: PluginCliPage,
-    chrome: { contentPadding: 'compact' },
+    // Default 24px content padding, like every other coding CLI tab. The page
+    // used to add its own padding on top of `compact`, which put its title
+    // 16px higher than the rest.
   },
   {
     path: '/coding/codebuddy/sessions/detail',

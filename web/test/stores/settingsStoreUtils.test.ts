@@ -74,6 +74,7 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
       zcode: false,
       workbuddy: false,
       codebuddy: false,
+      agent_cli: false,
     },
     opencode_allow_clear_applied_oh_my_config: false,
     opencode_use_legacy_oh_my_config: false,

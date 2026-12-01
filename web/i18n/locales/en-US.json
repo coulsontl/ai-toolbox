@@ -7216,7 +7216,6 @@
     "gatewayOrigin": "Gateway origin",
     "usageGroup": "Usage group",
     "syncResult": "Synced {{count}} models ({{added}} added)",
-    "fetchEmpty": "The provider returned no models",
     "fetchSuccess": "Fetched {{count}} models",
     "state": {
       "notTakenOver": "Not taken over",
@@ -7226,7 +7225,6 @@
       "drifted": "Configuration files were modified externally",
       "restoreUnavailable": "Backup unavailable; cannot restore automatically"
     },
-    "enabledLabel": "Enabled",
     "filePrimary": "Primary",
     "batchTestSummary": "Test complete: {{success}} succeeded, {{failed}} failed",
     "batchTestNoProviders": "No providers to test",
