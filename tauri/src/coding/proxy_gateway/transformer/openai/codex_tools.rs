@@ -627,6 +627,12 @@ pub fn is_custom_tool_chat_name(chat_name: &str, context: Option<&CodexToolConte
         .is_some_and(|spec| spec.kind == CodexToolKind::Custom)
 }
 
+pub fn is_tool_search_chat_name(chat_name: &str, context: Option<&CodexToolContext>) -> bool {
+    context
+        .and_then(|context| context.lookup_chat_name(chat_name))
+        .is_some_and(|spec| spec.kind == CodexToolKind::ToolSearch)
+}
+
 fn rewrite_responses_input_item_for_chat(value: &mut Value, context: &CodexToolContext) {
     match value {
         Value::Array(items) => {

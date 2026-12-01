@@ -6,7 +6,7 @@ use super::kernel::ConversionContext;
 use super::llm::Usage;
 use super::llm::{TOOL_TYPE_FUNCTION, TOOL_TYPE_RESPONSES_CUSTOM_TOOL};
 use super::openai::codex_tools::{
-    custom_tool_input_from_chat_arguments, is_custom_tool_chat_name,
+    custom_tool_input_from_chat_arguments, is_custom_tool_chat_name, is_tool_search_chat_name,
     response_tool_added_item_from_chat_name, response_tool_done_item_from_chat_name,
     response_tool_item_id_from_chat_name, CodexToolContext,
 };
@@ -2037,6 +2037,37 @@ fn direct_custom_tool_done_item(
     })
 }
 
+/// Whether a Responses tool call's accumulated arguments look executable.
+///
+/// Only consulted when the stream ends on an explicit token limit: Anthropic
+/// still sends `content_block_stop` after the model is cut mid-arguments, so
+/// the EOF open-block rule cannot tell this case apart. Custom and tool-search
+/// calls travel through JSON wrappers; both the wrapper and its required field
+/// must survive the cut.
+fn responses_tool_arguments_complete(
+    tool_type: &str,
+    tool_name: &str,
+    arguments: &str,
+    context: Option<&CodexToolContext>,
+) -> bool {
+    if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL || is_custom_tool_chat_name(tool_name, context)
+    {
+        return serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object());
+    }
+    if is_tool_search_chat_name(tool_name, context) {
+        return serde_json::from_str::<Value>(arguments)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(|query| !query.trim().is_empty())
+            })
+            .unwrap_or(false);
+    }
+    arguments.trim().is_empty() || serde_json::from_str::<Value>(arguments).is_ok()
+}
+
 fn trusted_chat_stream_usage(value: &Value) -> Option<Value> {
     let usage = value.get("usage").filter(|usage| !usage.is_null())?;
     // Even a usage-only chunk can carry the all-zero, empty, or all-null
@@ -2795,15 +2826,28 @@ impl TargetStreamState {
             .filter_map(|(index, tool)| (!tool.done).then_some((*index, tool.output_index)))
             .collect::<Vec<_>>();
         tools.sort_by_key(|(_, output_index)| *output_index);
+        let explicit_token_limit = matches!(
+            self.pending_responses_finish_reason.as_deref(),
+            Some("length" | "max_tokens" | "model_context_window_exceeded")
+        );
 
         for (index, _) in tools {
-            let truncated = self.responses_truncated
-                && self
-                    .responses_truncated_tool_indices
-                    .as_ref()
-                    .is_none_or(|indices| indices.contains(&index));
             let Some(tool) = self.seen_response_tools.get_mut(&index) else {
                 continue;
+            };
+            let truncated = if self.responses_truncated {
+                self.responses_truncated_tool_indices
+                    .as_ref()
+                    .is_none_or(|indices| indices.contains(&index))
+            } else if explicit_token_limit {
+                !responses_tool_arguments_complete(
+                    &tool.tool_type,
+                    &tool.name,
+                    &tool.arguments,
+                    self.codex_tool_context.as_ref(),
+                )
+            } else {
+                false
             };
             tool.done = true;
             tool.truncated = truncated;

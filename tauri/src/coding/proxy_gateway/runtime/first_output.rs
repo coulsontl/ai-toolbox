@@ -160,7 +160,14 @@ fn protocol_value_starts_output(protocol: AiProtocol, value: &Value, event_type:
             | "response.custom_tool_call_input.delta" => json_value_non_empty(value.get("delta")),
             "response.output_item.added" => matches!(
                 value.pointer("/item/type").and_then(Value::as_str),
-                Some("function_call" | "custom_tool_call" | "reasoning")
+                Some("function_call" | "custom_tool_call" | "tool_search_call" | "reasoning")
+            ),
+            // Sparse relays may forward only the finalized item. A done tool
+            // item still proves model output arrived, so it must not leave
+            // `first_token_ms` unset.
+            "response.output_item.done" => matches!(
+                value.pointer("/item/type").and_then(Value::as_str),
+                Some("function_call" | "custom_tool_call" | "tool_search_call" | "reasoning")
             ),
             _ => false,
         },
@@ -295,6 +302,48 @@ mod tests {
                 json!({"type":"response.output_item.added","item":{"type":"function_call"}})
             )
         ));
+        assert!(starts(
+            responses,
+            &block(
+                Some("response.output_item.added"),
+                json!({"type":"response.output_item.added","item":{"type":"tool_search_call"}})
+            )
+        ));
+    }
+
+    #[test]
+    fn responses_counts_tool_search_added_and_done_only_items() {
+        let responses = AiProtocol::OpenAiResponses;
+        assert!(starts(
+            responses,
+            &block(
+                Some("response.output_item.added"),
+                json!({"type":"response.output_item.added","item":{"type":"tool_search_call"}})
+            )
+        ));
+        // A sparse relay that never sends `added` still carries model output
+        // in the finalized item.
+        assert!(starts(
+            responses,
+            &block(
+                Some("response.output_item.done"),
+                json!({"type":"response.output_item.done","item":{"type":"tool_search_call"}})
+            )
+        ));
+        assert!(starts(
+            responses,
+            &block(
+                Some("response.output_item.done"),
+                json!({"type":"response.output_item.done","item":{"type":"custom_tool_call"}})
+            )
+        ));
+        assert!(!starts(
+            responses,
+            &block(
+                Some("response.output_item.done"),
+                json!({"type":"response.output_item.done","item":{"type":"message"}})
+            )
+        ));
     }
 
     #[test]
@@ -357,6 +406,14 @@ mod tests {
         assert!(value_starts_output(
             responses,
             &json!({"type": "response.output_item.added", "item": {"type": "function_call"}})
+        ));
+        assert!(value_starts_output(
+            responses,
+            &json!({"type": "response.output_item.added", "item": {"type": "tool_search_call"}})
+        ));
+        assert!(value_starts_output(
+            responses,
+            &json!({"type": "response.output_item.done", "item": {"type": "tool_search_call"}})
         ));
     }
 
