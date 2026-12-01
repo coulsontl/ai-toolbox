@@ -49,6 +49,20 @@ export const IMAGE_PROVIDER_PROFILES: Record<ImageProviderKind, ImageProviderPro
     parameterVisibility: DEFAULT_IMAGE_PARAMETER_VISIBILITY,
     usesModelProfileVisibility: true,
   },
+  minimax: {
+    kind: 'minimax',
+    label: 'MiniMax image-01',
+    supportsCustomPaths: false,
+    defaultBaseUrl: 'https://api.minimax.io',
+    parameterVisibility: {
+      size: false,
+      quality: false,
+      outputFormat: false,
+      moderation: false,
+      outputCompression: false,
+    },
+    usesModelProfileVisibility: false,
+  },
   gemini: {
     kind: 'gemini',
     label: 'Gemini',
@@ -70,6 +84,7 @@ const IMAGE_PROVIDER_KIND_OPTION_ORDER: ImageProviderKind[] = [
   'gemini',
   'openai_compatible',
   'openai_responses',
+  'minimax',
 ];
 
 export const IMAGE_PROVIDER_KIND_OPTIONS = IMAGE_PROVIDER_KIND_OPTION_ORDER.map(
