@@ -11,8 +11,8 @@ pub use config::{
 use super::paths::ProxyGatewayPaths;
 use super::types::GatewayCliKey;
 use super::usage_parser::{
-    anthropic_start_input_placeholder_bytes, from_response_body_with_provider_type,
-    is_anthropic_cumulative_usage_snapshot_bytes, strip_message_start_usage_bytes, TokenUsage,
+    anthropic_start_input_placeholder_bytes, from_response_body_with_provider_type_and_origin,
+    is_anthropic_cumulative_usage_snapshot_bytes, TokenUsage,
 };
 use crate::db::SqliteDbState;
 use regex::{Captures, Regex, RegexBuilder};
@@ -1227,7 +1227,8 @@ struct RequestState {
     /// Until then the start is a placeholder, so any positive delta may fill it.
     usage_start_input_authoritative: bool,
     /// Set when the observed bytes came from our own conversion layer; its
-    /// `message_start` usage is a fixed placeholder, not an upstream estimate.
+    /// `message_start` usage is a client-facing request estimate, not measured
+    /// upstream usage, so it must not enter recorded totals.
     usage_gateway_generated: bool,
 }
 
@@ -1446,22 +1447,16 @@ impl PrivacyRequest {
 
     pub(crate) fn observe_usage(&self, bytes: &[u8]) {
         if let Ok(mut state) = self.state.lock() {
-            let start_placeholder = anthropic_start_input_placeholder_bytes(bytes);
-            if let Some(placeholder) = start_placeholder {
+            if let Some(placeholder) = anthropic_start_input_placeholder_bytes(bytes) {
                 state.usage_start_input_authoritative = !placeholder;
             }
             // Converted streams start with a client-facing request estimate;
-            // drop the usage (keep the id) so it never enters recorded totals.
-            let sanitized_bytes;
-            let bytes = if state.usage_gateway_generated && start_placeholder.is_some() {
-                sanitized_bytes = strip_message_start_usage_bytes(bytes);
-                sanitized_bytes.as_deref().unwrap_or(bytes)
-            } else {
-                bytes
-            };
-            let usage = from_response_body_with_provider_type(
+            // the origin-aware parser drops that frame's usage (keeping the id)
+            // for both a single JSON payload and a multi-event SSE remainder.
+            let usage = from_response_body_with_provider_type_and_origin(
                 self.cli_key,
                 state.usage_provider_type.as_deref(),
+                state.usage_gateway_generated,
                 bytes,
             );
             // The redactor sees one SSE `data` payload at a time, so the
@@ -1483,8 +1478,8 @@ impl PrivacyRequest {
     }
 
     /// Mark the observed stream as produced by our own conversion layer, whose
-    /// `message_start` usage is a fixed placeholder rather than an upstream
-    /// estimate. Must be set before the stream is wrapped.
+    /// `message_start` usage is a client-facing request estimate rather than
+    /// measured upstream usage. Must be set before the stream is wrapped.
     pub(crate) fn set_usage_gateway_generated(&self, gateway_generated: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.usage_gateway_generated = gateway_generated;

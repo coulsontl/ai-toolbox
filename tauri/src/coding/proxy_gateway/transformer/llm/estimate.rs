@@ -105,13 +105,36 @@ fn estimate_content_tokens(content: &MessageContent) -> u64 {
                         .unwrap_or(0);
                 }
                 if let Some(document) = &part.document {
-                    total += estimate_text_tokens(&document.url).min(512);
+                    // Inline documents can carry a multi-megabyte base64 URL;
+                    // stop scanning once the 512-token contribution is known.
+                    total += estimate_text_tokens_capped(&document.url, 512);
                     total += estimate_text_tokens(&document.mime_type);
                 }
                 total
             })
             .sum(),
     }
+}
+
+/// Same weights as `estimate_text_tokens`, but stops once `cap` is reached.
+/// Used for inline document URLs where the caller only needs the capped value.
+fn estimate_text_tokens_capped(text: &str, cap: u64) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut cjk_chars = 0u64;
+    let mut other_chars = 0u64;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            cjk_chars += 1;
+        } else if !ch.is_whitespace() {
+            other_chars += 1;
+        }
+        if (cjk_chars as f64 / 1.5 + other_chars as f64 / 4.0) as u64 >= cap {
+            return cap;
+        }
+    }
+    ((cjk_chars as f64 / 1.5 + other_chars as f64 / 4.0) as u64).max(1)
 }
 
 fn estimate_tool_call_tokens(tool_call: &ToolCall) -> u64 {
@@ -236,6 +259,16 @@ mod tests {
             ..Default::default()
         };
         assert!(estimate_prompt_tokens(&request) >= 128);
+    }
+
+    #[test]
+    fn capped_text_estimate_stops_at_the_document_limit() {
+        assert_eq!(estimate_text_tokens_capped("", 512), 0);
+        assert_eq!(estimate_text_tokens_capped("abcd", 512), 1);
+        assert_eq!(
+            estimate_text_tokens_capped(&"a".repeat(1_000_000), 512),
+            512
+        );
     }
 
     #[test]

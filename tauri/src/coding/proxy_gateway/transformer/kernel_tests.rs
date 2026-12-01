@@ -12138,4 +12138,143 @@ fn chat_string_stop_becomes_anthropic_stop_sequences_array() {
     )
     .unwrap();
     assert!(absent.get("stop_sequences").is_none());
+
+    for empty in [json!(""), json!([])] {
+        let converted = convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+            json!({
+                "model": "claude-sonnet-5",
+                "max_tokens": 64,
+                "stop": empty,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .unwrap();
+        assert!(converted.get("stop_sequences").is_none());
+    }
+
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-5",
+            "max_output_tokens": 64,
+            "stop": "END",
+            "input": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(responses["stop_sequences"], json!(["END"]));
+}
+
+/// Empty or all-null usage objects are placeholders too, not just numeric
+/// zeros. They must not consume the pending finish reason or finalize the
+/// stream before the real counts arrive.
+#[test]
+fn chat_empty_usage_only_chunk_does_not_end_anthropic_stream() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::AnthropicMessages,
+    ));
+
+    push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_empty_usage","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+    );
+    push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_empty_usage","model":"model-a","choices":[{"index":0,"delta":{"content":"hello"}}]}
+
+"#,
+    );
+    let finish = push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_empty_usage","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+"#,
+    );
+    assert!(!finish.contains("event: message_delta"));
+
+    for placeholder in [
+        r#"data: {"id":"chat_empty_usage","model":"model-a","choices":[],"usage":{}}
+
+"#,
+        r#"data: {"id":"chat_empty_usage","model":"model-a","choices":[],"usage":{"prompt_tokens":null,"completion_tokens":null,"total_tokens":null}}
+
+"#,
+    ] {
+        let output = push_stream_chunk(&mut kernel, placeholder);
+        assert!(
+            output.is_empty(),
+            "an empty usage placeholder must not finalize: {output}"
+        );
+    }
+
+    let real_usage = push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_empty_usage","model":"model-a","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}
+
+"#,
+    );
+    let values = sse_data_values(&real_usage);
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0]["type"], "message_delta");
+    assert_eq!(values[0]["usage"]["input_tokens"], 10);
+    assert_eq!(values[0]["usage"]["output_tokens"], 3);
+    assert_eq!(values[1]["type"], "message_stop");
+    assert!(finish_stream(&mut kernel).is_empty());
+}
+
+/// When the all-zero usage-only chunk is the last usage before normal EOF, the
+/// pending non-`stop` finish reason must survive and each target must emit one
+/// terminal event.
+#[test]
+fn chat_zero_usage_only_then_eof_preserves_finish_reason_across_targets() {
+    let source = concat!(
+        "data: {\"id\":\"chat_zero_eof\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"length\"}]}\n\n",
+        "data: {\"id\":\"chat_zero_eof\",\"model\":\"model-a\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n",
+    );
+
+    for target in [
+        AiProtocol::AnthropicMessages,
+        AiProtocol::OpenAiResponses,
+        AiProtocol::GeminiNative,
+    ] {
+        let output = collect_stream(
+            ConversionRoute::new(AiProtocol::OpenAiChat, target),
+            source.to_string(),
+        );
+        let values = sse_data_values(&output);
+        match target {
+            AiProtocol::AnthropicMessages => {
+                let message_delta = values
+                    .iter()
+                    .find(|value| value["type"] == "message_delta")
+                    .unwrap_or_else(|| panic!("message_delta missing: {output}"));
+                assert_eq!(message_delta["delta"]["stop_reason"], "max_tokens");
+                assert_eq!(occurrence_count(&output, "event: message_stop"), 1);
+            }
+            AiProtocol::OpenAiResponses => {
+                let incomplete: Vec<_> = values
+                    .iter()
+                    .filter(|value| value["type"] == "response.incomplete")
+                    .collect();
+                assert_eq!(incomplete.len(), 1, "{output}");
+                assert_eq!(incomplete[0]["response"]["status"], "incomplete");
+                assert_eq!(
+                    incomplete[0]["response"]["incomplete_details"]["reason"],
+                    "max_output_tokens"
+                );
+            }
+            AiProtocol::GeminiNative => {
+                let finished: Vec<_> = values
+                    .iter()
+                    .filter(|value| value["candidates"][0]["finishReason"] == "MAX_TOKENS")
+                    .collect();
+                assert_eq!(finished.len(), 1, "{output}");
+            }
+            _ => unreachable!(),
+        }
+    }
 }

@@ -602,6 +602,32 @@ async fn restoration_failure_keeps_usage_received_in_the_same_sse_chunk() {
 }
 
 #[test]
+fn gateway_generated_residual_sse_buffer_ignores_estimate_and_keeps_real_usage() {
+    let runtime = runtime();
+    let request = runtime.begin("claude", &[], b"{}", None).unwrap().unwrap();
+    request.set_usage_gateway_generated(true);
+    let residual = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_estimate\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}\n\n",
+    );
+    request.observe_usage(residual.as_bytes());
+    let usage = request.usage();
+    assert_eq!(usage.input_tokens, Some(12));
+    assert_eq!(usage.output_tokens, Some(3));
+    assert_eq!(usage.envelope_id.as_deref(), Some("msg_estimate"));
+
+    let estimate_only = runtime.begin("claude", &[], b"{}", None).unwrap().unwrap();
+    estimate_only.set_usage_gateway_generated(true);
+    estimate_only.observe_usage(
+        br#"{"type":"message_start","message":{"id":"msg_estimate_only","usage":{"input_tokens":900,"output_tokens":1}}}"#,
+    );
+    let usage = estimate_only.usage();
+    assert_eq!(usage.input_tokens, None);
+    assert_eq!(usage.output_tokens, None);
+    assert_eq!(usage.envelope_id.as_deref(), Some("msg_estimate_only"));
+}
+
+#[test]
 fn anthropic_cumulative_delta_usage_replaces_start_estimate() {
     // The redactor observes one SSE `data` payload at a time, so it never gets
     // the collector's fold: the cumulative `message_delta` must still replace

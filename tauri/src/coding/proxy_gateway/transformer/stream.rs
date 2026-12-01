@@ -2039,14 +2039,59 @@ fn direct_custom_tool_done_item(
 
 fn trusted_chat_stream_usage(value: &Value) -> Option<Value> {
     let usage = value.get("usage").filter(|usage| !usage.is_null())?;
-    // Even a usage-only chunk can carry the all-zero placeholder some
-    // providers (ModelScope) pad every frame with. Trusting it would finalize
-    // the stream with zeros before the real counts arrive; a genuine usage
-    // object always has at least one positive counter.
-    if is_zero_chat_usage_placeholder(usage) {
+    // Even a usage-only chunk can carry the all-zero, empty, or all-null
+    // placeholder some providers (ModelScope) pad every frame with. Trusting
+    // one would finalize the stream before the real counts arrive; a genuine
+    // usage object has at least one positive counter.
+    if !chat_usage_has_positive_counter(usage) {
         return None;
     }
     Some(usage.clone())
+}
+
+/// Whether a Chat usage object carries at least one positive token counter.
+/// Unlike `is_zero_chat_usage_placeholder` (which keeps its blacklist
+/// semantics for the incomplete-empty-response check), this is the positive
+/// trust gate for final stream usage.
+fn chat_usage_has_positive_counter(usage: &Value) -> bool {
+    const TOKEN_PATHS: &[&str] = &[
+        "/prompt_tokens",
+        "/input_tokens",
+        "/completion_tokens",
+        "/output_tokens",
+        "/total_tokens",
+        "/cached_tokens",
+        "/cache_read_tokens",
+        "/cache_read_input_tokens",
+        "/cache_creation_tokens",
+        "/cache_creation_input_tokens",
+        "/prompt_cache_hit_tokens",
+        "/prompt_cache_miss_tokens",
+        "/cache_creation/ephemeral_5m_input_tokens",
+        "/cache_creation/ephemeral_1h_input_tokens",
+        "/prompt_tokens_details/audio_tokens",
+        "/prompt_tokens_details/cached_tokens",
+        "/prompt_tokens_details/cache_write_tokens",
+        "/prompt_tokens_details/cache_creation_tokens",
+        "/input_tokens_details/audio_tokens",
+        "/input_tokens_details/cached_tokens",
+        "/input_tokens_details/cache_write_tokens",
+        "/input_tokens_details/cache_creation_tokens",
+        "/completion_tokens_details/audio_tokens",
+        "/completion_tokens_details/reasoning_tokens",
+        "/completion_tokens_details/accepted_prediction_tokens",
+        "/completion_tokens_details/rejected_prediction_tokens",
+        "/output_tokens_details/audio_tokens",
+        "/output_tokens_details/reasoning_tokens",
+        "/output_tokens_details/accepted_prediction_tokens",
+        "/output_tokens_details/rejected_prediction_tokens",
+    ];
+    TOKEN_PATHS.iter().any(|path| {
+        usage
+            .pointer(path)
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > 0)
+    })
 }
 
 fn is_zero_chat_usage_placeholder(usage: &Value) -> bool {

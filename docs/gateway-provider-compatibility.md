@@ -412,7 +412,7 @@ Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的�
 
 provider raw stream filter 必须发生在 protocol SSE conversion 之前。
 
-跨协议转换回 Anthropic 客户端时，`message_start.usage.input_tokens` 是请求级估算（`transformer/llm/estimate.rs`，口径见 `docs/gateway-protocol-conversion.md` §9/§10），没有估算时回退 1；它只影响这一帧，最终 `message_delta` 仍是上游真实计数，usage 记录与隐私脱敏都会剥掉该帧 usage。Chat 上游的全零 `usage`（包括 `choices:[]` usage-only 占位）不能触发终态，必须等至少一个正计数或正常 EOF。
+跨协议转换回 Anthropic 客户端时，`message_start.usage.input_tokens` 是请求级估算（`transformer/llm/estimate.rs`，口径见 `docs/gateway-protocol-conversion.md` §9/§10），没有估算时回退 1；它只影响这一帧，最终 `message_delta` 仍是上游真实计数，usage 记录与隐私脱敏都会剥掉该帧 usage。Chat 上游的空对象、全 `null` 或全零 `usage`（包括 `choices:[]` usage-only 占位）不能触发终态，必须等至少一个正计数或正常 EOF。
 
 StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、Anthropic model 回写包装器、pipeline 反向包装器 `wrap_pipeline_outbound_sse_stream`）的未完成事件缓冲受 `transformer/sse.rs::MAX_SSE_EVENT_BYTES`（64 MiB）约束：StreamKernel 以目标协议错误事件终止；四个 wrapper 在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后并以各自 `Err(String)` 形态终止，避免 writer 在首个错误处丢弃已排队的完整事件。provider 专用的 Bailian/xAI Chat raw filter 使用各自的既有缓冲，不在该上限内。完整但超限的单事件仍走既有解析路径。
 
