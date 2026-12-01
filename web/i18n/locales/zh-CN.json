@@ -7209,9 +7209,7 @@
     "filesTitle": "配置文件",
     "fileExists": "存在",
     "fileMissing": "未创建",
-    "gatewayProtocol": "网关协议",
     "gatewayOrigin": "网关地址",
-    "usageGroup": "用量分组",
     "syncResult": "已同步 {{count}} 个模型（新增 {{added}} 个）",
     "fetchSuccess": "已获取 {{count}} 个模型",
     "state": {

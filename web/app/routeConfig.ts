@@ -9,6 +9,7 @@ import { ImagePage } from '@/features/coding/image';
 import { GatewayPage } from '@/features/coding/gateway';
 import { PluginsPage } from '@/features/coding/plugins';
 import { MiniBrowserPage } from '@/features/mini-browser';
+import PluginSessionDetailPage from '@/features/coding/agent_cli/pages/PluginSessionDetailPage';
 import {
   ClaudeCodeSessionDetailPage,
   ClaudeDesktopSessionDetailPage,
@@ -245,6 +246,14 @@ export const PAGE_ROUTES: RouteEntry[] = [
     // Default 24px content padding, like every other coding CLI tab. The page
     // used to add its own padding on top of `compact`, which put its title
     // 16px higher than the rest.
+  },
+  // One KeepAlive instance serves every plugin agent's session detail; the page
+  // reads the id from the pathname instead of `useParams`.
+  {
+    path: '/coding/agent-session',
+    routePath: '/coding/agent-session/:agentId',
+    component: PluginSessionDetailPage,
+    chrome: { mode: 'secondary', contentPadding: 'compact' },
   },
   {
     path: '/coding/codebuddy/sessions/detail',

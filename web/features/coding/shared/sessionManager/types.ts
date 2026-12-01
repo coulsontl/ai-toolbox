@@ -11,6 +11,7 @@ export const SESSION_TOOLS = [
   'claudedesktop',
   'geminicli',
   'antigravity',
+  'antigravity_app',
   'zcode',
   'openclaw',
   'opencode',
@@ -28,6 +29,15 @@ export type SessionTool = (typeof SESSION_TOOLS)[number];
 export function isSessionTool(value: unknown): value is SessionTool {
   return typeof value === 'string' && (SESSION_TOOLS as readonly string[]).includes(value);
 }
+
+/**
+ * Tools that only allow browsing sessions.
+ *
+ * The backend rejects every write for these tools, so the UI must hide
+ * select/bulk, import, export, delete and rename instead of offering actions
+ * that would fail.
+ */
+export const isReadOnlySessionTool = (tool: SessionTool) => tool === 'antigravity_app';
 
 export type SessionSourceMode = 'all' | 'local' | 'wsl';
 export type SessionTimeRange = 'all' | 'today' | '7d' | '30d' | 'older_30d';

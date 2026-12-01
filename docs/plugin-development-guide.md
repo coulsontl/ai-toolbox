@@ -685,7 +685,7 @@ export function diagnose({ probes }) {
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `docsUrl` | `null` | 页头官方文档链接 |
-| `sessionTool` | `null` | 会话管理要读取的 provider id；必须命中共享会话管理器已有、且实际解析该产品会话存储的工具，声明后页面出现「会话管理」区块。工具同名不等于数据同源：共享 `antigravity` 工具只读 CLI 的 `~/.gemini/antigravity-cli`，不是 App 的 `~/.gemini/antigravity` |
+| `sessionTool` | `null` | 会话管理要读取的 provider id；必须命中共享会话管理器已有、且实际解析该产品会话存储的工具，声明后页面出现「会话管理」区块。工具同名不等于数据同源：共享 `antigravity` 工具只读 CLI 的 `~/.gemini/antigravity-cli`，不是 App 的 `~/.gemini/antigravity`。App 专用工具是只读的 `antigravity_app`（读 `~/.gemini/antigravity/conversation_summaries.db`） |
 | `previewConfig` / `customizeConfig` / `commonConfig` | `false` | 配置预览（已接入，只读）/ 自定义目录 / 通用配置 |
 | `prompt` | `false` | 全局提示词预设（已接入，见下）；必须同时声明 `library.instructions` |
 | `officialAccounts.mode` | `"none"` | `none` / `detect` / `managed`，首版只支持 `detect`（已接入状态检测） |
@@ -705,7 +705,9 @@ export function diagnose({ probes }) {
 
 `prompt` 接入后，供应商列表下方出现共享的「全局提示词」区块，语义与原生 CLI 一致：可保存多套预设、应用其中一套、禁用（清空目标文件）和拖拽排序。**目标文件只有一个，由 `library.instructions` 声明**（例如内置 Antigravity 的 `~/.gemini/config/GEMINI.md`，原生 CLI 与本 App 共用同一份全局规则文件）；`capabilities.prompt` 与 `library.instructions` 缺任意一个，页面不渲染该区块、命令直接报错。预设保存在 `cli_config` 的 `agent:<id>` 动态 scope（`kind = "prompt"`），与原生 CLI 同表不同 scope；写入路径复用 agent 的可写路径校验（必须在用户 home 内、拒绝 `.ssh` 等敏感路径与 symlink 逃逸）。
 
-`sessionTool` 接入后，供应商 / 提示词下方出现共享的 `SessionManagerPanel`，语义与原生 CLI 完全一致（本地/WSL 来源、时间筛选、列表、导出、导入、删除、详情）。它不新增插件专属 IPC，也不读取插件凭据：`sessionTool` 必须是共享会话管理器已支持、并且实际解析该产品会话存储的工具 id。共享 `antigravity` 工具只读取 Antigravity CLI（`agy`）的 `~/.gemini/antigravity-cli`（`conversations/*.db` 与 `brain/...`），而 Antigravity **App** 的会话在 `~/.gemini/antigravity`（`.pb` + `conversation_summaries.db`），两者数据完全不同；共享管理器没有 App 解析器，因此内置 Antigravity App 刻意不声明 `sessionTool`，声明它只会把 CLI 会话显示到 App 页面。未知 id 时页面隐藏该区块，避免挂载后每个列表请求都失败。
+`sessionTool` 接入后，供应商 / 提示词下方出现共享的 `SessionManagerPanel`。它不新增插件专属 IPC，也不读取插件凭据：`sessionTool` 必须是共享会话管理器已支持、并且实际解析该产品会话存储的工具 id。普通工具沿用原生语义（本地/WSL 来源、时间筛选、列表、导出、导入、删除、详情）；插件页的会话详情统一打开 `/coding/agent-session/:agentId`，不注册静态的 per-tool 详情路由。
+
+共享 `antigravity` 工具只读取 Antigravity CLI（`agy`）的 `~/.gemini/antigravity-cli`（`conversations/*.db` 与 `brain/...`），而 Antigravity **App** 的会话在 `~/.gemini/antigravity`（`.pb` + `conversation_summaries.db`），两者数据完全不同。因此内置 Antigravity App 声明的是 App 专用的只读工具 **`antigravity_app`**：它直接读取 `conversation_summaries.db`，并通过 FTS 影子表 `conversations_fts_content` 重建消息（排除 `source = 'CORTEX_TRAJECTORY_SOURCE_CLI'` 的 CLI 行）。该工具只允许浏览：列表与详情可用，导入、导出、删除、重命名在前后端都不可用（面板隐藏选择/批量、导入、导出、删除与重命名入口，后端写操作直接报错）。未知 id 时页面隐藏该区块，避免挂载后每个列表请求都失败。
 
 `models.management = "full"` 接入后，模型列表从供应商弹窗移到卡片：「添加/编辑」使用共享 `ModelFormModal`（含「选择预设模型」入口，按供应商 `apiFormat` 选择预设目录），行上提供编辑、复制、删除、设为主模型与拖拽排序，工具栏提供批量删除。复制走「新增」流程并预填副本（id 为 `<原 id>-copy`、名称追加 ` copy`），由用户改成新 id，避免生成重复 id。供应商弹窗保留连接字段，保存时原样保留已存的 `models` / `defaultModel`。删除或改名正在使用的默认模型时，默认模型跟随调整。**保存已应用 provider（供应商弹窗与模型区所有写操作）时，前端按通用 SOP 执行取消应用 → 写 DB → 重新应用（`saveProviderWithTakeoverReengage`，对齐 Codex 的 `saveProviderWithGatewayReengage`）；未应用 provider 只写 DB。** 内置 Antigravity 已声明 `models: { management: "full" }`。
 

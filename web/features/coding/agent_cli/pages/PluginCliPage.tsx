@@ -150,7 +150,7 @@ import {
   mergeFetchedAgentModels,
 } from '../utils/agentModelForm';
 import { parseModelIds } from '../utils/agentProviderForm';
-import { resolveAgentId } from '../utils/agentRoute';
+import { buildPluginSessionDetailPath, resolveAgentId } from '../utils/agentRoute';
 
 const { Text } = Typography;
 
@@ -1672,14 +1672,6 @@ const PluginCliPage: React.FC = () => {
   // The conflict warning stays inside the official-account card, but the
   // restart requirement applies to every gateway apply and has no other home.
   addHintLine(t('agentCli.restartHint', { tool: localizedName }));
-  addHintLine(
-    [
-      `${t('agentCli.gatewayProtocol')}: ${agent.gateway.protocol}`,
-      agent.gateway.usageGroup
-        ? `${t('agentCli.usageGroup')}: ${agent.gateway.usageGroup}`
-        : '',
-    ].filter(Boolean).join(' · '),
-  );
 
   // The official-account block is a peer of the provider cards, so it lives
   // inside the provider collection rather than in a card of its own below the
@@ -2024,7 +2016,10 @@ const PluginCliPage: React.FC = () => {
           data-sidebar-title={t('sessionManager.title')}
           style={{ marginTop: 16 }}
         >
-          <SessionManagerPanel tool={sessionTool} />
+          <SessionManagerPanel
+            tool={sessionTool}
+            detailPathBuilder={(session) => buildPluginSessionDetailPath(agent.id, session.sourcePath)}
+          />
         </div>
       ) : null}
 
