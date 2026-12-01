@@ -231,6 +231,12 @@ const PluginCliPage: React.FC = () => {
   const promptService = React.useMemo(() => createAgentPromptApi(agentId), [agentId]);
 
   const [agent, setAgent] = React.useState<AgentCliInfo | null>(null);
+  // The apply/re-apply success toasts must mention the restart requirement,
+  // and they are defined in the render body before the display-name section,
+  // so resolve the name once next to the agent state it depends on.
+  const localizedName = agent
+    ? localizedNoticeText(agent.nameI18n, i18n.language) || agent.name
+    : '';
   const [providers, setProviders] = React.useState<AgentProvider[]>([]);
   const [status, setStatus] = React.useState<AgentTakeoverStatus | null>(null);
   const [diagnostics, setDiagnostics] = React.useState<AgentDiagnosticNotice[]>([]);
@@ -260,7 +266,7 @@ const PluginCliPage: React.FC = () => {
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState('');
   const [busyProviderId, setBusyProviderId] = React.useState<string | null>(null);
-  const [restoreBusy, setRestoreBusy] = React.useState(false);
+  const [unapplyBusy, setUnapplyBusy] = React.useState(false);
   const [providerModal, setProviderModal] = React.useState<ProviderModalState | null>(null);
   const [modelModal, setModelModal] = React.useState<AgentModelModalState | null>(null);
   // Model fetch and connectivity open the shared dialogs, so the page only
@@ -499,23 +505,57 @@ const PluginCliPage: React.FC = () => {
   };
 
   /**
-   * The app's config still points at the old model; re-engage so an applied
-   * takeover reflects the edit without a second manual click.
+   * Save an applied provider through the same unapply → write → re-engage
+   * sequence the native CLI pages use (`saveProviderWithGatewayReengage`):
+   * the agent config must leave the gateway before the row is written, and a
+   * failed write must not silently leave the agent unapplied.
+   *
+   * `providerWasApplied` must be captured before the unapply clears the DB
+   * `is_applied` flag. The helper never rolls the DB back: when the write
+   * fails, the row keeps the previous value, the takeover is re-engaged, and
+   * the caller surfaces the error.
    */
-  const reapplyAppliedProvider = React.useCallback(async (
-    saved: AgentProvider,
-    previousDefaultModel: string,
-  ) => {
-    if (!saved.isApplied || !takeoverActive || saved.defaultModel === previousDefaultModel) {
-      return;
+  const saveProviderWithTakeoverReengage = React.useCallback(async (
+    providerWasApplied: boolean,
+    fallbackProviderId: string,
+    write: () => Promise<AgentProvider>,
+  ): Promise<{ saved: AgentProvider; reengaged: boolean }> => {
+    if (!providerWasApplied || !takeoverActive) {
+      return { saved: await write(), reengaged: false };
     }
+
+    setStatus(await restoreAgentDirect(agentId));
+
+    let saved: AgentProvider | null = null;
+    let writeError: unknown = null;
     try {
-      setStatus(await applyAgentProvider(agentId, saved.id));
-      message.success(t('agentCli.reappliedNotice'));
+      saved = await write();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
+      writeError = error;
     }
-  }, [agentId, message, t, takeoverActive]);
+
+    let reengageError: unknown = null;
+    try {
+      setStatus(await applyAgentProvider(agentId, saved?.id ?? fallbackProviderId));
+    } catch (error) {
+      reengageError = error;
+    }
+
+    // Mirror the shared helper: always finish, so a failed save cannot drop
+    // the takeover. Both failures keep their own message.
+    if (writeError && reengageError) {
+      throw new Error(
+        `Provider save failed: ${String(writeError)}; re-engaging the gateway also failed: ${String(reengageError)}`,
+      );
+    }
+    if (writeError) {
+      throw writeError;
+    }
+    if (reengageError) {
+      throw reengageError;
+    }
+    return { saved: saved as AgentProvider, reengaged: true };
+  }, [agentId, takeoverActive]);
 
   const handleSubmitProvider = async (values: AgentProviderFormValues) => {
     if (!providerModal) {
@@ -554,23 +594,34 @@ const PluginCliPage: React.FC = () => {
       notes: values.notes ?? '',
     };
     try {
-      const saved = existing
-        ? await updateAgentProvider(agentId, existing.id, input)
-        : await createAgentProvider(agentId, input);
-      message.success(t('agentCli.saved'));
+      const providerWasApplied = existing?.isApplied === true;
+      const { reengaged } = await saveProviderWithTakeoverReengage(
+        providerWasApplied,
+        existing?.id ?? '',
+        () => (existing
+          ? updateAgentProvider(agentId, existing.id, input)
+          : createAgentProvider(agentId, input)),
+      );
+      message.success(
+        reengaged
+          ? t('agentCli.reappliedNotice', { tool: localizedName })
+          : t('agentCli.saved'),
+      );
       setProviderModal(null);
-      await reapplyAppliedProvider(saved, source?.defaultModel ?? '');
       await loadAll(true);
     } catch (error) {
       // The dialog stays open (the page keeps `providerModal`); the user can
-      // fix the input and retry.
+      // fix the input and retry. The row keeps whatever the write stored and
+      // the takeover was re-engaged, so the list must be refreshed.
       message.error(error instanceof Error ? error.message : String(error));
+      await loadAll(true);
     }
   };
 
   /**
-   * Persist a model-list change. A changed default model on the applied
-   * provider must be re-applied, otherwise the app keeps the old model id.
+   * Persist a model-list change through the same re-engage wrapper as the
+   * provider dialog, so an applied provider's edit always unapplies the agent
+   * before the write and re-applies afterwards.
    *
    * `notes` is deliberately absent: the backend treats a missing `notes` as
    * "keep the stored note", so model saves, model fetches and plugin syncs
@@ -581,20 +632,23 @@ const PluginCliPage: React.FC = () => {
     models: AgentModel[],
     defaultModel?: string,
   ) => {
-    const saved = await updateAgentProvider(agentId, provider.id, {
-      name: provider.name,
-      baseUrl: provider.baseUrl,
-      apiKey: provider.apiKey,
-      apiFormat: provider.apiFormat,
-      defaultModel: defaultModel ?? provider.defaultModel,
-      models,
-    });
     try {
-      await reapplyAppliedProvider(saved, provider.defaultModel);
+      const { saved } = await saveProviderWithTakeoverReengage(
+        provider.isApplied,
+        provider.id,
+        () => updateAgentProvider(agentId, provider.id, {
+          name: provider.name,
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          apiFormat: provider.apiFormat,
+          defaultModel: defaultModel ?? provider.defaultModel,
+          models,
+        }),
+      );
+      return saved;
     } finally {
       await loadAll(true);
     }
-    return saved;
   };
 
   // ---- Full model management (`capabilities.models.management = "full"`) ----
@@ -761,7 +815,7 @@ const PluginCliPage: React.FC = () => {
     try {
       const next = await applyAgentProvider(agentId, provider.id);
       setStatus(next);
-      message.success(t('agentCli.appliedNotice'));
+      message.success(t('agentCli.appliedNotice', { tool: localizedName }));
       await loadAll(true);
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
@@ -770,17 +824,17 @@ const PluginCliPage: React.FC = () => {
     }
   };
 
-  const handleRestore = async () => {
-    setRestoreBusy(true);
+  const handleUnapply = async () => {
+    setUnapplyBusy(true);
     try {
       const next = await restoreAgentDirect(agentId);
       setStatus(next);
-      message.success(t('agentCli.restoredNotice'));
+      message.success(t('agentCli.unappliedNotice', { tool: localizedName }));
       await loadAll(true);
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
     } finally {
-      setRestoreBusy(false);
+      setUnapplyBusy(false);
     }
   };
 
@@ -1250,34 +1304,51 @@ const PluginCliPage: React.FC = () => {
         : undefined,
   });
 
-  const buildCardActions = (provider: AgentProvider): ProviderCardActions => ({
-    onEdit: () => openEditModal(provider),
-    onCopy: () => handleCopyProvider(provider),
-    onDelete: () => handleDelete(provider),
-    deleteDisabledReason: provider.isApplied ? t('agentCli.deleteApplied') : undefined,
-    onSyncPluginModels: provider.pluginProviderId
-      ? () => void handleSyncPluginModels(provider)
-      : undefined,
-    onFetchModels: agent?.ui.supportsModelFetch
-      ? () => handleOpenFetchModels(provider)
-      : undefined,
-    // The grid has no model section; without this the full-management model
-    // list would become unreachable after switching to the compact layout.
-    onAddModel: modelManagement ? () => openAddModelModal(provider) : undefined,
-    onTestConnectivity: () => handleOpenModelTest(provider),
-    primaryAction: {
-      label: takeoverActive && provider.isApplied
-        ? t('agentCli.restoreDirect')
-        : t('agentCli.apply'),
-      onClick: () => (takeoverActive && provider.isApplied
-        ? void handleRestore()
-        : void handleApply(provider)),
-      loading: busyProviderId === provider.id || restoreBusy,
-      disabled: provider.isDisabled,
-      disabledReason: provider.isDisabled ? t('agentCli.disabled') : undefined,
-      locked: provider.isDisabled,
-    },
-  });
+  const buildCardActions = (provider: AgentProvider): ProviderCardActions => {
+    const showsUnapply = takeoverActive && provider.isApplied;
+    // A plugin agent never talks to the upstream provider directly: applying
+    // writes the gateway URL into the agent's own config, and unapplying
+    // restores the agent's official configuration (Antigravity goes back to
+    // Google login). This is NOT the native CLIs' "restore direct" (which
+    // writes the provider's endpoint into the CLI), so protocol comparison
+    // must not gate it; only a missing backup makes the unapply impossible.
+    const unapplyUnavailable = provider.isApplied && takeoverActive
+      && status !== null && !status.canRestoreDirect;
+    const primaryBlockedReason = provider.isDisabled
+      ? t('agentCli.disabled')
+      : showsUnapply && unapplyUnavailable
+        ? t('agentCli.state.restoreUnavailable')
+        : undefined;
+    const primaryBlocked = provider.isDisabled
+      || (showsUnapply && unapplyUnavailable);
+    return {
+      onEdit: () => openEditModal(provider),
+      onCopy: () => handleCopyProvider(provider),
+      onDelete: () => handleDelete(provider),
+      deleteDisabledReason: provider.isApplied ? t('agentCli.deleteApplied') : undefined,
+      onSyncPluginModels: provider.pluginProviderId
+        ? () => void handleSyncPluginModels(provider)
+        : undefined,
+      onFetchModels: agent?.ui.supportsModelFetch
+        ? () => handleOpenFetchModels(provider)
+        : undefined,
+      // The grid has no model section; without this the full-management model
+      // list would become unreachable after switching to the compact layout.
+      onAddModel: modelManagement ? () => openAddModelModal(provider) : undefined,
+      onTestConnectivity: () => handleOpenModelTest(provider),
+      primaryAction: {
+        label: showsUnapply ? t('agentCli.unapply') : t('agentCli.apply'),
+        onClick: () => (showsUnapply ? void handleUnapply() : void handleApply(provider)),
+        loading: busyProviderId === provider.id || unapplyBusy,
+        disabled: primaryBlocked,
+        disabledReason: primaryBlockedReason,
+        // `locked` keeps the greyed action visible with its reason; the shared
+        // renderer reads `tooltip` on that branch.
+        locked: primaryBlocked,
+        tooltip: primaryBlocked ? primaryBlockedReason : undefined,
+      },
+    };
+  };
 
   const buildModelSection = (provider: AgentProvider): ProviderCardModels => {
     const shared: ProviderCardModels = {
@@ -1289,7 +1360,9 @@ const PluginCliPage: React.FC = () => {
         isPrimary: model.id === provider.defaultModel,
       })),
       onSetPrimaryModel: (modelId) => {
-        void updateProviderModels(provider, provider.models, modelId);
+        void updateProviderModels(provider, provider.models, modelId).catch((error: unknown) => {
+          message.error(error instanceof Error ? error.message : String(error));
+        });
       },
       onFetchModels: agent?.ui.supportsModelFetch
         ? () => handleOpenFetchModels(provider)
@@ -1320,7 +1393,9 @@ const PluginCliPage: React.FC = () => {
             provider,
             models,
             provider.defaultModel === modelId ? models[0]?.id ?? '' : provider.defaultModel,
-          );
+          ).catch((error: unknown) => {
+            message.error(error instanceof Error ? error.message : String(error));
+          });
         },
       };
     }
@@ -1551,7 +1626,6 @@ const PluginCliPage: React.FC = () => {
     });
   };
 
-  const localizedName = localizedNoticeText(agent.nameI18n, i18n.language) || agent.name;
   const localizedDescription =
     localizedNoticeText(agent.descriptionI18n, i18n.language) || agent.description;
   const promptInstructions = agent.library?.instructions?.trim() ?? '';
@@ -1575,6 +1649,14 @@ const PluginCliPage: React.FC = () => {
       && !(notice.code === 'google_login_conflict' && officialAccountsMode === 'detect'),
   );
   const alertDiagnostics = diagnostics.filter((notice) => notice.level === 'error');
+  // `takeover_applied` is the normal state: the applied card's tag owns that
+  // fact, so no persistent banner. Only abnormal takeover states need a line
+  // under the description (stopped gateway, drifted files, missing backups…).
+  const takeoverWarning = status
+    && status.state !== 'not_taken_over'
+    && status.state !== 'takeover_applied'
+    ? status
+    : null;
   const hintLines: string[] = [];
   const seenHints = new Set<string>();
   const addHintLine = (text: string) => {
@@ -1792,9 +1874,29 @@ const PluginCliPage: React.FC = () => {
       {localizedDescription ? (
         <Text
           type="secondary"
-          style={{ display: 'block', fontSize: 12, marginBottom: warningDiagnostics.length > 0 ? 4 : 16 }}
+          style={{
+            display: 'block',
+            fontSize: 12,
+            marginBottom: takeoverWarning || warningDiagnostics.length > 0 ? 4 : 16,
+          }}
         >
           {localizedDescription}
+        </Text>
+      ) : null}
+
+      {takeoverWarning ? (
+        <Text type="warning" style={{ display: 'block', fontSize: 12, marginBottom: 12 }}>
+          <WarningOutlined style={{ marginRight: 6 }} />
+          {[
+            stateLabel(takeoverWarning.state, t),
+            takeoverWarning.baseOrigin
+              ? `${t('agentCli.gatewayOrigin')}: ${takeoverWarning.baseOrigin}`
+              : '',
+            takeoverWarning.model
+              ? `${t('agentCli.defaultModel')}: ${takeoverWarning.model}`
+              : '',
+            takeoverWarning.message ?? '',
+          ].filter(Boolean).join(' · ')}
         </Text>
       ) : null}
 
@@ -1833,27 +1935,6 @@ const PluginCliPage: React.FC = () => {
           />
         );
       })}
-
-      {takeoverActive && status ? (
-        <Alert
-          type={status.state === 'takeover_applied' ? 'success' : 'warning'}
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={stateLabel(status.state, t)}
-          description={[
-            status.baseOrigin ? `${t('agentCli.gatewayOrigin')}: ${status.baseOrigin}` : '',
-            status.model ? `${t('agentCli.defaultModel')}: ${status.model}` : '',
-            status.message ?? '',
-          ].filter(Boolean).join(' · ')}
-          action={
-            status.canRestoreDirect ? (
-              <Button size="small" loading={restoreBusy} onClick={() => void handleRestore()}>
-                {t('agentCli.restoreDirect')}
-              </Button>
-            ) : undefined
-          }
-        />
-      ) : null}
 
       <ProviderListSection
         sectionId={`agent-cli-${agent.id}-providers`}
@@ -2055,13 +2136,15 @@ const PluginCliPage: React.FC = () => {
   );
 };
 
+/**
+ * Label for the abnormal takeover states only. `takeover_applied` is the
+ * normal case and carries no page-level line; `not_taken_over` never renders.
+ */
 function stateLabel(
   state: AgentTakeoverStatus['state'],
   t: (key: string) => string,
 ): string {
   switch (state) {
-    case 'takeover_applied':
-      return t('agentCli.state.takeoverApplied');
     case 'gateway_stopped':
       return t('agentCli.state.gatewayStopped');
     case 'outdated_origin':
@@ -2071,7 +2154,7 @@ function stateLabel(
     case 'restore_unavailable':
       return t('agentCli.state.restoreUnavailable');
     default:
-      return t('agentCli.state.notTakenOver');
+      return '';
   }
 }
 

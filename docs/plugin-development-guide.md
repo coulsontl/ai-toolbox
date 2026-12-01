@@ -659,7 +659,7 @@ export function diagnose({ probes }) {
 - 恢复只回滚被管理字段与被删除的 key，用户后来新增/修改的其它字段保留；接管时新建的文件会被删除；二次接管复用第一份备份，并保留首轮的“原本是否存在”状态与字段清单。
 - 目标文件在接管后被外部删除时，恢复会从备份把原文件写回；接管时新建的文件视为已清理，不会把恢复卡死。
 - 配置文件被外部修改后状态显示为 `drifted`，不会静默覆盖；恢复时按字段级 patch 尽量保留用户改动。
-- 应用/恢复通过插件页完成；删除已应用的 provider 或停用 agent 会先恢复直连。
+- 应用/取消应用通过插件页完成；删除已应用的 provider 或停用 agent 会先取消应用。插件 agent **没有直连 provider 的模式**：应用写网关地址，取消应用恢复 agent 的官方配置（例如 Antigravity 回到 Google 登录），因此界面文案是「取消应用」而不是原生 CLI 的「恢复直连」。
 
 ### 8.4 网关路由
 
@@ -676,7 +676,7 @@ export function diagnose({ probes }) {
 1. 安装后打开对应 Tab，添加一个供应商并应用；
 2. 检查配置文件中 `gateway.url` 指向 `/agent/<id>/v1`，`gateway.enabled` 为真；
 3. 在 CLI 里发一条消息，确认网关请求日志的 app type 是 `agent:<id>`（声明了 `usageGroup` 时是该分组）；
-4. 点击“恢复直连”，确认原文件其余字段未变化。
+4. 点击「取消应用」，确认原文件其余字段未变化，agent 回到官方配置。
 
 ### 8.6 能力声明与暂不支持范围
 
@@ -707,7 +707,7 @@ export function diagnose({ probes }) {
 
 `sessionTool` 接入后，供应商 / 提示词下方出现共享的 `SessionManagerPanel`，语义与原生 CLI 完全一致（本地/WSL 来源、时间筛选、列表、导出、导入、删除、详情）。它不新增插件专属 IPC，也不读取插件凭据：`sessionTool` 必须是共享会话管理器已支持、并且实际解析该产品会话存储的工具 id。共享 `antigravity` 工具只读取 Antigravity CLI（`agy`）的 `~/.gemini/antigravity-cli`（`conversations/*.db` 与 `brain/...`），而 Antigravity **App** 的会话在 `~/.gemini/antigravity`（`.pb` + `conversation_summaries.db`），两者数据完全不同；共享管理器没有 App 解析器，因此内置 Antigravity App 刻意不声明 `sessionTool`，声明它只会把 CLI 会话显示到 App 页面。未知 id 时页面隐藏该区块，避免挂载后每个列表请求都失败。
 
-`models.management = "full"` 接入后，模型列表从供应商弹窗移到卡片：「添加/编辑」使用共享 `ModelFormModal`（含「选择预设模型」入口，按供应商 `apiFormat` 选择预设目录），行上提供编辑、复制、删除、设为主模型与拖拽排序，工具栏提供批量删除。复制走「新增」流程并预填副本（id 为 `<原 id>-copy`、名称追加 ` copy`），由用户改成新 id，避免生成重复 id。供应商弹窗保留连接字段，保存时原样保留已存的 `models` / `defaultModel`。删除或改名正在使用的默认模型时，默认模型跟随调整；若该供应商已接管，前端会自动重新 apply，让 CLI 配置指向新模型。内置 Antigravity 已声明 `models: { management: "full" }`。
+`models.management = "full"` 接入后，模型列表从供应商弹窗移到卡片：「添加/编辑」使用共享 `ModelFormModal`（含「选择预设模型」入口，按供应商 `apiFormat` 选择预设目录），行上提供编辑、复制、删除、设为主模型与拖拽排序，工具栏提供批量删除。复制走「新增」流程并预填副本（id 为 `<原 id>-copy`、名称追加 ` copy`），由用户改成新 id，避免生成重复 id。供应商弹窗保留连接字段，保存时原样保留已存的 `models` / `defaultModel`。删除或改名正在使用的默认模型时，默认模型跟随调整。**保存已应用 provider（供应商弹窗与模型区所有写操作）时，前端按通用 SOP 执行取消应用 → 写 DB → 重新应用（`saveProviderWithTakeoverReengage`，对齐 Codex 的 `saveProviderWithGatewayReengage`）；未应用 provider 只写 DB。** 内置 Antigravity 已声明 `models: { management: "full" }`。
 
 当前版本**暂不支持**：
 
