@@ -35,6 +35,7 @@ import type {
   SessionSubagentMeta,
   SessionTool,
 } from '../types';
+import { isReadOnlySessionTool } from '../types';
 import {
   advanceVisibleContextId,
   formatSessionTitle,
@@ -51,6 +52,10 @@ import styles from './SessionDetailPage.module.less';
 
 interface SessionDetailPageProps {
   tool: SessionTool;
+  /** Overrides the tool's static page prefix, e.g. when hosted on a plugin page. */
+  basePath?: string;
+  /** Overrides how a session's detail URL is built. */
+  buildDetailPath?: (sourcePath: string, subagentSourcePath?: string) => string;
 }
 
 interface SessionDetailLocationState {
@@ -68,7 +73,11 @@ const buildSessionExportFileName = (
   exportFormat: SessionExportFormat,
 ) => `${tool}-session-${session.sessionId}.${exportFormat === 'grok_markdown' ? 'md' : 'json'}`;
 
-const SessionDetailPage: React.FC<SessionDetailPageProps> = ({ tool }) => {
+const SessionDetailPage: React.FC<SessionDetailPageProps> = ({
+  tool,
+  basePath: basePathOverride,
+  buildDetailPath: buildDetailPathOverride,
+}) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
@@ -103,8 +112,17 @@ const SessionDetailPage: React.FC<SessionDetailPageProps> = ({ tool }) => {
     [location.state],
   );
   const isSubagentDetail = Boolean(routeParams?.subagentSourcePath);
-  const basePath = getSessionToolBasePath(tool);
+  const basePath = basePathOverride ?? getSessionToolBasePath(tool);
+  const readOnly = isReadOnlySessionTool(tool);
   const sourcePath = routeParams?.sourcePath;
+  const buildDetailPath = React.useCallback(
+    (sessionSourcePath: string, subagentSourcePath?: string) => (
+      buildDetailPathOverride
+        ? buildDetailPathOverride(sessionSourcePath, subagentSourcePath)
+        : buildSessionDetailPath(tool, sessionSourcePath, subagentSourcePath)
+    ),
+    [buildDetailPathOverride, tool],
+  );
   const pageTitle = detail ? formatSessionTitle(detail.meta) : t('sessionManager.detailTitle');
 
   const shouldShowVisibleFeedback = React.useCallback((visibleContextId?: number) => {
@@ -211,27 +229,27 @@ const SessionDetailPage: React.FC<SessionDetailPageProps> = ({ tool }) => {
     if (!sourcePath) {
       return;
     }
-    navigate(buildSessionDetailPath(tool, sourcePath, subagent.sourcePath), {
+    navigate(buildDetailPath(sourcePath, subagent.sourcePath), {
       state: buildSessionDetailLocationState(
         detailLocationState?.from || basePath,
         detailLocationState?.fromScrollTop,
       ),
     });
-  }, [basePath, detailLocationState, navigate, sourcePath, tool]);
+  }, [basePath, buildDetailPath, detailLocationState, navigate, sourcePath]);
 
   const handleBackToParentDetail = React.useCallback(() => {
     if (!sourcePath) {
       handleBackToList();
       return;
     }
-    navigate(buildSessionDetailPath(tool, sourcePath), {
+    navigate(buildDetailPath(sourcePath), {
       replace: false,
       state: buildSessionDetailLocationState(
         detailLocationState?.from || basePath,
         detailLocationState?.fromScrollTop,
       ),
     });
-  }, [basePath, detailLocationState, handleBackToList, navigate, sourcePath, tool]);
+  }, [basePath, buildDetailPath, detailLocationState, handleBackToList, navigate, sourcePath]);
 
   const handleExportSession = async (sessionDetail: SessionDetail) => {
     const exportMessageKey = `session-export-${tool}`;
@@ -419,8 +437,8 @@ const SessionDetailPage: React.FC<SessionDetailPageProps> = ({ tool }) => {
                 isSubagentDetail={isSubagentDetail}
                 exporting={exporting}
                 canRename={canRenameSession(tool) && !isSubagentDetail}
-                canExport={!isSubagentDetail}
-                canDelete={!isSubagentDetail}
+                canExport={!isSubagentDetail && !readOnly}
+                canDelete={!isSubagentDetail && !readOnly}
                 t={t}
                 onRename={openRenameModal}
                 onExport={() => void handleExportSession(detail)}

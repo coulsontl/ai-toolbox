@@ -7212,9 +7212,7 @@
     "filesTitle": "Configuration files",
     "fileExists": "Exists",
     "fileMissing": "Not created",
-    "gatewayProtocol": "Gateway protocol",
     "gatewayOrigin": "Gateway origin",
-    "usageGroup": "Usage group",
     "syncResult": "Synced {{count}} models ({{added}} added)",
     "fetchSuccess": "Fetched {{count}} models",
     "state": {

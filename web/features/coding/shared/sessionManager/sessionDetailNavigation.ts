@@ -20,6 +20,9 @@ const SESSION_TOOL_BASE_PATH: Record<SessionTool, string> = {
   kimi: '/coding/kimi',
   geminicli: '/coding/geminicli',
   antigravity: '/coding/antigravity',
+  // The App's detail page lives on the plugin route tree; this entry is only a
+  // type-safe fallback, not a static detail route.
+  antigravity_app: '/coding/agent',
   zcode: '/coding/zcode',
   openclaw: '/coding/openclaw',
   opencode: '/coding/opencode',

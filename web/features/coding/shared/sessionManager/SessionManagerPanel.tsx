@@ -52,6 +52,7 @@ import type {
   SessionTimeRange,
   SessionTool,
 } from './types';
+import { isReadOnlySessionTool } from './types';
 import { CODEX_CLEANUP_REPORT_KEYS, requestCodexCleanupPlan } from './codexCleanupOptions';
 import {
   reportCleanupOutcome,
@@ -84,6 +85,8 @@ interface SessionManagerPanelProps {
   extra?: React.ReactNode;
   sourceMode?: SessionSourceMode;
   onSourceModeChange?: (sourceMode: SessionSourceMode) => void;
+  /** Overrides the built-in detail route, for tools hosted on a plugin page. */
+  detailPathBuilder?: (session: SessionMeta) => string;
 }
 
 const PAGE_SIZE = 10;
@@ -196,6 +199,7 @@ interface SessionManagerContentProps {
   sourceMode: SessionSourceMode;
   timeRange: SessionTimeRange;
   showRuntimeSourceTag: boolean;
+  detailPathBuilder?: (session: SessionMeta) => string;
   onAvailableSourcesChange: (sources: SessionSourceOption[]) => void;
   onMetadataRefreshStateChange: (reason: MetadataRefreshReason) => void;
 }
@@ -208,6 +212,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
   sourceMode,
   timeRange,
   showRuntimeSourceTag,
+  detailPathBuilder,
   onAvailableSourcesChange,
   onMetadataRefreshStateChange,
 }) => {
@@ -215,6 +220,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
   const navigate = useNavigate();
   const location = useLocation();
   const { isActive, rememberScrollPosition } = useKeepAlive();
+  const readOnly = isReadOnlySessionTool(tool);
   const [query, setQuery] = React.useState('');
   const [debouncedQuery, setDebouncedQuery] = React.useState('');
   const [pathFilter, setPathFilter] = React.useState('');
@@ -740,6 +746,16 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
     clearSelection();
   }, [clearSelection, debouncedQuery, pathFilter]);
 
+  // A read-only tool offers no selection/bulk actions; drop any selection
+  // inherited from a previously viewed tool on the same cached page.
+  React.useEffect(() => {
+    if (!readOnly) {
+      return;
+    }
+    setSelectionMode(false);
+    setSelectedSourcePaths([]);
+  }, [readOnly]);
+
   const handleImportSession = async () => {
     let selectedImportPath: string | null = null;
 
@@ -803,13 +819,23 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
 
   const handleOpenDetail = React.useCallback((session: SessionMeta) => {
     const fromScrollTop = rememberScrollPosition();
-    navigate(buildSessionDetailPath(tool, session.sourcePath), {
+    const detailPath = detailPathBuilder
+      ? detailPathBuilder(session)
+      : buildSessionDetailPath(tool, session.sourcePath);
+    navigate(detailPath, {
       state: {
         from: location.pathname + location.search,
         fromScrollTop,
       },
     });
-  }, [location.pathname, location.search, navigate, rememberScrollPosition, tool]);
+  }, [
+    detailPathBuilder,
+    location.pathname,
+    location.search,
+    navigate,
+    rememberScrollPosition,
+    tool,
+  ]);
 
   const handleCopyResumeCommand = React.useCallback(async (command: string) => {
     const visibleContextId = captureVisibleContextId();
@@ -1155,15 +1181,17 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
                 : t('sessionManager.totalSessions', { count: total })}
             </Text>
           </div>
-          <Button
-            type="link"
-            size="small"
-            className={styles.actionButton}
-            icon={selectionMode ? <CloseOutlined /> : <CheckOutlined />}
-            onClick={handleSelectionModeToggle}
-          >
-            {selectionMode ? t('sessionManager.cancelSelection') : t('sessionManager.select')}
-          </Button>
+          {!readOnly ? (
+            <Button
+              type="link"
+              size="small"
+              className={styles.actionButton}
+              icon={selectionMode ? <CloseOutlined /> : <CheckOutlined />}
+              onClick={handleSelectionModeToggle}
+            >
+              {selectionMode ? t('sessionManager.cancelSelection') : t('sessionManager.select')}
+            </Button>
+          ) : null}
           {selectionMode ? (
             <>
               <Button
@@ -1200,7 +1228,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
               </Button>
             </>
           ) : null}
-          {!selectionMode ? (
+          {!selectionMode && !readOnly ? (
             <>
               <Button
                 type="link"
@@ -1238,6 +1266,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
               selectedSourcePaths={selectedSourcePathSet}
               selectionMode={selectionMode}
               showRuntimeSourceTag={showRuntimeSourceTag}
+              canDelete={!readOnly}
               onOpenDetail={handleOpenDetail}
               onToggleSelection={toggleSessionSelection}
               onCopyResume={handleCopyResumeCommand}
@@ -1268,6 +1297,7 @@ const SessionManagerPanel: React.FC<SessionManagerPanelProps> = ({
   extra,
   sourceMode: controlledSourceMode,
   onSourceModeChange,
+  detailPathBuilder,
 }) => {
   const { t } = useTranslation();
   const [expanded, setExpanded] = React.useState(false);
@@ -1457,6 +1487,7 @@ const SessionManagerPanel: React.FC<SessionManagerPanelProps> = ({
               sourceMode={effectiveSourceMode}
               timeRange={timeRange}
               showRuntimeSourceTag={showSourceSwitcher && effectiveSourceMode === 'all'}
+              detailPathBuilder={detailPathBuilder}
               onAvailableSourcesChange={handleAvailableSourcesChange}
               onMetadataRefreshStateChange={setMetadataRefreshReason}
             />

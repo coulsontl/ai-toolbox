@@ -21,6 +21,7 @@ interface SessionCardProps extends SessionActions {
   selected: boolean;
   selectionMode: boolean;
   showRuntimeSourceTag: boolean;
+  canDelete: boolean;
 }
 
 const SessionCard = React.memo(function SessionCard({
@@ -28,6 +29,7 @@ const SessionCard = React.memo(function SessionCard({
   selected,
   selectionMode,
   showRuntimeSourceTag,
+  canDelete,
   onOpenDetail,
   onToggleSelection,
   onCopyResume,
@@ -91,17 +93,19 @@ const SessionCard = React.memo(function SessionCard({
           >
             {t('sessionManager.copyResume')}
           </Button>
-          <Button
-            type="link"
-            size="small"
-            danger
-            className={styles.actionButton}
-            icon={<DeleteOutlined />}
-            disabled={selectionMode}
-            onClick={() => onDelete(session)}
-          >
-            {t('common.delete')}
-          </Button>
+          {canDelete ? (
+            <Button
+              type="link"
+              size="small"
+              danger
+              className={styles.actionButton}
+              icon={<DeleteOutlined />}
+              disabled={selectionMode}
+              onClick={() => onDelete(session)}
+            >
+              {t('common.delete')}
+            </Button>
+          ) : null}
         </div>
       </div>
     </div>
@@ -113,6 +117,8 @@ interface SessionListProps extends SessionActions {
   selectedSourcePaths: ReadonlySet<string>;
   selectionMode: boolean;
   showRuntimeSourceTag: boolean;
+  /** Read-only tools hide the per-row delete action. */
+  canDelete: boolean;
 }
 
 const getSessionKey = (session: SessionMeta) => `${session.providerId}-${session.sessionId}-${session.sourcePath}`;
@@ -122,6 +128,7 @@ const SessionList = React.memo(function SessionList({
   selectedSourcePaths,
   selectionMode,
   showRuntimeSourceTag,
+  canDelete,
   onOpenDetail,
   onToggleSelection,
   onCopyResume,
@@ -133,12 +140,22 @@ const SessionList = React.memo(function SessionList({
       selected={selectedSourcePaths.has(session.sourcePath)}
       selectionMode={selectionMode}
       showRuntimeSourceTag={showRuntimeSourceTag}
+      canDelete={canDelete}
       onOpenDetail={onOpenDetail}
       onToggleSelection={onToggleSelection}
       onCopyResume={onCopyResume}
       onDelete={onDelete}
     />
-  ), [selectedSourcePaths, selectionMode, showRuntimeSourceTag, onOpenDetail, onToggleSelection, onCopyResume, onDelete]);
+  ), [
+    canDelete,
+    selectedSourcePaths,
+    selectionMode,
+    showRuntimeSourceTag,
+    onOpenDetail,
+    onToggleSelection,
+    onCopyResume,
+    onDelete,
+  ]);
 
   return (
     <VirtualGrid

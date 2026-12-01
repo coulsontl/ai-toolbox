@@ -195,8 +195,10 @@ pub struct AgentCapabilities {
     pub docs_url: Option<String>,
     /// Session-manager provider id this agent's sessions belong to. The id
     /// must name a shared tool that parses this agent's own storage layout;
-    /// `None` keeps the session section hidden. (The built-in Antigravity App
-    /// declares none: App sessions are not the CLI store `antigravity` reads.)
+    /// `None` keeps the session section hidden. The built-in Antigravity App
+    /// declares `antigravity_app`, a read-only parser of the App's own
+    /// `conversation_summaries.db` (the shared `antigravity` tool reads the
+    /// CLI store instead).
     pub session_tool: Option<String>,
     pub preview_config: bool,
     pub customize_config: bool,
@@ -1709,9 +1711,12 @@ mod tests {
             agent.capabilities.docs_url.as_deref(),
             Some("https://antigravity.google/docs/overview/")
         );
-        // The App's session store differs from the CLI store the shared
-        // `antigravity` session tool parses, so no sessionTool is declared.
-        assert!(agent.capabilities.session_tool.is_none());
+        // The App's session store differs from the CLI store, so it declares
+        // its own read-only session tool instead of the shared `antigravity`.
+        assert_eq!(
+            agent.capabilities.session_tool.as_deref(),
+            Some("antigravity_app")
+        );
         assert!(agent.capabilities.provider_list.batch_test);
         assert!(agent.capabilities.provider_list.drag_sort);
         assert!(agent.capabilities.preview_config);

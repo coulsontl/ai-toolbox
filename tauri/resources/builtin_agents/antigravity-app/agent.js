@@ -22,12 +22,12 @@ export const agent = {
   version: "1.0.0",
   capabilities: {
     docsUrl: "https://antigravity.google/docs/overview/",
-    // No `sessionTool`: the App stores sessions under `~/.gemini/antigravity`
-    // (`.pb` files plus `conversation_summaries.db`), while the shared session
-    // manager's `antigravity` tool only parses the CLI store
-    // (`~/.gemini/antigravity-cli`). They are different data sets and the
-    // shared SessionManagerPanel has no App parser, so declaring one here would
-    // show the CLI's sessions on the App page.
+    // The App has its own read-only session parser: it reads the App's
+    // `~/.gemini/antigravity/conversation_summaries.db` (the FTS shadow table
+    // `conversations_fts_content`) rather than the CLI store the shared
+    // `antigravity` tool parses (`~/.gemini/antigravity-cli`). Sessions are
+    // browse-only: no import, export, delete or rename.
+    sessionTool: "antigravity_app",
     previewConfig: true,
     // The common-config editor only touches the primary JSON file and hides
     // every field the gateway takeover owns.
