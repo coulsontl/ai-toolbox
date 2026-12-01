@@ -193,6 +193,83 @@ async fn privacy_restores_a_gzip_compressed_sse_stream() {
     );
 }
 
+/// A gzip trailer is the only integrity check for the member. If it is corrupt
+/// the decoder must fail the stream; the gateway then renders its protocol
+/// error event instead of ending the chunked body as if the member completed.
+#[tokio::test]
+async fn privacy_gzip_corrupt_trailer_renders_a_stream_error() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = RunningGateway::new_for_api_format_with_privacy(
+        &upstream_url,
+        "custom",
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_upstream(&listener).await;
+        let request = read_mock_request(&mut socket, "/v1/responses").await;
+        let placeholder =
+            find_privacy_placeholder(&request).expect("redacted request carries a placeholder");
+        let plaintext = format!(
+            "data: {}\n\n",
+            json!({
+                "type":"response.output_text.delta",
+                "delta": format!("mail {placeholder}"),
+                "item_id":"msg_1","output_index":0,"content_index":0
+            })
+        );
+        let mut compressed = gzip(plaintext.as_bytes());
+        let crc_offset = compressed.len() - 8;
+        compressed[crc_offset] ^= 0xff;
+        write_mock_reply_with_headers(
+            &mut socket,
+            200,
+            &[("Content-Encoding", "gzip")],
+            &compressed,
+            true,
+        )
+        .await;
+    });
+
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let mut request = responses_request(vec![json!({
+        "role": "user",
+        "content": "send it to alice@example.com"
+    })]);
+    request["stream"] = json!(true);
+    let response = client
+        .post(&gateway.url)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_encoding = response.headers().get("content-encoding").cloned();
+    let bytes = response.bytes().await.unwrap();
+    upstream.await.unwrap();
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    assert!(content_encoding.is_none());
+    let text = String::from_utf8(bytes.to_vec()).expect("restored stream is UTF-8");
+    assert!(
+        text.contains("mail alice@example.com"),
+        "frames decoded before the trailer check still reach the client: {text}"
+    );
+    assert!(
+        text.contains("event: response.failed"),
+        "a corrupt trailer must not look like a clean end of stream: {text}"
+    );
+    assert!(
+        text.contains("privacy_restore_failed"),
+        "the client must see the privacy restore failure category: {text}"
+    );
+    assert!(
+        text.contains("gzip trailer crc mismatch"),
+        "the failure detail must reach the client: {text}"
+    );
+}
+
 /// Privacy restoration has no streaming decoder for this coding, so the turn
 /// must fail explicitly instead of passing compressed bytes through (which
 /// would leak the request-side placeholder) or parsing them as UTF-8.
