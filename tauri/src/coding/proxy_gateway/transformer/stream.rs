@@ -1,6 +1,7 @@
 use super::gemini::{
-    gemini_finish_to_openai_finish, gemini_stream_error, gemini_usage_to_llm, llm_usage_to_gemini,
-    merge_gemini_function_call_part, synthesize_gemini_tool_id,
+    gemini_finish_to_openai_finish, gemini_object_arguments_value, gemini_stream_error,
+    gemini_usage_to_llm, llm_usage_to_gemini, merge_gemini_function_call_part,
+    synthesize_gemini_tool_id,
 };
 use super::kernel::ConversionContext;
 use super::llm::Usage;
@@ -2321,6 +2322,11 @@ struct TargetStreamState {
     /// Tracks Chat target tool indices already opened (`value = name_emitted`)
     /// so subsequent argument deltas omit repeated `id`/`type`/`name`.
     emitted_chat_tools: HashMap<usize, bool>,
+    /// Maps source tool indices (Responses `output_index`, Anthropic
+    /// content-block index, …) onto the contiguous `0..n-1` Chat
+    /// `tool_calls[].index` values clients use to assemble the call array.
+    chat_tool_index_by_source: HashMap<usize, usize>,
+    next_chat_tool_index: usize,
     seen_response_tools: HashMap<usize, TargetResponseToolState>,
     responses_next_output_index: usize,
     responses_reasoning_started: bool,
@@ -2380,6 +2386,7 @@ struct TargetResponseToolState {
 #[derive(Debug, Clone, Default)]
 struct TargetGeminiToolState {
     id: String,
+    tool_type: String,
     name: String,
     arguments: String,
 }
@@ -3516,6 +3523,11 @@ impl TargetStreamState {
                 arguments,
             } => {
                 let mut out = self.ensure_chat_start();
+                // The source index is only an internal correlation key (a
+                // Responses `output_index` also counts the message item, so the
+                // first tool can be 1 or 2). Chat clients assemble tool calls
+                // by array position and require contiguous indices from 0.
+                let chat_index = self.chat_tool_index(index);
                 if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                     let mut custom = json!({
                         "call_id": id.clone(),
@@ -3527,7 +3539,7 @@ impl TargetStreamState {
                     out.push(self.chat_chunk(
                         json!({
                             "tool_calls": [{
-                                "index": index,
+                                "index": chat_index,
                                 "id": id,
                                 "type": TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
                                 "function": {"name": ""},
@@ -3546,7 +3558,7 @@ impl TargetStreamState {
                     *sent_name = true;
                 }
                 let mut tool_call_entry = json!({
-                    "index": index,
+                    "index": chat_index,
                     "function": function
                 });
                 if is_first_chunk {
@@ -3580,40 +3592,32 @@ impl TargetStreamState {
                 }
                 let mut out = self.ensure_chat_start();
                 self.finished = true;
-                // OpenAI include_usage wire: usage-only chunk with empty choices before finish.
-                // Normalize source-protocol usage keys (input_tokens/output_tokens) into Chat shape.
-                // The tier echo rides on this top-level chunk (the same place
-                // OpenAI puts it), re-rendered from the source dialect so the
-                // gateway's usage collector — which observes the converted
-                // stream — still bills the confirmed tier.
-                let mut usage_chunk = json!({
-                    "id": if self.id.is_empty() { "chatcmpl_gateway" } else { &self.id },
-                    "object": "chat.completion.chunk",
-                    "model": self.model,
-                    "choices": []
-                });
+                // Chat target contract: usage/service_tier are metadata on the
+                // terminal choice chunk, never a separate `choices: []` frame.
+                // The OpenAI include_usage spec allows that empty-choices tail,
+                // but strict clients (Antigravity's hub parser) reject the
+                // whole turn on it. Normalize source-protocol usage keys
+                // (input_tokens/output_tokens) into Chat shape; the tier echo
+                // stays top-level so the gateway's usage collector — which
+                // observes the converted stream — still bills it.
+                let finish_reason = match reason.as_deref() {
+                    Some("length") => "length",
+                    Some("tool_calls") => "tool_calls",
+                    Some("refusal") | Some("content_filter") | Some("sensitive") => {
+                        "content_filter"
+                    }
+                    Some("cancelled") | Some("canceled") => "cancelled",
+                    _ => "stop",
+                };
+                let mut finish_chunk = self.chat_chunk_value(json!({}), Some(finish_reason));
                 if let Some(usage) = usage.as_ref() {
-                    usage_chunk["usage"] =
+                    finish_chunk["usage"] =
                         llm_usage_to_unified_value(&unified_value_to_usage(usage));
                 }
                 if let Some(service_tier) = service_tier.as_ref() {
-                    usage_chunk["service_tier"] = json!(service_tier);
+                    finish_chunk["service_tier"] = json!(service_tier);
                 }
-                if usage.is_some() || service_tier.is_some() {
-                    out.push(sse_event(None, &usage_chunk));
-                }
-                out.push(self.chat_chunk(
-                    json!({}),
-                    Some(match reason.as_deref() {
-                        Some("length") => "length",
-                        Some("tool_calls") => "tool_calls",
-                        Some("refusal") | Some("content_filter") | Some("sensitive") => {
-                            "content_filter"
-                        }
-                        Some("cancelled") | Some("canceled") => "cancelled",
-                        _ => "stop",
-                    }),
-                ));
+                out.push(sse_event(None, &finish_chunk));
                 out.push(sse_done());
                 out
             }
@@ -3621,19 +3625,30 @@ impl TargetStreamState {
     }
 
     fn chat_chunk(&self, delta: Value, finish_reason: Option<&str>) -> Vec<u8> {
-        sse_event(
-            None,
-            &json!({
-                "id": if self.id.is_empty() { "chatcmpl_gateway" } else { &self.id },
-                "object": "chat.completion.chunk",
-                "model": self.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason
-                }]
-            }),
-        )
+        sse_event(None, &self.chat_chunk_value(delta, finish_reason))
+    }
+
+    fn chat_chunk_value(&self, delta: Value, finish_reason: Option<&str>) -> Value {
+        json!({
+            "id": if self.id.is_empty() { "chatcmpl_gateway" } else { &self.id },
+            "object": "chat.completion.chunk",
+            "model": self.model,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason
+            }]
+        })
+    }
+
+    fn chat_tool_index(&mut self, source_index: usize) -> usize {
+        if let Some(index) = self.chat_tool_index_by_source.get(&source_index) {
+            return *index;
+        }
+        let index = self.next_chat_tool_index;
+        self.next_chat_tool_index += 1;
+        self.chat_tool_index_by_source.insert(source_index, index);
+        index
     }
 
     fn write_responses(&mut self, event: UnifiedStreamEvent) -> Vec<Vec<u8>> {
@@ -3865,19 +3880,22 @@ impl TargetStreamState {
             UnifiedStreamEvent::ToolCall {
                 index,
                 id,
+                tool_type,
                 name,
                 arguments,
-                ..
             } => {
                 let tool = self.pending_gemini_tools.entry(index).or_default();
                 if !id.is_empty() {
                     tool.id = id;
                 }
+                if !tool_type.is_empty() {
+                    tool.tool_type = tool_type;
+                }
                 if !name.is_empty() {
                     tool.name = name;
                 }
                 tool.arguments.push_str(&arguments);
-                self.flush_gemini_tool_calls(false)
+                self.flush_gemini_tool_calls(false, false)
             }
             UnifiedStreamEvent::Finish {
                 reason,
@@ -3912,6 +3930,7 @@ impl TargetStreamState {
         }
         let mut out = self.flush_gemini_tool_calls(
             self.pending_gemini_finish_reason.as_deref() == Some("tool_calls"),
+            true,
         );
         // Chat providers may send their final usage after finish_reason.
         if usage.is_none() && !force {
@@ -3935,7 +3954,9 @@ impl TargetStreamState {
             self.gemini_emitted_signature = true;
         }
         let finish_reason = match self.pending_gemini_finish_reason.take().as_deref() {
-            Some("length") => "MAX_TOKENS",
+            Some("length") | Some("max_tokens") | Some("model_context_window_exceeded") => {
+                "MAX_TOKENS"
+            }
             Some("refusal") | Some("content_filter") | Some("sensitive") => "SAFETY",
             _ => "STOP",
         };
@@ -3947,12 +3968,12 @@ impl TargetStreamState {
         out
     }
 
-    fn flush_gemini_tool_calls(&mut self, force_all: bool) -> Vec<Vec<u8>> {
+    fn flush_gemini_tool_calls(&mut self, force_all: bool, terminal: bool) -> Vec<Vec<u8>> {
         let mut tool_indexes = self
             .pending_gemini_tools
             .iter()
             .filter_map(|(index, tool)| {
-                self.gemini_tool_arguments_value(tool, force_all)
+                self.gemini_tool_arguments_value(tool, force_all, terminal)
                     .map(|_| *index)
             })
             .collect::<Vec<_>>();
@@ -3963,7 +3984,7 @@ impl TargetStreamState {
             let Some(tool) = self.pending_gemini_tools.remove(&index) else {
                 continue;
             };
-            let Some(args) = self.gemini_tool_arguments_value(&tool, force_all) else {
+            let Some(args) = self.gemini_tool_arguments_value(&tool, force_all, terminal) else {
                 continue;
             };
             let mut part = json!({
@@ -4000,6 +4021,7 @@ impl TargetStreamState {
         &self,
         tool: &TargetGeminiToolState,
         force_all: bool,
+        terminal: bool,
     ) -> Option<Value> {
         if tool.name.is_empty() {
             return None;
@@ -4008,8 +4030,17 @@ impl TargetStreamState {
         if arguments.is_empty() {
             return force_all.then(|| json!({}));
         }
+        if tool.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
+            // Custom tools stream raw text with no JSON-completeness signal, so
+            // they are only flushed at the terminal point (or when the finish
+            // reason forces it); Gemini clients expect each `functionCall`
+            // part to carry complete arguments. Wrap under the same `input`
+            // field the declaration exposes.
+            return (force_all || terminal).then(|| json!({ "input": tool.arguments }));
+        }
         serde_json::from_str::<Value>(arguments)
             .ok()
+            .map(gemini_object_arguments_value)
             .or_else(|| force_all.then(|| json!({})))
     }
 
@@ -4028,11 +4059,19 @@ impl TargetStreamState {
         if let Some(finish_reason) = finish_reason {
             candidate["finishReason"] = json!(finish_reason);
         }
+        let response_id = if self.id.is_empty() {
+            "gemini_gateway"
+        } else {
+            self.id.as_str()
+        };
         let mut payload = json!({
-            "responseId": self.id,
-            "modelVersion": self.model,
+            "responseId": response_id,
             "candidates": [candidate]
         });
+        // An empty `modelVersion` is meaningless to clients; omit it instead.
+        if !self.model.is_empty() {
+            payload["modelVersion"] = json!(self.model);
+        }
         if let Some(usage) = usage {
             payload["usageMetadata"] = usage;
         }

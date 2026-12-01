@@ -1713,6 +1713,26 @@ pub fn is_supported_cli(cli_key: GatewayCliKey) -> bool {
     )
 }
 
+/// Whether any enabled CLI or plugin-agent takeover manifest exists.
+///
+/// A takeover rewrites a client's config to point at this gateway, so the
+/// gateway must come back with the app even when the standalone
+/// `enabled_on_startup` option is off. Unreadable manifests are ignored here:
+/// they are reported by the per-CLI status, and refusing to start would leave
+/// every healthy takeover pointing at a dead port.
+pub fn has_active_takeover(paths: &ProxyGatewayPaths) -> bool {
+    GatewayCliKey::supported_mvp()
+        .into_iter()
+        .filter(|cli_key| is_supported_cli(*cli_key))
+        .any(|cli_key| {
+            matches!(
+                read_manifest(paths, cli_key),
+                Ok(Some(manifest)) if manifest.enabled
+            )
+        })
+        || agent::has_active_takeover(paths)
+}
+
 async fn resolve_targets(
     db: &SqliteDbState,
     cli_key: GatewayCliKey,
@@ -6742,6 +6762,27 @@ base_url = "http://127.0.0.1:9999/v1"
         );
 
         assert!(!blocks_gateway_stop(&status));
+    }
+
+    #[test]
+    fn has_active_takeover_follows_manifest_enabled_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        assert!(!has_active_takeover(&paths));
+
+        let mut manifest = CliProxyManifest::new(
+            GatewayCliKey::Claude,
+            "http://127.0.0.1:37123".to_string(),
+            "2026-05-17T00:00:00Z".to_string(),
+            GatewayProxyMode::Single,
+            "provider-1".to_string(),
+        );
+        write_manifest(&paths, GatewayCliKey::Claude, &manifest).unwrap();
+        assert!(has_active_takeover(&paths));
+
+        manifest.enabled = false;
+        write_manifest(&paths, GatewayCliKey::Claude, &manifest).unwrap();
+        assert!(!has_active_takeover(&paths));
     }
 
     #[test]

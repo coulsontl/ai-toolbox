@@ -39,10 +39,15 @@ pub async fn proxy_gateway_start_if_enabled_on_startup(
     app: &tauri::AppHandle,
 ) -> Result<Option<ProxyGatewayStatus>, String> {
     let settings = settings::load_settings_from_sqlite_state(sqlite_state)?;
-    if !settings.enabled_on_startup {
+    let paths = proxy_gateway_paths(app)?;
+    // A live takeover is a stronger signal than the standalone startup option:
+    // every CLI / plugin agent whose config was rewritten points at this
+    // gateway, so leaving it stopped after an app restart breaks those clients.
+    // The user cannot stop the gateway while a takeover is active either, so
+    // re-engaging here matches that invariant.
+    if !settings.enabled_on_startup && !super::cli_proxy::has_active_takeover(&paths) {
         return Ok(None);
     }
-    let paths = proxy_gateway_paths(app)?;
 
     let mut manager = gateway_state
         .manager

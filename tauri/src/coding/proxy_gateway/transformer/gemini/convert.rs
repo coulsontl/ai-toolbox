@@ -2,7 +2,7 @@ use super::super::llm::{
     ApiFormat, Choice, DocumentUrl, Function, FunctionCall, GoogleTools, ImageUrl, Message,
     MessageContent, MessageContentPart, Request, RequestType, Response, Stop, Tool, ToolCall,
     ToolChoice, Usage, TOOL_TYPE_FUNCTION, TOOL_TYPE_GOOGLE_CODE_EXECUTION,
-    TOOL_TYPE_GOOGLE_SEARCH, TOOL_TYPE_GOOGLE_URL_CONTEXT,
+    TOOL_TYPE_GOOGLE_SEARCH, TOOL_TYPE_GOOGLE_URL_CONTEXT, TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
 use super::super::shared::signature::{
     decode_signature_for, encode_signature, metadata_signature, metadata_signature_raw,
@@ -14,9 +14,9 @@ use super::super::shared::tool_media::{
 };
 use super::super::shared::{
     budget_tokens_to_reasoning_effort, extract_error_code, extract_error_message,
-    extract_error_type, instruction_hoist_plan, json_string, placement_for_api_format,
-    reasoning_effort_to_budget_tokens, stop_from_value, tool_arguments_value,
-    tool_choice_from_gemini,
+    extract_error_type, instruction_hoist_plan, json_string, normalize_function_parameters_owned,
+    placement_for_api_format, reasoning_effort_to_budget_tokens, stop_from_value,
+    tool_arguments_value, tool_choice_from_gemini,
 };
 use super::{synthesize_gemini_tool_id, SYNTHETIC_GEMINI_TOOL_ID_PREFIX};
 use serde_json::{json, Map, Value};
@@ -481,6 +481,26 @@ fn is_gemini_document_mime(mime: &str) -> bool {
         || normalized.starts_with("text/")
 }
 
+/// Infer an image MIME type from a remote URL's path extension. Gemini
+/// `fileData` for images needs `mimeType`; unknown extensions stay unset
+/// rather than guessing a wrong value (AxonHub 833853eb / cbe84256).
+fn gemini_image_mime_from_url(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        _ => None,
+    }
+}
+
 fn gemini_function_response_text(response: Option<&Value>) -> String {
     match response {
         Some(Value::String(text)) => text.clone(),
@@ -702,7 +722,15 @@ pub fn llm_request_to_gemini(request: Request) -> Value {
     if !generation_config.is_empty() {
         body["generationConfig"] = Value::Object(generation_config);
     }
-    if let Some(tool_config) = gemini_tool_config(request.tool_choice) {
+    let has_strict_function_tool = request
+        .tools
+        .iter()
+        .any(|tool| tool.function.as_ref().and_then(|function| function.strict) == Some(true));
+    let mut tool_config = gemini_tool_config(request.tool_choice);
+    if has_strict_function_tool {
+        apply_gemini_strict_tool_mode(&mut tool_config);
+    }
+    if let Some(tool_config) = tool_config {
         body["toolConfig"] = tool_config;
     }
     if !request.tools.is_empty() {
@@ -711,18 +739,40 @@ pub fn llm_request_to_gemini(request: Request) -> Value {
             .tools
             .iter()
             .filter_map(|tool| {
-                let function = tool.function.as_ref()?;
-                let parameters = function
-                    .parameters_json_schema
-                    .clone()
-                    .or_else(|| function.parameters.clone())
+                let (name, description, parameters) = match tool.function.as_ref() {
+                    Some(function) => (
+                        function.name.clone(),
+                        function.description.clone(),
+                        function
+                            .parameters_json_schema
+                            .clone()
+                            .or_else(|| function.parameters.clone()),
+                    ),
+                    None => {
+                        // Responses custom tools carry no `function`; declare
+                        // them as a function taking the raw `input` string so
+                        // the model can call them and `tool_choice` names
+                        // resolve to a declared tool. Chat-compatible custom
+                        // tools already have `function` and keep their shape.
+                        let custom = tool.response_custom_tool.as_ref()?;
+                        if custom.name.trim().is_empty() {
+                            return None;
+                        }
+                        (
+                            custom.name.clone(),
+                            custom.description.clone(),
+                            Some(gemini_custom_tool_parameters()),
+                        )
+                    }
+                };
+                let parameters = parameters
                     .map(gemini_function_parameters_value)
                     .unwrap_or_else(|| {
                         GeminiFunctionParameters::Schema(empty_gemini_function_parameters())
                     });
                 let mut declaration = Map::new();
-                declaration.insert("name".to_string(), json!(function.name));
-                declaration.insert("description".to_string(), json!(function.description));
+                declaration.insert("name".to_string(), json!(name));
+                declaration.insert("description".to_string(), json!(description));
                 match parameters {
                     GeminiFunctionParameters::Schema(schema) => {
                         declaration.insert("parameters".to_string(), schema);
@@ -773,14 +823,19 @@ enum GeminiFunctionParameters {
 }
 
 fn gemini_function_parameters_value(parameters: Value) -> GeminiFunctionParameters {
-    match parameters {
-        Value::Object(object) if object.is_empty() => {
-            GeminiFunctionParameters::Schema(empty_gemini_function_parameters())
+    let mut schema = normalize_function_parameters_owned(Some(parameters));
+    if let Some(object) = schema.as_object_mut() {
+        if object.get("type").and_then(Value::as_str) == Some("object")
+            && !object.contains_key("properties")
+        {
+            object.insert("properties".to_string(), json!({}));
         }
-        other if requires_parameters_json_schema(&other) => {
-            GeminiFunctionParameters::JsonSchema(strip_json_schema_meta_keywords(other))
-        }
-        other => GeminiFunctionParameters::Schema(other),
+    }
+    strip_gemini_json_schema_meta(&mut schema);
+    if requires_parameters_json_schema(&schema) {
+        GeminiFunctionParameters::JsonSchema(schema)
+    } else {
+        GeminiFunctionParameters::Schema(schema)
     }
 }
 
@@ -788,60 +843,147 @@ fn empty_gemini_function_parameters() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
-fn requires_parameters_json_schema(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(requires_parameters_json_schema),
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            matches!(
-                key.as_str(),
-                "$schema"
-                    | "$ref"
-                    | "$defs"
-                    | "definitions"
-                    | "additionalProperties"
-                    | "unevaluatedProperties"
-                    | "patternProperties"
-                    | "oneOf"
-                    | "allOf"
-                    | "anyOf"
-                    | "const"
-                    | "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "dependentRequired"
-                    | "dependentSchemas"
-                    | "contains"
-                    | "minContains"
-                    | "maxContains"
-                    | "prefixItems"
-                    | "exclusiveMinimum"
-                    | "exclusiveMaximum"
-                    | "multipleOf"
-                    | "examples"
-            ) || requires_parameters_json_schema(value)
-        }),
-        _ => false,
-    }
+fn gemini_custom_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "input": { "type": "string" }
+        },
+        "required": ["input"]
+    })
 }
 
-fn strip_json_schema_meta_keywords(value: Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(strip_json_schema_meta_keywords)
-                .collect(),
-        ),
-        Value::Object(object) => Value::Object(
-            object
-                .into_iter()
-                .filter_map(|(key, value)| {
-                    (key != "$schema").then(|| (key, strip_json_schema_meta_keywords(value)))
-                })
-                .collect(),
-        ),
-        other => other,
+/// Legacy Gemini `Schema` keywords. Anything outside this set must use
+/// `parametersJsonSchema` instead (AxonHub 81029467-compatible behavior).
+const LEGACY_GEMINI_SCHEMA_KEYS: &[&str] = &[
+    "type",
+    "format",
+    "title",
+    "description",
+    "nullable",
+    "enum",
+    "maxItems",
+    "minItems",
+    "properties",
+    "required",
+    "minProperties",
+    "maxProperties",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "example",
+    "propertyOrdering",
+    "default",
+    "minimum",
+    "maximum",
+    "items",
+    "anyOf",
+];
+
+fn requires_parameters_json_schema(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        // A schema must be an object; booleans/arrays/scalars cannot be
+        // expressed in Gemini's legacy Schema message.
+        return true;
+    };
+    match object.get("type") {
+        // Missing `type` is valid in legacy schemas (e.g. `anyOf` branches);
+        // an array or non-string `type` is not representable.
+        None | Some(Value::String(_)) => {}
+        Some(_) => return true,
+    }
+    if let Some(enum_values) = object.get("enum") {
+        let Some(enum_items) = enum_values.as_array() else {
+            return true;
+        };
+        if enum_items.iter().any(|item| !item.is_string()) {
+            // Legacy Gemini Schema only supports string enums; boolean and
+            // numeric enums need full JSON Schema.
+            return true;
+        }
+    }
+    for (key, child) in object {
+        if !LEGACY_GEMINI_SCHEMA_KEYS.contains(&key.as_str()) {
+            // Be conservative: unknown keywords may carry semantics the
+            // legacy Schema message cannot express.
+            return true;
+        }
+        match key.as_str() {
+            "properties" => {
+                let Some(properties) = child.as_object() else {
+                    return true;
+                };
+                if properties.values().any(requires_parameters_json_schema) {
+                    return true;
+                }
+            }
+            "anyOf" => {
+                let Some(branches) = child.as_array() else {
+                    return true;
+                };
+                if branches.is_empty() || branches.iter().any(requires_parameters_json_schema) {
+                    return true;
+                }
+            }
+            "items" => {
+                if requires_parameters_json_schema(child) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Remove `$schema` / `$id` only where a schema is expected. Data-valued keys
+/// (`default`, `examples`, `const`, `enum`, …) keep their literal payloads so
+/// property names and data objects are never rewritten.
+fn strip_gemini_json_schema_meta(value: &mut Value) {
+    let Value::Object(object) = value else {
+        return;
+    };
+    object.remove("$schema");
+    object.remove("$id");
+    for (key, child) in object.iter_mut() {
+        match key.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Some(map) = child.as_object_mut() {
+                    for schema in map.values_mut() {
+                        strip_gemini_json_schema_meta(schema);
+                    }
+                }
+            }
+            "dependencies" => {
+                // Values are either a schema or a property-name array; only
+                // the schema form is traversed.
+                if let Some(map) = child.as_object_mut() {
+                    for schema in map.values_mut() {
+                        strip_gemini_json_schema_meta(schema);
+                    }
+                }
+            }
+            "items" | "prefixItems" | "allOf" | "anyOf" | "oneOf" => match child {
+                Value::Array(schemas) => {
+                    for schema in schemas {
+                        strip_gemini_json_schema_meta(schema);
+                    }
+                }
+                schema => strip_gemini_json_schema_meta(schema),
+            },
+            "additionalItems"
+            | "contains"
+            | "propertyNames"
+            | "additionalProperties"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "contentSchema"
+            | "not"
+            | "if"
+            | "then"
+            | "else" => strip_gemini_json_schema_meta(child),
+            _ => {}
+        }
     }
 }
 
@@ -1071,11 +1213,11 @@ fn llm_message_to_gemini_content(message: Message) -> Value {
                                     }
                                 }));
                             } else if !image.url.is_empty() {
-                                parts.push(json!({
-                                    "fileData": {
-                                        "fileUri": image.url
-                                    }
-                                }));
+                                let mut file_data = json!({ "fileUri": image.url });
+                                if let Some(mime_type) = gemini_image_mime_from_url(&image.url) {
+                                    file_data["mimeType"] = json!(mime_type);
+                                }
+                                parts.push(json!({ "fileData": file_data }));
                             }
                         }
                     }
@@ -1121,7 +1263,10 @@ fn llm_message_to_gemini_content(message: Message) -> Value {
     for (tool_position, tool_call) in tool_calls.into_iter().enumerate() {
         let mut function_call = json!({
             "name": tool_call.function.name,
-            "args": tool_arguments_value(&tool_call.function.arguments)
+            "args": gemini_function_call_arguments_value(
+                &tool_call.tool_type,
+                &tool_call.function.arguments
+            )
         });
         if !tool_call.id.starts_with(SYNTHETIC_GEMINI_TOOL_ID_PREFIX) && !tool_call.id.is_empty() {
             function_call["id"] = json!(tool_call.id);
@@ -1145,7 +1290,34 @@ fn llm_message_to_gemini_content(message: Message) -> Value {
         }
         parts.push(part);
     }
+    if !message.refusal.is_empty() {
+        // Gemini has no refusal part; keep the refusal text instead of
+        // emitting an empty `parts` array (or dropping it from responses).
+        parts.push(json!({ "text": message.refusal }));
+    }
     json!({ "role": role, "parts": parts })
+}
+
+/// Shape a tool call's raw arguments into Gemini `functionCall.args`, which is
+/// `google.protobuf.Struct` and therefore must always be a JSON object.
+pub(crate) fn gemini_function_call_arguments_value(tool_type: &str, raw_arguments: &str) -> Value {
+    if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
+        // Responses custom tools stream raw text, not JSON. Expose it through
+        // the same single `input` field used by the synthesized declaration.
+        if raw_arguments.trim().is_empty() {
+            return json!({});
+        }
+        return json!({ "input": raw_arguments });
+    }
+    gemini_object_arguments_value(tool_arguments_value(raw_arguments))
+}
+
+pub(crate) fn gemini_object_arguments_value(value: Value) -> Value {
+    match value {
+        Value::Object(_) => value,
+        Value::String(text) => json!({ "input": text }),
+        other => json!({ "value": other }),
+    }
 }
 
 fn append_gemini_tool_result_batch(
@@ -1291,7 +1463,10 @@ fn value_contains_json_ref_key(value: &Value) -> bool {
 fn gemini_stop_sequences(stop: Option<Stop>) -> Option<Vec<String>> {
     match stop {
         Some(Stop::String(text)) if !text.is_empty() => Some(vec![text]),
-        Some(Stop::Multiple(items)) if !items.is_empty() => Some(items),
+        // Gemini accepts at most 5 stop sequences.
+        Some(Stop::Multiple(items)) if !items.is_empty() => {
+            Some(items.into_iter().take(5).collect())
+        }
         _ => None,
     }
 }
@@ -1333,6 +1508,26 @@ fn gemini_tool_config(choice: Option<ToolChoice>) -> Option<Value> {
             }
         })),
         None => None,
+    }
+}
+
+/// Strict function tools request schema-validated arguments (AxonHub
+/// 81029467). Gemini has no per-tool strict flag, so promote an AUTO or absent
+/// function-calling mode to VALIDATED while explicit NONE/ANY/named choices
+/// keep their mode.
+fn apply_gemini_strict_tool_mode(tool_config: &mut Option<Value>) {
+    let Some(config) = tool_config.as_mut() else {
+        *tool_config = Some(json!({
+            "functionCallingConfig": {"mode": "VALIDATED"}
+        }));
+        return;
+    };
+    if config
+        .pointer("/functionCallingConfig/mode")
+        .and_then(Value::as_str)
+        == Some("AUTO")
+    {
+        config["functionCallingConfig"]["mode"] = json!("VALIDATED");
     }
 }
 
@@ -1532,7 +1727,7 @@ pub(crate) fn gemini_finish_to_openai_finish(
 
 fn openai_finish_to_gemini_finish(reason: Option<&str>) -> &'static str {
     match reason {
-        Some("length") | Some("max_tokens") => "MAX_TOKENS",
+        Some("length") | Some("max_tokens") | Some("model_context_window_exceeded") => "MAX_TOKENS",
         Some("refusal") | Some("content_filter") | Some("sensitive") => "SAFETY",
         _ => "STOP",
     }
