@@ -11965,3 +11965,177 @@ fn kernel_fails_a_stream_whose_single_event_exceeds_the_buffer_limit() {
         "kernel must stop consuming after the oversized event"
     );
 }
+
+/// An Anthropic client learns the prompt count from `message_start`, which a
+/// converted stream writes before the OpenAI-style upstream reports usage in a
+/// trailing chunk. The writer therefore fills that frame from the request
+/// estimate; the final `message_delta` must still carry the upstream counts.
+#[test]
+fn anthropic_request_estimate_fills_message_start_of_converted_stream() {
+    let request_route = ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat);
+    let (_, context) = convert_request_value_with_context(
+        request_route,
+        json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 128,
+            "system": "You are a helpful assistant.",
+            "messages": [{
+                "role": "user",
+                "content": "Please summarize the following article about distributed systems in detail."
+            }],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a local file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }
+            }]
+        }),
+    )
+    .unwrap();
+    let estimate = context
+        .estimated_prompt_tokens
+        .expect("an Anthropic-to-Chat conversion must carry a prompt estimate");
+    assert!(
+        estimate > 10,
+        "estimate should cover the request: {estimate}"
+    );
+
+    let mut kernel = StreamKernel::with_context(request_route.reverse(), context);
+    let mut output = push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_estimate","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+    );
+    output.push_str(&push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_estimate","model":"model-a","choices":[{"index":0,"delta":{"content":"hello"}}]}
+
+"#,
+    ));
+    output.push_str(&push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_estimate","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+"#,
+    ));
+    output.push_str(&push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_estimate","model":"model-a","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+
+"#,
+    ));
+    output.push_str(&finish_stream(&mut kernel));
+
+    let values = sse_data_values(&output);
+    let message_start = values
+        .iter()
+        .find(|value| value["type"] == "message_start")
+        .expect("message_start");
+    assert_eq!(message_start["message"]["usage"]["input_tokens"], estimate);
+    let message_delta = values
+        .iter()
+        .find(|value| value["type"] == "message_delta")
+        .expect("message_delta");
+    assert_eq!(message_delta["usage"]["input_tokens"], 9);
+    assert_eq!(message_delta["usage"]["output_tokens"], 2);
+}
+
+/// A usage-only chunk padded with all-zero counters is a placeholder, not the
+/// final usage. Finalizing on it would end the Anthropic stream with zeros and
+/// drop the real counts that arrive in the next chunk.
+#[test]
+fn chat_zero_usage_only_chunk_does_not_end_anthropic_stream() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::AnthropicMessages,
+    ));
+
+    push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_zero_usage","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+    );
+    push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_zero_usage","model":"model-a","choices":[{"index":0,"delta":{"content":"hello"}}]}
+
+"#,
+    );
+    let finish = push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_zero_usage","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+"#,
+    );
+    assert!(finish.contains("event: content_block_stop"));
+    assert!(!finish.contains("event: message_delta"));
+
+    let zero_usage = push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_zero_usage","model":"model-a","choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+"#,
+    );
+    assert!(
+        zero_usage.is_empty(),
+        "a zero usage-only chunk must not finalize: {zero_usage}"
+    );
+
+    let real_usage = push_stream_chunk(
+        &mut kernel,
+        r#"data: {"id":"chat_zero_usage","model":"model-a","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}
+
+"#,
+    );
+    let values = sse_data_values(&real_usage);
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0]["type"], "message_delta");
+    assert_eq!(values[0]["usage"]["input_tokens"], 10);
+    assert_eq!(values[0]["usage"]["output_tokens"], 3);
+    assert_eq!(values[1]["type"], "message_stop");
+    assert!(finish_stream(&mut kernel).is_empty());
+}
+
+/// Anthropic requires `stop_sequences` to be an array; an OpenAI Chat client
+/// may send a single string, which must be wrapped instead of forwarded as-is.
+#[test]
+fn chat_string_stop_becomes_anthropic_stop_sequences_array() {
+    let anthropic = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 64,
+            "stop": "END",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(anthropic["stop_sequences"], json!(["END"]));
+
+    let multiple = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 64,
+            "stop": ["END", "STOP"],
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(multiple["stop_sequences"], json!(["END", "STOP"]));
+
+    let absent = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .unwrap();
+    assert!(absent.get("stop_sequences").is_none());
+}

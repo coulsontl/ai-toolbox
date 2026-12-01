@@ -192,6 +192,7 @@ flowchart TD
 - Gemini source 的 stream route 转到非 Gemini target 时，runtime 会在 body 里写 `stream=true`。
 - `strip_thinking_for_retry` 只用于 thinking/signature 兼容 4xx 后的重试，不是正常转换前的默认行为。
 - 真正结构转换只发生在 `convert_request_body_with_context()`。转 Anthropic target 时，`reasoning_effort` 写成哪种 thinking 形态由 transformer 按目标模型分代决定（issue #437）：4.5 及更早只接受 `thinking.type=enabled` + `budget_tokens`，4.6+ 必须用 `thinking.type=adaptive` + `output_config.effort`。分档用旧模型白名单实现（`shared/thinking_config.rs::LEGACY_THINKING_BUDGET_MODEL_MARKERS`），未列出的**含 `claude` 的** id（含未来新模型）默认按 adaptive 处理；不含 `claude` 的 id（DeepSeek/GLM/Kimi 等 Anthropic 兼容中转）继续用旧式 budget。
+- Chat/Responses 入站的字符串 `stop` 进入 IR 后是 `Stop::String`；Anthropic 的 `stop_sequences` 只接受数组，因此 Anthropic outbound 用 `shared::stop_to_anthropic_value` 把单值包装成单元素数组（多值仍输出数组，缺省不写字段）。标量 `stop_to_value` 只用于 OpenAI 系目标。回归见 `chat_string_stop_becomes_anthropic_stop_sequences_array`。
 - Anthropic 入站 `output_config.effort` 的 Claude 五档 `low/medium/high/xhigh/max` 原样映射到 IR `reasoning_effort`（issue #452）：`xhigh` 即 Claude Desktop 的 “Extra”，`extra_high` 是其别名，`max` 不再降级为 `xhigh`。无 effort 时 `thinking.type=adaptive` 仍映射 `xhigh`，`enabled + budget_tokens` 继续走 `shared/thinking_config.rs::budget_tokens_to_reasoning_effort` 阈值。
 - 转换后如果 target 是 Gemini，runtime 可能用 `GeminiShadowStore` 回放上一轮带 `thoughtSignature` 的 model functionCall。
 - 转换后如果 target 是 OpenAI Responses，runtime 可能补 `prompt_cache_key` fallback。
@@ -371,6 +372,7 @@ Responses 的每个 `function_call` / `custom_tool_call` 是独立 input item，
 ```rust
 pub struct ConversionContext {
     pub codex_tool_context: Option<CodexToolContext>,
+    pub estimated_prompt_tokens: Option<u64>,
 }
 ```
 
@@ -381,6 +383,7 @@ pub struct ConversionContext {
 - 不落库。
 - 不跨请求复用。
 - runtime 不解释 `codex_tool_context` 的协议细节。
+- `estimated_prompt_tokens` 只在 Anthropic client → 非 Anthropic 上游的结构转换中生成：`llm/estimate.rs` 对转换后的 IR 请求做启发式估算（CJK 字符按 1/1.5、其他非空白字符按 1/4、任意非空字符串至少 1 token；图片 +128；工具定义、工具调用、文档计入；reasoning 两个别名只算一次）。它只用于给回给 Anthropic client 的 `message_start.usage.input_tokens` 填一个请求级值，不进入最终 `message_delta`、不写入 usage 记录；identity route 与 Responses/compact 专用路径不生成估算。没有估算时 writer 回退 `1`。
 
 当前 `OpenAiResponses` 转其它协议时会按实际扩展生成两种粒度的 `CodexToolContext`：
 
@@ -400,7 +403,7 @@ pub struct ConversionContext {
 
 不要把三个 context 混在一起：
 
-- `ConversionContext`：transformer 拥有的 request-scoped 协议映射状态，当前只包含 `CodexToolContext`。
+- `ConversionContext`：transformer 拥有的 request-scoped 协议映射状态，当前包含 `CodexToolContext` 与 Anthropic `message_start` 的请求级 prompt 估算。
 - `transformer_metadata`：统一 IR 内部的 request/response roundtrip sidecar，保存 raw-only Responses fragment、reasoning context、provider-local block 等转换信息；只服务当前转换链路，不是 runtime side store。
 - `PipelineContext`：runtime middleware 的 request-scoped 状态，当前包含 provider type、target protocol 和 billing CCH；它不负责保存 transformer 的工具映射。
 - `PreparedUpstreamBody`：runtime request preparation 的聚合结果，持有转换 context、pipeline/context、lossy warnings 和 xAI 等 provider-local 本次 attempt 状态；它必须跨越上游请求到客户端响应链路。
@@ -414,7 +417,7 @@ Anthropic source 的输入/缓存用量以 `message_start` 为准，但有两条
 
 修正按**整块原子**处理：`message_delta` 的 `input_tokens` 决定该块是否被采纳——更大的陈旧值使整块（含其缓存计数）被丢弃，不会出现 fresh 来自修正快照、cached 来自陈旧快照；已修正后又收到相同 `input_tokens` 的块仍可带来最终缓存计数。修正块内的缓存计数接受非负整数（显式 `0` 是真实测量，会清空起始估算），`cache_creation` 只接受对象；`null`、负数、字符串等非法值一律忽略，不会把合法起始值静默清零。delta 省略缓存字段时保留起始缓存值。同一轮快照不累加、不推测缓存，也不影响 content/tool/finish 与 SSE 终态。
 
-同协议直通链路（Claude → Anthropic 兼容上游，identity route）不经过 `StreamKernel`，由 `usage_parser::SseUsageCollector` 负责，语义与转换层一致：带正数 `input_tokens` 的 `message_delta` 按累计快照**替换**输入/缓存计数，更大的陈旧值整块丢弃（连同其缓存计数），已修正后的等值重复仍可带来最终缓存计数，`output_tokens` 只增不减，缓存写入总量被替换时 1h 占比同步重算；`input_tokens: 0` 是占位（全缓存轮次）而不是陈旧块，其缓存计数照常采纳。网关自产的转换流不适用上游估算修正规则：`StreamKernel` 写 Anthropic 目标时的 `message_start` 固定是 `{input_tokens:1, output_tokens:1}` 占位，真实统计在最终 `message_delta`，因此 `write_streaming_body` 按 `source_protocol != target_protocol` 标记 `gateway_generated` 并跳过该规则。非流式聚合 `AnthropicSseAggregate::merge_anthropic_delta_usage` 与隐私脱敏逐事件路径（`is_anthropic_cumulative_usage_snapshot_bytes`）各自实现同一语义，回归见 `anthropic_delta_usage_*`、`sse_usage_collector_*` 与 `privacy::tests::anthropic_cumulative_delta_usage_replaces_start_estimate`。回归入口为 transformer 的 `anthropic_zero_start_usage_accepts_final_counts_without_changing_content`、`anthropic_final_usage_snapshot_wins_across_multiple_deltas`、`anthropic_smaller_delta_input_corrects_context_estimate`、`anthropic_corrected_delta_input_keeps_start_cache_when_delta_omits_it`、`anthropic_corrected_delta_input_ignores_illegal_cache_values`、`anthropic_corrected_delta_adopts_explicit_zero_cache_count`、`anthropic_stale_delta_block_does_not_overwrite_corrected_cache`、`anthropic_repeated_corrected_input_adopts_final_cache_counters`、`anthropic_uncorrected_equal_delta_input_keeps_start_counts`，usage_parser 的 `sse_usage_collector_treats_anthropic_delta_usage_as_cumulative_snapshot`、`sse_usage_collector_keeps_start_input_when_delta_reports_placeholder_input`，非流式聚合的 `anthropic_delta_usage_replaces_context_estimate`、`anthropic_delta_usage_keeps_start_when_input_is_placeholder_or_stale`、`anthropic_delta_usage_without_input_merges_output_counters`，以及真实 HTTP/SQLite 的 `usage_http::anthropic_final_usage_survives_http_conversion_and_sqlite_without_body_logging`、`usage_http::anthropic_smaller_delta_input_replaces_context_estimate_in_sqlite`。
+同协议直通链路（Claude → Anthropic 兼容上游，identity route）不经过 `StreamKernel`，由 `usage_parser::SseUsageCollector` 负责，语义与转换层一致：带正数 `input_tokens` 的 `message_delta` 按累计快照**替换**输入/缓存计数，更大的陈旧值整块丢弃（连同其缓存计数），已修正后的等值重复仍可带来最终缓存计数，`output_tokens` 只增不减，缓存写入总量被替换时 1h 占比同步重算；`input_tokens: 0` 是占位（全缓存轮次）而不是陈旧块，其缓存计数照常采纳。网关自产的转换流不适用上游估算修正规则：`StreamKernel` 写 Anthropic 目标时的 `message_start` usage 是客户端可见的请求级估算（见 §9 的 `estimated_prompt_tokens`；无估算时回退 `input_tokens:1, output_tokens:1`），真实统计在最终 `message_delta`。因此 `write_streaming_body` 按 `source_protocol != target_protocol` 标记 `gateway_generated` 并跳过该规则；`SseUsageCollector` 与隐私脱敏的逐事件 `observe_usage` 都先把该帧的 `message.usage` 剥离再合并（保留 `message.id`，使 Claude 会话记录仍能按 envelope id 做成本对账），估算绝不进入落库用量。非流式聚合 `AnthropicSseAggregate::merge_anthropic_delta_usage` 与隐私脱敏逐事件路径（`is_anthropic_cumulative_usage_snapshot_bytes`）各自实现同一语义，回归见 `anthropic_delta_usage_*`、`sse_usage_collector_*` 与 `privacy::tests::anthropic_cumulative_delta_usage_replaces_start_estimate`。回归入口为 transformer 的 `anthropic_zero_start_usage_accepts_final_counts_without_changing_content`、`anthropic_final_usage_snapshot_wins_across_multiple_deltas`、`anthropic_smaller_delta_input_corrects_context_estimate`、`anthropic_corrected_delta_input_keeps_start_cache_when_delta_omits_it`、`anthropic_corrected_delta_input_ignores_illegal_cache_values`、`anthropic_corrected_delta_adopts_explicit_zero_cache_count`、`anthropic_stale_delta_block_does_not_overwrite_corrected_cache`、`anthropic_repeated_corrected_input_adopts_final_cache_counters`、`anthropic_uncorrected_equal_delta_input_keeps_start_counts`，usage_parser 的 `sse_usage_collector_treats_anthropic_delta_usage_as_cumulative_snapshot`、`sse_usage_collector_keeps_start_input_when_delta_reports_placeholder_input`，非流式聚合的 `anthropic_delta_usage_replaces_context_estimate`、`anthropic_delta_usage_keeps_start_when_input_is_placeholder_or_stale`、`anthropic_delta_usage_without_input_merges_output_counters`，以及真实 HTTP/SQLite 的 `usage_http::anthropic_final_usage_survives_http_conversion_and_sqlite_without_body_logging`、`usage_http::anthropic_smaller_delta_input_replaces_context_estimate_in_sqlite`。
 
 `StreamKernel` 的处理模型：
 
@@ -460,6 +463,7 @@ SSE 转换要求边读边写，不 full-buffer。结束事件要幂等处理，�
 - 一旦识别到 JSON/SSE error、空 error event、transport `fail()`、Responses failed 或 source parser `StreamError`，`StreamKernel` 必须进入 error terminal。后续 source block 被忽略，EOF 也不能再生成正常 Chat stop、Responses completed 或 Gemini finish。
 - target writer 已输出 error envelope 后，正常完成事件不能再次出现；error 与 completed/stop/`message_stop` 必须保持互斥。
 - Gemini target 与 Anthropic/Responses 一样延后没有 usage 的 finish：先保留 reason，等后续 Chat `choices:[]` 用量事件或正常 EOF 再发唯一 `finishReason`，保留 `MAX_TOKENS` 等真实原因。等待期间遇到 error 只发错误，不先输出成功终态。回归见 `chat_stream_to_gemini_waits_for_usage_only_chunk_before_finish` 和 `chat_stream_to_gemini_without_usage_preserves_eof_reason_or_late_error`。
+- **全零 usage 不是终态证据**：部分 provider（ModelScope 等）给每个 chunk 都垫一个全零 `usage` 对象，含 `choices:[]` 的 usage-only chunk。`trusted_chat_stream_usage` 只在 usage 至少有一个正计数时才返回它；全零占位既不触发 `Finish`/`message_delta`/`message_stop`/`response.completed`，也不能消耗暂存的 finish reason，后续携带真实计数的 chunk 仍可正常终结。真实终态仍按 EOF 兜底。回归见 `chat_zero_usage_only_chunk_does_not_end_anthropic_stream`。
 
 runtime 在进入 transformer 前后还会包一些 provider/runtime stream adapter：
 
@@ -1389,6 +1393,13 @@ AxonHub 主要用于查询统一 IR、公共协议转换和完整生命周期：
   - **F. Gemini-behind-Chat 工具 schema 适配（cc-switch `1963028e`，issue #9168/#10032）**：新增 `runtime/compat/gemini_chat_schema.rs`，在 Chat 目标 generic 之后的 `apply_provider_body_compat_after_generic` 挂载。只有解析后的上游模型为 Gemini（允许 relay 前缀、大小写不敏感）时才删除 schema 节点上的非字符串 `enum`（`type:"string"` 节点保留字符串成员；非字符串节点删除 `enum` 并把 `Allowed values: ...` 追加到 `description`）；所有 Chat 目标都删除 Codex multi-agent v2 的非标准 `encrypted` 关键字。递归只进入 schema 关键字，不进入 `default` / `examples` / `const`；除 `encrypted` 清理外，其它模型与不含 `encrypted` 的 schema、参数名保持字节不变（含 `encrypted` 的工具 schema 在升级后首次请求会有一次性前缀变化）。这是 schema-shape 变换，不改变路由、认证或请求方言，也不构成按 URL/模型名推断供应商身份的例外。回归：`gemini_chat_schema` 模块 7 个用例、`chat_tool_schema_compat_reaches_the_outbound_adapter_for_gemini`。
   - **其余增量判定**：cc-switch 其它触及 proxy 的提交中，`de730a6d`（空 arguments done 不覆盖流式增量）与 `148c1005`（推理 item id 稳定性）本仓已有等价实现；其余为 cc-switch 自身的 UI / 会话面板 / 计费展示或与本仓 4×4 聊天矩阵无关的供应商特例。AxonHub 的 6 个提交仅涉及 Ollama 出站 `max_completion_tokens -> options.num_predict` 等本仓已覆盖的行为，不逐行移植。继续拒绝仅凭 URL 或模型名猜测供应商身份的启发式；F 的模型门控只决定 schema 形状适配，不改变 provider 身份判定。
   - **验证（2026-11-30）**：`cargo test --no-default-features --lib --jobs 2` 4,127 passed / 0 failed / 16 ignored；`cargo test --no-default-features --test coding --jobs 2` 262 passed / 0 failed；`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/utils/gatewayFormatters.test.ts` 37 passed / 0 failed。新增代码经 `rustfmt --edition 2021 --config skip_children=true --check` 无差异；仓库既有文件级格式噪音未整文件重排。
+
+- **2026-12-01 AxonHub 定点吸收（Anthropic client 三条）**：参考本地 AxonHub snapshot `54987c8c`（分支 `feat/force-array-stop`），只读审阅，未 checkout、未改动。吸收三项：
+  - **A. Anthropic client 的 `message_start` 请求级 input 估算（参考 AxonHub `847e5919`，其 #2749）**：新增 `transformer/llm/estimate.rs::estimate_prompt_tokens` 与 `ConversionContext.estimated_prompt_tokens`，只在 Anthropic client → 非 Anthropic 上游的结构转换中，对转换后的 IR 请求计算启发式 prompt 数；`StreamKernel` 写 Anthropic 目标的 `message_start.usage.input_tokens` 用它替代固定的 `1`，最终 `message_delta` 仍是上游真实计数。估算只对客户端可见，`SseUsageCollector` 与隐私脱敏都会剥掉该帧 usage（保留 message id 供 envelope 对账）。**不吸收** AxonHub 同提交的跨请求校准缓存（按会话前缀匹配已结算 usage）：那需要 server 级缓存/数据库采样，超出本机代理的单请求作用域；本仓用无状态启发式覆盖同一用户体验缺口。回归：`estimate.rs` 4 个单测、`anthropic_request_estimate_fills_message_start_of_converted_stream`、`sse_usage_collector_ignores_converted_stream_prompt_estimate`，以及隐私矩阵全协议/全 CLI 往返。
+  - **B. 终态判定看 usage 内容而不是 chunk 形状（参考 AxonHub `0fa12b22`，其 #2696）**：`trusted_chat_stream_usage` 要求 usage 至少一个正计数，全零对象（ModelScope 等每帧垫的占位）不再被当作最终用量；含 `choices:[]` 的零值 usage-only chunk 不触发终态，也不会消耗暂存的 finish reason。回归：`chat_zero_usage_only_chunk_does_not_end_anthropic_stream`。
+  - **C. stop 的数组形状（参考 AxonHub `feat/force-array-stop` 的 `9efcad5f`/`54987c8c`）**：AxonHub 处理的是 Anthropic→Chat 方向把单元素数组压成字符串；本仓对应的反向缺口是 Chat/Responses 的字符串 `stop` 直接写成标量 `stop_sequences`。新增 `shared::stop_to_anthropic_value`，Anthropic outbound 始终输出数组（单值包装为单元素）。回归：`chat_string_stop_becomes_anthropic_stop_sequences_array`。
+  - **其余判定**：AxonHub 的 `internal/server/` 账号、配额、渠道 transform 选项与前端不在本机 CLI 网关范围；其“按 usage 内容终结”的等价语义本仓已按 B 收口，不引入 provider 开关。
+  - **验证（2026-12-01）**：`cargo test --no-default-features --lib --jobs 2` 4,135 passed / 0 failed / 16 ignored；`cargo test --no-default-features --test coding --jobs 2` 262 passed / 0 failed。新增/改动代码经 `rustfmt --edition 2021 --check` 无差异；仓库既有文件级格式噪音未整文件重排。
 
 ### 19.5 行为同步策略
 

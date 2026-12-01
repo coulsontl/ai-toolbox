@@ -172,8 +172,9 @@ pub struct SseUsageCollector {
     /// final cache counters, while a larger one stays stale noise.
     anthropic_input_from_delta: bool,
     /// Whether the bytes were written by our own conversion layer. Those
-    /// streams already carry the normalized final usage, with a deliberate
-    /// `input_tokens: 1` placeholder in `message_start`, so the upstream
+    /// streams carry a client-facing request estimate in `message_start`
+    /// (never measured usage) and the real final totals in `message_delta`,
+    /// so `message_start` usage must not be recorded and the upstream
     /// "start may be a context estimate" heuristic must not run on them.
     gateway_generated: bool,
     /// True when the stream's `message_start` reported no usable input count
@@ -216,8 +217,8 @@ impl SseUsageCollector {
     }
 
     /// `gateway_generated` marks bytes produced by our own conversion layer;
-    /// their `message_start` usage is a fixed placeholder, so the upstream
-    /// estimate-correction rule must not apply.
+    /// their `message_start` usage is a client-only request estimate (never
+    /// recorded), so the upstream estimate-correction rule must not apply.
     pub fn with_provider_type_and_origin(
         provider_type: Option<&str>,
         gateway_generated: bool,
@@ -431,6 +432,20 @@ impl SseUsageCollector {
         if let Some(tier) = service_tier_from_value(value) {
             self.service_tier = Some(tier);
         }
+        // A converted stream's `message_start` carries the client-facing
+        // request estimate, not upstream usage; recording it would replace the
+        // real trailing counts with a guess (the estimate can exceed them).
+        // Drop only the usage so the envelope id (which Claude clients record
+        // in their session log) still reaches cost reconciliation.
+        let estimate_stripped;
+        let value = if self.gateway_generated
+            && value.get("type").and_then(Value::as_str) == Some("message_start")
+        {
+            estimate_stripped = strip_message_start_usage(value);
+            &estimate_stripped
+        } else {
+            value
+        };
         if let Some(placeholder) = anthropic_start_input_placeholder(value) {
             self.anthropic_start_input_placeholder = placeholder;
         }
@@ -466,6 +481,26 @@ fn is_anthropic_cumulative_usage_snapshot(value: &Value) -> bool {
             .pointer("/usage/input_tokens")
             .and_then(Value::as_u64)
             .is_some_and(|tokens| tokens > 0)
+}
+
+/// Removes the client-facing request estimate from a converted
+/// `message_start` while keeping the message id for envelope tracking.
+fn strip_message_start_usage(value: &Value) -> Value {
+    let mut stripped = value.clone();
+    if let Some(message) = stripped.get_mut("message").and_then(Value::as_object_mut) {
+        message.remove("usage");
+    }
+    stripped
+}
+
+/// Bytes variant for the privacy redactor, which sees one SSE `data` payload
+/// at a time. Returns `None` when the payload is not a `message_start`.
+pub(crate) fn strip_message_start_usage_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let value = serde_json::from_slice::<Value>(bytes).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("message_start") {
+        return None;
+    }
+    serde_json::to_vec(&strip_message_start_usage(&value)).ok()
 }
 
 /// `Some(true)` when the block is an Anthropic `message_start` whose usage
@@ -1517,6 +1552,26 @@ data: {"type":"message_delta","usage":{"output_tokens":35}}
         upstream.push_chunk(GatewayCliKey::Claude, delta);
         let usage = upstream.finish(GatewayCliKey::Claude);
         assert_eq!(usage.input_tokens, Some(1));
+    }
+
+    #[test]
+    fn sse_usage_collector_ignores_converted_stream_prompt_estimate() {
+        // The converted `message_start` carries a client-facing request
+        // estimate that can exceed the real prompt count. It must not be
+        // recorded, or the larger guess would survive the max-merge.
+        let mut converted = SseUsageCollector::with_provider_type_and_origin(None, true);
+        converted.push_chunk(
+            GatewayCliKey::Claude,
+            b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_estimate\",\"usage\":{\"input_tokens\":900,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\n",
+        );
+        converted.push_chunk(
+            GatewayCliKey::Claude,
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}\n\n",
+        );
+        let usage = converted.finish(GatewayCliKey::Claude);
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert_eq!(usage.envelope_id.as_deref(), Some("msg_estimate"));
     }
 
     #[test]

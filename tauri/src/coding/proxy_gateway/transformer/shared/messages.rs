@@ -424,6 +424,17 @@ pub fn stop_to_value(stop: Option<Stop>) -> Option<Value> {
     }
 }
 
+/// Anthropic `stop_sequences` is always an array, even for a single stop
+/// sequence. A Chat client's string `stop` must be wrapped, not forwarded as
+/// a string (the Anthropic API rejects the scalar shape).
+pub fn stop_to_anthropic_value(stop: Option<Stop>) -> Option<Value> {
+    match stop {
+        Some(Stop::String(text)) if !text.is_empty() => Some(json!([text])),
+        Some(Stop::Multiple(items)) if !items.is_empty() => Some(json!(items)),
+        _ => None,
+    }
+}
+
 pub fn tool_choice_from_openai(value: Option<&Value>) -> Option<ToolChoice> {
     match value {
         Some(Value::String(text)) if !text.is_empty() => Some(ToolChoice::String(text.clone())),

@@ -12,7 +12,7 @@ use super::paths::ProxyGatewayPaths;
 use super::types::GatewayCliKey;
 use super::usage_parser::{
     anthropic_start_input_placeholder_bytes, from_response_body_with_provider_type,
-    is_anthropic_cumulative_usage_snapshot_bytes, TokenUsage,
+    is_anthropic_cumulative_usage_snapshot_bytes, strip_message_start_usage_bytes, TokenUsage,
 };
 use crate::db::SqliteDbState;
 use regex::{Captures, Regex, RegexBuilder};
@@ -1446,9 +1446,19 @@ impl PrivacyRequest {
 
     pub(crate) fn observe_usage(&self, bytes: &[u8]) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(placeholder) = anthropic_start_input_placeholder_bytes(bytes) {
+            let start_placeholder = anthropic_start_input_placeholder_bytes(bytes);
+            if let Some(placeholder) = start_placeholder {
                 state.usage_start_input_authoritative = !placeholder;
             }
+            // Converted streams start with a client-facing request estimate;
+            // drop the usage (keep the id) so it never enters recorded totals.
+            let sanitized_bytes;
+            let bytes = if state.usage_gateway_generated && start_placeholder.is_some() {
+                sanitized_bytes = strip_message_start_usage_bytes(bytes);
+                sanitized_bytes.as_deref().unwrap_or(bytes)
+            } else {
+                bytes
+            };
             let usage = from_response_body_with_provider_type(
                 self.cli_key,
                 state.usage_provider_type.as_deref(),

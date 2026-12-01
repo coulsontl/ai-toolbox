@@ -1,4 +1,5 @@
 mod constants;
+mod estimate;
 mod model;
 mod tools;
 
@@ -7,6 +8,7 @@ pub use constants::{
     TOOL_TYPE_FUNCTION, TOOL_TYPE_GOOGLE_CODE_EXECUTION, TOOL_TYPE_GOOGLE_SEARCH,
     TOOL_TYPE_GOOGLE_URL_CONTEXT, TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
+pub use estimate::estimate_prompt_tokens;
 pub use model::{
     Choice, DocumentUrl, ImageUrl, Message, MessageContent, MessageContentPart, Request, Response,
     ResponseError, Stop, StreamOptions, Usage,
