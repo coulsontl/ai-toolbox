@@ -17,8 +17,9 @@ use super::compat::xai_responses::{
     rewrite_xai_hosted_web_search_tool_choice, wrap_namespace_restore_sse_stream, NamespacedName,
 };
 use super::content_encoding::{
-    get_content_encoding_from_header_map, get_content_encoding_from_pairs,
-    maybe_decompress_encoded_body, strip_decoded_entity_headers, MAX_DECOMPRESSED_BODY_BYTES,
+    decode_gzip_body_stream, get_content_encoding_from_header_map, get_content_encoding_from_pairs,
+    is_streaming_gzip_encoding, maybe_decompress_encoded_body, strip_decoded_entity_headers,
+    MAX_DECOMPRESSED_BODY_BYTES,
 };
 use super::header_preserving_client::{
     append_preserved_header, append_preserved_header_value, global_hyper_client,
@@ -609,6 +610,28 @@ impl UpstreamResponse {
 
 const FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE: &str =
     "Upstream streaming response reported a protocol error envelope";
+
+/// Make a compressed upstream stream readable for privacy restoration.
+///
+/// The entity headers are dropped because the client-facing body is plaintext
+/// from here on. gzip is decoded incrementally; any other coding yields an
+/// immediate error instead of a byte passthrough that would leave the
+/// request-side placeholders unresolved.
+fn prepare_privacy_compressed_stream(
+    encoding: &str,
+    stream: DebugBodyStream,
+    response_headers: &mut Vec<(String, String)>,
+) -> DebugBodyStream {
+    strip_decoded_entity_headers(response_headers);
+    if is_streaming_gzip_encoding(encoding) {
+        decode_gzip_body_stream(stream)
+    } else {
+        let message = format!(
+            "privacy_stream_content_encoding_unsupported: upstream used '{encoding}'; privacy restore requires identity or gzip"
+        );
+        Box::pin(futures_util::stream::once(async move { Err(message) }))
+    }
+}
 
 async fn validate_streaming_first_chunk(
     response: &mut DebugHttpResponse,
@@ -6816,17 +6839,38 @@ async fn build_gateway_response(
             .then(|| upstream_response_snapshot_limit)
             .flatten()
             .map(SharedBodySnapshot::new);
-        // Streaming bodies are forwarded verbatim, not decompressed (the
-        // non-stream path already decompresses and strips the entity headers).
-        // A compressed SSE body cannot be parsed as UTF-8 by any text wrapper:
-        // same-protocol routes skip every wrapper and pass it through with its
-        // Content-Encoding intact; routes that need to convert it fail closed
-        // below instead of silently corrupting the client stream.
-        let stream_is_content_encoded =
-            get_content_encoding_from_header_map(response.headers()).is_some();
+        // Without privacy, streaming bodies are forwarded verbatim, not
+        // decompressed (the non-stream path already decompresses and strips
+        // the entity headers). A compressed SSE body cannot be parsed as UTF-8
+        // by any text wrapper: same-protocol routes skip every wrapper and
+        // pass it through with its Content-Encoding intact; routes that need
+        // to convert it fail closed below instead of silently corrupting the
+        // client stream.
+        let response_content_encoding = get_content_encoding_from_header_map(response.headers());
+        let mut stream_is_content_encoded = response_content_encoding.is_some();
         let raw_body_stream = match upstream_response_body_stream_snapshot.clone() {
             Some(snapshot) => snapshot_response_stream(response.bytes_stream(), snapshot),
             None => response.bytes_stream(),
+        };
+        // Privacy restoration parses SSE text, but a compressed stream is
+        // otherwise relayed verbatim. Decode it before the rest of the
+        // pipeline so the wrapper sees frames (and so a placeholder cannot
+        // reach the client unresolved); codings without a streaming decoder
+        // fail closed before any body byte is forwarded.
+        let raw_body_stream = if stream_is_content_encoded {
+            match (privacy, response_content_encoding) {
+                (Some(_), Some(encoding)) => {
+                    stream_is_content_encoded = false;
+                    prepare_privacy_compressed_stream(
+                        &encoding,
+                        raw_body_stream,
+                        &mut response_headers,
+                    )
+                }
+                _ => raw_body_stream,
+            }
+        } else {
+            raw_body_stream
         };
         // Repair late tool-call arguments on third-party native Responses SSE streams.
         let raw_body_stream = if should_repair_late_responses_args && !stream_is_content_encoded {

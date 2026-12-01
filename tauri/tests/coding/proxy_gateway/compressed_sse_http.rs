@@ -2,13 +2,14 @@
 //!
 //! Streaming bodies are forwarded verbatim (never decompressed), so a
 //! `Content-Encoding` on an SSE reply used to be parsed as text by the stream
-//! wrappers and by the SSE aggregators. These tests pin the three behaviors:
+//! wrappers and by the SSE aggregators. These tests pin the behaviors:
 //! identity passthrough for same-protocol routes, a pre-stream 502 for routes
-//! that must convert, and decompressed aggregation for non-streaming clients.
+//! that must convert, decompressed aggregation for non-streaming clients, and
+//! gzip decoding when privacy restoration needs to parse the stream.
 
 use super::support::*;
 use ai_toolbox_lib::http_client;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::Write as _;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -25,6 +26,21 @@ async fn accept_upstream(listener: &TcpListener) -> tokio::net::TcpStream {
         .expect("gateway must send the upstream request")
         .unwrap()
         .0
+}
+
+/// Find the request-side placeholder the gateway expects the response to echo.
+fn find_privacy_placeholder(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let start = text.find("__AITB_PRIV_")?;
+            let tail = &text[start + "__AITB_PRIV_".len()..];
+            let end = tail.find("__")?;
+            Some(text[start..start + "__AITB_PRIV_".len() + end + 2].to_string())
+        }
+        Value::Array(items) => items.iter().find_map(find_privacy_placeholder),
+        Value::Object(map) => map.values().find_map(find_privacy_placeholder),
+        _ => None,
+    }
 }
 
 #[tokio::test]
@@ -86,6 +102,157 @@ async fn same_protocol_compressed_stream_is_forwarded_byte_identically() {
         bytes.as_ref(),
         expected.as_slice(),
         "the compressed SSE body must pass through unchanged"
+    );
+}
+
+/// With privacy enabled the body must be decoded before restoration: parsing
+/// gzip as UTF-8 used to fail the stream, and skipping restoration would leak
+/// the request-side placeholder to the client.
+#[tokio::test]
+async fn privacy_restores_a_gzip_compressed_sse_stream() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = RunningGateway::new_for_api_format_with_privacy(
+        &upstream_url,
+        "custom",
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_upstream(&listener).await;
+        let request = read_mock_request(&mut socket, "/v1/responses").await;
+        assert!(
+            !request.to_string().contains("alice@example.com"),
+            "the upstream request must be redacted: {request}"
+        );
+        let placeholder =
+            find_privacy_placeholder(&request).expect("redacted request carries a placeholder");
+        let plaintext = [
+            json!({"type":"response.created","response":{"id":"resp_privacy_gzip"}}),
+            json!({
+                "type":"response.output_text.delta",
+                "delta": format!("mail {placeholder}"),
+                "item_id":"msg_1","output_index":0,"content_index":0
+            }),
+            json!({
+                "type":"response.completed",
+                "response":{
+                    "id":"resp_privacy_gzip","status":"completed","output":[],
+                    "usage":{"input_tokens":3,"output_tokens":1}
+                }
+            }),
+        ]
+        .into_iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect::<String>();
+        let compressed = gzip(plaintext.as_bytes());
+        write_mock_reply_with_headers(
+            &mut socket,
+            200,
+            &[("Content-Encoding", "gzip")],
+            &compressed,
+            true,
+        )
+        .await;
+    });
+
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let mut request = responses_request(vec![json!({
+        "role": "user",
+        "content": "send it to alice@example.com"
+    })]);
+    request["stream"] = json!(true);
+    let response = client
+        .post(&gateway.url)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_encoding = response.headers().get("content-encoding").cloned();
+    let bytes = response.bytes().await.unwrap();
+    upstream.await.unwrap();
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    assert!(
+        content_encoding.is_none(),
+        "the restored stream is plaintext, so the entity header must be gone"
+    );
+    let text = String::from_utf8(bytes.to_vec()).expect("restored SSE is UTF-8");
+    assert!(
+        text.contains("mail alice@example.com"),
+        "the placeholder must be restored before forwarding: {text}"
+    );
+    assert!(
+        !text.contains("__AITB_PRIV_"),
+        "no unresolved placeholder may reach the client: {text}"
+    );
+    assert!(
+        text.contains("response.completed"),
+        "the decoded stream must keep its terminal event: {text}"
+    );
+}
+
+/// Privacy restoration has no streaming decoder for this coding, so the turn
+/// must fail explicitly instead of passing compressed bytes through (which
+/// would leak the request-side placeholder) or parsing them as UTF-8.
+#[tokio::test]
+async fn privacy_rejects_an_undecodable_compressed_stream_before_the_first_byte() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = RunningGateway::new_for_api_format_with_privacy(
+        &upstream_url,
+        "custom",
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let compressed = zstd::stream::encode_all(
+        std::io::Cursor::new(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_zstd\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        ),
+        0,
+    )
+    .unwrap();
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_upstream(&listener).await;
+        let _ = read_mock_request(&mut socket, "/v1/responses").await;
+        write_mock_reply_with_headers(
+            &mut socket,
+            200,
+            &[("Content-Encoding", "zstd")],
+            &compressed,
+            true,
+        )
+        .await;
+    });
+
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let mut request = responses_request(vec![json!({
+        "role": "user",
+        "content": "send it to alice@example.com"
+    })]);
+    request["stream"] = json!(true);
+    let response = client
+        .post(&gateway.url)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_encoding = response.headers().get("content-encoding").cloned();
+    let bytes = response.bytes().await.unwrap();
+    upstream.await.unwrap();
+
+    assert_eq!(status, 502, "{}", String::from_utf8_lossy(&bytes));
+    assert!(content_encoding.is_none());
+    let text = String::from_utf8(bytes.to_vec()).expect("the failure body is plaintext JSON");
+    assert!(
+        text.contains("upstream_stream_first_chunk_failed"),
+        "{text}"
+    );
+    assert!(
+        text.contains("privacy_stream_content_encoding_unsupported"),
+        "the client must see the coding limitation: {text}"
     );
 }
 

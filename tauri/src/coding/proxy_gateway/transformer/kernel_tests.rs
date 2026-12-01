@@ -9605,6 +9605,197 @@ fn codex_anthropic_stream_marks_truncated_tool_incomplete() {
     assert_eq!(call["arguments"], json!("{\"cmd\":"));
 }
 
+fn anthropic_sse(events: Vec<Value>) -> String {
+    events
+        .into_iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect()
+}
+
+#[test]
+fn anthropic_explicit_max_tokens_keeps_complete_function_tool_and_suppresses_partial_one() {
+    let stream = anthropic_sse(vec![
+        json!({"type":"message_start","message":{"id":"msg_limit","model":"claude-sonnet-5-5","usage":{"input_tokens":4,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_done","name":"exec","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_partial","name":"exec","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":7}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+    );
+    let values = sse_data_values(&output);
+
+    let done_items = values
+        .iter()
+        .filter(|value| {
+            value["type"] == "response.output_item.done" && value["item"]["type"] == "function_call"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(done_items.len(), 1, "{output}");
+    assert_eq!(done_items[0]["item"]["call_id"], "toolu_done");
+    assert_eq!(done_items[0]["item"]["status"], "completed");
+    assert_eq!(done_items[0]["item"]["arguments"], "{\"cmd\":\"ls\"}");
+    let argument_done = values
+        .iter()
+        .filter(|value| value["type"] == "response.function_call_arguments.done")
+        .collect::<Vec<_>>();
+    assert_eq!(argument_done.len(), 1, "{output}");
+    assert_eq!(argument_done[0]["arguments"], "{\"cmd\":\"ls\"}");
+
+    let incomplete = values
+        .iter()
+        .find(|value| value["type"] == "response.incomplete")
+        .expect("token-limit turn ends as response.incomplete");
+    assert_eq!(incomplete["response"]["status"], "incomplete");
+    assert_eq!(
+        incomplete["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    let items = incomplete["response"]["output"].as_array().unwrap();
+    let complete = items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_done")
+        .expect("complete function tool");
+    assert_eq!(complete["status"], "completed");
+    let partial = items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_partial")
+        .expect("partial function tool");
+    assert_eq!(partial["status"], "incomplete");
+    assert_eq!(partial["arguments"], "{\"cmd\":");
+}
+
+#[test]
+fn anthropic_explicit_max_tokens_marks_partial_tool_search_incomplete() {
+    let stream = anthropic_sse(vec![
+        json!({"type":"message_start","message":{"id":"msg_search_limit","model":"claude-sonnet-5-5","usage":{"input_tokens":4,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search_done","name":"tool_search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"find docs\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_search_partial","name":"tool_search","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"qu"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        anthropic_codex_mixed_context(),
+    );
+    let values = sse_data_values(&output);
+
+    let done_items = values
+        .iter()
+        .filter(|value| {
+            value["type"] == "response.output_item.done"
+                && value["item"]["type"] == "tool_search_call"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(done_items.len(), 1, "{output}");
+    assert_eq!(done_items[0]["item"]["call_id"], "toolu_search_done");
+    assert_eq!(
+        done_items[0]["item"]["arguments"],
+        json!({"query": "find docs"})
+    );
+    let argument_done = values
+        .iter()
+        .filter(|value| value["type"] == "response.function_call_arguments.done")
+        .collect::<Vec<_>>();
+    assert_eq!(argument_done.len(), 1, "{output}");
+    assert_eq!(
+        argument_done[0]["arguments"], "{\"query\":\"find docs\"}",
+        "only the complete tool_search call may publish executable arguments: {output}"
+    );
+
+    let incomplete = values
+        .iter()
+        .find(|value| value["type"] == "response.incomplete")
+        .expect("token-limit turn ends as response.incomplete");
+    let items = incomplete["response"]["output"].as_array().unwrap();
+    let complete = items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_search_done")
+        .expect("complete tool_search call");
+    assert_eq!(complete["status"], "completed");
+    let partial = items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_search_partial")
+        .expect("partial tool_search call");
+    assert_eq!(partial["status"], "incomplete");
+    assert_eq!(
+        partial["arguments"],
+        json!({}),
+        "malformed arguments must not be reported as a searchable query"
+    );
+}
+
+#[test]
+fn anthropic_explicit_max_tokens_marks_partial_custom_tool_incomplete() {
+    let complete_arguments = json!({"input": "*** Begin Patch\n*** End Patch"}).to_string();
+    let partial_arguments = "{\"input\":\"*** Begin Patch";
+    let stream = anthropic_sse(vec![
+        json!({"type":"message_start","message":{"id":"msg_custom_limit","model":"claude-sonnet-5-5","usage":{"input_tokens":4,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_patch_done","name":"apply_patch","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json": complete_arguments}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_patch_partial","name":"apply_patch","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json": partial_arguments}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":6}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let output = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        stream,
+        anthropic_codex_mixed_context(),
+    );
+    let values = sse_data_values(&output);
+
+    let done_items = values
+        .iter()
+        .filter(|value| {
+            value["type"] == "response.output_item.done"
+                && value["item"]["type"] == "custom_tool_call"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(done_items.len(), 1, "{output}");
+    assert_eq!(done_items[0]["item"]["call_id"], "toolu_patch_done");
+    assert_eq!(
+        done_items[0]["item"]["input"],
+        "*** Begin Patch\n*** End Patch"
+    );
+    let input_done = values
+        .iter()
+        .filter(|value| value["type"] == "response.custom_tool_call_input.done")
+        .collect::<Vec<_>>();
+    assert_eq!(input_done.len(), 1, "{output}");
+    assert_eq!(input_done[0]["input"], "*** Begin Patch\n*** End Patch");
+
+    let incomplete = values
+        .iter()
+        .find(|value| value["type"] == "response.incomplete")
+        .expect("token-limit turn ends as response.incomplete");
+    let items = incomplete["response"]["output"].as_array().unwrap();
+    let complete = items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_patch_done")
+        .expect("complete custom tool");
+    assert_eq!(complete["status"], "completed");
+    let partial = items
+        .iter()
+        .find(|item| item["call_id"] == "toolu_patch_partial")
+        .expect("partial custom tool");
+    assert_eq!(partial["status"], "incomplete");
+    assert_eq!(partial["input"], partial_arguments);
+}
+
 #[test]
 fn codex_anthropic_stream_without_output_or_terminal_fails() {
     let stream = [

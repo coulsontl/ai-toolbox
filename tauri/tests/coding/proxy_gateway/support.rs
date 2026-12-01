@@ -69,6 +69,46 @@ impl RunningGateway {
         api_format: &str,
         configure: impl FnOnce(&mut ProxyGatewaySettings),
     ) -> Self {
+        Self::start(
+            upstream_url,
+            provider_type,
+            logging,
+            api_format,
+            configure,
+            None,
+        )
+    }
+
+    /// A gateway whose persisted privacy policy redacts email addresses, so
+    /// requests reach the upstream with placeholders and responses are
+    /// restored before the client sees them.
+    pub(super) fn new_for_api_format_with_privacy(
+        upstream_url: &str,
+        provider_type: &str,
+        logging: BodyLogging,
+        api_format: &str,
+    ) -> Self {
+        Self::start(
+            upstream_url,
+            provider_type,
+            logging,
+            api_format,
+            |_| {},
+            Some(json!({
+                "enabled": true,
+                "rules": {"builtins": ["email"], "custom": [], "allowlist": []}
+            })),
+        )
+    }
+
+    fn start(
+        upstream_url: &str,
+        provider_type: &str,
+        logging: BodyLogging,
+        api_format: &str,
+        configure: impl FnOnce(&mut ProxyGatewaySettings),
+        privacy_settings: Option<Value>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let api_version = if api_format == "gemini_native" {
@@ -87,6 +127,14 @@ impl RunningGateway {
                 "app",
                 &json!({"proxy_mode": "direct"}),
             )?;
+            if let Some(privacy_settings) = privacy_settings.as_ref() {
+                db_put(
+                    connection,
+                    DbTable::ProxyGatewaySettings,
+                    "privacy",
+                    privacy_settings,
+                )?;
+            }
             db_create(
                 connection,
                 DbTable::CliProvider(Cli::Codex),
