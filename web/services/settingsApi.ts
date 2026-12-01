@@ -75,7 +75,7 @@ export interface SessionDetailFilters {
   content_filter: SessionDetailContentFilter;
 }
 
-export const SIDEBAR_PAGE_KEYS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'antigravity', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
+export const SIDEBAR_PAGE_KEYS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'antigravity', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy', 'agent_cli'] as const;
 
 export type SidebarPageKey = typeof SIDEBAR_PAGE_KEYS[number];
 
@@ -105,6 +105,9 @@ export const createDefaultSidebarHiddenByPage = (): SidebarHiddenByPage => ({
   dsh: false,
   workbuddy: false,
   codebuddy: false,
+  // Every plugin CLI agent shares the one generic page component, so they
+  // also share one sidebar-visibility preference.
+  agent_cli: false,
 });
 
 export const normalizeSidebarHiddenByPage = (

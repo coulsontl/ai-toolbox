@@ -274,7 +274,6 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_commands::plugins_cli_takeover_status,
         agent_commands::plugins_cli_diagnose,
         agent_commands::plugins_cli_list_models,
-        agent_commands::plugins_cli_fetch_models,
         agent_commands::plugins_cli_test_connectivity,
         // Plugin CLI agent global prompt presets (`agent:<id>` scope)
         agent_prompt::plugins_cli_prompt_configs_list,

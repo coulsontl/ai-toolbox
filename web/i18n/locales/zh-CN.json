@@ -7213,7 +7213,6 @@
     "gatewayOrigin": "网关地址",
     "usageGroup": "用量分组",
     "syncResult": "已同步 {{count}} 个模型（新增 {{added}} 个）",
-    "fetchEmpty": "供应商没有返回任何模型",
     "fetchSuccess": "已获取 {{count}} 个模型",
     "state": {
       "notTakenOver": "未接管",
@@ -7223,7 +7222,6 @@
       "drifted": "配置文件被外部修改",
       "restoreUnavailable": "备份不可用，无法自动恢复"
     },
-    "enabledLabel": "启用",
     "filePrimary": "主文件",
     "batchTestSummary": "测试完成：{{success}} 成功，{{failed}} 失败",
     "batchTestNoProviders": "没有可测试的供应商",
