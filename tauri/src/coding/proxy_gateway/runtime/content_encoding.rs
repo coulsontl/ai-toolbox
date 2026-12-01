@@ -199,78 +199,77 @@ pub(super) fn is_streaming_gzip_encoding(content_encoding: &str) -> bool {
     codings.len() == 1 && matches!(codings[0].to_ascii_lowercase().as_str(), "gzip" | "x-gzip")
 }
 
-/// Incrementally decompress one gzip member for the privacy restore path.
+/// Incrementally decompress gzip members for the privacy restore path.
 ///
-/// The compressed member is decoded as a raw DEFLATE stream after parsing the
-/// gzip header, so a provider that ignores `Accept-Encoding: identity` can
-/// still be restored frame by frame instead of being buffered in full.
+/// Member framing is parsed here instead of using `flate2::read::GzDecoder` so
+/// restored frames can be emitted as soon as they are produced. Each member is
+/// validated against its trailer (CRC32 and ISIZE), concatenated members are
+/// decoded in order, and a missing or corrupt trailer fails the stream instead
+/// of looking like a clean end of body.
 pub(super) fn decode_gzip_body_stream(inner: DebugBodyStream) -> DebugBodyStream {
     Box::pin(GzipBodyStream {
         inner,
         decompressor: flate2::Decompress::new(false),
-        header: Vec::new(),
-        header_done: false,
+        crc: flate2::Crc::new(),
+        phase: GzipPhase::Header,
         pending: Vec::new(),
-        pending_offset: 0,
         eof: false,
-        stream_end: false,
+        members_completed: 0,
         finished: false,
         emitted: 0,
     })
 }
 
-struct DecodeStep {
-    output: Vec<u8>,
-    stream_end: bool,
+const GZIP_TRAILER_BYTES: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GzipPhase {
+    Header,
+    Deflate,
+    Trailer,
 }
 
 struct GzipBodyStream {
     inner: DebugBodyStream,
     decompressor: flate2::Decompress,
-    header: Vec<u8>,
-    header_done: bool,
+    crc: flate2::Crc,
+    phase: GzipPhase,
     pending: Vec<u8>,
-    pending_offset: usize,
     eof: bool,
-    stream_end: bool,
+    members_completed: usize,
     finished: bool,
     emitted: usize,
 }
 
 impl GzipBodyStream {
-    fn pump(&mut self, finish: bool) -> Result<DecodeStep, String> {
-        let mut output = vec![0_u8; 16 * 1024];
-        let input = &self.pending[self.pending_offset..];
-        let before_in = self.decompressor.total_in();
-        let before_out = self.decompressor.total_out();
-        let flush = if finish {
-            flate2::FlushDecompress::Finish
-        } else {
-            flate2::FlushDecompress::None
-        };
-        let status = self
-            .decompressor
-            .decompress(input, &mut output, flush)
-            .map_err(|error| format!("privacy_stream_decode_failed: {error}"))?;
-        let consumed = (self.decompressor.total_in() - before_in) as usize;
-        self.pending_offset += consumed;
-        if self.pending_offset >= self.pending.len() {
-            self.pending.clear();
-            self.pending_offset = 0;
+    /// Fail the stream, marking it finished so no further items are produced.
+    fn fail(&mut self, detail: impl std::fmt::Display) -> Poll<Option<Result<Vec<u8>, String>>> {
+        self.finished = true;
+        Poll::Ready(Some(Err(format!("privacy_stream_decode_failed: {detail}"))))
+    }
+
+    /// Pull the next upstream chunk into `pending`, or observe the transport end.
+    fn fill_pending(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), String>> {
+        loop {
+            match self.inner.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.pending.extend_from_slice(&chunk);
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.finished = true;
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
-        let produced = (self.decompressor.total_out() - before_out) as usize;
-        output.truncate(produced);
-        self.emitted = self.emitted.saturating_add(produced);
-        if self.emitted > MAX_DECOMPRESSED_BODY_BYTES {
-            return Err(
-                "privacy_stream_decode_failed: decompressed body exceeds the maximum allowed size"
-                    .into(),
-            );
-        }
-        Ok(DecodeStep {
-            output,
-            stream_end: status == flate2::Status::StreamEnd,
-        })
     }
 }
 
@@ -280,95 +279,119 @@ impl Stream for GzipBodyStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
-            // The gzip member ends before the transport does; stop without
-            // waiting for the upstream to close the connection.
-            if this.finished || this.stream_end {
+            if this.finished {
                 return Poll::Ready(None);
             }
-            if this.header_done {
-                match this.pump(false) {
-                    Ok(step) => {
-                        this.stream_end |= step.stream_end;
-                        if !step.output.is_empty() {
-                            return Poll::Ready(Some(Ok(step.output)));
+            match this.phase {
+                GzipPhase::Header => match gzip_header_len(&this.pending) {
+                    Ok(Some(header_len)) => {
+                        this.pending.drain(..header_len);
+                        this.decompressor.reset(false);
+                        this.crc.reset();
+                        this.phase = GzipPhase::Deflate;
+                    }
+                    Ok(None) => {
+                        if this.pending.len() > MAX_GZIP_HEADER_BYTES {
+                            return this.fail("gzip header exceeds the limit");
                         }
-                        if this.stream_end {
-                            this.finished = true;
-                            return Poll::Ready(None);
+                        if this.eof {
+                            if this.pending.is_empty() {
+                                if this.members_completed > 0 {
+                                    // Every member was decoded and verified; the
+                                    // body ended exactly at a member boundary.
+                                    this.finished = true;
+                                    return Poll::Ready(None);
+                                }
+                                return this.fail("gzip stream is empty");
+                            }
+                            return this.fail("gzip header is truncated");
+                        }
+                        match this.fill_pending(cx) {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
+                            Poll::Pending => return Poll::Pending,
                         }
                     }
-                    Err(message) => {
-                        this.finished = true;
-                        return Poll::Ready(Some(Err(message)));
+                    Err(detail) => return this.fail(detail),
+                },
+                GzipPhase::Deflate => {
+                    let mut output = vec![0_u8; 16 * 1024];
+                    let before_in = this.decompressor.total_in();
+                    let before_out = this.decompressor.total_out();
+                    let status = match this.decompressor.decompress(
+                        &this.pending,
+                        &mut output,
+                        flate2::FlushDecompress::None,
+                    ) {
+                        Ok(status) => status,
+                        Err(error) => return this.fail(format!("gzip body is invalid: {error}")),
+                    };
+                    let consumed = (this.decompressor.total_in() - before_in) as usize;
+                    this.pending.drain(..consumed);
+                    let produced = (this.decompressor.total_out() - before_out) as usize;
+                    output.truncate(produced);
+                    this.crc.update(&output);
+                    this.emitted = this.emitted.saturating_add(produced);
+                    if this.emitted > MAX_DECOMPRESSED_BODY_BYTES {
+                        return this.fail("decompressed body exceeds the maximum allowed size");
                     }
-                }
-            }
-            if this.eof {
-                if !this.header_done {
-                    this.finished = true;
-                    return Poll::Ready(Some(Err(
-                        "privacy_stream_decode_failed: gzip header is truncated".into(),
-                    )));
-                }
-                match this.pump(true) {
-                    Ok(step) => {
-                        this.stream_end |= step.stream_end;
-                        if !step.output.is_empty() {
-                            return Poll::Ready(Some(Ok(step.output)));
-                        }
-                        this.finished = true;
-                        return if this.stream_end {
-                            Poll::Ready(None)
-                        } else {
-                            Poll::Ready(Some(Err(
-                                "privacy_stream_decode_failed: gzip body is truncated".into(),
-                            )))
-                        };
+                    if status == flate2::Status::StreamEnd {
+                        this.phase = GzipPhase::Trailer;
                     }
-                    Err(message) => {
-                        this.finished = true;
-                        return Poll::Ready(Some(Err(message)));
+                    if !output.is_empty() {
+                        return Poll::Ready(Some(Ok(output)));
                     }
-                }
-            }
-            match this.inner.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if chunk.is_empty() {
+                    if status == flate2::Status::StreamEnd {
                         continue;
                     }
-                    if this.header_done {
-                        this.pending.extend_from_slice(&chunk);
-                    } else {
-                        this.header.extend_from_slice(&chunk);
-                        match gzip_header_len(&this.header) {
-                            Ok(Some(length)) => {
-                                this.header_done = true;
-                                this.pending = this.header.split_off(length);
-                                this.header.clear();
-                                this.pending_offset = 0;
-                            }
-                            Ok(None) => {
-                                if this.header.len() > MAX_GZIP_HEADER_BYTES {
-                                    this.finished = true;
-                                    return Poll::Ready(Some(Err(
-                                        "privacy_stream_decode_failed: gzip header exceeds the limit"
-                                            .into(),
-                                    )));
-                                }
-                            }
-                            Err(message) => {
-                                this.finished = true;
-                                return Poll::Ready(Some(Err(message)));
-                            }
-                        }
+                    // The decoder needs more input. Pending bytes it has not
+                    // consumed yet are an incomplete block, so appending the
+                    // next chunk is safe; at EOF the member is truncated.
+                    if consumed > 0 && !this.pending.is_empty() {
+                        continue;
+                    }
+                    if this.eof {
+                        return this.fail("gzip body is truncated");
+                    }
+                    match this.fill_pending(cx) {
+                        Poll::Ready(Ok(())) => continue,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
+                        Poll::Pending => return Poll::Pending,
                     }
                 }
-                Poll::Ready(Some(Err(error))) => {
-                    this.finished = true;
-                    return Poll::Ready(Some(Err(error)));
+                GzipPhase::Trailer => {
+                    if this.pending.len() < GZIP_TRAILER_BYTES {
+                        if this.eof {
+                            return this.fail("gzip trailer is truncated");
+                        }
+                        match this.fill_pending(cx) {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    let expected_crc = u32::from_le_bytes(
+                        this.pending[..4]
+                            .try_into()
+                            .expect("checked trailer length"),
+                    );
+                    let expected_size = u32::from_le_bytes(
+                        this.pending[4..GZIP_TRAILER_BYTES]
+                            .try_into()
+                            .expect("checked trailer length"),
+                    );
+                    if this.crc.sum() != expected_crc {
+                        return this.fail("gzip trailer crc mismatch");
+                    }
+                    if this.crc.amount() != expected_size {
+                        return this.fail("gzip trailer size mismatch");
+                    }
+                    this.pending.drain(..GZIP_TRAILER_BYTES);
+                    this.members_completed += 1;
+                    // A gzip file may concatenate members; loop back and parse
+                    // the next header, or end cleanly if the body ends here.
+                    this.phase = GzipPhase::Header;
                 }
-                Poll::Ready(None) => this.eof = true,
-                Poll::Pending => return Poll::Pending,
             }
         }
     }
@@ -377,19 +400,19 @@ impl Stream for GzipBodyStream {
 const MAX_GZIP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Return the gzip header length, `None` while more bytes are needed.
-fn gzip_header_len(data: &[u8]) -> Result<Option<usize>, String> {
+fn gzip_header_len(data: &[u8]) -> Result<Option<usize>, &'static str> {
     if data.len() < 10 {
         return Ok(None);
     }
     if data[0] != 0x1f || data[1] != 0x8b {
-        return Err("privacy_stream_decode_failed: invalid gzip magic".into());
+        return Err("invalid gzip magic");
     }
     if data[2] != 8 {
-        return Err("privacy_stream_decode_failed: unsupported gzip method".into());
+        return Err("unsupported gzip method");
     }
     let flags = data[3];
     if flags & 0xe0 != 0 {
-        return Err("privacy_stream_decode_failed: unsupported gzip flags".into());
+        return Err("unsupported gzip flags");
     }
     let mut offset = 10;
     if flags & 0x04 != 0 {
@@ -438,6 +461,12 @@ mod tests {
     use std::io::Write;
 
     const TEST_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+    fn gzip_test_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
 
     #[test]
     fn decompress_body_deflate_handles_zlib_wrapped_per_rfc9110() {
@@ -716,6 +745,98 @@ mod tests {
                 .as_ref()
                 .is_err_and(|error| error.contains("truncated"))),
             "a cut gzip member must not look like a clean EOF: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_rejects_a_corrupt_trailer_crc() {
+        let compressed = gzip_test_bytes(b"data: {\"type\":\"message_stop\"}\n\n");
+        let mut corrupted = compressed;
+        let crc_offset = corrupted.len() - GZIP_TRAILER_BYTES;
+        corrupted[crc_offset] ^= 0xff;
+        let output =
+            decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(corrupted)])))
+                .collect::<Vec<_>>()
+                .await;
+        assert!(
+            output.iter().any(|item| item
+                .as_ref()
+                .is_err_and(|error| error.contains("crc mismatch"))),
+            "a corrupt gzip trailer must fail the stream: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_rejects_a_corrupt_trailer_size() {
+        let compressed = gzip_test_bytes(b"data: {\"type\":\"message_stop\"}\n\n");
+        let mut corrupted = compressed;
+        let size_offset = corrupted.len() - 4;
+        corrupted[size_offset] ^= 0xff;
+        let output =
+            decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(corrupted)])))
+                .collect::<Vec<_>>()
+                .await;
+        assert!(
+            output.iter().any(|item| item
+                .as_ref()
+                .is_err_and(|error| error.contains("size mismatch"))),
+            "a corrupt gzip ISIZE must fail the stream: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_rejects_a_missing_trailer() {
+        let compressed = gzip_test_bytes(b"data: {\"type\":\"message_stop\"}\n\n");
+        let without_trailer = compressed[..compressed.len() - GZIP_TRAILER_BYTES].to_vec();
+        let output = decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(
+            without_trailer,
+        )])))
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            output.iter().any(|item| item
+                .as_ref()
+                .is_err_and(|error| error.contains("trailer is truncated"))),
+            "a gzip member without its trailer must not look clean: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_decodes_concatenated_members() {
+        let mut concatenated = gzip_test_bytes(b"first\n");
+        concatenated.extend_from_slice(&gzip_test_bytes(b"second\n"));
+        let chunks = concatenated
+            .chunks(7)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect::<Vec<_>>();
+        let output = decode_gzip_body_stream(Box::pin(futures_util::stream::iter(chunks)))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("concatenated gzip members decode")
+            .concat();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "first\nsecond\n",
+            "later gzip members must not be dropped silently"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_rejects_trailing_garbage() {
+        let mut garbage_suffixed = gzip_test_bytes(b"payload");
+        garbage_suffixed.extend_from_slice(b"0123456789");
+        let output = decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(
+            garbage_suffixed,
+        )])))
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            output.iter().any(|item| item
+                .as_ref()
+                .is_err_and(|error| error.contains("invalid gzip magic"))),
+            "bytes after a verified member must not be ignored: {output:?}"
         );
     }
 }

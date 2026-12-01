@@ -625,7 +625,7 @@ header/auth 由 `build_upstream_headers()` 处理：
 - 解压成功后剥离 `content-encoding`、`content-length`、`transfer-encoding`、`etag`、`content-md5` 等已失效的实体头。
 - 不支持或解压失败时返回 `400 invalid_request`，不能把压缩字节透传给 JSON 解析或上游。
 - 非流式上游响应与 SSE 聚合路径（非流客户端、compaction、aux）若仍带 content-encoding，runtime 在读 body 后先解压并清实体头；流式路径优先 `Accept-Encoding: identity`，上游仍返回压缩字节时按 §19.4 D 的同协议直通 / 跨协议 fail-closed 规则处理。
-- 隐私策略开启时流式压缩响应是例外：gzip/x-gzip 必须先由 `content_encoding::decode_gzip_body_stream` 有界流式解压并清除实体头，再执行占位符还原；其它编码在首个 body 字节前 fail-closed。不能把压缩字节直接交给 SSE 还原器（UTF-8 解析失败会破坏直通），也不能跳过还原（请求侧占位符会泄漏给客户端）。回归 `privacy_restores_a_gzip_compressed_sse_stream`。
+- 隐私策略开启时流式压缩响应是例外：gzip/x-gzip 必须先由 `content_encoding::decode_gzip_body_stream` 有界流式解压（逐 member 校验 CRC32/ISIZE 尾部并支持串联 member；尾部缺失或损坏必须报错，禁止在首个 member 结束时静默收流）并清除实体头，再执行占位符还原；其它编码在首个 body 字节前 fail-closed。不能把压缩字节直接交给 SSE 还原器（UTF-8 解析失败会破坏直通），也不能跳过还原（请求侧占位符会泄漏给客户端）。回归 `privacy_restores_a_gzip_compressed_sse_stream`。
 
 ## 13. Runtime side stores
 
