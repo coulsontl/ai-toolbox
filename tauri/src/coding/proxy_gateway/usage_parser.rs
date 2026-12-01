@@ -493,16 +493,6 @@ fn strip_message_start_usage(value: &Value) -> Value {
     stripped
 }
 
-/// Bytes variant for the privacy redactor, which sees one SSE `data` payload
-/// at a time. Returns `None` when the payload is not a `message_start`.
-pub(crate) fn strip_message_start_usage_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-    let value = serde_json::from_slice::<Value>(bytes).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("message_start") {
-        return None;
-    }
-    serde_json::to_vec(&strip_message_start_usage(&value)).ok()
-}
-
 /// `Some(true)` when the block is an Anthropic `message_start` whose usage
 /// carries no usable input count (absent or zero). Such a start is a
 /// placeholder: any later positive snapshot wins, even a larger one. `None`
@@ -961,11 +951,29 @@ pub fn from_response_body_with_provider_type(
     provider_type: Option<&str>,
     body: &[u8],
 ) -> TokenUsage {
+    from_response_body_with_provider_type_and_origin(cli_key, provider_type, false, body)
+}
+
+/// Origin-aware variant for bytes produced by our own conversion layer. A
+/// single `message_start` JSON payload has its client-facing estimate stripped;
+/// a multi-event SSE remainder (the privacy restorer scans one on failure)
+/// goes through a collector that ignores that frame's usage but keeps its id.
+pub(crate) fn from_response_body_with_provider_type_and_origin(
+    cli_key: GatewayCliKey,
+    provider_type: Option<&str>,
+    gateway_generated: bool,
+    body: &[u8],
+) -> TokenUsage {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if gateway_generated && value.get("type").and_then(Value::as_str) == Some("message_start") {
+            let stripped = strip_message_start_usage(&value);
+            return from_json_response_with_provider_type(cli_key, &stripped, provider_type);
+        }
         return from_json_response_with_provider_type(cli_key, &value, provider_type);
     }
 
-    let mut collector = SseUsageCollector::with_provider_type(provider_type);
+    let mut collector =
+        SseUsageCollector::with_provider_type_and_origin(provider_type, gateway_generated);
     collector.push_chunk(cli_key, body);
     collector.finish(cli_key)
 }

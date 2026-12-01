@@ -15,10 +15,9 @@ pub(crate) use error::{
 pub use messages::{
     content_text, extract_reasoning_field_text, json_string, message_parts,
     split_leading_think_block, stop_from_value, stop_to_anthropic_value, stop_to_value,
-    strip_leading_think_open_tag,
-    tool_arguments_value, tool_choice_from_anthropic, tool_choice_from_gemini,
-    tool_choice_from_openai, tool_choice_to_anthropic, tool_choice_to_openai,
-    tool_choice_to_responses,
+    strip_leading_think_open_tag, tool_arguments_value, tool_choice_from_anthropic,
+    tool_choice_from_gemini, tool_choice_from_openai, tool_choice_to_anthropic,
+    tool_choice_to_openai, tool_choice_to_responses,
 };
 pub(crate) use system_messages::{
     downgrade_instruction_message, instruction_hoist_plan, normalize_chat_system_messages,
