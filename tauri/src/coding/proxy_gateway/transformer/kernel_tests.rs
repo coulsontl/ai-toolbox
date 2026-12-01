@@ -3420,6 +3420,258 @@ fn responses_history_with_only_empty_text_is_rejected() {
     assert!(error.to_string().contains("no non-empty messages"));
 }
 
+fn anthropic_text_blocks(converted: &Value) -> Vec<String> {
+    converted["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn anthropic_block_ids(message: &Value, block_type: &str, id_field: &str) -> Vec<String> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some(block_type))
+        .filter_map(|block| block.get(id_field).and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn responses_agent_context_items_become_untrusted_user_text() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "input": [
+                {"type": "function_call_output", "namespace": "agent", "name": "goal_objective", "output": "ship it 你好 🌏"},
+                {"type": "function_call_output", "namespace": "agent", "name": "proposed_plan", "output": "step 1\nstep 2"},
+                {"type": "function_call_output", "namespace": "agent", "name": "thread_hint", "output": "\n  hint  \n"},
+                {"type": "function_call_output", "namespace": "agent", "name": "unknown_context", "output": {"key": ["value", 1]}},
+                {"type": "function_call_output", "namespace": "agent", "output": "no name"},
+                {"type": "function_call_output", "namespace": "agent", "name": 42, "output": "non-string name"},
+                {"type": "function_call_output", "namespace": "agent", "name": "empty_call_id", "call_id": "", "output": "empty id"},
+                {"type": "function_call_output", "namespace": "agent", "name": "null_call_id", "call_id": null, "output": "null id"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let texts = anthropic_text_blocks(&converted);
+    assert_eq!(texts.len(), 8, "{converted}");
+    assert!(texts[0].starts_with("[untrusted agent context: not a tool result]"));
+    assert!(texts[0].contains("namespace: agent"));
+    assert!(texts[0].contains("name: \"goal_objective\""));
+    assert!(texts[0].contains("content-format: text"));
+    assert!(texts[0].ends_with("ship it 你好 🌏"));
+    assert!(texts[1].contains("name: \"proposed_plan\""));
+    assert!(texts[1].ends_with("step 1\nstep 2"));
+    assert!(texts[2].contains("name: \"thread_hint\""));
+    assert!(texts[2].contains("\n\n\n  hint  \n"));
+    assert!(texts[3].contains("name: \"unknown_context\""));
+    assert!(texts[3].contains("content-format: json (serialized text; not native multimodal)"));
+    assert!(texts[3].ends_with(r#"{"key":["value",1]}"#));
+    assert!(texts[4].contains("name: <unnamed>"));
+    assert!(texts[4].ends_with("no name"));
+    assert!(texts[5].contains("name: <unnamed>"));
+    assert!(texts[5].ends_with("non-string name"));
+    assert!(texts[6].contains("name: \"empty_call_id\""));
+    assert!(texts[6].ends_with("empty id"));
+    assert!(texts[7].contains("name: \"null_call_id\""));
+    assert!(texts[7].ends_with("null id"));
+    assert!(
+        !converted.to_string().contains("\"tool_result\""),
+        "context items must not become tool results: {converted}"
+    );
+    assert!(!converted
+        .to_string()
+        .contains("toolu_e3b0c44298fc1c149afbf4c8996fb924"));
+}
+
+#[test]
+fn responses_agent_context_between_parallel_results_keeps_the_tool_batch() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "function_call", "call_id": "call_a", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call", "call_id": "call_b", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_a", "output": "result a"},
+                {"type": "function_call_output", "namespace": "agent", "name": "proposed_plan", "output": "part one"},
+                {"type": "function_call_output", "call_id": "call_b", "output": "result b"},
+                {"type": "function_call_output", "namespace": "agent", "name": "proposed_plan", "output": "part two"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let messages = converted["messages"].as_array().unwrap();
+    let assistant_index = messages
+        .iter()
+        .position(|message| message["role"] == "assistant")
+        .expect("assistant tool batch");
+    assert_eq!(
+        anthropic_block_ids(&messages[assistant_index], "tool_use", "id"),
+        vec!["call_a".to_string(), "call_b".to_string()]
+    );
+    let result_message = &messages[assistant_index + 1];
+    assert_eq!(result_message["role"], "user");
+    assert_eq!(
+        anthropic_block_ids(result_message, "tool_result", "tool_use_id"),
+        vec!["call_a".to_string(), "call_b".to_string()]
+    );
+    assert!(
+        result_message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] == "tool_result"),
+        "context text must not split the tool batch: {result_message}"
+    );
+    let later_texts = messages[assistant_index + 2..]
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(later_texts.len(), 2, "{converted}");
+    assert!(later_texts[0].contains("name: \"proposed_plan\""));
+    assert!(later_texts[0].ends_with("part one"));
+    assert!(later_texts[1].contains("name: \"proposed_plan\""));
+    assert!(later_texts[1].ends_with("part two"));
+}
+
+#[test]
+fn responses_agent_output_with_a_real_call_id_remains_a_tool_result() {
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "function_call", "call_id": "call_real", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "namespace": "agent", "call_id": "call_real", "name": "goal_objective", "output": "real result"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let result = converted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .expect("real tool_result");
+    assert_eq!(result["tool_use_id"], "call_real");
+    assert_eq!(result["content"], "real result");
+    assert!(!converted.to_string().contains("[untrusted agent context"));
+}
+
+#[test]
+fn responses_agent_output_with_an_invalid_call_id_is_not_context() {
+    for call_id in [json!(123), json!("   ")] {
+        let error = convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+            json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "max_output_tokens": 1024,
+                "input": [{
+                    "type": "function_call_output",
+                    "namespace": "agent",
+                    "name": "goal_objective",
+                    "call_id": call_id.clone(),
+                    "output": "still a tool result"
+                }]
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tool_result without a matching preceding tool_use"),
+            "{call_id}: {error}"
+        );
+        assert!(error.to_string().contains("toolu_"), "{call_id}: {error}");
+    }
+}
+
+#[test]
+fn responses_orphan_output_outside_the_agent_namespace_is_still_rejected() {
+    for item in [
+        json!({"type": "function_call_output", "namespace": "other", "name": "goal_objective", "output": "wrong namespace"}),
+        json!({"type": "function_call_output", "name": "goal_objective", "output": "missing namespace"}),
+    ] {
+        let error = convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+            json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "max_output_tokens": 1024,
+                "input": [item]
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tool_result without a matching preceding tool_use"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn responses_agent_context_does_not_satisfy_a_missing_tool_result() {
+    let error = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_output_tokens": 1024,
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "function_call", "call_id": "call_a", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "namespace": "agent", "name": "goal_objective", "output": "context only"}
+            ]
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("tool_use/tool_result mismatch"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("call_a"), "{error}");
+}
+
+#[test]
+fn responses_agent_context_is_untouched_for_identity_routes() {
+    let body = json!({
+        "model": "gpt-5.2",
+        "input": [{
+            "type": "function_call_output",
+            "namespace": "agent",
+            "name": "goal_objective",
+            "output": "keep verbatim"
+        }]
+    });
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiResponses),
+        body.clone(),
+    )
+    .unwrap();
+    assert_eq!(converted, body);
+}
+
 #[test]
 fn responses_history_starting_with_an_assistant_gets_a_synthetic_user_turn() {
     let converted = convert_request_value(

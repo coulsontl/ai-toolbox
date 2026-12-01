@@ -557,7 +557,13 @@ pub(super) fn responses_item_boundary_role(item: &Value) -> Option<String> {
         Some("function_call") | Some("custom_tool_call") | Some("output_text") => {
             Some("assistant".to_string())
         }
-        Some("function_call_output") | Some("custom_tool_call_output") => Some("tool".to_string()),
+        Some("function_call_output") | Some("custom_tool_call_output") => {
+            if is_responses_agent_context_item(item) {
+                Some("user".to_string())
+            } else {
+                Some("tool".to_string())
+            }
+        }
         _ => None,
     }
 }
@@ -568,7 +574,64 @@ pub(super) fn append_responses_item_to_messages(item: &Value, messages: &mut Vec
     }
 }
 
+const RESPONSES_AGENT_CONTEXT_MARKER: &str = "[untrusted agent context: not a tool result]";
+
+/// Codex sends some conversation context as `function_call_output` items with
+/// `namespace: "agent"` and no `call_id`. They are not tool results: treating
+/// them as such would invent the empty-call-id hash and fail the Anthropic
+/// tool pairing check. The wire shape, not the name, decides; any context name
+/// is accepted and preserved. A non-empty or non-string `call_id` is not
+/// relaxed, so whitespace-only ids still follow the normal tool-result rules.
+fn is_responses_agent_context_item(item: &Value) -> bool {
+    if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+        return false;
+    }
+    if item.get("namespace").and_then(Value::as_str) != Some("agent") {
+        return false;
+    }
+    match item.get("call_id") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(call_id)) => call_id.is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn responses_agent_context_message(item: &Value) -> Option<Message> {
+    if !is_responses_agent_context_item(item) {
+        return None;
+    }
+    let namespace = item
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
+    let name = item.get("name").and_then(Value::as_str);
+    let name = match name {
+        Some(name) if !name.trim().is_empty() => {
+            serde_json::to_string(name).unwrap_or_else(|_| "\"<unnamed>\"".to_string())
+        }
+        _ => "<unnamed>".to_string(),
+    };
+    let (content_format, content) = match item.get("output") {
+        Some(Value::String(text)) => ("text", text.clone()),
+        Some(output) => (
+            "json (serialized text; not native multimodal)",
+            serde_json::to_string(output).unwrap_or_else(|_| "null".to_string()),
+        ),
+        None => ("text", String::new()),
+    };
+    Some(Message {
+        role: "user".to_string(),
+        content: MessageContent::Text(format!(
+            "{RESPONSES_AGENT_CONTEXT_MARKER}\nnamespace: {namespace}\nname: {name}\ncontent-format: {content_format}\n\n{content}"
+        )),
+        ..Default::default()
+    })
+}
+
 fn responses_item_to_message(item: &Value) -> Option<Message> {
+    if let Some(message) = responses_agent_context_message(item) {
+        return Some(message);
+    }
     match item.get("type").and_then(Value::as_str) {
         Some("input_text") | Some("output_text") | Some("text") => Some(Message {
             role: responses_text_item_role(item),
