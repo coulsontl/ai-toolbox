@@ -285,6 +285,9 @@ impl Stream for GzipBodyStream {
             match this.phase {
                 GzipPhase::Header => match gzip_header_len(&this.pending) {
                     Ok(Some(header_len)) => {
+                        if header_len > MAX_GZIP_HEADER_BYTES {
+                            return this.fail("gzip header exceeds the limit");
+                        }
                         this.pending.drain(..header_len);
                         this.decompressor.reset(false);
                         this.crc.reset();
@@ -434,7 +437,22 @@ fn gzip_header_len(data: &[u8]) -> Result<Option<usize>, &'static str> {
         }
     }
     if flags & 0x02 != 0 {
+        let crc_offset = offset;
         offset += 2;
+        if data.len() < offset {
+            return Ok(None);
+        }
+        if offset > MAX_GZIP_HEADER_BYTES {
+            return Err("gzip header exceeds the limit");
+        }
+        // FHCRC is the low 16 bits of the CRC32 over the header bytes that
+        // precede this field (RFC 1952 §2.3.1.2).
+        let mut header_crc = flate2::Crc::new();
+        header_crc.update(&data[..crc_offset]);
+        let expected = u16::from_le_bytes([data[crc_offset], data[crc_offset + 1]]);
+        if (header_crc.sum() & 0xffff) as u16 != expected {
+            return Err("gzip header crc mismatch");
+        }
     }
     if data.len() < offset {
         return Ok(None);
@@ -466,6 +484,33 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(payload).unwrap();
         encoder.finish().unwrap()
+    }
+
+    fn gzip_with_filename(filename: Vec<u8>, payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::GzBuilder::new()
+            .filename(filename)
+            .write(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Rebuild a flat gzip member with an FHCRC field so both the valid and the
+    /// corrupted form can be exercised; the DEFLATE payload and trailer are
+    /// reused unchanged because FHCRC only covers the header.
+    fn gzip_member_with_header_crc(payload: &[u8], corrupt: bool) -> Vec<u8> {
+        let compressed = gzip_test_bytes(payload);
+        let mut header = compressed[..10].to_vec();
+        header[3] |= 0x02;
+        let mut header_crc = flate2::Crc::new();
+        header_crc.update(&header);
+        let mut value = (header_crc.sum() & 0xffff) as u16;
+        if corrupt {
+            value ^= 0xffff;
+        }
+        let mut bytes = header;
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&compressed[10..]);
+        bytes
     }
 
     #[test]
@@ -837,6 +882,51 @@ mod tests {
                 .as_ref()
                 .is_err_and(|error| error.contains("invalid gzip magic"))),
             "bytes after a verified member must not be ignored: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_rejects_an_oversized_header_in_one_chunk() {
+        let compressed = gzip_with_filename(vec![b'a'; 70 * 1024], b"payload");
+        let output =
+            decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(compressed)])))
+                .collect::<Vec<_>>()
+                .await;
+        assert!(
+            output.iter().any(|item| item
+                .as_ref()
+                .is_err_and(|error| error.contains("header exceeds the limit"))),
+            "a complete oversized header must not bypass the limit: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_accepts_a_valid_header_crc() {
+        let payload = b"header crc ok\n";
+        let compressed = gzip_member_with_header_crc(payload, false);
+        let output =
+            decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(compressed)])))
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("a valid FHCRC header decodes")
+                .concat();
+        assert_eq!(output, payload);
+    }
+
+    #[tokio::test]
+    async fn decode_gzip_body_stream_rejects_a_corrupt_header_crc() {
+        let compressed = gzip_member_with_header_crc(b"header crc bad\n", true);
+        let output =
+            decode_gzip_body_stream(Box::pin(futures_util::stream::iter(vec![Ok(compressed)])))
+                .collect::<Vec<_>>()
+                .await;
+        assert!(
+            output.iter().any(|item| item
+                .as_ref()
+                .is_err_and(|error| error.contains("header crc mismatch"))),
+            "a corrupt FHCRC must fail the stream: {output:?}"
         );
     }
 }
