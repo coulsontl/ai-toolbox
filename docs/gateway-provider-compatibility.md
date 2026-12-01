@@ -412,6 +412,8 @@ Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的�
 
 provider raw stream filter 必须发生在 protocol SSE conversion 之前。
 
+跨协议转换回 Anthropic 客户端时，`message_start.usage.input_tokens` 是请求级估算（`transformer/llm/estimate.rs`，口径见 `docs/gateway-protocol-conversion.md` §9/§10），没有估算时回退 1；它只影响这一帧，最终 `message_delta` 仍是上游真实计数，usage 记录与隐私脱敏都会剥掉该帧 usage。Chat 上游的全零 `usage`（包括 `choices:[]` usage-only 占位）不能触发终态，必须等至少一个正计数或正常 EOF。
+
 StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、Anthropic model 回写包装器、pipeline 反向包装器 `wrap_pipeline_outbound_sse_stream`）的未完成事件缓冲受 `transformer/sse.rs::MAX_SSE_EVENT_BYTES`（64 MiB）约束：StreamKernel 以目标协议错误事件终止；四个 wrapper 在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后并以各自 `Err(String)` 形态终止，避免 writer 在首个错误处丢弃已排队的完整事件。provider 专用的 Bailian/xAI Chat raw filter 使用各自的既有缓冲，不在该上限内。完整但超限的单事件仍走既有解析路径。
 
 非 identity `Content-Encoding` 的流式响应（上游忽略 `Accept-Encoding: identity`，或自定义头覆盖了它）不做解压：同协议直通时跳过上述全部文本 SSE 包装器与记录器、跳过首块语义探测，原字节连同 `Content-Encoding` 透传；writer 不向压缩流追加明文错误事件，干净 EOF 记为 Completed（TTFT 回退首 chunk、usage 留空）。需要跨协议转换或 Ollama NDJSON→Chat SSE 时无法安全解析压缩字节，网关删除 `Content-Encoding`/`ETag`/`Content-MD5`，并在首块送达客户端前以 502 `upstream_stream_first_chunk_failed` fail-closed（流式客户端同样收到 HTTP 错误而不是损坏的流）。非流式路径与 SSE 聚合路径（非流客户端、compaction、aux）先解压并删除实体头再解析/转换，不支持的编码 fail-closed；不把压缩字节送进任何文本转换器或聚合器。
@@ -911,6 +913,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 响应侧：
 
 - 没有专用 response wrapper。
+- 每帧全零 `usage` 占位由 Chat stream 解析统一忽略，不视为最终用量；`choices:[]` 的零值 usage-only chunk 不能提前终结目标协议。
 
 测试：
 

@@ -1,6 +1,7 @@
 use super::anthropic::{AnthropicInbound, AnthropicOutbound};
 use super::error::ProtocolConversionError;
 use super::gemini::{GeminiInbound, GeminiOutbound};
+use super::llm::estimate_prompt_tokens;
 use super::openai::chat::{OpenAiChatInbound, OpenAiChatOutbound};
 use super::openai::codex_tools::{
     apply_codex_tool_context_to_chat_request, build_codex_tool_context_from_request,
@@ -29,14 +30,21 @@ pub type ConversionByteStream =
 #[derive(Debug, Clone, Default)]
 pub struct ConversionContext {
     pub codex_tool_context: Option<CodexToolContext>,
+    /// Client-visible prompt estimate for an Anthropic `message_start` when
+    /// this turn was requested by an Anthropic client but converted to another
+    /// upstream protocol. Upstream usage stays authoritative in the final
+    /// `message_delta`, and the usage collector does not record this value.
+    pub estimated_prompt_tokens: Option<u64>,
 }
 
 impl ConversionContext {
     pub fn is_empty(&self) -> bool {
-        self.codex_tool_context
-            .as_ref()
-            .map(CodexToolContext::is_empty)
-            .unwrap_or(true)
+        self.estimated_prompt_tokens.is_none()
+            && self
+                .codex_tool_context
+                .as_ref()
+                .map(CodexToolContext::is_empty)
+                .unwrap_or(true)
     }
 }
 
@@ -112,6 +120,7 @@ pub fn convert_responses_compact_request_value_to_target(
         converted,
         ConversionContext {
             codex_tool_context: context,
+            ..ConversionContext::default()
         },
     ))
 }
@@ -264,6 +273,7 @@ pub fn convert_request_value_with_context(
             converted,
             ConversionContext {
                 codex_tool_context: context,
+                ..ConversionContext::default()
             },
         ));
     }
@@ -278,12 +288,26 @@ pub fn convert_request_value_with_context(
             converted,
             ConversionContext {
                 codex_tool_context: context,
+                ..ConversionContext::default()
             },
         ));
     }
     let request = inbound_transformer(route.source).request_to_llm(value)?;
+    // An Anthropic client reads the prompt count from `message_start`, which is
+    // written before an OpenAI-style upstream reports its trailing usage. The
+    // estimate fills that frame; the final delta keeps the upstream's counts.
+    let estimated_prompt_tokens = (route.source == AiProtocol::AnthropicMessages
+        && route.target != AiProtocol::AnthropicMessages)
+        .then(|| estimate_prompt_tokens(&request))
+        .filter(|tokens| *tokens > 0);
     let converted = outbound_transformer(route.target).request_from_llm(request)?;
-    Ok((converted, ConversionContext::default()))
+    Ok((
+        converted,
+        ConversionContext {
+            estimated_prompt_tokens,
+            ..ConversionContext::default()
+        },
+    ))
 }
 
 pub fn convert_response_value(

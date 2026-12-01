@@ -12,7 +12,7 @@ use super::super::shared::tool_media::{
     inline_image_data, plan_tool_result_blocks, ToolImage, ToolImageScope, ToolResultBlock,
 };
 use super::super::shared::{
-    normalize_function_parameters_owned, stop_to_value, tool_arguments_value,
+    normalize_function_parameters_owned, stop_to_anthropic_value, tool_arguments_value,
     tool_choice_to_anthropic,
 };
 use super::super::traits::OutboundTransformer;
@@ -226,7 +226,7 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
     if let Some(stream) = request.stream {
         body["stream"] = json!(stream);
     }
-    if let Some(stop) = stop_to_value(request.stop) {
+    if let Some(stop) = stop_to_anthropic_value(request.stop) {
         body["stop_sequences"] = stop;
     }
     let tools = request

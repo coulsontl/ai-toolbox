@@ -428,16 +428,21 @@ impl SourceStreamState {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let usage = trusted_chat_stream_usage(&value, choices.is_empty());
+        let usage = trusted_chat_stream_usage(&value);
 
         if choices.is_empty() {
-            if let (Some(reason), Some(usage)) = (self.pending_chat_finish_reason.take(), usage) {
-                out.push(UnifiedStreamEvent::Finish {
-                    reason: Some(reason),
-                    usage: Some(usage),
-                    service_tier: None,
-                });
-                self.chat_emitted_finish = true;
+            // Keep the pending reason until a chunk carries real usage: a
+            // zero-valued placeholder must not consume it, or the final
+            // `Finish` would be lost when the real usage arrives.
+            if let Some(usage) = usage {
+                if let Some(reason) = self.pending_chat_finish_reason.take() {
+                    out.push(UnifiedStreamEvent::Finish {
+                        reason: Some(reason),
+                        usage: Some(usage),
+                        service_tier: None,
+                    });
+                    self.chat_emitted_finish = true;
+                }
             }
             return out;
         }
@@ -1959,9 +1964,14 @@ fn gemini_part_thought_signature(part: &Value) -> Option<&str> {
         .filter(|signature| !signature.is_empty())
 }
 
-fn anthropic_start_usage() -> Value {
+/// `message_start` usage. Anthropic clients read the prompt count from this
+/// frame, which exists before an OpenAI-style upstream reports its trailing
+/// usage, so a converted stream fills it with the request estimate instead of
+/// the fixed `1` placeholder. The final `message_delta` still carries the
+/// upstream's real counts.
+fn anthropic_start_usage(estimated_prompt_tokens: Option<u64>) -> Value {
     json!({
-        "input_tokens": 1,
+        "input_tokens": estimated_prompt_tokens.unwrap_or(1),
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
         "output_tokens": 1
@@ -2027,13 +2037,16 @@ fn direct_custom_tool_done_item(
     })
 }
 
-fn trusted_chat_stream_usage(value: &Value, usage_only_chunk: bool) -> Option<Value> {
+fn trusted_chat_stream_usage(value: &Value) -> Option<Value> {
     let usage = value.get("usage").filter(|usage| !usage.is_null())?;
-    if usage_only_chunk || !is_zero_chat_usage_placeholder(usage) {
-        Some(usage.clone())
-    } else {
-        None
+    // Even a usage-only chunk can carry the all-zero placeholder some
+    // providers (ModelScope) pad every frame with. Trusting it would finalize
+    // the stream with zeros before the real counts arrive; a genuine usage
+    // object always has at least one positive counter.
+    if is_zero_chat_usage_placeholder(usage) {
+        return None;
     }
+    Some(usage.clone())
 }
 
 fn is_zero_chat_usage_placeholder(usage: &Value) -> bool {
@@ -2219,6 +2232,9 @@ struct TargetStreamState {
     finished: bool,
     id: String,
     model: String,
+    /// Prompt estimate from the client request, used only for the
+    /// client-visible Anthropic `message_start` usage.
+    estimated_prompt_tokens: Option<u64>,
     next_anthropic_index: usize,
     open_anthropic_text: Option<usize>,
     open_anthropic_reasoning: Option<usize>,
@@ -2296,6 +2312,7 @@ impl TargetStreamState {
     fn with_conversion_context(context: ConversionContext) -> Self {
         Self {
             codex_tool_context: context.codex_tool_context,
+            estimated_prompt_tokens: context.estimated_prompt_tokens,
             ..Default::default()
         }
     }
@@ -2468,7 +2485,7 @@ impl TargetStreamState {
                     "content": [],
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
-                    "usage": anthropic_start_usage()
+                    "usage": anthropic_start_usage(self.estimated_prompt_tokens)
                 }
             }),
         ))
@@ -3211,7 +3228,7 @@ impl TargetStreamState {
                                 "content": [],
                                 "stop_reason": Value::Null,
                                 "stop_sequence": Value::Null,
-                                "usage": anthropic_start_usage()
+                                "usage": anthropic_start_usage(self.estimated_prompt_tokens)
                             }
                         }),
                     ));

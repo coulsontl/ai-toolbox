@@ -833,10 +833,10 @@ async fn write_streaming_body(
     // so a stream without a cli identity still gets a correct verdict and
     // client-facing error event instead of being misclassified as incomplete.
     // A cross-protocol route means these bytes were written by our own
-    // conversion layer: its `message_start` usage is a fixed
-    // `input_tokens: 1` placeholder and the final `message_delta` holds the
-    // real totals, so the upstream "start may be a context estimate" rule must
-    // not run on it.
+    // conversion layer: its `message_start` usage is a client-facing request
+    // estimate and the final `message_delta` holds the real totals, so the
+    // estimate must not be recorded and the upstream "start may be a context
+    // estimate" rule must not run on it.
     let gateway_generated = matches!(
         (response.source_protocol, response.target_protocol),
         (Some(source), Some(target)) if source != target
