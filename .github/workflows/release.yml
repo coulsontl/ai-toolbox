@@ -17,9 +17,11 @@ env:
 
 # Every rolling round moves the same `beta` tag and uploads into the same
 # `beta` release. A new manual dispatch supersedes (cancels) the in-flight
-# round instead of queueing behind it. The cancelled round may leave a partial
-# asset set, but the new round reuses the draft, resets its body, and purges
-# assets that do not carry its version before publishing.
+# round instead of queueing behind it. A cancelled round may leave partially
+# uploaded assets carrying its version; the next successful round deletes
+# them after its manifest switch. The live manifest and the previous build's
+# assets are left untouched until that switch, so users can keep downloading
+# the previous beta for the whole build.
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && 'beta' || github.ref_name }}
   cancel-in-progress: true
@@ -33,6 +35,7 @@ jobs:
     outputs:
       release_id: ${{ steps.create_release.outputs.id || steps.ensure_beta_release.outputs.id }}
       version: ${{ steps.get_version.outputs.version }}
+      was_published: ${{ steps.ensure_beta_release.outputs.was_published }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -127,13 +130,25 @@ jobs:
             # matched the commit `beta` already pointed at. The tag is moved
             # separately below, and the release follows it because it is bound
             # by name and nothing reassigns the target.
-            # Reset the body so a superseded/cancelled round cannot leave its
-            # failure text on this round's release. Release notes are filled
-            # during the build (see the release-notes runbook).
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
-              -f "name=AI Toolbox Beta ${BETA_VERSION}" \
-              -f "body=Built from commit ${GITHUB_SHA}" \
-              -F prerelease=true -F draft=true >/dev/null
+            is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.draft')
+            if [ "$is_draft" = "false" ]; then
+              # Keep the previous build published and downloadable while the
+              # new one runs. Save its body so a failed round can restore it;
+              # the title stays as-is because it names the version users can
+              # download right now. Only the body is reset for the notes flow.
+              gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+                --jq '.body // ""' > old-body.md
+              echo "was_published=true" >> "$GITHUB_OUTPUT"
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+                -f "body=Built from commit ${GITHUB_SHA}" \
+                -F prerelease=true >/dev/null
+            else
+              echo "was_published=false" >> "$GITHUB_OUTPUT"
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+                -f "name=AI Toolbox Beta ${BETA_VERSION}" \
+                -f "body=Built from commit ${GITHUB_SHA}" \
+                -F prerelease=true -F draft=true >/dev/null
+            fi
           else
             release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
               -f tag_name=beta -f "target_commitish=${GITHUB_SHA}" \
@@ -141,8 +156,18 @@ jobs:
               -F prerelease=true -F draft=true \
               -f "body=Built from commit ${GITHUB_SHA}" \
               --jq '.id')
+            echo "was_published=false" >> "$GITHUB_OUTPUT"
           fi
           echo "id=${release_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Save the previous beta body for failure restore
+        if: github.event_name == 'workflow_dispatch' && steps.ensure_beta_release.outputs.was_published == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: beta-old-body
+          path: old-body.md
+          retention-days: 7
+          overwrite: true
 
       - name: Move the rolling beta tag and archive the build commit
         if: github.event_name == 'workflow_dispatch'
@@ -183,12 +208,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.ensure_beta_release.outputs.id }}
+          WAS_PUBLISHED: ${{ steps.ensure_beta_release.outputs.was_published }}
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
               -f tag_name=beta >/dev/null
             if gh release view beta --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if [ "$WAS_PUBLISHED" = "true" ]; then
+                is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.draft')
+                if [ "$is_draft" != "false" ]; then
+                  echo "::error::Release $RELEASE_ID became a draft after moving the beta tag"
+                  exit 1
+                fi
+              fi
               echo "Release $RELEASE_ID is bound to the beta tag"
               exit 0
             fi
@@ -448,6 +481,45 @@ jobs:
           # sidecar step with forward slashes (see the string-argv note).
           args: --target ${{ matrix.target }} --bundles ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'windows-latest' && 'nsis' || matrix.bundle }} --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
 
+      # The macOS updater archive is uploaded by tauri-action under a fixed
+      # name (`AI.Toolbox_<arch>.app.tar.gz`). A new build would overwrite
+      # the bytes behind a URL that the previous published manifest still
+      # references, so old clients would download the new archive and fail
+      # signature verification. Upload a versioned copy and remove the fixed
+      # name; manifests only ever point at versioned archives.
+      - name: Version the macOS updater assets
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG: ${{ env.RELEASE_TAG }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) arch=aarch64 ;;
+            x86_64-apple-darwin) arch=x64 ;;
+            *) echo "::error::Unexpected macOS target"; exit 1 ;;
+          esac
+          fixed="AI.Toolbox_${arch}.app.tar.gz"
+          tmp=$(mktemp -d)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            --pattern "$fixed" --pattern "${fixed}.sig" --dir "$tmp"
+          versioned="AI.Toolbox_${VERSION}_${arch}.app.tar.gz"
+          cp "$tmp/$fixed" "$tmp/$versioned"
+          cp "$tmp/${fixed}.sig" "$tmp/${versioned}.sig"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "$tmp/$versioned" "$tmp/${versioned}.sig"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+            --jq '.[] | [.id, .name] | @tsv' |
+          while IFS=$'\t' read -r asset_id asset_name; do
+            if [ "$asset_name" = "$fixed" ] || [ "$asset_name" = "${fixed}.sig" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            fi
+          done
+          echo "Uploaded $versioned; removed the fixed-name assets."
+
       - name: List generated bundles (debug)
         if: always()
         shell: bash
@@ -695,28 +767,39 @@ jobs:
   # a newer dispatch, not failed: `!cancelled()` keeps its failure body off the
   # new round's release.
   mark-beta-failed:
-    name: Mark the beta round as failed
+    name: Restore the beta release after a failed round
     runs-on: ubuntu-latest
     needs: [create-release, build, test]
     if: github.event_name == 'workflow_dispatch' && failure() && !cancelled()
     permissions:
       contents: write
     steps:
-      - name: Record the failure on the release body
+      - name: Download the previous release body
+        if: needs.create-release.outputs.was_published == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: beta-old-body
+          path: old-body
+
+      - name: Restore the previous release body
+        if: needs.create-release.outputs.was_published == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-          VERSION: ${{ needs.create-release.outputs.version }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" >/dev/null
-          printf 'Built from commit %s\n\n## ⚠️ This beta build failed\n\nVersion `%s` did not build completely, so this release stays a draft and carries no downloadable installers. Beta clients keep the last successful build.\n\nSee %s for the failing jobs.\n\n⚠️ Mac安装提示：`"应用程序"已损坏` 解决方法：`xattr -cr /Applications/AI\\ Toolbox.app`\n' \
-            "$COMMIT" "$VERSION" "$RUN_URL" > /tmp/body.md
+          if [ ! -f old-body/old-body.md ]; then
+            echo "::warning::Previous body artifact missing; leaving the release body as-is"
+            exit 0
+          fi
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
-            -F "body=@/tmp/body.md" -F draft=true -F prerelease=true >/dev/null
-          echo "Marked release $RELEASE_ID as a failed build."
+            -F "body=@old-body/old-body.md" -F draft=false -F prerelease=true >/dev/null
+          echo "Restored the previous release body; the release stays published."
+
+      - name: Note the first-round draft
+        if: needs.create-release.outputs.was_published != 'true'
+        run: echo "No previous published release; the failed round stays a draft."
 
   assemble-latest-json:
     name: Assemble latest.json
@@ -731,29 +814,6 @@ jobs:
           gh --version || (type -p curl >/dev/null && sudo apt-get update && sudo apt-get install -y gh || true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # A rolling beta renames every installer asset (the version is in the
-      # file name), so the previous build's artifacts would pile up and, worse,
-      # the glob below could pick a stale one. Only assets whose file name
-      # does not carry this build's version are stale; the build job uploaded
-      # this build's installers moments ago and they must survive. latest.json
-      # is left for the clobber upload below.
-      - name: Purge stale release assets
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-          VERSION: ${{ needs.create-release.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
-            --jq '.[] | select(.name != "latest.json") | [.id, .name] | @tsv' \
-          | while IFS=$'\t' read -r asset_id asset_name; do
-              if [[ "$asset_name" == *"-beta."* && "$asset_name" != *"$VERSION"* ]]; then
-                echo "Deleting stale asset: $asset_name"
-                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
-              fi
-            done
 
       - name: Download all release assets
         env:
@@ -814,6 +874,15 @@ jobs:
           for sig in dl/*.sig; do
             base=${sig%.sig}
             fname=$(basename "$base")
+
+            # A rolling beta keeps the previous version's assets on the
+            # release until the switch; only this build's files may feed the
+            # manifest. Stable releases come from a unique tag and keep using
+            # the fixed macOS archive names.
+            if [ "$TAG" = "beta" ] && [[ "$fname" != *"$VERSION"* ]]; then
+              continue
+            fi
+
             url="$base_url/$fname"
             sig_content=$(cat "$sig")
 
@@ -911,16 +980,60 @@ jobs:
           fi
           tmp=$(mktemp -d)
           gh release download "$TAG" --pattern latest.json --dir "$tmp" --repo "$GITHUB_REPOSITORY" --clobber
+          # The upload is now the public switch, so avoid a second
+          # delete-then-upload window when the notes already match (the
+          # common case: the assembly step read the same body moments ago).
+          current_notes=$(jq -r '.notes' "$tmp/latest.json")
+          if [ "$current_notes" = "$release_body" ]; then
+            echo "latest.json notes already match the release body; skipping re-upload"
+            exit 0
+          fi
           jq --arg notes "$release_body" '.notes = $notes' "$tmp/latest.json" > "$tmp/latest.json.new"
           mv "$tmp/latest.json.new" "$tmp/latest.json"
           gh release upload "$TAG" "$tmp/latest.json" --clobber --repo "$GITHUB_REPOSITORY"
 
-      # The single visibility flip for the whole round: until now the beta
-      # release was a draft and its asset URLs answered 404 to clients. Only
-      # with every installer and a complete manifest in place does it become
-      # publicly downloadable.
+      # The manifest upload is the actual switch for a published round: the
+      # previous release stays downloadable until this point. `--draft=false`
+      # is still needed for the first beta, which starts as a draft.
       - name: Publish the beta release
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+
+      - name: Update the beta release title
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -f "name=AI Toolbox Beta $VERSION" >/dev/null
+
+      # The new manifest is live, so the previous build may go. This runs
+      # after the switch: deleting earlier would break clients still
+      # downloading from the old manifest.
+      - name: Delete previous beta assets
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+            --jq '.[] | select(.name != "latest.json") | [.id, .name] | @tsv' |
+          while IFS=$'\t' read -r asset_id asset_name; do
+            [ -n "$asset_id" ] || continue
+            if [[ "$asset_name" == *"-beta."* && "$asset_name" != *"$VERSION"* ]]; then
+              echo "Deleting previous asset: $asset_name"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            elif [ "$asset_name" = "AI.Toolbox_aarch64.app.tar.gz" ] \
+              || [ "$asset_name" = "AI.Toolbox_aarch64.app.tar.gz.sig" ] \
+              || [ "$asset_name" = "AI.Toolbox_x64.app.tar.gz" ] \
+              || [ "$asset_name" = "AI.Toolbox_x64.app.tar.gz.sig" ]; then
+              echo "Deleting fixed-name asset: $asset_name"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            fi
+          done
