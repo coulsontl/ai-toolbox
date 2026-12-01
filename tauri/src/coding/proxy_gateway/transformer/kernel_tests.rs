@@ -1140,17 +1140,25 @@ fn reference_all_copied_fixtures_are_classified() {
     );
 }
 
-/// Reference fixtures that cannot produce a legal Anthropic request:
+/// Reference fixtures that cannot produce a legal request for the target:
 /// - the captured Gemini turn contains two parallel calls but one response;
-/// - `llm-*` files are LLM-IR snapshots, not Gemini wire requests, so they
-///   carry no `contents`.
-/// Anthropic must fail closed instead of silently dropping data or sending an
-/// empty `messages` array.
+/// - `llm-*` files are LLM-IR snapshots, not wire requests, so they carry no
+///   `contents` (Gemini) and `openai_responses` snapshots use Chat-style
+///   `messages`, which the Responses inbound does not read.
+/// Anthropic and Gemini must fail closed instead of silently dropping data or
+/// sending empty `messages` / `contents` arrays.
 fn expected_request_conversion_error(
     path: &str,
-    _source: AiProtocol,
+    source: AiProtocol,
     target: AiProtocol,
 ) -> Option<&'static str> {
+    if target == AiProtocol::GeminiNative
+        && source == AiProtocol::OpenAiResponses
+        && path.contains("/llm-")
+        && path.ends_with(".request.json")
+    {
+        return Some("at least one user or model turn");
+    }
     if target != AiProtocol::AnthropicMessages {
         return None;
     }
@@ -4148,6 +4156,70 @@ fn responses_custom_tool_stream_converts_to_chat() {
 }
 
 #[test]
+fn responses_stream_to_chat_rides_usage_on_finish_choice_and_renumbers_tool_indices() {
+    let sse = r#"event: response.created
+data: {"type":"response.created","response":{"id":"resp_agent","model":"model-a"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"hello","item_id":"msg_1","output_index":0,"content_index":0}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"item_1","type":"function_call","call_id":"call_1","name":"run_command"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"item_1","output_index":1,"delta":"{\"command\":\"ls\"}"}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"item_2","type":"function_call","call_id":"call_2","name":"update_focus"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"item_2","output_index":2,"delta":"{}"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_agent","model":"model-a","status":"completed","service_tier":"priority","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}
+
+"#;
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        sse.to_string(),
+    );
+    assert!(output.ends_with("data: [DONE]\n\n"), "output={output}");
+    let values = sse_data_values(&output);
+    // Strict Chat clients (Antigravity's hub) reject any `choices: []` frame;
+    // usage is metadata on the terminal choice instead.
+    assert!(
+        values.iter().all(|value| value["choices"]
+            .as_array()
+            .is_some_and(|choices| !choices.is_empty())),
+        "every Chat chunk must carry a choice: {output}"
+    );
+    let mut tool_indices = Vec::new();
+    for value in &values {
+        if let Some(calls) = value
+            .pointer("/choices/0/delta/tool_calls")
+            .and_then(Value::as_array)
+        {
+            for call in calls {
+                if let Some(index) = call.get("index").and_then(Value::as_u64) {
+                    if !tool_indices.contains(&index) {
+                        tool_indices.push(index);
+                    }
+                }
+            }
+        }
+    }
+    // The source uses Responses output_index 1 and 2 (the text item is 0);
+    // Chat clients need 0 and 1.
+    assert_eq!(tool_indices, vec![0, 1], "output={output}");
+    let finish = values.last().expect("finish chunk");
+    assert_eq!(finish["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(finish["usage"]["prompt_tokens"], 10);
+    assert_eq!(finish["usage"]["completion_tokens"], 5);
+    // `priority` is normalized to the canonical `fast` tier.
+    assert_eq!(finish["service_tier"], "fast");
+}
+
+#[test]
 fn responses_custom_tool_sparse_stream_surfaces_call_without_deltas() {
     // Sparse tool stream: only output_item.added + custom_tool_call_input.done,
     // no delta events in between. The added header must still surface the call
@@ -7031,16 +7103,13 @@ data: {"type":"message_stop"}
     assert!(!output.contains("content_block_stop"));
     assert!(output.contains("data: [DONE]"));
     let values = sse_data_values(&output);
-    // role start + text delta + usage-only chunk + finish chunk
-    assert_eq!(values.len(), 4);
+    // role start + text delta + terminal choice carrying usage
+    assert_eq!(values.len(), 3);
     assert_eq!(values[0]["choices"][0]["delta"]["role"], "assistant");
     assert_eq!(values[1]["choices"][0]["delta"]["content"], "Hello");
-    assert!(values[2]["choices"]
-        .as_array()
-        .is_some_and(|choices| choices.is_empty()));
+    assert_eq!(values[2]["choices"][0]["finish_reason"], "stop");
     assert_eq!(values[2]["usage"]["prompt_tokens"], 2);
     assert_eq!(values[2]["usage"]["completion_tokens"], 1);
-    assert_eq!(values[3]["choices"][0]["finish_reason"], "stop");
 }
 
 #[test]
@@ -7138,7 +7207,7 @@ fn gemini_usage_only_stream_chunk_finishes_chat_target() {
     let usage_chunk = values
         .iter()
         .find(|value| value.get("usage").is_some())
-        .expect("chat usage-only chunk");
+        .expect("chat usage chunk");
     assert_eq!(usage_chunk["usage"]["prompt_tokens"], 3);
     assert_eq!(usage_chunk["usage"]["completion_tokens"], 0);
     assert_eq!(usage_chunk["usage"]["total_tokens"], 3);
@@ -7602,7 +7671,7 @@ data: {"type":"message_stop"}
     let usage_chunk = values
         .iter()
         .find(|value| value.get("usage").is_some())
-        .expect("chat usage-only chunk from anthropic source");
+        .expect("chat usage chunk from anthropic source");
     // input(17) + cache_read(2) + cache_write(3) = 22 prompt tokens
     assert_eq!(usage_chunk["usage"]["prompt_tokens"], 22);
     assert_eq!(usage_chunk["usage"]["completion_tokens"], 5);
@@ -7800,6 +7869,86 @@ fn chat_stream_to_gemini_flushes_empty_tool_arguments_on_tool_calls_finish() {
         json!({})
     );
     assert_eq!(occurrence_count(&output, "finishReason"), 1);
+}
+
+#[test]
+fn chat_stream_max_tokens_finish_maps_to_gemini_max_tokens() {
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        [
+            r#"data: {"id":"chat_len","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}
+
+"#,
+            r#"data: {"id":"chat_len","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"max_tokens"}]}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    assert!(
+        output.contains("\"finishReason\":\"MAX_TOKENS\""),
+        "max_tokens finish must map to MAX_TOKENS for Gemini target: {output}"
+    );
+}
+
+#[test]
+fn gemini_target_chunk_without_start_uses_fallback_response_id() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::GeminiNative,
+    ));
+    // No `role:"assistant"` delta, so the Chat source never emits Start.
+    let output = push_stream_chunk(
+        &mut kernel,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+    );
+    let values = sse_data_values(&output);
+    assert_eq!(values[0]["responseId"], "gemini_gateway");
+    assert!(
+        values[0].get("modelVersion").is_none(),
+        "empty model must be omitted, not written as an empty string: {output}"
+    );
+}
+
+#[test]
+fn responses_custom_tool_stream_to_gemini_wraps_raw_input() {
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
+        [
+            r#"event: response.created
+data: {"type":"response.created","response":{"id":"resp_patch","model":"gpt-5","status":"in_progress","output":[]}}
+
+"#,
+            r#"event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_patch","name":"apply_patch","input":""}}
+
+"#,
+            r#"event: response.custom_tool_call_input.delta
+data: {"type":"response.custom_tool_call_input.delta","item_id":"ctc_1","output_index":0,"delta":"*** Begin Patch\n*** End Patch"}
+
+"#,
+            r#"event: response.custom_tool_call_input.done
+data: {"type":"response.custom_tool_call_input.done","item_id":"ctc_1","output_index":0,"input":"*** Begin Patch\n*** End Patch"}
+
+"#,
+            r#"event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_patch","model":"gpt-5","status":"completed","output":[]}}
+
+"#,
+        ]
+        .concat(),
+    );
+    let values = sse_data_values(&output);
+    let function_call = values
+        .iter()
+        .find_map(|value| value.pointer("/candidates/0/content/parts/0/functionCall"))
+        .expect("custom tool must surface as a Gemini functionCall");
+    assert_eq!(function_call["name"], "apply_patch");
+    assert_eq!(
+        function_call["args"],
+        json!({"input": "*** Begin Patch\n*** End Patch"})
+    );
 }
 
 #[test]
@@ -8686,6 +8835,319 @@ fn gemini_outbound_rich_function_schema_uses_parameters_json_schema() {
         declaration["parametersJsonSchema"]["properties"]["mode"]["const"],
         "fast"
     );
+}
+
+#[test]
+fn responses_custom_tool_call_becomes_gemini_object_arguments() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-3-flash-preview",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "apply"}]},
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** End Patch"
+                }
+            ],
+            "tools": [{"type": "custom", "name": "apply_patch", "description": "Apply a patch"}],
+            "tool_choice": {"type": "custom", "name": "apply_patch"}
+        }),
+    )
+    .unwrap();
+    let args = &gemini["contents"][1]["parts"][0]["functionCall"]["args"];
+    assert!(
+        args.is_object(),
+        "Gemini functionCall.args must be a Struct, got {args}"
+    );
+    assert_eq!(args["input"], "*** Begin Patch\n*** End Patch");
+    assert_eq!(gemini["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+        "apply_patch"
+    );
+}
+
+#[test]
+fn responses_custom_tool_declaration_synthesizes_input_function() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-3-flash-preview",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ],
+            "tools": [
+                {"type": "custom", "name": "apply_patch", "description": "Apply a patch"},
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+                }
+            ],
+            "tool_choice": {"type": "custom", "name": "apply_patch"}
+        }),
+    )
+    .unwrap();
+    let declarations = gemini["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    let custom = declarations
+        .iter()
+        .find(|declaration| declaration["name"] == "apply_patch")
+        .expect("Responses custom tool must be declared");
+    assert_eq!(custom["description"], "Apply a patch");
+    assert_eq!(
+        custom["parameters"],
+        json!({
+            "type": "object",
+            "properties": {"input": {"type": "string"}},
+            "required": ["input"]
+        })
+    );
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+        "apply_patch"
+    );
+}
+
+#[test]
+fn chat_non_object_tool_arguments_become_gemini_struct() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "tool_calls": [
+                    {
+                        "id": "call_raw",
+                        "type": "function",
+                        "function": {"name": "raw", "arguments": "not json"}
+                    },
+                    {
+                        "id": "call_array",
+                        "type": "function",
+                        "function": {"name": "array", "arguments": "[1,2]"}
+                    }
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini["contents"][1]["parts"][0]["functionCall"]["args"],
+        json!({"input": "not json"})
+    );
+    assert_eq!(
+        gemini["contents"][1]["parts"][1]["functionCall"]["args"],
+        json!({"value": [1, 2]})
+    );
+}
+
+#[test]
+fn chat_refusal_only_message_becomes_gemini_text_part() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "refusal": "I cannot help with that."}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini["contents"][1]["parts"],
+        json!([{"text": "I cannot help with that."}])
+    );
+}
+
+#[test]
+fn gemini_outbound_remote_image_infers_mime_from_extension() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/cat.PNG?size=large"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/download"}}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini["contents"][0]["parts"][0]["fileData"]["mimeType"],
+        "image/png"
+    );
+    assert!(
+        gemini["contents"][1]["parts"][0]["fileData"]
+            .get("mimeType")
+            .is_none(),
+        "unknown extension must not invent a MIME type: {gemini}"
+    );
+}
+
+#[test]
+fn gemini_outbound_truncates_stop_sequences_to_five() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["a", "b", "c", "d", "e", "f", "g"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini["generationConfig"]["stopSequences"],
+        json!(["a", "b", "c", "d", "e"])
+    );
+}
+
+#[test]
+fn gemini_outbound_normalizes_schema_roots_and_strips_ids() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "null_schema", "parameters": null}},
+                {"type": "function", "function": {"name": "typeless", "parameters": {"properties": {}}}},
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "with_id",
+                        "parameters": {
+                            "$id": "urn:tool",
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}}
+                        }
+                    }
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    let declarations = gemini["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        declarations[0]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(
+        declarations[1]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(declarations[2]["parameters"]["type"], "object");
+    assert_eq!(
+        declarations[2]["parameters"]["properties"]["q"]["type"],
+        "string"
+    );
+    assert!(
+        !gemini.to_string().contains("$id"),
+        "schema $id must be stripped: {gemini}"
+    );
+}
+
+#[test]
+fn gemini_outbound_boolean_enum_uses_parameters_json_schema() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "flag",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"enabled": {"type": "boolean", "enum": [true, false]}}
+                    }
+                }
+            }]
+        }),
+    )
+    .unwrap();
+    let declaration = &gemini["tools"][0]["functionDeclarations"][0];
+    assert!(declaration.get("parameters").is_none());
+    assert_eq!(
+        declaration["parametersJsonSchema"]["properties"]["enabled"]["enum"],
+        json!([true, false])
+    );
+}
+
+#[test]
+fn gemini_outbound_strict_tool_requests_validated_mode() {
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "strict": true,
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+                }
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"]["mode"],
+        "VALIDATED"
+    );
+
+    let none = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "strict": true,
+                    "parameters": {"type": "object"}
+                }
+            }],
+            "tool_choice": "none"
+        }),
+    )
+    .unwrap();
+    assert_eq!(none["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+}
+
+#[test]
+fn gemini_outbound_rejects_contents_without_turns() {
+    let result = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "system", "content": "system only"}]
+        }),
+    );
+    match result {
+        Err(ProtocolConversionError::Transform(message)) => {
+            assert!(
+                message.contains("at least one user or model turn"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("system-only request must fail closed, got {other:?}"),
+    }
 }
 
 #[test]

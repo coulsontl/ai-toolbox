@@ -208,6 +208,14 @@ fn backup_dir(paths: &ProxyGatewayPaths, agent_id: &str) -> PathBuf {
     paths.agent_cli_dir(agent_id).join("backups")
 }
 
+/// Whether any plugin-agent takeover manifest is enabled.
+///
+/// The directory name is the sanitized agent id; the manifest itself is the
+/// source of truth, so a stray directory without one is ignored.
+pub fn has_active_takeover(paths: &ProxyGatewayPaths) -> bool {
+    !blocking_agent_takeovers(paths).is_empty()
+}
+
 fn read_manifest(
     paths: &ProxyGatewayPaths,
     agent_id: &str,
@@ -1632,6 +1640,36 @@ export function connect({ gateway, model }) {
         assert_eq!(restored["appField"], "keep");
         assert_eq!(restored["later"], "survives");
         assert_eq!(restored["models"]["list"][0], "a");
+    }
+
+    #[test]
+    fn has_active_takeover_tracks_enabled_manifests() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(home.join(".demo/config.json"), "{}").unwrap();
+        let root = temp.path().join("package");
+        let agent = test_agent(&root, &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        assert!(!has_active_takeover(&paths));
+
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "demo-model").unwrap();
+        assert!(has_active_takeover(&paths));
+
+        // A disabled manifest stays on disk for reference but is not active.
+        let manifest_file = manifest_path(&paths, &agent.id);
+        let mut manifest: AgentProxyManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_file).unwrap()).unwrap();
+        manifest.enabled = false;
+        std::fs::write(&manifest_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!has_active_takeover(&paths));
+
+        // Directories without a manifest are ignored.
+        std::fs::create_dir_all(paths.root().join("agent-cli/stray")).unwrap();
+        assert!(!has_active_takeover(&paths));
+
+        restore_agent(&paths, &agent).unwrap();
+        assert!(!has_active_takeover(&paths));
     }
 
     #[test]
