@@ -540,11 +540,12 @@
   min-width: 760px;
   grid-template-columns:
     24px
-    minmax(230px, 1.8fr)
-    minmax(150px, 1.1fr)
-    minmax(96px, 0.6fr)
+    minmax(140px, 1.15fr)
+    minmax(160px, 1.35fr)
+    minmax(120px, 0.9fr)
+    minmax(82px, 0.55fr)
     48px
-    88px;
+    72px;
   align-items: center;
   gap: 10px;
 }
@@ -664,36 +665,30 @@
   justify-content: center;
 }
 
-.modelCell {
+.nameCell,
+.modelIdCell {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 8px;
 }
 
-.modelText {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.modelId {
+.modelName {
   overflow: hidden;
   color: var(--pl-text-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.modelName {
+.modelId {
   overflow: hidden;
-  color: var(--pl-text-muted);
-  font-size: 10.5px;
-  line-height: 1.35;
+  color: var(--pl-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
