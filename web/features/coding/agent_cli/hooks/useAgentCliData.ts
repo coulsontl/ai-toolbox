@@ -34,6 +34,12 @@ export function useAgentCliData(agentId: string) {
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState('');
   /**
+   * Bumped after every successful reload. The global-prompt section owns its
+   * own list, so a sibling page / tray prompt write (delivered as
+   * `config-changed`) needs a signal to refetch it without remounting the page.
+   */
+  const [configVersion, setConfigVersion] = React.useState(0);
+  /**
    * Generation of the newest `loadAll`. A slow response (or a `config-changed`
    * refresh racing an explicit reload) must never overwrite the rows a newer
    * request already wrote.
@@ -93,6 +99,12 @@ export function useAgentCliData(agentId: string) {
         official.loadDetectStatus(nextAgent),
         official.loadManagedOfficialAccounts(nextAgent),
       ]);
+      if (isCurrent()) {
+        // Every successful reload — initial, manual refresh, sibling write or
+        // tray `config-changed` — re-reads page data; the prompt section
+        // follows the same generation so sibling/tray prompt edits sync.
+        setConfigVersion((version) => version + 1);
+      }
     } catch (error) {
       if (isCurrent()) {
         setLoadError(error instanceof Error ? error.message : String(error));
@@ -109,25 +121,31 @@ export function useAgentCliData(agentId: string) {
   }, [loadAll]);
 
   // Provider saves from a sibling page that shares this agent's provider scope
-  // (or a system-tray click) emit `config-changed`. Reload silently so both
-  // tabs show the same list without a manual refresh.
+  // (or a system-tray click) emit `config-changed`; starting or stopping the
+  // local gateway emits `gateway-running-changed`. Both reload silently, so the
+  // list — and the apply/proxy buttons' enabled state — follow without a manual
+  // refresh.
   React.useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void listen('config-changed', () => {
-      if (!disposed) {
-        void loadAll(true);
-      }
-    }).then((dispose) => {
-      if (disposed) {
-        dispose();
-      } else {
-        unlisten = dispose;
-      }
-    });
+    const unlisteners: Array<() => void> = [];
+    const subscribe = (eventName: string) => {
+      void listen(eventName, () => {
+        if (!disposed) {
+          void loadAll(true);
+        }
+      }).then((dispose) => {
+        if (disposed) {
+          dispose();
+        } else {
+          unlisteners.push(dispose);
+        }
+      });
+    };
+    subscribe('config-changed');
+    subscribe('gateway-running-changed');
     return () => {
       disposed = true;
-      unlisten?.();
+      unlisteners.forEach((unlisten) => unlisten());
     };
   }, [loadAll]);
 
@@ -145,6 +163,7 @@ export function useAgentCliData(agentId: string) {
     loading,
     loadError,
     loadAll,
+    configVersion,
     official,
   };
 }

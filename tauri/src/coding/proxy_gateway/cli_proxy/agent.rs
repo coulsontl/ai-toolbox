@@ -152,6 +152,14 @@ pub struct AgentTakeoverStatus {
     pub agent_id: String,
     pub state: AgentTakeoverState,
     pub can_restore_direct: bool,
+    /// The active takeover writes the upstream provider endpoint instead of
+    /// the local gateway (`single_active` direct mode).
+    #[serde(default)]
+    pub direct: bool,
+    /// Whether the proxy gateway was running when this status was built.
+    /// Informational only: a direct takeover never depends on it.
+    #[serde(default)]
+    pub gateway_running: bool,
     pub base_origin: Option<String>,
     pub model: Option<String>,
     pub files: Vec<AgentTakeoverFileStatus>,
@@ -164,6 +172,8 @@ impl AgentTakeoverStatus {
             agent_id: agent_id.to_string(),
             state: AgentTakeoverState::NotTakenOver,
             can_restore_direct: false,
+            direct: false,
+            gateway_running: false,
             base_origin: None,
             model: None,
             files: Vec::new(),
@@ -172,6 +182,11 @@ impl AgentTakeoverStatus {
     }
 
     pub fn blocks_gateway_stop(&self) -> bool {
+        // A direct takeover points at the upstream provider, so stopping the
+        // local gateway cannot break it.
+        if self.direct {
+            return false;
+        }
         self.can_restore_direct
             || matches!(
                 self.state,
@@ -1037,17 +1052,20 @@ fn direct_patches(
 
 /// Project what `connect()` would write without touching the disk.
 ///
-/// With an applied provider this runs the same `connect()` input as
-/// `engage_agent` and applies the returned patch in memory; without one it
-/// returns each file's current contents. Missing files report `exists: false`
-/// and an empty body.
+/// With an applied provider this runs the same projection input as the
+/// takeover command and applies the returned patch in memory; without one it
+/// returns each file's current contents. `use_gateway` selects the projection:
+/// `true` calls `projectGateway()` (which needs the gateway origin), `false`
+/// calls `projectDirect()` with the provider endpoint. Missing files report
+/// `exists: false` and an empty body.
 pub fn preview_agent_config(
     agent: &AgentManifest,
     applied_provider: Option<(&str, &str, &[Value], Option<&Value>)>,
+    use_gateway: bool,
 ) -> Result<Vec<AgentConfigPreview>, String> {
     let patches = match applied_provider {
         Some((gateway_origin, model, models, provider)) => {
-            if agent.providers.mode == "gateway_only" {
+            if use_gateway {
                 gateway_patches(agent, gateway_origin, model, models, provider)?
             } else {
                 let provider = provider.ok_or_else(|| {
@@ -1274,6 +1292,7 @@ pub fn engage_agent(
         paths,
         agent,
         &[],
+        true,
         Some(gateway_origin),
         model,
         models,
@@ -1282,7 +1301,7 @@ pub fn engage_agent(
 }
 
 /// Take over an agent CLI by writing the provider's own endpoint into the
-/// config (`single_active` / `multi_catalog`). The CLI talks to the upstream
+/// config (`single_active` direct mode). The CLI talks to the upstream
 /// directly; no gateway address is written.
 pub fn apply_direct_agent(
     paths: &ProxyGatewayPaths,
@@ -1291,26 +1310,39 @@ pub fn apply_direct_agent(
     model: &str,
     models: &[Value],
 ) -> Result<AgentTakeoverStatus, String> {
-    engage_shared_agents(paths, agent, &[], None, model, models, Some(provider))
+    engage_shared_agents(paths, agent, &[], false, None, model, models, Some(provider))
+}
+
+/// Whether the enabled takeover for `scope` routes through the local gateway.
+/// `None` when no enabled takeover exists.
+pub fn takeover_uses_gateway(paths: &ProxyGatewayPaths, scope: &str) -> Option<bool> {
+    read_manifest(paths, scope)
+        .ok()
+        .flatten()
+        .filter(|manifest| manifest.enabled)
+        .map(|manifest| !manifest.direct)
 }
 
 /// Take over `caller` together with every active sibling sharing its takeover
-/// scope. `gateway_origin` selects gateway mode; `None` means direct mode and
-/// requires `provider`.
+/// scope. `use_gateway` selects the projection: `true` writes the local gateway
+/// endpoint through `projectGateway()`, `false` writes the provider endpoint
+/// through `projectDirect()` (and requires `provider`).
 ///
-/// Siblings are projected with their own package files (`projectGateway` /
-/// `projectDirect`) but the same applied provider data, so one shared manifest
-/// always describes the complete set of patched files.
+/// The caller decides the mode: a `single_active` package supports both, so
+/// the package's `providers.mode` alone cannot pick one. Siblings are projected
+/// with their own package files but the same applied provider data, so one
+/// shared manifest always describes the complete set of patched files.
 pub fn engage_shared_agents(
     paths: &ProxyGatewayPaths,
     caller: &AgentManifest,
     siblings: &[AgentManifest],
+    use_gateway: bool,
     gateway_origin: Option<&str>,
     model: &str,
     models: &[Value],
     provider: Option<&Value>,
 ) -> Result<AgentTakeoverStatus, String> {
-    let gateway_mode = caller.providers.mode == "gateway_only";
+    let gateway_mode = use_gateway;
     let mut projections: Vec<(&AgentManifest, BTreeMap<String, FilePatch>)> =
         Vec::with_capacity(siblings.len() + 1);
     for agent in std::iter::once(caller).chain(siblings.iter()) {
@@ -1488,6 +1520,10 @@ fn apply_manifest_projections(
                 expected.insert(path.clone(), value.clone());
             }
         }
+        // `managed_fields` accumulates every field any takeover ever wrote or
+        // deleted, so restoring the official configuration can undo fields an
+        // earlier mode patched (for example the direct-mode `models.list`
+        // after switching to gateway mode).
         let mut managed_fields: Vec<String> = previous
             .map(|previous| previous.managed_fields.clone())
             .unwrap_or_default();
@@ -1499,12 +1535,11 @@ fn apply_manifest_projections(
         }
         managed_fields.sort();
         managed_fields.dedup();
-        let mut deleted_fields: Vec<String> = previous
-            .map(|previous| previous.deleted_fields.clone())
-            .unwrap_or_default();
-        deleted_fields.extend(projected.patch.delete.iter().cloned());
-        deleted_fields.sort();
-        deleted_fields.dedup();
+        // `deleted_fields` is the drift contract of *this* projection only.
+        // It must not accumulate: switching from direct (deletes
+        // `models.listSource`) to gateway (sets it) would otherwise report
+        // `Drifted` immediately because the field is now present.
+        let deleted_fields: Vec<String> = projected.patch.delete.iter().cloned().collect();
         next_records.push(AgentProxyFileRecord {
             id: file.id.clone(),
             format: file.format.clone(),
@@ -1541,11 +1576,15 @@ fn apply_manifest_projections(
     }
     manifest.files = next_records;
     write_manifest(paths, &manifest)?;
+    // Gateway mode required a live origin to get here; direct mode never
+    // consulted the gateway, so report it as not running rather than claiming
+    // a fact this path never checked.
+    let gateway_running = !manifest.direct;
     Ok(agent_status_from_manifest(
         paths,
         caller,
         Some(&manifest),
-        false,
+        gateway_running,
     ))
 }
 
@@ -1639,12 +1678,15 @@ pub fn agent_status(
             let mut status = AgentTakeoverStatus::not_taken_over(&agent.id);
             status.state = AgentTakeoverState::RestoreUnavailable;
             status.message = Some(error);
+            status.gateway_running = gateway_running;
             return status;
         }
     };
     let direct = manifest.as_ref().is_some_and(|manifest| manifest.direct);
+    // A direct takeover talks to the upstream provider itself; the gateway
+    // being stopped must never surface as `GatewayStopped`.
     let mut status =
-        agent_status_from_manifest(paths, agent, manifest.as_ref(), !gateway_running);
+        agent_status_from_manifest(paths, agent, manifest.as_ref(), gateway_running);
     // A direct takeover points at the upstream provider, so the gateway
     // address changing is irrelevant.
     if !direct
@@ -1669,10 +1711,12 @@ fn agent_status_from_manifest(
     paths: &ProxyGatewayPaths,
     agent: &AgentManifest,
     manifest: Option<&AgentProxyManifest>,
-    gateway_stopped: bool,
+    gateway_running: bool,
 ) -> AgentTakeoverStatus {
     let Some(manifest) = manifest else {
-        return AgentTakeoverStatus::not_taken_over(&agent.id);
+        let mut status = AgentTakeoverStatus::not_taken_over(&agent.id);
+        status.gateway_running = gateway_running;
+        return status;
     };
     let mut files = Vec::new();
     let mut drifted = false;
@@ -1717,7 +1761,7 @@ fn agent_status_from_manifest(
         AgentTakeoverState::Drifted
     } else if !backup_available {
         AgentTakeoverState::RestoreUnavailable
-    } else if gateway_stopped {
+    } else if !gateway_running && !manifest.direct {
         AgentTakeoverState::GatewayStopped
     } else {
         AgentTakeoverState::TakeoverApplied
@@ -1726,6 +1770,8 @@ fn agent_status_from_manifest(
         agent_id: agent.id.clone(),
         state,
         can_restore_direct: backup_available,
+        direct: manifest.direct,
+        gateway_running,
         base_origin: Some(manifest.base_origin.clone()),
         model: Some(manifest.model.clone()),
         files,
@@ -1733,8 +1779,10 @@ fn agent_status_from_manifest(
     }
 }
 
-/// Agent ids with an enabled takeover manifest. Used by the gateway stop
-/// preflight, which must not depend on the plugin package still loading.
+/// Agent ids with an enabled gateway-routed takeover manifest. Used by the
+/// gateway stop preflight, which must not depend on the plugin package still
+/// loading. Direct takeovers are excluded: they do not depend on the local
+/// gateway and must not keep it running.
 pub fn blocking_agent_takeovers(paths: &ProxyGatewayPaths) -> Vec<String> {
     let directory = paths.root().join("agent-cli");
     let Ok(entries) = fs::read_dir(&directory) else {
@@ -1749,7 +1797,7 @@ pub fn blocking_agent_takeovers(paths: &ProxyGatewayPaths) -> Vec<String> {
         let Ok(manifest) = serde_json::from_slice::<AgentProxyManifest>(&bytes) else {
             continue;
         };
-        if manifest.enabled {
+        if manifest.enabled && !manifest.direct {
             ids.push(manifest.agent_id);
         }
     }
@@ -1849,6 +1897,7 @@ export function connect({ gateway, model }) {
         let preview = preview_agent_config(
             &agent,
             Some(("http://127.0.0.1:3425", "demo-model", &[], None)),
+            true,
         )
         .unwrap();
 
@@ -1893,7 +1942,7 @@ export function connect({ gateway, model }) {
         std::fs::write(home.join(".demo/config.json"), "{ not json").unwrap();
         let agent = test_agent_with_connect(&temp.path().join("package"), &home);
 
-        let preview = preview_agent_config(&agent, None).unwrap();
+        let preview = preview_agent_config(&agent, None, false).unwrap();
 
         assert_eq!(preview.len(), 2);
         assert_eq!(preview[0].content, "{ not json");
@@ -2779,6 +2828,7 @@ export function projectGateway({ model }) {
             &paths,
             &cli,
             siblings,
+            true,
             Some("http://127.0.0.1:3425"),
             "m1",
             &[],
@@ -2800,6 +2850,7 @@ export function projectGateway({ model }) {
             &paths,
             &cli,
             siblings,
+            true,
             Some("http://127.0.0.1:3425"),
             "m2",
             &[],
@@ -2901,6 +2952,177 @@ export function projectGateway({ model }) {
             &json!({ "gateway": { "url": "http://new" } }),
         )
         .is_err());
+    }
+
+    /// A `single_active` package can project either through the gateway or
+    /// straight to the provider. Both projections write overlapping fields with
+    /// opposite presence, so this exercises the mode switch end to end.
+    fn test_agent_supporting_both_modes(root: &Path, home: &Path) -> AgentManifest {
+        let agent = test_agent_with_options(
+            root,
+            home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true }
+            ]),
+            json!({ "providers": { "mode": "single_active" } }),
+        );
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function projectGateway({ gateway, model }) {
+  return { files: {
+    main: {
+      set: {
+        "gateway.url": gateway.url,
+        "gateway.apiKey": gateway.key,
+        "models.listSource": `${gateway.v1}/models?format=demo`,
+        "models.defaultModelId": model,
+      },
+      delete: ["models.list"],
+    },
+  } };
+}
+export function projectDirect({ provider, model, models }) {
+  const list = (models && models.length ? models : [{ id: model, name: model }]).map((entry) => ({
+    modelId: entry.id,
+    displayName: entry.name || entry.id,
+  }));
+  return { files: {
+    main: {
+      set: {
+        "gateway.url": provider.baseUrl,
+        "gateway.apiKey": provider.apiKey || "",
+        "models.list": list,
+        "models.defaultModelId": model,
+      },
+      delete: ["models.listSource"],
+    },
+  } };
+}
+"#,
+        )
+        .unwrap();
+        agent
+    }
+
+    #[test]
+    fn direct_takeover_does_not_block_gateway_stop_or_report_gateway_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(home.join(".demo/config.json"), r#"{"keep":1}"#).unwrap();
+        let agent = test_agent_supporting_both_modes(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        let provider = json!({ "baseUrl": "https://api.example.com/v1", "apiKey": "sk-test" });
+
+        apply_direct_agent(&paths, &agent, &provider, "m1", &[json!({ "id": "m1" })]).unwrap();
+
+        // A direct takeover is invisible to the gateway stop preflight and
+        // stays `TakeoverApplied` even when the gateway is stopped.
+        assert!(!has_active_takeover(&paths));
+        assert!(blocking_agent_takeovers(&paths).is_empty());
+        let status = agent_status(&paths, &agent, false, Some("http://127.0.0.1:9999"));
+        assert_eq!(status.state, AgentTakeoverState::TakeoverApplied);
+        assert!(status.direct);
+        assert!(!status.gateway_running);
+        assert!(!status.blocks_gateway_stop());
+
+        // Gateway mode is the opposite: it blocks the stop until restored.
+        engage_agent(
+            &paths,
+            &agent,
+            "http://127.0.0.1:3425",
+            "m1",
+            &[],
+            Some(&provider),
+        )
+        .unwrap();
+        assert_eq!(blocking_agent_takeovers(&paths), vec![agent.id.clone()]);
+        let stopped = agent_status(&paths, &agent, false, None);
+        assert_eq!(stopped.state, AgentTakeoverState::GatewayStopped);
+        assert!(!stopped.direct);
+        assert!(stopped.blocks_gateway_stop());
+    }
+
+    #[test]
+    fn switching_between_direct_and_gateway_projections_does_not_report_drift_and_restores_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let original = json!({
+            "keep": 1,
+            "models": { "list": ["official"] },
+        });
+        let config_path = home.join(".demo/config.json");
+        std::fs::write(&config_path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let original_bytes = std::fs::read(&config_path).unwrap();
+        let agent = test_agent_supporting_both_modes(&temp.path().join("package"), &home);
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        let provider = json!({ "baseUrl": "https://api.example.com/v1", "apiKey": "sk-test" });
+        let models = vec![json!({ "id": "m1", "name": "M1" })];
+
+        // Direct: writes the upstream endpoint, an inline model list, and
+        // removes the gateway list source.
+        apply_direct_agent(&paths, &agent, &provider, "m1", &models).unwrap();
+        let direct: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(direct["gateway"]["url"], "https://api.example.com/v1");
+        assert_eq!(direct["models"]["list"][0]["modelId"], "m1");
+        assert!(direct["models"].get("listSource").is_none());
+
+        // Gateway: writes the gateway list source and removes the inline list.
+        engage_agent(
+            &paths,
+            &agent,
+            "http://127.0.0.1:3425",
+            "m1",
+            &[],
+            Some(&provider),
+        )
+        .unwrap();
+        let gateway_status = agent_status(&paths, &agent, true, Some("http://127.0.0.1:3425"));
+        assert_eq!(gateway_status.state, AgentTakeoverState::TakeoverApplied);
+        assert!(!gateway_status.direct);
+
+        // Back to direct: `models.listSource` is set again, so the drift
+        // contract must describe only the current projection.
+        apply_direct_agent(&paths, &agent, &provider, "m2", &models).unwrap();
+        let direct_again =
+            agent_status(&paths, &agent, true, Some("http://127.0.0.1:3425"));
+        assert_eq!(direct_again.state, AgentTakeoverState::TakeoverApplied);
+        assert!(direct_again.direct);
+        assert!(!has_active_takeover(&paths));
+
+        // Every switch reused the very first backup of the official config.
+        assert_eq!(
+            std::fs::read(paths.agent_cli_dir("demo").join("backups/main.bak")).unwrap(),
+            original_bytes
+        );
+
+        // The direct preview uses `projectDirect`, not the gateway projection.
+        let preview = preview_agent_config(
+            &agent,
+            Some(("http://127.0.0.1:3425", "m2", &models, Some(&provider))),
+            false,
+        )
+        .unwrap();
+        let previewed: Value = serde_json::from_str(&preview[0].content).unwrap();
+        assert_eq!(
+            previewed["gateway"]["url"],
+            "https://api.example.com/v1"
+        );
+        assert!(previewed["models"].get("listSource").is_none());
+
+        restore_agent(&paths, &agent).unwrap();
+        let restored: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(restored["keep"], 1);
+        assert_eq!(restored["models"]["list"][0], "official");
+        assert!(restored["models"].get("listSource").is_none());
+        assert!(restored["models"].get("defaultModelId").is_none());
+        assert!(restored.get("gateway").is_none()
+            || restored["gateway"] == json!({}));
     }
 
     #[test]

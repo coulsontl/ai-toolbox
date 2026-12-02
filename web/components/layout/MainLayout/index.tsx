@@ -34,7 +34,7 @@ import PiIcon from '@/assets/pi.svg';
 import OmpIcon from '@/assets/omp.svg';
 import OmoNativeIcon from '@/assets/omo-native.svg';
 import WorkbuddyIcon from '@/assets/agent-icons/workbuddy.png';
-import { Antigravity, Gemini, Grok, HermesAgent, Kimi, OpenClaw as OpenClawIcon, DeepSeek, Zhipu } from '@lobehub/icons';
+import { Gemini, Grok, HermesAgent, Kimi, OpenClaw as OpenClawIcon, DeepSeek, Zhipu } from '@lobehub/icons';
 
 const TAB_ICONS: Record<string, string> = {
   opencode: OpencodeIcon,
@@ -388,8 +388,6 @@ const MainLayout: React.FC = () => {
                             <Kimi size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'geminicli' ? (
                             <Gemini.Color size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'antigravity' ? (
-                            <Antigravity.Color size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'hermes' ? (
                             <HermesAgent size={16} className={styles.tabIconFixed} />
                           ) : tab.key === 'dsh' ? (

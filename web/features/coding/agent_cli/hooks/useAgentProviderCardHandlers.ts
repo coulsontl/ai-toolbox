@@ -18,8 +18,12 @@ export function useAgentProviderCardHandlers(
     onEdit: providerActions.openEditModal,
     onCopy: providerActions.handleCopyProvider,
     onDelete: providerActions.handleDelete,
-    onApply: (provider) => void providerActions.handleApply(provider),
-    onUnapply: () => void providerActions.handleUnapply(),
+    onApplyDirect: (provider) => void providerActions.handleApplyDirect(provider),
+    onApplyWithProxy: (provider) => void providerActions.handleApplyWithProxy(provider),
+    onEngageProxy: (provider) => void providerActions.handleEngageProxy(provider),
+    onSwitchProxy: (provider) => void providerActions.handleSwitchProxy(provider),
+    onRestoreDirectProvider: (provider) =>
+      void providerActions.handleRestoreDirectProvider(provider),
     onToggleDisabled: (provider, enabled) =>
       void providerActions.handleToggleDisabled(provider, enabled),
     onSyncPluginModels: (provider) => void providerActions.handleSyncPluginModels(provider),

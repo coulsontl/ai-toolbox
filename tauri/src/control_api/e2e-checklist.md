@@ -33,13 +33,13 @@
 | 用例 / 操作 | 现状 | 预期 | 验证 | 回滚 |
 | --- | --- | --- | --- | --- |
 | `aitoolbox status --json` | 应用运行、控制面开启 | 退出 0；含 `enabled/running/url/discoveryFile/approvalMode`；无 token | 输出字段；`grep` 不到 token/明文 Key | 无需 |
-| `aitoolbox cli list --json` | — | 17 个 CLI；能力矩阵与 Skill §3 一致 | 对比 `providerCrud/modelCrud/config/prompts/apply/test` | 无需 |
+| `aitoolbox cli list --json` | — | 16 个内置 CLI；能力矩阵与 Skill §3 一致 | 对比 `providerCrud/modelCrud/config/prompts/apply/test` | 无需 |
 | `aitoolbox cli paths --cli <cli>` | 已知配置路径 | 返回真实路径；文件存在性符合现状 | 对比文件系统 | 无需 |
 | 拒绝授权（任一 L1 写） | `approvalMode=always_ask` | 退出 4；`approval_denied`；弹窗关闭；无写入 | 退出码/JSON；文件哈希与 DB 快照 | 无需 |
 | 等待超时 | `approvalTimeoutSecs` 调小到 15 | 退出 4；`approval_timeout`；弹窗变为过期 | 退出码/JSON；前端无残留审批卡片 | 恢复原超时 |
 | CLI 本地超时 | `approvalTimeoutSecs=15`，`aitoolbox --timeout 2` 发写请求 | 退出 4；`request_timeout`；不能是 `app_not_running`/退出 3 | 退出码/JSON；服务端弹窗随后过期 | 无需 |
 | `read_only` 模式写操作 | 设置切 `read_only` | 退出 4；`error.code=read_only`；后端未执行 | 退出码/JSON；文件与 DB 未变 | 恢复原模式 |
-| 不支持能力 | 如 `antigravity provider create` | 退出 4 或 5；`unsupported`（400），不是 `read_only` | `--json` 的 code/status | 无需 |
+| 不支持能力 | 如 `openclaw prompt create` | 退出 4 或 5；`unsupported`（400），不是 `read_only` | `--json` 的 code/status | 无需 |
 
 ## 3. 插件域
 

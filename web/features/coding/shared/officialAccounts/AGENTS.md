@@ -22,6 +22,7 @@
 
 - **🔗 属于「标题行」，而「标题行」在不同宿主上是不同的那一行。** `standalone` 的标题行由区块自己画（`headingTitle` + `OfficialAccountHeadingIcon` + `OfficialAccountCount`）；`embedded` 的标题行是**卡片自己的名称行**，由卡片画：名称前用 style card 的 `namePrefix` 插 🔗，名称后用 `OfficialAccountCount` 插 `(n)`。两处共用同两个导出，所以画不歪。
   > 返工记录：曾把 🔗 当成「区块标题行上的装饰」无条件画，于是 Codex/Kimi 的**卡片头部**没有 🔗、而列表标题多了一个。用户要的是卡片头部那两行换成 `🔗 官方账号 (2)` + 说明。**区块是卡片的一部分时，「区块的标题行」≠「卡片那行」。**
+- **`headingTags` / `headingAction` 是 `standalone` 标题行的两个可选半区。** `headingTags` 接在 `(n)` 之后，陈述运行态（`已应用` / `不参与代理`）；`headingAction` 靠标题行最右端，放**卡片级**动作（插件 CLI 的官方账号卡片在这里放「应用」——把 CLI 切回官方配置）。只有 `standalone` 画标题行，所以 `embedded` 宿主天然忽略它们；两个都不传的 `standalone`（ZCode、detect 卡片）仍渲染原来的 `Space`，不多一层 flex 容器、不产生位移。**卡级动作不塞进卡片头部之外的行**：它作用于整个账号区块，与标题同一行才说得清归属。
 - **登录入口挂在「列表行」右端**（`loginAction`），不在卡片头部。它加的是列表里的一行，就该和它改动的那些行在一起。曾放到卡片头部右侧（`extraActions`），用户直接指出「登录按钮应该是放到账号列表标题的右侧啊」。
 - **说明（`hint`）在 `standalone` 里由区块画在标题行下方；`embedded` 里由卡片画在自己的第二行**（`metaEntries`）。归属判据是「这句话讲的是这张卡片，还是讲这一串行」。
 - **说明句子的样式也由组件给**（`OfficialAccountHint`）：两条渲染路径都必须用它，不许一边用 antd `<Text type="secondary">`、另一边手写 `--color-text-secondary`。这两个名字看着等价，实际差一档灰度（antd 的 secondary = `colorTextDescription` = alpha 0.45；应用 CSS 变量是 0.65），于是 ZCode 那句比另外两家深一点（用户 2026-10-10 发现）。**「同一句话」= 同一个组件，不是一个字符串加两处手抄样式。** 为此 `ProviderCardMetaEntry.value` 从 `string` 放宽成 `ReactNode`：值本身可以是个共享组件，style card 只管它**放哪**。
@@ -55,7 +56,7 @@
 | zcode | `standalone`（列表里是自己的卡片，壳用 `CardShell`；卡片布局里是**一个普通格子 + 该格子自己的详情侧栏**，侧栏那份不折叠） | 列表：区块自己画（`headingTitle`）；卡片布局：格子的标题行（`namePrefix` + `OfficialAccountCount`），侧栏用面板标题 | 区块画在标题行下方（`OfficialAccountHint`） | 有，默认展开 |
 | geminicli | `embedded`（官方供应商卡片内；卡片布局下这块内容在**该格子的详情侧栏**，那一处不折叠） | 卡片名称行（`namePrefix` + `OfficialAccountCount`） | 卡片第二行（`metaEntries`，`OfficialAccountHint`） | 有，默认收起（迁移前即如此） |
 | grok | 同上 | 同上 | 同上 | 有，默认收起（迁移前即如此） |
-| antigravity | `standalone`（独立账号 Collapse 分区内，不套外层 `<Card>`） | 外层 Collapse 标题（不传 `headingTitle`） | 区块内 `hint`（`OfficialAccountHint`） | 有，默认展开 |
+| agent_cli（managed） | `standalone`（provider 列表里的官方账号成员；卡片布局下同一块进该格子的详情侧栏） | 列表：区块自己画（`headingTitle`）；卡片布局：网格标题行（`namePrefix` + `OfficialAccountCount`） | 区块画在标题行下方（`OfficialAccountHint`） | 有，默认展开；侧栏那份不折叠。标题行用 `headingTags` 陈述 `已应用` / `不参与代理`，`headingAction` 放卡片级「应用」 |
 
 > 全仓 `PENDING_MIGRATION` 已清零（antigravity 于 2026-11-23 迁完）。geminicli / grok 已于 2026-10-20 按同一份映射规则接入。
 

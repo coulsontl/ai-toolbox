@@ -288,6 +288,14 @@ export interface AgentTakeoverStatus {
   agentId: string;
   state: AgentTakeoverState;
   canRestoreDirect: boolean;
+  /**
+   * The current takeover wrote the provider's own endpoint (a `single_active`
+   * direct apply) instead of the local gateway address. Absent on older
+   * backends, which is read as "not direct".
+   */
+  direct?: boolean;
+  /** Whether the local proxy gateway is running; gates the proxy buttons. */
+  gatewayRunning?: boolean;
   baseOrigin?: string | null;
   model?: string | null;
   files: AgentTakeoverFileStatus[];
@@ -411,8 +419,14 @@ export const reorderAgentProviders = (
 export const applyAgentProvider = (
   agentId: string,
   providerId: string,
+  /**
+   * `true` writes the local gateway address (gateway proxy), `false` writes the
+   * provider's own endpoint (direct). Omit to let the backend decide from the
+   * manifest's `providers.mode`.
+   */
+  useGateway?: boolean,
 ): Promise<AgentTakeoverStatus> =>
-  invoke<AgentTakeoverStatus>('plugins_cli_provider_apply', { agentId, providerId });
+  invoke<AgentTakeoverStatus>('plugins_cli_provider_apply', { agentId, providerId, useGateway });
 
 export const restoreAgentDirect = (agentId: string): Promise<AgentTakeoverStatus> =>
   invoke<AgentTakeoverStatus>('plugins_cli_restore_direct', { agentId });

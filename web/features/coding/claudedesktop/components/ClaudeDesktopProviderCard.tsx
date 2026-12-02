@@ -28,7 +28,9 @@ import {
   isGatewayFailoverMode,
   isGatewayProxyMode,
   providerNeedsGatewayProxy,
+  restoreDirectUnavailableHintKey,
   subscribeGatewayProviderProfiles,
+  type GatewayProxyReason,
 } from '@/features/coding/shared/gateway';
 import {
   InlineConnectivityButton,
@@ -225,7 +227,6 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     isOfficialProvider && !configuredBaseUrl && !configuredApiKey;
   /** The fixed official channel; every other official-category row is ordinary. */
   const isOfficialChannel = isOfficialChannelProp ?? isOfficialProvider;
-  const showRuntimeApplied = isApplied;
   const gatewayProviderProfilesVersion = React.useSyncExternalStore(
     subscribeGatewayProviderProfiles,
     getGatewayProviderProfilesVersion,
@@ -244,18 +245,37 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     ),
     [gatewayProviderProfilesVersion, provider.meta, settingsConfig],
   );
-  const needsGatewayProxy =
-    !isOfficialProvider &&
-    (providerNeedsGatewayProxy(providerApiFormat, 'anthropic', {
-      meta: provider.meta,
-      baseUrl: configuredBaseUrl,
-    }) ||
-      hasClaudeDesktopRoutingModels(effectiveRoutes));
+  const needsProtocolProxy = !isOfficialProvider && providerNeedsGatewayProxy(
+    providerApiFormat,
+    'anthropic',
+    { meta: provider.meta, baseUrl: configuredBaseUrl },
+  );
+  const needsRoutingModelProxy =
+    !isOfficialProvider && hasClaudeDesktopRoutingModels(effectiveRoutes);
+  const needsGatewayProxy = needsProtocolProxy || needsRoutingModelProxy;
+  // The restore-direct hint names the actual blocker (protocol, routing model,
+  // or both), matching the other CLIs now that the 3P card uses that gate too.
+  const restoreDirectUnavailableReason: GatewayProxyReason =
+    needsProtocolProxy && needsRoutingModelProxy
+      ? 'both'
+      : needsProtocolProxy
+        ? 'protocol'
+        : needsRoutingModelProxy
+          ? 'model'
+          : null;
+  const restoreDirectUnavailableTitle = t(
+    restoreDirectUnavailableHintKey(restoreDirectUnavailableReason),
+    { cli: t('settings.gateway.cli.claude_desktop') },
+  );
   const gatewayCanApplyProxy = canApplyProviderWithGatewayProxy(gatewayStatus);
   const gatewayMode = gatewayStatus?.mode ?? null;
   const gatewayFailoverActive = isGatewayFailoverMode(gatewayMode);
   const gatewayAggregateActive = isGatewayAggregateMode(gatewayMode);
   const gatewayProxyActive = isGatewayProxyMode(gatewayMode);
+  // The official-restore channel never routes through the gateway, so during a
+  // gateway takeover it states 不参与代理, not 已应用.
+  const showRuntimeApplied =
+    isApplied && !(isOfficialProvider && gatewayProxyActive);
   const priorityEntry = gatewayFailoverActive
     ? gatewayStatus?.provider_priorities.find((entry) => entry.provider_id === provider.id)
     : undefined;
@@ -266,11 +286,13 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     Boolean(gatewayStatus?.can_takeover) &&
     !provider.isDisabled &&
     !isOfficialProvider;
-  // Claude Desktop 的「恢复直连」= restore_official（脱离网关回到官方 1P），不依赖当前
-  // provider 能否直连，因此只看后端 can_restore_direct，不叠加 needsGatewayProxy gate。
-  // 其他 CLI 的恢复直连会重新直连当前 provider，那里继续保留 gate（见各自 ProviderCard）。
+  // Claude Desktop 的「恢复直连」= restore_official（脱离网关回到官方 1P）。
+  // 现在官方卡片自己有了可点击的「应用」作为切回官方的出口，3P 卡片的
+  // 恢复直连因此对齐其他 CLI：当前 provider 需要网关（协议或路由模型不匹配）
+  // 时显示置灰的恢复直连并说明原因，避免写出无法工作的直连配置。
   const canRestoreDirect = showRuntimeApplied && gatewayProxyActive && Boolean(gatewayStatus?.can_restore_direct);
-  const canShowRestoreDirectButton = canRestoreDirect;
+  const canShowRestoreDirectButton = canRestoreDirect && !needsGatewayProxy;
+  const canShowRestoreDirectUnavailable = canRestoreDirect && needsGatewayProxy;
   const canSwitchGatewayProvider =
     gatewayProxyActive &&
     // Aggregate has no single primary to switch; its site list is edited in the
@@ -361,11 +383,35 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     }
   };
 
+  /** Leave the gateway and restore the official 1P configuration. */
+  const handleApplyOfficialFromGateway = async () => {
+    setSwitchingGatewayProvider(true);
+    try {
+      const nextStatus = await switchProxyGatewayPrimaryProvider('claude_desktop', provider.id);
+      await onGatewayStatusChange?.(nextStatus);
+      message.success(t('gateway.proxy.notice.restored'));
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      message.error(t('gateway.proxy.notice.restoreFailed', { error: errorMessage }));
+    } finally {
+      setSwitchingGatewayProvider(false);
+    }
+  };
+
   const showApplyAction = !gatewayProxyActive && !isApplied;
   const showApplyWithProxyAction = showApplyAction && needsGatewayProxy;
   const showDirectApplyAction = showApplyAction && !needsGatewayProxy;
   const showGatewaySwitchAction = canSwitchGatewayProvider;
-  const showGatewayLockedApply = gatewayProxyActive && !isApplied && !canSwitchGatewayProvider;
+  const showGatewayLockedApply =
+    gatewayProxyActive && !isApplied && !canSwitchGatewayProvider && !isOfficialProvider;
+  // The official card is the way back out of gateway takeover: the backend
+  // atomically restores the 1P configuration when it becomes the primary.
+  const showApplyOfficialAction = gatewayProxyActive && isOfficialProvider;
+  const officialApplyDisabledReason = provider.isDisabled
+    ? t('common.disabled')
+    : !gatewayStatus?.can_restore_direct
+      ? t('gateway.proxy.applyOfficialUnavailableBackup')
+      : undefined;
   const applyWithProxyDisabled = provider.isDisabled || !gatewayCanApplyProxy;
   const showProxyTag = showRuntimeApplied && gatewayProxyActive;
   const hasConfiguredModels = Boolean(effectiveRoutes && Object.keys(effectiveRoutes).length > 0);
@@ -549,6 +595,13 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
           </Button>
         </Tooltip>
       )}
+      {canShowRestoreDirectUnavailable && (
+        <Tooltip title={restoreDirectUnavailableTitle}>
+          <Button type="link" size="small" disabled>
+            {t('gateway.proxy.restoreDirectButton')}
+          </Button>
+        </Tooltip>
+      )}
       {showApplyWithProxyAction && (
         <Tooltip
           title={
@@ -596,6 +649,26 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
         <Tooltip title={t('gateway.proxy.applyLockedTooltip')}>
           <span>
             <Button type="link" size="small" icon={<CheckOutlined />} disabled>
+              {t('claudecode.provider.apply')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {showApplyOfficialAction && (
+        <Tooltip
+          title={
+            officialApplyDisabledReason ?? t('gateway.proxy.applyOfficialHint')
+          }
+        >
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckOutlined />}
+              onClick={() => void handleApplyOfficialFromGateway()}
+              disabled={Boolean(officialApplyDisabledReason)}
+              loading={switchingGatewayProvider}
+            >
               {t('claudecode.provider.apply')}
             </Button>
           </span>

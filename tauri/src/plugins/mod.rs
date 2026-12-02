@@ -12,6 +12,7 @@ pub mod agent_prompt;
 pub mod agent_rt;
 pub mod agent_sessions;
 pub mod agent_tray;
+pub mod antigravity_accounts;
 pub mod background_tasks;
 pub mod bun_host;
 pub mod bun_runtime;
@@ -309,7 +310,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_commands::plugins_cli_provider_apply,
         agent_commands::plugins_cli_preview_config,
         agent_commands::plugins_cli_official_accounts_status,
-        // Managed official accounts: generic file snapshots or the native bridge
+        // Managed official accounts: generic file snapshots or the Antigravity host driver
         agent_official_accounts::plugins_cli_official_accounts_list,
         agent_official_accounts::plugins_cli_official_accounts_save_local,
         agent_official_accounts::plugins_cli_official_accounts_apply,

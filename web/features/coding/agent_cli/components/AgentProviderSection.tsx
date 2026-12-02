@@ -27,7 +27,7 @@ import type { ProviderViewMode } from '@/features/coding/shared/providerList/use
  * The shared "basic" preset is for file-based CLIs whose `recent` mode has no
  * timestamp to read; agent rows would sort by nothing.
  */
-const AGENT_PROVIDER_SORT_MODES: readonly ProviderSortMode[] = ['custom', 'created', 'name'];
+export const AGENT_PROVIDER_SORT_MODES: readonly ProviderSortMode[] = ['custom', 'created', 'name'];
 
 export interface AgentProviderSectionProps {
   agentId: string;

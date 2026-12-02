@@ -472,6 +472,7 @@
     "proxy": {
       "singleButton": "网关代理",
       "singleHint": "通过本地网关代理此渠道的请求",
+      "needGatewayRunningTooltip": "请先开启本地网关",
       "applyWithProxyButton": "应用并代理",
       "applyWithProxyHint": "此渠道协议需要通过本地网关代理，点击后会应用该渠道并开启网关代理",
       "applyWithProxyDisabledTooltip": "此渠道协议需要通过本地网关代理，请先开启网关",
@@ -482,7 +483,11 @@
       "restoreDirectUnavailableHintProtocol": "此渠道的 API 协议与 {{cli}} 原生协议不同，直连后请求会失败，需保留网关做协议转换",
       "restoreDirectUnavailableHintModel": "此渠道的模型名含 [1m] 标记或非 claude-* 格式，{{cli}} 模型菜单无法识别，直连后会无法使用，需保留网关做模型名转换",
       "restoreDirectUnavailableHintBoth": "此渠道的 API 协议与模型名均需网关转换，直连后将无法使用",
+      "restoreDirectUnavailableHintGatewayOnly": "该插件 CLI 的所有渠道都必须经由本地网关，无法恢复直连",
+      "restoreDirectUnavailableHintPlugin": "该渠道由插件提供，只能经由本地网关访问，无法恢复直连",
       "applyLockedTooltip": "当前 CLI 已由网关接管，请先恢复直连后再切换渠道",
+      "applyOfficialHint": "将退出网关代理并切换回此 CLI 的官方渠道",
+      "applyOfficialUnavailableBackup": "原始配置备份缺失，无法切回官方渠道",
       "commonConfigSaveLockedTooltip": "当前 CLI 已由网关接管，请先恢复直连后再保存通用配置",
       "rootDirectorySaveLockedTooltip": "当前 CLI 已由网关接管，请先恢复直连后再修改配置根目录",
       "notice": {
@@ -1318,9 +1323,6 @@
         "geminiCliSettings": "Gemini 设置",
         "geminiCliPrompt": "Gemini 全局提示词",
         "geminiCliOauth": "Gemini OAuth 凭证",
-        "antigravityEnv": "Antigravity CLI 环境变量",
-        "antigravitySettings": "Antigravity CLI 设置",
-        "antigravityPrompt": "Antigravity CLI 全局提示词",
         "zcodeProviderConfig": "ZCode 供应商配置",
         "zcodePrompt": "ZCode 全局提示词",
         "zcodeCliConfig": "ZCode CLI 配置",
@@ -1554,7 +1556,8 @@
       "hint": "选择在顶部标签栏中显示的模块，拖拽调整编码工具排序",
       "codingTabs": "左侧",
       "otherModules": "右侧",
-      "sort": "排序"
+      "sort": "排序",
+      "antigravityMovedToPlugins": "Antigravity / Antigravity CLI 已迁移至插件管理，是否显示请在「插件」中安装或启用对应插件。"
     },
     "proxy": {
       "modeLabel": "代理模式",
@@ -3841,19 +3844,7 @@
     }
   },
   "antigravity": {
-    "title": "Antigravity CLI 配置管理",
-    "configPath": "配置文件路径",
-    "openFolder": "打开文件夹",
-    "viewDocs": "官方文档",
-    "refreshConfig": "刷新配置",
-    "emptyText": "暂无供应商配置，点击右上角按钮添加",
-    "prompts": "全局提示词",
     "provider": {
-      "official": "Antigravity CLI 官方账号",
-      "displayName": "Antigravity CLI 官方账号",
-      "notes": "备注",
-      "applied": "已生效",
-      "apply": "应用",
       "officialAccountLocal": "本地官方登录",
       "officialAccountLocalTag": "本地",
       "officialAccountDeleteConfirm": "确定要删除账号 \"{{name}}\" 吗？",
@@ -3864,7 +3855,6 @@
       "officialAccount5hResetAt": "5h 重置时间",
       "officialAccountWeeklyLimit": "周额度",
       "officialAccountWeeklyResetAt": "周重置时间",
-      "officialAccountLastLimitRefreshAt": "额度刷新时间",
       "officialAccountLastError": "最近错误",
       "officialAccountTokenExpiresAt": "Token 过期时间",
       "officialAccountAccessToken": "Access Token",
@@ -3873,55 +3863,10 @@
       "appliedCannotDelete": "已生效账号不能删除"
     },
     "officialAccounts": {
-      "title": "Antigravity CLI 账号",
       "empty": "暂无已保存账号，请点击右上角登录添加。",
-      "hint": "切换账号会将对应 OAuth 凭据写入系统凭据库 gemini:antigravity 并替换当前登录。",
-      "applyHint": "将 Antigravity CLI 切换到该账号",
       "loginOauth": "OAuth 登录",
-      "loggingIn": "正在启动 Antigravity CLI OAuth 登录...",
-      "loginSuccess": "Antigravity CLI 账号绑定成功！",
       "saveLocalSuccess": "已保存当前本地登录",
-      "useDefault": "使用默认配置",
-      "refreshQuota": "刷新配额",
-      "refreshSuccess": "配额信息已刷新",
-      "viewDetails": "查看凭证详情"
-    },
-    "preview": {
-      "currentConfigTitle": "当前 Antigravity CLI 配置预览"
-    },
-    "promptRules": {
-      "layeringHint": "加载规则：Antigravity CLI 会叠加读取 $HOME 下的 ~/.gemini/config/GEMINI.md、~/.gemini/config/AGENTS.md、~/.gemini/GEMINI.md（与 Gemini CLI 共享）、~/.gemini/AGENTS.md 及 ~/.gemini/config/rules/*.md（不跟随自定义配置目录）。",
-      "optionConfigGemini": "~/.gemini/config/GEMINI.md（推荐默认）",
-      "optionConfigGeminiHint": "Antigravity CLI 专属位置，不与 Gemini CLI 的 ~/.gemini/GEMINI.md 冲突。",
-      "optionHomeGemini": "~/.gemini/GEMINI.md（与 Gemini CLI 共享）",
-      "optionHomeGeminiHint": "该文件同时被 Gemini CLI 读取；应用、切换或禁用方案时会覆盖或清空此文件。",
-      "otherLocalFilesTitle": "本地已生效的其他全局规则文件 ({{count}})",
-      "tagSharedGemini": "与 Gemini CLI 共享",
-      "tagRulesDir": "rules 目录",
-      "previewFile": "预览"
-    },
-    "rootPathSource": {
-      "customize": "自定义配置目录",
-      "modal": {
-        "title": "自定义 Antigravity CLI 配置目录",
-        "currentSource": "当前来源",
-        "sourceCustom": "应用内设置",
-        "sourceEnv": "环境变量 ANTIGRAVITY_CLI_HOME",
-        "sourceShell": "Shell 配置 ANTIGRAVITY_CLI_HOME",
-        "sourceDefault": "默认路径",
-        "customPath": "配置目录",
-        "reset": "重置为默认",
-        "description": "Antigravity CLI 的 .env、settings.json 和 tmp 会从这个配置目录派生；全局提示词写入 $HOME/.gemini 下的规则文件（默认 ~/.gemini/config/GEMINI.md），不跟随此目录。",
-        "envWarningTitle": "环境变量需手动配置",
-        "envWarningDesc": "应用内自定义路径只影响 AI Toolbox 的读写位置。如需 Antigravity CLI 本体也使用该目录，请自行设置 ANTIGRAVITY_CLI_HOME。",
-        "placeholder": "输入或选择 Antigravity CLI 配置目录",
-        "saveSuccess": "Antigravity CLI 配置目录已保存",
-        "resetSuccess": "已重置为默认配置目录",
-        "folderOnlyTitle": "请选择文件夹",
-        "folderOnlyDesc": "不要选择具体文件，Antigravity CLI 会在所选文件夹下派生 .env、settings.json 和 tmp。",
-        "envHint": "当前由环境变量控制：{{path}}",
-        "shellHint": "当前由 Shell 配置控制：{{path}}"
-      }
+      "refreshSuccess": "配额信息已刷新"
     }
   },
   "openclaw": {
@@ -7805,6 +7750,7 @@
     "modelIdRequired": "请填写模型 ID",
     "deleted": "已删除",
     "appliedNotice": "已接管 {{tool}} 的配置，重启 {{tool}} 后生效",
+    "appliedDirectNotice": "已应用 {{tool}} 的配置，重启 {{tool}} 后生效",
     "unappliedNotice": "已取消应用，重启 {{tool}} 后将使用官方配置",
     "deleteTitle": "删除供应商",
     "deleteConfirm": "确定删除「{{name}}」？",
@@ -7813,6 +7759,7 @@
     "reappliedNotice": "已保存并重新接管，重启 {{tool}} 后生效",
     "emptyHint": "从插件市场导入渠道，或手动添加一个 OpenAI 兼容供应商。",
     "providerHint": "供应商请求统一经由本地代理网关转发；应用后插件会把网关地址写入自己的配置文件。",
+    "providerHintDirect": "同协议渠道支持直连或开启本地网关代理；跨协议与插件渠道会自动通过本地网关代理。",
     "restartHint": "切换网关配置后需要重启 {{tool}} 才会生效。",
     "pluginNotice": "插件提示",
     "filesTitle": "配置文件",

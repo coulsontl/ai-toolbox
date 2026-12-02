@@ -6,8 +6,9 @@
 // restore. This module is pure: it never reads or writes files outside the
 // read-only `host.*` primitives used by the session exports.
 //
-// Official accounts reuse the native Antigravity account storage (OS credential
-// store `gemini:antigravity`); `managed` mode is implemented by the host.
+// Official accounts are owned by the plugin host, which reads and writes the
+// OS credential store entry `gemini:antigravity`; `managed` mode is implemented
+// by the host.
 //
 // Provider rows, takeover state, global prompt presets and official accounts are
 // shared with the Antigravity CLI plugin (`antigravity_cli`) through the scopes
@@ -21,8 +22,8 @@ export const agent = {
   },
   icon: "antigravity",
   description: {
-    zh: "通过 AI Toolbox 网关使用 Google Antigravity 桌面版，与 Antigravity CLI 互通供应商、官方账号与全局提示词。",
-    en: "Google Antigravity desktop app through the AI Toolbox gateway, sharing providers, official accounts and global prompts with Antigravity CLI.",
+    zh: "Antigravity 与 Antigravity CLI 共享供应商、官方账号与全局提示词（与官方配置共享逻辑保持一致），任意一端修改或调整排序均会同步生效。",
+    en: "Antigravity and Antigravity CLI share providers, official accounts, and global prompts (matching the official shared configuration), so edits and sorting changes on either side take effect on both.",
   },
   version: "1.0.0",
   storage: {
@@ -33,8 +34,11 @@ export const agent = {
     officialAccountScope: "antigravity",
   },
   providers: {
-    // Every provider reaches the upstream through the local gateway.
-    mode: "gateway_only",
+    // A provider can either reach the upstream through the local gateway
+    // (`projectGateway`) or be written straight into `gateway.*`
+    // (`projectDirect`). The host picks per provider: plugin-backed providers
+    // and protocol conversions always go through the gateway.
+    mode: "single_active",
   },
   capabilities: {
     docsUrl: "https://antigravity.google/docs/overview/",
@@ -46,12 +50,12 @@ export const agent = {
     // every field the gateway takeover owns.
     commonConfig: true,
     // Global prompt presets write the shared Gemini rules files below. The
-    // native Antigravity CLI reads the same files, so a preset applies to both
-    // the desktop app and the CLI.
+    // Antigravity CLI reads the same files, so a preset applies to both the
+    // desktop app and the CLI.
     prompt: true,
     officialAccounts: {
-      // The host reuses the native Antigravity account storage; no credential
-      // paths are declared here.
+      // The host owns the Antigravity credential store; no credential paths
+      // are declared here.
       mode: "managed",
       tool: "antigravity",
       conflictWithGateway: true,
@@ -133,7 +137,7 @@ export const agent = {
     },
   ],
   library: {
-    // Shared global rules file: the native Antigravity CLI also reads this
+    // Shared global rules file: the Antigravity CLI also reads this
     // path, so prompt presets and hand-written rules stay in one place.
     instructions: "~/.gemini/config/GEMINI.md",
     instructionTargets: [
@@ -193,6 +197,62 @@ export function projectGateway({ gateway, model }) {
 // Older hosts call `connect()`; keep the alias so both entry points behave the
 // same.
 export const connect = projectGateway;
+
+// `gateway.url` is the root the app appends `/v1/...` to. An OpenAI-compatible
+// provider base may be stored with a version or a full endpoint, so normalize
+// `https://api.example.com/v1/chat/completions` down to `https://api.example.com`.
+function directGatewayUrl(baseUrl) {
+  let url = String(baseUrl || "").trim();
+  url = url.replace(/\/+$/, "");
+  if (/\/chat\/completions$/i.test(url)) {
+    url = url.slice(0, -"/chat/completions".length);
+  }
+  url = url.replace(/\/+$/, "");
+  if (/\/v1$/i.test(url)) {
+    url = url.slice(0, -"/v1".length);
+  }
+  return url.replace(/\/+$/, "");
+}
+
+// Inline model catalog for the direct projection, same shape `formatModels`
+// produces. An empty catalog falls back to the selected model so the app always
+// has one entry to show.
+function inlineModelList(models, model) {
+  const source = models && models.length ? models : [{ id: model, name: model }];
+  return source.map((entry) => ({
+    modelId: entry.id,
+    displayName: entry.name || entry.id,
+    maxTokens: entry.maxTokens ?? entry.maxContextTokens ?? 200000,
+    maxOutputTokens: entry.maxOutputTokens ?? 32000,
+    supportsImages: entry.supportsImages ?? false,
+    supportsThinking: entry.supportsThinking ?? false,
+  }));
+}
+
+// Direct mode: the app talks to the provider's own OpenAI-compatible endpoint,
+// with no local gateway in the path. `provider.apiKey` is only supplied to
+// built-in packages.
+export function projectDirect({ provider, model, models }) {
+  const patch = {
+    set: {
+      "gateway.enabled": true,
+      "gateway.url": directGatewayUrl(provider && provider.baseUrl),
+      "gateway.apiKey": (provider && provider.apiKey) || "",
+      "gateway.wireProtocol": "openai",
+      // The app prefers the inline list over `listSource`, so the direct
+      // projection writes the catalog and removes the gateway list source.
+      "models.list": inlineModelList(models, model),
+      "models.defaultModelId": model,
+    },
+    delete: ["models.listSource"],
+  };
+  return {
+    files: {
+      main: patch,
+      legacy: patch,
+    },
+  };
+}
 
 export function formatModels({ models, query }) {
   if (!query || query.format !== "antigravity") {
@@ -342,7 +402,7 @@ function collectSessions(term, bodyHitIds) {
       [CLI_SOURCE],
     );
   } catch (error) {
-    // A missing/older database simply has no sessions; the native parser
+    // A missing/older database simply has no sessions; the host parser
     // degrades the same way instead of failing the whole panel.
     return [];
   }
@@ -410,7 +470,7 @@ export function searchSessions({ query }) {
       [term],
     );
   } catch (error) {
-    // Without the FTS shadow table only metadata matches, same as the native
+    // Without the FTS shadow table only metadata matches, same as the App's
     // parser falling back to a metadata scan.
   }
   const hits = new Set();
@@ -450,7 +510,7 @@ function utf8ByteLengthOfString(text) {
 
 // Maps UTF-8 byte offsets to JS (UTF-16) indices in one pass. A target that
 // falls inside a multi-byte code point is simply absent, which is how the
-// native parser treats a non-boundary offset.
+// host parser treats a non-boundary offset.
 function utf8IndexMap(text, targets) {
   const wanted = Array.from(new Set(targets)).sort((left, right) => left - right);
   const indexes = new Map();
@@ -559,7 +619,7 @@ function collectChunkEntries(chunkIndex, role, order, offsetsRaw, body, entries)
     return;
   }
   // No usable offsets: keep the whole body as one message instead of dropping
-  // it, matching the native App parser.
+  // it, matching the App's own conversation rows.
   const trimmed = text.trim();
   if (trimmed) {
     entries.push({ step: chunkIndex, chunkIndex: chunkIndex, order: order, role: role, text: trimmed });

@@ -1536,6 +1536,15 @@ async fn apply_config_internal_with_events<R: tauri::Runtime>(
     db.with_conn_mut(|conn| {
         db_update_applied_status(conn, DbTable::CliProvider(Cli::Gemini), Some(provider_id), &now)
     })?;
+    // Keep official account markers consistent no matter which path applied
+    // the provider (page, tray, gateway switch).
+    let applied_provider = query_provider_by_id(db, provider_id).await?;
+    if applied_provider.category == "official" {
+        super::official_accounts::sync_gemini_cli_official_account_apply_status(db, provider_id)
+            .await?;
+    } else {
+        super::official_accounts::clear_all_gemini_cli_official_account_apply_status(db).await?;
+    }
 
     if emit_config_changed {
         let payload = if from_tray { "tray" } else { "window" };

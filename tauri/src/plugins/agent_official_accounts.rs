@@ -8,10 +8,11 @@
 //!   byte-for-byte. Display metadata may come from the plugin's optional
 //!   `inspectAccount({ raw })`, but display parsing never drives the byte
 //!   transfer.
-//! - **Native bridge** (`officialAccounts.tool == "antigravity"`): the host
-//!   reuses the existing Antigravity official-account implementation and
-//!   converts its records to the generic DTO. Tokens only ever leave the
-//!   backend through the clipboard command.
+//! - **Antigravity bridge** (`officialAccounts.tool == "antigravity"`): the
+//!   plugin host owns the `agy` credential-store driver in
+//!   [`crate::plugins::antigravity_accounts`] and converts its records to the
+//!   generic DTO. Antigravity App and CLI share one scope. Tokens only ever
+//!   leave the backend through the clipboard command.
 //!
 //! All commands are registered in `plugins::invoke_handler`, never in
 //! `lib.rs` (Windows 1 MiB main-thread stack).
@@ -24,9 +25,8 @@ use base64::Engine as _;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
-use crate::coding::antigravity::types::AntigravityOfficialAccount;
 use crate::coding::db_new_id;
 use crate::coding::local_bridge::LOCAL_CONFIG_ID;
 use crate::db::helpers::{
@@ -94,7 +94,9 @@ impl AgentOfficialAccountDto {
     }
 }
 
-fn from_antigravity_account(account: AntigravityOfficialAccount) -> AgentOfficialAccountDto {
+fn from_antigravity_account(
+    account: crate::plugins::antigravity_accounts::AntigravityOfficialAccount,
+) -> AgentOfficialAccountDto {
     AgentOfficialAccountDto {
         id: account.id,
         name: account.name,
@@ -641,20 +643,6 @@ fn refresh_file_account(
     ))
 }
 
-fn native_state(app: &tauri::AppHandle) -> Result<tauri::State<'_, SqliteDbState>, String> {
-    app.try_state::<SqliteDbState>()
-        .ok_or_else(|| "SQLite state is unavailable".to_string())
-}
-
-async fn resolve_antigravity_provider_id(db: &SqliteDbState) -> Result<String, String> {
-    crate::coding::antigravity::commands::init_antigravity_provider_from_settings(db).await?;
-    crate::coding::antigravity::commands::list_antigravity_providers_from_sqlite(db)?
-        .into_iter()
-        .find(|provider| provider.category == "official")
-        .map(|provider| provider.id)
-        .ok_or_else(|| "Antigravity official provider not found".to_string())
-}
-
 fn emit_config_changed(app: &tauri::AppHandle) {
     let _ = app.emit("config-changed", "window");
 }
@@ -663,7 +651,6 @@ fn emit_config_changed(app: &tauri::AppHandle) {
 
 #[tauri::command]
 pub async fn plugins_cli_official_accounts_list(
-    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentOfficialAccountDto>, String> {
@@ -671,14 +658,10 @@ pub async fn plugins_cli_official_accounts_list(
     match resolve_driver(&agent, false)? {
         OfficialAccountDriver::File(_) => list_file_accounts(&agent, manager.db()),
         OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
-            let accounts =
-                crate::coding::antigravity::official_accounts::list_antigravity_official_accounts(
-                    state,
-                    provider_id,
-                )
-                .await?;
+            let accounts = crate::plugins::antigravity_accounts::list_official_accounts(
+                manager.db(),
+                &agent.official_account_scope(),
+            )?;
             Ok(accounts.into_iter().map(from_antigravity_account).collect())
         }
     }
@@ -693,15 +676,13 @@ pub async fn plugins_cli_official_accounts_save_local(
     let agent = find_agent(&manager, &agent_id)?;
     let account = match resolve_driver(&agent, true)? {
         OfficialAccountDriver::File(_) => save_file_local_account(&agent, manager.db())?,
-        OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
-            from_antigravity_account(
-                crate::coding::antigravity::official_accounts::
-                    save_antigravity_official_local_account(state, provider_id)
-                    .await?,
+        OfficialAccountDriver::Antigravity => from_antigravity_account(
+            crate::plugins::antigravity_accounts::save_local_official_account(
+                manager.db(),
+                &agent.official_account_scope(),
             )
-        }
+            .await?,
+        ),
     };
     emit_config_changed(&app);
     Ok(account)
@@ -720,13 +701,10 @@ pub async fn plugins_cli_official_accounts_apply(
             apply_file_account(&agent, manager.db(), &account_id)?;
         }
         OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
-            crate::coding::antigravity::official_accounts::apply_antigravity_official_account(
-                app.clone(),
-                state,
-                provider_id,
-                account_id,
+            crate::plugins::antigravity_accounts::apply_official_account(
+                manager.db(),
+                &agent.official_account_scope(),
+                &account_id,
             )
             .await?;
         }
@@ -748,14 +726,11 @@ pub async fn plugins_cli_official_accounts_delete(
             delete_file_account(&agent, manager.db(), &account_id)?;
         }
         OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
-            crate::coding::antigravity::official_accounts::delete_antigravity_official_account(
-                state,
-                provider_id,
-                account_id,
-            )
-            .await?;
+            crate::plugins::antigravity_accounts::delete_official_account(
+                manager.db(),
+                &agent.official_account_scope(),
+                &account_id,
+            )?;
         }
     }
     emit_config_changed(&app);
@@ -764,7 +739,6 @@ pub async fn plugins_cli_official_accounts_delete(
 
 #[tauri::command]
 pub async fn plugins_cli_official_accounts_refresh(
-    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
@@ -773,16 +747,13 @@ pub async fn plugins_cli_official_accounts_refresh(
     match resolve_driver(&agent, true)? {
         OfficialAccountDriver::File(_) => refresh_file_account(&agent, manager.db(), &account_id),
         OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
             Ok(from_antigravity_account(
-                crate::coding::antigravity::official_accounts::
-                    refresh_antigravity_official_account_limits(
-                        state,
-                        provider_id,
-                        account_id,
-                    )
-                    .await?,
+                crate::plugins::antigravity_accounts::refresh_official_account_limits(
+                    manager.db(),
+                    &agent.official_account_scope(),
+                    &account_id,
+                )
+                .await?,
             ))
         }
     }
@@ -801,11 +772,11 @@ pub async fn plugins_cli_official_accounts_login(
             agent.id
         )),
         OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
-            let account = crate::coding::antigravity::official_accounts::
-                start_antigravity_official_account_oauth(state, provider_id)
-                .await?;
+            let account = crate::plugins::antigravity_accounts::start_official_account_oauth(
+                manager.db(),
+                &agent.official_account_scope(),
+            )
+            .await?;
             emit_config_changed(&app);
             Ok(from_antigravity_account(account))
         }
@@ -814,7 +785,6 @@ pub async fn plugins_cli_official_accounts_login(
 
 #[tauri::command]
 pub async fn plugins_cli_official_accounts_copy_token(
-    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
@@ -827,17 +797,12 @@ pub async fn plugins_cli_official_accounts_copy_token(
             agent.id
         )),
         OfficialAccountDriver::Antigravity => {
-            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
-            let state = native_state(&app)?;
-            crate::coding::antigravity::official_accounts::copy_antigravity_official_account_token(
-                state,
-                crate::coding::antigravity::types::AntigravityOfficialAccountTokenCopyInput {
-                    provider_id,
-                    account_id,
-                    token_kind,
-                },
+            crate::plugins::antigravity_accounts::copy_official_account_token(
+                manager.db(),
+                &agent.official_account_scope(),
+                &account_id,
+                &token_kind,
             )
-            .await
         }
     }
 }

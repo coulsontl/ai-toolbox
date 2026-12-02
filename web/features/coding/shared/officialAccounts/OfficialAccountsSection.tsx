@@ -92,6 +92,8 @@ export const OfficialAccountCount: React.FC<{ count: number }> = ({ count }) =>
 const OfficialAccountsSection: React.FC<OfficialAccountsSectionProps> = ({
   variant,
   headingTitle,
+  headingTags,
+  headingAction,
   listTitle,
   hint,
   applyHint,
@@ -127,15 +129,32 @@ const OfficialAccountsSection: React.FC<OfficialAccountsSectionProps> = ({
    * provider card's name row) and builds it from the same exports, so the three
    * headings cannot drift apart.
    */
-  const headingLine = headingTitle ? (
+  const headingContent = headingTitle ? (
     <Space size={6}>
       <OfficialAccountHeadingIcon />
       <Text strong style={{ fontSize: 13 }}>
         {headingTitle}
       </Text>
       <OfficialAccountCount count={accounts.length} />
+      {headingTags}
     </Space>
   ) : null;
+  // The heading's second half (a card-level action) is optional: a host that
+  // passes neither slot keeps the original `Space` untouched, which is what
+  // every existing standalone host (ZCode, the detect card) relies on.
+  const headingLine = headingContent && headingAction ? (
+    <div
+      style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        gap: 12,
+      }}
+    >
+      {headingContent}
+      {headingAction}
+    </div>
+  ) : headingContent;
 
   /**
    * The list's own title — `▾ 账号列表 (n)` — which every host carries.

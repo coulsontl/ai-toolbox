@@ -43,12 +43,7 @@ const SKIPPED_DIRECTORIES = new Set(['node_modules', '__tests__', 'fixtures']);
  * Files that match the governed names but are not provider-list cards, so the
  * rule does not apply. Each entry must state why.
  */
-const EXEMPT_FILES = new Map([
-  [
-    'antigravity/components/AntigravityProviderCard.tsx',
-    'Despite the name, this is the official-account panel for a single official provider (rendered in its own Collapse section, returns null for non-official providers). It has no provider-list chrome. The misleading name is recorded in the SOP as a rename candidate.',
-  ],
-]);
+const EXEMPT_FILES = new Map();
 
 /**
  * Cards that still hold their own chrome. **This list may only shrink.**

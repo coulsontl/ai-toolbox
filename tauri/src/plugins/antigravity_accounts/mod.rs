@@ -1,27 +1,55 @@
+//! Antigravity official-account driver owned by the plugin host.
+//!
+//! The Antigravity App and CLI plugins share one official-account scope
+//! (`officialAccountScope = "antigravity"`). Accounts are persisted in the
+//! dynamic `cli_config` scope `official_account:<scope>` / kind `oauth_account`
+//! instead of the removed native `cli_official_account` table, so an account
+//! has no provider row of its own.
+//!
+//! What is preserved from the native module:
+//!
+//! - `agy` keeps its login in the OS credential store entry `gemini:antigravity`
+//!   (see [`credential_store`]); switching rewrites that blob and mirrors an
+//!   existing `<cli_root>/antigravity-oauth-token` fallback file.
+//! - PKCE S256 login on loopback ports 8086-8105 with an OS-assigned fallback.
+//! - The virtual `__local__` default snapshot, captured before every departure
+//!   from the unmanaged local login.
+//! - Cloud Code 5h/Weekly quota refresh, preserving old values on failure.
+//! - One process-wide account-operation lock and one OAuth-login lock.
+//!
+//! The driver never touches the native provider/common-config tables. Applying
+//! an account only performs the minimal `settings.json` cleanup (`agy` is an
+//! official-OAuth-only flow): ensure `security.auth.selectedType` is
+//! `oauth-personal` and drop a stale top-level `modelProvider`.
+
+pub mod credential_store;
+
+mod oauth_callback;
+
 use base64::Engine;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use super::adapter;
-use super::commands::{apply_config_internal_without_events, query_provider_by_id};
-use super::credential_store;
-use super::credential_store::{CredentialStore, OsCredentialStore};
-use super::oauth_callback;
-use super::types::{
-    AntigravityOfficialAccount, AntigravityOfficialAccountContent,
-    AntigravityOfficialAccountTokenCopyInput,
-};
-use crate::coding::db_id::db_new_id;
+use crate::coding::db_new_id;
 use crate::db::helpers::{
-    db_delete, db_get, db_list, db_patch_fields, db_patch_where_bool, db_put, db_query_by_field,
-    db_transaction, db_update_applied_status,
+    db_delete, db_get, db_list, db_patch_fields, db_patch_where_bool, db_put, db_transaction,
+    db_update_applied_status,
 };
-use crate::db::schema::{Cli, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
+use crate::db::schema::{
+    Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec, ScopedTable,
+    TableScope,
+};
 use crate::db::SqliteDbState;
 use crate::http_client;
-use tauri::Emitter;
+use tauri::Runtime;
+
+use credential_store::{CredentialStore, OsCredentialStore};
+
+/// Shared official-account scope used by both built-in Antigravity agents.
+pub const ANTIGRAVITY_ACCOUNT_SCOPE: &str = "antigravity";
 
 const ANTIGRAVITY_OAUTH_CLIENT_ID_ENV: &str = "ANTIGRAVITY_CLI_OAUTH_CLIENT_ID";
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET_ENV: &str = "ANTIGRAVITY_CLI_OAUTH_CLIENT_SECRET";
@@ -48,11 +76,147 @@ const CLOUD_CODE_IDE_VERSION: &str = "2.25.0";
 const CLOUD_CODE_CL: &str = "1003475615";
 const GOOGLE_API_NODEJS_CLIENT_VERSION: &str = "10.3.0";
 const X_GOOG_API_CLIENT_NODE_VERSION: &str = "22.21.1";
-const LOCAL_PROVIDER_ID: &str = crate::coding::local_bridge::LOCAL_CONFIG_ID;
 const LOCAL_OFFICIAL_ACCOUNT_ID: &str = crate::coding::local_bridge::LOCAL_CONFIG_ID;
 const AUTH_REFRESH_LEAD_SECONDS: i64 = 5 * 60;
+const SETTINGS_FILE_NAME: &str = "settings.json";
+const OFFICIAL_AUTH_TYPE: &str = "oauth-personal";
 static ACCOUNT_OPERATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static OAUTH_LOGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `cli_config` table/scope that stores one Antigravity official account.
+pub fn account_table(scope: &str) -> ScopedTable {
+    ScopedTable::new(
+        DbTable::CliConfig(Cli::Claude, CliConfigKind::Settings).name(),
+        TableScope::dynamic_cli_kind(format!("official_account:{scope}"), "oauth_account"),
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityOfficialAccount {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub email: Option<String>,
+    #[serde(skip_serializing, skip_deserializing, default)]
+    pub auth_snapshot: Option<String>,
+    pub auth_mode: Option<String>,
+    pub account_id: Option<String>,
+    pub project_id: Option<String>,
+    pub plan_type: Option<String>,
+    pub last_refresh: Option<String>,
+    pub token_expires_at: Option<i64>,
+    pub access_token_preview: Option<String>,
+    pub refresh_token_preview: Option<String>,
+    pub limit_short_label: Option<String>,
+    pub limit_5h_text: Option<String>,
+    pub limit_weekly_text: Option<String>,
+    pub limit_5h_reset_at: Option<i64>,
+    pub limit_weekly_reset_at: Option<i64>,
+    pub last_limits_fetched_at: Option<String>,
+    pub last_error: Option<String>,
+    pub sort_index: Option<i64>,
+    pub is_applied: bool,
+    pub is_virtual: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Persisted account payload. Unknown fields written by older builds are
+/// preserved by the migration (which moves raw JSON), but routine updates only
+/// rewrite the fields modelled here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredAccount {
+    name: String,
+    kind: String,
+    email: Option<String>,
+    auth_snapshot: Option<String>,
+    auth_mode: Option<String>,
+    account_id: Option<String>,
+    project_id: Option<String>,
+    plan_type: Option<String>,
+    last_refresh: Option<String>,
+    limit_short_label: Option<String>,
+    limit_5h_text: Option<String>,
+    limit_weekly_text: Option<String>,
+    limit_5h_reset_at: Option<i64>,
+    limit_weekly_reset_at: Option<i64>,
+    last_limits_fetched_at: Option<String>,
+    last_error: Option<String>,
+    sort_index: Option<i64>,
+    is_applied: bool,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    snapshot_captured_from_default: Option<bool>,
+}
+
+impl StoredAccount {
+    fn from_value(value: &Value) -> Result<(String, Self), String> {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let account: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("Invalid Antigravity official account record: {error}"))?;
+        Ok((id, account))
+    }
+
+    fn to_value(&self) -> Result<Value, String> {
+        serde_json::to_value(self)
+            .map_err(|error| format!("Failed to encode Antigravity official account: {error}"))
+    }
+
+    fn is_oauth(&self) -> bool {
+        let kind = self.kind.trim();
+        kind.is_empty() || kind.eq_ignore_ascii_case("oauth")
+    }
+
+    fn snapshot_text(&self) -> Option<&str> {
+        self.auth_snapshot
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn into_account(self, id: String) -> AntigravityOfficialAccount {
+        let snapshot = self.auth_snapshot.clone().unwrap_or_default();
+        AntigravityOfficialAccount {
+            id,
+            name: self.name,
+            kind: if self.kind.trim().is_empty() {
+                "oauth".to_string()
+            } else {
+                self.kind
+            },
+            email: self.email,
+            token_expires_at: token_expires_at_from_snapshot(&snapshot),
+            access_token_preview: token_preview_from_snapshot(&snapshot, "/token/access_token")
+                .or_else(|| token_preview_from_snapshot(&snapshot, "/access_token")),
+            refresh_token_preview: token_preview_from_snapshot(&snapshot, "/token/refresh_token")
+                .or_else(|| token_preview_from_snapshot(&snapshot, "/refresh_token")),
+            auth_snapshot: Some(snapshot),
+            auth_mode: self.auth_mode,
+            account_id: self.account_id,
+            project_id: self.project_id,
+            plan_type: self.plan_type,
+            last_refresh: self.last_refresh,
+            limit_short_label: self.limit_short_label,
+            limit_5h_text: self.limit_5h_text,
+            limit_weekly_text: self.limit_weekly_text,
+            limit_5h_reset_at: self.limit_5h_reset_at,
+            limit_weekly_reset_at: self.limit_weekly_reset_at,
+            last_limits_fetched_at: self.last_limits_fetched_at,
+            last_error: self.last_error,
+            sort_index: self.sort_index,
+            is_applied: self.is_applied,
+            is_virtual: false,
+            created_at: self.created_at.unwrap_or_default(),
+            updated_at: self.updated_at.unwrap_or_default(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -122,8 +286,7 @@ fn antigravity_oauth_client() -> AntigravityOAuthClient {
 
 /// Scopes requested by `agy` itself. Keep this list in sync with the CLI:
 /// `cclog`, `aicode` and `experimentsandconfigs` are required by Code Assist
-/// and would reject a token minted from the profile-only scope set that was
-/// inherited from the old Gemini CLI implementation.
+/// and would reject a token minted from the profile-only scope set.
 fn oauth_scopes() -> [&'static str; 7] {
     [
         "https://www.googleapis.com/auth/cclog",
@@ -134,14 +297,6 @@ fn oauth_scopes() -> [&'static str; 7] {
         "https://www.googleapis.com/auth/aicode",
         "openid",
     ]
-}
-
-fn ensure_persisted_provider_id(provider_id: &str) -> Result<(), String> {
-    if provider_id == LOCAL_PROVIDER_ID {
-        Err("The local Antigravity provider cannot manage official accounts".to_string())
-    } else {
-        Ok(())
-    }
 }
 
 fn encode_url_component(value: &str) -> String {
@@ -935,116 +1090,48 @@ fn merge_refreshed_snapshot(
     Ok(result.to_string())
 }
 
-fn persist_refreshed_snapshot(
-    db: &SqliteDbState,
-    account_id: &str,
-    snapshot: &str,
-) -> Result<(), String> {
-    let now = Local::now().to_rfc3339();
-    db.with_conn(|conn| {
-        db_patch_fields(
-            conn,
-            DbTable::CliOfficialAccount(Cli::Antigravity),
-            account_id,
-            &[
-                ("auth_snapshot", json!(snapshot)),
-                ("last_refresh", json!(now)),
-            ],
-        )?
-        .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
-        Ok(())
-    })
+fn token_preview_from_snapshot(snapshot: &str, pointer: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(snapshot).ok()?;
+    parsed
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .and_then(mask_token_preview)
 }
 
-pub async fn ensure_antigravity_provider_has_no_official_accounts(
-    db: &SqliteDbState,
-    provider_id: &str,
-) -> Result<(), String> {
-    let provider_id_value = Value::String(provider_id.to_string());
-    let provider_id_path = JsonFieldPath::new("provider_id")?;
-    let accounts: Vec<Value> = db.with_conn(|conn| {
-        db_query_by_field(
-            conn,
-            DbTable::CliOfficialAccount(Cli::Antigravity),
-            &provider_id_path,
-            &provider_id_value,
-            None,
-            None,
-        )
-    })?;
-
-    if !accounts.is_empty() {
-        return Err(
-            "Cannot change category: this provider still has official accounts associated with it"
-                .to_string(),
-        );
+fn mask_token_preview(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn list_antigravity_official_accounts(
-    state: tauri::State<'_, SqliteDbState>,
-    provider_id: String,
-) -> Result<Vec<AntigravityOfficialAccount>, String> {
-    let db = state.db();
-    list_official_accounts_with_store(db, &provider_id, &OsCredentialStore)
-}
-
-fn list_official_accounts_with_store(
-    db: &SqliteDbState,
-    provider_id: &str,
-    credentials: &impl CredentialStore,
-) -> Result<Vec<AntigravityOfficialAccount>, String> {
-    ensure_persisted_provider_id(provider_id)?;
-    let provider = query_provider_by_id(db, provider_id)?;
-    if provider.category != "official" {
-        return Err("Only official Antigravity providers can list official accounts".to_string());
+    let char_count = trimmed.chars().count();
+    if char_count <= 12 {
+        return Some(trimmed.to_string());
     }
-
-    let provider_id_value = Value::String(provider_id.to_string());
-    let provider_id_path = JsonFieldPath::new("provider_id")?;
-    let order = OrderSpec::new(vec![
-        OrderField::json_integer("sort_index", OrderDirection::Asc)?,
-        OrderField::json_text("created_at", OrderDirection::Asc)?,
-    ]);
-
-    let records: Vec<Value> = db.with_conn(|conn| {
-        db_query_by_field(
-            conn,
-            DbTable::CliOfficialAccount(Cli::Antigravity),
-            &provider_id_path,
-            &provider_id_value,
-            Some(&order),
-            None,
-        )
-    })?;
-
-    // Exclude legacy persisted `__local__` snapshot rows from the visible list.
-    let mut accounts: Vec<AntigravityOfficialAccount> = records
+    let head: String = trimmed.chars().take(6).collect();
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
         .into_iter()
-        .map(adapter::from_db_value_official_account)
-        .filter(|account| account.id != LOCAL_OFFICIAL_ACCOUNT_ID)
+        .rev()
         .collect();
+    Some(format!("{head}...{tail}"))
+}
 
-    // Only surface a virtual local row when the OS credential store holds an
-    // active `agy` login that is not yet saved as a managed account.
-    if let Ok(Some(raw_snapshot)) = credentials.read() {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw_snapshot) {
-            if should_show_virtual_local_account(&accounts, &parsed) {
-                let local_is_applied = provider.is_applied
-                    && !accounts.iter().any(|account| account.is_applied);
-                accounts.push(build_virtual_local_account(
-                    provider_id,
-                    &raw_snapshot,
-                    &parsed,
-                    local_is_applied,
-                ));
-            }
-        }
-    }
-
-    Ok(accounts)
+fn token_expires_at_from_snapshot(snapshot: &str) -> Option<i64> {
+    let parsed = serde_json::from_str::<Value>(snapshot).ok()?;
+    parsed
+        .pointer("/token/expiry")
+        .and_then(Value::as_str)
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.timestamp())
+        .or_else(|| {
+            parsed
+                .pointer("/expiry_date")
+                .and_then(Value::as_i64)
+                .map(|value| value / 1000)
+        })
 }
 
 fn extract_email_from_id_token(id_token: &str) -> Option<String> {
@@ -1077,10 +1164,7 @@ fn auth_has_runtime_login(snapshot: &Value) -> bool {
         || auth_string(snapshot, "refresh_token").is_some()
 }
 
-fn official_account_identity_matches_auth(
-    account: &AntigravityOfficialAccount,
-    local_auth: &Value,
-) -> bool {
+fn account_identity_matches_auth(account: &StoredAccount, local_auth: &Value) -> bool {
     let account_parsed = account
         .auth_snapshot
         .as_deref()
@@ -1125,17 +1209,46 @@ fn official_account_identity_matches_auth(
 }
 
 fn should_show_virtual_local_account(
-    persisted_accounts: &[AntigravityOfficialAccount],
+    persisted_accounts: &[StoredAccount],
     local_auth: &Value,
 ) -> bool {
     auth_has_runtime_login(local_auth)
         && !persisted_accounts
             .iter()
-            .any(|account| official_account_identity_matches_auth(account, local_auth))
+            .any(|account| account_identity_matches_auth(account, local_auth))
+}
+
+fn account_order() -> Result<OrderSpec, String> {
+    Ok(OrderSpec::new(vec![
+        OrderField::json_integer("sort_index", OrderDirection::Asc)?,
+        OrderField::json_text("created_at", OrderDirection::Asc)?,
+    ]))
+}
+
+fn list_stored_accounts(
+    db: &SqliteDbState,
+    scope: &str,
+) -> Result<Vec<(String, StoredAccount)>, String> {
+    let order = account_order()?;
+    let values = db.with_conn(|conn| db_list(conn, account_table(scope), Some(&order)))?;
+    values
+        .into_iter()
+        .map(|value| StoredAccount::from_value(&value))
+        .collect()
+}
+
+fn read_stored_account(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+) -> Result<Option<StoredAccount>, String> {
+    let value = db.with_conn(|conn| db_get(conn, account_table(scope), account_id))?;
+    value
+        .map(|value| StoredAccount::from_value(&value).map(|(_, account)| account))
+        .transpose()
 }
 
 fn build_virtual_local_account(
-    provider_id: &str,
     raw_snapshot: &str,
     parsed: &Value,
     is_applied: bool,
@@ -1144,29 +1257,22 @@ fn build_virtual_local_account(
     let email = auth_email(parsed);
     AntigravityOfficialAccount {
         id: LOCAL_OFFICIAL_ACCOUNT_ID.to_string(),
-        provider_id: provider_id.to_string(),
         name: email
             .clone()
             .unwrap_or_else(|| LOCAL_OFFICIAL_ACCOUNT_ID.to_string()),
         kind: "local".to_string(),
         email,
         auth_snapshot: Some(raw_snapshot.to_string()),
-        auth_mode: Some("oauth-personal".to_string()),
+        auth_mode: Some(OFFICIAL_AUTH_TYPE.to_string()),
         account_id: None,
         project_id: None,
         plan_type: None,
         last_refresh: None,
-        token_expires_at: adapter::token_expires_at_from_snapshot(raw_snapshot),
-        access_token_preview: adapter::token_preview_from_snapshot(
-            raw_snapshot,
-            "/token/access_token",
-        )
-        .or_else(|| adapter::token_preview_from_snapshot(raw_snapshot, "/access_token")),
-        refresh_token_preview: adapter::token_preview_from_snapshot(
-            raw_snapshot,
-            "/token/refresh_token",
-        )
-        .or_else(|| adapter::token_preview_from_snapshot(raw_snapshot, "/refresh_token")),
+        token_expires_at: token_expires_at_from_snapshot(raw_snapshot),
+        access_token_preview: token_preview_from_snapshot(raw_snapshot, "/token/access_token")
+            .or_else(|| token_preview_from_snapshot(raw_snapshot, "/access_token")),
+        refresh_token_preview: token_preview_from_snapshot(raw_snapshot, "/token/refresh_token")
+            .or_else(|| token_preview_from_snapshot(raw_snapshot, "/refresh_token")),
         limit_short_label: None,
         limit_5h_text: None,
         limit_weekly_text: None,
@@ -1184,54 +1290,67 @@ fn build_virtual_local_account(
 
 fn capture_local_default_snapshot(
     db: &SqliteDbState,
-    provider_id: &str,
+    scope: &str,
     credentials: &impl CredentialStore,
 ) -> Result<bool, String> {
-    // The OS entry is global, not scoped to provider/root_dir. Only the active
-    // default owns its contents. A login started while B is selected must not
-    // replace the default's snapshot with B's credentials.
+    // The OS entry is global, not scoped to a provider. Only the active
+    // default owns its contents. A login started while a managed account is
+    // selected must not replace the default's snapshot with that account's
+    // credentials.
     db.with_conn_mut(|conn| {
         db_transaction(conn, |tx| {
-            let managed_is_applied = db_list(tx, DbTable::CliOfficialAccount(Cli::Antigravity), None)?
-                .into_iter()
-                .map(adapter::from_db_value_official_account)
-                .any(|account| account.id != LOCAL_OFFICIAL_ACCOUNT_ID && account.is_applied);
+            let managed_is_applied = list_stored_accounts_in_tx(tx, scope)?
+                .iter()
+                .any(|(id, account)| id != LOCAL_OFFICIAL_ACCOUNT_ID && account.is_applied);
             if managed_is_applied {
                 return Ok(false);
             }
 
-            // Capture on EVERY departure from default: agy may have logged in
-            // or rotated its tokens since the initial (possibly empty) snapshot.
-            // Read/persist failures must abort before replacing the live entry.
+            // Capture on EVERY departure from default: `agy` may have logged
+            // in or rotated its tokens since the initial snapshot. Read/persist
+            // failures must abort before replacing the live entry.
             let snapshot = credentials.read()?.unwrap_or_default();
             let now = Local::now().to_rfc3339();
-            let previous = db_get(
-                tx,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
-                LOCAL_OFFICIAL_ACCOUNT_ID,
-            )?;
-            let record =
-                adapter::merge_local_default_snapshot(previous, provider_id, &snapshot, &now);
-            db_put(
-                tx,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
-                LOCAL_OFFICIAL_ACCOUNT_ID,
-                &record,
-            )?;
+            let previous = db_get(tx, account_table(scope), LOCAL_OFFICIAL_ACCOUNT_ID)?;
+            let record = merge_local_default_snapshot(previous, &snapshot, &now);
+            db_put(tx, account_table(scope), LOCAL_OFFICIAL_ACCOUNT_ID, &record)?;
             Ok(true)
         })
     })
 }
 
-fn saved_local_default_snapshot(db: &SqliteDbState) -> Result<Option<String>, String> {
+fn list_stored_accounts_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+) -> Result<Vec<(String, StoredAccount)>, String> {
+    let order = account_order()?;
+    let values = db_list(tx, account_table(scope), Some(&order))?;
+    values
+        .into_iter()
+        .map(|value| StoredAccount::from_value(&value))
+        .collect()
+}
+
+fn merge_local_default_snapshot(previous: Option<Value>, snapshot: &str, now: &str) -> Value {
+    let mut record = previous.unwrap_or_else(|| {
+        json!({
+            "name": "Antigravity CLI 默认配置", "kind": "local",
+            "sort_index": i32::MIN, "is_applied": false, "created_at": now,
+        })
+    });
+    if let Some(object) = record.as_object_mut() {
+        object.remove("provider_id");
+    }
+    record["auth_snapshot"] = json!(snapshot);
+    // Distinguish a confirmed logged-out default from an ambiguous legacy empty value.
+    record["snapshot_captured_from_default"] = json!(true);
+    record["updated_at"] = json!(now);
+    record
+}
+
+fn saved_local_default_snapshot(db: &SqliteDbState, scope: &str) -> Result<Option<String>, String> {
     let record = db
-        .with_conn(|conn| {
-            db_get(
-                conn,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
-                LOCAL_OFFICIAL_ACCOUNT_ID,
-            )
-        })?
+        .with_conn(|conn| db_get(conn, account_table(scope), LOCAL_OFFICIAL_ACCOUNT_ID))?
         .ok_or_else(|| {
             "The Antigravity default account snapshot is missing; the current login was kept"
                 .to_string()
@@ -1258,660 +1377,187 @@ fn saved_local_default_snapshot(db: &SqliteDbState) -> Result<Option<String>, St
     }
 }
 
-fn list_persisted_managed_accounts(
-    db: &SqliteDbState,
-    provider_id: &str,
-) -> Result<Vec<AntigravityOfficialAccount>, String> {
-    let provider_id_value = Value::String(provider_id.to_string());
-    let provider_id_path = JsonFieldPath::new("provider_id")?;
-    let order = OrderSpec::new(vec![
-        OrderField::json_integer("sort_index", OrderDirection::Asc)?,
-        OrderField::json_text("created_at", OrderDirection::Asc)?,
-    ]);
-    let records: Vec<Value> = db.with_conn(|conn| {
-        db_query_by_field(
-            conn,
-            DbTable::CliOfficialAccount(Cli::Antigravity),
-            &provider_id_path,
-            &provider_id_value,
-            Some(&order),
-            None,
-        )
-    })?;
-    Ok(records
-        .into_iter()
-        .map(adapter::from_db_value_official_account)
-        .filter(|account| account.id != LOCAL_OFFICIAL_ACCOUNT_ID)
-        .collect())
-}
-
 fn find_matching_persisted_account(
-    db: &SqliteDbState,
-    provider_id: &str,
+    accounts: &[(String, StoredAccount)],
     email: Option<&str>,
     auth_value: &Value,
-) -> Result<Option<AntigravityOfficialAccount>, String> {
-    let accounts = list_persisted_managed_accounts(db, provider_id)?;
+) -> Option<(String, StoredAccount)> {
     let normalized_email = email
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
-    Ok(accounts.into_iter().find(|account| {
-        if official_account_identity_matches_auth(account, auth_value) {
-            return true;
-        }
-        match (
-            normalized_email.as_deref(),
-            account
-                .email
-                .as_deref()
-                .map(|value| value.trim().to_ascii_lowercase())
-                .filter(|value| !value.is_empty()),
-        ) {
-            (Some(target), Some(existing)) => target == existing,
-            _ => false,
-        }
-    }))
+    accounts
+        .iter()
+        .filter(|(id, _)| id != LOCAL_OFFICIAL_ACCOUNT_ID)
+        .find(|(_, account)| {
+            if account_identity_matches_auth(account, auth_value) {
+                return true;
+            }
+            match (
+                normalized_email.as_deref(),
+                account
+                    .email
+                    .as_deref()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty()),
+            ) {
+                (Some(target), Some(existing)) => target == existing,
+                _ => false,
+            }
+        })
+        .map(|(id, account)| (id.clone(), account.clone()))
 }
 
-fn sync_cli_fallback_file_if_present(db: &SqliteDbState, snapshot: Option<&str>) {
-    if let Ok(root_dir) = super::commands::get_antigravity_root_dir_from_db(db) {
+pub const ANTIGRAVITY_CLI_HOME_ENV_KEY: &str = "ANTIGRAVITY_CLI_HOME";
+
+/// Resolve the `agy` root the same way the CLI plugin does: env override >
+/// shell profile > `~/.gemini/antigravity-cli`. No provider/common config is
+/// consulted anymore.
+pub fn resolve_antigravity_root_dir() -> Result<PathBuf, String> {
+    if let Some(env_root_dir) = std::env::var(ANTIGRAVITY_CLI_HOME_ENV_KEY)
+        .ok()
+        .and_then(|value| antigravity_root_dir_from_home_override(&value))
+    {
+        return Ok(env_root_dir);
+    }
+    if let Some(shell_root_dir) =
+        crate::coding::open_code::shell_env::get_env_from_shell_config(
+            ANTIGRAVITY_CLI_HOME_ENV_KEY,
+        )
+        .and_then(|home_dir| antigravity_root_dir_from_home_override(&home_dir))
+    {
+        return Ok(shell_root_dir);
+    }
+    let home = dirs::home_dir().ok_or_else(|| "Failed to resolve home directory".to_string())?;
+    Ok(home.join(".gemini").join("antigravity-cli"))
+}
+
+fn antigravity_root_dir_from_home_override(home_dir: &str) -> Option<PathBuf> {
+    let trimmed = home_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.file_name().and_then(|name| name.to_str()) == Some("antigravity-cli") {
+        Some(candidate)
+    } else {
+        Some(candidate.join(".gemini").join("antigravity-cli"))
+    }
+}
+
+fn cli_root_dir() -> Result<PathBuf, String> {
+    resolve_antigravity_root_dir()
+}
+
+/// Mirror `<cli_root>/antigravity-oauth-token` only when the file already
+/// exists, so an old fallback cannot resurrect a previous account.
+fn sync_cli_fallback_file(snapshot: Option<&str>) {
+    if let Ok(root_dir) = cli_root_dir() {
         credential_store::sync_existing_cli_fallback_file(&root_dir, snapshot);
     }
 }
 
-#[tauri::command]
-pub async fn start_antigravity_official_account_oauth(
-    state: tauri::State<'_, SqliteDbState>,
-    provider_id: String,
-) -> Result<AntigravityOfficialAccount, String> {
-    let _login = OAUTH_LOGIN_LOCK
-        .try_lock()
-        .map_err(|_| "An Antigravity OAuth login is already in progress".to_string())?;
-    let db = state.db();
-    ensure_persisted_provider_id(&provider_id)?;
-    let provider = query_provider_by_id(db, &provider_id)?;
-    if provider.category != "official" {
-        return Err("Only official Antigravity providers can manage official accounts".to_string());
+/// Minimal official-OAuth cleanup for `agy`'s own settings file.
+///
+/// The native module merged a provider/common JSON payload here. That storage
+/// is gone; the plugin host only guarantees the official login mode:
+/// `security.auth.selectedType = "oauth-personal"` and no stale
+/// top-level `modelProvider`.
+fn ensure_official_settings_file() -> Result<(), String> {
+    let path = cli_root_dir()?.join(SETTINGS_FILE_NAME);
+    if !path.exists() {
+        return Ok(());
     }
-    if provider.is_disabled {
-        return Err(format!(
-            "Provider '{}' is disabled and cannot start OAuth",
-            provider_id
-        ));
-    }
-
-    {
-        let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-        capture_local_default_snapshot(db, &provider_id, &OsCredentialStore)?;
-    }
-    let (listener, port) = oauth_callback::bind_listener()?;
-    let redirect_uri = oauth_callback::redirect_uri(port);
-    let state = generate_random_urlsafe(24);
-    let client = antigravity_oauth_client();
-    // `agy` uses PKCE; Google validates the challenge format, so this must be
-    // base64url(SHA-256(verifier)) rather than a plain random string.
-    let code_verifier = build_pkce_verifier();
-    let code_challenge = build_pkce_challenge(&code_verifier);
-    let auth_url =
-        build_antigravity_authorize_url(&client.client_id, &redirect_uri, &state, &code_challenge);
-
-    open_browser(&auth_url)?;
-
-    let code = oauth_callback::capture_callback(listener, &state, Duration::from_secs(120)).await?;
-
-    let token_resp =
-        exchange_code_for_token(db, &code, &redirect_uri, &code_verifier, &client).await?;
-    let auth_snapshot = merge_refreshed_snapshot(&json!({"auth_method": "consumer"}), &token_resp)?;
-    let parsed_auth = serde_json::from_str::<Value>(&auth_snapshot).unwrap_or_else(|_| json!({}));
-    let (email, name) = fetch_user_profile(db, &token_resp.access_token)
-        .await
-        .unwrap_or((None, None));
-    let email = email.or_else(|| auth_email(&parsed_auth));
-    let quota_result = retrieve_user_quota(db, &token_resp.access_token, None).await;
-    let quota_error = quota_result.as_ref().err().cloned();
-    let quota = quota_result.unwrap_or_default();
-
-    let display_name = email
-        .clone()
-        .or(name)
-        .unwrap_or_else(|| "Google Official Account".to_string());
-
-    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-    let now_str = Local::now().to_rfc3339();
-    let existing = find_matching_persisted_account(db, &provider_id, email.as_deref(), &parsed_auth)?;
-    let target_id = existing
-        .as_ref()
-        .map(|account| account.id.clone())
-        .unwrap_or_else(db_new_id);
-    let is_applied = existing.as_ref().is_some_and(|account| account.is_applied);
-    let created_at = existing
-        .as_ref()
-        .map(|account| account.created_at.clone())
-        .unwrap_or_else(|| now_str.clone());
-    let sort_index = existing
-        .as_ref()
-        .and_then(|account| account.sort_index)
-        .or(Some(0));
-
-    let content = AntigravityOfficialAccountContent {
-        provider_id: provider_id.clone(),
-        name: display_name,
-        kind: "oauth".to_string(),
-        email: email.or_else(|| existing.as_ref().and_then(|a| a.email.clone())),
-        auth_snapshot: auth_snapshot.clone(),
-        auth_mode: Some("oauth-personal".to_string()),
-        account_id: None,
-        project_id: quota
-            .project_id
-            .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone())),
-        plan_type: quota
-            .plan_type
-            .or_else(|| existing.as_ref().and_then(|a| a.plan_type.clone())),
-        last_refresh: Some(now_str.clone()),
-        limit_short_label: quota
-            .limit_short_label
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_short_label.clone())),
-        limit_5h_text: quota
-            .limit_5h_text
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_5h_text.clone())),
-        limit_weekly_text: quota
-            .limit_weekly_text
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_weekly_text.clone())),
-        limit_5h_reset_at: quota
-            .limit_5h_reset_at
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_5h_reset_at)),
-        limit_weekly_reset_at: quota
-            .limit_weekly_reset_at
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_weekly_reset_at)),
-        last_limits_fetched_at: if quota_error.is_none() {
-            Some(now_str.clone())
-        } else {
-            existing.as_ref().and_then(|a| a.last_limits_fetched_at.clone())
-        },
-        last_error: quota_error,
-        sort_index,
-        is_applied,
-        created_at,
-        updated_at: now_str,
-    };
-
-    let db_val = adapter::to_db_value_official_account(&content);
-    db.with_conn(|conn| {
-        db_put(
-            conn,
-            DbTable::CliOfficialAccount(Cli::Antigravity),
-            &target_id,
-            &db_val,
+    let contents = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "Failed to read Antigravity settings file at {}: {error}",
+            path.display()
         )
     })?;
-
-    if is_applied && provider.is_applied {
-        let _ = credential_store::write_credential_text(&auth_snapshot);
-        sync_cli_fallback_file_if_present(db, Some(&auth_snapshot));
+    let mut value: Value = serde_json::from_str(&contents).map_err(|error| {
+        format!(
+            "Invalid Antigravity settings JSON at {}: {error}",
+            path.display()
+        )
+    })?;
+    if !value.is_object() {
+        value = json!({});
     }
-
-    let created_record = db
-        .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &target_id))?
-        .ok_or_else(|| {
-            "Failed to retrieve newly created Antigravity official account".to_string()
-        })?;
-
-    Ok(adapter::from_db_value_official_account(created_record))
+    {
+        let object = value.as_object_mut().expect("object checked above");
+        let security = object.entry("security").or_insert_with(|| json!({}));
+        if !security.is_object() {
+            *security = json!({});
+        }
+        let security_object = security.as_object_mut().expect("object checked above");
+        let auth = security_object.entry("auth").or_insert_with(|| json!({}));
+        if !auth.is_object() {
+            *auth = json!({});
+        }
+        auth.as_object_mut()
+            .expect("object checked above")
+            .insert("selectedType".to_string(), json!(OFFICIAL_AUTH_TYPE));
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.remove("modelProvider");
+    }
+    let serialized = serde_json::to_string_pretty(&value)
+        .map_err(|error| format!("Failed to format Antigravity settings JSON: {error}"))?;
+    std::fs::write(&path, serialized).map_err(|error| {
+        format!(
+            "Failed to write Antigravity settings file at {}: {error}",
+            path.display()
+        )
+    })
 }
 
-#[tauri::command]
-pub async fn save_antigravity_official_local_account(
-    state: tauri::State<'_, SqliteDbState>,
-    provider_id: String,
-) -> Result<AntigravityOfficialAccount, String> {
-    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-    let db = state.db();
-    ensure_persisted_provider_id(&provider_id)?;
-    let provider = query_provider_by_id(db, &provider_id)?;
-    if provider.category != "official" {
-        return Err(
-            "Only official Antigravity providers can save local official accounts".to_string(),
-        );
-    }
-    if provider.is_disabled {
-        return Err(format!(
-            "Provider '{}' is disabled and cannot save a local OAuth account",
-            provider_id
-        ));
-    }
-    capture_local_default_snapshot(db, &provider_id, &OsCredentialStore)?;
-    // `agy` keeps its login in the OS credential store; import whatever is
-    // there right now instead of reading a file.
-    let content = credential_store::read_credential_text()?
-        .ok_or_else(|| "No Antigravity CLI login found in the OS credential store".to_string())?;
-
-    let parsed = serde_json::from_str::<Value>(&content)
-        .map_err(|error| format!("Failed to parse Antigravity CLI credential: {error}"))?;
-    let access_token = parsed
-        .pointer("/token/access_token")
-        .or_else(|| parsed.pointer("/access_token"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-
-    let refreshed_snapshot = ensure_fresh_auth_snapshot(db, &content).await?;
-    if refreshed_snapshot != content {
-        credential_store::write_credential_text(&refreshed_snapshot)?;
-        sync_cli_fallback_file_if_present(db, Some(&refreshed_snapshot));
-    }
-    let refreshed_parsed = serde_json::from_str::<Value>(&refreshed_snapshot)
-        .map_err(|error| format!("Failed to parse refreshed Antigravity credentials: {error}"))?;
-    let access_token = refreshed_parsed
-        .pointer("/token/access_token")
-        .or_else(|| refreshed_parsed.pointer("/access_token"))
-        .and_then(Value::as_str)
-        .unwrap_or(access_token);
-
-    let (email, name) = if !access_token.is_empty() {
-        fetch_user_profile(db, access_token)
-            .await
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
-    };
-    let email = email.or_else(|| auth_email(&refreshed_parsed));
-
-    let existing =
-        find_matching_persisted_account(db, &provider_id, email.as_deref(), &refreshed_parsed)?;
-    let preferred_project_id = existing.as_ref().and_then(|a| a.project_id.as_deref());
-
-    let quota_result = if !access_token.is_empty() {
-        retrieve_user_quota(db, access_token, preferred_project_id).await
-    } else {
-        Err("No valid access token available for limits check".to_string())
-    };
-    let quota_error = quota_result.as_ref().err().cloned();
-    let quota = quota_result.unwrap_or_default();
-
-    let display_name = email
-        .clone()
-        .or(name)
-        .or_else(|| existing.as_ref().map(|a| a.name.clone()))
-        .unwrap_or_else(|| "Local OAuth Account".to_string());
-
-    let now_str = Local::now().to_rfc3339();
-    let target_id = existing
-        .as_ref()
-        .map(|account| account.id.clone())
-        .unwrap_or_else(db_new_id);
-    let created_at = existing
-        .as_ref()
-        .map(|account| account.created_at.clone())
-        .unwrap_or_else(|| now_str.clone());
-    let sort_index = existing
-        .as_ref()
-        .and_then(|account| account.sort_index)
-        .or(Some(0));
-
-    let account_content = AntigravityOfficialAccountContent {
-        provider_id: provider_id.clone(),
-        name: display_name,
-        kind: "oauth".to_string(),
-        email: email.or_else(|| existing.as_ref().and_then(|a| a.email.clone())),
-        auth_snapshot: refreshed_snapshot,
-        auth_mode: Some("oauth-personal".to_string()),
-        account_id: None,
-        project_id: quota
-            .project_id
-            .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone())),
-        plan_type: quota
-            .plan_type
-            .or_else(|| existing.as_ref().and_then(|a| a.plan_type.clone())),
-        last_refresh: Some(now_str.clone()),
-        limit_short_label: quota
-            .limit_short_label
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_short_label.clone())),
-        limit_5h_text: quota
-            .limit_5h_text
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_5h_text.clone())),
-        limit_weekly_text: quota
-            .limit_weekly_text
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_weekly_text.clone())),
-        limit_5h_reset_at: quota
-            .limit_5h_reset_at
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_5h_reset_at)),
-        limit_weekly_reset_at: quota
-            .limit_weekly_reset_at
-            .or_else(|| existing.as_ref().and_then(|a| a.limit_weekly_reset_at)),
-        last_limits_fetched_at: if quota_error.is_none() {
-            Some(now_str.clone())
-        } else {
-            existing.as_ref().and_then(|a| a.last_limits_fetched_at.clone())
-        },
-        last_error: quota_error,
-        sort_index,
-        is_applied: provider.is_applied,
-        created_at,
-        updated_at: now_str,
-    };
-
-    persist_imported_account(db, &target_id, &account_content)?;
-
-    let created_record = db
-        .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &target_id))?
-        .ok_or_else(|| "Failed to retrieve newly imported Antigravity local account".to_string())?;
-
-    Ok(adapter::from_db_value_official_account(created_record))
+fn persist_refreshed_snapshot(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+    snapshot: &str,
+) -> Result<(), String> {
+    let now = Local::now().to_rfc3339();
+    db.with_conn(|conn| {
+        db_patch_fields(
+            conn,
+            account_table(scope),
+            account_id,
+            &[
+                ("auth_snapshot", json!(snapshot)),
+                ("last_refresh", json!(now)),
+            ],
+        )?
+        .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
+        Ok(())
+    })
 }
 
 fn persist_imported_account(
     db: &SqliteDbState,
+    scope: &str,
     id: &str,
-    content: &AntigravityOfficialAccountContent,
+    content: &StoredAccount,
 ) -> Result<(), String> {
+    let value = content.to_value()?;
     db.with_conn_mut(|conn| {
         db_transaction(conn, |tx| {
             if content.is_applied {
                 db_patch_where_bool(
                     tx,
-                    DbTable::CliOfficialAccount(Cli::Antigravity),
+                    account_table(scope),
                     &JsonFieldPath::new("is_applied")?,
                     true,
                     &[("is_applied", json!(false))],
                 )?;
             }
-            db_put(
-                tx,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
-                id,
-                &adapter::to_db_value_official_account(content),
-            )
+            db_put(tx, account_table(scope), id, &value)
         })
     })
 }
 
-#[tauri::command]
-pub async fn apply_antigravity_official_account(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
-    provider_id: String,
-    account_id: String,
-) -> Result<(), String> {
-    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-    let db = state.db();
-    apply_official_account_with_store(db, &provider_id, &account_id, &OsCredentialStore).await?;
-    // Publish only after both runtime credentials and applied flags agree.
-    let _ = app.emit("config-changed", "window");
-    let _ = app.emit("wsl-sync-request-antigravity", ());
-    Ok(())
-}
-
-// Caller holds ACCOUNT_OPERATION_LOCK, shared with OAuth/import/background refresh.
-async fn apply_official_account_with_store(
-    db: &SqliteDbState,
-    provider_id: &str,
-    account_id: &str,
-    credentials: &impl CredentialStore,
-) -> Result<(), String> {
-    ensure_persisted_provider_id(provider_id)?;
-    let provider = query_provider_by_id(db, provider_id)?;
-    if provider.category != "official" {
-        return Err("Only official Antigravity providers can apply official accounts".to_string());
-    }
-    if provider.is_disabled {
-        return Err(format!(
-            "Provider '{}' is disabled and cannot be applied",
-            provider_id
-        ));
-    }
-
-    let target_snapshot = if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
-        if capture_local_default_snapshot(db, provider_id, credentials)? {
-            // Already on default: never overwrite a fresh agy login with a stale
-            // stored snapshot (or delete it because the old snapshot was empty).
-            return apply_config_internal_without_events(db, provider_id).await;
-        }
-        saved_local_default_snapshot(db)?
-    } else {
-        let record = db
-            .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), account_id))?
-            .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
-
-        let account = adapter::from_db_value_official_account(record);
-        if account.provider_id != provider_id {
-            return Err(
-                "Antigravity official account does not belong to the selected provider".to_string(),
-            );
-        }
-        let snapshot = account
-            .auth_snapshot
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "Official account has no authentication snapshot".to_string())?;
-
-        let refreshed_snapshot = ensure_fresh_auth_snapshot(db, &snapshot).await?;
-        if refreshed_snapshot != snapshot {
-            persist_refreshed_snapshot(db, account_id, &refreshed_snapshot)?;
-        }
-
-        capture_local_default_snapshot(db, provider_id, credentials)?;
-        Some(refreshed_snapshot)
-    };
-
-    let previous_credential = credentials.read()?;
-    let previous_provider = super::commands::list_antigravity_providers_from_sqlite(db)?
-        .into_iter()
-        .find(|provider| provider.is_applied)
-        .map(|provider| provider.id);
-    credentials.replace(target_snapshot.as_deref())?;
-    sync_cli_fallback_file_if_present(db, target_snapshot.as_deref());
-    let result = async {
-        apply_config_internal_without_events(db, provider_id).await?;
-        db.with_conn_mut(|conn| {
-            db_update_applied_status(
-                conn,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
-                (account_id != LOCAL_OFFICIAL_ACCOUNT_ID).then_some(account_id),
-                &Local::now().to_rfc3339(),
-            )
-        })
-    }
-    .await;
-    if let Err(error) = result {
-        // Do not leave the live credential owned by the wrong applied row when
-        // writing settings or committing the selection fails.
-        let credential_restore = credentials.replace(previous_credential.as_deref());
-        sync_cli_fallback_file_if_present(db, previous_credential.as_deref());
-        let provider_restore = db.with_conn_mut(|conn| {
-            db_update_applied_status(
-                conn,
-                DbTable::CliProvider(Cli::Antigravity),
-                previous_provider.as_deref(),
-                &Local::now().to_rfc3339(),
-            )
-        });
-        if let Err(restore_error) = credential_restore.and(provider_restore) {
-            return Err(format!(
-                "{error}; failed to restore the previous Antigravity state: {restore_error}"
-            ));
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn delete_antigravity_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    provider_id: String,
-    account_id: String,
-) -> Result<(), String> {
-    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-    let db = state.db();
-    ensure_persisted_provider_id(&provider_id)?;
-    if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
-        return Err("The Antigravity CLI default configuration cannot be deleted".to_string());
-    }
-    let record = db
-        .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &account_id))?
-        .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
-    let account = adapter::from_db_value_official_account(record);
-    if account.provider_id != provider_id {
-        return Err(
-            "Antigravity official account does not belong to the selected provider".to_string(),
-        );
-    }
-    if account.is_applied {
-        return Err("The applied Antigravity official account cannot be deleted".to_string());
-    }
-    db.with_conn(|conn| db_delete(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &account_id))?;
-    Ok(())
-}
-
-pub async fn refresh_applied_antigravity_accounts_if_needed<R: tauri::Runtime>(
-    db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
-) -> Result<(), String> {
-    let records: Vec<Value> =
-        db.with_conn(|conn| db_list(conn, DbTable::CliOfficialAccount(Cli::Antigravity), None))?;
-
-    for record in records {
-        let id = adapter::from_db_value_official_account(record).id;
-        if id == LOCAL_OFFICIAL_ACCOUNT_ID {
-            continue;
-        }
-        // Re-read after taking the same lock as account switching: a refresh
-        // started for A must never overwrite the live credential after B wins.
-        let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-        let Some(record) =
-            db.with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &id))?
-        else {
-            continue;
-        };
-        let account = adapter::from_db_value_official_account(record);
-        if account.kind != "oauth" {
-            continue;
-        }
-        let provider = match query_provider_by_id(db, &account.provider_id) {
-            Ok(provider) if provider.category == "official" && !provider.is_disabled => provider,
-            _ => continue,
-        };
-        match refresh_stored_account(db, &account, provider.is_applied).await {
-            Ok(_) => {
-                if account.is_applied && provider.is_applied {
-                    let _ = app.emit("wsl-sync-request-antigravity", ());
-                }
-            }
-            Err(error) => {
-                log::debug!(
-                    "Antigravity account {} auth refresh failed: {error}",
-                    account.id
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn refresh_stored_account(
-    db: &SqliteDbState,
-    account: &AntigravityOfficialAccount,
-    provider_applied: bool,
-) -> Result<String, String> {
-    let snapshot = account
-        .auth_snapshot
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "Official account has no authentication snapshot".to_string())?;
-    let refreshed = ensure_fresh_auth_snapshot(db, snapshot).await?;
-    if refreshed != snapshot {
-        // Save a rotated refresh token even if writing the live credential or
-        // subsequently querying quota fails. Only patch auth-owned fields.
-        persist_refreshed_snapshot(db, &account.id, &refreshed)?;
-    }
-    if account.is_applied && provider_applied {
-        credential_store::write_credential_text(&refreshed)?;
-        sync_cli_fallback_file_if_present(db, Some(&refreshed));
-    }
-    Ok(refreshed)
-}
-
-#[tauri::command]
-pub async fn refresh_antigravity_official_account_limits(
-    state: tauri::State<'_, SqliteDbState>,
-    provider_id: String,
-    account_id: String,
-) -> Result<AntigravityOfficialAccount, String> {
-    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
-    let db = state.db();
-    ensure_persisted_provider_id(&provider_id)?;
-    let provider = query_provider_by_id(db, &provider_id)?;
-    if provider.category != "official" || provider.is_disabled {
-        return Err(
-            "Only enabled official Antigravity providers can refresh account limits".to_string(),
-        );
-    }
-    if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
-        let raw = credential_store::read_credential_text()?
-            .ok_or_else(|| "No Antigravity CLI login found in the OS credential store".to_string())?;
-        let refreshed_snapshot = ensure_fresh_auth_snapshot(db, &raw).await?;
-        if refreshed_snapshot != raw {
-            credential_store::write_credential_text(&refreshed_snapshot)?;
-            sync_cli_fallback_file_if_present(db, Some(&refreshed_snapshot));
-        }
-        let parsed = serde_json::from_str::<Value>(&refreshed_snapshot)
-            .map_err(|error| format!("Failed to parse Antigravity CLI credential: {error}"))?;
-        let access_token = auth_string(&parsed, "access_token")
-            .ok_or_else(|| "No valid access token available for limits check".to_string())?;
-        let quota = retrieve_user_quota(db, access_token, None).await?;
-        let persisted = list_persisted_managed_accounts(db, &provider_id)?;
-        let local_is_applied =
-            provider.is_applied && !persisted.iter().any(|account| account.is_applied);
-        let mut virtual_account = build_virtual_local_account(
-            &provider_id,
-            &refreshed_snapshot,
-            &parsed,
-            local_is_applied,
-        );
-        if virtual_account.email.is_none() {
-            // Only hit the userinfo endpoint when the id_token carries no email.
-            virtual_account.email = fetch_user_profile(db, access_token)
-                .await
-                .ok()
-                .and_then(|(email, _)| email);
-        }
-        let now_str = Local::now().to_rfc3339();
-        virtual_account.project_id = quota.project_id;
-        virtual_account.plan_type = quota.plan_type;
-        virtual_account.limit_short_label = quota.limit_short_label;
-        virtual_account.limit_5h_text = quota.limit_5h_text;
-        virtual_account.limit_5h_reset_at = quota.limit_5h_reset_at;
-        virtual_account.limit_weekly_text = quota.limit_weekly_text;
-        virtual_account.limit_weekly_reset_at = quota.limit_weekly_reset_at;
-        virtual_account.last_limits_fetched_at = Some(now_str);
-        return Ok(virtual_account);
-    }
-
-    let record = db
-        .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &account_id))?
-        .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
-
-    let account = adapter::from_db_value_official_account(record);
-    if account.provider_id != provider_id {
-        return Err(
-            "Antigravity official account does not belong to the selected provider".to_string(),
-        );
-    }
-    let snapshot = refresh_stored_account(db, &account, provider.is_applied).await?;
-    let parsed = serde_json::from_str::<Value>(&snapshot)
-        .map_err(|error| format!("Failed to parse account snapshot: {error}"))?;
-    let access_token = auth_string(&parsed, "access_token")
-        .ok_or_else(|| "No valid access token available for limits check".to_string())?;
-    let quota_result = retrieve_user_quota(db, access_token, account.project_id.as_deref()).await;
-    persist_quota_result(db, &account_id, quota_result)?;
-
-    let updated_record = db
-        .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &account_id))?
-        .ok_or_else(|| "Failed to retrieve refreshed account record".to_string())?;
-
-    Ok(adapter::from_db_value_official_account(updated_record))
-}
-
 fn persist_quota_result(
     db: &SqliteDbState,
+    scope: &str,
     account_id: &str,
     result: Result<AntigravityQuotaSnapshot, String>,
 ) -> Result<(), String> {
@@ -1921,7 +1567,7 @@ fn persist_quota_result(
             db.with_conn(|conn| {
                 db_patch_fields(
                     conn,
-                    DbTable::CliOfficialAccount(Cli::Antigravity),
+                    account_table(scope),
                     account_id,
                     &[("last_error", json!(error))],
                 )
@@ -1971,7 +1617,8 @@ fn persist_quota_result(
         ("last_error", Value::Null),
         ("updated_at", Value::String(now_str)),
     ];
-    // Preserve previously resolved project_id / plan_type when loadCodeAssist transiently omits them.
+    // Preserve previously resolved project_id / plan_type when loadCodeAssist
+    // transiently omits them.
     if let Some(project_id) = quota.project_id {
         fields.push(("project_id", Value::String(project_id)));
     }
@@ -1980,15 +1627,10 @@ fn persist_quota_result(
     }
 
     db.with_conn(|conn| {
-        db_patch_fields(
-            conn,
-            DbTable::CliOfficialAccount(Cli::Antigravity),
-            account_id,
-            &fields,
-        )
-    })?;
-
-    Ok(())
+        db_patch_fields(conn, account_table(scope), account_id, &fields)?
+            .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
+        Ok(())
+    })
 }
 
 fn copy_text_to_clipboard(value: &str) -> Result<(), String> {
@@ -1999,44 +1641,531 @@ fn copy_text_to_clipboard(value: &str) -> Result<(), String> {
         .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
 }
 
-#[tauri::command]
-pub async fn copy_antigravity_official_account_token(
-    state: tauri::State<'_, SqliteDbState>,
-    input: AntigravityOfficialAccountTokenCopyInput,
-) -> Result<(), String> {
-    let db = state.db();
-    ensure_persisted_provider_id(&input.provider_id)?;
-    let provider = query_provider_by_id(db, &input.provider_id)?;
-    if provider.category != "official" {
-        return Err(
-            "Only official Antigravity providers can copy official account tokens".to_string(),
-        );
+fn account_from_record(id: String, record: StoredAccount) -> AntigravityOfficialAccount {
+    record.into_account(id)
+}
+
+// ---- Public driver API ------------------------------------------------------
+
+pub fn list_official_accounts(
+    db: &SqliteDbState,
+    scope: &str,
+) -> Result<Vec<AntigravityOfficialAccount>, String> {
+    list_official_accounts_with_store(db, scope, &OsCredentialStore)
+}
+
+fn list_official_accounts_with_store(
+    db: &SqliteDbState,
+    scope: &str,
+    credentials: &impl CredentialStore,
+) -> Result<Vec<AntigravityOfficialAccount>, String> {
+    let records = list_stored_accounts(db, scope)?;
+    let managed: Vec<(String, StoredAccount)> = records
+        .iter()
+        .filter(|(id, _)| id != LOCAL_OFFICIAL_ACCOUNT_ID)
+        .cloned()
+        .collect();
+    let mut accounts: Vec<AntigravityOfficialAccount> = managed
+        .iter()
+        .map(|(id, account)| account_from_record(id.clone(), account.clone()))
+        .collect();
+
+    // Only surface a virtual local row when the OS credential store holds an
+    // active `agy` login that is not yet saved as a managed account.
+    if let Ok(Some(raw_snapshot)) = credentials.read() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw_snapshot) {
+            let managed_only: Vec<StoredAccount> =
+                managed.iter().map(|(_, account)| account.clone()).collect();
+            if should_show_virtual_local_account(&managed_only, &parsed) {
+                let local_is_applied = !accounts.iter().any(|account| account.is_applied);
+                accounts.push(build_virtual_local_account(
+                    &raw_snapshot,
+                    &parsed,
+                    local_is_applied,
+                ));
+            }
+        }
     }
 
-    let snapshot = if input.account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
+    Ok(accounts)
+}
+
+pub async fn start_official_account_oauth(
+    db: &SqliteDbState,
+    scope: &str,
+) -> Result<AntigravityOfficialAccount, String> {
+    let _login = OAUTH_LOGIN_LOCK
+        .try_lock()
+        .map_err(|_| "An Antigravity OAuth login is already in progress".to_string())?;
+
+    {
+        let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
+        capture_local_default_snapshot(db, scope, &OsCredentialStore)?;
+    }
+    let (listener, port) = oauth_callback::bind_listener()?;
+    let redirect_uri = oauth_callback::redirect_uri(port);
+    let state = generate_random_urlsafe(24);
+    let client = antigravity_oauth_client();
+    // `agy` uses PKCE; Google validates the challenge format, so this must be
+    // base64url(SHA-256(verifier)) rather than a plain random string.
+    let code_verifier = build_pkce_verifier();
+    let code_challenge = build_pkce_challenge(&code_verifier);
+    let auth_url =
+        build_antigravity_authorize_url(&client.client_id, &redirect_uri, &state, &code_challenge);
+
+    open_browser(&auth_url)?;
+
+    let code = oauth_callback::capture_callback(listener, &state, Duration::from_secs(120)).await?;
+
+    let token_resp =
+        exchange_code_for_token(db, &code, &redirect_uri, &code_verifier, &client).await?;
+    let auth_snapshot = merge_refreshed_snapshot(&json!({"auth_method": "consumer"}), &token_resp)?;
+    let parsed_auth = serde_json::from_str::<Value>(&auth_snapshot).unwrap_or_else(|_| json!({}));
+    let (email, name) = fetch_user_profile(db, &token_resp.access_token)
+        .await
+        .unwrap_or((None, None));
+    let email = email.or_else(|| auth_email(&parsed_auth));
+    let quota_result = retrieve_user_quota(db, &token_resp.access_token, None).await;
+    let quota_error = quota_result.as_ref().err().cloned();
+    let quota = quota_result.unwrap_or_default();
+
+    let display_name = email
+        .clone()
+        .or(name)
+        .unwrap_or_else(|| "Google Official Account".to_string());
+
+    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
+    let now_str = Local::now().to_rfc3339();
+    let records = list_stored_accounts(db, scope)?;
+    let existing = find_matching_persisted_account(&records, email.as_deref(), &parsed_auth);
+    let target_id = existing
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(db_new_id);
+    let is_applied = existing
+        .as_ref()
+        .is_some_and(|(_, account)| account.is_applied);
+    let created_at = existing
+        .as_ref()
+        .and_then(|(_, account)| account.created_at.clone())
+        .unwrap_or_else(|| now_str.clone());
+    let sort_index = existing
+        .as_ref()
+        .and_then(|(_, account)| account.sort_index)
+        .or(Some(0));
+
+    let content = StoredAccount {
+        name: display_name,
+        kind: "oauth".to_string(),
+        email: email.or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|(_, account)| account.email.clone())
+        }),
+        auth_snapshot: Some(auth_snapshot.clone()),
+        auth_mode: Some(OFFICIAL_AUTH_TYPE.to_string()),
+        account_id: None,
+        project_id: quota
+            .project_id
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.project_id.clone())),
+        plan_type: quota
+            .plan_type
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.plan_type.clone())),
+        last_refresh: Some(now_str.clone()),
+        limit_short_label: quota
+            .limit_short_label
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_short_label.clone())),
+        limit_5h_text: quota
+            .limit_5h_text
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_5h_text.clone())),
+        limit_weekly_text: quota
+            .limit_weekly_text
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_weekly_text.clone())),
+        limit_5h_reset_at: quota
+            .limit_5h_reset_at
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_5h_reset_at)),
+        limit_weekly_reset_at: quota
+            .limit_weekly_reset_at
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_weekly_reset_at)),
+        last_limits_fetched_at: if quota_error.is_none() {
+            Some(now_str.clone())
+        } else {
+            existing
+                .as_ref()
+                .and_then(|(_, a)| a.last_limits_fetched_at.clone())
+        },
+        last_error: quota_error,
+        sort_index,
+        is_applied,
+        created_at: Some(created_at),
+        updated_at: Some(now_str),
+        snapshot_captured_from_default: None,
+    };
+
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            account_table(scope),
+            &target_id,
+            &content.to_value()?,
+        )
+    })?;
+
+    if is_applied {
+        let _ = credential_store::write_credential_text(&auth_snapshot);
+        sync_cli_fallback_file(Some(&auth_snapshot));
+    }
+
+    let record = read_stored_account(db, scope, &target_id)?
+        .ok_or_else(|| {
+            "Failed to retrieve newly created Antigravity official account".to_string()
+        })?;
+    Ok(account_from_record(target_id, record))
+}
+
+pub async fn save_local_official_account(
+    db: &SqliteDbState,
+    scope: &str,
+) -> Result<AntigravityOfficialAccount, String> {
+    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
+    capture_local_default_snapshot(db, scope, &OsCredentialStore)?;
+    // `agy` keeps its login in the OS credential store; import whatever is
+    // there right now instead of reading a file.
+    let content = credential_store::read_credential_text()?
+        .ok_or_else(|| "No Antigravity CLI login found in the OS credential store".to_string())?;
+
+    let parsed = serde_json::from_str::<Value>(&content)
+        .map_err(|error| format!("Failed to parse Antigravity CLI credential: {error}"))?;
+    let access_token = parsed
+        .pointer("/token/access_token")
+        .or_else(|| parsed.pointer("/access_token"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let refreshed_snapshot = ensure_fresh_auth_snapshot(db, &content).await?;
+    if refreshed_snapshot != content {
+        credential_store::write_credential_text(&refreshed_snapshot)?;
+        sync_cli_fallback_file(Some(&refreshed_snapshot));
+    }
+    let refreshed_parsed = serde_json::from_str::<Value>(&refreshed_snapshot)
+        .map_err(|error| format!("Failed to parse refreshed Antigravity credentials: {error}"))?;
+    let access_token = refreshed_parsed
+        .pointer("/token/access_token")
+        .or_else(|| refreshed_parsed.pointer("/access_token"))
+        .and_then(Value::as_str)
+        .unwrap_or(access_token);
+
+    let (email, name) = if !access_token.is_empty() {
+        fetch_user_profile(db, access_token)
+            .await
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let email = email.or_else(|| auth_email(&refreshed_parsed));
+
+    let records = list_stored_accounts(db, scope)?;
+    let existing = find_matching_persisted_account(&records, email.as_deref(), &refreshed_parsed);
+    let preferred_project_id = existing
+        .as_ref()
+        .and_then(|(_, account)| account.project_id.as_deref());
+
+    let quota_result = if !access_token.is_empty() {
+        retrieve_user_quota(db, access_token, preferred_project_id).await
+    } else {
+        Err("No valid access token available for limits check".to_string())
+    };
+    let quota_error = quota_result.as_ref().err().cloned();
+    let quota = quota_result.unwrap_or_default();
+
+    let display_name = email
+        .clone()
+        .or(name)
+        .or_else(|| existing.as_ref().map(|(_, account)| account.name.clone()))
+        .unwrap_or_else(|| "Local OAuth Account".to_string());
+
+    let now_str = Local::now().to_rfc3339();
+    let target_id = existing
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(db_new_id);
+    let created_at = existing
+        .as_ref()
+        .and_then(|(_, account)| account.created_at.clone())
+        .unwrap_or_else(|| now_str.clone());
+    let sort_index = existing
+        .as_ref()
+        .and_then(|(_, account)| account.sort_index)
+        .or(Some(0));
+
+    let account_content = StoredAccount {
+        name: display_name,
+        kind: "oauth".to_string(),
+        email: email.or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|(_, account)| account.email.clone())
+        }),
+        auth_snapshot: Some(refreshed_snapshot),
+        auth_mode: Some(OFFICIAL_AUTH_TYPE.to_string()),
+        account_id: None,
+        project_id: quota
+            .project_id
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.project_id.clone())),
+        plan_type: quota
+            .plan_type
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.plan_type.clone())),
+        last_refresh: Some(now_str.clone()),
+        limit_short_label: quota
+            .limit_short_label
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_short_label.clone())),
+        limit_5h_text: quota
+            .limit_5h_text
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_5h_text.clone())),
+        limit_weekly_text: quota
+            .limit_weekly_text
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_weekly_text.clone())),
+        limit_5h_reset_at: quota
+            .limit_5h_reset_at
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_5h_reset_at)),
+        limit_weekly_reset_at: quota
+            .limit_weekly_reset_at
+            .or_else(|| existing.as_ref().and_then(|(_, a)| a.limit_weekly_reset_at)),
+        last_limits_fetched_at: if quota_error.is_none() {
+            Some(now_str.clone())
+        } else {
+            existing
+                .as_ref()
+                .and_then(|(_, a)| a.last_limits_fetched_at.clone())
+        },
+        last_error: quota_error,
+        sort_index,
+        // The imported record IS the live OS credential; it becomes the
+        // applied account and every other managed row is cleared.
+        is_applied: true,
+        created_at: Some(created_at),
+        updated_at: Some(now_str),
+        snapshot_captured_from_default: None,
+    };
+
+    persist_imported_account(db, scope, &target_id, &account_content)?;
+
+    let record = read_stored_account(db, scope, &target_id)?
+        .ok_or_else(|| "Failed to retrieve newly imported Antigravity local account".to_string())?;
+    Ok(account_from_record(target_id, record))
+}
+
+/// Switch the live OS credential to `account_id`.
+///
+/// Caller-agnostic: the Tauri command wraps it with the account-operation lock
+/// through [`apply_official_account`].
+async fn apply_official_account_with_store(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+    credentials: &impl CredentialStore,
+) -> Result<(), String> {
+    let target_snapshot = if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
+        if capture_local_default_snapshot(db, scope, credentials)? {
+            // Already on default: never overwrite a fresh agy login with a stale
+            // stored snapshot (or delete it because the old snapshot was empty).
+            ensure_official_settings_file()?;
+            return Ok(());
+        }
+        saved_local_default_snapshot(db, scope)?
+    } else {
+        let record = read_stored_account(db, scope, account_id)?
+            .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
+        let snapshot = record
+            .snapshot_text()
+            .ok_or_else(|| "Official account has no authentication snapshot".to_string())?
+            .to_string();
+
+        let refreshed_snapshot = ensure_fresh_auth_snapshot(db, &snapshot).await?;
+        if refreshed_snapshot != snapshot {
+            persist_refreshed_snapshot(db, scope, account_id, &refreshed_snapshot)?;
+        }
+
+        capture_local_default_snapshot(db, scope, credentials)?;
+        Some(refreshed_snapshot)
+    };
+
+    let previous_credential = credentials.read()?;
+    let previous_applied = list_stored_accounts(db, scope)?
+        .into_iter()
+        .find(|(id, account)| id != LOCAL_OFFICIAL_ACCOUNT_ID && account.is_applied)
+        .map(|(id, _)| id);
+    credentials.replace(target_snapshot.as_deref())?;
+    sync_cli_fallback_file(target_snapshot.as_deref());
+    let result = async {
+        ensure_official_settings_file()?;
+        db.with_conn_mut(|conn| {
+            db_update_applied_status(
+                conn,
+                account_table(scope),
+                (account_id != LOCAL_OFFICIAL_ACCOUNT_ID).then_some(account_id),
+                &Local::now().to_rfc3339(),
+            )
+        })
+    }
+    .await;
+    if let Err(error) = result {
+        // Do not leave the live credential owned by the wrong applied row when
+        // writing settings or committing the selection fails.
+        let credential_restore = credentials.replace(previous_credential.as_deref());
+        sync_cli_fallback_file(previous_credential.as_deref());
+        let selection_restore = db.with_conn_mut(|conn| {
+            db_update_applied_status(
+                conn,
+                account_table(scope),
+                previous_applied.as_deref(),
+                &Local::now().to_rfc3339(),
+            )
+        });
+        if let Err(restore_error) = credential_restore.and(selection_restore) {
+            return Err(format!(
+                "{error}; failed to restore the previous Antigravity state: {restore_error}"
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub async fn apply_official_account(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+) -> Result<(), String> {
+    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
+    apply_official_account_with_store(db, scope, account_id, &OsCredentialStore).await
+}
+
+pub fn delete_official_account(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+) -> Result<(), String> {
+    if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
+        return Err("The Antigravity CLI default configuration cannot be deleted".to_string());
+    }
+    let account = read_stored_account(db, scope, account_id)?
+        .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
+    if account.is_applied {
+        return Err("The applied Antigravity official account cannot be deleted".to_string());
+    }
+    db.with_conn(|conn| db_delete(conn, account_table(scope), account_id).map(|_| ()))?;
+    Ok(())
+}
+
+async fn refresh_stored_account_by_id(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+    account: &StoredAccount,
+) -> Result<String, String> {
+    let snapshot = account
+        .snapshot_text()
+        .ok_or_else(|| "Official account has no authentication snapshot".to_string())?;
+    let refreshed = ensure_fresh_auth_snapshot(db, snapshot).await?;
+    // The background pass runs every 15 minutes. Most of those runs see an
+    // unchanged token; rewriting SQLite, the OS keyring and the fallback file
+    // each time is pure churn (and prompts some credential stores). Only push
+    // the new snapshot when it actually changed.
+    if refreshed != snapshot {
+        persist_refreshed_snapshot(db, scope, account_id, &refreshed)?;
+        if account.is_applied {
+            credential_store::write_credential_text(&refreshed)?;
+            sync_cli_fallback_file(Some(&refreshed));
+        }
+    }
+    Ok(refreshed)
+}
+
+pub async fn refresh_official_account_limits(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+) -> Result<AntigravityOfficialAccount, String> {
+    let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
+    if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
+        let raw = credential_store::read_credential_text()?.ok_or_else(|| {
+            "No Antigravity CLI login found in the OS credential store".to_string()
+        })?;
+        let refreshed_snapshot = ensure_fresh_auth_snapshot(db, &raw).await?;
+        if refreshed_snapshot != raw {
+            credential_store::write_credential_text(&refreshed_snapshot)?;
+            sync_cli_fallback_file(Some(&refreshed_snapshot));
+        }
+        let parsed = serde_json::from_str::<Value>(&refreshed_snapshot)
+            .map_err(|error| format!("Failed to parse Antigravity CLI credential: {error}"))?;
+        let access_token = auth_string(&parsed, "access_token")
+            .ok_or_else(|| "No valid access token available for limits check".to_string())?;
+        let quota = retrieve_user_quota(db, access_token, None).await?;
+        let accounts = list_stored_accounts(db, scope)?;
+        let local_is_applied = !accounts.iter().any(|(id, account)| {
+            id != LOCAL_OFFICIAL_ACCOUNT_ID && account.is_applied
+        });
+        let mut virtual_account =
+            build_virtual_local_account(&refreshed_snapshot, &parsed, local_is_applied);
+        if virtual_account.email.is_none() {
+            // Only hit the userinfo endpoint when the id_token carries no email.
+            virtual_account.email = fetch_user_profile(db, access_token)
+                .await
+                .ok()
+                .and_then(|(email, _)| email);
+        }
+        let now_str = Local::now().to_rfc3339();
+        virtual_account.project_id = quota.project_id;
+        virtual_account.plan_type = quota.plan_type;
+        virtual_account.limit_short_label = quota.limit_short_label;
+        virtual_account.limit_5h_text = quota.limit_5h_text;
+        virtual_account.limit_5h_reset_at = quota.limit_5h_reset_at;
+        virtual_account.limit_weekly_text = quota.limit_weekly_text;
+        virtual_account.limit_weekly_reset_at = quota.limit_weekly_reset_at;
+        virtual_account.last_limits_fetched_at = Some(now_str);
+        return Ok(virtual_account);
+    }
+
+    let account = read_stored_account(db, scope, account_id)?
+        .ok_or_else(|| format!("Antigravity official account not found: {account_id}"))?;
+    let snapshot = refresh_stored_account_by_id(db, scope, account_id, &account).await?;
+    let parsed = serde_json::from_str::<Value>(&snapshot)
+        .map_err(|error| format!("Failed to parse account snapshot: {error}"))?;
+    let access_token = auth_string(&parsed, "access_token")
+        .ok_or_else(|| "No valid access token available for limits check".to_string())?;
+    let quota_result = retrieve_user_quota(db, access_token, account.project_id.as_deref()).await;
+    persist_quota_result(db, scope, account_id, quota_result)?;
+
+    let updated =
+        read_stored_account(db, scope, account_id)?.ok_or_else(|| {
+            "Failed to retrieve refreshed account record".to_string()
+        })?;
+    Ok(account_from_record(account_id.to_string(), updated))
+}
+
+pub fn copy_official_account_token(
+    db: &SqliteDbState,
+    scope: &str,
+    account_id: &str,
+    token_kind: &str,
+) -> Result<(), String> {
+    let snapshot = if account_id == LOCAL_OFFICIAL_ACCOUNT_ID {
         credential_store::read_credential_text()?.ok_or_else(|| {
             "No Antigravity CLI login found in the OS credential store".to_string()
         })?
     } else {
-        let record = db
-            .with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), &input.account_id))?
-            .ok_or_else(|| format!("Account not found: {}", input.account_id))?;
-        let account = adapter::from_db_value_official_account(record);
-        if account.provider_id != input.provider_id {
-            return Err(
-                "Antigravity official account does not belong to the selected provider".to_string(),
-            );
-        }
-        account
-            .auth_snapshot
-            .filter(|s| !s.trim().is_empty())
+        read_stored_account(db, scope, account_id)?
+            .ok_or_else(|| format!("Account not found: {account_id}"))?
+            .snapshot_text()
+            .map(str::to_string)
             .ok_or_else(|| "Official account has no authentication snapshot".to_string())?
     };
 
     let parsed = serde_json::from_str::<Value>(&snapshot)
         .map_err(|error| format!("Failed to parse account snapshot: {error}"))?;
 
-    let token = match input.token_kind.as_str() {
+    let token = match token_kind {
         "refresh" => parsed
             .pointer("/token/refresh_token")
             .or_else(|| parsed.pointer("/refresh_token"))
@@ -2048,20 +2177,52 @@ pub async fn copy_antigravity_official_account_token(
     };
 
     let token = token.filter(|t| !t.trim().is_empty()).ok_or_else(|| {
-        format!(
-            "No {} token available in account snapshot",
-            input.token_kind
-        )
+        format!("No {token_kind} token available in account snapshot")
     })?;
 
-    copy_text_to_clipboard(token)?;
+    copy_text_to_clipboard(token)
+}
+
+/// Background renewal for every managed OAuth account in the shared
+/// Antigravity scope. The caller already runs this from `auth_refresh`; the
+/// pass intentionally emits no WSL sync event because the native module no
+/// longer exists.
+pub async fn refresh_applied_antigravity_accounts_if_needed<R: Runtime>(
+    db: &SqliteDbState,
+    _app: &tauri::AppHandle<R>,
+) -> Result<(), String> {
+    let account_ids: Vec<String> =
+        list_stored_accounts(db, ANTIGRAVITY_ACCOUNT_SCOPE)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+
+    for id in account_ids {
+        if id == LOCAL_OFFICIAL_ACCOUNT_ID {
+            continue;
+        }
+        // Re-read after taking the same lock as account switching: a refresh
+        // started for A must never overwrite the live credential after B wins.
+        let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
+        let Some(account) = read_stored_account(db, ANTIGRAVITY_ACCOUNT_SCOPE, &id)? else {
+            continue;
+        };
+        if !account.is_oauth() {
+            continue;
+        }
+        if let Err(error) =
+            refresh_stored_account_by_id(db, ANTIGRAVITY_ACCOUNT_SCOPE, &id, &account).await
+        {
+            log::debug!("Antigravity account {id} auth refresh failed: {error}");
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::schema::CliConfigKind;
+    use crate::db::helpers::db_put;
 
     #[derive(Default)]
     struct MemoryCredentials {
@@ -2095,97 +2256,122 @@ mod tests {
         .to_string()
     }
 
-    async fn switch_fixture() -> (SqliteDbState, tempfile::TempDir, MemoryCredentials) {
-        let db = SqliteDbState::in_memory_for_test().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        db.with_conn(|conn| {
-            db_put(
-                conn,
-                DbTable::CliConfig(Cli::Antigravity, CliConfigKind::Common),
-                "common",
-                &json!({"config": "{}", "root_dir": root.path().to_string_lossy()}),
-            )?;
-            db_put(
-                conn,
-                DbTable::CliProvider(Cli::Antigravity),
-                "official",
-                &json!({
-                    "category": "official", "is_applied": true, "settings_config":
-                        r#"{"config":{"security":{"auth":{"selectedType":"oauth-personal"}}}}"#
-                }),
-            )
-        })
-        .unwrap();
-        crate::coding::runtime_location::refresh_runtime_location_cache_for_module_async(
-            &db,
-            "antigravity",
-        )
-        .await
-        .unwrap();
-        for id in ["B", "C"] {
-            let mut content = account_content(false);
-            content.auth_snapshot = login_snapshot(id);
-            persist_imported_account(&db, id, &content).unwrap();
+    fn set_test_cli_root(root: &std::path::Path) {
+        std::env::set_var("ANTIGRAVITY_CLI_HOME", root.to_string_lossy().to_string());
+    }
+
+    fn install_test_settings(root: &std::path::Path, contents: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join(SETTINGS_FILE_NAME), contents).unwrap();
+    }
+
+    fn stored_account(applied: bool) -> StoredAccount {
+        StoredAccount {
+            name: "Account".to_string(),
+            kind: "oauth".to_string(),
+            auth_snapshot: Some("{}".to_string()),
+            is_applied: applied,
+            limit_weekly_text: Some("50% remaining".to_string()),
+            project_id: Some("saved-project".to_string()),
+            last_limits_fetched_at: Some("previous-quota-time".to_string()),
+            created_at: Some("created".to_string()),
+            updated_at: Some("updated".to_string()),
+            ..StoredAccount::default()
         }
-        (db, root, MemoryCredentials::default())
+    }
+
+    async fn switch_fixture() -> (SqliteDbState, tempfile::TempDir, std::path::PathBuf, MemoryCredentials) {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".gemini").join("antigravity-cli");
+        install_test_settings(
+            &root,
+            r#"{"security":{"auth":{"selectedType":"oauth-personal"}},"modelProvider":"stale"}"#,
+        );
+        set_test_cli_root(&root);
+        for id in ["B", "C"] {
+            let mut content = stored_account(false);
+            content.auth_snapshot = Some(login_snapshot(id));
+            persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, id, &content).unwrap();
+        }
+        (db, temp, root, MemoryCredentials::default())
+    }
+
+    fn read_account(db: &SqliteDbState, id: &str) -> StoredAccount {
+        read_stored_account(db, ANTIGRAVITY_ACCOUNT_SCOPE, id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("account {id}"))
     }
 
     #[tokio::test]
     async fn default_login_survives_switch_new_oauth_account_and_return() {
         let _env = crate::coding::test_env::lock();
-        let (db, root, credentials) = switch_fixture().await;
+        let (db, _temp, root, credentials) = switch_fixture().await;
         // Old initial snapshot was taken before the user logged in through agy.
-        capture_local_default_snapshot(&db, "official", &credentials).unwrap();
+        capture_local_default_snapshot(&db, ANTIGRAVITY_ACCOUNT_SCOPE, &credentials).unwrap();
         let default_login = login_snapshot("default-A");
         credentials.replace(Some(&default_login)).unwrap();
-        apply_official_account_with_store(&db, "official", "B", &credentials)
+        apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
             .await
             .unwrap();
         assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
         assert_eq!(
-            saved_local_default_snapshot(&db).unwrap(),
+            saved_local_default_snapshot(&db, ANTIGRAVITY_ACCOUNT_SCOPE).unwrap(),
             Some(default_login.clone())
         );
-
-        // Same capture entry used by OAuth-start/import, with B still selected.
-        // Even a different provider must not claim the global credential as default.
-        assert!(!capture_local_default_snapshot(&db, "other-provider", &credentials).unwrap());
-        let mut new_account = account_content(false);
-        new_account.auth_snapshot = login_snapshot("new-C");
-        persist_imported_account(&db, "new-C", &new_account).unwrap();
-        apply_official_account_with_store(&db, "official", "new-C", &credentials)
-            .await
-            .unwrap();
-        apply_official_account_with_store(&db, "official", LOCAL_OFFICIAL_ACCOUNT_ID, &credentials)
-            .await
-            .unwrap();
-
-        assert_eq!(credentials.read().unwrap(), Some(default_login.clone()));
-        assert_eq!(
-            saved_local_default_snapshot(&db).unwrap(),
-            Some(default_login)
-        );
-        assert!(!read_account(&db, "B").is_applied);
-        assert!(!read_account(&db, "new-C").is_applied);
-        assert!(query_provider_by_id(&db, "official").unwrap().is_applied);
-        let settings: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join("settings.json")).unwrap(),
-        )
-        .unwrap();
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(SETTINGS_FILE_NAME)).unwrap())
+                .unwrap();
         assert_eq!(
             settings.pointer("/security/auth/selectedType"),
             Some(&json!("oauth-personal"))
         );
+        assert!(settings.get("modelProvider").is_none());
+
+        // Same capture entry used by OAuth-start/import, with B still selected.
+        assert!(!capture_local_default_snapshot(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &credentials
+        )
+        .unwrap());
+        let mut new_account = stored_account(false);
+        new_account.auth_snapshot = Some(login_snapshot("new-C"));
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "new-C", &new_account).unwrap();
+        apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "new-C",
+            &credentials,
+        )
+        .await
+        .unwrap();
+        apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            LOCAL_OFFICIAL_ACCOUNT_ID,
+            &credentials,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(credentials.read().unwrap(), Some(default_login.clone()));
+        assert_eq!(
+            saved_local_default_snapshot(&db, ANTIGRAVITY_ACCOUNT_SCOPE).unwrap(),
+            Some(default_login)
+        );
+        assert!(!read_account(&db, "B").is_applied);
+        assert!(!read_account(&db, "new-C").is_applied);
     }
 
     #[tokio::test]
     async fn default_reapply_and_later_departures_preserve_new_cli_login() {
         let _env = crate::coding::test_env::lock();
-        let (db, _root, credentials) = switch_fixture().await;
+        let (db, _temp, _root, credentials) = switch_fixture().await;
         db.with_conn(|conn| {
             db_put(
                 conn,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
+                account_table(ANTIGRAVITY_ACCOUNT_SCOPE),
                 LOCAL_OFFICIAL_ACCOUNT_ID,
                 &json!({"auth_snapshot": "", "kind": "local", "future_metadata": {"keep": true}}),
             )
@@ -2194,9 +2380,14 @@ mod tests {
         let login = login_snapshot("default-after-cli-login");
         credentials.replace(Some(&login)).unwrap();
         let writes = credentials.writes.load(std::sync::atomic::Ordering::SeqCst);
-        apply_official_account_with_store(&db, "official", LOCAL_OFFICIAL_ACCOUNT_ID, &credentials)
-            .await
-            .unwrap();
+        apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            LOCAL_OFFICIAL_ACCOUNT_ID,
+            &credentials,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             credentials.writes.load(std::sync::atomic::Ordering::SeqCst),
             writes
@@ -2206,7 +2397,7 @@ mod tests {
             .with_conn(|conn| {
                 db_get(
                     conn,
-                    DbTable::CliOfficialAccount(Cli::Antigravity),
+                    account_table(ANTIGRAVITY_ACCOUNT_SCOPE),
                     LOCAL_OFFICIAL_ACCOUNT_ID,
                 )
             })
@@ -2216,12 +2407,17 @@ mod tests {
         for account in ["B", "C"] {
             let rotated = login_snapshot(&format!("default-rotated-before-{account}"));
             credentials.replace(Some(&rotated)).unwrap();
-            apply_official_account_with_store(&db, "official", account, &credentials)
-                .await
-                .unwrap();
             apply_official_account_with_store(
                 &db,
-                "official",
+                ANTIGRAVITY_ACCOUNT_SCOPE,
+                account,
+                &credentials,
+            )
+            .await
+            .unwrap();
+            apply_official_account_with_store(
+                &db,
+                ANTIGRAVITY_ACCOUNT_SCOPE,
                 LOCAL_OFFICIAL_ACCOUNT_ID,
                 &credentials,
             )
@@ -2234,17 +2430,27 @@ mod tests {
     #[tokio::test]
     async fn genuinely_logged_out_default_round_trips_without_borrowing_managed_login() {
         let _env = crate::coding::test_env::lock();
-        let (db, _root, credentials) = switch_fixture().await;
-        apply_official_account_with_store(&db, "official", "B", &credentials)
+        let (db, _temp, _root, credentials) = switch_fixture().await;
+        apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
             .await
             .unwrap();
-        assert!(!capture_local_default_snapshot(&db, "official", &credentials).unwrap());
-        apply_official_account_with_store(&db, "official", "C", &credentials)
+        assert!(!capture_local_default_snapshot(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &credentials
+        )
+        .unwrap());
+        apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "C", &credentials)
             .await
             .unwrap();
-        apply_official_account_with_store(&db, "official", LOCAL_OFFICIAL_ACCOUNT_ID, &credentials)
-            .await
-            .unwrap();
+        apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            LOCAL_OFFICIAL_ACCOUNT_ID,
+            &credentials,
+        )
+        .await
+        .unwrap();
         assert_eq!(credentials.read().unwrap(), None);
         assert!(!read_account(&db, "C").is_applied);
     }
@@ -2252,8 +2458,8 @@ mod tests {
     #[tokio::test]
     async fn legacy_empty_or_missing_default_snapshot_does_not_delete_current_login() {
         let _env = crate::coding::test_env::lock();
-        let (db, _root, credentials) = switch_fixture().await;
-        apply_official_account_with_store(&db, "official", "B", &credentials)
+        let (db, _temp, _root, credentials) = switch_fixture().await;
+        apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
             .await
             .unwrap();
         let writes = credentials.writes.load(std::sync::atomic::Ordering::SeqCst);
@@ -2265,13 +2471,13 @@ mod tests {
             db.with_conn(|conn| match legacy {
                 Some(value) => db_put(
                     conn,
-                    DbTable::CliOfficialAccount(Cli::Antigravity),
+                    account_table(ANTIGRAVITY_ACCOUNT_SCOPE),
                     LOCAL_OFFICIAL_ACCOUNT_ID,
                     &value,
                 ),
                 None => db_delete(
                     conn,
-                    DbTable::CliOfficialAccount(Cli::Antigravity),
+                    account_table(ANTIGRAVITY_ACCOUNT_SCOPE),
                     LOCAL_OFFICIAL_ACCOUNT_ID,
                 )
                 .map(|_| ()),
@@ -2279,7 +2485,7 @@ mod tests {
             .unwrap();
             assert!(apply_official_account_with_store(
                 &db,
-                "official",
+                ANTIGRAVITY_ACCOUNT_SCOPE,
                 LOCAL_OFFICIAL_ACCOUNT_ID,
                 &credentials
             )
@@ -2297,22 +2503,27 @@ mod tests {
         db.with_conn(|conn| {
             db_put(
                 conn,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
+                account_table(ANTIGRAVITY_ACCOUNT_SCOPE),
                 LOCAL_OFFICIAL_ACCOUNT_ID,
                 &json!({"auth_snapshot": original}),
             )
         })
         .unwrap();
-        apply_official_account_with_store(&db, "official", LOCAL_OFFICIAL_ACCOUNT_ID, &credentials)
-            .await
-            .unwrap();
+        apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            LOCAL_OFFICIAL_ACCOUNT_ID,
+            &credentials,
+        )
+        .await
+        .unwrap();
         assert_eq!(credentials.read().unwrap(), Some(original));
     }
 
     #[tokio::test]
     async fn snapshot_read_or_save_failure_aborts_before_overwriting_default_login() {
         let _env = crate::coding::test_env::lock();
-        let (db, _root, credentials) = switch_fixture().await;
+        let (db, _temp, _root, credentials) = switch_fixture().await;
         let original = login_snapshot("default");
         credentials.replace(Some(&original)).unwrap();
         let writes = credentials.writes.load(std::sync::atomic::Ordering::SeqCst);
@@ -2320,7 +2531,7 @@ mod tests {
             .fail_read
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
-            apply_official_account_with_store(&db, "official", "B", &credentials)
+            apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
                 .await
                 .unwrap_err()
                 .contains("read failure")
@@ -2328,16 +2539,15 @@ mod tests {
         credentials
             .fail_read
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        // 触发器里比对的就是桥接态那个 id：用常量插值，改名时这里不会脱节。
         let trigger_sql = format!(
-            "CREATE TRIGGER reject_default_snapshot BEFORE INSERT ON cli_official_account \
+            "CREATE TRIGGER reject_default_snapshot BEFORE INSERT ON cli_config \
              WHEN NEW.id = '{LOCAL_OFFICIAL_ACCOUNT_ID}' \
              BEGIN SELECT RAISE(ABORT, 'snapshot save failure'); END;"
         );
         db.with_conn(|conn| conn.execute_batch(&trigger_sql).map_err(|e| e.to_string()))
             .unwrap();
         assert!(
-            apply_official_account_with_store(&db, "official", "B", &credentials)
+            apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
                 .await
                 .unwrap_err()
                 .contains("snapshot save failure")
@@ -2353,27 +2563,35 @@ mod tests {
     #[tokio::test]
     async fn failed_apply_restores_live_credential_and_keeps_previous_selection() {
         let _env = crate::coding::test_env::lock();
-        let (db, root, credentials) = switch_fixture().await;
+        let (db, _temp, root, credentials) = switch_fixture().await;
         let original = login_snapshot("default");
         credentials.replace(Some(&original)).unwrap();
-        // A directory at the settings-file path makes the real config write fail.
-        std::fs::create_dir(root.path().join("settings.json")).unwrap();
+        // A directory at the settings-file path makes the real settings write fail.
+        std::fs::remove_file(root.join(SETTINGS_FILE_NAME)).unwrap();
+        std::fs::create_dir(root.join(SETTINGS_FILE_NAME)).unwrap();
         assert!(
-            apply_official_account_with_store(&db, "official", "B", &credentials)
+            apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
                 .await
                 .is_err()
         );
         assert_eq!(credentials.read().unwrap(), Some(original.clone()));
-        assert_eq!(saved_local_default_snapshot(&db).unwrap(), Some(original));
+        assert_eq!(
+            saved_local_default_snapshot(&db, ANTIGRAVITY_ACCOUNT_SCOPE).unwrap(),
+            Some(original)
+        );
         assert!(!read_account(&db, "B").is_applied);
-        std::fs::remove_dir(root.path().join("settings.json")).unwrap();
-        apply_official_account_with_store(&db, "official", "B", &credentials)
+        std::fs::remove_dir(root.join(SETTINGS_FILE_NAME)).unwrap();
+        install_test_settings(
+            &root,
+            r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
+        );
+        apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &credentials)
             .await
             .unwrap();
         // Selection persistence can fail after writing the settings and credential.
-        db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER reject_selection BEFORE UPDATE ON cli_official_account WHEN NEW.id = 'C' BEGIN SELECT RAISE(ABORT, 'selection save failure'); END;").map_err(|e| e.to_string())).unwrap();
+        db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER reject_selection BEFORE UPDATE ON cli_config WHEN NEW.id = 'C' BEGIN SELECT RAISE(ABORT, 'selection save failure'); END;").map_err(|e| e.to_string())).unwrap();
         assert!(
-            apply_official_account_with_store(&db, "official", "C", &credentials)
+            apply_official_account_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "C", &credentials)
                 .await
                 .is_err()
         );
@@ -2386,29 +2604,8 @@ mod tests {
         serde_json::from_value(json!({"access_token": "access-token", "expires_in": 3600})).unwrap()
     }
 
-    fn account_content(applied: bool) -> AntigravityOfficialAccountContent {
-        serde_json::from_value(json!({
-            "provider_id": "official", "name": "Account", "kind": "oauth",
-            "auth_snapshot": "{}", "is_applied": applied,
-            "limit_weekly_text": "50% remaining", "project_id": "saved-project",
-            "last_limits_fetched_at": "previous-quota-time",
-            "created_at": "created", "updated_at": "updated"
-        }))
-        .unwrap()
-    }
-
-    fn read_account(db: &SqliteDbState, id: &str) -> AntigravityOfficialAccount {
-        adapter::from_db_value_official_account(
-            db.with_conn(|conn| db_get(conn, DbTable::CliOfficialAccount(Cli::Antigravity), id))
-                .unwrap()
-                .unwrap(),
-        )
-    }
-
     #[test]
     fn auth_snapshot_uses_agy_shape() {
-        // `agy` reads only the nested `token` object plus `auth_method`; the
-        // flat fields the old Gemini-CLI-shaped snapshot emitted are inert.
         let mut token = token_response();
         token.refresh_token = Some("refresh-token".to_string());
         token.id_token = Some("id-token".to_string());
@@ -2435,21 +2632,26 @@ mod tests {
         let snapshot = merge_refreshed_snapshot(&json!({}), &token).unwrap();
         let parsed: Value = serde_json::from_str(&snapshot).expect("snapshot must be valid JSON");
         assert!(parsed["token"].get("id_token").is_none());
-        // Missing lifetime must not leave a token looking permanently fresh.
         assert!(snapshot_expiry_epoch(&parsed).unwrap() <= chrono::Utc::now().timestamp());
     }
 
     #[test]
     fn refreshed_auth_round_trip_preserves_id_token_unknown_fields_and_quota() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        persist_imported_account(&db, "account", &account_content(false)).unwrap();
+        persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "account",
+            &stored_account(false),
+        )
+        .unwrap();
         let snapshot = json!({"auth_method": "consumer", "extra": {"keep": true}, "token": {
             "refresh_token": "old-refresh", "id_token": "old-id", "extra_token_field": 7
         }});
         let mut response = token_response();
         response.refresh_token = Some("rotated-refresh".to_string());
         let refreshed = merge_refreshed_snapshot(&snapshot, &response).unwrap();
-        persist_refreshed_snapshot(&db, "account", &refreshed).unwrap();
+        persist_refreshed_snapshot(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "account", &refreshed).unwrap();
         let account = read_account(&db, "account");
         let saved: Value = serde_json::from_str(account.auth_snapshot.as_deref().unwrap()).unwrap();
         assert_eq!(saved["token"]["refresh_token"], "rotated-refresh");
@@ -2458,7 +2660,6 @@ mod tests {
         assert_eq!(saved["extra"], snapshot["extra"]);
         assert_eq!(account.limit_weekly_text.as_deref(), Some("50% remaining"));
         assert_eq!(account.project_id.as_deref(), Some("saved-project"));
-        assert!(account.token_expires_at.is_some());
         response.refresh_token = Some("  ".to_string());
         response.id_token = Some(" ".to_string());
         let refreshed: Value =
@@ -2470,14 +2671,15 @@ mod tests {
     #[tokio::test]
     async fn fresh_unapplied_account_does_not_request_refresh_or_write_live_credentials() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        let mut content = account_content(false);
-        // No refresh token: any accidental refresh request would fail.
-        content.auth_snapshot = merge_refreshed_snapshot(&json!({}), &token_response()).unwrap();
-        persist_imported_account(&db, "account", &content).unwrap();
+        let mut content = stored_account(false);
+        content.auth_snapshot = Some(merge_refreshed_snapshot(&json!({}), &token_response()).unwrap());
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "account", &content).unwrap();
         let account = read_account(&db, "account");
         assert_eq!(
-            refresh_stored_account(&db, &account, true).await.unwrap(),
-            content.auth_snapshot
+            refresh_stored_account_by_id(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "account", &account)
+                .await
+                .unwrap(),
+            content.auth_snapshot.clone().unwrap()
         );
         assert!(read_account(&db, "account").last_refresh.is_none());
         assert!(ensure_fresh_auth_snapshot(&db, "{}").await.is_err());
@@ -2486,22 +2688,58 @@ mod tests {
     #[test]
     fn repeated_local_import_has_one_applied_account_and_rolls_back_on_failure() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        persist_imported_account(&db, "first", &account_content(true)).unwrap();
-        persist_imported_account(&db, "second", &account_content(true)).unwrap();
+        persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "first",
+            &stored_account(true),
+        )
+        .unwrap();
+        persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "second",
+            &stored_account(true),
+        )
+        .unwrap();
         assert!(!read_account(&db, "first").is_applied);
         assert!(read_account(&db, "second").is_applied);
-        persist_imported_account(&db, "inactive", &account_content(false)).unwrap();
+        persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "inactive",
+            &stored_account(false),
+        )
+        .unwrap();
         assert!(read_account(&db, "second").is_applied);
-        db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER reject_account BEFORE INSERT ON cli_official_account WHEN NEW.id = 'rejected' BEGIN SELECT RAISE(ABORT, 'test failure'); END;").map_err(|e| e.to_string())).unwrap();
-        assert!(persist_imported_account(&db, "rejected", &account_content(true)).is_err());
+        db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER reject_account BEFORE INSERT ON cli_config WHEN NEW.id = 'rejected' BEGIN SELECT RAISE(ABORT, 'test failure'); END;").map_err(|e| e.to_string())).unwrap();
+        assert!(persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "rejected",
+            &stored_account(true)
+        )
+        .is_err());
         assert!(read_account(&db, "second").is_applied);
     }
 
     #[test]
     fn quota_failure_preserves_previous_values_and_success_clears_error() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        persist_imported_account(&db, "account", &account_content(false)).unwrap();
-        assert!(persist_quota_result(&db, "account", Err("HTTP 403".to_string())).is_err());
+        persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "account",
+            &stored_account(false),
+        )
+        .unwrap();
+        assert!(persist_quota_result(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "account",
+            Err("HTTP 403".to_string())
+        )
+        .is_err());
         let account = read_account(&db, "account");
         assert_eq!(account.limit_weekly_text.as_deref(), Some("50% remaining"));
         assert_eq!(account.project_id.as_deref(), Some("saved-project"));
@@ -2510,10 +2748,16 @@ mod tests {
             Some("previous-quota-time")
         );
         assert_eq!(account.last_error.as_deref(), Some("HTTP 403"));
-        persist_quota_result(&db, "account", parse_quota_snapshot(&json!({"buckets": [
-            {"modelId": "gemini-3-pro", "remainingFraction": 0.25, "resetTime": "2026-09-30T10:00:00Z"},
-            {"modelId": "gemini-3-flash"}
-        ]}))).unwrap();
+        persist_quota_result(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "account",
+            parse_quota_snapshot(&json!({"buckets": [
+                {"modelId": "gemini-3-pro", "remainingFraction": 0.25, "resetTime": "2026-09-30T10:00:00Z"},
+                {"modelId": "gemini-3-flash"}
+            ]})),
+        )
+        .unwrap();
         let account = read_account(&db, "account");
         assert_eq!(
             account.limit_weekly_text.as_deref(),
@@ -2523,40 +2767,6 @@ mod tests {
         assert!(account.limit_weekly_reset_at.is_some());
         assert!(parse_quota_snapshot(&json!({"error": "bad response"})).is_err());
         assert!(parse_quota_snapshot(&json!({"buckets": [{"modelId": "unknown"}]})).is_err());
-    }
-
-    #[tokio::test]
-    async fn limits_command_rejects_wrong_provider_disabled_provider_and_virtual_account() {
-        use tauri::Manager;
-        let db = SqliteDbState::in_memory_for_test().unwrap();
-        db.with_conn(|conn| {
-            for (id, disabled) in [("official", false), ("other", false), ("disabled", true)] {
-                db_put(
-                    conn,
-                    DbTable::CliProvider(Cli::Antigravity),
-                    id,
-                    &json!({"category": "official", "is_disabled": disabled}),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        persist_imported_account(&db, "account", &account_content(false)).unwrap();
-        let app = tauri::test::mock_app();
-        app.manage(db);
-        for (provider, account, expected) in [
-            ("other", "account", "does not belong"),
-            ("disabled", "account", "Only enabled"),
-        ] {
-            let error = refresh_antigravity_official_account_limits(
-                app.state(),
-                provider.to_string(),
-                account.to_string(),
-            )
-            .await
-            .unwrap_err();
-            assert!(error.contains(expected), "{error}");
-        }
     }
 
     #[test]
@@ -2571,8 +2781,6 @@ mod tests {
 
     #[test]
     fn pkce_challenge_is_base64url_sha256_of_verifier() {
-        // Google rejects non-base64url `code_challenge` values, so the digest
-        // must never be reused verbatim (regression guard for the old bug).
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = build_pkce_challenge(verifier);
         assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
@@ -2591,7 +2799,6 @@ mod tests {
         );
         assert!(url.contains("code_challenge=challenge-value"));
         assert!(url.contains("code_challenge_method=S256"));
-        // The CLI's own scopes must be requested, not the profile-only set.
         assert!(url.contains("auth%2Faicode"));
         assert!(url.contains("auth%2Fcclog"));
         assert!(url.contains("auth%2Fexperimentsandconfigs"));
@@ -2609,29 +2816,27 @@ mod tests {
     async fn list_accounts_only_shows_virtual_local_row_for_unmanaged_os_login() {
         let _env = crate::coding::test_env::lock();
         let db = SqliteDbState::in_memory_for_test().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".gemini").join("antigravity-cli");
+        install_test_settings(&root, "{}");
+        set_test_cli_root(&root);
+        // Legacy persisted `__local__` row should not leak into the list.
         db.with_conn(|conn| {
             db_put(
                 conn,
-                DbTable::CliProvider(Cli::Antigravity),
-                "official",
-                &json!({"category": "official", "is_applied": true}),
-            )?;
-            // Legacy persisted `__local__` row should not leak into the list.
-            db_put(
-                conn,
-                DbTable::CliOfficialAccount(Cli::Antigravity),
+                account_table(ANTIGRAVITY_ACCOUNT_SCOPE),
                 LOCAL_OFFICIAL_ACCOUNT_ID,
-                &json!({"provider_id": "official", "kind": "local", "auth_snapshot": ""}),
+                &json!({"kind": "local", "auth_snapshot": ""}),
             )
         })
         .unwrap();
 
         let credentials = MemoryCredentials::default();
-        // 1. No OS login -> empty list (no permanent placeholder row).
-        let accounts = list_official_accounts_with_store(&db, "official", &credentials).unwrap();
+        let accounts =
+            list_official_accounts_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, &credentials)
+                .unwrap();
         assert!(accounts.is_empty());
 
-        // 2. Unmanaged OS login -> single virtual local row with email decoded from id_token.
         let local_login = json!({
             "auth_method": "consumer",
             "token": {
@@ -2643,23 +2848,26 @@ mod tests {
         })
         .to_string();
         credentials.replace(Some(&local_login)).unwrap();
-        let accounts = list_official_accounts_with_store(&db, "official", &credentials).unwrap();
+        let accounts =
+            list_official_accounts_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, &credentials)
+                .unwrap();
         assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].id, LOCAL_OFFICIAL_ACCOUNT_ID);
         assert!(accounts[0].is_virtual);
-        assert!(accounts[0].is_applied);
+        assert_eq!(accounts[0].id, LOCAL_OFFICIAL_ACCOUNT_ID);
         assert_eq!(accounts[0].email.as_deref(), Some("alice@example.com"));
         assert!(accounts[0].access_token_preview.is_some());
 
-        // 3. Once saved as a managed account, the virtual row disappears.
-        let mut managed = account_content(true);
+        let mut managed = stored_account(true);
         managed.email = Some("alice@example.com".to_string());
-        managed.auth_snapshot = local_login;
-        persist_imported_account(&db, "saved-1", &managed).unwrap();
-        let accounts = list_official_accounts_with_store(&db, "official", &credentials).unwrap();
+        managed.auth_snapshot = Some(local_login.clone());
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "saved-1", &managed).unwrap();
+        let accounts =
+            list_official_accounts_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, &credentials)
+                .unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, "saved-1");
         assert!(!accounts[0].is_virtual);
+        assert!(accounts[0].is_applied);
     }
 
     #[test]
@@ -2683,7 +2891,13 @@ mod tests {
     #[test]
     fn quota_summary_parses_5h_and_weekly_buckets_and_persists() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        persist_imported_account(&db, "account", &account_content(false)).unwrap();
+        persist_imported_account(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            "account",
+            &stored_account(false),
+        )
+        .unwrap();
         let snapshot = parse_quota_summary_response(
             &json!({
                 "groups": [{
@@ -2709,7 +2923,7 @@ mod tests {
         assert!(snapshot.limit_5h_reset_at.is_some());
         assert!(snapshot.limit_weekly_reset_at.is_some());
 
-        persist_quota_result(&db, "account", Ok(snapshot)).unwrap();
+        persist_quota_result(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "account", Ok(snapshot)).unwrap();
         let account = read_account(&db, "account");
         assert_eq!(account.project_id.as_deref(), Some("proj-123"));
         assert_eq!(account.plan_type.as_deref(), Some("PRO"));
@@ -2741,10 +2955,10 @@ mod tests {
     #[test]
     fn persist_quota_result_preserves_existing_project_and_plan_when_omitted() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        let mut content = account_content(false);
+        let mut content = stored_account(false);
         content.project_id = Some("existing-proj".to_string());
         content.plan_type = Some("PRO".to_string());
-        persist_imported_account(&db, "account", &content).unwrap();
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "account", &content).unwrap();
 
         let partial = AntigravityQuotaSnapshot {
             project_id: None,
@@ -2755,7 +2969,7 @@ mod tests {
             limit_weekly_text: None,
             limit_weekly_reset_at: None,
         };
-        persist_quota_result(&db, "account", Ok(partial)).unwrap();
+        persist_quota_result(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "account", Ok(partial)).unwrap();
         let account = read_account(&db, "account");
         assert_eq!(account.project_id.as_deref(), Some("existing-proj"));
         assert_eq!(account.plan_type.as_deref(), Some("PRO"));
@@ -2765,17 +2979,39 @@ mod tests {
     #[test]
     fn matching_persisted_account_deduplicates_by_email_case_insensitively() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        let mut content = account_content(true);
+        let mut content = stored_account(true);
         content.email = Some("Alice@Example.com".to_string());
-        persist_imported_account(&db, "existing-1", &content).unwrap();
-
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "existing-1", &content).unwrap();
+        let accounts = list_stored_accounts(&db, ANTIGRAVITY_ACCOUNT_SCOPE).unwrap();
         let matched = find_matching_persisted_account(
-            &db,
-            "official",
+            &accounts,
             Some("alice@example.com"),
             &json!({}),
         )
         .unwrap();
-        assert_eq!(matched.map(|a| a.id).as_deref(), Some("existing-1"));
+        assert_eq!(matched.0, "existing-1");
+    }
+
+    #[test]
+    fn settings_cleanup_preserves_unknown_fields_and_removes_model_provider() {
+        let _env = crate::coding::test_env::lock();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("antigravity-cli");
+        install_test_settings(
+            &root,
+            r#"{"unknown":1,"modelProvider":"gemini","security":{"auth":{"selectedType":"custom"},"other":2}}"#,
+        );
+        set_test_cli_root(&root);
+        ensure_official_settings_file().unwrap();
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(SETTINGS_FILE_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(parsed["unknown"], 1);
+        assert_eq!(parsed["security"]["other"], 2);
+        assert_eq!(
+            parsed.pointer("/security/auth/selectedType"),
+            Some(&json!("oauth-personal"))
+        );
+        assert!(parsed.get("modelProvider").is_none());
     }
 }

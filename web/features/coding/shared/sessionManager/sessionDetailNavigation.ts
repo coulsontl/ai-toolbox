@@ -20,9 +20,11 @@ const SESSION_TOOL_BASE_PATH: Record<SessionTool, string> = {
   grok: '/coding/grok',
   kimi: '/coding/kimi',
   geminicli: '/coding/geminicli',
-  antigravity: '/coding/antigravity',
-  // The App's detail page lives on the plugin route tree; this entry is only a
-  // type-safe fallback, not a static detail route.
+  // The native Antigravity tabs were removed; both the CLI (`antigravity`) and
+  // the App (`antigravity_app`) sessions live on the plugin route tree. These
+  // entries are type-safe fallbacks, not static detail routes — plugin pages
+  // pass their own `detailPathBuilder` to `/coding/agent-session/:agentId`.
+  antigravity: '/coding/agent',
   antigravity_app: '/coding/agent',
   zcode: '/coding/zcode',
   openclaw: '/coding/openclaw',

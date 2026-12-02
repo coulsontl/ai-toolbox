@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
 use crate::db::helpers::{
-    db_count, db_create, db_delete, db_get, db_list, db_patch_fields, db_put, db_transaction,
-    db_update_applied_status,
+    db_count, db_create, db_delete, db_delete_all, db_get, db_list, db_patch_fields, db_put,
+    db_transaction, db_update_applied_status,
 };
 use crate::db::schema::{
     Cli, CliConfigKind, DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind,
@@ -282,6 +282,11 @@ pub fn load_agent_enabled_map(db: &SqliteDbState) -> Result<BTreeMap<String, boo
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             continue;
         };
+        // Shared official-account-index records live in the same table but are
+        // not agents; `load_agent_enabled_map` must not surface them as tabs.
+        if id.starts_with("scope:") {
+            continue;
+        }
         let enabled = value.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         map.insert(id.to_string(), enabled);
     }
@@ -357,34 +362,78 @@ pub fn set_builtin_agent_installed(
     })
 }
 
-/// Sort position of the official-account card inside the agent's provider
-/// list. Missing records, missing fields and negative values all mean `0`.
-pub fn official_account_index(db: &SqliteDbState, agent_id: &str) -> Result<i64, String> {
-    let value = db.with_conn(|conn| db_get(conn, agent_state_table(), agent_id))?;
-    let index = value
-        .and_then(|record| {
-            record
-                .get("official_account_index")
-                .and_then(Value::as_i64)
-        })
-        .unwrap_or(0);
-    Ok(index.max(0))
+/// Shared-key record id for one provider scope's official-account position.
+fn official_account_index_record_id(provider_scope: &str) -> String {
+    format!("scope:{provider_scope}")
 }
 
-/// Persist only the official-account card position. Existing `enabled` /
-/// `installed` flags are preserved by patching the one field.
-pub fn set_agent_official_account_index(
+/// Old per-agent record ids that may still hold `official_account_index`
+/// before [`migrate_antigravity_shared_scopes`] has run (or on a database that
+/// never sees the migration). Returns the shared-scope legacy ids too.
+fn legacy_official_account_index_ids(provider_scope: &str) -> Vec<&str> {
+    let mut ids = Vec::new();
+    if let Some(stripped) = provider_scope.strip_prefix("agent:") {
+        ids.push(stripped);
+    }
+    if provider_scope == ANTIGRAVITY_SHARED_PROVIDER_SCOPE {
+        ids.push("antigravity_app");
+        ids.push("antigravity_cli");
+    }
+    ids
+}
+
+fn official_account_index_from_record(record: &Value) -> Option<i64> {
+    record
+        .get("official_account_index")
+        .and_then(Value::as_i64)
+        .map(|index| index.max(0))
+}
+
+/// Sort position of the official-account card inside the provider list.
+///
+/// Antigravity App and CLI share `provider_scope = agent:antigravity`, so the
+/// position is stored once under `scope:agent:antigravity`; reading either
+/// agent returns the same value. Missing records, missing fields and negative
+/// values all mean `0`. Legacy per-agent records (the old
+/// `antigravity_app`/`antigravity_cli` ids, or `agent:<id>` stripped) are read
+/// as a fallback so an upgrade does not momentarily reset the UI.
+pub fn official_account_index_for_scope(
     db: &SqliteDbState,
-    agent_id: &str,
+    provider_scope: &str,
+) -> Result<i64, String> {
+    let shared_id = official_account_index_record_id(provider_scope);
+    let shared = db.with_conn(|conn| db_get(conn, agent_state_table(), &shared_id))?;
+    if let Some(index) = shared.as_ref().and_then(official_account_index_from_record) {
+        return Ok(index);
+    }
+
+    for legacy_id in legacy_official_account_index_ids(provider_scope) {
+        let record = db.with_conn(|conn| db_get(conn, agent_state_table(), legacy_id))?;
+        if let Some(index) = record.as_ref().and_then(official_account_index_from_record) {
+            if index > 0 {
+                return Ok(index);
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Persist only the shared official-account card position. The record is keyed
+/// by `provider_scope`, so setting it from Antigravity App is immediately
+/// visible to Antigravity CLI.
+pub fn set_official_account_index_for_scope(
+    db: &SqliteDbState,
+    provider_scope: &str,
     index: i64,
 ) -> Result<(), String> {
     let index = index.max(0);
+    let record_id = official_account_index_record_id(provider_scope);
     db.with_conn(|conn| {
-        if db_get(conn, agent_state_table(), agent_id)?.is_some() {
+        if db_get(conn, agent_state_table(), &record_id)?.is_some() {
             db_patch_fields(
                 conn,
                 agent_state_table(),
-                agent_id,
+                &record_id,
                 &[("official_account_index", json!(index))],
             )
             .map(|_| ())
@@ -392,8 +441,11 @@ pub fn set_agent_official_account_index(
             db_put(
                 conn,
                 agent_state_table(),
-                agent_id,
-                &json!({ "agent_id": agent_id, "official_account_index": index }),
+                &record_id,
+                &json!({
+                    "provider_scope": provider_scope,
+                    "official_account_index": index,
+                }),
             )
         }
     })
@@ -815,6 +867,9 @@ pub const ANTIGRAVITY_SHARED_PROMPT_SCOPE: &str = "agent:antigravity";
 /// Takeover directory/manifest scope shared by the Antigravity App and CLI
 /// plugins.
 pub const ANTIGRAVITY_SHARED_TAKEOVER_SCOPE: &str = "antigravity";
+/// Official-account scope shared by the Antigravity App and CLI plugins
+/// (`official_account:antigravity` / kind `oauth_account`).
+pub const ANTIGRAVITY_SHARED_OFFICIAL_ACCOUNT_SCOPE: &str = "antigravity";
 
 const LEGACY_ANTIGRAVITY_AGENT_SCOPE: &str = "agent:antigravity_app";
 const LEGACY_ANTIGRAVITY_TAKEOVER_SCOPE: &str = "antigravity_app";
@@ -829,11 +884,12 @@ fn prompt_table_for_scope(scope: &str) -> ScopedTable {
 
 /// Upgrade the pre-shared-scope Antigravity data written by older builds.
 ///
-/// The App and CLI plugins now share one provider scope, one prompt scope and
-/// one takeover directory. This migration moves the old
-/// `agent:antigravity_app` rows to `agent:antigravity`, copies the native
-/// Antigravity prompt presets when the shared scope would otherwise be empty
-/// (never deleting the native rows), and moves
+/// The App and CLI plugins now share one provider scope, one prompt scope, one
+/// official-account scope and one takeover directory. This migration moves old
+/// `agent:antigravity_app` rows to `agent:antigravity`, merges and deletes the
+/// native prompt/provider/common-config rows, moves native official accounts
+/// into `official_account:antigravity` / kind `oauth_account`, installs the
+/// CLI plugin when old data was migrated, and moves
 /// `agent-cli/antigravity_app/` to `agent-cli/antigravity/` with its backups.
 ///
 /// Every step is idempotent: it checks whether legacy data still exists before
@@ -851,10 +907,131 @@ pub fn migrate_antigravity_shared_scopes(
     let _guard = MIGRATION_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let moved_accounts = migrate_antigravity_accounts(db)?;
     migrate_antigravity_providers(db)?;
-    migrate_antigravity_prompts(db)?;
+    let moved_prompts = migrate_antigravity_prompts(db)?;
+    cleanup_native_antigravity_tables(db)?;
+    migrate_antigravity_official_account_index(db)?;
     migrate_antigravity_takeover_dir(gateway_paths)?;
+    auto_install_antigravity_cli_if_needed(db, moved_accounts, moved_prompts)?;
     Ok(())
+}
+
+/// Dynamic `cli_config` table for the shared Antigravity official accounts.
+/// The old native rows lived in `cli_official_account`; this is the single
+/// storage location the plugin driver reads.
+fn antigravity_account_table() -> ScopedTable {
+    ScopedTable::new(
+        DbTable::CliConfig(Cli::Claude, CliConfigKind::Settings).name(),
+        TableScope::dynamic_cli_kind(
+            format!("official_account:{ANTIGRAVITY_SHARED_OFFICIAL_ACCOUNT_SCOPE}"),
+            "oauth_account",
+        ),
+    )
+}
+
+const LOCAL_OFFICIAL_ACCOUNT_ID: &str = "__local__";
+
+/// Move native `cli_official_account` rows into the shared plugin scope.
+///
+/// * `__local__` is written only when the target does not already have it.
+/// * Managed accounts dedupe by `id` or case-insensitive `email`; a target
+///   match wins.
+/// * If any target row is already applied, migrated rows are forced to
+///   `is_applied = false` so two accounts cannot claim the live credential.
+/// * `provider_id` belonged to the deleted native provider row and is dropped.
+/// * Every old row is deleted in the same transaction, including skipped
+///   duplicates, so a rerun is a no-op.
+fn migrate_antigravity_accounts(db: &SqliteDbState) -> Result<usize, String> {
+    let legacy_table = DbTable::CliOfficialAccount(Cli::Antigravity);
+    let legacy_rows = db.with_conn(|conn| db_list(conn, legacy_table.clone(), None))?;
+    if legacy_rows.is_empty() {
+        return Ok(0);
+    }
+    let target_table = antigravity_account_table();
+
+    db.with_conn_mut(|conn| {
+        db_transaction(conn, |transaction| {
+            let target_rows = db_list(transaction, target_table.clone(), None)?;
+            let mut target_has_applied = target_rows.iter().any(|row| {
+                row.get("is_applied").and_then(Value::as_bool) == Some(true)
+            });
+            let target_local_exists = target_rows.iter().any(|row| {
+                row.get("id").and_then(Value::as_str) == Some(LOCAL_OFFICIAL_ACCOUNT_ID)
+            });
+            let mut target_ids: Vec<String> = target_rows
+                .iter()
+                .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let mut target_emails: Vec<String> = target_rows
+                .iter()
+                .filter(|row| {
+                    row.get("id").and_then(Value::as_str) != Some(LOCAL_OFFICIAL_ACCOUNT_ID)
+                })
+                .filter_map(|row| row.get("email").and_then(Value::as_str))
+                .map(|email| email.trim().to_ascii_lowercase())
+                .filter(|email| !email.is_empty())
+                .collect();
+            let mut moved_managed = 0usize;
+
+            for value in &legacy_rows {
+                let id = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Native Antigravity account record is missing its id".to_string())?
+                    .to_string();
+
+                if id == LOCAL_OFFICIAL_ACCOUNT_ID {
+                    if !target_local_exists {
+                        let mut record = value.clone();
+                        if let Some(object) = record.as_object_mut() {
+                            object.remove("provider_id");
+                        }
+                        db_put(transaction, target_table.clone(), &id, &record)?;
+                    }
+                    continue;
+                }
+
+                let email = value
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(|email| email.trim().to_ascii_lowercase())
+                    .filter(|email| !email.is_empty());
+                if target_ids.iter().any(|existing| existing == &id)
+                    || email.as_ref().is_some_and(|email| target_emails.iter().any(|existing| existing == email))
+                {
+                    continue;
+                }
+
+                let mut record = value.clone();
+                if let Some(object) = record.as_object_mut() {
+                    object.remove("provider_id");
+                }
+                if target_has_applied {
+                    record["is_applied"] = json!(false);
+                }
+                let was_applied = record.get("is_applied").and_then(Value::as_bool) == Some(true);
+                db_put(transaction, target_table.clone(), &id, &record)?;
+                moved_managed += 1;
+                target_ids.push(id);
+                if let Some(email) = email {
+                    target_emails.push(email);
+                }
+                if was_applied {
+                    // A later migrated row must not become a second applied
+                    // account.
+                    target_has_applied = true;
+                }
+            }
+
+            for value in &legacy_rows {
+                if let Some(id) = value.get("id").and_then(Value::as_str) {
+                    db_delete(transaction, legacy_table.clone(), id)?;
+                }
+            }
+            Ok(moved_managed)
+        })
+    })
 }
 
 fn migrate_antigravity_providers(db: &SqliteDbState) -> Result<(), String> {
@@ -886,7 +1063,7 @@ fn migrate_antigravity_providers(db: &SqliteDbState) -> Result<(), String> {
     })
 }
 
-fn migrate_antigravity_prompts(db: &SqliteDbState) -> Result<(), String> {
+fn migrate_antigravity_prompts(db: &SqliteDbState) -> Result<usize, String> {
     let target_table = prompt_table_for_scope(ANTIGRAVITY_SHARED_PROMPT_SCOPE);
     let legacy_table = prompt_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
     let native_table = prompt_table_for_scope(NATIVE_ANTIGRAVITY_PROMPT_SCOPE);
@@ -895,7 +1072,7 @@ fn migrate_antigravity_prompts(db: &SqliteDbState) -> Result<(), String> {
     let legacy_rows = db.with_conn(|conn| db_list(conn, legacy_table.clone(), None))?;
     let native_rows = db.with_conn(|conn| db_list(conn, native_table.clone(), None))?;
     if legacy_rows.is_empty() && native_rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     db.with_conn_mut(|conn| {
@@ -914,25 +1091,162 @@ fn migrate_antigravity_prompts(db: &SqliteDbState) -> Result<(), String> {
                 }
                 db_delete(transaction, legacy_table.clone(), &id)?;
             }
-            // The native Antigravity presets are only seeded once, when the
-            // shared scope is still empty after the legacy merge. They are
-            // copied, never moved, so the native page keeps working.
-            if !native_rows.is_empty()
-                && db_count(transaction, target_table.clone())? == 0
-            {
-                for value in &native_rows {
-                    let id = value
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            "Native Antigravity prompt record is missing its id".to_string()
-                        })?
-                        .to_string();
-                    db_put(transaction, target_table.clone(), &id, value)?;
+
+            // Merge the native global presets one by one. Skip identical rows
+            // (same id or same name+content) instead of replacing the shared
+            // scope, so a user-edited shared preset wins.
+            let mut target_rows = db_list(transaction, target_table.clone(), None)?;
+            let mut target_has_applied = target_rows.iter().any(|row| {
+                row.get("is_applied").and_then(Value::as_bool) == Some(true)
+            });
+            let mut moved_native = 0usize;
+
+            for value in &native_rows {
+                let id = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "Native Antigravity prompt record is missing its id".to_string()
+                    })?
+                    .to_string();
+                if target_rows
+                    .iter()
+                    .any(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                {
+                    continue;
+                }
+                let name = value.get("name").and_then(Value::as_str).unwrap_or("");
+                let content = value
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if target_rows.iter().any(|row| {
+                    row.get("name").and_then(Value::as_str).unwrap_or("") == name
+                        && row.get("content").and_then(Value::as_str).unwrap_or("") == content
+                }) {
+                    continue;
+                }
+
+                let mut record = value.clone();
+                if target_has_applied {
+                    record["is_applied"] = json!(false);
+                }
+                let was_applied =
+                    record.get("is_applied").and_then(Value::as_bool) == Some(true);
+                db_put(transaction, target_table.clone(), &id, &record)?;
+                target_rows.push(record);
+                moved_native += 1;
+                if was_applied {
+                    target_has_applied = true;
                 }
             }
-            Ok(())
+
+            // The native prompt page is gone; delete every old row in the
+            // same transaction, including skipped duplicates.
+            for value in &native_rows {
+                if let Some(id) = value.get("id").and_then(Value::as_str) {
+                    db_delete(transaction, native_table.clone(), id)?;
+                }
+            }
+            Ok(moved_native)
         })
+    })
+}
+
+/// Delete the native provider/common-config rows that no longer have an owner.
+fn cleanup_native_antigravity_tables(db: &SqliteDbState) -> Result<(), String> {
+    db.with_conn(|conn| {
+        db_delete_all(conn, DbTable::CliProvider(Cli::Antigravity))?;
+        db_delete_all(
+            conn,
+            DbTable::CliConfig(Cli::Antigravity, CliConfigKind::Common),
+        )?;
+        Ok(())
+    })
+}
+
+/// Move the old per-agent `official_account_index` into the shared
+/// `scope:agent:antigravity` record and clear the legacy fields.
+fn migrate_antigravity_official_account_index(db: &SqliteDbState) -> Result<(), String> {
+    let shared_id = official_account_index_record_id(ANTIGRAVITY_SHARED_PROVIDER_SCOPE);
+    db.with_conn(|conn| {
+        let shared = db_get(conn, agent_state_table(), &shared_id)?;
+        let shared_is_set = shared
+            .as_ref()
+            .and_then(official_account_index_from_record)
+            .is_some();
+        if !shared_is_set {
+            let mut migrated_index = None;
+            for legacy_id in ["antigravity_app", "antigravity_cli"] {
+                let record = db_get(conn, agent_state_table(), legacy_id)?;
+                if let Some(index) = record
+                    .as_ref()
+                    .and_then(official_account_index_from_record)
+                    .filter(|index| *index > 0)
+                {
+                    migrated_index = Some(index);
+                    break;
+                }
+            }
+            if let Some(index) = migrated_index {
+                db_put(
+                    conn,
+                    agent_state_table(),
+                    &shared_id,
+                    &json!({
+                        "provider_scope": ANTIGRAVITY_SHARED_PROVIDER_SCOPE,
+                        "official_account_index": index,
+                    }),
+                )?;
+            }
+        }
+
+        for legacy_id in ["antigravity_app", "antigravity_cli"] {
+            let Some(record) = db_get(conn, agent_state_table(), legacy_id)? else {
+                continue;
+            };
+            if record
+                .get("official_account_index")
+                .is_some_and(|value| !value.is_null())
+            {
+                db_patch_fields(
+                    conn,
+                    agent_state_table(),
+                    legacy_id,
+                    &[("official_account_index", Value::Null)],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// First launch after the upgrade installs the built-in CLI plugin so existing
+/// native prompts/accounts remain reachable. An existing `antigravity_cli`
+/// record means the user already decided (including an explicit uninstall), so
+/// it is never overwritten.
+fn auto_install_antigravity_cli_if_needed(
+    db: &SqliteDbState,
+    moved_accounts: usize,
+    moved_prompts: usize,
+) -> Result<(), String> {
+    if moved_accounts == 0 && moved_prompts == 0 {
+        return Ok(());
+    }
+    db.with_conn(|conn| {
+        if db_get(conn, agent_state_table(), "antigravity_cli")?.is_some() {
+            return Ok(());
+        }
+        db_put(
+            conn,
+            agent_state_table(),
+            "antigravity_cli",
+            &json!({
+                "agent_id": "antigravity_cli",
+                "installed": true,
+                "enabled": true,
+            }),
+        )
     })
 }
 
@@ -1247,27 +1561,56 @@ mod tests {
     #[test]
     fn official_account_index_defaults_to_zero() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        assert_eq!(official_account_index(&db, "antigravity_app").unwrap(), 0);
+        assert_eq!(
+            official_account_index_for_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE).unwrap(),
+            0
+        );
     }
 
     #[test]
-    fn setting_the_official_account_index_preserves_enabled_and_installed() {
+    fn official_account_index_is_stored_once_per_provider_scope() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        set_builtin_agent_installed(&db, "antigravity_app", true).unwrap();
-        set_agent_enabled(&db, "antigravity_app", true).unwrap();
+        set_official_account_index_for_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE, 3).unwrap();
 
-        set_agent_official_account_index(&db, "antigravity_app", 3).unwrap();
-
-        assert_eq!(official_account_index(&db, "antigravity_app").unwrap(), 3);
-        assert!(is_builtin_agent_installed(&db, "antigravity_app").unwrap());
-        assert!(is_agent_enabled(&db, "antigravity_app").unwrap());
+        // Both agents resolve the same provider scope, so the write is
+        // immediately shared and there is exactly one storage row.
+        assert_eq!(
+            official_account_index_for_scope(&db, &ANTIGRAVITY_SHARED_PROVIDER_SCOPE).unwrap(),
+            3
+        );
+        let rows = db
+            .with_conn(|conn| db_list(conn, agent_state_table(), None))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "scope:agent:antigravity");
+        // The shared record must not be reported as an agent.
+        assert!(load_agent_enabled_map(&db).unwrap().is_empty());
     }
 
     #[test]
     fn negative_official_account_index_is_clamped_to_zero() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        set_agent_official_account_index(&db, "antigravity_app", -2).unwrap();
-        assert_eq!(official_account_index(&db, "antigravity_app").unwrap(), 0);
+        set_official_account_index_for_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE, -2).unwrap();
+        assert_eq!(
+            official_account_index_for_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_agent_official_account_index_is_read_until_migrated() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        put_row(
+            &db,
+            agent_state_table(),
+            "antigravity_app",
+            json!({ "agent_id": "antigravity_app", "official_account_index": 4 }),
+        );
+
+        assert_eq!(
+            official_account_index_for_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE).unwrap(),
+            4
+        );
     }
 
     #[test]
@@ -1305,12 +1648,14 @@ mod tests {
             == 1);
     }
 
-    fn put_row(db: &SqliteDbState, table: ScopedTable, id: &str, value: Value) {
+    fn put_row(db: &SqliteDbState, table: impl Into<ScopedTable>, id: &str, value: Value) {
+        let table = table.into();
         db.with_conn(|conn| db_put(conn, table.clone(), id, &value))
             .unwrap();
     }
 
-    fn list_ids(db: &SqliteDbState, table: ScopedTable) -> Vec<String> {
+    fn list_ids(db: &SqliteDbState, table: impl Into<ScopedTable>) -> Vec<String> {
+        let table = table.into();
         db.with_conn(|conn| db_list(conn, table, None))
             .unwrap()
             .into_iter()
@@ -1416,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_migration_prefers_plugin_prompts_and_copies_native_ones() {
+    fn antigravity_migration_merges_native_prompts_and_deletes_the_old_rows() {
         let temp = tempfile::tempdir().unwrap();
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let legacy_table = prompt_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
@@ -1440,43 +1785,291 @@ mod tests {
             json!({
                 "name": "Native preset",
                 "content": "# Native",
-                "is_applied": false,
-                "sort_index": 1
+                "is_applied": true,
+                "sort_index": 1,
+                "target_file": "GEMINI.md",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z"
             }),
         );
 
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
         migrate_antigravity_shared_scopes(&db, &paths).unwrap();
 
-        // The old plugin preset wins; the native preset is not copied on top of
-        // it, and it stays readable on the native page.
-        assert_eq!(list_ids(&db, target_table.clone()), vec!["plugin-prompt"]);
+        // Both presets move; the native one loses `is_applied` because the
+        // target already had an applied row. All other fields are preserved.
+        let mut target_ids = list_ids(&db, target_table.clone());
+        target_ids.sort();
+        assert_eq!(target_ids, vec!["native-prompt", "plugin-prompt"]);
+        let native = db
+            .with_conn(|conn| db_get(conn, target_table.clone(), "native-prompt"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(native["is_applied"], false);
+        assert_eq!(native["target_file"], "GEMINI.md");
+        assert_eq!(native["sort_index"], 1);
+        assert_eq!(native["created_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(native["updated_at"], "2026-01-02T00:00:00Z");
         assert!(list_ids(&db, legacy_table).is_empty());
-        assert_eq!(list_ids(&db, native_table.clone()), vec!["native-prompt"]);
+        assert!(list_ids(&db, native_table.clone()).is_empty());
 
-        // A fresh install with only native presets gets a copy in the shared
-        // scope, and the native rows are never deleted.
+        // A second run is a no-op.
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        assert_eq!(list_ids(&db, target_table.clone()).len(), 2);
+        assert!(list_ids(&db, native_table.clone()).is_empty());
+
+        // Identical name+content is skipped, but the native row is still
+        // deleted.
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        let legacy_table = prompt_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
+        put_row(
+            &db,
+            target_table.clone(),
+            "shared-copy",
+            json!({ "name": "Same", "content": "# Same", "is_applied": true }),
+        );
+        put_row(
+            &db,
+            native_table.clone(),
+            "native-copy",
+            json!({ "name": "Same", "content": "# Same", "is_applied": false }),
+        );
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        assert_eq!(list_ids(&db, target_table.clone()), vec!["shared-copy"]);
+        assert!(list_ids(&db, native_table).is_empty());
+    }
+
+    #[test]
+    fn antigravity_migration_moves_accounts_dedupes_and_cleans_native_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let native_accounts = DbTable::CliOfficialAccount(Cli::Antigravity);
+        let target_accounts = antigravity_account_table();
+        let native_providers = DbTable::CliProvider(Cli::Antigravity);
+        let native_common = DbTable::CliConfig(Cli::Antigravity, CliConfigKind::Common);
+
+        put_row(
+            &db,
+            native_accounts.clone(),
+            "__local__",
+            json!({ "kind": "local", "auth_snapshot": "local-blob", "provider_id": "p0" }),
+        );
+        put_row(
+            &db,
+            native_accounts.clone(),
+            "native-a",
+            json!({
+                "name": "Alice", "email": "Alice@Example.com", "kind": "oauth",
+                "auth_snapshot": "blob-a", "provider_id": "p0", "sort_index": 1,
+                "is_applied": true, "custom": { "keep": true }
+            }),
+        );
+        put_row(
+            &db,
+            native_accounts.clone(),
+            "native-dup",
+            json!({
+                "name": "Alice duplicate", "email": "alice@example.com", "kind": "oauth",
+                "auth_snapshot": "blob-dup", "provider_id": "p0"
+            }),
+        );
+        put_row(
+            &db,
+            native_accounts.clone(),
+            "native-b",
+            json!({
+                "name": "Bob", "email": "bob@example.com", "kind": "oauth",
+                "auth_snapshot": "blob-b", "provider_id": "p0", "is_applied": true
+            }),
+        );
+        put_row(
+            &db,
+            native_providers.clone(),
+            "provider-1",
+            json!({ "name": "Native provider" }),
+        );
+        put_row(
+            &db,
+            native_common.clone(),
+            "common",
+            json!({ "root_dir": "/native" }),
+        );
+
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+
+        // Local is moved once; `provider_id` is dropped, everything else kept.
+        let local = db
+            .with_conn(|conn| db_get(conn, target_accounts.clone(), "__local__"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(local["auth_snapshot"], "local-blob");
+        assert!(local.get("provider_id").is_none());
+
+        // Alice wins, duplicate e-mail is skipped, Bob is forced inactive
+        // because Alice is already applied in the target scope.
+        let alice = db
+            .with_conn(|conn| db_get(conn, target_accounts.clone(), "native-a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(alice["is_applied"], true);
+        assert_eq!(alice["custom"]["keep"], true);
+        assert!(alice.get("provider_id").is_none());
+        let bob = db
+            .with_conn(|conn| db_get(conn, target_accounts.clone(), "native-b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bob["is_applied"], false);
+        assert!(db
+            .with_conn(|conn| db_get(conn, target_accounts.clone(), "native-dup"))
+            .unwrap()
+            .is_none());
+
+        // Old rows and native provider/common tables are gone.
+        assert!(list_ids(&db, native_accounts.clone()).is_empty());
+        assert!(list_ids(&db, native_providers.clone()).is_empty());
+        assert!(list_ids(&db, native_common.clone()).is_empty());
+
+        // Native account migration auto-installs the CLI plugin once.
+        let cli_record = db
+            .with_conn(|conn| db_get(conn, agent_state_table(), "antigravity_cli"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cli_record["installed"], true);
+        assert_eq!(cli_record["enabled"], true);
+
+        // Second run has no side effects, including no timestamp churn on the
+        // migrated rows.
+        let local_updated_at = local["updated_at"].clone();
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        let local_after = db
+            .with_conn(|conn| db_get(conn, target_accounts.clone(), "__local__"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(local_after["updated_at"], local_updated_at);
+        assert_eq!(list_ids(&db, target_accounts).len(), 3);
+        assert!(list_ids(&db, native_accounts).is_empty());
+    }
+
+    #[test]
+    fn antigravity_migration_installs_the_cli_for_native_prompts() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        put_row(
+            &db,
+            prompt_table_for_scope(NATIVE_ANTIGRAVITY_PROMPT_SCOPE),
+            "native-prompt",
+            json!({ "name": "Native", "content": "# Native", "is_applied": true }),
+        );
+
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+
+        let cli = db
+            .with_conn(|conn| db_get(conn, agent_state_table(), "antigravity_cli"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cli["installed"], true);
+        assert_eq!(cli["enabled"], true);
+        assert!(is_builtin_agent_installed(&db, "antigravity_cli").unwrap());
+    }
+
+    #[test]
+    fn antigravity_migration_respects_an_explicit_cli_uninstall() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        put_row(
+            &db,
+            DbTable::CliOfficialAccount(Cli::Antigravity),
+            "native-a",
+            json!({ "name": "Alice", "kind": "oauth", "is_applied": false }),
+        );
+        put_row(
+            &db,
+            agent_state_table(),
+            "antigravity_cli",
+            json!({ "agent_id": "antigravity_cli", "installed": false, "enabled": false }),
+        );
+
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+
+        let record = db
+            .with_conn(|conn| db_get(conn, agent_state_table(), "antigravity_cli"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record["installed"], false);
+        assert_eq!(record["enabled"], false);
+    }
+
+    #[test]
+    fn antigravity_migration_moves_prompt_only_install_and_shared_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let native_table = prompt_table_for_scope(NATIVE_ANTIGRAVITY_PROMPT_SCOPE);
         put_row(
             &db,
             native_table.clone(),
             "native-prompt",
+            json!({ "name": "Native", "content": "# Native", "is_applied": true }),
+        );
+        put_row(
+            &db,
+            agent_state_table(),
+            "antigravity_app",
             json!({
-                "name": "Native preset",
-                "content": "# Native",
-                "is_applied": true,
-                "sort_index": 0
+                "agent_id": "antigravity_app",
+                "installed": true,
+                "enabled": true,
+                "official_account_index": 2
             }),
         );
-        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
-        assert_eq!(list_ids(&db, target_table.clone()), vec!["native-prompt"]);
-        assert_eq!(list_ids(&db, native_table), vec!["native-prompt"]);
-        assert!(list_ids(&db, legacy_table).is_empty());
+        put_row(
+            &db,
+            agent_state_table(),
+            "antigravity_cli",
+            json!({
+                "agent_id": "antigravity_cli",
+                "installed": false,
+                "enabled": false,
+                "official_account_index": 1
+            }),
+        );
 
-        // Re-running is a no-op: still one copied row.
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
         migrate_antigravity_shared_scopes(&db, &paths).unwrap();
-        assert_eq!(list_ids(&db, target_table), vec!["native-prompt"]);
+
+        // A native prompt moved, but the CLI record already exists (an
+        // explicit uninstall), so it is not reinstalled.
+        let cli = db
+            .with_conn(|conn| db_get(conn, agent_state_table(), "antigravity_cli"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cli["installed"], false);
+
+        // The first non-zero legacy index is moved to the shared key and both
+        // old fields are cleared.
+        assert_eq!(
+            official_account_index_for_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE).unwrap(),
+            2
+        );
+        for legacy_id in ["antigravity_app", "antigravity_cli"] {
+            let record = db
+                .with_conn(|conn| db_get(conn, agent_state_table(), legacy_id))
+                .unwrap()
+                .unwrap();
+            assert!(record["official_account_index"].is_null());
+        }
+
+        let before = db
+            .with_conn(|conn| db_get(conn, agent_state_table(), "scope:agent:antigravity"))
+            .unwrap()
+            .unwrap();
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        let after = db
+            .with_conn(|conn| db_get(conn, agent_state_table(), "scope:agent:antigravity"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(before["updated_at"], after["updated_at"]);
     }
 
     #[test]

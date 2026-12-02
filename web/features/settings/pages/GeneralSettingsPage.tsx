@@ -960,7 +960,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     </div>
   );
 
-  const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'antigravity', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
+  const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
   // Order here drives the chip order in the "right side" row; keep it in the same
   // order as the header toolbar. The browser entry is opt-in and absent from the
   // backend default `visible_tabs`, so a fresh install shows no browser tab.
@@ -1202,6 +1202,10 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           </div>
         </div>
       </div>
+      <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 12 }}>
+        <InfoCircleOutlined style={{ marginRight: 6 }} />
+        {t('settings.tabVisibility.antigravityMovedToPlugins')}
+      </Text>
     </Card>
   );
 

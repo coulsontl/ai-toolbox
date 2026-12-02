@@ -396,18 +396,6 @@ async fn get_config(context: &ServerContext, cli: &str, scope: &str) -> ApiResul
                 None => (json!({}), None, String::new()),
             }
         }
-        "antigravity" => {
-            let common = crate::coding::antigravity::commands::get_antigravity_common_config(
-                db_state(context),
-            )
-            .await
-            .map_err(internal)?;
-            (
-                parse_config_text(&common.config, format),
-                common.root_dir,
-                common.updated_at,
-            )
-        }
         "zcode" if scope == "cli" => {
             // `cli/config.json` is a separate product-owned file (MCP servers
             // and CLI settings) from the provider registry common config.
@@ -660,23 +648,6 @@ async fn extract_config_inner(
             .await
             .map_err(internal)?;
         }
-        "antigravity" => {
-            let extracted = crate::coding::antigravity::commands::
-                extract_antigravity_common_config_from_current_file(db_state(context))
-                .await
-                .map_err(internal)?;
-            crate::coding::antigravity::commands::save_antigravity_common_config(
-                app(context),
-                db_state(context),
-                crate::coding::antigravity::types::AntigravityCommonConfigInput {
-                    config: extracted.config,
-                    root_dir: extracted.root_dir,
-                    clear_root_dir: false,
-                },
-            )
-            .await
-            .map_err(internal)?;
-        }
         other => {
             return Err(ApiError::new(
                 405,
@@ -906,25 +877,6 @@ async fn put_config_inner(
                 db_state(context),
                 app(context),
                 crate::coding::gemini_cli::types::GeminiCliCommonConfigInput {
-                    config,
-                    root_dir,
-                    clear_root_dir,
-                },
-            )
-            .await
-            .map_err(internal)?;
-        }
-        "antigravity" => {
-            let existing = crate::coding::antigravity::commands::get_antigravity_common_config(
-                db_state(context),
-            )
-            .await
-            .map_err(internal)?;
-            let config = apply_config_patch(&existing.config, &incoming, format, &mode)?;
-            crate::coding::antigravity::commands::save_antigravity_common_config(
-                app(context),
-                db_state(context),
-                crate::coding::antigravity::types::AntigravityCommonConfigInput {
                     config,
                     root_dir,
                     clear_root_dir,
@@ -1337,9 +1289,6 @@ async fn list_prompts(context: &ServerContext, cli: &str) -> ApiResult<Value> {
         "grok" => list!(crate::coding::grok::commands::list_grok_prompt_configs),
         "kimi" => list!(crate::coding::kimi::commands::list_kimi_prompt_configs),
         "geminicli" => list!(crate::coding::gemini_cli::commands::list_gemini_cli_prompt_configs),
-        "antigravity" => {
-            list!(crate::coding::antigravity::commands::list_antigravity_prompt_configs)
-        }
         "opencode" => list!(crate::coding::open_code::commands::list_opencode_prompt_configs),
         "pi" => list!(crate::coding::pi::commands::list_pi_prompt_configs),
         "oh_my_pi" => list!(crate::coding::oh_my_pi::commands::list_omp_prompt_configs),
@@ -1389,10 +1338,6 @@ async fn create_prompt(context: &ServerContext, cli: &str, body: Value) -> ApiRe
         "geminicli" => create!(
             crate::coding::gemini_cli::commands::create_gemini_cli_prompt_config,
             crate::coding::gemini_cli::types::GeminiCliPromptConfigInput
-        ),
-        "antigravity" => create!(
-            crate::coding::antigravity::commands::create_antigravity_prompt_config,
-            crate::coding::antigravity::types::AntigravityPromptConfigInput
         ),
         "opencode" => create!(
             crate::coding::open_code::commands::create_opencode_prompt_config,
@@ -1510,10 +1455,6 @@ async fn update_prompt(
             crate::coding::gemini_cli::commands::update_gemini_cli_prompt_config,
             crate::coding::gemini_cli::types::GeminiCliPromptConfigInput
         ),
-        "antigravity" => update!(
-            crate::coding::antigravity::commands::update_antigravity_prompt_config,
-            crate::coding::antigravity::types::AntigravityPromptConfigInput
-        ),
         "opencode" => update!(
             crate::coding::open_code::commands::update_opencode_prompt_config,
             crate::coding::open_code::types::OpenCodePromptConfigInput
@@ -1571,16 +1512,6 @@ async fn delete_prompt(context: &ServerContext, cli: &str, id: &str) -> ApiResul
         "geminicli" => {
             delete!(crate::coding::gemini_cli::commands::delete_gemini_cli_prompt_config)
         }
-        "antigravity" => {
-            crate::coding::antigravity::commands::delete_antigravity_prompt_config(
-                app(context),
-                db_state(context),
-                id.to_string(),
-            )
-            .await
-            .map_err(internal)?;
-            Ok(json!({ "deleted": id }))
-        }
         "opencode" => delete!(crate::coding::open_code::commands::delete_opencode_prompt_config),
         "pi" => delete!(crate::coding::pi::commands::delete_pi_prompt_config),
         "oh_my_pi" => delete!(crate::coding::oh_my_pi::commands::delete_omp_prompt_config),
@@ -1612,16 +1543,6 @@ async fn apply_prompt(context: &ServerContext, cli: &str, id: &str) -> ApiResult
         "grok" => apply!(crate::coding::grok::commands::apply_grok_prompt_config),
         "kimi" => apply!(crate::coding::kimi::commands::apply_kimi_prompt_config),
         "geminicli" => apply!(crate::coding::gemini_cli::commands::apply_gemini_cli_prompt_config),
-        "antigravity" => {
-            crate::coding::antigravity::commands::apply_antigravity_prompt_config(
-                app(context),
-                db_state(context),
-                id.to_string(),
-            )
-            .await
-            .map_err(internal)?;
-            Ok(json!({ "applied": id }))
-        }
         "opencode" => apply!(crate::coding::open_code::commands::apply_opencode_prompt_config),
         "pi" => apply!(crate::coding::pi::commands::apply_pi_prompt_config),
         "oh_my_pi" => apply!(crate::coding::oh_my_pi::commands::apply_omp_prompt_config),
@@ -1681,16 +1602,6 @@ async fn disable_prompt(context: &ServerContext, cli: &str, body: Value) -> ApiR
         "kimi" => disable!(crate::coding::kimi::commands::disable_kimi_prompt_config),
         "geminicli" => {
             disable!(crate::coding::gemini_cli::commands::disable_gemini_cli_prompt_config)
-        }
-        "antigravity" => {
-            crate::coding::antigravity::commands::disable_antigravity_prompt_config(
-                app(context),
-                db_state(context),
-                id.clone(),
-            )
-            .await
-            .map_err(internal)?;
-            Ok(json!({ "disabled": id }))
         }
         "opencode" => disable!(crate::coding::open_code::commands::disable_opencode_prompt_config),
         "pi" => disable!(crate::coding::pi::commands::disable_pi_prompt_config),
@@ -1827,28 +1738,6 @@ async fn paths_for_cli(context: &ServerContext, cli: &str) -> ApiResult<Value> {
                     .ok(),
                 string_path(
                     runtime_location::get_gemini_cli_prompt_path_async(&db_state(context)).await,
-                ),
-                source,
-            )
-        }
-        "antigravity" => {
-            let info = serde_json::to_value(
-                crate::coding::antigravity::commands::get_antigravity_root_path_info(db_state(
-                    context,
-                ))
-                .await
-                .map_err(internal)?,
-            )?;
-            let (root, source) = root_info(&info);
-            (
-                root,
-                crate::coding::antigravity::commands::get_antigravity_config_path(db_state(
-                    context,
-                ))
-                .await
-                .ok(),
-                string_path(
-                    runtime_location::get_antigravity_prompt_path_async(&db_state(context)).await,
                 ),
                 source,
             )

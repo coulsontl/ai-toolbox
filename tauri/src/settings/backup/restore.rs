@@ -16,7 +16,8 @@ use zip::ZipArchive;
 use super::credentials::{self, backup_error};
 use super::encryption::{self, CryptoError};
 use super::utils::{
-    clear_restored_cli_custom_roots, get_antigravity_restore_dir, get_zcode_restore_dir,
+    clear_restored_cli_custom_roots, get_antigravity_global_rules_dir, get_antigravity_restore_dir,
+    get_zcode_restore_dir,
     get_claude_desktop_settings_paths, get_claude_mcp_restore_path, get_claude_restore_dir,
     get_codex_restore_dir, get_db_path, get_dsh_restore_dir, get_gemini_cli_restore_dir,
     get_grok_restore_dir, get_hermes_restore_dir, get_image_assets_dir, get_kimi_restore_dir,
@@ -946,10 +947,8 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                 // The global rules file lives under `~/.gemini/config/GEMINI.md` on
                 // every platform, while `.env` / `settings.json` / `tmp` belong to the
                 // runtime root. Restore each into its real location.
-                let base_dir = if relative_path
-                    == crate::coding::antigravity::DEFAULT_ANTIGRAVITY_PROMPT_FILE
-                {
-                    crate::coding::antigravity::get_antigravity_global_rules_dir()?
+                let base_dir = if relative_path == "GEMINI.md" {
+                    get_antigravity_global_rules_dir()?
                 } else {
                     antigravity_restore_dir.clone()
                 };

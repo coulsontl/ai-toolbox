@@ -18,8 +18,8 @@ export const agent = {
   },
   icon: "antigravity",
   description: {
-    zh: "通过 AI Toolbox 网关使用 Google Antigravity CLI（agy），与 Antigravity 桌面版互通供应商、官方账号与全局提示词。",
-    en: "Google Antigravity CLI (agy) through the AI Toolbox gateway, sharing providers, official accounts and global prompts with Antigravity desktop app.",
+    zh: "Antigravity CLI 与 Antigravity 共享供应商、官方账号与全局提示词（与官方配置共享逻辑保持一致），任意一端修改或调整排序均会同步生效。",
+    en: "Antigravity CLI and Antigravity share providers, official accounts, and global prompts (matching the official shared configuration), so edits and sorting changes on either side take effect on both.",
   },
   version: "1.0.0",
   storage: {
@@ -32,7 +32,11 @@ export const agent = {
     officialAccountScope: "antigravity",
   },
   providers: {
-    mode: "gateway_only",
+    // A provider can either reach the upstream through the local gateway
+    // (`projectGateway`) or be written straight into `gateway.*`
+    // (`projectDirect`). The host picks per provider: plugin-backed providers
+    // and protocol conversions always go through the gateway.
+    mode: "single_active",
   },
   capabilities: {
     docsUrl: "https://antigravity.google/docs/overview/",
@@ -172,6 +176,57 @@ export function projectGateway({ gateway, model }) {
 }
 
 export const connect = projectGateway;
+
+// `gateway.url` is the root the CLI appends `/v1/...` to. Normalize an
+// OpenAI-compatible provider base:
+// `https://api.example.com/v1/chat/completions` -> `https://api.example.com`.
+function directGatewayUrl(baseUrl) {
+  let url = String(baseUrl || "").trim();
+  url = url.replace(/\/+$/, "");
+  if (/\/chat\/completions$/i.test(url)) {
+    url = url.slice(0, -"/chat/completions".length);
+  }
+  url = url.replace(/\/+$/, "");
+  if (/\/v1$/i.test(url)) {
+    url = url.slice(0, -"/v1".length);
+  }
+  return url.replace(/\/+$/, "");
+}
+
+// Inline model catalog for the direct projection, same shape `formatModels`
+// produces. An empty catalog falls back to the selected model.
+function inlineModelList(models, model) {
+  const source = models && models.length ? models : [{ id: model, name: model }];
+  return source.map((entry) => ({
+    modelId: entry.id,
+    displayName: entry.name || entry.id,
+    maxTokens: entry.maxTokens ?? entry.maxContextTokens ?? 200000,
+    maxOutputTokens: entry.maxOutputTokens ?? 32000,
+    supportsImages: entry.supportsImages ?? false,
+    supportsThinking: entry.supportsThinking ?? false,
+  }));
+}
+
+// Direct mode: `agy` reads the shared desktop config, so this writes the same
+// `main` file as the desktop package. `provider.apiKey` is only supplied to
+// built-in packages.
+export function projectDirect({ provider, model, models }) {
+  return {
+    files: {
+      main: {
+        set: {
+          "gateway.enabled": true,
+          "gateway.url": directGatewayUrl(provider && provider.baseUrl),
+          "gateway.apiKey": (provider && provider.apiKey) || "",
+          "gateway.wireProtocol": "openai",
+          "models.list": inlineModelList(models, model),
+          "models.defaultModelId": model,
+        },
+        delete: ["models.listSource"],
+      },
+    },
+  };
+}
 
 export function formatModels({ models, query }) {
   if (!query || query.format !== "antigravity") {

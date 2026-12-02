@@ -80,13 +80,32 @@ pub async fn apply_or_switch_provider<R: Runtime>(
         return Ok(cli_proxy::cli_takeover_status(db, &paths, cli_key, &gateway_status).await);
     };
 
-    if !gateway_status.running {
-        return Err("Start the proxy gateway before switching Gateway proxy providers".to_string());
-    }
+    // Official providers are native to their CLI: an official switch can
+    // restore direct mode and apply without a running gateway, which is the
+    // only way back when the gateway was stopped (or can no longer serve the
+    // previous protocol-conversion provider). Everything else still needs it.
+    let plan = proxied_provider_switch_plan(
+        is_official_provider(db, cli_key, provider_id)?,
+        gateway_status.running,
+    )?;
     if !current_status.can_restore_direct {
         return Err(current_status.message.unwrap_or_else(|| {
             "Restore direct mode before switching Gateway proxy providers".to_string()
         }));
+    }
+    if plan == ProxiedProviderSwitch::DirectRestore {
+        crate::app_paths::ensure_no_pending_data_dir_change()?;
+        cli_proxy::restore_cli_direct(db, &paths, cli_key, &gateway_status).await?;
+        let event_plan = gateway_takeover_switch_event_plan(from_tray);
+        apply_provider_with_plan(app, cli_key, provider_id, event_plan).await?;
+        gateway_state.clear_provider_cache()?;
+        if let Some(payload) = event_plan.final_config_changed_payload {
+            emit_gateway_cli_config_changed(app, payload);
+        }
+        if event_plan.emit_final_wsl_sync_request {
+            emit_gateway_cli_wsl_sync_request(app, cli_key);
+        }
+        return Ok(cli_proxy::cli_takeover_status(db, &paths, cli_key, &gateway_status).await);
     }
 
     let snapshot = GatewayProviderWriteSnapshot {
@@ -336,6 +355,54 @@ fn provider_needs_gateway_proxy_for_switch(
     ))
 }
 
+/// What a taken-over CLI must do when the user applies a new provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxiedProviderSwitch {
+    /// Rebuild the takeover around the new provider through the gateway.
+    GatewaySwitch,
+    /// Restore direct mode and apply the provider straight to the CLI config.
+    DirectRestore,
+}
+
+/// Official providers are native to their CLI, so restoring direct and
+/// applying one must not require a running gateway. Any other provider is
+/// either plugin-backed or needs protocol conversion, which only the gateway
+/// can supply.
+fn proxied_provider_switch_plan(
+    provider_is_official: bool,
+    gateway_running: bool,
+) -> Result<ProxiedProviderSwitch, String> {
+    if provider_is_official {
+        return Ok(ProxiedProviderSwitch::DirectRestore);
+    }
+    if !gateway_running {
+        return Err(
+            "Start the proxy gateway before switching Gateway proxy providers".to_string(),
+        );
+    }
+    Ok(ProxiedProviderSwitch::GatewaySwitch)
+}
+
+/// Whether a provider row belongs to its CLI's official account runtime
+/// (`category == "official"`). Official providers are written natively, with
+/// no gateway conversion.
+pub(crate) fn is_official_provider(
+    db: &SqliteDbState,
+    cli_key: GatewayCliKey,
+    provider_id: &str,
+) -> Result<bool, String> {
+    let Some(table) = provider_table(cli_key) else {
+        return Ok(false);
+    };
+    let Some(record) = db.with_conn(|conn| db_get(conn, table, provider_id))? else {
+        return Ok(false);
+    };
+    Ok(record
+        .get("category")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|category| category.trim().eq_ignore_ascii_case("official")))
+}
+
 pub(crate) fn provider_table(cli_key: GatewayCliKey) -> Option<DbTable> {
     match cli_key {
         GatewayCliKey::Claude => Some(DbTable::CliProvider(Cli::Claude)),
@@ -474,13 +541,7 @@ async fn apply_direct_provider<R: Runtime>(
             .await
         }
         GatewayCliKey::Antigravity => {
-            crate::coding::antigravity::commands::apply_config_internal_with_sync(
-                app,
-                &db,
-                provider_id,
-                from_tray,
-            )
-            .await
+            Err("Native Antigravity takeover has been migrated to plugin agents".to_string())
         }
         GatewayCliKey::OpenCode => Err("This CLI is not supported by the gateway MVP".to_string()),
         // The family products have no per-provider apply: their custom models all
@@ -551,11 +612,7 @@ async fn apply_direct_provider_without_events<R: Runtime>(
             .await
         }
         GatewayCliKey::Antigravity => {
-            crate::coding::antigravity::commands::apply_config_internal_without_events(
-                &db,
-                provider_id,
-            )
-            .await
+            Err("Native Antigravity takeover has been migrated to plugin agents".to_string())
         }
         GatewayCliKey::OpenCode => Err("This CLI is not supported by the gateway MVP".to_string()),
         GatewayCliKey::Workbuddy | GatewayCliKey::Codebuddy => Err(
@@ -605,6 +662,51 @@ fn emit_gateway_cli_wsl_sync_request<R: Runtime>(app: &AppHandle<R>, cli_key: Ga
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::helpers::db_put;
+
+    fn provider_row(category: &str) -> serde_json::Value {
+        serde_json::json!({ "category": category, "name": "Provider" })
+    }
+
+    #[test]
+    fn official_category_is_recognized_case_insensitively() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let table = provider_table(GatewayCliKey::Codex).unwrap();
+        db.with_conn(|conn| {
+            db_put(conn, table, "official-1", &provider_row("Official")).map(|_| ())
+        })
+        .unwrap();
+        db.with_conn(|conn| {
+            db_put(conn, table, "custom-1", &provider_row("custom")).map(|_| ())
+        })
+        .unwrap();
+
+        assert!(is_official_provider(&db, GatewayCliKey::Codex, "official-1").unwrap());
+        assert!(!is_official_provider(&db, GatewayCliKey::Codex, "custom-1").unwrap());
+        assert!(!is_official_provider(&db, GatewayCliKey::Codex, "missing").unwrap());
+        // Provider rows are per CLI: a Codex row must not answer for Gemini.
+        assert!(!is_official_provider(&db, GatewayCliKey::Gemini, "official-1").unwrap());
+        // CLIs without a provider table never report an official provider.
+        assert!(!is_official_provider(&db, GatewayCliKey::OpenCode, "official-1").unwrap());
+    }
+
+    #[test]
+    fn proxied_official_switch_does_not_require_a_running_gateway() {
+        assert_eq!(
+            proxied_provider_switch_plan(true, false).unwrap(),
+            ProxiedProviderSwitch::DirectRestore
+        );
+        assert_eq!(
+            proxied_provider_switch_plan(true, true).unwrap(),
+            ProxiedProviderSwitch::DirectRestore
+        );
+        assert_eq!(
+            proxied_provider_switch_plan(false, true).unwrap(),
+            ProxiedProviderSwitch::GatewaySwitch
+        );
+        let error = proxied_provider_switch_plan(false, false).unwrap_err();
+        assert!(error.contains("Start the proxy gateway"));
+    }
 
     #[test]
     fn direct_apply_from_tray_keeps_tray_refresh() {

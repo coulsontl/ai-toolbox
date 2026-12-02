@@ -14,6 +14,7 @@ export {
   firstGatewayApiFormat,
   isClaudeSafeModelId,
   isGatewayConfigFlagEnabled,
+  isPluginRoutedProvider,
   normalizeGatewayApiFormat,
   openAiApiFormatFromBaseUrl,
   providerNeedsGatewayProxy,

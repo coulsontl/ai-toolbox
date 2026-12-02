@@ -194,10 +194,58 @@ fn emit_config_changed(app: &tauri::AppHandle) {
     let _ = app.emit("config-changed", "window");
 }
 
-/// Whether the CLI reaches providers through the local gateway. Direct modes
-/// (`single_active` / `multi_catalog`) write the upstream endpoint itself.
-fn uses_gateway(agent: &AgentManifest) -> bool {
-    agent.providers.mode == "gateway_only"
+/// Whether `base_url` points at this app's plugin route
+/// (`/plugin/<provider_id>/...`). Such providers only exist inside the gateway
+/// bridge, so a direct projection would point the CLI at nothing.
+fn base_url_targets_plugin_route(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let mut segments = segments.filter(|segment| !segment.is_empty());
+    segments.next() == Some("plugin") && segments.next().is_some()
+}
+
+/// Map `provider.api_format` onto the wire protocol the agent's config writes.
+/// A direct projection can only carry the provider's native protocol; anything
+/// else needs the gateway's converter.
+fn api_format_matches_gateway_protocol(api_format: &str, protocol: &str) -> bool {
+    let expected = match protocol {
+        "chat" => "openai_chat",
+        "responses" => "openai_responses",
+        "anthropic" => "anthropic",
+        "gemini" => "gemini",
+        _ => return false,
+    };
+    store::normalize_api_format(api_format).is_ok_and(|format| format == expected)
+}
+
+/// Whether applying `provider` must go through the local gateway instead of a
+/// direct `projectDirect()` write.
+///
+/// - `gateway_only` packages only ever use the gateway.
+/// - Plugin-backed providers only exist inside the gateway bridge.
+/// - A direct projection cannot translate protocols, so the provider's API
+///   format must equal the protocol the package writes.
+pub(crate) fn agent_provider_needs_gateway(
+    agent: &AgentManifest,
+    provider: &AgentProviderRecord,
+) -> bool {
+    if agent.providers.mode == "gateway_only" {
+        return true;
+    }
+    let meta_has_plugin = provider.meta.as_ref().is_some_and(|meta| {
+        meta.get("pluginProvider").is_some() || meta.get("plugin_provider").is_some()
+    });
+    if meta_has_plugin
+        || provider.plugin_provider_id.is_some()
+        || base_url_targets_plugin_route(&provider.base_url)
+    {
+        return true;
+    }
+    !api_format_matches_gateway_protocol(&provider.api_format, &agent.gateway.protocol)
 }
 
 /// The `models` array handed to `connect()` / `projectDirect()`. This is the
@@ -220,8 +268,8 @@ pub(crate) fn provider_models_json(provider: &AgentProviderRecord) -> Vec<Value>
         .collect()
 }
 
-/// Non-sensitive connection fields passed to plugins. The upstream API key is
-/// deliberately never included.
+/// Non-sensitive connection fields passed to gateway projections. The upstream
+/// API key is deliberately never included.
 pub(crate) fn provider_connection_json(provider: &AgentProviderRecord) -> Value {
     serde_json::json!({
         "id": provider.id,
@@ -232,6 +280,29 @@ pub(crate) fn provider_connection_json(provider: &AgentProviderRecord) -> Value 
     })
 }
 
+/// Connection fields for a direct projection.
+///
+/// Built-in packages ship with the app and are the only ones allowed to
+/// receive the upstream API key: their `projectDirect()` writes it into a
+/// first-party config. Third-party packages keep the existing no-key policy.
+pub(crate) fn provider_connection_json_for_direct(
+    agent: &AgentManifest,
+    provider: &AgentProviderRecord,
+) -> Value {
+    let mut json = provider_connection_json(provider);
+    if agent.source == agent_rt::AgentSource::Builtin {
+        json["apiKey"] = Value::String(provider.api_key.clone());
+    }
+    json
+}
+
+/// Gateway mode is required when the package routes through it, when the
+/// provider only exists inside the bridge, or while the active takeover is
+/// already gateway-routed. Direct mode is otherwise safe to keep.
+fn default_use_gateway(needs_gateway: bool, current: Option<bool>) -> bool {
+    needs_gateway || current == Some(true)
+}
+
 fn effective_provider_model(provider: &AgentProviderRecord) -> Result<String, String> {
     let model = effective_default_model(&provider.default_model, &provider.models);
     if model.is_empty() {
@@ -240,8 +311,8 @@ fn effective_provider_model(provider: &AgentProviderRecord) -> Result<String, St
     Ok(model)
 }
 
-/// Apply one provider in the mode the package declares. Gateway mode needs the
-/// running gateway origin; direct modes never do.
+/// Apply one provider in the requested mode. Gateway mode needs the running
+/// gateway origin; direct mode never does.
 ///
 /// Every still-active sibling sharing the caller's takeover scope is projected
 /// too, so a shared manifest stays consistent (for example applying from the
@@ -251,16 +322,22 @@ fn engage_provider(
     paths: &ProxyGatewayPaths,
     agent: &AgentManifest,
     provider: &AgentProviderRecord,
+    use_gateway: bool,
     gateway_origin: Option<&str>,
     model: &str,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let models = provider_models_json(provider);
-    let provider_json = provider_connection_json(provider);
+    let provider_json = if use_gateway {
+        provider_connection_json(provider)
+    } else {
+        provider_connection_json_for_direct(agent, provider)
+    };
     let siblings = active_takeover_siblings(manager, agent)?;
     agent_proxy::engage_shared_agents(
         paths,
         agent,
         &siblings,
+        use_gateway,
         gateway_origin,
         model,
         &models,
@@ -312,20 +389,61 @@ fn effective_input_default_model(input: &AgentProviderInput) -> String {
         .unwrap_or_default()
 }
 
+/// Compare the stored model catalog with the catalog `input` would persist,
+/// using the same normalization as `store::update_agent_provider_in_scope`
+/// (blank ids dropped, blank names default to the id).
+fn input_models_equal(existing: &[AgentModelRecord], input: &[AgentModelDto]) -> bool {
+    let next: Vec<Value> = input
+        .iter()
+        .filter_map(|model| {
+            let id = model.id.trim();
+            (!id.is_empty()).then(|| {
+                serde_json::json!({
+                    "id": id,
+                    "name": if model.name.trim().is_empty() { id } else { model.name.trim() },
+                    "max_context_tokens": model.max_context_tokens,
+                    "max_output_tokens": model.max_output_tokens,
+                    "supports_images": model.supports_images,
+                    "supports_thinking": model.supports_thinking,
+                    "extra": model.extra,
+                })
+            })
+        })
+        .collect();
+    let current: Vec<Value> = existing
+        .iter()
+        .map(|model| {
+            serde_json::json!({
+                "id": model.id,
+                "name": model.name,
+                "max_context_tokens": model.max_context_tokens,
+                "max_output_tokens": model.max_output_tokens,
+                "supports_images": model.supports_images,
+                "supports_thinking": model.supports_thinking,
+                "extra": model.extra,
+            })
+        })
+        .collect();
+    next == current
+}
+
 /// Create or update an agent provider and keep the takeover consistent with
 /// the saved model.
 ///
 /// - A new provider is persisted as-is.
 /// - An un-applied provider, or one whose CLI is not taken over, is only
 ///   written to the database.
-/// - An applied provider whose effective default model is unchanged is also
-///   only written to the database, even when the gateway is stopped. This is
-///   what makes editing notes / adding non-default models safe while the
-///   gateway is down.
-/// - Only a changed effective default model re-runs the takeover chain
-///   (`restore -> update DB -> engage`). Every precondition is checked before
-///   touching the database or disk, so a failure can never break a takeover
-///   that was working.
+/// - A gateway takeover only embeds the default model, so a save that keeps
+///   the effective default model unchanged is database-only, even when the
+///   gateway is stopped. This is what makes editing notes / adding
+///   non-default models safe while the gateway is down.
+/// - A direct takeover embeds the whole connection, so changing
+///   `default_model` / `base_url` / `api_key` / `api_format` / `models`
+///   re-runs the direct projection (no gateway needed). A save that turns the
+///   provider into one that needs the gateway switches it back to proxy mode.
+/// - Every re-takeover runs `restore -> update DB -> engage`, with every
+///   precondition checked before touching the database or disk, so a failure
+///   can never break a takeover that was working.
 pub(crate) fn save_agent_provider_internal(
     manager: &PluginManagerState,
     gateway_state: &ProxyGatewayState,
@@ -347,14 +465,16 @@ pub(crate) fn save_agent_provider_internal(
         .ok_or_else(|| "Provider not found".to_string())?;
     let old_model = effective_default_model(&existing.default_model, &existing.models);
     let new_model = effective_input_default_model(input);
-    let gateway_mode = uses_gateway(&agent);
-    // Direct mode writes the upstream endpoint itself, so a URL/format change
-    // must re-take over even when the default model is unchanged. Gateway mode
-    // keeps using the same local endpoint, so only the model matters there.
-    let connection_changed = old_model != new_model
-        || (agent.providers.mode == "single_active"
-            && (existing.base_url.trim_end_matches('/') != input.base_url.trim().trim_end_matches('/')
-                || existing.api_format != store::normalize_api_format(&input.api_format)?));
+    // Predict the stored record without touching the database, so every
+    // precondition is checked before anything is written.
+    let predicted = AgentProviderRecord {
+        base_url: input.base_url.trim().trim_end_matches('/').to_string(),
+        api_format: store::normalize_api_format(&input.api_format)?,
+        plugin_provider_id: existing.plugin_provider_id.clone(),
+        meta: input.meta.clone().or_else(|| existing.meta.clone()),
+        ..AgentProviderRecord::default()
+    };
+    let next_needs_gateway = agent_provider_needs_gateway(&agent, &predicted);
     let (running, origin) = gateway_origin(gateway_state)?;
     let status = existing.is_applied.then(|| {
         agent_proxy::agent_status(
@@ -367,7 +487,29 @@ pub(crate) fn save_agent_provider_internal(
     let taken_over = status
         .as_ref()
         .is_some_and(|status| status.state != agent_proxy::AgentTakeoverState::NotTakenOver);
-    if !existing.is_applied || !taken_over || !connection_changed {
+    let was_direct = status.as_ref().is_some_and(|status| status.direct);
+    // What matters differs by mode. A gateway takeover embeds only the
+    // gateway endpoint and the default model, so note/model edits that keep the
+    // default model stay database-only. A direct projection writes the whole
+    // connection (endpoint, key, wire format) and the inline model list, so any
+    // of those changes must re-take over.
+    let model_changed = old_model != new_model;
+    let api_key_changed = {
+        let next_key = input.api_key.trim();
+        !next_key.is_empty() && next_key != existing.api_key.trim()
+    };
+    let direct_connection_changed = model_changed
+        || predicted.base_url != existing.base_url.trim_end_matches('/')
+        || api_key_changed
+        || predicted.api_format != existing.api_format
+        || !input_models_equal(&existing.models, &input.models);
+    let needs_reengage = taken_over
+        && if was_direct {
+            next_needs_gateway || direct_connection_changed
+        } else {
+            model_changed
+        };
+    if !existing.is_applied || !needs_reengage {
         let record = store::update_agent_provider_in_scope(manager.db(), &scope, provider_id, input)?;
         let _ = gateway_state.clear_provider_cache();
         return Ok(AgentProviderSaveResult {
@@ -377,17 +519,19 @@ pub(crate) fn save_agent_provider_internal(
         });
     }
 
-    // The CLI config points at the default model, so changing it requires a
-    // real re-takeover. Fail closed before mutating anything: a restore that
-    // cannot be followed by an engage would leave the CLI pointing at a dead
-    // local gateway.
-    if gateway_mode && !running {
+    // A direct provider that now needs transcoding switches back to gateway
+    // mode; a gateway takeover stays on the gateway.
+    let use_gateway = if was_direct { next_needs_gateway } else { true };
+
+    // Fail closed before mutating anything: a restore that cannot be followed
+    // by an engage would leave the CLI pointing at a dead endpoint.
+    if use_gateway && !running {
         return Err(
             "Start the proxy gateway before changing the applied provider's default model"
                 .to_string(),
         );
     }
-    if gateway_mode {
+    if use_gateway {
         let _ = origin
             .as_deref()
             .ok_or_else(|| "The gateway has no address yet".to_string())?;
@@ -400,7 +544,7 @@ pub(crate) fn save_agent_provider_internal(
         .is_some_and(|status| status.can_restore_direct)
     {
         return Err(
-            "Cannot change the default model because the original config backup is unavailable; restore direct mode first"
+            "Cannot change the applied provider because the original config backup is unavailable; restore direct mode first"
                 .to_string(),
         );
     }
@@ -412,22 +556,34 @@ pub(crate) fn save_agent_provider_internal(
             Ok(record) => record,
             Err(error) => {
                 // Put the previous takeover back; the database still describes it.
-                let _ = engage_provider(manager, &paths, &agent, &existing, origin.as_deref(), &old_model);
-                return Err(error);
-            }
-        };
-    let next_status =
-        match engage_provider(manager, &paths, &agent, &record, origin.as_deref(), &new_model) {
-            Ok(status) => status,
-            Err(error) => {
-                let _ = store::set_applied_agent_provider_in_scope(
-                    manager.db(),
-                    &scope,
-                    None,
+                let _ = engage_provider(
+                    manager,
+                    &paths,
+                    &agent,
+                    &existing,
+                    !was_direct,
+                    origin.as_deref(),
+                    &old_model,
                 );
                 return Err(error);
             }
         };
+    let mut next_status = match engage_provider(
+        manager,
+        &paths,
+        &agent,
+        &record,
+        use_gateway,
+        origin.as_deref(),
+        &new_model,
+    ) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = store::set_applied_agent_provider_in_scope(manager.db(), &scope, None);
+            return Err(error);
+        }
+    };
+    next_status.gateway_running = running;
     let _ = gateway_state.clear_provider_cache();
     Ok(AgentProviderSaveResult {
         provider: AgentProviderDto::from(&record),
@@ -449,10 +605,9 @@ pub fn plugins_agents_list(
             agent,
             enabled.get(&agent.id).copied().unwrap_or(true),
         );
-        infos.push(info.with_official_account_index(store::official_account_index(
-            manager.db(),
-            &agent.id,
-        )?));
+        infos.push(info.with_official_account_index(
+            store::official_account_index_for_scope(manager.db(), &agent.provider_scope())?,
+        ));
     }
     Ok(AgentCliListDto {
         agents: infos,
@@ -477,7 +632,8 @@ pub fn plugins_agents_set_enabled(
     store::set_agent_enabled(manager.db(), &agent.id, enabled)?;
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
-    let index = store::official_account_index(manager.db(), &agent.id)?;
+    let index =
+        store::official_account_index_for_scope(manager.db(), &agent.provider_scope())?;
     Ok(AgentCliInfo::from_manifest(&agent, enabled).with_official_account_index(index))
 }
 
@@ -500,7 +656,8 @@ pub fn plugins_agents_install(
     store::set_agent_enabled(manager.db(), &agent.id, true)?;
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
-    let index = store::official_account_index(manager.db(), &agent.id)?;
+    let index =
+        store::official_account_index_for_scope(manager.db(), &agent.provider_scope())?;
     Ok(AgentCliInfo::from_manifest(&agent, true).with_official_account_index(index))
 }
 
@@ -533,12 +690,21 @@ pub fn plugins_agents_uninstall(
 /// Persist where the official-account card sits inside the provider list.
 #[tauri::command]
 pub fn plugins_agents_set_official_account_index(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     index: i64,
 ) -> Result<(), String> {
-    find_agent(&manager, &agent_id)?;
-    store::set_agent_official_account_index(manager.db(), &agent_id, index)
+    let agent = find_agent(&manager, &agent_id)?;
+    // App and CLI agents share a provider scope: write the one shared key and
+    // notify the other page immediately.
+    store::set_official_account_index_for_scope(
+        manager.db(),
+        &agent.provider_scope(),
+        index,
+    )?;
+    let _ = app.emit("config-changed", "window");
+    Ok(())
 }
 
 #[tauri::command]
@@ -691,12 +857,32 @@ pub fn plugins_cli_providers_reorder(
     Ok(())
 }
 
-/// Core apply path shared by the Tauri command and the tray menu.
+/// Core apply path shared by the Tauri command and the tray menu. It keeps the
+/// current routing mode: direct stays direct, gateway stays gateway.
 pub(crate) fn apply_agent_provider_internal(
     manager: &PluginManagerState,
     gateway_state: &ProxyGatewayState,
     agent: &AgentManifest,
     provider_id: &str,
+) -> Result<agent_proxy::AgentTakeoverStatus, String> {
+    apply_agent_provider_internal_with_mode(
+        manager,
+        gateway_state,
+        agent,
+        provider_id,
+        None,
+    )
+}
+
+/// Apply one provider, optionally forcing direct (`Some(false)`) or gateway
+/// (`Some(true)`) routing. `None` keeps the current takeover mode, defaulting
+/// to direct only when the provider can be written without the gateway.
+pub(crate) fn apply_agent_provider_internal_with_mode(
+    manager: &PluginManagerState,
+    gateway_state: &ProxyGatewayState,
+    agent: &AgentManifest,
+    provider_id: &str,
+    use_gateway: Option<bool>,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     if agent.providers.mode == "multi_catalog" {
         return Err(
@@ -713,24 +899,48 @@ pub(crate) fn apply_agent_provider_internal(
     if provider.is_disabled {
         return Err("This provider is disabled".to_string());
     }
+    let needs_gateway = agent_provider_needs_gateway(agent, &provider);
+    if use_gateway == Some(false) && needs_gateway {
+        return Err(
+            "This provider must be applied through the proxy gateway (plugin-backed or requires protocol conversion); start the gateway and apply it there"
+                .to_string(),
+        );
+    }
+    let paths = gateway_paths(manager);
+    let should_use_gateway = use_gateway.unwrap_or_else(|| {
+        default_use_gateway(
+            needs_gateway,
+            agent_proxy::takeover_uses_gateway(&paths, agent.takeover_scope()),
+        )
+    });
     let (running, origin) = gateway_origin(gateway_state)?;
-    if uses_gateway(agent) && !running {
-        return Err("Start the proxy gateway before taking over an agent".to_string());
+    if should_use_gateway {
+        if !running {
+            return Err("Start the proxy gateway before taking over an agent".to_string());
+        }
+        origin
+            .as_deref()
+            .ok_or_else(|| "The gateway has no address yet".to_string())?;
     }
     let model = effective_provider_model(&provider)?;
-    let status = engage_provider(
+    let mut status = engage_provider(
         manager,
-        &gateway_paths(manager),
+        &paths,
         agent,
         &provider,
+        should_use_gateway,
         origin.as_deref(),
         &model,
     )?;
+    status.gateway_running = running;
     store::set_applied_agent_provider_in_scope(manager.db(), &scope, Some(provider_id))?;
     let _ = gateway_state.clear_provider_cache();
     Ok(status)
 }
 
+/// `useGateway: false` forces a direct projection; omitted keeps the current
+/// mode (gateway when the provider needs it or the takeover is gateway-routed,
+/// direct otherwise).
 #[tauri::command]
 pub fn plugins_cli_provider_apply(
     app: tauri::AppHandle,
@@ -738,13 +948,15 @@ pub fn plugins_cli_provider_apply(
     gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
+    use_gateway: Option<bool>,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
-    let status = apply_agent_provider_internal(
+    let status = apply_agent_provider_internal_with_mode(
         &manager,
         &gateway_state,
         &agent,
         &provider_id,
+        use_gateway,
     )?;
     emit_config_changed(&app);
     Ok(status)
@@ -778,11 +990,19 @@ pub fn plugins_cli_preview_config(
     agent_id: String,
 ) -> Result<Vec<agent_proxy::AgentConfigPreview>, String> {
     let agent = find_agent(&manager, &agent_id)?;
+    let mut use_gateway = false;
     let applied_input = match store::applied_agent_provider_in_scope(
         manager.db(),
         &agent.provider_scope(),
     )? {
         Some(provider) => {
+            // Preview the mode the CLI is actually in; without a takeover the
+            // provider's compatibility decides what applying would do.
+            use_gateway = agent_proxy::takeover_uses_gateway(
+                &gateway_paths(&manager),
+                agent.takeover_scope(),
+            )
+            .unwrap_or_else(|| agent_provider_needs_gateway(&agent, &provider));
             let model = if provider.default_model.trim().is_empty() {
                 provider
                     .models
@@ -794,7 +1014,11 @@ pub fn plugins_cli_preview_config(
             };
             let origin = preview_gateway_origin(&manager, &gateway_state)?;
             let models = provider_models_json(&provider);
-            let provider_json = provider_connection_json(&provider);
+            let provider_json = if use_gateway {
+                provider_connection_json(&provider)
+            } else {
+                provider_connection_json_for_direct(&agent, &provider)
+            };
             Some((origin, model, models, Some(provider_json)))
         }
         None => None,
@@ -809,6 +1033,7 @@ pub fn plugins_cli_preview_config(
                 provider.as_ref(),
             )
         }),
+        use_gateway,
     )
 }
 
@@ -854,7 +1079,11 @@ pub fn plugins_cli_restore_direct(
     agent_id: String,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
-    let status = agent_proxy::restore_agent(&gateway_paths(&manager), &agent)?;
+    let mut status = agent_proxy::restore_agent(&gateway_paths(&manager), &agent)?;
+    // `restore_agent` does not know the gateway state; fill the informational
+    // field so the page does not briefly disable proxy actions after a restore.
+    let (running, _) = gateway_origin(&gateway_state)?;
+    status.gateway_running = running;
     store::set_applied_agent_provider_in_scope(manager.db(), &agent.provider_scope(), None)?;
     let _ = gateway_state.clear_provider_cache();
     emit_config_changed(&app);
@@ -1120,6 +1349,42 @@ mod tests {
         assert!(from_cli[0].is_applied);
     }
 
+    #[test]
+    fn antigravity_app_and_cli_share_one_official_account_index_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+
+        let app = find_agent(&manager, "antigravity_app").unwrap();
+        let cli = find_agent(&manager, "antigravity_cli").unwrap();
+
+        // The set command receives either agent id, resolves its provider
+        // scope, and writes the shared key.
+        store::set_official_account_index_for_scope(
+            manager.db(),
+            &app.provider_scope(),
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            store::official_account_index_for_scope(manager.db(), &cli.provider_scope()).unwrap(),
+            2
+        );
+        let records = manager
+            .db()
+            .with_conn(|conn| {
+                crate::db::helpers::db_list(
+                    conn,
+                    crate::db::schema::DbTable::PluginEntity(crate::db::schema::PluginEntityKind::AgentCli),
+                    None,
+                )
+            })
+            .unwrap();
+        assert_eq!(records.len(), 1, "the index must be stored only once");
+        assert_eq!(records[0]["id"], "scope:agent:antigravity");
+    }
+
     fn test_agent_manifest(
         home: &std::path::Path,
         id: &str,
@@ -1337,5 +1602,141 @@ mod tests {
         assert!(!saved.reengaged);
         assert!(saved.status.is_none());
         assert_eq!(saved.provider.notes, "edited while the gateway is stopped");
+    }
+
+    fn provider_record(base_url: &str, api_format: &str) -> AgentProviderRecord {
+        AgentProviderRecord {
+            base_url: base_url.to_string(),
+            api_format: api_format.to_string(),
+            ..AgentProviderRecord::default()
+        }
+    }
+
+    #[test]
+    fn provider_gateway_requirement_follows_mode_source_and_protocol() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+        let antigravity = find_agent(&manager, "antigravity_app").unwrap();
+        assert_eq!(antigravity.providers.mode, "single_active");
+        assert_eq!(antigravity.gateway.protocol, "chat");
+
+        // Only the package's own protocol can be written directly.
+        assert!(!agent_provider_needs_gateway(
+            &antigravity,
+            &provider_record("https://api.example.com/v1", "openai_chat")
+        ));
+        for format in ["openai_responses", "anthropic", "gemini"] {
+            assert!(
+                agent_provider_needs_gateway(
+                    &antigravity,
+                    &provider_record("https://api.example.com", format)
+                ),
+                "{format} requires protocol conversion"
+            );
+        }
+
+        // Plugin-backed providers only exist inside the gateway bridge, both
+        // through the metadata marker and through the `/plugin/` endpoint.
+        let plugin_meta = AgentProviderRecord {
+            meta: Some(serde_json::json!({
+                "pluginProvider": { "providerId": "p", "pluginSpec": "demo" }
+            })),
+            ..provider_record("https://api.example.com/v1", "openai_chat")
+        };
+        assert!(agent_provider_needs_gateway(&antigravity, &plugin_meta));
+        let plugin_meta_snake = AgentProviderRecord {
+            meta: Some(serde_json::json!({
+                "plugin_provider": { "provider_id": "p", "plugin_spec": "demo" }
+            })),
+            ..provider_record("https://api.example.com/v1", "openai_chat")
+        };
+        assert!(agent_provider_needs_gateway(&antigravity, &plugin_meta_snake));
+        assert!(agent_provider_needs_gateway(
+            &antigravity,
+            &provider_record("http://127.0.0.1:3425/plugin/demo/v1", "openai_chat")
+        ));
+
+        // `gateway_only` packages always route through the gateway.
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut gateway_only = test_agent_manifest(&home, "demo", "demo", "agent:demo");
+        gateway_only.providers.mode = "gateway_only".to_string();
+        assert!(agent_provider_needs_gateway(
+            &gateway_only,
+            &provider_record("https://api.example.com/v1", "openai_chat")
+        ));
+    }
+
+    #[test]
+    fn direct_connection_exposes_the_api_key_only_to_builtin_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut agent = test_agent_manifest(&home, "demo", "demo", "agent:demo");
+        let provider = AgentProviderRecord {
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key: "sk-secret".to_string(),
+            ..AgentProviderRecord::default()
+        };
+
+        // Gateway projections never see the key.
+        assert!(provider_connection_json(&provider).get("apiKey").is_none());
+        assert_eq!(
+            provider_connection_json_for_direct(&agent, &provider)["apiKey"],
+            "sk-secret"
+        );
+
+        // Third-party packages keep the no-key policy.
+        agent.source = agent_rt::AgentSource::Plugin("demo-plugin".to_string());
+        assert!(provider_connection_json_for_direct(&agent, &provider)
+            .get("apiKey")
+            .is_none());
+    }
+
+    #[test]
+    fn forcing_direct_rejects_providers_that_need_the_gateway() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+        let gateway_state = ProxyGatewayState::default();
+        let agent = find_agent(&manager, "antigravity_app").unwrap();
+        let scope = agent.provider_scope();
+
+        for format in ["anthropic", "openai_responses", "gemini"] {
+            let mut input = provider_input("m1", &["m1"]);
+            input.api_format = format.to_string();
+            let provider = store::create_agent_provider_in_scope(manager.db(), &scope, &input)
+                .unwrap();
+            let error = apply_agent_provider_internal_with_mode(
+                &manager,
+                &gateway_state,
+                &agent,
+                &provider.id,
+                Some(false),
+            )
+            .unwrap_err();
+            assert!(error.contains("proxy gateway"), "{format}: {error}");
+        }
+
+        let plugin_provider = AgentProviderRecord {
+            meta: Some(serde_json::json!({
+                "pluginProvider": { "providerId": "p", "pluginSpec": "demo" }
+            })),
+            ..AgentProviderRecord::default()
+        };
+        let mut input = provider_input("m1", &["m1"]);
+        input.meta = plugin_provider.meta.clone();
+        let provider =
+            store::create_agent_provider_in_scope(manager.db(), &scope, &input).unwrap();
+        let error = apply_agent_provider_internal_with_mode(
+            &manager,
+            &gateway_state,
+            &agent,
+            &provider.id,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(error.contains("proxy gateway"), "{error}");
     }
 }

@@ -343,8 +343,6 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
   const canFetchModels = !isOfficialProvider
     && Boolean(apiKey?.trim())
     && Boolean(baseUrl?.trim());
-  // `__local__` is a local-file bridge, not a managed applied preset.
-  const showRuntimeApplied = isApplied && !isLocalProvider;
   // The protocol check reads the gateway provider profile store, which updates
   // independently of `provider`, so it has to be a dependency — not just a
   // re-render trigger.
@@ -397,6 +395,12 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
   const gatewayFailoverActive = isGatewayFailoverMode(gatewayMode);
   const gatewayAggregateActive = isGatewayAggregateMode(gatewayMode);
   const gatewayProxyActive = isGatewayProxyMode(gatewayMode);
+  // `__local__` is a local-file bridge, not a managed applied preset. The
+  // official subscription never routes through the gateway: while the gateway
+  // owns the runtime it states 不参与代理 (bypassed), not 已应用 — two tags that
+  // would otherwise contradict each other.
+  const showRuntimeApplied =
+    isApplied && !isLocalProvider && !(isOfficialProvider && gatewayProxyActive);
   const priorityEntry = gatewayFailoverActive
     ? gatewayStatus?.provider_priorities.find((entry) => entry.provider_id === provider.id)
     : undefined;
@@ -437,7 +441,17 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
   const showApplyWithProxyAction = showApplyAction && needsGatewayProxy;
   const showDirectApplyAction = showApplyAction && !needsGatewayProxy;
   const showGatewaySwitchAction = canSwitchGatewayProvider;
-  const showGatewayLockedApply = gatewayProxyActive && !isApplied && !canSwitchGatewayProvider;
+  const showGatewayLockedApply =
+    gatewayProxyActive && !isApplied && !canSwitchGatewayProvider && !isOfficialProvider;
+  // The official card is the way back out of gateway takeover: switching the
+  // gateway's primary provider to it restores the 1P configuration atomically
+  // in the backend. It replaces the old greyed-out locked 应用.
+  const showApplyOfficialAction = gatewayProxyActive && isOfficialProvider;
+  const officialApplyDisabledReason = provider.isDisabled
+    ? t('common.disabled')
+    : !gatewayStatus?.can_restore_direct
+      ? t('gateway.proxy.applyOfficialUnavailableBackup')
+      : undefined;
   const applyWithProxyDisabled = provider.isDisabled || !gatewayCanApplyProxy;
 
   const handleLaunchCli = async () => {
@@ -551,6 +565,29 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.switchFailed', { error: errorMessage }));
+    } finally {
+      setSwitchingGatewayProvider(false);
+    }
+  };
+
+  /**
+   * Leave the gateway and restore the official 1P configuration. The backend
+   * makes the switch atomic (restore direct + apply official); this entry point
+   * exists because the official card can no longer be locked behind the
+   * gateway-only "apply" state.
+   */
+  const handleApplyOfficialFromGateway = async () => {
+    setSwitchingGatewayProvider(true);
+    try {
+      const nextStatus = await switchProxyGatewayPrimaryProvider('codex', provider.id);
+      await onGatewayStatusChange?.(nextStatus);
+      refreshTrayAfterGatewayChange();
+      message.success(t('gateway.proxy.notice.restored'));
+      // Switching back rewrites config.toml/auth.json like every other apply.
+      await notifyIfDaemonHoldsStaleConfig();
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      message.error(t('gateway.proxy.notice.restoreFailed', { error: errorMessage }));
     } finally {
       setSwitchingGatewayProvider(false);
     }
@@ -954,6 +991,26 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
         <Tooltip title={t('gateway.proxy.applyLockedTooltip')}>
           <span>
             <Button type="link" size="small" icon={<CheckOutlined />} disabled>
+              {t('codex.provider.apply')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {showApplyOfficialAction && (
+        <Tooltip
+          title={
+            officialApplyDisabledReason ?? t('gateway.proxy.applyOfficialHint')
+          }
+        >
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckOutlined />}
+              onClick={() => void handleApplyOfficialFromGateway()}
+              disabled={Boolean(officialApplyDisabledReason)}
+              loading={switchingGatewayProvider}
+            >
               {t('codex.provider.apply')}
             </Button>
           </span>

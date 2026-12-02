@@ -2576,7 +2576,9 @@ mod tests {
         assert_eq!(agent.takeover_scope(), "antigravity");
         assert_eq!(agent.prompt_scope(), "agent:antigravity");
         assert_eq!(agent.official_account_scope(), "antigravity");
-        assert_eq!(agent.providers.mode, "gateway_only");
+        // Both the gateway and the direct projection are supported; the host
+        // picks per provider.
+        assert_eq!(agent.providers.mode, "single_active");
         assert!(agent.capabilities.provider_list.batch_test);
         assert!(agent.capabilities.provider_list.drag_sort);
         assert!(agent.capabilities.preview_config);
@@ -2664,6 +2666,86 @@ mod tests {
             .as_str()
             .is_some_and(|value| value.ends_with("/v1/models?format=antigravity")));
 
+        // Direct projection: an OpenAI Chat provider becomes the app's
+        // `gateway.*` root (version and endpoint stripped), keeps the key, and
+        // inlines the catalog.
+        let direct = sandbox::call_project_direct(
+            &agent.entry,
+            &json!({
+                "provider": {
+                    "baseUrl": "https://api.example.com/v1/chat/completions",
+                    "apiKey": "sk-antigravity"
+                },
+                "model": "demo-model",
+                "models": [
+                    { "id": "m1", "name": "M1", "maxContextTokens": 128000, "maxOutputTokens": 8000, "supportsImages": true },
+                    { "id": "m2" }
+                ],
+                "config": null,
+                "base": { "files": {} },
+                "agent": { "id": "antigravity_app", "name": "Antigravity" }
+            }),
+        )
+        .expect("builtin projectDirect runs")
+        .expect("builtin projectDirect returns patches");
+        let direct_files = direct.get("files").expect("direct files patch");
+        for file_id in ["main", "legacy"] {
+            assert_eq!(
+                direct_files[file_id]["set"]["gateway.url"],
+                "https://api.example.com"
+            );
+            assert_eq!(
+                direct_files[file_id]["set"]["gateway.apiKey"],
+                "sk-antigravity"
+            );
+            assert_eq!(
+                direct_files[file_id]["set"]["gateway.wireProtocol"],
+                "openai"
+            );
+            assert_eq!(
+                direct_files[file_id]["set"]["models.defaultModelId"],
+                "demo-model"
+            );
+            assert_eq!(
+                direct_files[file_id]["set"]["models.list"][0]["modelId"],
+                "m1"
+            );
+            assert_eq!(
+                direct_files[file_id]["set"]["models.list"][0]["maxTokens"],
+                128000
+            );
+            assert_eq!(
+                direct_files[file_id]["set"]["models.list"][1]["displayName"],
+                "m2"
+            );
+            assert_eq!(direct_files[file_id]["delete"][0], "models.listSource");
+        }
+
+        // A `/v1` base with an empty catalog strips the version and falls back
+        // to the selected model.
+        let direct_plain = sandbox::call_project_direct(
+            &agent.entry,
+            &json!({
+                "provider": { "baseUrl": "https://api.example.com/v1/", "apiKey": "" },
+                "model": "fallback-model",
+                "models": [],
+                "config": null,
+                "base": { "files": {} },
+                "agent": { "id": "antigravity_app", "name": "Antigravity" }
+            }),
+        )
+        .expect("builtin projectDirect runs without models")
+        .expect("builtin projectDirect returns patches");
+        assert_eq!(
+            direct_plain["files"]["main"]["set"]["gateway.url"],
+            "https://api.example.com"
+        );
+        assert_eq!(direct_plain["files"]["main"]["set"]["gateway.apiKey"], "");
+        assert_eq!(
+            direct_plain["files"]["main"]["set"]["models.list"][0]["modelId"],
+            "fallback-model"
+        );
+
         let formatted = sandbox::call_format_models(
             &agent.entry,
             &json!({
@@ -2722,7 +2804,7 @@ mod tests {
             cli.official_account_scope(),
             agent.official_account_scope()
         );
-        assert_eq!(cli.providers.mode, "gateway_only");
+        assert_eq!(cli.providers.mode, "single_active");
         assert_eq!(cli.files.len(), 2);
         assert_eq!(cli.files[0].id, "main");
         assert_eq!(cli.files[1].id, "cli_settings");
@@ -2777,6 +2859,43 @@ mod tests {
         );
         assert!(cli_files.get("legacy").is_none());
         assert!(cli_files.get("cli_settings").is_none());
+
+        // The CLI direct projection writes only the shared `main` file.
+        let cli_direct = sandbox::call_project_direct(
+            &cli.entry,
+            &json!({
+                "provider": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "apiKey": "sk-agy"
+                },
+                "model": "demo-model",
+                "models": [{ "id": "m1", "name": "M1" }],
+                "config": null,
+                "base": { "files": {} },
+                "agent": { "id": "antigravity_cli", "name": "Antigravity CLI" }
+            }),
+        )
+        .expect("CLI projectDirect runs")
+        .expect("CLI projectDirect returns patches");
+        let cli_direct_files = cli_direct.get("files").expect("direct files patch");
+        assert_eq!(
+            cli_direct_files["main"]["set"]["gateway.url"],
+            "https://api.example.com"
+        );
+        assert_eq!(
+            cli_direct_files["main"]["set"]["gateway.apiKey"],
+            "sk-agy"
+        );
+        assert_eq!(
+            cli_direct_files["main"]["set"]["models.list"][0]["modelId"],
+            "m1"
+        );
+        assert_eq!(
+            cli_direct_files["main"]["delete"][0],
+            "models.listSource"
+        );
+        assert!(cli_direct_files.get("legacy").is_none());
+        assert!(cli_direct_files.get("cli_settings").is_none());
 
         let cli_formatted = sandbox::call_format_models(
             &cli.entry,

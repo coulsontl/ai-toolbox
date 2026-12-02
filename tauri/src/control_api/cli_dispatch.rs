@@ -13,14 +13,13 @@ use super::redact::{has_secret_value, redact_json_string, redact_text, redact_va
 use super::ServerContext;
 use crate::db::SqliteDbState;
 
-pub const CLI_KEYS: [&str; 17] = [
+pub const CLI_KEYS: [&str; 16] = [
     "claudecode",
     "claudedesktop",
     "codex",
     "grok",
     "kimi",
     "geminicli",
-    "antigravity",
     "opencode",
     "openclaw",
     "pi",
@@ -42,7 +41,6 @@ pub fn normalize_cli_key(raw: &str) -> Option<&'static str> {
         "grok" | "grok_cli" => "grok",
         "kimi" | "kimi_cli" | "kimi_code" => "kimi",
         "geminicli" | "gemini_cli" | "gemini" => "geminicli",
-        "antigravity" | "antigravity_cli" => "antigravity",
         "opencode" | "open_code" => "opencode",
         "openclaw" | "open_claw" => "openclaw",
         "pi" => "pi",
@@ -74,14 +72,13 @@ fn capability(key: &'static str) -> CliCapability {
         "claudecode" | "claudedesktop" | "codex" | "grok" | "kimi" | "geminicli" | "zcode" => {
             "database"
         }
-        "antigravity" => "official",
         _ => "file",
     };
-    let provider_crud = key != "antigravity";
-    let model_crud = key != "antigravity";
+    let provider_crud = true;
+    let model_crud = true;
     let prompts = !matches!(key, "openclaw" | "workbuddy");
-    let apply = !matches!(key, "antigravity" | "workbuddy" | "codebuddy");
-    let test = key != "antigravity";
+    let apply = !matches!(key, "workbuddy" | "codebuddy");
+    let test = true;
     CliCapability {
         kind,
         provider_crud,
@@ -598,7 +595,6 @@ fn db_provider_input(cli: &str, body: &Value) -> Value {
 
 pub async fn list_providers(context: &ServerContext, cli: &str) -> ApiResult<Value> {
     match cli {
-        "antigravity" => Ok(json!({ "providers": [], "providerCrud": false })),
         "claudecode" => {
             let providers =
                 crate::coding::claude_code::commands::list_claude_providers(db_state(context))
@@ -732,7 +728,6 @@ async fn create_provider_inner(
     body: Value,
 ) -> ApiResult<Value> {
     match cli {
-        "antigravity" => Err(unsupported("antigravity", "Custom providers")),
         "claudecode" => {
             let input = serde_json::from_value(db_provider_input(cli, &body))
                 .map_err(|error| invalid(format!("Invalid Claude provider: {error}")))?;
@@ -947,7 +942,6 @@ async fn update_provider_inner(
     body: Value,
 ) -> ApiResult<Value> {
     match cli {
-        "antigravity" => Err(unsupported("antigravity", "Custom providers")),
         "claudecode" | "claudedesktop" | "codex" | "grok" | "kimi" | "geminicli" | "zcode" => {
             update_db_provider(context, cli, id, body).await
         }
@@ -1214,7 +1208,6 @@ async fn raw_db_provider(context: &ServerContext, cli: &str, id: &str) -> ApiRes
 
 pub async fn delete_provider(context: &ServerContext, cli: &str, id: &str) -> ApiResult<Value> {
     match cli {
-        "antigravity" => Err(unsupported("antigravity", "Custom providers")),
         "claudecode" => {
             crate::coding::claude_code::commands::delete_claude_provider(
                 db_state(context),
@@ -1347,7 +1340,6 @@ pub async fn apply_provider(
         "dsh" => apply_runtime_provider(context, RuntimeCli::Dsh, id, model_id).await,
         "omo_native" => apply_omo_provider(context, id, model_id).await,
         "workbuddy" | "codebuddy" => Err(unsupported(cli, "Provider apply")),
-        "antigravity" => Err(unsupported("antigravity", "Custom providers")),
         other => Err(ApiError::not_found(format!("Unknown CLI '{other}'"))),
     }
 }
@@ -2623,7 +2615,6 @@ async fn add_model_inner(
         "workbuddy" | "codebuddy" => {
             add_family_model(context, cli, provider_id, &model_id, &body).await
         }
-        "antigravity" => Err(unsupported("antigravity", "Custom models")),
         other => Err(ApiError::not_found(format!("Unknown CLI '{other}'"))),
     }
 }
@@ -3044,7 +3035,6 @@ async fn delete_model_inner(
             }
             Ok(json!({"deleted": model_id}))
         }
-        "antigravity" => Err(unsupported("antigravity", "Custom models")),
         "claudecode" | "claudedesktop" | "codex" | "grok" | "kimi" | "geminicli" | "zcode" => {
             let mut raw = raw_db_provider(context, cli, provider_id).await?;
             let mut settings = settings_config_object(&raw);
@@ -3459,7 +3449,7 @@ async fn set_default_model_inner(
         "opencode" | "openclaw" | "pi" | "oh_my_pi" | "hermes" | "dsh" | "omo_native" => {
             apply_provider(context, cli, provider_id, Some(model_id)).await
         }
-        "workbuddy" | "codebuddy" | "antigravity" => Err(unsupported(cli, "Default model")),
+        "workbuddy" | "codebuddy" => Err(unsupported(cli, "Default model")),
         other => Err(ApiError::not_found(format!("Unknown CLI '{other}'"))),
     }
 }
@@ -3576,9 +3566,6 @@ pub async fn test_provider(
     provider_id: &str,
     body: &Value,
 ) -> ApiResult<Value> {
-    if cli == "antigravity" {
-        return Err(unsupported(cli, "Provider test"));
-    }
     let provider = get_provider(context, cli, provider_id).await?;
     let model_ids = body
         .get("modelIds")
@@ -3886,9 +3873,6 @@ pub async fn fetch_models(
     provider_id: &str,
     body: &Value,
 ) -> ApiResult<Value> {
-    if cli == "antigravity" {
-        return Err(unsupported(cli, "Model discovery"));
-    }
     let connection =
         provider_connection(cli, &connection_provider(raw_provider_for_connection(context, cli, provider_id).await?))?;
     let api_type = match body.get("apiType").and_then(Value::as_str) {
@@ -3973,12 +3957,7 @@ mod tests {
     fn capability_matrix_covers_every_cli_and_marks_special_cases() {
         let matrix = capability_matrix();
         let rows = matrix["clis"].as_array().unwrap();
-        assert_eq!(rows.len(), 17);
-        let antigravity = rows
-            .iter()
-            .find(|row| row["cliKey"] == "antigravity")
-            .unwrap();
-        assert_eq!(antigravity["providerCrud"], false);
+        assert_eq!(rows.len(), 16);
         let codebuddy = rows
             .iter()
             .find(|row| row["cliKey"] == "codebuddy")

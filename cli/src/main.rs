@@ -985,7 +985,6 @@ fn check_cli_key(raw: &str) -> Result<(), Failure> {
             | "geminicli"
             | "gemini_cli"
             | "gemini"
-            | "antigravity"
             | "opencode"
             | "open_code"
             | "openclaw"

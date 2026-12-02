@@ -189,12 +189,30 @@ export function useAgentProviderActions({
     }
   };
 
-  const handleApply = async (provider: AgentProvider) => {
+  type ApplyNoticeKey =
+    | 'agentCli.appliedDirectNotice'
+    | 'agentCli.appliedNotice'
+    | 'gateway.proxy.notice.enabled'
+    | 'gateway.proxy.notice.switched'
+    | 'gateway.proxy.notice.restored';
+
+  /**
+   * One apply path for every card action. `useGateway` decides whether the
+   * backend writes the gateway address (`true`) or the provider's own endpoint
+   * (`false`); `noticeKey` is the only per-action difference, because "apply
+   * directly", "apply with proxy", "engage proxy", "switch proxy" and "restore
+   * direct" are the same write with different intents.
+   */
+  const runProviderApply = async (
+    provider: AgentProvider,
+    useGateway: boolean,
+    noticeKey: ApplyNoticeKey,
+  ) => {
     setApplyingProviderId(provider.id);
     try {
-      const next = await applyAgentProvider(agentId, provider.id);
+      const next = await applyAgentProvider(agentId, provider.id, useGateway);
       setStatus(next);
-      message.success(t('agentCli.appliedNotice', { tool: localizedName }));
+      message.success(t(noticeKey, { tool: localizedName }));
       await loadAll(true);
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
@@ -203,7 +221,33 @@ export function useAgentProviderActions({
     }
   };
 
-  const handleUnapply = async () => {
+  /** Direct apply: only offered when the provider's protocol matches the CLI. */
+  const handleApplyDirect = (provider: AgentProvider) =>
+    runProviderApply(provider, false, 'agentCli.appliedDirectNotice');
+
+  /** Apply a provider that has to be routed through the local gateway. */
+  const handleApplyWithProxy = (provider: AgentProvider) =>
+    runProviderApply(provider, true, 'agentCli.appliedNotice');
+
+  /** Move an already-applied direct provider onto the gateway. */
+  const handleEngageProxy = (provider: AgentProvider) =>
+    runProviderApply(provider, true, 'gateway.proxy.notice.enabled');
+
+  /** Switch the gateway's primary provider to another row. */
+  const handleSwitchProxy = (provider: AgentProvider) =>
+    runProviderApply(provider, true, 'gateway.proxy.notice.switched');
+
+  /** Leave the gateway and apply the same provider's endpoint directly. */
+  const handleRestoreDirectProvider = (provider: AgentProvider) =>
+    runProviderApply(provider, false, 'gateway.proxy.notice.restored');
+
+  /**
+   * Switch the CLI back to its official configuration. This is the managed
+   * official-account card's card-level action; it restores the original config
+   * the takeover backed up, so it is the way out when no third-party provider
+   * can be applied directly.
+   */
+  const handleApplyOfficial = async () => {
     setUnapplyBusy(true);
     try {
       const next = await restoreAgentDirect(agentId);
@@ -346,8 +390,12 @@ export function useAgentProviderActions({
     unapplyBusy,
     batchTestingProviders,
     updateProviderModels,
-    handleApply,
-    handleUnapply,
+    handleApplyDirect,
+    handleApplyWithProxy,
+    handleEngageProxy,
+    handleSwitchProxy,
+    handleRestoreDirectProvider,
+    handleApplyOfficial,
     handleDelete,
     handleSyncPluginModels,
     handleTestConnectivity,

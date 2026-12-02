@@ -31,7 +31,6 @@ export const MODULES: Module[] = [
       { key: 'codex', labelKey: 'subModules.codex', path: '/coding/codex' },
       { key: 'grok', labelKey: 'subModules.grok', path: '/coding/grok' },
       { key: 'geminicli', labelKey: 'subModules.geminicli', path: '/coding/geminicli' },
-      { key: 'antigravity', labelKey: 'subModules.antigravity', path: '/coding/antigravity' },
       { key: 'zcode', labelKey: 'subModules.zcode', path: '/coding/zcode' },
       { key: 'kimi', labelKey: 'subModules.kimi', path: '/coding/kimi' },
       { key: 'openclaw', labelKey: 'subModules.openclaw', path: '/coding/openclaw' },

@@ -49,7 +49,7 @@ aitoolbox cli list
 aitoolbox cli paths --cli codex
 ```
 
-`cli list` 返回 17 个 `cliKey` 及其能力：`providerCrud`、`modelCrud`、`config`、`configReadOnly`、`prompts`、`apply`、`test`、`paths`。完整矩阵见 §3；调用前先核对，不要假设所有 CLI 都支持全部端点。
+`cli list` 返回 16 个内置 `cliKey`（动态插件 Agent 另由 `aitoolbox plugin` 管理） 及其能力：`providerCrud`、`modelCrud`、`config`、`configReadOnly`、`prompts`、`apply`、`test`、`paths`。完整矩阵见 §3；调用前先核对，不要假设所有 CLI 都支持全部端点。
 
 ### 2.2 插件
 
@@ -181,7 +181,7 @@ aitoolbox config extract --cli <cliKey> [--scope ...]
 
 | `format` | CLI | `config` 入参 | `mode=patch` | `mode=replace` |
 | --- | --- | --- | --- | --- |
-| `json` | `claudecode`、`claudedesktop`、`geminicli`、`antigravity`、`opencode`、`openclaw`、`pi`、`workbuddy`、`codebuddy` | 对象或 JSON 字符串 | 递归合并；`***`/`null` 保留旧密钥 | 整份替换；`***` 从旧树回填 |
+| `json` | `claudecode`、`claudedesktop`、`geminicli`、`opencode`、`openclaw`、`pi`、`workbuddy`、`codebuddy` | 对象或 JSON 字符串 | 递归合并；`***`/`null` 保留旧密钥 | 整份替换；`***` 从旧树回填 |
 | `jsonc` | `omo_native` | 对象或 JSONC 字符串 | 递归合并（JSONC 注释不保留） | 整份替换；`***` 从旧树回填 |
 | `toml` | `codex`、`grok`、`kimi`、`zcode` | 对象或 TOML 字符串 | 递归合并，保留未知字段/注释 | 整份替换 |
 | `yaml` | `oh_my_pi`、`hermes`、`dsh` | 对象或 YAML 字符串 | 递归合并 Mapping | 整份替换 |
@@ -192,7 +192,7 @@ aitoolbox config extract --cli <cliKey> [--scope ...]
 - **运行时 CLI 的 `other_settings` 是“受管视图”**：`pi` / `oh_my_pi` / `hermes` / `dsh` / `omo_native` 的 `config get` 返回可编辑的受管块；`mode=replace` 只替换提交的键，文件里未出现在该视图中的顶层键/注释会保留（避免误删用户数据）。要删除某个键，请用 `mode=patch` 提交该键的新值或使用对应 CLI 原生设置页。
 - **dsh 0.1.7+** 把配置迁到 `profiles/<profile>/cordis.patch.yml`，AI Toolbox 不再改写其中的其它配置块；此时 `config set --cli dsh` 返回 `unsupported` 400（`config get` 仍可读）。provider/model 命令不受影响。
 - `readOnly: true`（CodeBuddy）写入返回 `read_only` 403；WorkBuddy 能力是 `config=false`，`config get`/`set` 返回 `unsupported`，它的 `models.json` 通过 `provider`/`model` 命令维护。
-- `config extract` 只有 `claudecode`、`codex`、`grok`、`kimi`、`geminicli`、`antigravity` 支持从当前文件回读；其他 CLI 返回 405 `method_not_allowed`，不要反复重试。
+- `config extract` 只有 `claudecode`、`codex`、`grok`、`kimi`、`geminicli` 支持从当前文件回读；其他 CLI 返回 405 `method_not_allowed`，不要反复重试。
 
 ### 2.6 全局提示词
 
@@ -234,7 +234,7 @@ aitoolbox gateway restore --cli <cliKey>
 
 ## 3. `cliKey`、来源类型与能力矩阵
 
-`aitoolbox cli list --json` 是能力的唯一权威来源；下表是 17 个 CLI 的当前矩阵，避免直接调用不支持的能力。
+`aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
 
 | `cliKey` | `kind` | `providerCrud` | `modelCrud` | `config` | `configReadOnly` | `prompts` | `apply` | `test` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -245,7 +245,6 @@ aitoolbox gateway restore --cli <cliKey>
 | `kimi` | database | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
 | `geminicli` | database | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
 | `zcode` | database | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `antigravity` | official | — | — | ✓ | — | ✓ | — | — |
 | `opencode` | file | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
 | `openclaw` | file | ✓ | ✓ | ✓ | — | — | ✓ | ✓ |
 | `pi` | file | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
@@ -256,7 +255,7 @@ aitoolbox gateway restore --cli <cliKey>
 | `workbuddy` | file | ✓ | ✓ | — | — | — | — | ✓ |
 | `codebuddy` | file | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
 
-- `antigravity` 只有 Google OAuth：渠道/模型 CRUD、`apply`、`test`、`fetch-models` 返回 `unsupported`；`config` 与提示词仍可用。
+- Antigravity 不再是静态 `cliKey`：App/CLI 通过内置插件 Agent（`antigravity_app` / `antigravity_cli`）管理，官方账号与提示词在插件页面操作。
 - `workbuddy` 没有独立全局配置文件，`config` 为 `false`；模型走 `provider`/`model` 命令。
 - `codebuddy` 的 `settings.json` 由产品拥有，`config` 可读、`configReadOnly=true`，写入返回 `read_only` 403。
 - 不支持 ≠ 授权失败：`unsupported` 是能力边界，换命令或换 CLI；`read_only` 才是用户策略拒绝。
