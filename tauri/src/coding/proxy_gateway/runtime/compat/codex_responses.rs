@@ -7,13 +7,20 @@
 //!   top-level `access_programs`, `input[]` `configuration_update` items,
 //!   `internal_chat_message_metadata_passthrough`, non-reasoning/non-compaction
 //!   `encrypted_content`, and `function_call.encrypted_function_args`).
-//! - Rewrites call_id-less `function_call_output` items into user messages
-//!   preserving text/image/file content.
+//! - Rewrites orphan tool outputs (`function_call_output` /
+//!   `custom_tool_call_output` with a missing/empty `call_id`, or a non-empty
+//!   `call_id` that has no earlier matching call in a self-contained request)
+//!   into user messages preserving text/image/file content. Orphans are
+//!   deferred past open tool batches so a parallel batch never becomes
+//!   `tool, user, tool`. A request carrying `previous_response_id` keeps
+//!   non-empty call ids untouched: they may pair with the stored response.
 //! - Regroups interleaved developer/system notices out of open parallel
 //!   tool-call batches until the batch closes (or a user turn boundary).
-//! - For strict Moonshot/DeepSeek native Responses upstreams, drops empty
-//!   assistant text messages and hoists mid-batch assistant messages before the
-//!   batch's first tool call.
+//!   Deferred orphan placeholders follow the same rule.
+//! - For strict native Responses upstreams (Moonshot/DeepSeek, Doubao/Ark, or
+//!   any upstream serving a Kimi model), drops empty assistant text messages
+//!   and hoists mid-batch assistant messages before the batch's first tool
+//!   call.
 //! - Deduplicates duplicate JSON object keys (last-value-wins) inside
 //!   historical `function_call.arguments` strings.
 //! - Wraps Responses SSE streams with a protocol-violation-triggered adapter
@@ -53,16 +60,36 @@ pub(crate) fn apply_third_party_native_responses_request_compat(
 ) -> bool {
     let mut changed = false;
     changed |= strip_codex_openai_only_request_fields(body);
-    changed |= rewrite_call_id_less_tool_outputs(body);
+    changed |= rewrite_orphan_tool_outputs(body);
     changed |= normalize_tool_output_grouping(body);
-    if matches!(
-        provider_kind,
-        Some(ProviderBodyCompat::Moonshot | ProviderBodyCompat::DeepSeek)
-    ) {
+    if should_repair_strict_tool_history(body, provider_kind) {
         changed |= repair_strict_tool_history(body);
     }
     changed |= dedup_responses_function_call_arguments(body);
     changed
+}
+
+/// Strict native-Responses history repair targets. Moonshot/DeepSeek are strict
+/// for every model; Ark (Doubao) is the endpoint that rejects assistant
+/// messages wedged inside a tool batch (observed with the Kimi models it
+/// serves), so the whole Doubao provider kind is included. The model-name
+/// fallback covers custom providers that point at Ark/Kimi without a Doubao
+/// provider type.
+fn should_repair_strict_tool_history(
+    body: &Value,
+    provider_kind: Option<ProviderBodyCompat>,
+) -> bool {
+    matches!(
+        provider_kind,
+        Some(
+            ProviderBodyCompat::Moonshot
+                | ProviderBodyCompat::DeepSeek
+                | ProviderBodyCompat::Doubao
+        )
+    ) || body
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| model.trim().to_ascii_lowercase().contains("kimi"))
 }
 
 /// Strip Codex-private `stream_options.reasoning_summary_delivery` from a
@@ -148,47 +175,99 @@ fn strip_codex_private_include_markers(obj: &mut Map<String, Value>) -> bool {
     changed
 }
 
-/// Rewrite top-level `function_call_output` items lacking a non-empty `call_id`
-/// into ordinary user `message` items so strict third-party Responses gateways
-/// do not reject the thread (cc-switch 2b0ec81b).
-pub(crate) fn rewrite_call_id_less_tool_outputs(body: &mut Value) -> bool {
+/// Rewrite orphan tool outputs into ordinary user `message` items so strict
+/// third-party Responses gateways do not reject the whole thread.
+///
+/// An output is orphaned when it has no usable `call_id` (the Codex injected
+/// receipt case, cc-switch 2b0ec81b), or when its non-empty `call_id` does not
+/// match any call item seen earlier in a self-contained request. The latter
+/// happens after compaction or interruption splits a parallel batch. A request
+/// carrying `previous_response_id` keeps non-empty call ids untouched: they may
+/// pair with a call stored in the previous response.
+///
+/// Orphans are held until a non-tool item (except developer/system notices,
+/// which are regrouped later) or the end of `input`, so a parallel output batch
+/// never becomes `tool, user, tool` (cc-switch 9055dd37b / #8136).
+pub(crate) fn rewrite_orphan_tool_outputs(body: &mut Value) -> bool {
+    let has_previous_response_id = body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
     };
+
+    let mut known_call_ids: HashSet<String> = HashSet::new();
+    let mut pending_orphans: Vec<Value> = Vec::new();
+    let mut result: Vec<Value> = Vec::with_capacity(input.len());
     let mut changed = false;
-    for item in input.iter_mut() {
-        if item.get("type").and_then(Value::as_str).map(str::trim) != Some("function_call_output") {
+
+    for item in std::mem::take(input) {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if STRICT_CALL_TYPES.contains(&kind) {
+            flush_pending_orphan_outputs(&mut result, &mut pending_orphans);
+            if let Some(call_id) = call_id_of(&item) {
+                known_call_ids.insert(call_id.to_owned());
+            }
+            result.push(item);
             continue;
         }
-        let has_call_id = item
-            .get("call_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty());
-        if has_call_id {
+        if STRICT_OUTPUT_TYPES.contains(&kind) {
+            let is_orphan = match call_id_of(&item) {
+                Some(call_id) => !has_previous_response_id && !known_call_ids.contains(call_id),
+                None => true,
+            };
+            if is_orphan {
+                pending_orphans.push(item);
+                changed = true;
+            } else {
+                result.push(item);
+            }
             continue;
         }
-        *item = json!({
-            "type": "message",
-            "role": "user",
-            "content": orphan_tool_output_content(item.get("output")),
-        });
-        changed = true;
+        if !matches!(message_role(&item), Some("developer" | "system")) {
+            flush_pending_orphan_outputs(&mut result, &mut pending_orphans);
+        }
+        result.push(item);
     }
+
+    flush_pending_orphan_outputs(&mut result, &mut pending_orphans);
+    *input = result;
     changed
 }
 
-fn orphan_tool_output_content(output: Option<&Value>) -> Vec<Value> {
+fn flush_pending_orphan_outputs(result: &mut Vec<Value>, pending_orphans: &mut Vec<Value>) {
+    for orphan in std::mem::take(pending_orphans) {
+        result.push(orphan_tool_output_as_user_message(&orphan));
+    }
+}
+
+fn orphan_tool_output_as_user_message(item: &Value) -> Value {
+    let call_id = call_id_of(item).unwrap_or_default();
+    let marker = if call_id.is_empty() {
+        ORPHAN_TOOL_OUTPUT_MARKER.to_string()
+    } else {
+        format!("{ORPHAN_TOOL_OUTPUT_MARKER} (call_id: {call_id})")
+    };
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": orphan_tool_output_content(item.get("output"), &marker),
+    })
+}
+
+fn orphan_tool_output_content(output: Option<&Value>, marker: &str) -> Vec<Value> {
     match output {
         Some(Value::String(text)) if !text.is_empty() => {
             vec![json!({
                 "type": "input_text",
-                "text": format!("{ORPHAN_TOOL_OUTPUT_MARKER}\n{text}")
+                "text": format!("{marker}\n{text}")
             })]
         }
         Some(Value::Array(parts)) => {
             let mut content = vec![json!({
                 "type": "input_text",
-                "text": ORPHAN_TOOL_OUTPUT_MARKER
+                "text": marker
             })];
             content.extend(parts.iter().map(|part| {
                 if part
@@ -210,12 +289,12 @@ fn orphan_tool_output_content(output: Option<&Value>) -> Vec<Value> {
         Some(Value::Null | Value::String(_)) | None => {
             vec![json!({
                 "type": "input_text",
-                "text": ORPHAN_TOOL_OUTPUT_MARKER
+                "text": marker
             })]
         }
         Some(other) => vec![json!({
             "type": "input_text",
-            "text": format!("{ORPHAN_TOOL_OUTPUT_MARKER}\n{other}")
+            "text": format!("{marker}\n{other}")
         })],
     }
 }
@@ -223,6 +302,7 @@ fn orphan_tool_output_content(output: Option<&Value>) -> Vec<Value> {
 fn call_id_of(item: &Value) -> Option<&str> {
     item.get("call_id")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|id| !id.is_empty())
 }
 
@@ -236,6 +316,27 @@ fn message_role(item: &Value) -> Option<&str> {
 
 fn is_user_message(item: &Value) -> bool {
     message_role(item) == Some("user")
+}
+
+/// A user message synthesized by [`rewrite_orphan_tool_outputs`]. It carries
+/// no real user turn, so it must not end an open tool batch.
+fn is_orphan_tool_output_placeholder(item: &Value) -> bool {
+    if !is_user_message(item) {
+        return false;
+    }
+    match item.get("content") {
+        Some(Value::String(text)) => text.starts_with(ORPHAN_TOOL_OUTPUT_MARKER),
+        Some(Value::Array(parts)) => parts
+            .first()
+            .and_then(|part| part.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with(ORPHAN_TOOL_OUTPUT_MARKER)),
+        _ => false,
+    }
+}
+
+fn is_user_turn_boundary(item: &Value) -> bool {
+    is_user_message(item) && !is_orphan_tool_output_placeholder(item)
 }
 
 fn is_tool_output_kind(kind: &str) -> bool {
@@ -259,9 +360,10 @@ fn tool_output_positions(
         .collect()
 }
 
-/// Defer developer/system notices interleaved inside open parallel tool-call
-/// batches until the batch closes (stopping at user turn boundaries)
-/// (cc-switch 1fba4e16).
+/// Defer developer/system notices and downgraded orphan tool outputs
+/// interleaved inside open parallel tool-call batches until the batch closes
+/// (stopping at real user turn boundaries) (cc-switch 1fba4e16; orphan
+/// deferral from cc-switch 9055dd37b / #8136).
 pub(crate) fn normalize_tool_output_grouping(body: &mut Value) -> bool {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
@@ -271,7 +373,7 @@ pub(crate) fn normalize_tool_output_grouping(body: &mut Value) -> bool {
     let mut deferred: Vec<Value> = Vec::new();
     let mut changed = false;
 
-    for turn in original.split_inclusive_mut(is_user_message) {
+    for turn in original.split_inclusive_mut(is_user_turn_boundary) {
         let output_positions = tool_output_positions(turn, is_tool_output_kind);
         let mut pending = HashSet::new();
         for (index, slot) in turn.iter_mut().enumerate() {
@@ -294,8 +396,10 @@ pub(crate) fn normalize_tool_output_grouping(body: &mut Value) -> bool {
                     }
                 }
                 _ if !pending.is_empty()
-                    && matches!(message_role(&item), Some("developer" | "system")) =>
+                    && (matches!(message_role(&item), Some("developer" | "system"))
+                        || is_orphan_tool_output_placeholder(&item)) =>
                 {
+                    changed = true;
                     deferred.push(item);
                     continue;
                 }
@@ -315,9 +419,10 @@ pub(crate) fn normalize_tool_output_grouping(body: &mut Value) -> bool {
     changed
 }
 
-/// Strict Moonshot/DeepSeek native Responses history repair: drop empty-text
-/// assistant messages and hoist mid-batch assistant commentary before the
-/// batch's first tool call (cc-switch 1fba4e16).
+/// Strict native Responses history repair: drop empty-text assistant messages
+/// and hoist mid-batch assistant commentary before the batch's first tool call
+/// (cc-switch 1fba4e16). Applied to Moonshot/DeepSeek and Doubao/Ark, plus any
+/// upstream serving a Kimi model.
 pub(crate) fn repair_strict_tool_history(body: &mut Value) -> bool {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
@@ -1206,9 +1311,10 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_call_id_less_tool_outputs_preserves_images_and_text() {
+    fn rewrite_orphan_tool_outputs_preserves_images_and_text() {
         let mut body = json!({
             "input": [
+                {"type": "function_call", "call_id": "c1", "name": "run", "arguments": "{}"},
                 {
                     "type": "function_call_output",
                     "id": "fco_1",
@@ -1225,13 +1331,88 @@ mod tests {
             ]
         });
 
-        assert!(rewrite_call_id_less_tool_outputs(&mut body));
-        assert_eq!(body["input"][0]["type"], "message");
-        assert_eq!(body["input"][0]["role"], "user");
-        assert_eq!(body["input"][0]["content"][1]["text"], "delegated receipt");
-        assert_eq!(body["input"][0]["content"][2]["type"], "input_image");
+        assert!(rewrite_orphan_tool_outputs(&mut body));
         assert_eq!(body["input"][1]["type"], "function_call_output");
         assert_eq!(body["input"][1]["call_id"], "c1");
+        assert_eq!(body["input"][2]["type"], "message");
+        assert_eq!(body["input"][2]["role"], "user");
+        assert_eq!(body["input"][2]["content"][1]["text"], "delegated receipt");
+        assert_eq!(body["input"][2]["content"][2]["type"], "input_image");
+    }
+
+    #[test]
+    fn rewrite_orphan_tool_outputs_downgrades_unknown_call_ids_and_custom_outputs() {
+        let mut body = json!({
+            "input": [
+                {"type": "function_call", "call_id": "call_ok", "name": "run", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_ok", "output": "kept"},
+                {"type": "function_call_output", "call_id": "call_gone", "output": "stale"},
+                {"type": "custom_tool_call", "call_id": "custom_ok", "name": "patch", "input": "{}"},
+                {"type": "custom_tool_call_output", "call_id": "custom_ok", "output": "custom kept"},
+                {"type": "custom_tool_call_output", "call_id": "custom_gone", "output": "custom stale"}
+            ]
+        });
+
+        assert!(rewrite_orphan_tool_outputs(&mut body));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 6);
+        assert_eq!(input[1]["type"], "function_call_output");
+        assert_eq!(input[2]["type"], "message");
+        assert!(input[2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("(call_id: call_gone)"));
+        assert_eq!(input[4]["type"], "custom_tool_call_output");
+        assert_eq!(input[5]["type"], "message");
+        assert!(input[5]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("(call_id: custom_gone)"));
+    }
+
+    #[test]
+    fn rewrite_orphan_tool_outputs_keeps_unknown_ids_with_previous_response_id() {
+        let mut body = json!({
+            "previous_response_id": "resp_1",
+            "input": [
+                {"type": "function_call_output", "call_id": "call_stored", "output": "from previous response"},
+                {"type": "function_call_output", "output": "no id is still orphaned"}
+            ]
+        });
+
+        assert!(rewrite_orphan_tool_outputs(&mut body));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "function_call_output");
+        assert_eq!(input[0]["call_id"], "call_stored");
+        assert_eq!(input[1]["type"], "message");
+    }
+
+    #[test]
+    fn normalize_tool_output_grouping_defers_orphan_placeholder_between_parallel_outputs() {
+        let mut body = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+                {"type": "function_call", "call_id": "c0", "name": "view_image", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c0", "output": "img0"},
+                {"type": "function_call_output", "call_id": "c_missing", "output": "orphan"},
+                {"type": "reasoning", "summary": []},
+                {"type": "function_call_output", "call_id": "c1", "output": "img1"}
+            ]
+        });
+
+        assert!(rewrite_orphan_tool_outputs(&mut body));
+        assert!(normalize_tool_output_grouping(&mut body));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 7);
+        assert_eq!(input[5]["type"], "function_call_output");
+        assert_eq!(input[5]["call_id"], "c1");
+        assert_eq!(input[6]["type"], "message");
+        assert_eq!(input[6]["role"], "user");
+        assert!(input[6]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("orphan"));
     }
 
     #[test]
@@ -1284,6 +1465,85 @@ mod tests {
         assert_eq!(input[1]["content"][0]["text"], "working...");
         assert_eq!(input[2]["type"], "function_call");
         assert_eq!(input[3]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn doubao_kimi_history_drops_empty_assistant_between_call_and_output() {
+        let mut body = json!({
+            "model": "kimi-k3.1-pro",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]},
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        });
+
+        assert!(apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::Doubao),
+        ));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[2]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn doubao_history_hoists_mid_batch_commentary_for_non_kimi_models() {
+        let mut body = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]},
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "working..."}]},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        });
+
+        assert!(apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::Doubao),
+        ));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[1]["role"], "assistant");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[3]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn kimi_model_history_is_repaired_without_known_provider_kind() {
+        let mut body = json!({
+            "model": "moonshot/kimi-k2.7-code",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]},
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        });
+
+        assert!(apply_third_party_native_responses_request_compat(
+            &mut body, None,
+        ));
+        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn healthy_native_responses_history_is_untouched_by_repairs() {
+        let mut body = json!({
+            "model": "kimi-k3.1-pro",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]},
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+            ]
+        });
+
+        assert!(!rewrite_orphan_tool_outputs(&mut body));
+        assert!(!normalize_tool_output_grouping(&mut body));
+        assert!(!repair_strict_tool_history(&mut body));
     }
 
     #[test]

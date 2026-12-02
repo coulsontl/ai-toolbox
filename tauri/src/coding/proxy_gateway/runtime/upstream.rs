@@ -19543,6 +19543,55 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
+    fn doubao_native_responses_body_repairs_kimi_tool_history() {
+        let request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/openai/v1/responses".to_string(),
+            headers: Vec::new(),
+            body: br#"{
+                "model":"kimi-k3.1-pro",
+                "stream":true,
+                "store":false,
+                "input":[
+                    {"type":"message","role":"user","content":[{"type":"input_text","text":"run"}]},
+                    {"type":"function_call","call_id":"c1","name":"exec","arguments":"{}"},
+                    {"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]},
+                    {"type":"function_call_output","call_id":"c1","output":"ok"}
+                ]
+            }"#
+            .to_vec(),
+        };
+        let meta = ProviderGatewayMeta {
+            provider_type: Some("doubao".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let prepared = build_upstream_body_for_provider(
+            &request,
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro",
+            false,
+            false,
+            GatewayCliKey::Codex,
+            Some(AiProtocol::OpenAiResponses),
+            AiProtocol::OpenAiResponses,
+            None,
+            Some(&meta),
+            None,
+            None,
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&prepared.body).unwrap();
+        let input = value["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[2]["type"], "function_call_output");
+    }
+
+    #[test]
     fn xai_responses_passthrough_skips_non_xai_provider() {
         let request = DebugHttpRequest {
             id: 1,

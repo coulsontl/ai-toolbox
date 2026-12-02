@@ -499,7 +499,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - 缺 `Session_id` 时从 header `session_id` 或 header `x-codex-turn-metadata` JSON 中的 `session_id` 推导（不读 body `session_id`）。
 - 保留客户端已有 `Originator`、`Session_id`、`Chatgpt-Account-Id`。
 - 缺 `Chatgpt-Account-Id` 时尽力从 bearer JWT payload 的 OpenAI/ChatGPT account claim 解析。
-- 非 `CodexOfficial` 的 Codex 第三方 provider：`build_upstream_headers` 剥离 ChatGPT 身份头（`chatgpt-account-id`、`openai-organization`、`openai-project`、`version`、`x-oai-*`、`x-openai-*`、`x-responsesapi-*`，保留 `session_id` 与 `x-codex-turn-state`）；同协议原生 Responses 走 `runtime/compat/codex_responses.rs` 清理 Codex 0.163+/0.167+ OpenAI 私有字段、将缺 `call_id` 的 `function_call_output` 转为 user 消息、延后并行工具批次内交错的 developer/system notice、去重历史 `function_call.arguments` 的重复 JSON 键，并在 2xx SSE 上挂载迟到工具参数补全流适配器。
+- 非 `CodexOfficial` 的 Codex 第三方 provider：`build_upstream_headers` 剥离 ChatGPT 身份头（`chatgpt-account-id`、`openai-organization`、`openai-project`、`version`、`x-oai-*`、`x-openai-*`、`x-responsesapi-*`，保留 `session_id` 与 `x-codex-turn-state`）；同协议原生 Responses 走 `runtime/compat/codex_responses.rs` 清理 Codex 0.163+/0.167+ OpenAI 私有字段、将孤儿 `function_call_output` / `custom_tool_call_output`（缺 `call_id`，或自包含请求中找不到前序 call）降级为 user 消息并延迟出并行工具批次、延后批次内交错的 developer/system notice、对 Moonshot/DeepSeek/Doubao（以及 Kimi 模型）修复工具批次内的空 assistant 与中插 assistant、去重历史 `function_call.arguments` 的重复 JSON 键，并在 2xx SSE 上挂载迟到工具参数补全流适配器。
 - 重试边界：HTTP `401`/`402`/`403`（`GatewayFailureKind::Auth`）跳过同 provider 重试（`can_retry_current_provider` 返回 `false`），直接 failover 到下一候选。
 
 响应侧：
@@ -707,7 +707,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧：
 
 - OpenAI Chat target：`metadata.user_id/request_id` 提升，缺 request_id 时生成；按 `reasoning_effort` 写 `thinking.type`。通用 Chat 清理之后顶层 `reasoning_effort` 不直传。
-- OpenAI Responses target：删除 `metadata`。
+- OpenAI Responses target：删除 `metadata`。Codex 原生 Responses 历史走 `codex_responses` 兼容：孤儿 `function_call_output` / `custom_tool_call_output`（`call_id` 缺失，或自包含请求中找不到前序 call）降级为带标记的 user 消息，并延迟到打开的并行工具批次结束之后；Kimi 模型（以及所有 Doubao 模型）还会删除工具批次内的空 assistant 文本，并把中插 assistant 说明提到该批次首个调用之前。带 `previous_response_id` 的增量请求保留非空 call id，避免误伤服务端历史配对。
 
 响应侧：
 
@@ -721,6 +721,10 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 测试：
 
 - `provider_body_compat_doubao_chat_extracts_metadata_and_generates_request_id`
+- `doubao_native_responses_body_repairs_kimi_tool_history`
+- `doubao_kimi_history_drops_empty_assistant_between_call_and_output`
+- `rewrite_orphan_tool_outputs_downgrades_unknown_call_ids_and_custom_outputs`
+- `normalize_tool_output_grouping_defers_orphan_placeholder_between_parallel_outputs`
 
 ### 5.7 Bailian / DashScope / Qwen / Aliyun
 

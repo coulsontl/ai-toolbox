@@ -721,6 +721,7 @@ session key 来源：
 | Copilot token exchange 和 fingerprint headers | `runtime` | Provider auth/header 行为 |
 | Anthropic Bedrock/Vertex URL/header/body 清理 | `runtime` | 平台差异，不是 Anthropic Messages 协议本身 |
 | Codex official Responses body/header 兼容 | `runtime` | 官方上游约束，不是通用 Responses 协议 |
+| Codex 第三方 native Responses 历史修复 | `runtime/compat/codex_responses.rs` | 只针对非 CodexOfficial 的 Responses 直通上游；依赖 provider type/model 与请求历史，不进入通用转换 |
 | xAI native Responses namespace/sanitize | `runtime/compat/xai_responses.rs` | 只针对 xAI 严格 Responses endpoint 的 provider 方言 |
 | DeepSeek legacy `/beta/completions` | `runtime` | Legacy completions 不属于聊天转换矩阵 |
 | Bailian Chat SSE 过滤 | `runtime` | Provider stream quirk |
@@ -1112,6 +1113,7 @@ single/failover 接管写入的 `supports_websockets` 描述本机网关能力�
 | `tauri/src/coding/proxy_gateway/runtime/middleware.rs` | request-scoped middleware context 和 middleware 实现 |
 | `tauri/src/coding/proxy_gateway/runtime/pipeline.rs` | middleware pipeline 与 executor customizer 骨架 |
 | `tauri/src/coding/proxy_gateway/runtime/compat/provider_kind.rs` | providerType alias（`_`→`-` 归一化）、target protocol guard 与 `ProviderBodyCompat` 分类 |
+| `tauri/src/coding/proxy_gateway/runtime/compat/codex_responses.rs` | 第三方原生 Responses 直通请求历史修复：Codex 私有字段清理、孤儿工具输出降级/延迟、批次内通知与助手消息重排、历史参数去重，以及迟到工具参数/身份 SSE 补全 |
 | `tauri/src/coding/proxy_gateway/runtime/compat/codex_responses_compact.rs` | Codex `/responses/compact` 端点识别与 Chat/Anthropic/Gemini fallback |
 | `tauri/src/coding/proxy_gateway/runtime/compat/codex_remote_compaction.rs` | Codex remote compaction v2：`compaction_trigger` 识别、摘要请求改写、AES-GCM capsule、HTTP SSE 与 WS 裸 JSON 帧合成 |
 | `tauri/src/coding/proxy_gateway/runtime/content_encoding.rs` | 入站/上游 content-encoding 解压（gzip/br/zstd 等）与 16 MiB 上限 |
