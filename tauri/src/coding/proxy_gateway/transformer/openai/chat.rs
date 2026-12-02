@@ -4,6 +4,7 @@ use super::super::llm::{
     MessageContentPart, Request, RequestType, Response, ResponseCustomTool, ResponseCustomToolCall,
     StreamOptions, Tool, ToolCall, Usage, TOOL_TYPE_FUNCTION, TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
+use super::super::shared::system_messages::is_instruction_role;
 use super::super::shared::tool_media::{
     cleaned_tool_result_text, plan_tool_result_images, ToolImage, ToolImageScope,
     TOOL_RESULT_MEDIA_MOVED_MARKER,
@@ -592,7 +593,11 @@ fn llm_messages_to_chat(messages: Vec<Message>, api_format: Option<ApiFormat>) -
                 queue_chat_tool_media(&mut pending_media, &call_id, plan.images);
                 continue;
             }
-        } else {
+        } else if !is_instruction_role(&message.role) {
+            // Do not flush mid-batch tool media or deferred orphan outputs on
+            // `system`/`developer` reminders: `normalize_chat_system_messages`
+            // hoists or defers them past the open tool batch, so flushing a
+            // synthetic `user` image message here would split parallel results.
             flush_chat_tool_media(&mut converted, &mut pending_media);
             converted.extend(deferred_orphan_outputs.drain(..));
         }

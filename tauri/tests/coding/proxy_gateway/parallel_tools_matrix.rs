@@ -479,21 +479,28 @@ fn responses_commentary_before_between_and_after_calls_keeps_one_assistant_turn(
         let (calls, results) = single_batch_ids(target, &body);
         assert_eq!(calls, ["tool_a", "tool_b"]);
         assert_eq!(results, calls);
-        for text in ["before", "between", "after"] {
+        for text in ["before", "between", "after", "inspect both"] {
             assert_eq!(body.to_string().matches(text).count(), 1, "{body}");
         }
-        // Unsigned reasoning cannot be replayed as an Anthropic thinking
-        // block, so it is dropped there; Chat/Gemini still carry it.
-        if target == AiProtocol::AnthropicMessages {
-            assert!(!body.to_string().contains("inspect both"), "{body}");
-        } else {
-            assert_eq!(
-                body.to_string().matches("inspect both").count(),
-                1,
-                "{body}"
-            );
-        }
     }
+    // Claude models require signed Anthropic thinking blocks, so unsigned
+    // reasoning is dropped there while commentary and tool calls still stay in
+    // one assistant turn; non-Claude `/anthropic` models (like `fixture-model`
+    // above) keep unsigned reasoning blocks.
+    let mut claude_request = responses_request(input);
+    claude_request["model"] = json!("claude-sonnet-4-6");
+    let claude_body = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        claude_request,
+    )
+    .unwrap();
+    let (calls, results) = single_batch_ids(AiProtocol::AnthropicMessages, &claude_body);
+    assert_eq!(calls, ["tool_a", "tool_b"]);
+    assert_eq!(results, calls);
+    for text in ["before", "between", "after"] {
+        assert_eq!(claude_body.to_string().matches(text).count(), 1, "{claude_body}");
+    }
+    assert!(!claude_body.to_string().contains("inspect both"), "{claude_body}");
 }
 
 #[test]

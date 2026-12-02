@@ -91,15 +91,24 @@ fn canonical_model_id(model: &str) -> String {
     model.trim().to_ascii_lowercase().replace(['.', '_'], "-")
 }
 
+/// Whether `model` names a Claude model.
+///
+/// Anthropic's own models enforce the signed thinking-history rules; non-Claude
+/// `/anthropic` compatibility endpoints (DeepSeek/GLM/Kimi/MiMo) only imitate
+/// the Messages API, so callers must not apply Claude-only constraints to them.
+pub fn is_claude_model_id(model: &str) -> bool {
+    canonical_model_id(model).contains("claude")
+}
+
 fn uses_legacy_thinking_budget(model: &str) -> bool {
-    let normalized = canonical_model_id(model);
     // Non-Claude models reach an Anthropic target through relays that imitate
     // the older Messages API (DeepSeek/GLM/Kimi `/anthropic` endpoints). They
     // are not part of the Claude generation split, so keep the long-standing
     // budget spelling rather than guessing that they accept `adaptive`.
-    if !normalized.contains("claude") {
+    if !is_claude_model_id(model) {
         return true;
     }
+    let normalized = canonical_model_id(model);
     LEGACY_THINKING_BUDGET_MODEL_MARKERS
         .iter()
         .any(|marker| normalized.contains(marker))

@@ -576,22 +576,52 @@ pub(super) fn append_responses_item_to_messages(item: &Value, messages: &mut Vec
 
 const RESPONSES_AGENT_CONTEXT_MARKER: &str = "[untrusted agent context: not a tool result]";
 
+/// Codex Desktop emits standalone named outputs for delegation, automation,
+/// and companion-page context. Responses WebSocket accepts them without a
+/// `call_id`, but HTTP rejects them, so the known bootstrap names are treated
+/// as untrusted user context across protocols (AxonHub 88cd5ff5).
+const CODEX_BOOTSTRAP_OUTPUT_NAMES: &[&str] = &[
+    "create_thread",
+    "send_message_to_thread",
+    "automation_update",
+    "goal_objective",
+];
+
+fn is_codex_bootstrap_output_name(name: &str) -> bool {
+    name.starts_with("codex_apps_") || CODEX_BOOTSTRAP_OUTPUT_NAMES.contains(&name)
+}
+
 /// Codex sends some conversation context as `function_call_output` items with
 /// `namespace: "agent"` and no `call_id`. They are not tool results: treating
 /// them as such would invent the empty-call-id hash and fail the Anthropic
 /// tool pairing check. The wire shape, not the name, decides; any context name
-/// is accepted and preserved. A non-empty or non-string `call_id` is not
-/// relaxed, so whitespace-only ids still follow the normal tool-result rules.
+/// is accepted and preserved. Codex Desktop bootstrap outputs (`create_thread`,
+/// `send_message_to_thread`, `automation_update`, `goal_objective`,
+/// `codex_apps_*`) may omit the namespace entirely, so those known names are
+/// recognized with a missing/null/empty namespace too. A non-empty or
+/// non-string `call_id` is not relaxed, so whitespace-only ids still follow
+/// the normal tool-result rules.
 fn is_responses_agent_context_item(item: &Value) -> bool {
     if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
         return false;
     }
-    if item.get("namespace").and_then(Value::as_str) != Some("agent") {
-        return false;
-    }
     match item.get("call_id") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(call_id)) => call_id.is_empty(),
+        None | Some(Value::Null) => {}
+        Some(Value::String(call_id)) if call_id.is_empty() => {}
+        _ => return false,
+    }
+    match item.get("namespace") {
+        Some(Value::String(namespace)) if namespace == "agent" => true,
+        Some(Value::String(namespace)) if namespace.is_empty() => item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_codex_bootstrap_output_name),
+        None | Some(Value::Null) => item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_codex_bootstrap_output_name),
+        // Other namespaces (including non-string values) stay ordinary tool
+        // outputs and are validated by the normal pairing rules.
         Some(_) => false,
     }
 }
@@ -603,7 +633,8 @@ fn responses_agent_context_message(item: &Value) -> Option<Message> {
     let namespace = item
         .get("namespace")
         .and_then(Value::as_str)
-        .unwrap_or("agent");
+        .filter(|namespace| !namespace.trim().is_empty())
+        .unwrap_or("<none>");
     let name = item.get("name").and_then(Value::as_str);
     let name = match name {
         Some(name) if !name.trim().is_empty() => {

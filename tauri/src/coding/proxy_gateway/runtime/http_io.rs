@@ -333,6 +333,11 @@ pub(super) struct DebugHttpResponse {
     /// for non-streaming responses. Drives `success` in observability instead of
     /// the (already-sent) HTTP status code.
     pub(super) stream_outcome: GatewayStreamOutcome,
+    /// Whether a protocol terminal event actually reached the client. A
+    /// protocol-legal `response.incomplete` (e.g. `max_tokens`) and a bare EOF
+    /// truncation both classify as `Incomplete`; only the latter is an upstream
+    /// failure, so health correction keys off this flag.
+    pub(super) stream_terminal_delivered: bool,
     /// Native-tool and rewrite markers for the detail dialog. Persisted only in
     /// the JSONL detail, never in the SQLite summary.
     pub(super) observations: super::observations::RequestObservations,
@@ -675,6 +680,7 @@ pub(super) fn json_response(
         source_protocol: None,
         target_protocol: None,
         stream_outcome: GatewayStreamOutcome::NotStreaming,
+        stream_terminal_delivered: false,
         observations: Default::default(),
     }
 }
@@ -733,6 +739,7 @@ pub(super) fn empty_response(
         source_protocol: None,
         target_protocol: None,
         stream_outcome: GatewayStreamOutcome::NotStreaming,
+        stream_terminal_delivered: false,
         observations: Default::default(),
     }
 }
@@ -1131,6 +1138,7 @@ async fn write_streaming_body(
         response.token_usage = usage_collector.finish(cli_key);
     }
     response.stream_outcome = outcome;
+    response.stream_terminal_delivered = terminal_kind_delivered.is_some();
     response
         .observations
         .observe_used_markers(used_tool_scanner.kinds());
@@ -1575,6 +1583,7 @@ mod tests {
             source_protocol: Some(AiProtocol::OpenAiResponses),
             target_protocol: Some(AiProtocol::OpenAiResponses),
             stream_outcome: GatewayStreamOutcome::NotStreaming,
+            stream_terminal_delivered: false,
             observations: Default::default(),
             note: "streaming forwarded to provider id=provider-1 name=Provider One".to_string(),
         }
@@ -1739,6 +1748,35 @@ mod tests {
         assert_eq!(response.token_usage.total_tokens(), None);
         assert!(response.first_token_ms.is_some());
         assert_eq!(response.error_category, None);
+    }
+
+    /// A protocol-legal `response.incomplete` terminal reached the client: the
+    /// outcome is Incomplete, but the terminal-delivered flag tells the health
+    /// amendment this was not an upstream failure.
+    #[tokio::test]
+    async fn delivered_incomplete_terminal_is_incomplete_and_marked_delivered() {
+        let (response, result, received) = run_stream_test(vec![Ok(
+            b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"status\":\"incomplete\"}}\n\n"
+                .to_vec(),
+        )])
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Incomplete);
+        assert!(response.stream_terminal_delivered);
+        assert!(received.contains("response.incomplete"));
+    }
+
+    /// An EOF truncation without a terminal event also classifies as Incomplete,
+    /// but no terminal was delivered, so it must stay countable as a failure.
+    #[tokio::test]
+    async fn eof_truncated_stream_is_incomplete_without_terminal_delivery() {
+        let (response, result, received) =
+            run_stream_test(vec![Ok(b"data: {\"type\":\"response.created\"}\n\n".to_vec())])
+                .await;
+        assert!(result.is_ok());
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Incomplete);
+        assert!(!response.stream_terminal_delivered);
+        assert!(!received.contains("response.completed"));
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 use crate::coding::proxy_gateway::transformer::llm::{
     ApiFormat, Message, MessageContent, Request, RequestType, TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
+use crate::coding::proxy_gateway::transformer::shared::system_messages::is_instruction_role;
 use crate::coding::proxy_gateway::transformer::shared::{
     downgrade_instruction_message, instruction_hoist_plan, placement_for_api_format,
     should_emit_openai_request_metadata, stop_from_value, stop_to_value, tool_choice_from_openai,
@@ -218,6 +219,10 @@ pub fn llm_request_to_responses(request: Request) -> Value {
         &request.messages,
         placement_for_api_format(request.api_format),
     );
+    // A mid-turn instruction message must not split `function_call` from its
+    // `function_call_output` items (or parallel outputs from each other).
+    let mut in_tool_batch = false;
+    let mut deferred_mid_instructions: Vec<Message> = Vec::new();
     for (message_index, message) in request.messages.into_iter().enumerate() {
         message_input_offsets.push(input.len());
         if hoist_instructions[message_index] {
@@ -231,8 +236,33 @@ pub fn llm_request_to_responses(request: Request) -> Value {
         // Instruction messages written in place (Anthropic/Claude Code sources) are
         // downgraded to `user`: hoisting them would rewrite the prompt head every
         // turn and break upstream prefix caching (see `shared/system_messages.rs`).
+        let was_instruction = is_instruction_role(&message.role);
         let message = downgrade_instruction_message(message);
+        if was_instruction {
+            if in_tool_batch {
+                deferred_mid_instructions.push(message);
+            } else {
+                append_llm_message_as_responses_input(
+                    message,
+                    &mut input,
+                    &mut custom_tool_call_ids,
+                );
+            }
+            continue;
+        }
+        if message.role == "tool" {
+            append_llm_message_as_responses_input(message, &mut input, &mut custom_tool_call_ids);
+            in_tool_batch = true;
+            continue;
+        }
+        for deferred in deferred_mid_instructions.drain(..) {
+            append_llm_message_as_responses_input(deferred, &mut input, &mut custom_tool_call_ids);
+        }
+        in_tool_batch = !message.tool_calls.is_empty();
         append_llm_message_as_responses_input(message, &mut input, &mut custom_tool_call_ids);
+    }
+    for deferred in deferred_mid_instructions {
+        append_llm_message_as_responses_input(deferred, &mut input, &mut custom_tool_call_ids);
     }
     message_input_offsets.push(input.len());
     if let Some(fragments) = raw_input_items.as_mut().and_then(Value::as_array_mut) {

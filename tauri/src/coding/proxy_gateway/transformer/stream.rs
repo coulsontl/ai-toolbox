@@ -2051,9 +2051,19 @@ fn responses_tool_arguments_complete(
     arguments: &str,
     context: Option<&CodexToolContext>,
 ) -> bool {
-    if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL || is_custom_tool_chat_name(tool_name, context)
-    {
-        return serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object());
+    if is_custom_tool_chat_name(tool_name, context) {
+        // Codex wrapping presents a custom tool as `{"input": string}` over the
+        // Chat wire; an object without a string `input` (e.g. `{}`) is not
+        // executable, so the required field must survive the cut too.
+        return serde_json::from_str::<Value>(arguments)
+            .ok()
+            .is_some_and(|value| value.get("input").and_then(Value::as_str).is_some());
+    }
+    if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
+        // A direct Responses custom tool (Chat-compat `response_custom_tool_call`)
+        // carries the model's raw free text, not a JSON wrapper. Any non-empty
+        // input is executable; requiring a JSON object would reject every cut.
+        return !arguments.trim().is_empty();
     }
     if is_tool_search_chat_name(tool_name, context) {
         return serde_json::from_str::<Value>(arguments)

@@ -6,7 +6,8 @@ use super::super::llm::{
 use super::super::shared::signature::{decode_signature_for, SignatureProvider};
 use super::super::shared::thinking_config::{
     anthropic_accepts_unsigned_tool_history, anthropic_thinking_cannot_be_disabled,
-    anthropic_thinking_plan, clamp_anthropic_thinking_plan, AnthropicThinkingPlan,
+    anthropic_thinking_plan, clamp_anthropic_thinking_plan, is_claude_model_id,
+    AnthropicThinkingPlan,
 };
 use super::super::shared::tool_media::{
     inline_image_data, plan_tool_result_blocks, ToolImage, ToolImageScope, ToolResultBlock,
@@ -56,6 +57,7 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         .get(ANTHROPIC_ARRAY_INSTRUCTIONS_KEY)
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_claude_model = is_claude_model_id(&request.model);
     let request_messages = request.messages;
     let mut index = 0;
     while index < request_messages.len() {
@@ -119,6 +121,14 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
                 0,
                 anthropic_thinking_block(message, reasoning.unwrap_or("")),
             );
+        } else if !is_claude_model {
+            // DeepSeek/GLM/Kimi/MiMo `/anthropic` endpoints imitate the older
+            // Messages API and accept unsigned thinking history, so keep the
+            // reasoning text instead of dropping it for Claude-only signature
+            // rules. Without a signature the block is still plain thinking.
+            if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+                content.insert(0, anthropic_thinking_block(message, reasoning));
+            }
         }
         if let Some(redacted) = message.redacted_reasoning_content.as_deref() {
             if !redacted.is_empty() {
@@ -216,12 +226,21 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         .map(|plan| clamp_anthropic_thinking_plan(plan, resolved_max_tokens));
     let thinking_plan =
         adjust_thinking_plan_for_unsigned_history(&request.model, thinking_plan, &body)?;
+    // Anthropic rejects `temperature` / `top_p` alongside an enabled thinking
+    // budget (cc-switch transform_codex_anthropic.rs). Disabled / EffortOnly
+    // plans keep normal sampling, so the parameters still pass through.
+    let thinking_enabled = matches!(
+        thinking_plan,
+        Some(AnthropicThinkingPlan::Budget { .. } | AnthropicThinkingPlan::Adaptive { .. })
+    );
     apply_anthropic_thinking(&mut body, thinking_plan);
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    if let Some(top_p) = request.top_p {
-        body["top_p"] = json!(top_p);
+    if !thinking_enabled {
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(top_p) = request.top_p {
+            body["top_p"] = json!(top_p);
+        }
     }
     if let Some(stream) = request.stream {
         body["stream"] = json!(stream);
@@ -308,7 +327,17 @@ fn adjust_thinking_plan_for_unsigned_history(
     let Some(plan) = plan else {
         return Ok(None);
     };
-    if matches!(plan, AnthropicThinkingPlan::Disabled) {
+    // Claude-only signature rules do not apply to `/anthropic` compatibility
+    // relays (DeepSeek/GLM/Kimi/MiMo): their second tool round keeps thinking.
+    if !is_claude_model_id(model) {
+        return Ok(Some(plan));
+    }
+    // `EffortOnly` already means "do not write `thinking`"; rewriting it as
+    // `disabled` would 400 on models that reject the disabled state.
+    if matches!(
+        plan,
+        AnthropicThinkingPlan::Disabled | AnthropicThinkingPlan::EffortOnly { .. }
+    ) {
         return Ok(Some(plan));
     }
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
@@ -326,16 +355,14 @@ fn adjust_thinking_plan_for_unsigned_history(
         )));
     }
     Ok(match plan {
-        // Already disabled; nothing to degrade.
-        AnthropicThinkingPlan::Disabled => Some(plan),
+        // Already disabled or effort-only; never rewrite as disabled.
+        AnthropicThinkingPlan::Disabled | AnthropicThinkingPlan::EffortOnly { .. } => Some(plan),
         // Legacy `enabled + budget_tokens` models default to thinking off when
         // the field is omitted; writing `disabled` is unnecessary.
         AnthropicThinkingPlan::Budget { .. } => None,
         // Adaptive models need an explicit `disabled` to override an adaptive
         // default.
-        AnthropicThinkingPlan::Adaptive { .. } | AnthropicThinkingPlan::EffortOnly { .. } => {
-            Some(AnthropicThinkingPlan::Disabled)
-        }
+        AnthropicThinkingPlan::Adaptive { .. } => Some(AnthropicThinkingPlan::Disabled),
     })
 }
 
@@ -445,7 +472,103 @@ fn normalize_anthropic_history(body: &mut Value) -> Result<(), ProtocolConversio
             }),
         );
     }
+    merge_adjacent_anthropic_messages(messages);
+    trim_trailing_assistant_text(messages)?;
     validate_anthropic_tool_pairs(messages)
+}
+
+/// Collapses adjacent same-role messages.
+///
+/// Empty-message cleanup and the synthetic leading user can leave two user (or
+/// two assistant) turns next to each other. Anthropic requires alternating
+/// roles, and tool results in a merged user turn must precede its text/image
+/// blocks; assistant thinking blocks must stay in front of a merged tool turn.
+fn merge_adjacent_anthropic_messages(messages: &mut Vec<Value>) {
+    let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages.drain(..) {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut content = message
+            .get("content")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(previous) = merged.last_mut() {
+            if previous.get("role").and_then(Value::as_str) == Some(role.as_str()) {
+                let previous_content = previous
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
+                    .expect("merged messages always carry a content array");
+                previous_content.append(&mut content);
+                order_merged_anthropic_blocks(previous_content, role.as_str());
+                continue;
+            }
+        }
+        let mut message = message;
+        message["content"] = Value::Array(content);
+        merged.push(message);
+    }
+    *messages = merged;
+}
+
+/// Stable partition keeping the role-specific ordering Anthropic validates.
+fn order_merged_anthropic_blocks(content: &mut [Value], role: &str) {
+    let priority = |block: &Value| -> u8 {
+        let block_type = block.get("type").and_then(Value::as_str);
+        match (role, block_type) {
+            // Every tool_result block must precede text/image in a user turn.
+            ("user", Some("tool_result")) => 0,
+            ("user", _) => 1,
+            // Thinking blocks must lead a merged assistant turn.
+            ("assistant", Some("thinking" | "redacted_thinking")) => 0,
+            ("assistant", _) => 1,
+            _ => 0,
+        }
+    };
+    content.sort_by_key(priority);
+}
+
+/// Anthropic rejects an assistant prefill whose final text ends in whitespace,
+/// and whitespace-only text blocks are invalid at any position. Trim the very
+/// last block of a trailing assistant turn; the caller drops the message when
+/// no representable content is left.
+fn trim_trailing_assistant_text(messages: &mut Vec<Value>) -> Result<(), ProtocolConversionError> {
+    let Some(last) = messages.last_mut() else {
+        return Ok(());
+    };
+    if last.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Ok(());
+    }
+    let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if let Some(block) = content.last_mut() {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            let trimmed = block
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim_end)
+                .unwrap_or_default();
+            if trimmed.is_empty() {
+                content.pop();
+            } else if block.get("text").and_then(Value::as_str) != Some(trimmed) {
+                block["text"] = json!(trimmed);
+            }
+        }
+    }
+    let remaining_empty = content.is_empty();
+    if remaining_empty {
+        messages.pop();
+    }
+    if messages.is_empty() {
+        return Err(ProtocolConversionError::Transform(
+            "Anthropic request has no non-empty messages".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_anthropic_tool_pairs(messages: &[Value]) -> Result<(), ProtocolConversionError> {

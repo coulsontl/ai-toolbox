@@ -12,6 +12,7 @@ use super::super::shared::tool_media::{
     cleaned_tool_result_text, inline_image_data, plan_tool_result_images, ToolImageScope,
     ToolResultMediaPlan, TOOL_RESULT_MEDIA_ATTACHED_MARKER,
 };
+use super::super::shared::tool_schema::sanitize_schema_required_null_recursive;
 use super::super::shared::{
     budget_tokens_to_reasoning_effort, extract_error_code, extract_error_message,
     extract_error_type, instruction_hoist_plan, json_string, normalize_function_parameters_owned,
@@ -485,9 +486,19 @@ fn is_gemini_document_mime(mime: &str) -> bool {
 /// `fileData` for images needs `mimeType`; unknown extensions stay unset
 /// rather than guessing a wrong value (AxonHub 833853eb / cbe84256).
 fn gemini_image_mime_from_url(url: &str) -> Option<&'static str> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
-    match extension.as_str() {
+    // Only the last path segment's extension counts. Strip query/fragment
+    // first so a pathless URL (`https://example.com?next=https://.../a.png`)
+    // never splits on a `/` inside the query, then strip `scheme://authority`
+    // so a domain like `example.png` or an earlier segment (`/v1.png/raw`) is
+    // never mistaken for a file extension.
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let path = match without_query.split_once("://") {
+        Some((_, authority_and_path)) => authority_and_path.split_once('/')?.1,
+        None => without_query,
+    };
+    let file_name = path.rsplit('/').next()?;
+    let (_, extension) = file_name.rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
@@ -823,7 +834,27 @@ enum GeminiFunctionParameters {
 }
 
 fn gemini_function_parameters_value(parameters: Value) -> GeminiFunctionParameters {
-    let mut schema = normalize_function_parameters_owned(Some(parameters));
+    let Value::Object(_) = parameters else {
+        return GeminiFunctionParameters::Schema(empty_gemini_function_parameters());
+    };
+    // Clean the schema before deciding the wire path: `parametersJsonSchema`
+    // keeps the caller's structure (root `anyOf` / `oneOf` / `$ref`), so
+    // forcing `type: "object"` + `properties: {}` first would destroy it.
+    let mut schema = parameters;
+    strip_gemini_json_schema_meta(&mut schema);
+    sanitize_schema_required_null_recursive(&mut schema);
+    // A root-level union or reference has no object shape the legacy Gemini
+    // `Schema` message can express (its root must be an object), so it always
+    // keeps the full JSON Schema instead of growing a synthetic root object.
+    let root_union = schema.as_object().is_some_and(|object| {
+        ["anyOf", "oneOf", "$ref"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+    });
+    if root_union || requires_parameters_json_schema(&schema) {
+        return GeminiFunctionParameters::JsonSchema(schema);
+    }
+    let mut schema = normalize_function_parameters_owned(Some(schema));
     if let Some(object) = schema.as_object_mut() {
         if object.get("type").and_then(Value::as_str) == Some("object")
             && !object.contains_key("properties")
@@ -831,12 +862,7 @@ fn gemini_function_parameters_value(parameters: Value) -> GeminiFunctionParamete
             object.insert("properties".to_string(), json!({}));
         }
     }
-    strip_gemini_json_schema_meta(&mut schema);
-    if requires_parameters_json_schema(&schema) {
-        GeminiFunctionParameters::JsonSchema(schema)
-    } else {
-        GeminiFunctionParameters::Schema(schema)
-    }
+    GeminiFunctionParameters::Schema(schema)
 }
 
 fn empty_gemini_function_parameters() -> Value {
@@ -1471,6 +1497,24 @@ fn gemini_stop_sequences(stop: Option<Stop>) -> Option<Vec<String>> {
     }
 }
 
+/// Extract a function name from an allowed-tools selector. Chat uses the
+/// nested `{type:"function", function:{name}}` shape, Responses uses the flat
+/// `{type:"function", name}` shape; non-function selectors (e.g. MCP) are not
+/// pinned as function names.
+fn gemini_allowed_function_name(tool: &Value) -> Option<&str> {
+    if tool.get("type").and_then(Value::as_str) != Some("function") {
+        return None;
+    }
+    tool.get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+        })
+}
+
 fn gemini_tool_config(choice: Option<ToolChoice>) -> Option<Value> {
     match choice {
         Some(ToolChoice::String(choice)) => Some(json!({
@@ -1482,19 +1526,30 @@ fn gemini_tool_config(choice: Option<ToolChoice>) -> Option<Value> {
                 }
             }
         })),
-        // Gemini has no subset-aware tool choice; keep the caller's mode and
-        // drop the permitted subset (AxonHub d5237439). A subset without a
-        // mode behaves like a type-only choice: ANY without pinned names.
-        Some(ToolChoice::AllowedTools(allowed)) => Some(json!({
-            "functionCallingConfig": {
-                "mode": match allowed.mode.as_deref() {
-                    Some("none") => "NONE",
-                    Some("required") | Some("any") => "ANY",
-                    Some("auto") => "AUTO",
-                    _ => "ANY",
+        // Gemini pins the permitted subset through `allowedFunctionNames`
+        // when the mode is ANY (AxonHub 81029467). AUTO/NONE cannot name
+        // functions, so they keep the mode only. A subset without a mode
+        // behaves like a type-only choice: ANY constrained to the subset.
+        Some(ToolChoice::AllowedTools(allowed)) => {
+            let mode = match allowed.mode.as_deref() {
+                Some("none") => "NONE",
+                Some("required") | Some("any") => "ANY",
+                Some("auto") => "AUTO",
+                _ => "ANY",
+            };
+            let mut function_calling_config = json!({ "mode": mode });
+            if mode == "ANY" {
+                let allowed_names = allowed
+                    .tools
+                    .iter()
+                    .filter_map(gemini_allowed_function_name)
+                    .collect::<Vec<_>>();
+                if !allowed_names.is_empty() {
+                    function_calling_config["allowedFunctionNames"] = json!(allowed_names);
                 }
             }
-        })),
+            Some(json!({ "functionCallingConfig": function_calling_config }))
+        }
         // A type-only tool choice (e.g. "image_generation") has no function
         // name to constrain; emit ANY so Gemini still requires a tool call
         // without pinning to an empty/invalid function name.

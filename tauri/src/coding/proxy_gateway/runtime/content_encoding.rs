@@ -207,8 +207,23 @@ pub(super) fn is_streaming_gzip_encoding(content_encoding: &str) -> bool {
 /// decoded in order, and a missing or corrupt trailer fails the stream instead
 /// of looking like a clean end of body.
 pub(super) fn decode_gzip_body_stream(inner: DebugBodyStream) -> DebugBodyStream {
+    decode_gzip_body_stream_with_prefix(inner, "privacy_stream_decode_failed")
+}
+
+/// Incrementally decompress a gzip body stream, tagging failures with
+/// `error_prefix`.
+///
+/// The privacy restore path keeps `privacy_stream_decode_failed` (the writer
+/// maps it to `privacy_restore_failed`). Cross-protocol / Ollama conversion has
+/// no privacy mapping, so it passes `upstream_stream_decode_failed` to avoid
+/// reporting a non-privacy decode failure as a privacy one.
+pub(super) fn decode_gzip_body_stream_with_prefix(
+    inner: DebugBodyStream,
+    error_prefix: &'static str,
+) -> DebugBodyStream {
     Box::pin(GzipBodyStream {
         inner,
+        error_prefix,
         decompressor: flate2::Decompress::new(false),
         crc: flate2::Crc::new(),
         phase: GzipPhase::Header,
@@ -231,6 +246,7 @@ enum GzipPhase {
 
 struct GzipBodyStream {
     inner: DebugBodyStream,
+    error_prefix: &'static str,
     decompressor: flate2::Decompress,
     crc: flate2::Crc,
     phase: GzipPhase,
@@ -245,7 +261,7 @@ impl GzipBodyStream {
     /// Fail the stream, marking it finished so no further items are produced.
     fn fail(&mut self, detail: impl std::fmt::Display) -> Poll<Option<Result<Vec<u8>, String>>> {
         self.finished = true;
-        Poll::Ready(Some(Err(format!("privacy_stream_decode_failed: {detail}"))))
+        Poll::Ready(Some(Err(format!("{}: {detail}", self.error_prefix))))
     }
 
     /// Pull the next upstream chunk into `pending`, or observe the transport end.

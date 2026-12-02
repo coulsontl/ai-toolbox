@@ -99,7 +99,7 @@ pub fn normalize_function_parameters(parameters: Option<&Value>) -> Value {
 /// Recursively remove invalid `required: null` (or non-array `required`) fields
 /// emitted by some MCP/Codex schemas that strict OpenAI-compatible upstreams
 /// reject with HTTP 400 (cc-switch d5dfa830). Preserves `additionalProperties`.
-fn sanitize_schema_required_null_recursive(value: &mut Value) {
+pub(crate) fn sanitize_schema_required_null_recursive(value: &mut Value) {
     match value {
         Value::Object(object) => {
             if let Some(required) = object.get("required") {

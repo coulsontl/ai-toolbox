@@ -120,7 +120,7 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 | Source terminal | Anthropic target | Chat target | Responses target | Gemini target | Runtime health / failover |
 |---|---|---|---|---|---|
 | Responses `failed` / `status=failed` | `event:error` / JSON `{type:"error",error:{...}}`；保留 message/type/code；**禁止** `message_stop` / `end_turn` | SSE/JSON `{error:{message,type,code}}`；**禁止** `finish_reason=error` + `[DONE]` | `response.failed` | Gemini error envelope；**禁止** `finishReason=STOP` | 视为失败，可 retry/failover |
-| Responses `incomplete` / `length` | 正常 finish（`max_tokens` 等） | `finish_reason=length` | **有意 bridge**：`response.completed` + `status=incomplete`（不是官方 `response.incomplete` 事件名）；`incomplete_details` 仅可选增强 | `finishReason=MAX_TOKENS` | 合法终态，不扣 health |
+| Responses `incomplete` / `length` | 正常 finish（`max_tokens` 等） | `finish_reason=length` | **`event: response.incomplete` + `status=incomplete` + `incomplete_details`**（入站/聚合/健康判定同时兼容历史 `response.completed` + `status=incomplete`） | `finishReason=MAX_TOKENS` | 已送达的合法终态不扣 health；仅未送达终态的 EOF 截断扣 `EmptyResponse`（`!stream_terminal_delivered`） |
 | Responses `cancelled` / `canceled` | 当前跨协议仍可能 best-effort 正常 finish（无 1:1 cancellation terminal）；**runtime 侧保持 health-neutral，不 retry/failover** | 非官方 `finish_reason=cancelled` bridge 仍存在 | `response.cancelled` + `status=canceled` | 可能 `STOP` best-effort | 合法终态，不扣 health |
 
 测试锚点：`responses_failed_stream_to_anthropic_emits_error_not_message_stop`、`responses_failed_stream_to_chat_emits_error_envelope`、`responses_failed_stream_to_gemini_emits_error_not_stop`、`responses_failed_json_to_*`。
@@ -416,7 +416,11 @@ provider raw stream filter 必须发生在 protocol SSE conversion 之前。
 
 StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、Anthropic model 回写包装器、pipeline 反向包装器 `wrap_pipeline_outbound_sse_stream`）的未完成事件缓冲受 `transformer/sse.rs::MAX_SSE_EVENT_BYTES`（64 MiB）约束：StreamKernel 以目标协议错误事件终止；四个 wrapper 在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后并以各自 `Err(String)` 形态终止，避免 writer 在首个错误处丢弃已排队的完整事件。provider 专用的 Bailian/xAI Chat raw filter 使用各自的既有缓冲，不在该上限内。完整但超限的单事件仍走既有解析路径。
 
-非 identity `Content-Encoding` 的流式响应（上游忽略 `Accept-Encoding: identity`，或自定义头覆盖了它）在隐私关闭时不做解压：同协议直通时跳过上述全部文本 SSE 包装器与记录器、跳过首块语义探测，原字节连同 `Content-Encoding` 透传；writer 不向压缩流追加明文错误事件，干净 EOF 记为 Completed（TTFT 回退首 chunk、usage 留空）。需要跨协议转换或 Ollama NDJSON→Chat SSE 时无法安全解析压缩字节，网关删除 `Content-Encoding`/`ETag`/`Content-MD5`，并在首块送达客户端前以 502 `upstream_stream_first_chunk_failed` fail-closed（流式客户端同样收到 HTTP 错误而不是损坏的流）。**隐私开启是例外**：gzip/x-gzip 必须先由 `runtime/content_encoding.rs::decode_gzip_body_stream` 有界流式解压（逐 member 校验 CRC32/ISIZE 尾部并支持串联 member；尾部缺失或损坏必须报错，禁止在首个 member 结束时静默收流）、删除实体头，再进入 SSE 占位符还原与后续转换；其它编码在首个 body 字节前 fail-closed。不能把压缩字节直接交给还原器（UTF-8 失败会破坏直通），也不能跳过还原（请求侧占位符会泄漏），回归 `privacy_restores_a_gzip_compressed_sse_stream`。非流式路径与 SSE 聚合路径（非流客户端、compaction、aux）先解压并删除实体头再解析/转换，不支持的编码 fail-closed；不把压缩字节送进任何文本转换器或聚合器。
+非 identity `Content-Encoding` 的流式响应（上游忽略 `Accept-Encoding: identity`，或自定义头覆盖了它）按路径区分处理：
+- **隐私关闭 + 同协议直通**：不做解压，跳过上述全部文本 SSE 包装器与记录器、跳过首块语义探测，原字节连同 `Content-Encoding` 透传；writer 不向压缩流追加明文错误事件，干净 EOF 记为 Completed（TTFT 回退首 chunk、usage 留空）。
+- **隐私关闭 + 跨协议转换或 Ollama NDJSON→Chat SSE**：上游为 `gzip` / `x-gzip` 时，先经 `runtime/content_encoding.rs::decode_gzip_body_stream_with_prefix(..., "upstream_stream_decode_failed")` 有界流式解压（逐 member 校验 CRC32/ISIZE 尾部并支持串联 member，尾部缺失或损坏必须报错）并删除 `Content-Encoding`/`ETag`/`Content-MD5`，再建立 `snapshot_response_stream`（保证 `upstream_response_body` 落明文）并进入 Ollama adapter / 跨协议转换；其它不支持编码（`zstd`/`br`/`deflate` 等）无法安全流式转换，网关删除实体校验头并在首块送达客户端前以 502 `upstream_stream_first_chunk_failed` fail-closed（回归见 `tests/coding/proxy_gateway/compressed_sse_http.rs`）。
+- **隐私开启**：`gzip` / `x-gzip` 必须先由 `runtime/content_encoding.rs::decode_gzip_body_stream`（前缀 `"privacy_stream_decode_failed"`，映射 `privacy_restore_failed`）有界流式解压、删除实体头，再进入 SSE 占位符还原与后续转换；其它编码在首个 body 字节前 fail-closed。不能把压缩字节直接交给还原器（UTF-8 失败会破坏直通），也不能跳过还原（请求侧占位符会泄漏），回归 `privacy_restores_a_gzip_compressed_sse_stream`。
+- 非流式路径与 SSE 聚合路径（非流客户端、compaction、aux）先解压并删除实体头再解析/转换，不支持的编码 fail-closed；不把压缩字节送进任何文本转换器或聚合器。
 
 `write_streaming_body` 的 `first_token_ms` 是语义首输出时间：只有首个真正携带模型输出的 SSE 事件才计时（`runtime/first_output.rs::FirstOutputProbe`），Anthropic 的 `message_start` / `ping` / 空 `content_block_start`、Responses 的 `response.created` 与非工具 `output_item.added`、usage-only chunk 等生命周期帧不计入；Chat 的 role-only delta 计入；非 SSE 流仍按首 chunk；退化扁平 SSE 回退首 chunk。Codex Responses WebSocket 的投递帧复用同一值判定（`value_starts_output`），不再以 `response.created` 首帧计时。前端对 `success === false` 的请求不展示 TPS。
 
@@ -499,7 +503,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - 缺 `Session_id` 时从 header `session_id` 或 header `x-codex-turn-metadata` JSON 中的 `session_id` 推导（不读 body `session_id`）。
 - 保留客户端已有 `Originator`、`Session_id`、`Chatgpt-Account-Id`。
 - 缺 `Chatgpt-Account-Id` 时尽力从 bearer JWT payload 的 OpenAI/ChatGPT account claim 解析。
-- 非 `CodexOfficial` 的 Codex 第三方 provider：`build_upstream_headers` 剥离 ChatGPT 身份头（`chatgpt-account-id`、`openai-organization`、`openai-project`、`version`、`x-oai-*`、`x-openai-*`、`x-responsesapi-*`，保留 `session_id` 与 `x-codex-turn-state`）；同协议原生 Responses 走 `runtime/compat/codex_responses.rs` 清理 Codex 0.163+/0.167+ OpenAI 私有字段、将孤儿 `function_call_output` / `custom_tool_call_output`（缺 `call_id`，或自包含请求中找不到前序 call）降级为 user 消息并延迟出并行工具批次、延后批次内交错的 developer/system notice、对 Moonshot/DeepSeek/Doubao（以及 Kimi 模型）修复工具批次内的空 assistant 与中插 assistant、去重历史 `function_call.arguments` 的重复 JSON 键，并在 2xx SSE 上挂载迟到工具参数补全流适配器。
+- 非 `CodexOfficial` 的 Codex 第三方 provider：`build_upstream_headers` 对第三方 OpenAI Responses/Chat 剥离 ChatGPT 身份头（`chatgpt-account-id`、`openai-organization`、`openai-project`、`version`、`x-oai-*`、`x-openai-*`、`x-responsesapi-*`，保留 `session_id` 与 `x-codex-turn-state`）；当目标协议是 `AnthropicMessages`（Codex → Anthropic）时，通过 `is_codex_client_fingerprint_header` 进一步剥离 Codex 客户端指纹与会话头（`session_id`、`session-id`、`thread-id`、`conversation_id`、`x-client-request-id`、`originator`、`openai-beta` 及 `x-codex-*`、`x-stainless-*` 前缀，保留 `user-agent`/`content-type`，cc-switch `6e53984ca`）。同协议原生 Responses 走 `runtime/compat/codex_responses.rs` 清理 Codex 0.163+/0.167+ OpenAI 私有字段、将孤儿 `function_call_output` / `custom_tool_call_output`（缺 `call_id`，或自包含请求中找不到前序 call）降级为 user 消息并延迟出并行工具批次、延后批次内交错的 developer/system notice、对 Moonshot/DeepSeek/Doubao（以及 Kimi 模型）修复工具批次内的空 assistant 与中插 assistant、去重历史 `function_call.arguments` 的重复 JSON 键，并在 2xx SSE 上挂载迟到工具参数补全流适配器。
 - 重试边界：HTTP `401`/`402`/`403`（`GatewayFailureKind::Auth`）跳过同 provider 重试（`can_retry_current_provider` 返回 `false`），直接 failover 到下一候选。
 
 响应侧：
@@ -953,9 +957,11 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 请求侧，thinking 形态按 Claude 代际分流（issue #437，实现位于 transformer `shared/thinking_config.rs`，不是 provider 兼容层）：
 
-- **非 Claude 模型名一律保持旧写法**：DeepSeek / GLM / Kimi 等中转的 `/anthropic` 兼容端点模仿的是旧版 Messages API，不能被当成新版 Claude。判断条件是模型 id 含 `claude`，不含就属于这一类。
+- **非 Claude 模型名一律保持旧写法**：DeepSeek / GLM / Kimi / MiMo 等中转的 `/anthropic` 兼容端点模仿的是旧版 Messages API，不能被当成新版 Claude。判断条件是 `is_claude_model_id(model)`（模型 id 含 `claude`），不含就属于这一类；同时无签名 reasoning 剥离与无签名工具历史关闭 thinking 的降级门控也仅对 Claude 模型生效，非 Claude `/anthropic` 端点保留无签名 thinking 块且在工具续轮继续开启 thinking。
 - 目标模型匹配旧模型白名单（`LEGACY_THINKING_BUDGET_MODEL_MARKERS`，覆盖 4.5 及更早、以及 2.x/Instant）时，`reasoning_effort` 写 `thinking.type=enabled` + `budget_tokens`；`none` 写 `disabled`。
-- 其余所有模型（4.6 起，含未来新 id）写 `thinking.type=adaptive` + `display=summarized` + `output_config.effort`；`none` 改为只写 `output_config.effort=low` 并省略 `thinking`，因为 5.5 代拒绝 `disabled`。
+- 其余所有 Claude 模型（4.6 起，含未来新 id）写 `thinking.type=adaptive` + `display=summarized` + `output_config.effort`；`none` 改为只写 `output_config.effort=low` 并省略 `thinking`（`EffortOnly`），因为 5.5 代拒绝 `disabled`；`adjust_thinking_plan_for_unsigned_history` 绝不把 `EffortOnly` 改写成 `Disabled`。
+- **开启 thinking 时剥离采样参数**：Anthropic 出站只要最终 `thinking_plan` 启用思考（`Budget` 或 `Adaptive`），即剥离 `temperature` 与 `top_p`（Anthropic 端点会因两者并存报 400）；`Disabled`、`EffortOnly` 或未启用思考时照常透传。
+- **消息规范化**：Anthropic 出站会合并相邻同 role 消息（`user` 保持 `tool_result` 在文本/图片前、`assistant` 保持 `thinking`/`redacted_thinking` 在前）并裁剪末尾 assistant 文本块的尾随空白。
 - `xhigh` 在 4.6 上降级为 `high`（该代尚不支持），`minimal` 一律收敛为 `low`。
 - 只影响跨协议转换（Codex/Grok/Gemini/Kimi -> Anthropic）；Claude Code 自身发起的同协议请求直通，不经过这段改写。
 
@@ -1086,7 +1092,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
   - `max_*` -> `options.num_predict`
   - `stop` -> `options.stop` array
   - `response_format=json_object` -> `"json"`
-  - `response_format=json_schema` -> schema object
+  - `response_format=json_schema` -> schema object；若 `schema` 缺失或为 `null` 则回退 `"json"`（AxonHub `b182e60e`）
   - `stream` 缺省 false；请求 `stream:true` 时附加 `Accept: application/x-ndjson`（AxonHub `9aca39c0`）
 
 响应侧：

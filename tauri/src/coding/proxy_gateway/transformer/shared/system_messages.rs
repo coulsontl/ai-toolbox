@@ -117,6 +117,15 @@ fn chat_system_message_text(message: &Value) -> Option<String> {
     }
 }
 
+/// Whether a Chat message opens a tool batch that its following `tool` messages
+/// answer.
+fn has_non_empty_tool_calls(message: &Value) -> bool {
+    message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+}
+
 /// Rewrites OpenAI Chat `messages[]` so instruction content sits at a consistent
 /// position.
 ///
@@ -131,7 +140,12 @@ pub(crate) fn normalize_chat_system_messages(
 ) -> Vec<Value> {
     let mut system_chunks = Vec::new();
     let mut rest = Vec::with_capacity(messages.len());
+    let mut deferred_mid_instructions = Vec::new();
     let mut in_leading_run = true;
+    // `assistant(tool_calls) -> tool...` must stay contiguous. A mid-turn system
+    // reminder between the call and its results (or between parallel results)
+    // is held back until the whole tool batch has been written.
+    let mut in_tool_batch = false;
 
     for mut message in messages {
         let role = message.get("role").and_then(Value::as_str);
@@ -139,6 +153,14 @@ pub(crate) fn normalize_chat_system_messages(
 
         if !is_instruction {
             in_leading_run = false;
+            if role == Some("tool") {
+                // Keep the result adjacent to the assistant tool call.
+                rest.push(message);
+                in_tool_batch = true;
+                continue;
+            }
+            rest.append(&mut deferred_mid_instructions);
+            in_tool_batch = has_non_empty_tool_calls(&message);
             rest.push(message);
             continue;
         }
@@ -161,8 +183,13 @@ pub(crate) fn normalize_chat_system_messages(
         if let Value::Object(object) = &mut message {
             object.insert("role".to_string(), Value::String("user".to_string()));
         }
-        rest.push(message);
+        if in_tool_batch {
+            deferred_mid_instructions.push(message);
+        } else {
+            rest.push(message);
+        }
     }
+    rest.append(&mut deferred_mid_instructions);
 
     if system_chunks.is_empty() {
         return rest;
