@@ -6854,8 +6854,6 @@
         "strategy": "Strategy",
         "associations": "Associations",
         "actions": "Actions",
-        "developer": "Developer",
-        "type": "Type",
         "capabilities": "Capabilities"
       },
       "strategy": {

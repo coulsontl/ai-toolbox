@@ -6851,8 +6851,6 @@
         "strategy": "路由策略",
         "associations": "关联 / 渠道",
         "actions": "操作",
-        "developer": "厂家",
-        "type": "类型",
         "capabilities": "能力"
       },
       "strategy": {
