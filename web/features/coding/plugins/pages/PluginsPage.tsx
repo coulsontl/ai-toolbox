@@ -15,6 +15,7 @@ import {
   listPluginAccounts,
   listPluginActions,
   listPluginMarkets,
+  listPluginModelRoutes,
   listPluginPages,
   listPluginPanels,
   openPluginPage,
@@ -36,6 +37,7 @@ import InstalledPluginsView from '../components/InstalledPluginsView';
 import PluginAccountsView from '../components/PluginAccountsView';
 import PluginInstallModal from '../components/PluginInstallModal';
 import PluginMarketView from '../components/PluginMarketView';
+import PluginModelRoutesView from '../components/PluginModelRoutesView';
 import PluginOptionsModal from '../components/PluginOptionsModal';
 import PluginPageFrame, {
   type PluginPagePendingAction,
@@ -94,6 +96,7 @@ const PluginsPage: React.FC = () => {
 
   const [installedPlugins, setInstalledPlugins] = React.useState<InstalledPluginRecord[]>([]);
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>([]);
+  const [modelRoutesCount, setModelRoutesCount] = React.useState(0);
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
   const [bunStatus, setBunStatus] = React.useState<BunRuntimeStatus | null>(null);
@@ -157,8 +160,10 @@ const PluginsPage: React.FC = () => {
   }, []);
 
   const loadSharedData = React.useCallback(async (): Promise<boolean> => {
-    // Actions and panels are a separate, silent group: a backend that does not
-    // answer those commands yet must not raise the page-level load error.
+    // Actions, panels and the model-route count are a separate, silent group:
+    // a backend that does not answer those commands yet must not raise the
+    // page-level load error. Provider rows stay lazy inside the accounts and
+    // model-routes views so opening the installed tab never starts Bun.
     const [results, slotResults] = await Promise.all([
       Promise.allSettled([
         listInstalledPlugins(),
@@ -172,6 +177,7 @@ const PluginsPage: React.FC = () => {
       Promise.allSettled([
         listPluginActions(),
         listPluginPanels(),
+        listPluginModelRoutes(),
       ]),
     ]);
     const [
@@ -216,6 +222,11 @@ const PluginsPage: React.FC = () => {
     if (slotResults[1].status === 'fulfilled') {
       setPluginPanels(slotResults[1].value);
     }
+    // The routes command may not exist on an older backend; a failure only
+    // clears the sidebar badge instead of raising the page-level error.
+    setModelRoutesCount(
+      slotResults[2].status === 'fulfilled' ? slotResults[2].value.length : 0,
+    );
 
     const firstFailure = results.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
@@ -501,8 +512,16 @@ const PluginsPage: React.FC = () => {
       listPluginPages(),
       listPluginActions(),
       listPluginPanels(),
+      listPluginModelRoutes(),
     ]);
-    const [installedResult, settingsResult, pagesResult, actionsResult, panelsResult] = results;
+    const [
+      installedResult,
+      settingsResult,
+      pagesResult,
+      actionsResult,
+      panelsResult,
+      modelRoutesResult,
+    ] = results;
     if (installedResult.status === 'fulfilled') {
       setInstalledPlugins(installedResult.value);
     }
@@ -518,6 +537,9 @@ const PluginsPage: React.FC = () => {
     }
     if (panelsResult.status === 'fulfilled') {
       setPluginPanels(panelsResult.value);
+    }
+    if (modelRoutesResult.status === 'fulfilled') {
+      setModelRoutesCount(modelRoutesResult.value.length);
     }
   }, []);
 
@@ -678,6 +700,7 @@ const PluginsPage: React.FC = () => {
     installed: installedPlugins.length,
     // The badge matches the per-channel capsules: signed-in account count.
     accounts: accounts.length,
+    routes: modelRoutesCount,
     market: marketCount ?? markets.reduce((sum, market) => sum + market.pluginCount, 0),
     runtime: middlewareStates.length,
   };
@@ -824,6 +847,19 @@ const PluginsPage: React.FC = () => {
                 onDataChanged={reloadSharedData}
                 onBrowseMarket={() => handleSelectTab('market')}
                 onOpenRuntime={() => handleSelectTab('runtime')}
+              />
+            </div>
+          ) : null}
+          {visitedTabs.has('routes') ? (
+            <div style={{ display: activeTab === 'routes' ? undefined : 'none' }}>
+              <PluginModelRoutesView
+                active={keepAliveActive && !isPageRoute && activeTab === 'routes'}
+                refreshKey={refreshKey}
+                hasProviderPlugins={installedPlugins.some(
+                  (plugin) => plugin.enabled && plugin.hasProviderEntry,
+                )}
+                accounts={accounts}
+                onModelRoutesCountChange={setModelRoutesCount}
               />
             </div>
           ) : null}

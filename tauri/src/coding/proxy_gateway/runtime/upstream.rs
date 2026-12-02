@@ -69,7 +69,10 @@ use crate::coding::proxy_gateway::usage_parser::{
 use crate::db::SqliteDbState;
 use crate::http_client::{self, ProxyMode};
 use crate::plugins::gateway_bridge::{
-    self, PluginAccountStrategy, PluginGatewayBody, PluginProviderRef,
+    self, PluginAccountStrategy, PluginGatewayBody, PluginModelInfo, PluginProviderRef,
+};
+use crate::plugins::model_router::{
+    self as model_router, is_model_router_provider, ModelRouteTarget, ModelRouterPolicy,
 };
 use crate::plugins::middleware_rt::{
     AccountCandidate, AccountOutcome, EventOutcome, EventSession, HeaderMutations, MiddlewareState,
@@ -1415,10 +1418,33 @@ async fn route_local_openai_models(
             .providers
             .retain(|provider| provider.id == provider_override_id);
     }
+    // The model router's catalog is its live enabled route list, which may
+    // have changed long after the takeover record was written. The router may
+    // sit anywhere in the failover chain, and its chain can serve the request,
+    // so it owns the catalog regardless of its position.
+    if candidates
+        .providers
+        .iter()
+        .any(is_model_router_upstream_provider)
+    {
+        let mut response = match model_router::list_enabled_model_infos(db) {
+            Ok(models) => model_router_models_response(route, &models, false),
+            Err(error) => plugin_failure_response(route, 502, "model_router_unavailable", &error),
+        };
+        if request.method == "HEAD" {
+            response.body.clear();
+            response.response_body_bytes = 0;
+        }
+        // Model list requests stay part of the documented external-arrival
+        // count; in-app connectivity tests using a provider override do not.
+        if options.provider_override_id.is_none() {
+            context.record_request_arrival(route.cli_key);
+        }
+        return Some(response);
+    }
     // A normal primary keeps the upstream `/v1/models` answer exactly as
     // before; only a plugin-backed primary needs the local catalog.
-    let primary = candidates.providers.first()?;
-    primary.plugin_provider.as_ref()?;
+    candidates.providers.first()?.plugin_provider.as_ref()?;
     let response = if candidates
         .selection
         .as_ref()
@@ -1905,6 +1931,37 @@ async fn route_plugin_request(
         );
     }
 
+    // The built-in model router has no Bun-hosted plugin, so its catalog is
+    // read from the enabled routes instead of the plugin provider listing.
+    if let PluginRouteKind::Models { gemini } = plugin_route.kind {
+        if is_model_router_provider(&plugin_route.provider_id, None) {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return json_response(
+                    405,
+                    "Method Not Allowed",
+                    json!({"error": "method_not_allowed"}),
+                    route.route_name,
+                    None,
+                    "the plugin model list only accepts GET and HEAD",
+                );
+            }
+            let Some(db) = context.db.as_ref() else {
+                return plugin_failure_response(
+                    &route,
+                    503,
+                    "gateway_provider_state_missing",
+                    "Proxy gateway was started without database access",
+                );
+            };
+            return match model_router::list_enabled_model_infos(db) {
+                Ok(models) => model_router_models_response(&route, &models, gemini),
+                Err(error) => {
+                    plugin_failure_response(&route, 502, "model_router_unavailable", &error)
+                }
+            };
+        }
+    }
+
     let manager = context.plugin_manager.as_ref();
     if manager.is_none() && !matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) {
         return plugin_failure_response(
@@ -2116,6 +2173,31 @@ async fn forward_plugin_inference(
         }
     };
 
+    // The built-in model router fans the request out over its enabled route
+    // targets; there is no single Bun-hosted endpoint to resolve here.
+    if is_model_router_provider(&plugin_route.provider_id, None) {
+        let response = forward_model_router_targets(
+            request,
+            db,
+            context,
+            route,
+            privacy.as_ref(),
+            &middleware_state,
+        )
+        .await;
+        return finish_plugin_inference_response(
+            context,
+            request,
+            route,
+            middleware_request.as_ref(),
+            &middleware_state,
+            gateway_hook_run,
+            privacy,
+            response,
+        )
+        .await;
+    }
+
     let Some(manager) = context.plugin_manager.as_ref() else {
         let mut response = plugin_failure_response(
             route,
@@ -2239,7 +2321,7 @@ async fn forward_plugin_inference(
     )
     .await;
 
-    let mut response = match result {
+    let response = match result {
         Ok(mut response) => {
             response.cli_key = Some(route.cli_key);
             response.provider_id = Some(provider.id.clone());
@@ -2297,6 +2379,32 @@ async fn forward_plugin_inference(
             }
         }
     };
+    finish_plugin_inference_response(
+        context,
+        request,
+        route,
+        middleware_request.as_ref(),
+        &middleware_state,
+        gateway_hook_run,
+        privacy,
+        response,
+    )
+    .await
+}
+
+/// Shared response tail for plugin inference paths: restore privacy
+/// placeholders, run `onResponse` / `onEvent`, then close the hook run.
+#[allow(clippy::too_many_arguments)]
+async fn finish_plugin_inference_response(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    middleware_request: Option<&DebugHttpRequest>,
+    middleware_state: &MiddlewareState,
+    gateway_hook_run: Option<GatewayHookRun>,
+    privacy: Option<PrivacyRequest>,
+    mut response: DebugHttpResponse,
+) -> DebugHttpResponse {
     if let Some(privacy) = privacy {
         privacy.set_usage_provider(response.provider_type.clone());
         privacy.set_usage_gateway_generated(matches!(
@@ -2349,11 +2457,506 @@ async fn forward_plugin_inference(
         }
         response.privacy = Some(privacy);
     }
-    apply_response_middleware(context, request, route, &mut response, &middleware_state).await;
-    let mut response =
-        finalize_middleware_response(response, middleware_request.as_ref(), &middleware_state);
+    apply_response_middleware(context, request, route, &mut response, middleware_state).await;
+    let mut response = finalize_middleware_response(response, middleware_request, middleware_state);
     settle_gateway_hook_run(gateway_hook_run, request, route, &mut response);
     response
+}
+
+/// Whether an upstream provider entry is the built-in model router. Takeover
+/// records carry `meta.pluginProvider`; custom records may only carry the
+/// direct-route base URL.
+fn is_model_router_upstream_provider(provider: &UpstreamProvider) -> bool {
+    if provider.plugin_provider.as_ref().is_some_and(|reference| {
+        is_model_router_provider(&reference.provider_id, Some(&reference.plugin_spec))
+    }) {
+        return true;
+    }
+    base_url_targets_model_router(&provider.base_url)
+}
+
+fn base_url_targets_model_router(base_url: &str) -> bool {
+    let base_url = base_url.trim().trim_end_matches('/');
+    let Some((_, tail)) = base_url.split_once("/plugin/") else {
+        return false;
+    };
+    let provider_id = tail.split('/').next().unwrap_or_default();
+    is_model_router_provider(provider_id, None)
+}
+
+fn model_router_health_key(
+    route: &GatewayRoute,
+    target: &ModelRouteTarget,
+) -> ProviderModelHealthKey {
+    ProviderModelHealthKey {
+        cli_key: route.cli_key,
+        provider_id: target.provider_id.clone(),
+        upstream_model_id: target.target_model.clone(),
+    }
+}
+
+fn model_router_display_name(model: &PluginModelInfo) -> &str {
+    let name = model.name.trim();
+    if name.is_empty() {
+        model.id.as_str()
+    } else {
+        name
+    }
+}
+
+/// The router's own catalog: every enabled route under its public model id.
+fn model_router_models_response(
+    route: &GatewayRoute,
+    models: &[PluginModelInfo],
+    gemini: bool,
+) -> DebugHttpResponse {
+    let mut response = if gemini {
+        let entries = models
+            .iter()
+            .map(|model| {
+                json!({
+                    "name": format!("models/{}", model.id),
+                    "displayName": model_router_display_name(model),
+                })
+            })
+            .collect::<Vec<_>>();
+        json_response(
+            200,
+            "OK",
+            json!({ "models": entries }),
+            route.route_name,
+            None,
+            "model router Gemini model list",
+        )
+    } else {
+        let entries = models
+            .iter()
+            .map(|model| {
+                json!({
+                    "id": model.id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": model_router::MODEL_ROUTER_PROVIDER_ID,
+                    "name": model_router_display_name(model),
+                })
+            })
+            .collect::<Vec<_>>();
+        json_response(
+            200,
+            "OK",
+            json!({ "object": "list", "data": entries }),
+            route.route_name,
+            None,
+            "model router OpenAI model list",
+        )
+    };
+    response.cli_key = Some(route.cli_key);
+    response
+}
+
+fn model_router_not_found_response(
+    route: &GatewayRoute,
+    requested_model: &str,
+) -> DebugHttpResponse {
+    let requested_model = requested_model.trim();
+    let label = if requested_model.is_empty() {
+        "unknown"
+    } else {
+        requested_model
+    };
+    let mut response = json_response(
+        404,
+        "Not Found",
+        json!({
+            "error": "model_not_found",
+            "message": format!(
+                "Model '{label}' is not served by the model router; add or enable a route for it."
+            ),
+        }),
+        route.route_name,
+        None,
+        "model router has no enabled route for the requested model",
+    );
+    response.cli_key = Some(route.cli_key);
+    response.requested_model = Some(label.to_string());
+    response.error_category = Some("model_not_found".to_string());
+    response
+}
+
+/// Expand one request over the route's channel chain: sticky preference
+/// first, then priority layers under the effective load-balancer strategy,
+/// falling through to the next channel whenever an attempt fails.
+#[allow(clippy::too_many_arguments)]
+async fn forward_model_router_targets(
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+    route: &GatewayRoute,
+    privacy: Option<&PrivacyRequest>,
+    middleware_state: &MiddlewareState,
+) -> DebugHttpResponse {
+    let requested_model = extract_requested_model(request, route)
+        .map(|model| model.trim().to_string())
+        .unwrap_or_default();
+    // Exact model id first; then retry once without a client-side `[1m]`
+    // context marker (the Gemini wire carries it URL-encoded). The marker is
+    // not part of the route's public model id, but it must stay on the
+    // client-visible response because Claude Code binds replayed history to
+    // the model it asked for.
+    let route_record = match model_router::get_model_route_by_model_id(db, &requested_model) {
+        Ok(Some(record)) if record.enabled => record,
+        // An exact route that exists but is disabled stays authoritative: the
+        // `[1m]` fallback only applies when no exact route exists at all.
+        Ok(Some(_)) => return model_router_not_found_response(route, &requested_model),
+        Ok(None) => {
+            let stripped_model = strip_one_m_context_marker(&requested_model);
+            if stripped_model == requested_model.as_str() || stripped_model.trim().is_empty() {
+                return model_router_not_found_response(route, &requested_model);
+            }
+            match model_router::get_model_route_by_model_id(db, stripped_model) {
+                Ok(Some(record)) if record.enabled => record,
+                Ok(_) => return model_router_not_found_response(route, &requested_model),
+                Err(error) => {
+                    return plugin_failure_response(route, 502, "model_router_unavailable", &error)
+                }
+            }
+        }
+        Err(error) => {
+            return plugin_failure_response(route, 502, "model_router_unavailable", &error)
+        }
+    };
+    if !route_record.targets.iter().any(|target| target.enabled) {
+        return model_router_not_found_response(route, &requested_model);
+    }
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return plugin_failure_response(
+            route,
+            503,
+            "plugin_runtime_missing",
+            "The plugin runtime is not available in this build session.",
+        );
+    };
+    let policy = match manager.settings() {
+        Ok(settings) => ModelRouterPolicy::from_settings(&settings),
+        Err(error) => {
+            return plugin_failure_response(route, 500, "plugin_settings_unavailable", &error)
+        }
+    };
+    refresh_health_registry(context);
+
+    let session_key = model_router::extract_session_key(&request.headers, &request.body);
+    let targets = manager
+        .model_router()
+        .select_targets(&route_record, &policy, session_key.as_deref(), |target| {
+            !is_model_available(context, &model_router_health_key(route, target))
+        });
+
+    let settings = context.settings_snapshot();
+    let retryable_status_codes =
+        crate::coding::proxy_gateway::retryable_status::retryable_status_code_set(
+            &settings.retryable_status_codes,
+        )
+        .unwrap_or_else(|_| {
+            crate::coding::proxy_gateway::retryable_status::default_retryable_status_codes()
+                .into_iter()
+                .collect()
+        });
+    let upstream_response_snapshot_limit = settings
+        .store_response_body
+        .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
+    let raw_request_path = request.path.split('?').next().unwrap_or_default();
+    let wants_count_tokens = raw_request_path.ends_with("/count_tokens");
+
+    enum ModelRouterFailure {
+        Transport(UpstreamProvider, String, GatewayForwardError),
+        Http(DebugHttpResponse),
+    }
+
+    let mut attempt_count = 0_u32;
+    let mut last_failure: Option<ModelRouterFailure> = None;
+    let mut unsupported_count_tokens: Option<(String, AiProtocol)> = None;
+    for target in targets {
+        let plugin_spec = target.plugin_spec.trim();
+        let endpoint = match gateway_bridge::resolve_plugin_provider_endpoint(
+            manager,
+            (!plugin_spec.is_empty()).then_some(plugin_spec),
+            &target.provider_id,
+            &target.target_model,
+            AiProtocol::OpenAiChat,
+        )
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(_) => {
+                manager.model_router().record_failure(&target.id);
+                continue;
+            }
+        };
+        // Anthropic `count_tokens` must never be silently converted into a
+        // billable non-Anthropic generation call. In mixed-protocol routes,
+        // skip non-Anthropic targets so a later Anthropic target can serve it.
+        if wants_count_tokens && endpoint.target_protocol != AiProtocol::AnthropicMessages {
+            unsupported_count_tokens
+                .get_or_insert((endpoint.provider_id.clone(), endpoint.target_protocol));
+            continue;
+        }
+        let mut provider = UpstreamProvider {
+            supports_websockets: None,
+            cli_key: route.cli_key,
+            id: endpoint.provider_id.clone(),
+            name: if endpoint.provider_name.trim().is_empty() {
+                endpoint.provider_id.clone()
+            } else {
+                endpoint.provider_name.clone()
+            },
+            base_url: endpoint.base_url.clone(),
+            api_key: "plugin-managed".to_string(),
+            target_protocol: endpoint.target_protocol,
+            auth_strategy: ProviderAuthStrategy::Bearer,
+            is_full_url: false,
+            sort_index: None,
+            meta: ProviderGatewayMeta::default(),
+            model_mapping: UpstreamModelMapping::default(),
+            plugin_provider: Some(PluginProviderRef {
+                plugin_spec: endpoint.plugin_spec.clone(),
+                provider_id: endpoint.provider_id.clone(),
+                account_key: None,
+                account_strategy: PluginAccountStrategy::AutoRotate,
+            }),
+        };
+        let upstream_model_id = endpoint
+            .upstream_model_id
+            .clone()
+            .unwrap_or_else(|| target.target_model.clone());
+        let health_key = model_router_health_key(route, &target);
+        attempt_count += 1;
+        manager.model_router().record_attempt(&target.id);
+        let result = send_model_router_target_request(
+            context,
+            request,
+            db,
+            route,
+            &mut provider,
+            &requested_model,
+            &upstream_model_id,
+            &settings,
+            upstream_response_snapshot_limit,
+            privacy,
+            middleware_state,
+        )
+        .await;
+        match result {
+            Ok(mut response) => {
+                response.cli_key = Some(route.cli_key);
+                response.provider_id = Some(provider.id.clone());
+                response.provider_name = Some(provider.name.clone());
+                response.provider_type = provider.meta.provider_type.clone();
+                response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
+                response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
+                // Keep the client's original spelling (`[1m]` included) so the
+                // Anthropic response rewrite echoes what Claude Code asked for.
+                response.requested_model = Some(requested_model.clone());
+                response.upstream_model_id = Some(upstream_model_id);
+                response.attempt_count = attempt_count;
+                response.provider_attempt_count = attempt_count;
+                response.failover = attempt_count > 1;
+                if let Some(failure_kind) = classify_status_failure(response.status_code) {
+                    let category = model_health::classify_failure(failure_kind).category;
+                    response.error_category = Some(category.to_string());
+                    manager.model_router().record_failure(&target.id);
+                    let changed = record_health_failure(context, &health_key, failure_kind);
+                    save_health_registry_if_needed(context, changed);
+                    if should_retry_status_or_kind(
+                        Some(response.status_code),
+                        failure_kind,
+                        &retryable_status_codes,
+                    ) {
+                        last_failure = Some(ModelRouterFailure::Http(response));
+                        continue;
+                    }
+                    return response;
+                }
+                manager.model_router().record_success(
+                    session_key.as_deref(),
+                    &route_record.model_id,
+                    &target.id,
+                    policy.sticky_ttl(),
+                );
+                let changed = record_health_success(context, &health_key);
+                save_health_registry_if_needed(context, changed);
+                return response;
+            }
+            Err(error)
+                if matches!(
+                    error.kind,
+                    GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
+                ) =>
+            {
+                return local_request_schema_failure_response(
+                    route,
+                    &provider,
+                    &requested_model,
+                    &upstream_model_id,
+                    error,
+                    attempt_count,
+                    attempt_count,
+                    attempt_count > 1,
+                );
+            }
+            Err(error) => {
+                manager.model_router().record_failure(&target.id);
+                let changed = record_health_failure(context, &health_key, error.kind);
+                save_health_registry_if_needed(context, changed);
+                last_failure = Some(ModelRouterFailure::Transport(
+                    provider,
+                    upstream_model_id,
+                    error,
+                ));
+            }
+        }
+    }
+
+    match last_failure {
+        Some(ModelRouterFailure::Http(mut response)) => {
+            response.requested_model = Some(requested_model.clone());
+            response.attempt_count = attempt_count;
+            response.provider_attempt_count = attempt_count;
+            response.failover = attempt_count > 1;
+            response
+        }
+        Some(ModelRouterFailure::Transport(provider, upstream_model_id, error)) => {
+            let category = model_health::classify_failure(error.kind).category;
+            let mut response = json_response(
+                502,
+                "Bad Gateway",
+                json!({
+                    "error": "upstream_forward_failed",
+                    "message": error.message,
+                }),
+                route.route_name,
+                None,
+                "every model route channel failed before a response was available",
+            );
+            response.cli_key = Some(route.cli_key);
+            response.provider_id = Some(provider.id.clone());
+            response.provider_name = Some(provider.name.clone());
+            response.requested_model = Some(requested_model.clone());
+            response.upstream_model_id = Some(upstream_model_id);
+            response.upstream_request_body = error.upstream_request_body;
+            response.target_protocol = Some(provider.target_protocol);
+            response.upstream_response_body = error.upstream_response_body;
+            response.upstream_response_body_bytes = error.upstream_response_body_bytes;
+            response.error_category = Some(category.to_string());
+            response.attempt_count = attempt_count;
+            response.provider_attempt_count = attempt_count;
+            response.failover = attempt_count > 1;
+            response
+        }
+        None => {
+            if let Some((provider_id, protocol)) = unsupported_count_tokens {
+                plugin_failure_response(
+                    route,
+                    501,
+                    "unsupported_endpoint",
+                    &format!(
+                        "Model route target '{}' uses {} protocol and does not support /v1/messages/count_tokens.",
+                        provider_id,
+                        protocol.as_str()
+                    ),
+                )
+            } else {
+                plugin_failure_response(
+                    route,
+                    502,
+                    "model_router_targets_unavailable",
+                    "No model route channel could be resolved for this request",
+                )
+            }
+        }
+    }
+}
+
+/// Send one already-resolved model route attempt. Tests replace the transport
+/// with a thread-local sender so routing can be exercised without the Bun host.
+#[allow(clippy::too_many_arguments)]
+async fn send_model_router_target_request(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    route: &GatewayRoute,
+    provider: &mut UpstreamProvider,
+    requested_model: &str,
+    upstream_model_id: &str,
+    settings: &ProxyGatewaySettings,
+    upstream_response_snapshot_limit: Option<usize>,
+    privacy: Option<&PrivacyRequest>,
+    middleware_state: &MiddlewareState,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    #[cfg(test)]
+    if let Some(sender) = MODEL_ROUTER_TEST_SENDER.with(|slot| slot.borrow().clone()) {
+        // The seam forwards the resolved endpoint facts too, so tests can
+        // assert that per-target model URLs and protocols survive routing.
+        return sender(
+            provider.id.clone(),
+            upstream_model_id.to_string(),
+            provider.target_protocol,
+            provider.base_url.clone(),
+        )
+        .await
+        .map_err(|(message, kind)| GatewayForwardError::new(message, kind));
+    }
+    let app_config = settings.effective_app_config(route.cli_key);
+    send_upstream_request(
+        context,
+        request,
+        db,
+        route,
+        provider,
+        requested_model,
+        upstream_model_id,
+        settings.thinking_rectifier_enabled,
+        settings.responses_encrypted_content_rectifier_enabled,
+        settings.thinking_budget_rectifier_enabled,
+        settings.cache_injection_enabled,
+        settings.codex_compaction_native_passthrough_enabled,
+        None,
+        app_config.non_streaming_timeout_secs,
+        app_config.streaming_idle_timeout_secs,
+        upstream_response_snapshot_limit,
+        privacy,
+        middleware_state,
+    )
+    .await
+}
+
+#[cfg(test)]
+type ModelRouterTestSender = std::sync::Arc<
+    dyn Fn(
+            String,
+            String,
+            AiProtocol,
+            String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<DebugHttpResponse, (String, GatewayFailureKind)>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+std::thread_local! {
+    static MODEL_ROUTER_TEST_SENDER: std::cell::RefCell<Option<ModelRouterTestSender>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install or clear the thread-local model-router transport used by gateway
+/// tests. Production builds have no seam at all.
+#[cfg(test)]
+pub(super) fn set_model_router_test_sender(sender: Option<ModelRouterTestSender>) {
+    MODEL_ROUTER_TEST_SENDER.with(|slot| *slot.borrow_mut() = sender);
 }
 
 /// Build the middleware request context shared by every hook.
@@ -4015,6 +4618,19 @@ async fn forward_to_upstream(
             .is_some_and(|selection| selection.mode == GatewayProxyMode::Single);
     let mut providers = provider_candidates.providers;
 
+    // A model-router takeover is itself a routing layer: delegate to its
+    // sticky / load-balancer / failover chain instead of treating it as one
+    // plugin channel. The remaining candidates behind it are that chain's
+    // targets, not additional providers.
+    if aggregate_selection.is_none()
+        && providers
+            .first()
+            .is_some_and(is_model_router_upstream_provider)
+    {
+        return forward_model_router_targets(request, db, context, route, privacy, middleware_state)
+            .await;
+    }
+
     // Aggregate routing is shared with the Responses WebSocket transport so
     // HTTP requests use the persisted slug table, bare-name ambiguity policy,
     // and candidate ordering shared by this request pipeline.
@@ -4131,6 +4747,32 @@ async fn forward_to_upstream(
     let mut skipped_by_aux_config: Vec<(String, String, Option<String>)> = Vec::new();
 
     'providers: for provider in providers {
+        // A model-router candidate is a routing layer, not a Bun-hosted plugin
+        // channel: sending the literal "model-router" provider id to the
+        // plugin host could never resolve. The first-position case returns
+        // above; this branch covers failover reaching a router that sits later
+        // in the chain, and skips the health/catalog filters that would reject
+        // the virtual provider.
+        if is_model_router_upstream_provider(&provider) {
+            // Respect the request-wide retry budget exactly like a normal
+            // candidate would before its next attempt.
+            if attempt_count > 0 && retry_count >= app_config.max_retry_count {
+                break 'providers;
+            }
+            let mut response = forward_model_router_targets(
+                request,
+                db,
+                context,
+                route,
+                privacy,
+                middleware_state,
+            )
+            .await;
+            if attempted_provider_count > 0 {
+                response.failover = true;
+            }
+            return response;
+        }
         // Aggregate mode never runs the per-CLI default/family mapping: the
         // prefix (or the published slug) already names the exact upstream
         // model. A bare model name, though, is a user-typed model id exactly
@@ -4906,11 +5548,16 @@ async fn send_upstream_request(
                 GatewayFailureKind::Connection,
             ));
         };
+        let plugin_lookup_model = if !upstream_model_id.trim().is_empty() {
+            upstream_model_id
+        } else {
+            requested_model
+        };
         let endpoint = gateway_bridge::resolve_plugin_provider_endpoint(
             manager,
             Some(&reference.plugin_spec),
             &reference.provider_id,
-            requested_model,
+            plugin_lookup_model,
             provider.target_protocol,
         )
         .await

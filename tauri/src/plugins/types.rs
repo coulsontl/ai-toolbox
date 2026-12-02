@@ -418,6 +418,16 @@ pub struct PluginSettings {
     /// `store::set_last_auto_update_check_at` may change it.
     #[serde(default)]
     pub last_auto_update_check_at: Option<String>,
+    /// Gateway-wide load balancer strategy for the built-in model router.
+    /// Routes may override it; `default` means "inherit this value".
+    #[serde(default = "default_model_router_load_balancer_strategy")]
+    pub model_router_load_balancer_strategy: String,
+    /// Gateway-wide sticky-session mode for the built-in model router.
+    #[serde(default = "default_model_router_sticky_mode")]
+    pub model_router_sticky_mode: String,
+    /// How long a successful channel stays pinned to its session.
+    #[serde(default = "default_model_router_sticky_ttl_secs")]
+    pub model_router_sticky_ttl_secs: u64,
 }
 
 impl Default for PluginSettings {
@@ -430,6 +440,9 @@ impl Default for PluginSettings {
             auto_update_enabled: false,
             auto_update_interval_hours: default_auto_update_interval_hours(),
             last_auto_update_check_at: None,
+            model_router_load_balancer_strategy: default_model_router_load_balancer_strategy(),
+            model_router_sticky_mode: default_model_router_sticky_mode(),
+            model_router_sticky_ttl_secs: default_model_router_sticky_ttl_secs(),
         }
     }
 }
@@ -524,6 +537,18 @@ fn default_npm_registry() -> String {
 
 fn default_auto_update_interval_hours() -> u32 {
     24
+}
+
+fn default_model_router_load_balancer_strategy() -> String {
+    "adaptive".to_string()
+}
+
+fn default_model_router_sticky_mode() -> String {
+    "prefer_previous_channel".to_string()
+}
+
+fn default_model_router_sticky_ttl_secs() -> u64 {
+    1800
 }
 
 fn default_true() -> bool {
@@ -746,6 +771,9 @@ mod tests {
         assert!(!settings.auto_update_enabled);
         assert_eq!(settings.auto_update_interval_hours, 24);
         assert!(settings.last_auto_update_check_at.is_none());
+        assert_eq!(settings.model_router_load_balancer_strategy, "adaptive");
+        assert_eq!(settings.model_router_sticky_mode, "prefer_previous_channel");
+        assert_eq!(settings.model_router_sticky_ttl_secs, 1800);
 
         let parsed: PluginSettings = serde_json::from_value(json!({})).unwrap();
         assert_eq!(parsed.npm_registry, settings.npm_registry);
@@ -753,6 +781,9 @@ mod tests {
         assert!(!parsed.auto_update_enabled);
         assert_eq!(parsed.auto_update_interval_hours, 24);
         assert!(parsed.last_auto_update_check_at.is_none());
+        assert_eq!(parsed.model_router_load_balancer_strategy, "adaptive");
+        assert_eq!(parsed.model_router_sticky_mode, "prefer_previous_channel");
+        assert_eq!(parsed.model_router_sticky_ttl_secs, 1800);
     }
 
     #[test]

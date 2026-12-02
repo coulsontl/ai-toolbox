@@ -2,11 +2,12 @@ import React from 'react';
 import { App } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { syncPluginCliProviderModels } from '@/services';
+import { MODEL_ROUTER_PROVIDER_ID, syncPluginCliProviderModels } from '@/services';
 import {
   extractPluginProviderIdFromUrl,
   getPluginProviderRef,
 } from '@/features/coding/shared/gateway/providerProtocol';
+import { getPluginsRoutesPath } from '@/features/coding/plugins/utils/pluginNavigation';
 import type {
   ProviderCardActions,
   ProviderCardState,
@@ -96,8 +97,14 @@ export const usePluginProviderCardMeta = (input: {
     return { pluginActions: {} };
   }
 
+  // The model router is a built-in virtual channel: its management surface is
+  // the model routes tab, not the plugin account manager.
+  const isModelRouter = pluginProviderId === MODEL_ROUTER_PROVIDER_ID;
+
   const pluginActions: PluginProviderCardMeta['pluginActions'] = {
-    onManagePluginAccounts: () => navigate(pluginAccountsPath(pluginProviderId)),
+    onManagePluginAccounts: () => navigate(
+      isModelRouter ? getPluginsRoutesPath() : pluginAccountsPath(pluginProviderId),
+    ),
   };
 
   if (context?.cliKey) {
@@ -128,11 +135,13 @@ export const usePluginProviderCardMeta = (input: {
 
   return {
     pluginBadge: {
-      label: t('plugins.providerCard.badge'),
+      label: isModelRouter
+        ? t('plugins.providerCard.routerBadge')
+        : t('plugins.providerCard.badge'),
       providerId: pluginProviderId,
-      tooltip: t('plugins.providerCard.badgeTooltip', {
-        provider: pluginProviderId,
-      }),
+      tooltip: isModelRouter
+        ? t('plugins.providerCard.routerBadgeTooltip', { provider: pluginProviderId })
+        : t('plugins.providerCard.badgeTooltip', { provider: pluginProviderId }),
     },
     pluginActions,
   };

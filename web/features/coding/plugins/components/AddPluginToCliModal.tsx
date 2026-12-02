@@ -14,6 +14,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   addPluginProviderToCli,
   listPluginCliTargets,
+  MODEL_ROUTER_PROVIDER_ID,
   type AddPluginProviderToCliResult,
   type PluginAccountSummary,
   type PluginCliTarget,
@@ -104,7 +105,11 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
     }
     setSelectedCliKeys([]);
     setDisplayName(provider.name || provider.id);
-    setAccountStrategy(accounts.length > 1 ? 'auto_rotate' : 'single');
+    setAccountStrategy(
+      provider.id === MODEL_ROUTER_PROVIDER_ID || accounts.length > 1
+        ? 'auto_rotate'
+        : 'single',
+    );
     setAccountKey(accounts[0]?.account ?? '');
     setSelectedModelIds(provider.models.map((model) => model.id));
     setModelSearch('');
@@ -115,6 +120,10 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
   }, [accounts, open, provider]);
 
   const selectedTarget = (target: PluginCliTarget) => selectedCliKeys.includes(target.cliKey);
+
+  // The model router is a virtual built-in channel with no signed-in account
+  // of its own; the gateway resolves upstream accounts per route instead.
+  const isModelRouterProvider = provider?.id === MODEL_ROUTER_PROVIDER_ID;
 
   const selectedTargets = React.useMemo(
     () => targets.filter((target) => selectedCliKeys.includes(target.cliKey)),
@@ -128,7 +137,11 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
   );
   // File-direct CLIs always rotate accounts; only gateway takeovers honour the
   // strategy selector, and only when there is more than one account to choose.
-  const gatewayAccountStrategy = accounts.length > 1 ? accountStrategy : 'single';
+  const gatewayAccountStrategy = isModelRouterProvider
+    ? 'auto_rotate'
+    : accounts.length > 1
+      ? accountStrategy
+      : 'single';
   const showAccountStrategy = hasGatewayTarget && accounts.length > 1;
 
   const toggleTarget = (target: PluginCliTarget) => {
@@ -171,7 +184,7 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
       setSubmitError(t('plugins.addToCli.needTarget'));
       return;
     }
-    if (accounts.length === 0) {
+    if (accounts.length === 0 && !isModelRouterProvider) {
       setSubmitError(t('plugins.addToCli.needAccount'));
       return;
     }
@@ -198,7 +211,7 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
         : 'auto_rotate';
       return addPluginProviderToCli({
         cliKey: target.cliKey,
-        pluginSpec: provider.spec || provider.npm,
+        pluginSpec: provider.spec?.trim() || undefined,
         providerId: provider.id,
         displayName: displayName.trim() || undefined,
         accountStrategy: strategy,

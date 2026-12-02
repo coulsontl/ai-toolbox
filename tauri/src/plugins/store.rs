@@ -334,6 +334,11 @@ pub fn save_plugin_settings(
         // The update timestamp is backend-owned. Preserve it even when the caller
         // sends a stale value, so a full save can never roll back a fresher check.
         next.last_auto_update_check_at = existing.last_auto_update_check_at;
+        // The model router policy is written by its own commands. The runtime
+        // settings form must never reset it back to serde defaults.
+        next.model_router_load_balancer_strategy = existing.model_router_load_balancer_strategy;
+        next.model_router_sticky_mode = existing.model_router_sticky_mode;
+        next.model_router_sticky_ttl_secs = existing.model_router_sticky_ttl_secs.clamp(60, 86400);
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
         let value = record_to_value(&next)?;
         db_put(
@@ -373,6 +378,32 @@ pub fn set_last_auto_update_check_at(
             SETTINGS_RECORD_ID,
             &value,
         )
+    })
+}
+
+/// Persist the model router policy.
+///
+/// This is the only writer of the `model_router_*` settings fields; the
+/// generic settings save preserves whatever is stored here.
+pub fn set_model_router_settings(
+    db: &SqliteDbState,
+    load_balancer_strategy: &str,
+    sticky_mode: &str,
+    sticky_ttl_secs: u64,
+) -> Result<PluginSettings, String> {
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        settings.model_router_load_balancer_strategy = load_balancer_strategy.to_string();
+        settings.model_router_sticky_mode = sticky_mode.to_string();
+        settings.model_router_sticky_ttl_secs = sticky_ttl_secs.clamp(60, 86400);
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )?;
+        Ok(settings)
     })
 }
 
@@ -912,6 +943,35 @@ mod tests {
         assert_eq!(reordered[0].sort_order, Some(0));
         assert_eq!(reordered[1].id, "alpha");
         assert_eq!(reordered[1].sort_order, Some(1));
+    }
+
+    #[test]
+    fn plugin_settings_preserve_the_model_router_policy() {
+        let db = test_db();
+        set_model_router_settings(&db, "weighted_round_robin", "disabled", 42).unwrap();
+        let stored = get_plugin_settings(&db).unwrap();
+        assert_eq!(
+            stored.model_router_load_balancer_strategy,
+            "weighted_round_robin"
+        );
+        assert_eq!(stored.model_router_sticky_mode, "disabled");
+        // Out-of-range TTLs are clamped by the single writer.
+        assert_eq!(stored.model_router_sticky_ttl_secs, 60);
+
+        // A generic settings save (the runtime form) must keep the policy.
+        let mut next = stored.clone();
+        next.model_router_load_balancer_strategy = "adaptive".to_string();
+        next.model_router_sticky_mode = "prefer_previous_channel".to_string();
+        next.model_router_sticky_ttl_secs = 1800;
+        next.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &next).unwrap();
+        assert_eq!(
+            saved.model_router_load_balancer_strategy,
+            "weighted_round_robin"
+        );
+        assert_eq!(saved.model_router_sticky_mode, "disabled");
+        assert_eq!(saved.model_router_sticky_ttl_secs, 60);
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
     }
 
     #[test]

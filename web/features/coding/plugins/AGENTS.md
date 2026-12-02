@@ -2,7 +2,7 @@
 
 ## 一句话职责
 
-- `web/features/coding/plugins/` 提供顶栏独立入口 `PluginsButton` 与 `/plugins` 左侧可折叠菜单工作台（已安装 / 渠道与账号 / 插件市场 / 运行时与日志 + 插件注册的自定义页面），并协同 `web/features/coding/shared/` 为全部 CLI Tab 提供插件渠道导入、卡片徽标、模型同步与网关代理门控。
+- `web/features/coding/plugins/` 提供顶栏独立入口 `PluginsButton` 与 `/plugins` 左侧可折叠菜单工作台（已安装 / 渠道与账号 / 模型路由 / 插件市场 / 运行时与日志 + 插件注册的自定义页面），并协同 `web/features/coding/shared/` 为全部 CLI Tab 提供插件渠道导入、卡片徽标、模型同步与网关代理门控。
 
 ## Source of Truth
 
@@ -44,6 +44,11 @@
 - **插件渠道强制网关代理门控**：`providerNeedsGatewayProxy` 与 `grokProviderNeedsGatewayProxy` 对插件渠道无条件返回 `true`，阻止用户误点“恢复直连”把占位密钥/插件配置写成无效直连配置。
 - **AddPluginToCliModal 账号策略按目标模式展示**：仅当所选目标含 `gateway_takeover` 且渠道有多个账号时显示策略选择器；`direct_plugin_route` 永远按 `auto_rotate` 提交，纯直连选择只提示自动轮询，混合选择时说明策略仅作用于网关接管型 CLI。
 - **前后端 `cliKey` 统一使用 coding 子 Tab 键**：调用 `plugins_add_provider_to_cli` 与 `plugins_sync_cli_provider_models` 时统一传 `claudecode` / `claudedesktop` / `geminicli` / `workbuddy` / `codebuddy` 等 `MODULES` subTab key，不得混传网关 `app_type`（如 `claude` / `workbuddy_desktop`）。
+- **模型路由 Tab（`/plugins/routes`）与虚拟 `model-router` 卡片**：位于侧栏「渠道与账号」下方，与其它管理 Tab 一致采用懒挂载 + `display:none` 保活；渠道列表（`listPluginProviders`）只在路由视图激活且存在启用中的 Provider 插件时按需拉取，不在 `PluginsPage` 顶层无条件调用，避免纯页面/纯中间件插件用户进入已安装页时拉起 Bun。`AddPluginToCliModal` 对 `MODEL_ROUTER_PROVIDER_ID`（`model-router`）跳过无账号校验并固定 `auto_rotate`；`pluginCardMeta.ts` 对其渲染专属「模型路由」徽标、跳转 `/plugins/routes` 并复用「同步插件模型」。模型信息编辑 / 模型关联编排 / 导入 / 默认策略四个弹窗使用原生 Modal chrome 并在 `rootClassName` 挂载 `.pluginThemeLight()` / `.pluginThemeDark()`，Select 下拉与 Tooltip 逃逸 Portal 时使用全局 `--color-*` token。
+- **模型信息与上游关联彻底拆成两个弹窗**：`ModelRouteEditorModal`（860px，左右双栏）只负责 `modelId`、`displayName`、`developer`、`modelType`、`remark`、`enabled` 与 `modelCard` 能力卡片，提交时不传 `targets` / 策略字段；`ModelRouteAssociationsModal`（780px）只负责负载均衡 / 粘性策略与 `targets` 渠道链，提交时只传 `id`、`modelId` 与这两类字段，后端按 `Option` 语义保留缺失字段。主列表的行内点击不再展开透传规则：关联规则与可用渠道胶囊只作为打开关联弹窗的入口，操作区分别提供关联（`Link2`）与编辑模型（`Pencil`）。关联弹窗允许保存空规则或全部停用的规则以便解绑，但在路由启用时用内联 warning 说明该模型会从目录隐藏且请求返回 404。
+- **模型路由视图的纯逻辑集中在 `utils/modelRouteHelpers.ts`**：`inferModelFamily` 按模型 ID 前缀归类内置厂家并保持稳定顺序；`resolveModelRouteDeveloper` 让显式 `developer` 优先于 ID 推断（内置名大小写归一，自定义名原样保留），`groupModelRoutesByFamily` 按该结果分组并把自定义厂家按字母序排在 `other` 之前；`filterModelRoutes` 的搜索 haystack 覆盖 `modelId`、`displayName`、解析后的厂家、`modelType`、`remark`、渠道 ID/名与 `target.targetModel`（视图侧 150ms 防抖）；`collectPresetModelsForDeveloper` / `presetModelToRouteFields` 复用 `PRESET_MODELS`，去重保序、按厂家筛选，并把上下文 / 输出上限、工具调用、推理、温度与模态映射到 `modelCard`；`normalizeModelRouteCard` 为旧记录补默认值并让 `vision` 与 `image` 输入模态保持一致；`inferPluginProtocolLabel` 以模型级 `npm` 覆盖渠道默认 `npm`，映射表必须与 Rust `plugins/gateway_bridge::npm_to_ai_protocol` 保持一致；`deriveModelRouterEndpoints` 从统一入口派生 OpenAI `/v1`、Anthropic 根路径与 Gemini `/v1beta`；`computePriorityWeightPreview` 只把同层启用规则计入权重分母。新增行为优先在这里补单测。
+- **渠道列表加载失败必须降级而非误报**：`providersLoadError` 非空时，视图顶部显示克制的内联警告 + 重试，并抑制逐行「渠道未找到 / 无账号」与渠道计数告警（胶囊显示 `—`）；manual 刷新也不要把渠道失败当成整体成功 toast。关联弹窗的渠道下拉继续把缺失渠道显示为 warning 选项。
+- **模型路由视图采用双层信息架构**：页头放标题/说明与操作簇，粘性筛选栏放搜索、状态分段器、`N 个厂家 · M 个模型` 汇总与全部折叠/展开；表格按厂家分组渲染可折叠组头，列为「选择 | 模型 | 厂家 | 类型 | 能力 | 路由策略 | 关联/渠道 | 启用 | 操作」，表头与每行都有选择框，选中后显示内联批量启停/删除栏。表头与行以白色卡片为底（`--pl-surface` + `--color-border-card` + `--shadow-card-sm`），不要恢复行内展开详情或把操作重新塞回筛选栏。
 
 ## 易错点与历史坑（Gotchas）
 
@@ -67,7 +72,7 @@
 - `pnpm run i18n:check`
 - `pnpm run test:provider-card-layout`
 - `pnpm run test:css-module-classes`
-- `node --test web/test/features/coding/shared/gateway/providerProtocol.test.ts web/test/features/coding/plugins/utils/pluginFormatters.test.ts`
+- `node --test web/test/features/coding/shared/gateway/providerProtocol.test.ts web/test/features/coding/plugins/utils/pluginFormatters.test.ts web/test/features/coding/plugins/utils/modelRouteHelpers.test.ts`
 - `pnpm build`
 
 ## CLI Agent 插件（`agent_cli`）

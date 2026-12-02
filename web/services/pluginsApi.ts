@@ -8,6 +8,12 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
+/** The virtual plugin provider the model router is registered under. */
+export const MODEL_ROUTER_PROVIDER_ID = 'model-router';
+
+/** The built-in plugin spec backing the model router channel. */
+export const MODEL_ROUTER_PLUGIN_SPEC = 'builtin:model-router';
+
 export type PluginKind = 'provider' | 'middleware' | 'both' | 'page' | 'agent' | 'unknown';
 
 /** One custom page a plugin's package declares. */
@@ -383,7 +389,8 @@ export interface PluginCliTarget {
 
 export interface AddPluginProviderToCliInput {
   cliKey: string;
-  pluginSpec: string;
+  /** The provider row's own plugin spec; npm packages are not a substitute. */
+  pluginSpec?: string;
   providerId: string;
   displayName?: string;
   accountStrategy?: 'auto_rotate' | 'single';
@@ -523,6 +530,139 @@ export interface PluginAccountCheckResult {
   models: string[];
   usage: PluginUsage | null;
   refused: string;
+}
+
+// ---- model router ----------------------------------------------------------
+
+/** Load-balancing strategy stored on one model route. */
+export type ModelRouteLoadBalancerStrategy =
+  | 'default'
+  | 'adaptive'
+  | 'weighted_round_robin'
+  | 'failover';
+
+/** Load-balancing strategy the router falls back to when a route says `default`. */
+export type ModelRouterDefaultLoadBalancerStrategy =
+  | 'adaptive'
+  | 'weighted_round_robin'
+  | 'failover';
+
+/** Session stickiness stored on one model route. */
+export type ModelRouteStickyMode =
+  | 'default'
+  | 'disabled'
+  | 'prefer_previous_channel';
+
+/** Session stickiness the router falls back to when a route says `default`. */
+export type ModelRouterDefaultStickyMode =
+  | 'disabled'
+  | 'prefer_previous_channel';
+
+/** One upstream channel rule under a routed model. */
+export interface ModelRouteTarget {
+  id: string;
+  pluginSpec: string;
+  providerId: string;
+  targetModel: string;
+  priority: number;
+  weight: number;
+  enabled: boolean;
+}
+
+/** One upstream rule as written by the editor; `id` is absent for new rules. */
+export interface ModelRouteTargetInput {
+  id?: string | null;
+  pluginSpec?: string;
+  providerId: string;
+  targetModel: string;
+  priority?: number;
+  weight?: number;
+  enabled?: boolean;
+}
+
+/** Kind of model a route exposes; mirrors the Rust whitelist. */
+export type ModelRouteModelType = 'chat' | 'embedding' | 'rerank' | 'image';
+
+/** Capability metadata shown on the model-center card. */
+export interface PluginModelRouteCard {
+  contextLimit?: number | null;
+  maxOutputTokens?: number | null;
+  toolCall: boolean;
+  vision: boolean;
+  reasoning: boolean;
+  temperature: boolean;
+  inputModalities: string[];
+  outputModalities: string[];
+}
+
+/** One routed model ID and its upstream rules. */
+export interface PluginModelRouteRecord {
+  id: string;
+  modelId: string;
+  developer: string;
+  displayName: string;
+  modelType: ModelRouteModelType;
+  remark: string;
+  modelCard: PluginModelRouteCard;
+  enabled: boolean;
+  loadBalancerStrategy: ModelRouteLoadBalancerStrategy;
+  stickyMode: ModelRouteStickyMode;
+  targets: ModelRouteTarget[];
+  sortOrder?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Upsert payload for one routed model. */
+export interface PluginModelRouteUpsertInput {
+  id?: string | null;
+  modelId: string;
+  developer?: string;
+  displayName?: string;
+  modelType?: ModelRouteModelType;
+  remark?: string;
+  modelCard?: PluginModelRouteCard;
+  enabled?: boolean;
+  loadBalancerStrategy?: ModelRouteLoadBalancerStrategy;
+  stickyMode?: ModelRouteStickyMode;
+  /** Omit when saving model metadata only; backend preserves existing targets. */
+  targets?: ModelRouteTargetInput[];
+}
+
+/** One channel model selected for bulk import. */
+export interface PluginModelRouteImportItem {
+  modelId: string;
+  displayName?: string;
+  developer?: string;
+  pluginSpec?: string;
+  providerId: string;
+  targetModel: string;
+  priority?: number;
+  weight?: number;
+}
+
+/** Import outcome summary plus the route records it produced. */
+export interface PluginModelRouteImportResult {
+  created: number;
+  updated: number;
+  skipped: number;
+  routes: PluginModelRouteRecord[];
+}
+
+/** Global defaults and the shared gateway endpoint of the model router. */
+export interface PluginModelRouterSettings {
+  loadBalancerStrategy: ModelRouterDefaultLoadBalancerStrategy;
+  stickyMode: ModelRouterDefaultStickyMode;
+  stickyTtlSecs: number;
+  endpointUrl: string;
+  gatewayRunning: boolean;
+}
+
+/** Editable half of {@link PluginModelRouterSettings}. */
+export interface PluginModelRouterSettingsInput {
+  loadBalancerStrategy: ModelRouterDefaultLoadBalancerStrategy;
+  stickyMode: ModelRouterDefaultStickyMode;
+  stickyTtlSecs: number;
 }
 
 /** One page of an installed, enabled plugin, joined with its plugin metadata. */
@@ -749,7 +889,9 @@ export const listPluginCliTargets = (): Promise<PluginCliTarget[]> =>
 export const addPluginProviderToCli = (
   input: AddPluginProviderToCliInput,
 ): Promise<AddPluginProviderToCliResult> =>
-  invoke<AddPluginProviderToCliResult>('plugins_add_provider_to_cli', { input });
+  invoke<AddPluginProviderToCliResult>('plugins_add_provider_to_cli', {
+    input: { ...input, pluginSpec: input.pluginSpec ?? '' },
+  });
 
 /** Merge the plugin's current model catalog into an already-added CLI provider. */
 export const syncPluginCliProviderModels = (
@@ -921,6 +1063,39 @@ export const setPluginProviderAutoCheckin = (
   enabled: boolean,
 ): Promise<boolean> =>
   invoke<boolean>('plugins_set_provider_auto_checkin', { providerId, enabled });
+
+// ---- model router ----------------------------------------------------------
+
+export const listPluginModelRoutes = (): Promise<PluginModelRouteRecord[]> =>
+  invoke<PluginModelRouteRecord[]>('plugins_model_routes_list');
+
+export const upsertPluginModelRoute = (
+  input: PluginModelRouteUpsertInput,
+): Promise<PluginModelRouteRecord> =>
+  invoke<PluginModelRouteRecord>('plugins_model_routes_upsert', { input });
+
+export const deletePluginModelRoute = (id: string): Promise<boolean> =>
+  invoke<boolean>('plugins_model_routes_delete', { id });
+
+export const setPluginModelRouteEnabled = (
+  id: string,
+  enabled: boolean,
+): Promise<PluginModelRouteRecord> =>
+  invoke<PluginModelRouteRecord>('plugins_model_routes_set_enabled', { id, enabled });
+
+export const importPluginModelRoutes = (
+  items: PluginModelRouteImportItem[],
+  mergeExisting: boolean,
+): Promise<PluginModelRouteImportResult> =>
+  invoke<PluginModelRouteImportResult>('plugins_model_routes_import', { items, mergeExisting });
+
+export const getPluginModelRouterSettings = (): Promise<PluginModelRouterSettings> =>
+  invoke<PluginModelRouterSettings>('plugins_model_router_get_settings');
+
+export const savePluginModelRouterSettings = (
+  input: PluginModelRouterSettingsInput,
+): Promise<PluginModelRouterSettings> =>
+  invoke<PluginModelRouterSettings>('plugins_model_router_save_settings', { input });
 
 // ---- custom plugin pages ---------------------------------------------------
 

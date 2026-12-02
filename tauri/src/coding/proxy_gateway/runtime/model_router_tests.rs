@@ -1,0 +1,1092 @@
+//! Gateway HTTP regressions for the built-in model router.
+//!
+//! The Bun host is not available in unit tests, so the transport seam in
+//! `upstream.rs` replaces only the per-target send; routing, sticky state,
+//! failover, privacy and the middleware tail all stay real.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use super::http_io::{json_response, DebugHttpRequest, DebugHttpResponse};
+use super::upstream::{route_request, set_model_router_test_sender};
+use super::GatewayRuntimeContext;
+use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
+use crate::coding::proxy_gateway::transformer::AiProtocol;
+use crate::coding::proxy_gateway::types::ProxyGatewaySettings;
+use crate::db::helpers::{db_create, db_put};
+use crate::db::schema::{Cli, DbTable};
+use crate::db::SqliteDbState;
+use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
+use crate::plugins::model_router::{
+    set_model_route_enabled, upsert_model_route, ModelRouteTargetInput, PluginModelRouteRecord,
+    PluginModelRouteUpsertInput,
+};
+
+type TestSenderResult = Result<DebugHttpResponse, (String, GatewayFailureKind)>;
+type TestSenderFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = TestSenderResult> + Send>>;
+
+struct SenderGuard;
+
+impl Drop for SenderGuard {
+    fn drop(&mut self) {
+        set_model_router_test_sender(None);
+    }
+}
+
+fn install_test_sender(
+    sender: impl Fn(String, String, AiProtocol, String) -> TestSenderFuture + Send + Sync + 'static,
+) -> SenderGuard {
+    set_model_router_test_sender(Some(Arc::new(sender)));
+    SenderGuard
+}
+
+fn ok_response(provider_id: &str, upstream_model_id: &str) -> DebugHttpResponse {
+    json_response(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "channel": provider_id,
+            "upstream_model": upstream_model_id,
+        }),
+        "test",
+        None,
+        "model router test sender",
+    )
+}
+
+fn debug_request(method: &str, path: &str, body: &[u8]) -> DebugHttpRequest {
+    DebugHttpRequest {
+        id: 7,
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: vec![
+            ("Host".to_string(), "127.0.0.1".to_string()),
+            ("Authorization".to_string(), "Bearer gateway".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Content-Length".to_string(), body.len().to_string()),
+        ],
+        body: body.to_vec(),
+    }
+}
+
+fn chat_request(session: Option<&str>) -> DebugHttpRequest {
+    let mut request = debug_request(
+        "POST",
+        "/plugin/model-router/v1/chat/completions",
+        br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    if let Some(session) = session {
+        request
+            .headers
+            .push(("x-session-id".to_string(), session.to_string()));
+    }
+    request
+}
+
+fn send_chat(context: &GatewayRuntimeContext, session: Option<&str>) -> DebugHttpResponse {
+    tauri::async_runtime::block_on(route_request(&chat_request(session), context))
+}
+
+fn provider_row(id: &str) -> PluginProviderRow {
+    PluginProviderRow {
+        id: id.to_string(),
+        spec: format!("plugin-{id}"),
+        name: format!("Channel {id}"),
+        api: format!("https://{id}.example/v1"),
+        npm: "@ai-sdk/openai-compatible".to_string(),
+        models: vec![PluginModelInfo {
+            id: "vendor-model".to_string(),
+            name: "Vendor Model".to_string(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            ..PluginModelInfo::default()
+        }],
+        ..PluginProviderRow::default()
+    }
+}
+
+fn target(provider_id: &str, weight: u32, priority: i32) -> ModelRouteTargetInput {
+    ModelRouteTargetInput {
+        provider_id: provider_id.to_string(),
+        target_model: "vendor-model".to_string(),
+        weight: Some(weight),
+        priority: Some(priority),
+        ..ModelRouteTargetInput::default()
+    }
+}
+
+fn target_with_id(
+    id: &str,
+    provider_id: &str,
+    weight: u32,
+    priority: i32,
+) -> ModelRouteTargetInput {
+    ModelRouteTargetInput {
+        id: Some(id.to_string()),
+        ..target(provider_id, weight, priority)
+    }
+}
+
+fn install_route(
+    db: &SqliteDbState,
+    model_id: &str,
+    strategy: &str,
+    targets: Vec<ModelRouteTargetInput>,
+) -> PluginModelRouteRecord {
+    let mut input = PluginModelRouteUpsertInput {
+        model_id: model_id.to_string(),
+        targets: Some(targets),
+        ..PluginModelRouteUpsertInput::default()
+    };
+    input.load_balancer_strategy = Some(strategy.to_string());
+    upsert_model_route(db, input).expect("install model route")
+}
+
+fn setup(
+    rows: Vec<PluginProviderRow>,
+) -> (tempfile::TempDir, SqliteDbState, GatewayRuntimeContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            DbTable::Settings,
+            "app",
+            &json!({"proxy_mode": "direct"}),
+        )
+    })
+    .expect("save app settings");
+    let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+    manager.gateway().seed_provider_rows_for_test(rows);
+    let context = GatewayRuntimeContext::new(
+        ProxyGatewaySettings {
+            request_log_enabled: false,
+            metrics_enabled: false,
+            ..ProxyGatewaySettings::default()
+        },
+        Some(db.clone()),
+        None,
+    )
+    .with_plugin_manager(manager);
+    (dir, db, context)
+}
+
+fn insert_plugin_provider_record(
+    db: &SqliteDbState,
+    cli: Cli,
+    name: &str,
+    sort_index: i64,
+    plugin_provider_id: &str,
+    plugin_spec: &str,
+) {
+    db.with_conn(|conn| {
+        db_create(
+            conn,
+            DbTable::CliProvider(cli),
+            &json!({
+                "name": name,
+                "category": "custom",
+                "settings_config": "{}",
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+                "sort_index": sort_index,
+                "meta": {
+                    "pluginProvider": {
+                        "pluginSpec": plugin_spec,
+                        "providerId": plugin_provider_id,
+                        "accountStrategy": "auto_rotate"
+                    }
+                }
+            }),
+        )
+    })
+    .expect("insert plugin provider record");
+}
+
+fn insert_model_router_takeover_provider(db: &SqliteDbState) {
+    insert_plugin_provider_record(
+        db,
+        Cli::Claude,
+        "模型路由",
+        0,
+        "model-router",
+        "builtin:model-router",
+    );
+}
+
+#[test]
+fn model_router_catalog_lists_only_enabled_routes() {
+    let (_dir, db, context) = setup(Vec::new());
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let disabled = install_route(
+        &db,
+        "disabled-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    set_model_route_enabled(&db, &disabled.id, false).expect("disable route");
+    // An enabled route whose targets are all disabled can never serve a
+    // request, so it must not be published either.
+    let mut disabled_target = target("channel-a", 100, 0);
+    disabled_target.enabled = Some(false);
+    install_route(&db, "no-enabled-target", "failover", vec![disabled_target]);
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request("GET", "/plugin/model-router/v1/models", b""),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    let ids = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|model| model["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["smart-model".to_string()]);
+
+    let gemini = tauri::async_runtime::block_on(route_request(
+        &debug_request("GET", "/plugin/model-router/v1beta/models", b""),
+        &context,
+    ));
+    assert_eq!(gemini.status_code, 200);
+    let body: Value = serde_json::from_slice(&gemini.body).expect("json body");
+    let names = body["models"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .map(|model| model["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["models/smart-model".to_string()]);
+}
+
+#[test]
+fn model_router_rejects_unknown_disabled_and_empty_routes() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    // No route for the requested model: never pass through.
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 404);
+    assert_eq!(response.error_category.as_deref(), Some("model_not_found"));
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "model_not_found");
+
+    // A disabled route behaves like a missing one.
+    let route = install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    set_model_route_enabled(&db, &route.id, false).expect("disable route");
+    assert_eq!(send_chat(&context, None).status_code, 404);
+
+    // An enabled route whose only target is disabled has nothing to serve.
+    set_model_route_enabled(&db, &route.id, true).expect("enable route");
+    let mut disabled_target = target("channel-a", 100, 0);
+    disabled_target.enabled = Some(false);
+    let saved = upsert_model_route(
+        &db,
+        PluginModelRouteUpsertInput {
+            id: Some(route.id.clone()),
+            model_id: "smart-model".to_string(),
+            targets: Some(vec![disabled_target]),
+            ..PluginModelRouteUpsertInput::default()
+        },
+    )
+    .expect("disable the only target");
+    assert!(saved.targets.iter().all(|target| !target.enabled));
+    assert_eq!(send_chat(&context, None).status_code, 404);
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no target may be contacted"
+    );
+}
+
+#[test]
+fn model_router_sticky_pins_the_session_to_the_channel_that_served_it() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    let route = install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let sequence = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = sequence.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    // Priority 0 serves the first request, so the session is pinned to it.
+    let first = send_chat(&context, Some("session-1"));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(first.attempt_count, 1);
+
+    // Swap the priority layers: without sticky state channel-b would now win.
+    let saved = upsert_model_route(
+        &db,
+        PluginModelRouteUpsertInput {
+            id: Some(route.id.clone()),
+            model_id: "smart-model".to_string(),
+            load_balancer_strategy: Some("failover".to_string()),
+            targets: Some(vec![
+                target_with_id("target-a", "channel-a", 100, 5),
+                target_with_id("target-b", "channel-b", 100, 0),
+            ]),
+            ..PluginModelRouteUpsertInput::default()
+        },
+    )
+    .expect("swap priorities");
+    assert_eq!(saved.targets.len(), 2);
+
+    let second = send_chat(&context, Some("session-1"));
+    assert_eq!(second.status_code, 200);
+    assert_eq!(
+        second.provider_id.as_deref(),
+        Some("channel-a"),
+        "the sticky channel is hoisted ahead of the priority layers"
+    );
+    assert_eq!(second.attempt_count, 1);
+
+    // Another session sees the new priority order.
+    let third = send_chat(&context, Some("session-2"));
+    assert_eq!(third.status_code, 200);
+    assert_eq!(third.provider_id.as_deref(), Some("channel-b"));
+
+    assert_eq!(
+        *sequence.lock().unwrap(),
+        vec![
+            "channel-a".to_string(),
+            "channel-a".to_string(),
+            "channel-b".to_string()
+        ]
+    );
+}
+
+#[test]
+fn model_router_fails_over_to_the_next_priority_channel() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0), target("channel-b", 100, 1)],
+    );
+    let sequence = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = sequence.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Err((
+                        "channel-a exploded".to_string(),
+                        GatewayFailureKind::Connection,
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.requested_model.as_deref(), Some("smart-model"));
+    assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-model"));
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(
+        *sequence.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()]
+    );
+}
+
+#[test]
+fn model_router_reports_the_last_failure_with_the_real_attempt_count() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0), target("channel-b", 100, 1)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |_provider_id, _upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err((
+                    "upstream exploded".to_string(),
+                    GatewayFailureKind::Upstream5xx,
+                ))
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 502);
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("upstream_5xx"),
+        "the last failure classification is reported"
+    );
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "upstream_forward_failed");
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert!(response.failover, "a cross-channel retry is a failover");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn model_router_fails_over_on_retryable_http_statuses_and_marks_failover() {
+    for status in [500_u16, 503_u16, 401_u16] {
+        let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+        install_route(
+            &db,
+            "smart-model",
+            "failover",
+            vec![target("channel-a", 100, 0), target("channel-b", 100, 1)],
+        );
+        let _guard = install_test_sender(
+            move |provider_id, upstream_model_id, _protocol, _base_url| {
+                Box::pin(async move {
+                    if provider_id == "channel-a" {
+                        Ok(json_response(
+                            status,
+                            "Upstream Error",
+                            json!({ "error": "simulated upstream failure" }),
+                            "test",
+                            None,
+                            "simulated upstream failure",
+                        ))
+                    } else {
+                        Ok(ok_response(&provider_id, &upstream_model_id))
+                    }
+                })
+            },
+        );
+
+        let response = send_chat(&context, Some(&format!("session-{status}")));
+        assert_eq!(response.status_code, 200, "status {status}");
+        assert_eq!(
+            response.provider_id.as_deref(),
+            Some("channel-b"),
+            "status {status} must fail over"
+        );
+        assert_eq!(response.attempt_count, 2, "status {status}");
+        assert!(response.failover, "status {status} is a failover");
+        assert_eq!(response.requested_model.as_deref(), Some("smart-model"));
+    }
+}
+
+#[test]
+fn model_router_returns_the_final_http_failure_with_failover_metadata() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0), target("channel-b", 100, 1)],
+    );
+    let _guard = install_test_sender(
+        move |_provider_id, _upstream_model_id, _protocol, _base_url| {
+            Box::pin(async {
+                Ok(json_response(
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "upstream_unavailable" }),
+                    "test",
+                    None,
+                    "every channel is unavailable",
+                ))
+            })
+        },
+    );
+
+    let response = send_chat(&context, Some("session-all-failed"));
+    assert_eq!(response.status_code, 503);
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover, "the final failure crossed channels");
+    assert_eq!(response.requested_model.as_deref(), Some("smart-model"));
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+}
+
+#[test]
+fn model_router_request_schema_failure_short_circuits_the_chain() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0), target("channel-b", 100, 1)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, _upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err((
+                    format!("{provider_id} rejected the request shape"),
+                    GatewayFailureKind::RequestSchema,
+                ))
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 400);
+    assert_eq!(response.error_category.as_deref(), Some("request_schema"));
+    assert_eq!(response.attempt_count, 1);
+    assert!(!response.failover);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a local shape error must not try another channel"
+    );
+}
+
+#[test]
+fn model_router_takeover_cli_routes_through_the_router_chain() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    insert_model_router_takeover_provider(&db);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock()
+                .unwrap()
+                .push((provider_id.clone(), upstream_model_id.clone()));
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/anthropic/v1/messages",
+            br#"{"model":"smart-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.requested_model.as_deref(), Some("smart-model"));
+    assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-model"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("channel-a".to_string(), "vendor-model".to_string())]
+    );
+}
+
+#[test]
+fn model_router_takeover_codex_catalog_uses_the_live_route_list() {
+    let (_dir, db, context) = setup(Vec::new());
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    db.with_conn(|conn| {
+        db_create(
+            conn,
+            DbTable::CliProvider(Cli::Codex),
+            &json!({
+                "name": "模型路由",
+                "category": "custom",
+                "settings_config": "{}",
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+                "meta": {
+                    "pluginProvider": {
+                        "pluginSpec": "builtin:model-router",
+                        "providerId": "model-router",
+                        "accountStrategy": "auto_rotate"
+                    }
+                }
+            }),
+        )
+    })
+    .expect("insert codex takeover provider");
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request("GET", "/openai/v1/models", b""),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    let ids = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|model| model["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["smart-model".to_string()]);
+}
+
+#[test]
+fn model_router_fails_over_on_http_429_and_pins_the_channel_that_succeeded() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(json_response(
+                        429,
+                        "Too Many Requests",
+                        json!({"error": "rate_limit_exceeded"}),
+                        "test",
+                        None,
+                        "simulated upstream 429",
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let first = send_chat(&context, Some("session-429"));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(first.attempt_count, 2);
+    assert_eq!(
+        attempted.lock().unwrap().as_slice(),
+        &["channel-a".to_string(), "channel-b".to_string()]
+    );
+
+    // Sticky cache must point to channel-b (not the failed channel-a).
+    let second = send_chat(&context, Some("session-429"));
+    assert_eq!(second.status_code, 200);
+    assert_eq!(second.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(second.attempt_count, 1);
+}
+
+#[test]
+fn model_router_count_tokens_skips_non_anthropic_targets_to_reach_an_anthropic_channel() {
+    let mut anthropic_row = provider_row("channel-anthropic");
+    anthropic_row.npm = "@ai-sdk/anthropic".to_string();
+    anthropic_row.models[0].npm = "@ai-sdk/anthropic".to_string();
+    let (_dir, db, context) = setup(vec![provider_row("channel-openai"), anthropic_row]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-openai", "channel-openai", 100, 0),
+            target_with_id("target-anthropic", "channel-anthropic", 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let request = debug_request(
+        "POST",
+        "/plugin/model-router/v1/messages/count_tokens",
+        br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let response = tauri::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-anthropic"));
+    assert_eq!(
+        attempted.lock().unwrap().as_slice(),
+        &["channel-anthropic".to_string()]
+    );
+}
+
+#[test]
+fn model_router_resolves_a_one_m_context_marker_but_echoes_the_client_model() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    insert_model_router_takeover_provider(&db);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock()
+                .unwrap()
+                .push((provider_id.clone(), upstream_model_id.clone()));
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/anthropic/v1/messages",
+            br#"{"model":"smart-model[1m]","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(
+        response.requested_model.as_deref(),
+        Some("smart-model[1m]"),
+        "the client-visible model keeps its context marker"
+    );
+    assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-model"));
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[("channel-a".to_string(), "vendor-model".to_string())],
+        "the marker is stripped before the target lookup"
+    );
+}
+
+#[test]
+fn model_router_gemini_path_resolves_an_encoded_one_m_context_marker() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock()
+                .unwrap()
+                .push((provider_id.clone(), upstream_model_id.clone()));
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1beta/models/smart-model%5b1m%5d:generateContent",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(
+        response.requested_model.as_deref(),
+        Some("smart-model%5b1m%5d"),
+        "the Gemini path segment is echoed unchanged"
+    );
+    assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-model"));
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[("channel-a".to_string(), "vendor-model".to_string())]
+    );
+}
+
+#[test]
+fn model_router_delegates_to_a_router_that_sits_after_a_failing_provider() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    // The first candidate names a plugin provider that is not installed, so
+    // its resolution fails locally; the router follows it in the chain.
+    insert_plugin_provider_record(
+        &db,
+        Cli::Claude,
+        "Missing channel",
+        0,
+        "missing-channel",
+        "plugin-missing",
+    );
+    insert_plugin_provider_record(
+        &db,
+        Cli::Claude,
+        "模型路由",
+        1,
+        "model-router",
+        "builtin:model-router",
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/anthropic/v1/messages",
+            br#"{"model":"smart-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert!(
+        response.failover,
+        "the router answered after another provider"
+    );
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &["channel-a".to_string()],
+        "the router must never be sent to the Bun host as a plugin provider"
+    );
+}
+
+#[test]
+fn model_router_takeover_catalog_uses_the_router_when_it_is_not_first() {
+    let (_dir, db, context) = setup(Vec::new());
+    insert_plugin_provider_record(
+        &db,
+        Cli::Codex,
+        "Other channel",
+        0,
+        "channel-other",
+        "plugin-other",
+    );
+    insert_plugin_provider_record(
+        &db,
+        Cli::Codex,
+        "模型路由",
+        1,
+        "model-router",
+        "builtin:model-router",
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request("GET", "/openai/v1/models", b""),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    let ids = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|model| model["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec!["smart-model".to_string()],
+        "the router's live route list owns the catalog wherever it sits"
+    );
+}
+
+#[test]
+fn model_router_preserves_each_targets_protocol_url_and_vendor_model_id() {
+    let openai_row = PluginProviderRow {
+        id: "channel-openai".to_string(),
+        spec: "plugin-openai".to_string(),
+        name: "OpenAI Channel".to_string(),
+        api: "https://channel-openai.example".to_string(),
+        npm: "@ai-sdk/openai-compatible".to_string(),
+        models: vec![PluginModelInfo {
+            id: "public-openai".to_string(),
+            name: "Public OpenAI".to_string(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            url: "https://vendor-openai.example".to_string(),
+            api_id: "vendor-openai".to_string(),
+            ..PluginModelInfo::default()
+        }],
+        ..PluginProviderRow::default()
+    };
+    let anthropic_row = PluginProviderRow {
+        id: "channel-anthropic".to_string(),
+        spec: "plugin-anthropic".to_string(),
+        name: "Anthropic Channel".to_string(),
+        api: "https://channel-anthropic.example".to_string(),
+        npm: "@ai-sdk/anthropic".to_string(),
+        models: vec![PluginModelInfo {
+            id: "public-anthropic".to_string(),
+            name: "Public Anthropic".to_string(),
+            npm: "@ai-sdk/anthropic".to_string(),
+            url: "https://vendor-anthropic.example".to_string(),
+            api_id: "vendor-anthropic".to_string(),
+            ..PluginModelInfo::default()
+        }],
+        ..PluginProviderRow::default()
+    };
+    let (_dir, db, context) = setup(vec![openai_row, anthropic_row]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            ModelRouteTargetInput {
+                provider_id: "channel-openai".to_string(),
+                target_model: "public-openai".to_string(),
+                weight: Some(100),
+                priority: Some(0),
+                ..ModelRouteTargetInput::default()
+            },
+            ModelRouteTargetInput {
+                provider_id: "channel-anthropic".to_string(),
+                target_model: "public-anthropic".to_string(),
+                weight: Some(100),
+                priority: Some(1),
+                ..ModelRouteTargetInput::default()
+            },
+        ],
+    );
+    let seen = Arc::new(Mutex::new(
+        Vec::<(String, String, AiProtocol, String)>::new(),
+    ));
+    let log = seen.clone();
+    let _guard = install_test_sender(move |provider_id, upstream_model_id, protocol, base_url| {
+        log.lock().unwrap().push((
+            provider_id.clone(),
+            upstream_model_id.clone(),
+            protocol,
+            base_url.clone(),
+        ));
+        Box::pin(async move {
+            if provider_id == "channel-openai" {
+                Ok(json_response(
+                    500,
+                    "Internal Server Error",
+                    json!({ "error": "openai_channel_failed" }),
+                    "test",
+                    None,
+                    "simulated OpenAI channel failure",
+                ))
+            } else {
+                Ok(ok_response(&provider_id, &upstream_model_id))
+            }
+        })
+    });
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-anthropic"));
+    assert_eq!(
+        response.upstream_model_id.as_deref(),
+        Some("vendor-anthropic"),
+        "the vendor id travels as the target model"
+    );
+    assert_eq!(response.requested_model.as_deref(), Some("smart-model"));
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "channel-openai".to_string(),
+                "vendor-openai".to_string(),
+                AiProtocol::OpenAiChat,
+                "https://vendor-openai.example".to_string(),
+            ),
+            (
+                "channel-anthropic".to_string(),
+                "vendor-anthropic".to_string(),
+                AiProtocol::AnthropicMessages,
+                "https://vendor-anthropic.example".to_string(),
+            ),
+        ],
+        "each target keeps its own protocol, model URL and vendor id"
+    );
+
+    // `send_upstream_request` resolves the target model again with the vendor
+    // id it is about to send. That second lookup must keep the model-level URL
+    // and npm instead of falling back to the channel defaults.
+    let manager = context.plugin_manager.as_ref().expect("plugin manager");
+    for (provider_id, vendor_model, protocol, base_url) in [
+        (
+            "channel-openai",
+            "vendor-openai",
+            AiProtocol::OpenAiChat,
+            "https://vendor-openai.example",
+        ),
+        (
+            "channel-anthropic",
+            "vendor-anthropic",
+            AiProtocol::AnthropicMessages,
+            "https://vendor-anthropic.example",
+        ),
+    ] {
+        let endpoint = tauri::async_runtime::block_on(
+            crate::plugins::gateway_bridge::resolve_plugin_provider_endpoint(
+                manager,
+                None,
+                provider_id,
+                vendor_model,
+                AiProtocol::OpenAiChat,
+            ),
+        )
+        .expect("resolve by vendor id");
+        assert_eq!(endpoint.base_url, base_url, "{provider_id}");
+        assert_eq!(endpoint.target_protocol, protocol, "{provider_id}");
+        assert_eq!(
+            endpoint.upstream_model_id.as_deref(),
+            Some(vendor_model),
+            "{provider_id}"
+        );
+    }
+}

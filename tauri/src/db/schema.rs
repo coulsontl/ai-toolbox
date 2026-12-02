@@ -281,6 +281,8 @@ pub enum PluginEntityKind {
     Settings,
     /// Per-plugin-CLI enablement and ordering (`agent:<id>`).
     AgentCli,
+    /// One user-defined model route served by the built-in model router.
+    ModelRoute,
 }
 
 impl PluginEntityKind {
@@ -292,6 +294,7 @@ impl PluginEntityKind {
             Self::AccountMeta => "account_meta",
             Self::Settings => "settings",
             Self::AgentCli => "agent_cli",
+            Self::ModelRoute => "model_route",
         }
     }
 }
@@ -899,6 +902,8 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::ProviderOption),
                     DbTable::PluginEntity(PluginEntityKind::AccountMeta),
                     DbTable::PluginEntity(PluginEntityKind::Settings),
+                    DbTable::PluginEntity(PluginEntityKind::AgentCli),
+                    DbTable::PluginEntity(PluginEntityKind::ModelRoute),
                 ],
             ),
         ];
