@@ -1161,11 +1161,17 @@ fn amend_health_after_stream(
     };
     let changed = match response.stream_outcome {
         GatewayStreamOutcome::Completed | GatewayStreamOutcome::NotStreaming => false,
-        GatewayStreamOutcome::Incomplete => self::upstream::record_health_failure(
-            context,
-            &health_key,
-            crate::coding::proxy_gateway::model_health::GatewayFailureKind::EmptyResponse,
-        ),
+        // A protocol-legal `response.incomplete` (`max_tokens` / content
+        // filter) delivered by the upstream is not an upstream failure. Only an
+        // EOF truncation with no terminal event is (F-1).
+        GatewayStreamOutcome::Incomplete if !response.stream_terminal_delivered => {
+            self::upstream::record_health_failure(
+                context,
+                &health_key,
+                crate::coding::proxy_gateway::model_health::GatewayFailureKind::EmptyResponse,
+            )
+        }
+        GatewayStreamOutcome::Incomplete => false,
         GatewayStreamOutcome::Failed => {
             let kind = match response.error_category.as_deref() {
                 Some("stream_idle_timeout") => {
@@ -3506,6 +3512,102 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             .recv_timeout(Duration::from_secs(2))
             .expect("captured upstream request");
         assert!(captured.contains(r#""model":"claude-sonnet-4-6""#));
+    }
+
+    fn health_amend_test_response(
+        outcome: GatewayStreamOutcome,
+        terminal_delivered: bool,
+    ) -> self::http_io::DebugHttpResponse {
+        self::http_io::DebugHttpResponse {
+            privacy: None,
+            status_code: 200,
+            status_text: "OK".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            body_stream: None,
+            response_body_bytes: 0,
+            token_usage: Default::default(),
+            first_token_ms: None,
+            is_streaming: true,
+            cli_key: Some(GatewayCliKey::Codex),
+            route_name: "openai-compatible".to_string(),
+            provider_id: Some("provider-1".to_string()),
+            provider_name: Some("Provider One".to_string()),
+            provider_type: None,
+            cost_multiplier: None,
+            pricing_model_source: None,
+            fast_cost_multiplier: None,
+            ultrafast_cost_multiplier: None,
+            requested_model: None,
+            upstream_model_id: Some("model-a".to_string()),
+            aux_task: None,
+            aux_route_source: None,
+            auxiliary: None,
+            served_service_tier: None,
+            compaction_mode: None,
+            upstream_request_body: None,
+            upstream_request_headers: None,
+            plugin_request_body: None,
+            plugin_request_body_bytes: 0,
+            plugin_request_body_truncated: false,
+            plugin_account: None,
+            middleware_state: None,
+            target_protocol: None,
+            upstream_response_body: None,
+            upstream_response_body_bytes: 0,
+            upstream_response_body_stream_snapshot: None,
+            upstream_status_code: None,
+            upstream_url: None,
+            error_category: None,
+            attempt_count: 1,
+            provider_attempt_count: 1,
+            provider_attempts: Vec::new(),
+            failover: false,
+            note: String::new(),
+            source_protocol: None,
+            stream_outcome: outcome,
+            stream_terminal_delivered: terminal_delivered,
+            observations: Default::default(),
+        }
+    }
+
+    /// A protocol-legal `response.incomplete` (`max_tokens` / content filter)
+    /// that actually reached the client must not penalize model health; only an
+    /// EOF truncation without a terminal event is an upstream failure (F-1).
+    #[test]
+    fn amend_health_after_stream_penalizes_only_undelivered_incomplete() {
+        let app_dir = tempfile::tempdir().expect("temp app dir");
+        let paths = ProxyGatewayPaths::new(app_dir.path());
+        let context =
+            GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, Some(paths));
+        let key = ProviderModelHealthKey {
+            cli_key: GatewayCliKey::Codex,
+            provider_id: "provider-1".to_string(),
+            upstream_model_id: "model-a".to_string(),
+        };
+
+        let delivered = health_amend_test_response(GatewayStreamOutcome::Incomplete, true);
+        amend_health_after_stream(&context, &delivered);
+        assert!(
+            context
+                .health_registry
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .model_entry(&key)
+                .is_none(),
+            "a delivered incomplete terminal must not record a model failure"
+        );
+
+        let truncated = health_amend_test_response(GatewayStreamOutcome::Incomplete, false);
+        amend_health_after_stream(&context, &truncated);
+        let registry = context.health_registry.as_ref().unwrap().lock().unwrap();
+        let entry = registry
+            .model_entry(&key)
+            .expect("an undelivered incomplete stream records a model failure");
+        assert_eq!(entry.failure_score, 2);
+        assert_eq!(entry.last_error_category.as_deref(), Some("empty_response"));
     }
 
     #[test]

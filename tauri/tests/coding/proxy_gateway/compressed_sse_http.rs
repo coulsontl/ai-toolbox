@@ -1,13 +1,17 @@
 //! Compressed upstream SSE responses.
 //!
-//! Streaming bodies are forwarded verbatim (never decompressed), so a
-//! `Content-Encoding` on an SSE reply used to be parsed as text by the stream
-//! wrappers and by the SSE aggregators. These tests pin the behaviors:
-//! identity passthrough for same-protocol routes, a pre-stream 502 for routes
-//! that must convert, decompressed aggregation for non-streaming clients, and
-//! gzip decoding when privacy restoration needs to parse the stream.
+//! Same-protocol routes relay the body verbatim (gzip bytes and their
+//! `Content-Encoding` pass through untouched). Routes the pipeline must read as
+//! text — privacy restoration, cross-protocol conversion, the Ollama NDJSON
+//! adapter — decode a gzip stream before the wrappers and aggregators see it,
+//! and fail closed before the first byte for codings with no streaming decoder.
+//! A non-streaming client's compressed reply is decompressed and aggregated.
 
 use super::support::*;
+use ai_toolbox_lib::coding::proxy_gateway::request_log;
+use ai_toolbox_lib::coding::proxy_gateway::types::{
+    GatewayRequestLogDetail, ProxyGatewayRequestLogListInput,
+};
 use ai_toolbox_lib::http_client;
 use serde_json::{json, Value};
 use std::io::Write as _;
@@ -333,6 +337,111 @@ async fn privacy_rejects_an_undecodable_compressed_stream_before_the_first_byte(
     );
 }
 
+fn only_recorded_detail(gateway: &RunningGateway) -> GatewayRequestLogDetail {
+    for _ in 0..100 {
+        let summaries = request_log::list_request_logs(
+            &gateway.paths(),
+            ProxyGatewayRequestLogListInput { limit: Some(10) },
+        )
+        .expect("list request logs");
+        if let Some(trace_id) = summaries.first().map(|summary| summary.trace_id.clone()) {
+            if let Some(detail) = request_log::get_request_log_detail(&gateway.paths(), &trace_id)
+                .expect("read request log")
+            {
+                return detail;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("one recorded request with a JSONL detail");
+}
+
+/// A gzip stream is the one coding the text paths can decode incrementally, so
+/// a cross-protocol route converts it instead of failing closed.
+#[tokio::test]
+async fn cross_protocol_gzip_compressed_stream_is_converted_after_decompression() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = RunningGateway::new_for_api_format(
+        &upstream_url,
+        "custom",
+        BodyLogging::Enabled,
+        "anthropic",
+    );
+    let plaintext = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_gzip\",",
+        "\"model\":\"claude-test\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,",
+        "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,",
+        "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello from gzip\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},",
+        "\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let compressed = gzip(plaintext.as_bytes());
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_upstream(&listener).await;
+        let _ = read_mock_request(&mut socket, "/v1/messages").await;
+        write_mock_reply_with_headers(
+            &mut socket,
+            200,
+            &[("Content-Encoding", "gzip")],
+            &compressed,
+            true,
+        )
+        .await;
+    });
+
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let mut request = responses_request(vec![json!({"role": "user", "content": "ping"})]);
+    request["stream"] = json!(true);
+    let response = client
+        .post(&gateway.url)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_encoding = response.headers().get("content-encoding").cloned();
+    let bytes = response.bytes().await.unwrap();
+    upstream.await.unwrap();
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    assert!(
+        content_encoding.is_none(),
+        "the converted stream is plaintext, so the entity header must be gone"
+    );
+    let text = String::from_utf8(bytes.to_vec()).expect("converted SSE is UTF-8");
+    assert!(
+        text.contains("Hello from gzip"),
+        "the decoded text must survive conversion: {text}"
+    );
+    assert!(
+        text.contains("response.completed"),
+        "the converted stream must keep a Responses terminal event: {text}"
+    );
+    let detail = only_recorded_detail(&gateway);
+    let upstream_snapshot = detail
+        .upstream_response_body
+        .as_deref()
+        .expect("cross-protocol gzip stream must record plaintext upstream snapshot");
+    assert!(
+        upstream_snapshot.contains("Hello from gzip")
+            && upstream_snapshot.contains("event: message_start"),
+        "upstream_response_body must capture decoded plaintext SSE rather than raw gzip bytes: {upstream_snapshot:?}"
+    );
+}
+
+/// Codings other than gzip have no streaming decoder, so a route that must
+/// convert fails closed before the first byte reaches the client.
 #[tokio::test]
 async fn cross_protocol_compressed_stream_fails_closed_before_the_first_byte() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -343,14 +452,20 @@ async fn cross_protocol_compressed_stream_fails_closed_before_the_first_byte() {
         BodyLogging::Disabled,
         "anthropic",
     );
-    let compressed = gzip(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n");
+    let compressed = zstd::stream::encode_all(
+        std::io::Cursor::new(
+            b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+        ),
+        0,
+    )
+    .unwrap();
     let upstream = tokio::spawn(async move {
         let mut socket = accept_upstream(&listener).await;
         let _ = read_mock_request(&mut socket, "/v1/messages").await;
         write_mock_reply_with_headers(
             &mut socket,
             200,
-            &[("Content-Encoding", "gzip")],
+            &[("Content-Encoding", "zstd")],
             &compressed,
             true,
         )
@@ -385,7 +500,7 @@ async fn cross_protocol_compressed_stream_fails_closed_before_the_first_byte() {
         "{text}"
     );
     assert!(
-        text.contains("cross-protocol conversion requires identity encoding"),
+        text.contains("cross-protocol conversion requires identity or gzip encoding"),
         "{text}"
     );
 }

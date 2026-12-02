@@ -17,7 +17,8 @@ use super::compat::xai_responses::{
     rewrite_xai_hosted_web_search_tool_choice, wrap_namespace_restore_sse_stream, NamespacedName,
 };
 use super::content_encoding::{
-    decode_gzip_body_stream, get_content_encoding_from_header_map, get_content_encoding_from_pairs,
+    decode_gzip_body_stream, decode_gzip_body_stream_with_prefix,
+    get_content_encoding_from_header_map, get_content_encoding_from_pairs,
     is_streaming_gzip_encoding, maybe_decompress_encoded_body, strip_decoded_entity_headers,
     MAX_DECOMPRESSED_BODY_BYTES,
 };
@@ -7466,6 +7467,7 @@ async fn build_gateway_response(
             // overwrites `stream_outcome` once it has consumed the stream.
             source_protocol,
             stream_outcome: GatewayStreamOutcome::NotStreaming,
+            stream_terminal_delivered: false,
             observations,
             note: format!(
                 "aggregated {} streaming response from provider id={} name={}",
@@ -7486,38 +7488,56 @@ async fn build_gateway_response(
             .then(|| upstream_response_snapshot_limit)
             .flatten()
             .map(SharedBodySnapshot::new);
-        // Without privacy, streaming bodies are forwarded verbatim, not
-        // decompressed (the non-stream path already decompresses and strips
-        // the entity headers). A compressed SSE body cannot be parsed as UTF-8
-        // by any text wrapper: same-protocol routes skip every wrapper and
-        // pass it through with its Content-Encoding intact; routes that need
-        // to convert it fail closed below instead of silently corrupting the
-        // client stream.
+        // Streaming bodies are relayed verbatim unless the pipeline must read
+        // them as text: privacy restoration, cross-protocol conversion, or the
+        // Ollama NDJSON adapter. Same-protocol routes keep the upstream bytes
+        // and their Content-Encoding untouched. On a text path a compressed
+        // body must be decoded before any wrapper or snapshot sees it; only
+        // gzip has a streaming decoder, so other codings fail closed before the
+        // first byte instead of corrupting the client stream.
         let response_content_encoding = get_content_encoding_from_header_map(response.headers());
         let mut stream_is_content_encoded = response_content_encoding.is_some();
-        let raw_body_stream = match upstream_response_body_stream_snapshot.clone() {
-            Some(snapshot) => snapshot_response_stream(response.bytes_stream(), snapshot),
-            None => response.bytes_stream(),
-        };
-        // Privacy restoration parses SSE text, but a compressed stream is
-        // otherwise relayed verbatim. Decode it before the rest of the
-        // pipeline so the wrapper sees frames (and so a placeholder cannot
-        // reach the client unresolved); codings without a streaming decoder
-        // fail closed before any body byte is forwarded.
-        let raw_body_stream = if stream_is_content_encoded {
-            match (privacy, response_content_encoding) {
-                (Some(_), Some(encoding)) => {
+        let needs_decoded_stream =
+            privacy.is_some() || response_conversion_route.is_some() || converts_ollama_stream;
+        // Set when a text path hit an unsupported coding: the body is replaced
+        // by a single first-chunk error below.
+        let mut unsupported_encoded_stream_message: Option<String> = None;
+        let raw_body_stream = if stream_is_content_encoded && needs_decoded_stream {
+            match response_content_encoding.as_deref() {
+                Some(encoding) if privacy.is_some() => {
                     stream_is_content_encoded = false;
                     prepare_privacy_compressed_stream(
-                        &encoding,
-                        raw_body_stream,
+                        encoding,
+                        response.bytes_stream(),
                         &mut response_headers,
                     )
                 }
-                _ => raw_body_stream,
+                Some(encoding) if is_streaming_gzip_encoding(encoding) => {
+                    stream_is_content_encoded = false;
+                    strip_decoded_entity_headers(&mut response_headers);
+                    decode_gzip_body_stream_with_prefix(
+                        response.bytes_stream(),
+                        "upstream_stream_decode_failed",
+                    )
+                }
+                Some(_) => {
+                    strip_decoded_entity_headers(&mut response_headers);
+                    unsupported_encoded_stream_message = Some(
+                        "upstream SSE response is content-encoded; cross-protocol conversion requires identity or gzip encoding"
+                            .to_string(),
+                    );
+                    response.bytes_stream()
+                }
+                None => response.bytes_stream(),
             }
         } else {
-            raw_body_stream
+            response.bytes_stream()
+        };
+        // Snapshot only after decoding, so `upstream_response_body` holds the
+        // readable plaintext SSE rather than the raw gzip bytes.
+        let raw_body_stream = match upstream_response_body_stream_snapshot.clone() {
+            Some(snapshot) => snapshot_response_stream(raw_body_stream, snapshot),
+            None => raw_body_stream,
         };
         // Repair late tool-call arguments on third-party native Responses SSE streams.
         let raw_body_stream = if should_repair_late_responses_args && !stream_is_content_encoded {
@@ -7543,23 +7563,16 @@ async fn build_gateway_response(
             )
         };
         let body_stream = if stream_is_content_encoded {
-            if response_conversion_route.is_some() || converts_ollama_stream {
+            match unsupported_encoded_stream_message {
                 // The upstream ignored `Accept-Encoding: identity` (or a custom
-                // header overrode it). Converting compressed bytes is not
-                // possible without a streaming decoder; the writer renders this
-                // error event in the client dialect. Drop the upstream entity
-                // headers because the replacement body is plaintext.
-                response_headers.retain(|(name, _)| {
-                    !matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "content-encoding" | "etag" | "content-md5"
-                    )
-                });
-                Box::pin(futures_util::stream::once(async {
-                    Err("upstream SSE response is content-encoded; cross-protocol conversion requires identity encoding".to_string())
-                }))
-            } else {
-                raw_body_stream
+                // header overrode it) and the coding has no streaming decoder.
+                // The writer renders this error event in the client dialect;
+                // the entity headers were already dropped above.
+                Some(message) => {
+                    Box::pin(futures_util::stream::once(async move { Err(message) }))
+                }
+                // Same-protocol passthrough of a coding we do not decode.
+                None => raw_body_stream,
             }
         } else {
             let stream = maybe_filter_bailian_openai_chat_sse_stream(raw_body_stream, provider);
@@ -7645,6 +7658,7 @@ async fn build_gateway_response(
             failover: false,
             source_protocol,
             stream_outcome: GatewayStreamOutcome::NotStreaming,
+            stream_terminal_delivered: false,
             // Request-side markers were collected before the upstream answered;
             // the streaming writer adds the used ones once the stream ends.
             observations,
@@ -7904,6 +7918,7 @@ async fn build_gateway_response(
         failover: false,
         source_protocol: source_protocol_from_route(route),
         stream_outcome: GatewayStreamOutcome::NotStreaming,
+        stream_terminal_delivered: false,
         observations,
         note: format!(
             "forwarded to provider id={} name={}",
@@ -10364,6 +10379,7 @@ fn buffered_gateway_response(
         failover: false,
         source_protocol: source_protocol_from_route(route),
         stream_outcome: GatewayStreamOutcome::NotStreaming,
+        stream_terminal_delivered: false,
         observations,
         note: format!(
             "forwarded to provider id={} name={}",
@@ -14393,10 +14409,17 @@ fn ollama_format_from_response_format(value: Option<Value>) -> Option<Value> {
     };
     match object.get("type").and_then(Value::as_str) {
         Some("json_object") => Some(Value::String("json".to_string())),
-        Some("json_schema") => object
-            .remove("json_schema")
-            .and_then(|value| value.get("schema").cloned())
-            .or_else(|| object.remove("schema")),
+        Some("json_schema") => {
+            // AxonHub b182e60e: a json_schema response format without a usable
+            // schema still asks Ollama for JSON instead of falling back to
+            // free text.
+            let schema = object
+                .remove("json_schema")
+                .and_then(|wrapper| wrapper.get("schema").cloned())
+                .filter(|schema| !schema.is_null())
+                .or_else(|| object.remove("schema").filter(|schema| !schema.is_null()));
+            Some(schema.unwrap_or_else(|| Value::String("json".to_string())))
+        }
         _ => None,
     }
 }
@@ -16691,6 +16714,12 @@ pub(super) fn build_upstream_headers(
 ) -> Result<UpstreamHeaders, String> {
     let provider_kind =
         ProviderBodyCompat::from_provider_meta(Some(&provider.meta), provider.target_protocol);
+    // Codex -> Anthropic conversion emulates Claude Code, so every Codex
+    // client fingerprint must go (cc-switch 6e53984ca). Codex -> third-party
+    // OpenAI Responses/Chat keeps session/protocol headers for cache affinity
+    // and only drops ChatGPT account identity.
+    let strip_codex_client_fingerprint = provider.cli_key == GatewayCliKey::Codex
+        && provider.target_protocol == AiProtocol::AnthropicMessages;
     let strip_codex_chatgpt_identity = provider.cli_key == GatewayCliKey::Codex
         && provider_kind != Some(ProviderBodyCompat::CodexOfficial);
 
@@ -16698,6 +16727,9 @@ pub(super) fn build_upstream_headers(
     let mut preserved = Vec::new();
     for (name, value) in &request.headers {
         if should_skip_forwarded_request_header(name) {
+            continue;
+        }
+        if strip_codex_client_fingerprint && is_codex_client_fingerprint_header(name) {
             continue;
         }
         if strip_codex_chatgpt_identity && is_codex_chatgpt_identity_header(name) {
@@ -16769,6 +16801,28 @@ fn is_codex_chatgpt_identity_header(name: &str) -> bool {
     ) || lower.starts_with("x-oai-")
         || lower.starts_with("x-openai-")
         || lower.starts_with("x-responsesapi-")
+}
+
+/// Codex client fingerprint and session headers. These are only stripped for
+/// Codex -> Anthropic conversion: the emulated Claude Code client must not
+/// look like Codex, while third-party OpenAI Responses/Chat upstreams keep
+/// `session_id` / `originator` / `x-codex-*` for routing and caching
+/// (cc-switch 6e53984ca).
+fn is_codex_client_fingerprint_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    is_codex_chatgpt_identity_header(&lower)
+        || lower.starts_with("x-codex-")
+        || lower.starts_with("x-stainless-")
+        || matches!(
+            lower.as_str(),
+            "session_id"
+                | "session-id"
+                | "thread-id"
+                | "conversation_id"
+                | "x-client-request-id"
+                | "originator"
+                | "openai-beta"
+        )
 }
 
 /// Inject `x-opencode-session` and a fallback `User-Agent` when targeting an
@@ -21459,6 +21513,7 @@ data: {data}\r\n\r\n"
             source_protocol: None,
             target_protocol: None,
             stream_outcome: GatewayStreamOutcome::NotStreaming,
+            stream_terminal_delivered: false,
             observations: Default::default(),
             note: String::new(),
         }
@@ -23112,6 +23167,52 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
+    fn ollama_format_falls_back_to_json_without_a_usable_schema() {
+        assert_eq!(
+            ollama_format_from_response_format(Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"]
+                    }
+                }
+            }))),
+            Some(json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            }))
+        );
+        assert_eq!(
+            ollama_format_from_response_format(Some(json!({
+                "type": "json_schema",
+                "schema": {"type": "object"}
+            }))),
+            Some(json!({"type": "object"}))
+        );
+        for response_format in [
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "json_schema": {"name": "answer"}}),
+            json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": null}}),
+            json!({"type": "json_schema", "schema": null}),
+        ] {
+            assert_eq!(
+                ollama_format_from_response_format(Some(response_format.clone())),
+                Some(json!("json")),
+                "{response_format}"
+            );
+        }
+        assert_eq!(
+            ollama_format_from_response_format(Some(json!({"type": "text"}))),
+            None
+        );
+        assert_eq!(ollama_format_from_response_format(None), None);
+    }
+
+    #[test]
     fn ollama_json_response_converts_to_openai_chat_response() {
         let body = convert_ollama_chat_response_to_openai_chat(
             br#"{
@@ -24065,6 +24166,7 @@ data: {data}\r\n\r\n"
             source_protocol: None,
             target_protocol: None,
             stream_outcome: GatewayStreamOutcome::NotStreaming,
+            stream_terminal_delivered: false,
             observations: Default::default(),
             note: String::new(),
         };
@@ -24441,6 +24543,7 @@ data: {data}\r\n\r\n"
             source_protocol: None,
             target_protocol: None,
             stream_outcome: GatewayStreamOutcome::NotStreaming,
+            stream_terminal_delivered: false,
             observations: Default::default(),
             note: String::new(),
         };
@@ -28183,6 +28286,148 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             h2.map.get("x-opencode-session")
         );
         assert!(h1.map.contains_key("user-agent"));
+    }
+
+    #[test]
+    fn codex_to_anthropic_strips_codex_client_fingerprint_headers() {
+        let mut provider = provider_for_cli(GatewayCliKey::Codex);
+        provider.target_protocol = AiProtocol::AnthropicMessages;
+        provider.meta.provider_type = Some("custom".to_string());
+
+        let request = debug_request_with_headers(
+            b"{}",
+            vec![
+                ("Session_id", "sess"),
+                ("session-id", "sess-2"),
+                ("thread-id", "thread"),
+                ("conversation_id", "conv"),
+                ("x-client-request-id", "req"),
+                ("Originator", "codex_cli_rs"),
+                ("X-Codex-Turn-State", "turn"),
+                ("x-codex-beta-features", "beta"),
+                ("X-Codex-Turn-Metadata", "{\"session_id\":\"sess\"}"),
+                ("x-codex-thread-id", "thr_123"),
+                ("X-Stainless-Lang", "rust"),
+                ("openai-beta", "responses=experimental"),
+                ("chatgpt-account-id", "acct_secret"),
+                ("openai-organization", "org_123"),
+                ("openai-project", "proj_123"),
+                ("version", "0.167.0"),
+                ("x-oai-internal", "1"),
+                ("x-openai-client", "codex"),
+                ("x-responsesapi-debug", "1"),
+                ("user-agent", "codex_cli_rs/0.167.0"),
+                ("content-type", "application/json"),
+            ],
+        );
+
+        let headers = build_upstream_headers(&request, &provider, None).unwrap();
+        for stripped in [
+            "session_id",
+            "session-id",
+            "thread-id",
+            "conversation_id",
+            "x-client-request-id",
+            "originator",
+            "x-codex-turn-state",
+            "x-codex-beta-features",
+            "x-codex-turn-metadata",
+            "x-codex-thread-id",
+            "x-stainless-lang",
+            "openai-beta",
+            "chatgpt-account-id",
+            "openai-organization",
+            "openai-project",
+            "version",
+            "x-oai-internal",
+            "x-openai-client",
+            "x-responsesapi-debug",
+        ] {
+            assert!(
+                !headers.map.contains_key(stripped),
+                "{stripped} must be stripped for Codex -> Anthropic"
+            );
+        }
+        assert_eq!(
+            headers.map.get("user-agent").and_then(|v| v.to_str().ok()),
+            Some("codex_cli_rs/0.167.0")
+        );
+        assert_eq!(
+            headers
+                .map
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn non_official_codex_keeps_session_fingerprint_headers_for_openai_targets() {
+        for target_protocol in [AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat] {
+            let mut provider = provider_for_cli(GatewayCliKey::Codex);
+            provider.target_protocol = target_protocol;
+            provider.meta.provider_type = Some("moonshot".to_string());
+
+            let request = debug_request_with_headers(
+                b"{}",
+                vec![
+                    ("session_id", "sess_keep"),
+                    ("session-id", "sess_keep_2"),
+                    ("thread-id", "thread_keep"),
+                    ("conversation_id", "conv_keep"),
+                    ("x-client-request-id", "req_keep"),
+                    ("originator", "codex_cli_rs"),
+                    ("x-codex-turn-state", "turn_keep"),
+                    ("x-codex-beta-features", "beta_keep"),
+                    ("x-codex-turn-metadata", "{\"session_id\":\"sess_keep\"}"),
+                    ("x-codex-thread-id", "thr_keep"),
+                    ("x-stainless-lang", "rust"),
+                    ("openai-beta", "responses=experimental"),
+                    ("chatgpt-account-id", "acct_secret"),
+                    ("openai-organization", "org_123"),
+                    ("openai-project", "proj_123"),
+                    ("version", "0.167.0"),
+                    ("x-oai-internal", "1"),
+                    ("x-openai-client", "codex"),
+                    ("x-responsesapi-debug", "1"),
+                ],
+            );
+
+            let headers = build_upstream_headers(&request, &provider, None).unwrap();
+            for preserved in [
+                "session_id",
+                "session-id",
+                "thread-id",
+                "conversation_id",
+                "x-client-request-id",
+                "originator",
+                "x-codex-turn-state",
+                "x-codex-beta-features",
+                "x-codex-turn-metadata",
+                "x-codex-thread-id",
+                "x-stainless-lang",
+                "openai-beta",
+            ] {
+                assert!(
+                    headers.map.contains_key(preserved),
+                    "{target_protocol:?}: {preserved} must reach third-party OpenAI upstreams"
+                );
+            }
+            for stripped in [
+                "chatgpt-account-id",
+                "openai-organization",
+                "openai-project",
+                "version",
+                "x-oai-internal",
+                "x-openai-client",
+                "x-responsesapi-debug",
+            ] {
+                assert!(
+                    !headers.map.contains_key(stripped),
+                    "{target_protocol:?}: {stripped} must be stripped"
+                );
+            }
+        }
     }
 
     #[test]
