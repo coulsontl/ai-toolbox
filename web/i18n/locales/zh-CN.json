@@ -730,6 +730,7 @@
       "modelRequired": "请先选择模型",
       "channelRequired": "当前没有可用渠道，请先配置渠道",
       "referenceRequired": "图生图模式至少需要 1 张参考图",
+      "referenceFormatUnsupported": "该渠道仅支持 JPEG 或 PNG 格式的参考图",
       "generateFailed": "图片生成失败",
       "reuseFailed": "复用图片为参考图失败",
       "downloadFailed": "图片导出失败"

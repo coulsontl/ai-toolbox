@@ -730,6 +730,7 @@
       "modelRequired": "Model is required",
       "channelRequired": "No available channel. Configure one first.",
       "referenceRequired": "At least one reference image is required for image-to-image",
+      "referenceFormatUnsupported": "This provider only accepts JPEG or PNG reference images",
       "generateFailed": "Image generation failed",
       "reuseFailed": "Failed to reuse the image as a reference",
       "downloadFailed": "Image export failed"
