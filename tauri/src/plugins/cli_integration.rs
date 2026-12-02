@@ -38,6 +38,7 @@ use super::gateway_bridge::{
     self, npm_to_ai_protocol, PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
     PluginProviderRow,
 };
+use super::model_router::{self, is_model_router_provider, PluginModelRouteRecord};
 use super::PluginManagerState;
 
 /// Placeholder credential written into every generated CLI config. The gateway
@@ -229,19 +230,53 @@ fn require_enabled_agent(
     Ok(agent)
 }
 
-fn agent_models_from_plugin(models: &[PluginModelInfo]) -> Vec<AgentModelRecord> {
+fn agent_models_from_plugin(
+    models: &[PluginModelInfo],
+    routes: Option<&[PluginModelRouteRecord]>,
+) -> Vec<AgentModelRecord> {
     models
         .iter()
-        .map(|model| AgentModelRecord {
-            id: model.id.clone(),
-            name: model_label(model),
-            max_context_tokens:
-                crate::coding::preset_models::context_limit_for_model_id(&model.id),
-            max_output_tokens: None,
-            supports_images:
-                crate::coding::preset_models::input_modalities_for_model_id(&model.id)
-                    .is_some_and(|modalities| modalities.iter().any(|kind| kind == "image")),
-            supports_thinking: false,
+        .map(|model| {
+            let mut record = AgentModelRecord {
+                id: model.id.clone(),
+                name: model_label(model),
+                max_context_tokens: crate::coding::preset_models::context_limit_for_model_id(
+                    &model.id,
+                ),
+                max_output_tokens: None,
+                supports_images: crate::coding::preset_models::input_modalities_for_model_id(
+                    &model.id,
+                )
+                .is_some_and(|modalities| modalities.iter().any(|kind| kind == "image")),
+                supports_thinking: false,
+            };
+            // Model-router sources carry a card with the capabilities the
+            // preset table cannot know; only an undeclared card falls back to
+            // the preset values computed above.
+            let route = routes.and_then(|routes| {
+                routes
+                    .iter()
+                    .find(|route| route.model_id.trim() == record.id.as_str())
+            });
+            if let Some(route) = route {
+                if let Some(limit) = route.model_card.context_limit {
+                    record.max_context_tokens = Some(limit);
+                }
+                record.max_output_tokens = route.model_card.max_output_tokens;
+                let declares_images = route.model_card.vision
+                    || route
+                        .model_card
+                        .input_modalities
+                        .iter()
+                        .any(|kind| kind.eq_ignore_ascii_case("image"));
+                if declares_images {
+                    record.supports_images = true;
+                } else if !route.model_card.input_modalities.is_empty() {
+                    record.supports_images = false;
+                }
+                record.supports_thinking = route.model_card.reasoning;
+            }
+            record
         })
         .collect()
 }
@@ -288,7 +323,7 @@ fn file_cli(cli_key: &str) -> Option<FileCli> {
 
 /// Keep each direct-route module's own change/sync event contract; the generic
 /// `config-changed` is emitted once by the command itself.
-fn emit_file_cli_sync_events(app: &AppHandle, cli: FileCli) {
+fn emit_file_cli_sync_events<R: tauri::Runtime>(app: &AppHandle<R>, cli: FileCli) {
     if cli == FileCli::OpenClaw {
         let _ = app.emit("openclaw-config-changed", "window");
     }
@@ -372,7 +407,7 @@ fn local_gateway_origin(settings: &ProxyGatewaySettings) -> String {
 /// The real origin to write into a CLI config: the running gateway's actual
 /// address when it is up (it may have auto-selected a different port), else
 /// the configured one.
-fn gateway_origin(
+pub(crate) fn gateway_origin(
     settings: &ProxyGatewaySettings,
     gateway_state: Option<&ProxyGatewayState>,
 ) -> (String, bool) {
@@ -390,7 +425,7 @@ fn gateway_origin(
 }
 
 /// `http://host:port/plugin/<provider_id>` — the root of the direct route.
-fn plugin_root_url(origin: &str, provider_id: &str) -> String {
+pub(crate) fn plugin_root_url(origin: &str, provider_id: &str) -> String {
     format!(
         "{}/plugin/{}",
         origin.trim_end_matches('/'),
@@ -688,8 +723,8 @@ fn upsert_plugin_provider_record(
     })
 }
 
-async fn upsert_plugin_file_provider(
-    app: &AppHandle,
+async fn upsert_plugin_file_provider<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     db: &SqliteDbState,
     cli: FileCli,
     provider_id: &str,
@@ -967,8 +1002,8 @@ fn apply_workbuddy_models(
 }
 
 #[tauri::command]
-pub async fn plugins_add_provider_to_cli(
-    app: AppHandle,
+pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
+    app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     manager: State<'_, PluginManagerState>,
     gateway: State<'_, ProxyGatewayState>,
@@ -985,17 +1020,31 @@ pub async fn plugins_add_provider_to_cli(
     if cli_key == "antigravity" {
         return Err(ANTIGRAVITY_REASON.to_string());
     }
-    let rows = gateway_bridge::list_plugin_provider_rows(manager.inner(), false).await?;
-    let row = gateway_bridge::find_plugin_provider_row(
-        &rows,
-        Some(&input.plugin_spec),
-        &input.provider_id,
-    )?;
+    // The built-in model router is not hosted by a Bun plugin, so it never
+    // appears in the host's provider listing; its virtual row is derived from
+    // the enabled routes instead.
+    let is_model_router = is_model_router_provider(&input.provider_id, Some(&input.plugin_spec));
+    let rows = if is_model_router {
+        Vec::new()
+    } else {
+        gateway_bridge::list_plugin_provider_rows(manager.inner(), false).await?
+    };
+    let virtual_row;
+    let row = if is_model_router {
+        virtual_row = model_router::provider_row_from_enabled_routes(&db)?;
+        &virtual_row
+    } else {
+        gateway_bridge::find_plugin_provider_row(
+            &rows,
+            Some(&input.plugin_spec),
+            &input.provider_id,
+        )?
+    };
     let account_key = match input.account_strategy {
-        PluginAccountStrategy::Single => {
+        PluginAccountStrategy::Single if !is_model_router => {
             single_account_key(manager.inner(), &row.id, input.account_key.clone())
         }
-        PluginAccountStrategy::AutoRotate => None,
+        _ => None,
     };
     let models =
         gateway_bridge::models_for_cli(row, input.account_strategy, account_key.as_deref());
@@ -1034,13 +1083,18 @@ pub async fn plugins_add_provider_to_cli(
     let endpoint = plugin_direct_base_url(&origin, &row.id);
 
     if let Some(agent) = &agent {
+        let route_records = if is_model_router {
+            Some(model_router::list_enabled_routable_routes(&db)?)
+        } else {
+            None
+        };
         let record = agent_store::upsert_plugin_provider(
             &db,
             &agent.id,
             &row.id,
             &display_name,
             &endpoint,
-            agent_models_from_plugin(&models),
+            agent_models_from_plugin(&models, route_records.as_deref()),
         )?;
         let _ = app.emit("config-changed", "window");
         return Ok(AddPluginProviderToCliResult {
@@ -1117,8 +1171,8 @@ fn patch_entry_models(cli: FileCli, entry: &mut Value, models: &[PluginModelInfo
     object.insert("models".to_string(), models_value);
 }
 
-async fn sync_file_provider_models(
-    app: &AppHandle,
+async fn sync_file_provider_models<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     db: &SqliteDbState,
     cli: FileCli,
     cli_provider_id: &str,
@@ -1520,8 +1574,8 @@ fn count_model_changes(old: &[String], models: &[PluginModelInfo]) -> (usize, us
 }
 
 #[tauri::command]
-pub async fn plugins_sync_cli_provider_models(
-    app: AppHandle,
+pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
+    app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     manager: State<'_, PluginManagerState>,
     gateway: State<'_, ProxyGatewayState>,
@@ -1540,13 +1594,25 @@ pub async fn plugins_sync_cli_provider_models(
     if cli_key == "antigravity" {
         return Err(ANTIGRAVITY_REASON.to_string());
     }
-    let rows = gateway_bridge::list_plugin_provider_rows(manager.inner(), true).await?;
-    let row = rows
-        .iter()
-        .find(|row| row.id == plugin_provider_id)
-        .ok_or_else(|| {
-            format!("Plugin provider '{plugin_provider_id}' is not offered by any installed plugin")
-        })?;
+    let is_model_router = is_model_router_provider(&plugin_provider_id, None);
+    let rows = if is_model_router {
+        Vec::new()
+    } else {
+        gateway_bridge::list_plugin_provider_rows(manager.inner(), true).await?
+    };
+    let virtual_row;
+    let row = if is_model_router {
+        virtual_row = model_router::provider_row_from_enabled_routes(&db)?;
+        &virtual_row
+    } else {
+        rows.iter()
+            .find(|row| row.id == plugin_provider_id)
+            .ok_or_else(|| {
+                format!(
+                    "Plugin provider '{plugin_provider_id}' is not offered by any installed plugin"
+                )
+            })?
+    };
 
     let settings = load_settings_from_sqlite_state(&db)?;
     let (origin, _) = gateway_origin(&settings, Some(&gateway));
@@ -1577,13 +1643,18 @@ pub async fn plugins_sync_cli_provider_models(
                 }
             });
         let endpoint = plugin_direct_base_url(&origin, &row.id);
+        let route_records = if is_model_router {
+            Some(model_router::list_enabled_routable_routes(&db)?)
+        } else {
+            None
+        };
         let record = agent_store::upsert_plugin_provider(
             &db,
             &agent.id,
             &row.id,
             &name,
             &endpoint,
-            agent_models_from_plugin(&models),
+            agent_models_from_plugin(&models, route_records.as_deref()),
         )?;
         let _ = app.emit("config-changed", "window");
         let (added, updated) = count_model_changes(&old, &models);
@@ -1608,12 +1679,12 @@ pub async fn plugins_sync_cli_provider_models(
             .map(|reference| reference.account_strategy)
             .unwrap_or_default();
         let account_key = match strategy {
-            PluginAccountStrategy::Single => single_account_key(
+            PluginAccountStrategy::Single if !is_model_router => single_account_key(
                 manager.inner(),
                 &row.id,
                 stored.and_then(|reference| reference.account_key),
             ),
-            PluginAccountStrategy::AutoRotate => None,
+            _ => None,
         };
         let models = gateway_bridge::models_for_cli(row, strategy, account_key.as_deref());
         let old = sync_takeover_models(&db, cli, &provider_id, &models).await?;
@@ -1646,6 +1717,199 @@ pub async fn plugins_sync_cli_provider_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::schema::CliConfigKind;
+    use crate::plugins::model_router::{
+        upsert_model_route, ModelRouteTargetInput, PluginModelRouteUpsertInput,
+    };
+
+    fn install_model_router_route(db: &SqliteDbState, model_id: &str) {
+        upsert_model_route(
+            db,
+            PluginModelRouteUpsertInput {
+                model_id: model_id.to_string(),
+                targets: Some(vec![ModelRouteTargetInput {
+                    provider_id: "channel-a".to_string(),
+                    target_model: format!("{model_id}-vendor"),
+                    ..ModelRouteTargetInput::default()
+                }]),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("install model route");
+    }
+
+    fn model_router_add_input(cli_key: &str) -> AddPluginProviderToCliInput {
+        AddPluginProviderToCliInput {
+            cli_key: cli_key.to_string(),
+            plugin_spec: "builtin:model-router".to_string(),
+            provider_id: "model-router".to_string(),
+            display_name: None,
+            account_strategy: PluginAccountStrategy::default(),
+            account_key: None,
+            model_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn model_router_takeover_add_and_sync_are_idempotent() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        install_model_router_route(&db, "alpha-model");
+        install_model_router_route(&db, "beta-model");
+
+        for _ in 0..2 {
+            let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+                app.handle().clone(),
+                app.state::<SqliteDbState>(),
+                app.state::<PluginManagerState>(),
+                app.state::<ProxyGatewayState>(),
+                model_router_add_input("claudecode"),
+            ))
+            .expect("add model router provider");
+            assert_eq!(result.provider_id, "model-router");
+            assert_eq!(result.mode, "gateway_takeover");
+            assert_eq!(result.model_count, 2);
+            assert!(
+                result.endpoint_url.ends_with("/plugin/model-router/v1"),
+                "{}",
+                result.endpoint_url
+            );
+        }
+
+        let rows = db
+            .with_conn(|conn| db_list(conn, DbTable::CliProvider(Cli::Claude), None))
+            .expect("list Claude providers");
+        assert_eq!(rows.len(), 1, "re-adding must update the same record");
+        let record = &rows[0];
+        assert_eq!(
+            record["meta"]["pluginProvider"]["providerId"],
+            "model-router"
+        );
+        assert_eq!(
+            record["meta"]["pluginProvider"]["pluginSpec"],
+            "builtin:model-router"
+        );
+        let settings: Value =
+            serde_json::from_str(record["settings_config"].as_str().unwrap()).expect("settings");
+        let base_url = settings["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
+        assert!(base_url.ends_with("/plugin/model-router"), "{base_url}");
+        assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "alpha-model");
+
+        for _ in 0..2 {
+            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+                app.handle().clone(),
+                app.state::<SqliteDbState>(),
+                app.state::<PluginManagerState>(),
+                app.state::<ProxyGatewayState>(),
+                "claudecode".to_string(),
+                "plugin-model-router".to_string(),
+                "model-router".to_string(),
+            ))
+            .expect("sync model router provider");
+            assert_eq!(result.model_count, 2);
+            assert_eq!((result.added, result.updated), (1, 1));
+        }
+        let rows = db
+            .with_conn(|conn| db_list(conn, DbTable::CliProvider(Cli::Claude), None))
+            .expect("list Claude providers");
+        assert_eq!(rows.len(), 1, "syncing must not duplicate the record");
+    }
+
+    #[test]
+    fn model_router_file_cli_add_and_sync_are_idempotent() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let config_path = dir.path().join("opencode.json");
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::CliConfig(Cli::OpenCode, CliConfigKind::Common),
+                "common",
+                &json!({ "config_path": config_path.to_string_lossy() }),
+            )
+        })
+        .expect("point OpenCode at the temp config");
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        install_model_router_route(&db, "alpha-model");
+        install_model_router_route(&db, "beta-model");
+
+        for _ in 0..2 {
+            let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+                app.handle().clone(),
+                app.state::<SqliteDbState>(),
+                app.state::<PluginManagerState>(),
+                app.state::<ProxyGatewayState>(),
+                model_router_add_input("opencode"),
+            ))
+            .expect("add model router provider");
+            assert_eq!(result.mode, "direct_plugin_route");
+            assert_eq!(result.model_count, 2);
+            assert!(
+                result.endpoint_url.ends_with("/plugin/model-router/v1"),
+                "{}",
+                result.endpoint_url
+            );
+        }
+
+        let read_config = |path: &std::path::Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).expect("config json")
+        };
+        let config = read_config(&config_path);
+        let providers = config["provider"].as_object().expect("provider map");
+        assert_eq!(providers.len(), 1, "re-adding must not duplicate providers");
+        let provider = &providers["plugin-model-router"];
+        assert!(provider["options"]["baseURL"]
+            .as_str()
+            .unwrap()
+            .ends_with("/plugin/model-router/v1"));
+        let model_ids = provider["models"]
+            .as_object()
+            .expect("model map")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(model_ids.len(), 2);
+        assert!(model_ids.contains(&"alpha-model".to_string()));
+        assert!(model_ids.contains(&"beta-model".to_string()));
+
+        for _ in 0..2 {
+            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+                app.handle().clone(),
+                app.state::<SqliteDbState>(),
+                app.state::<PluginManagerState>(),
+                app.state::<ProxyGatewayState>(),
+                "opencode".to_string(),
+                "plugin-model-router".to_string(),
+                "model-router".to_string(),
+            ))
+            .expect("sync model router provider");
+            assert_eq!(result.model_count, 2);
+            assert_eq!((result.added, result.updated), (0, 2));
+        }
+        let config = read_config(&config_path);
+        assert_eq!(config["provider"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            config["provider"]["plugin-model-router"]["models"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2,
+            "syncing must not accumulate stale or duplicate models"
+        );
+    }
 
     #[test]
     fn every_coding_tab_is_listed_once() {
@@ -1740,10 +2004,121 @@ mod tests {
             name: String::new(),
             ..PluginModelInfo::default()
         }];
-        let records = agent_models_from_plugin(&models);
+        let records = agent_models_from_plugin(&models, None);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, "claude-sonnet");
         assert_eq!(records[0].name, "claude-sonnet");
+    }
+
+    #[test]
+    fn model_router_cards_reach_agent_cli_models() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        agent_store::set_builtin_agent_installed(&db, "antigravity_app", true)
+            .expect("install built-in agent");
+
+        let created = upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                model_id: "card-model".to_string(),
+                model_card: Some(crate::plugins::model_router::PluginModelRouteCard {
+                    context_limit: Some(200_000),
+                    max_output_tokens: Some(8_192),
+                    tool_call: true,
+                    vision: true,
+                    reasoning: true,
+                    input_modalities: vec!["text".to_string(), "image".to_string()],
+                    output_modalities: vec!["text".to_string()],
+                    ..crate::plugins::model_router::PluginModelRouteCard::default()
+                }),
+                targets: Some(vec![ModelRouteTargetInput {
+                    provider_id: "channel-a".to_string(),
+                    target_model: "vendor-a".to_string(),
+                    ..ModelRouteTargetInput::default()
+                }]),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("install model route with a card");
+
+        let add_input = AddPluginProviderToCliInput {
+            cli_key: "agent:antigravity_app".to_string(),
+            plugin_spec: "builtin:model-router".to_string(),
+            provider_id: "model-router".to_string(),
+            display_name: None,
+            account_strategy: PluginAccountStrategy::default(),
+            account_key: None,
+            model_ids: Vec::new(),
+        };
+        let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            add_input,
+        ))
+        .expect("add the router provider to an Agent CLI");
+        assert_eq!(result.mode, "agent_cli");
+        assert_eq!(result.model_count, 1);
+
+        let stored_model = |db: &SqliteDbState| {
+            agent_store::list_agent_providers(db, "antigravity_app")
+                .expect("list agent providers")
+                .into_iter()
+                .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))
+                .and_then(|provider| {
+                    provider
+                        .models
+                        .into_iter()
+                        .find(|model| model.id == "card-model")
+                })
+                .expect("stored card model")
+        };
+        let model = stored_model(&db);
+        assert_eq!(model.max_context_tokens, Some(200_000));
+        assert_eq!(model.max_output_tokens, Some(8_192));
+        assert!(model.supports_images);
+        assert!(model.supports_thinking);
+
+        // Changing the card and syncing refreshes the Agent CLI entry too.
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                id: Some(created.id.clone()),
+                model_id: "card-model".to_string(),
+                model_card: Some(crate::plugins::model_router::PluginModelRouteCard {
+                    context_limit: Some(64_000),
+                    max_output_tokens: Some(2_048),
+                    input_modalities: vec!["text".to_string()],
+                    ..crate::plugins::model_router::PluginModelRouteCard::default()
+                }),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("update the model card");
+        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            "agent:antigravity_app".to_string(),
+            String::new(),
+            "model-router".to_string(),
+        ))
+        .expect("sync the Agent CLI provider");
+
+        let model = stored_model(&db);
+        assert_eq!(model.max_context_tokens, Some(64_000));
+        assert_eq!(model.max_output_tokens, Some(2_048));
+        assert!(!model.supports_images, "the card now declares text only");
+        assert!(!model.supports_thinking);
     }
 
     #[test]

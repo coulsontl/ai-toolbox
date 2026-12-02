@@ -7,6 +7,7 @@ import {
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  Route,
   Store,
   Terminal,
   Users,
@@ -21,6 +22,7 @@ import styles from './PluginSidebar.module.less';
 const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
   installed: <PackageCheck size={15} aria-hidden="true" />,
   accounts: <Users size={15} aria-hidden="true" />,
+  routes: <Route size={15} aria-hidden="true" />,
   market: <Store size={15} aria-hidden="true" />,
   runtime: <Terminal size={15} aria-hidden="true" />,
 };

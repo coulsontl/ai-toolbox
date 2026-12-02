@@ -18,6 +18,7 @@ pub mod gateway_bridge;
 pub mod installer;
 pub mod market;
 pub mod middleware_rt;
+pub mod model_router;
 pub mod page_bridge;
 pub mod page_server;
 pub mod page_storage;
@@ -37,6 +38,7 @@ use bun_host::BunHost;
 use bun_runtime::BunRuntime;
 use gateway_bridge::PluginGatewayState;
 use middleware_rt::MiddlewareRuntime;
+use model_router::ModelRouterRuntime;
 use page_server::PluginPageServer;
 use paths::PluginPaths;
 use types::PluginSettings;
@@ -49,6 +51,8 @@ pub struct PluginManager {
     host: Arc<BunHost>,
     middleware: Arc<MiddlewareRuntime>,
     gateway: PluginGatewayState,
+    /// Sticky-session and load-balancer state for the built-in model router.
+    model_router: ModelRouterRuntime,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -83,6 +87,7 @@ impl PluginManager {
             host,
             middleware,
             gateway: PluginGatewayState::new(),
+            model_router: ModelRouterRuntime::new(),
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
         })
@@ -111,6 +116,11 @@ impl PluginManager {
     /// Account rotation and provider listing cache shared by gateway requests.
     pub fn gateway(&self) -> &PluginGatewayState {
         &self.gateway
+    }
+
+    /// Sticky-session and load-balancer state shared by gateway requests.
+    pub fn model_router(&self) -> &ModelRouterRuntime {
+        &self.model_router
     }
 
     /// The lazily started loopback server for plugin pages.
@@ -249,6 +259,14 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_page_bridge_save_image,
         commands::plugins_page_bridge_kv,
         commands::plugins_page_bridge_files,
+        // Built-in model router: routes, policy and endpoint
+        model_router::plugins_model_routes_list,
+        model_router::plugins_model_routes_upsert,
+        model_router::plugins_model_routes_delete,
+        model_router::plugins_model_routes_set_enabled,
+        model_router::plugins_model_routes_import,
+        model_router::plugins_model_router_get_settings,
+        model_router::plugins_model_router_save_settings,
         // Plugin providers -> coding CLI tabs
         cli_integration::plugins_list_cli_targets,
         cli_integration::plugins_add_provider_to_cli,

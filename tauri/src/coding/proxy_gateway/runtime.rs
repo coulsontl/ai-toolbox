@@ -6,6 +6,8 @@ mod first_output;
 mod header_preserving_client;
 mod http_io;
 mod middleware;
+#[cfg(test)]
+mod model_router_tests;
 mod observability;
 mod observations;
 mod pipeline;

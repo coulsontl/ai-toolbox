@@ -449,6 +449,13 @@ impl PluginGatewayState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key, (Instant::now(), rows));
     }
+
+    /// Seed the provider listing cache so gateway tests can route to plugin
+    /// channels without starting the Bun host.
+    #[cfg(test)]
+    pub(crate) fn seed_provider_rows_for_test(&self, rows: Vec<PluginProviderRow>) {
+        self.store_rows("providers".to_string(), rows);
+    }
 }
 
 /// One provider as the host lists it.
@@ -687,7 +694,18 @@ fn endpoint_from_row(
     requested_model: &str,
     fallback_protocol: AiProtocol,
 ) -> Result<PluginProviderEndpoint, String> {
-    let model = row.models.iter().find(|model| model.id == requested_model);
+    // Exact public id first. `upstream_model_id` is the vendor's own id, so a
+    // second lookup by `api_id` must still find the model's own URL and npm
+    // instead of falling back to the channel defaults.
+    let model = row
+        .models
+        .iter()
+        .find(|model| model.id == requested_model)
+        .or_else(|| {
+            row.models
+                .iter()
+                .find(|model| !model.api_id.is_empty() && model.api_id == requested_model)
+        });
     // A model may be served on a different API base than its provider, and
     // the host reports that as `model.url`.
     let base_url = model
@@ -1628,6 +1646,77 @@ mod tests {
 
         let endpoint =
             endpoint_from_row(&row, "no-api-id", AiProtocol::OpenAiChat).expect("endpoint");
+        assert_eq!(endpoint.upstream_model_id, None);
+    }
+
+    #[test]
+    fn endpoint_resolves_a_model_by_api_id_without_losing_its_url_and_npm() {
+        let row = PluginProviderRow {
+            id: "demo".to_string(),
+            spec: "demo-plugin".to_string(),
+            name: "Demo".to_string(),
+            api: "https://channel.example".to_string(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models: vec![PluginModelInfo {
+                id: "public-model".to_string(),
+                name: "Public Model".to_string(),
+                npm: "@ai-sdk/anthropic".to_string(),
+                url: "https://vendor.example".to_string(),
+                api_id: "vendor-model".to_string(),
+                ..PluginModelInfo::default()
+            }],
+            ..PluginProviderRow::default()
+        };
+
+        // The route target resolves the public id; the in-process endpoint
+        // lookup inside `send_upstream_request` resolves the vendor id.
+        for requested_model in ["public-model", "vendor-model"] {
+            let endpoint =
+                endpoint_from_row(&row, requested_model, AiProtocol::OpenAiChat).expect("endpoint");
+            assert_eq!(
+                endpoint.base_url, "https://vendor.example",
+                "{requested_model} keeps the model-level URL"
+            );
+            assert_eq!(
+                endpoint.target_protocol,
+                AiProtocol::AnthropicMessages,
+                "{requested_model} keeps the model-level npm"
+            );
+            assert_eq!(
+                endpoint.upstream_model_id.as_deref(),
+                Some("vendor-model"),
+                "{requested_model} still sends the vendor id upstream"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_prefers_an_exact_model_id_over_an_api_id_match() {
+        let row = PluginProviderRow {
+            id: "demo".to_string(),
+            api: "https://channel.example".to_string(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models: vec![
+                PluginModelInfo {
+                    id: "vendor-model".to_string(),
+                    api_id: "vendor-model".to_string(),
+                    ..PluginModelInfo::default()
+                },
+                PluginModelInfo {
+                    id: "public-model".to_string(),
+                    api_id: "vendor-model".to_string(),
+                    npm: "@ai-sdk/anthropic".to_string(),
+                    url: "https://vendor.example".to_string(),
+                    ..PluginModelInfo::default()
+                },
+            ],
+            ..PluginProviderRow::default()
+        };
+
+        let endpoint =
+            endpoint_from_row(&row, "vendor-model", AiProtocol::OpenAiChat).expect("endpoint");
+        assert_eq!(endpoint.base_url, "https://channel.example");
+        assert_eq!(endpoint.target_protocol, AiProtocol::OpenAiChat);
         assert_eq!(endpoint.upstream_model_id, None);
     }
 

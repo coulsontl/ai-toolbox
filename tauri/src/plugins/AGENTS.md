@@ -95,8 +95,8 @@ sequenceDiagram
 ## 跨模块依赖
 
 - 依赖 `db/`（`DbTable::PluginEntity`、schema `v38`）、`coding/cli_resolver.rs`（本机 Bun 探测与 `CREATE_NO_WINDOW`）、`http_client.rs`（应用代理透传）以及各 CLI 模块的规范写入 helper。
-- 被 `coding/proxy_gateway/`（`GatewayRuntimeContext` 通过 `AppHandle` 读取 `PluginManagerState`，接入 `gateway_bridge`、`middleware_rt` 与 `BunHost` 的异步 hooks；`runtime/upstream.rs` 直接调用 `tools_mcp::handle_mcp_http_request` 服务 `/mcp/plugins`）、`coding/auth_refresh/`（`OfficialAuthTool::Plugins` 调用 `background_tasks::run_plugin_background_pass`）和 `lib.rs`（托管 `PluginManagerState` 与注册 58 个 `plugins_*` 命令）依赖。
-- 跨端契约（58 个 `commands::plugins_*` + 3 个 `cli_integration::*` = 61 个 Tauri 命令、`cliKey` 采用 coding 子 Tab 拼写如 `claudecode`/`geminicli`/`workbuddy` 而非网关 `app_type`）由前端 `web/services/pluginsApi.ts` 消费，前端交互规范见 `web/features/coding/plugins/AGENTS.md`。新增 DTO：`PluginActionManifest` / `PluginPanelManifest`（随安装记录持久化）、`RegisteredPluginAction` / `RegisteredPluginPanel`（菜单与面板注册表）、`GatewayHookStateDto`（`magpie.hooks` 诊断）。Control API 侧同样复用 `commands::update_plugins`，不重写安装链路。
+- 被 `coding/proxy_gateway/`（`GatewayRuntimeContext` 通过 `AppHandle` 读取 `PluginManagerState`，接入 `gateway_bridge`、`middleware_rt` 与 `BunHost` 的异步 hooks；`runtime/upstream.rs` 直接调用 `tools_mcp::handle_mcp_http_request` 服务 `/mcp/plugins`）、`coding/auth_refresh/`（`OfficialAuthTool::Plugins` 调用 `background_tasks::run_plugin_background_pass`）和 `lib.rs`（托管 `PluginManagerState`；`plugins_*` 命令统一收口在 `plugins::invoke_handler`，当前 98 个）依赖。
+- 跨端契约（`plugins_*` 命令统一由 `plugins::invoke_handler` 注册，当前 98 个：59 个 `commands::*` + 3 个 `cli_integration::*` + 21 个 `agent_commands::*` + 8 个 `agent_prompt::*` + 7 个 `model_router::*`；`cliKey` 采用 coding 子 Tab 拼写如 `claudecode`/`geminicli`/`workbuddy` 而非网关 `app_type`）由前端 `web/services/pluginsApi.ts` 消费，前端交互规范见 `web/features/coding/plugins/AGENTS.md`。新增 DTO：`PluginActionManifest` / `PluginPanelManifest`（随安装记录持久化）、`RegisteredPluginAction` / `RegisteredPluginPanel`（菜单与面板注册表）、`GatewayHookStateDto`（`magpie.hooks` 诊断）。Control API 侧同样复用 `commands::update_plugins`，不重写安装链路。
 - 工具 MCP 命令复用 `coding/mcp` 的 `mcp_store` / `mcp_sync_all`，**不手写第二套 MCP DB 格式或同步逻辑**；端点 URL 从 `ProxyGatewayState` 的运行态（未运行时回退持久化设置）派生，因此网关端口变化后重新调用 `plugins_sync_tools_mcp_server` 即可刷新中央 server。
 - `gateway_bridge::header_map_to_json` 必须丢弃入站的 `authorization` / `x-api-key` / `x-goog-api-key`：真实凭据由 Bun 宿主按账号注入，网关占位 Key 绝不能覆盖它。`plugin_spec` 非空时 `find_plugin_provider_row` 只接受精确匹配，绝不回退到同名其他插件。
 
@@ -191,3 +191,14 @@ plugins_cli_prompt_local_save
 - `cd tauri && cargo test --lib plugins:: --jobs 2`
 - `cd tauri && cargo test --lib proxy_gateway:: --jobs 2`
 - `pnpm exec tsc --noEmit && pnpm run i18n:check`
+
+## 内置模型路由（`model_router.rs`）
+
+`model-router` / `builtin:model-router` 是内置网关插件 provider，不对应任何 Bun 包。
+
+- 路由记录存 `plugin_entity` 的 `ModelRoute` kind（`as_str = "model_route"`），零迁移；公开模型 id 去空白后唯一，target 的 `provider_id` 禁止指向 `model-router` 自身，权重归一到 `1..=1000`。支持 `developer`、`modelType`（`chat`/`embedding`/`rerank`/`image`）、`remark`、`modelCard`（上下文/最大输出/能力/模态）以及局部保留 Upsert。
+- 7 个命令（`plugins_model_routes_*` / `plugins_model_router_*`）收口在 `plugins::invoke_handler`，禁止进 `lib.rs`。
+- 路由策略字段（`loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs`）只由 `store::set_model_router_settings` 写入；通用 `save_plugin_settings` 必须保留 DB 中的旧值，否则设置页整包保存会覆盖策略。
+- `plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 对 `model-router` 使用由已启用且至少有一条启用 target 的路由生成的虚拟 `PluginProviderRow`，不启动 Bun；Agent CLI 同步优先透传 `modelCard` 能力元数据。
+- `PluginManager::model_router()` 持有进程内 sticky / attempt / 平滑加权轮询状态；路由记录本身仍以 SQLite 为准。
+- 网关直通/接管细节见 [`docs/gateway-protocol-conversion.md`](../../../../docs/gateway-protocol-conversion.md) §3.1，回归测试在 `coding/proxy_gateway/runtime/model_router_tests.rs`。

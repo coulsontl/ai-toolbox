@@ -1,0 +1,2245 @@
+//! Built-in model router (`model-router`).
+//!
+//! A model route maps one public model id onto an ordered set of plugin
+//! channels (`provider_id` + `target_model`). CLIs point at
+//! `http://<host>:<port>/plugin/model-router/v1`, fetch the enabled route list
+//! as a model catalog, and every inference request is expanded here into the
+//! route's channel chain: sticky session preference first, then priority
+//! layers ordered by the configured load-balancer strategy, with failures
+//! falling through to the next channel.
+//!
+//! Routes live in the existing `plugin_entity` table under the
+//! [`PluginEntityKind::ModelRoute`] kind; there is no new physical table and
+//! no migration. The runtime selection state (sticky cache, recent attempts,
+//! smooth weighted round-robin cursors) is in-memory only.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::State;
+
+use crate::db::helpers::{db_delete, db_get, db_list, db_patch_fields, db_put};
+use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind};
+use crate::db::SqliteDbState;
+
+use super::gateway_bridge::{PluginModelInfo, PluginProviderRow};
+use super::store;
+use super::types::PluginSettings;
+use super::PluginManagerState;
+
+/// Provider id the built-in router is published under.
+pub const MODEL_ROUTER_PROVIDER_ID: &str = "model-router";
+/// Plugin spec the router is published under (built-in, not installed).
+pub const MODEL_ROUTER_PLUGIN_SPEC: &str = "builtin:model-router";
+/// Display name shown in CLI provider lists.
+pub const MODEL_ROUTER_DISPLAY_NAME: &str = "模型路由";
+/// npm package the router's virtual models run on.
+const MODEL_ROUTER_MODEL_NPM: &str = "@ai-sdk/openai-compatible";
+
+const DEFAULT_TARGET_WEIGHT: u32 = 100;
+const MIN_TARGET_WEIGHT: u32 = 1;
+const MAX_TARGET_WEIGHT: u32 = 1000;
+const DEFAULT_STICKY_TTL_SECS: u64 = 1800;
+const MIN_STICKY_TTL_SECS: u64 = 60;
+const MAX_STICKY_TTL_SECS: u64 = 86_400;
+
+const LOAD_BALANCER_STRATEGIES: &[&str] = &["adaptive", "weighted_round_robin", "failover"];
+const ROUTE_LOAD_BALANCER_STRATEGIES: &[&str] =
+    &["default", "adaptive", "weighted_round_robin", "failover"];
+const STICKY_MODES: &[&str] = &["disabled", "prefer_previous_channel"];
+const ROUTE_STICKY_MODES: &[&str] = &["default", "disabled", "prefer_previous_channel"];
+const POLICY_INHERIT: &str = "default";
+const MODEL_ROUTE_TYPES: &[&str] = &["chat", "embedding", "rerank", "image"];
+const DEFAULT_MODEL_TYPE: &str = "chat";
+const ALLOWED_INPUT_MODALITIES: &[&str] = &["text", "image", "audio", "video", "pdf"];
+const ALLOWED_OUTPUT_MODALITIES: &[&str] = &["text", "image", "audio"];
+
+/// Sticky cache capacity; expired entries are purged first, then the entry
+/// that expires soonest is evicted.
+const STICKY_CAPACITY: usize = 2048;
+/// Sliding window shared by the adaptive strategy's attempt counter and the
+/// error-aware failure decay.
+const ADAPTIVE_WINDOW: Duration = Duration::from_secs(300);
+const ERROR_AWARE_BASE_SCORE: f64 = 200.0;
+const ERROR_AWARE_FAILURE_PENALTY: f64 = 30.0;
+const ERROR_AWARE_LAST_FAILURE_PENALTY: f64 = 40.0;
+const WEIGHT_ROUND_ROBIN_SCALE: f64 = 150.0;
+
+fn default_target_weight() -> u32 {
+    DEFAULT_TARGET_WEIGHT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_policy_inherit() -> String {
+    POLICY_INHERIT.to_string()
+}
+
+fn default_model_type() -> String {
+    DEFAULT_MODEL_TYPE.to_string()
+}
+
+/// Whether a CLI provider id / plugin spec denotes the built-in router.
+pub fn is_model_router_provider(provider_id: &str, plugin_spec: Option<&str>) -> bool {
+    provider_id.trim() == MODEL_ROUTER_PROVIDER_ID
+        || plugin_spec.is_some_and(|spec| spec.trim() == MODEL_ROUTER_PLUGIN_SPEC)
+}
+
+// ---- DTOs -------------------------------------------------------------------
+
+/// One channel a route may route to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouteTarget {
+    pub id: String,
+    #[serde(default)]
+    pub plugin_spec: String,
+    pub provider_id: String,
+    pub target_model: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_target_weight")]
+    pub weight: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Capability metadata shown on the model-center card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouteCard {
+    #[serde(default)]
+    pub context_limit: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub tool_call: bool,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub temperature: bool,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
+}
+
+/// One persisted model route.
+///
+/// The card fields are additive JSON payload fields on the existing
+/// `plugin_entity` row; older records deserialize with the documented
+/// defaults, so no migration is needed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouteRecord {
+    pub id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub developer: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default = "default_model_type")]
+    pub model_type: String,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub model_card: PluginModelRouteCard,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_policy_inherit")]
+    pub load_balancer_strategy: String,
+    #[serde(default = "default_policy_inherit")]
+    pub sticky_mode: String,
+    #[serde(default)]
+    pub targets: Vec<ModelRouteTarget>,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// One target of an upsert request. Absent fields keep their defaults.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouteTargetInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub plugin_spec: Option<String>,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub target_model: String,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub weight: Option<u32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Create-or-update payload for one route.
+///
+/// On update every absent field keeps its stored value, so the "model info"
+/// and "channel targets" dialogs can each send only the fields they own.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouteUpsertInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub model_type: Option<String>,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub model_card: Option<PluginModelRouteCard>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub load_balancer_strategy: Option<String>,
+    #[serde(default)]
+    pub sticky_mode: Option<String>,
+    #[serde(default)]
+    pub targets: Option<Vec<ModelRouteTargetInput>>,
+}
+
+/// One route entry from a bulk import.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouteImportItem {
+    pub model_id: String,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub plugin_spec: Option<String>,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub target_model: String,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub weight: Option<u32>,
+}
+
+/// Summary of one bulk import plus the resulting route list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouteImportResult {
+    pub created: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub routes: Vec<PluginModelRouteRecord>,
+}
+
+/// Model router policy plus the endpoint a CLI should be pointed at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouterSettings {
+    pub load_balancer_strategy: String,
+    pub sticky_mode: String,
+    pub sticky_ttl_secs: u64,
+    pub endpoint_url: String,
+    pub gateway_running: bool,
+}
+
+/// Editable part of [`PluginModelRouterSettings`].
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouterSettingsInput {
+    pub load_balancer_strategy: String,
+    pub sticky_mode: String,
+    pub sticky_ttl_secs: u64,
+}
+
+// ---- storage ----------------------------------------------------------------
+
+fn table() -> DbTable {
+    DbTable::PluginEntity(PluginEntityKind::ModelRoute)
+}
+
+fn record_to_value(record: &PluginModelRouteRecord) -> Result<Value, String> {
+    let mut value = serde_json::to_value(record)
+        .map_err(|error| format!("Failed to serialize model route: {error}"))?;
+    if let Some(object) = value.as_object_mut() {
+        // The row columns own these; keeping stale copies in the payload would
+        // freeze `updated_at` and let a write reuse an old creation time.
+        object.remove("id");
+        object.remove("createdAt");
+        object.remove("updatedAt");
+    }
+    Ok(value)
+}
+
+fn record_from_value(value: Value) -> Result<PluginModelRouteRecord, String> {
+    let created_at = value
+        .get("created_at")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let updated_at = value
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut record: PluginModelRouteRecord = serde_json::from_value(value)
+        .map_err(|error| format!("Failed to decode model route: {error}"))?;
+    record.created_at = created_at;
+    record.updated_at = updated_at;
+    Ok(record)
+}
+
+pub fn list_model_routes(db: &SqliteDbState) -> Result<Vec<PluginModelRouteRecord>, String> {
+    let order = OrderSpec::single(OrderField::created_at(OrderDirection::Asc));
+    let values = db.with_conn(|conn| db_list(conn, table(), Some(&order)))?;
+    let mut records = values
+        .into_iter()
+        .map(record_from_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Explicit `sortOrder` first, creation order for rows the user never
+    // reordered. `sort_by_key` is stable, so equal values keep query order.
+    records.sort_by_key(|record| {
+        (
+            record.sort_order.is_none(),
+            record.sort_order.unwrap_or(i64::MAX),
+        )
+    });
+    Ok(records)
+}
+
+pub fn get_model_route(
+    db: &SqliteDbState,
+    id: &str,
+) -> Result<Option<PluginModelRouteRecord>, String> {
+    let value = db.with_conn(|conn| db_get(conn, table(), id))?;
+    value.map(record_from_value).transpose()
+}
+
+/// The enabled or disabled route serving one public model id.
+pub fn get_model_route_by_model_id(
+    db: &SqliteDbState,
+    model_id: &str,
+) -> Result<Option<PluginModelRouteRecord>, String> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Ok(None);
+    }
+    Ok(list_model_routes(db)?
+        .into_iter()
+        .find(|route| route.model_id.trim() == model_id))
+}
+
+fn write_model_route(db: &SqliteDbState, record: &PluginModelRouteRecord) -> Result<(), String> {
+    let value = record_to_value(record)?;
+    db.with_conn(|conn| db_put(conn, table(), &record.id, &value))
+}
+
+fn normalize_route_strategy(value: Option<&str>) -> Result<String, String> {
+    let trimmed = value.unwrap_or_default().trim().to_ascii_lowercase();
+    let value = if trimmed.is_empty() {
+        POLICY_INHERIT.to_string()
+    } else {
+        trimmed
+    };
+    if ROUTE_LOAD_BALANCER_STRATEGIES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Invalid model route load balancer strategy '{value}'; expected default, adaptive, weighted_round_robin or failover"
+        ))
+    }
+}
+
+fn normalize_route_sticky_mode(value: Option<&str>) -> Result<String, String> {
+    let trimmed = value.unwrap_or_default().trim().to_ascii_lowercase();
+    let value = if trimmed.is_empty() {
+        POLICY_INHERIT.to_string()
+    } else {
+        trimmed
+    };
+    if ROUTE_STICKY_MODES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Invalid model route sticky mode '{value}'; expected default, disabled or prefer_previous_channel"
+        ))
+    }
+}
+
+fn normalize_model_type(value: &str) -> Result<String, String> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    let value = if trimmed.is_empty() {
+        DEFAULT_MODEL_TYPE
+    } else {
+        trimmed.as_str()
+    };
+    if MODEL_ROUTE_TYPES.contains(&value) {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "Invalid model route model type '{value}'; expected chat, embedding, rerank or image"
+        ))
+    }
+}
+
+fn normalize_modalities(values: Vec<String>, allowed: &[&str]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for value in values {
+        let value = value.trim().to_ascii_lowercase();
+        if value.is_empty() || !allowed.contains(&value.as_str()) {
+            continue;
+        }
+        if seen.insert(value.clone()) {
+            normalized.push(value);
+        }
+    }
+    normalized
+}
+
+fn normalize_model_card(mut card: PluginModelRouteCard) -> PluginModelRouteCard {
+    // `0` is how form inputs spell "not set"; keep it out of the stored card.
+    card.context_limit = card.context_limit.filter(|limit| *limit > 0);
+    card.max_output_tokens = card.max_output_tokens.filter(|limit| *limit > 0);
+    card.input_modalities = normalize_modalities(card.input_modalities, ALLOWED_INPUT_MODALITIES);
+    card.output_modalities =
+        normalize_modalities(card.output_modalities, ALLOWED_OUTPUT_MODALITIES);
+    card
+}
+
+fn build_route_targets(
+    targets: Vec<ModelRouteTargetInput>,
+) -> Result<Vec<ModelRouteTarget>, String> {
+    let mut seen_target_ids: HashSet<String> = HashSet::new();
+    let mut built = Vec::with_capacity(targets.len());
+    for target in targets {
+        let provider_id = target.provider_id.trim().to_string();
+        if provider_id.is_empty() {
+            return Err("Model route target provider_id cannot be empty".to_string());
+        }
+        if provider_id == MODEL_ROUTER_PROVIDER_ID {
+            return Err("Model route targets cannot point at the model router itself".to_string());
+        }
+        let target_model = target.target_model.trim().to_string();
+        if target_model.is_empty() {
+            return Err("Model route target target_model cannot be empty".to_string());
+        }
+        let target_id = target
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .filter(|id| seen_target_ids.insert(id.clone()))
+            .unwrap_or_else(|| {
+                let id = uuid::Uuid::new_v4().to_string();
+                seen_target_ids.insert(id.clone());
+                id
+            });
+        built.push(ModelRouteTarget {
+            id: target_id,
+            plugin_spec: target.plugin_spec.unwrap_or_default().trim().to_string(),
+            provider_id,
+            target_model,
+            priority: target.priority.unwrap_or(0),
+            weight: target
+                .weight
+                .unwrap_or(DEFAULT_TARGET_WEIGHT)
+                .clamp(MIN_TARGET_WEIGHT, MAX_TARGET_WEIGHT),
+            enabled: target.enabled.unwrap_or(true),
+        });
+    }
+    Ok(built)
+}
+
+fn build_route_record(
+    input: PluginModelRouteUpsertInput,
+    existing: Option<&PluginModelRouteRecord>,
+    routes: &[PluginModelRouteRecord],
+) -> Result<PluginModelRouteRecord, String> {
+    let model_id = input.model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err("Model route model_id cannot be empty".to_string());
+    }
+    if model_id.chars().any(char::is_control) {
+        return Err("Model route model_id cannot contain control characters".to_string());
+    }
+    let record_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| existing.map(|record| record.id.clone()))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if routes
+        .iter()
+        .any(|route| route.id != record_id && route.model_id.trim() == model_id)
+    {
+        return Err(format!("Model route '{model_id}' already exists"));
+    }
+
+    let developer = match input.developer {
+        Some(value) => {
+            let value = value.trim().to_string();
+            if value.chars().any(char::is_control) {
+                return Err("Model route developer cannot contain control characters".to_string());
+            }
+            value
+        }
+        None => existing
+            .map(|record| record.developer.clone())
+            .unwrap_or_default(),
+    };
+    let display_name = match input.display_name {
+        Some(value) => value.trim().to_string(),
+        None => existing
+            .map(|record| record.display_name.clone())
+            .unwrap_or_default(),
+    };
+    let model_type = match input.model_type {
+        Some(value) => normalize_model_type(&value)?,
+        None => existing
+            .map(|record| record.model_type.clone())
+            .unwrap_or_else(default_model_type),
+    };
+    let remark = match input.remark {
+        Some(value) => value.trim().to_string(),
+        None => existing
+            .map(|record| record.remark.clone())
+            .unwrap_or_default(),
+    };
+    let model_card = match input.model_card {
+        Some(card) => normalize_model_card(card),
+        None => existing
+            .map(|record| record.model_card.clone())
+            .unwrap_or_default(),
+    };
+    let enabled = match input.enabled {
+        Some(value) => value,
+        None => existing.map(|record| record.enabled).unwrap_or(true),
+    };
+    let load_balancer_strategy = match input.load_balancer_strategy.as_deref() {
+        Some(value) => normalize_route_strategy(Some(value))?,
+        None => existing
+            .map(|record| record.load_balancer_strategy.clone())
+            .unwrap_or_else(default_policy_inherit),
+    };
+    let sticky_mode = match input.sticky_mode.as_deref() {
+        Some(value) => normalize_route_sticky_mode(Some(value))?,
+        None => existing
+            .map(|record| record.sticky_mode.clone())
+            .unwrap_or_else(default_policy_inherit),
+    };
+    // `None` keeps the stored channel chain; `Some(vec![])` deliberately
+    // clears it (a route without targets is a valid, not-yet-configured
+    // model).
+    let targets = match input.targets {
+        Some(targets) => build_route_targets(targets)?,
+        None => existing
+            .map(|record| record.targets.clone())
+            .unwrap_or_default(),
+    };
+
+    Ok(PluginModelRouteRecord {
+        id: record_id,
+        model_id,
+        developer,
+        display_name,
+        model_type,
+        remark,
+        model_card,
+        enabled,
+        load_balancer_strategy,
+        sticky_mode,
+        targets,
+        sort_order: existing.and_then(|record| record.sort_order),
+        created_at: String::new(),
+        updated_at: String::new(),
+    })
+}
+
+pub fn upsert_model_route(
+    db: &SqliteDbState,
+    input: PluginModelRouteUpsertInput,
+) -> Result<PluginModelRouteRecord, String> {
+    let routes = list_model_routes(db)?;
+    let existing = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| routes.iter().find(|route| route.id == id).cloned());
+    let record = build_route_record(input, existing.as_ref(), &routes)?;
+    write_model_route(db, &record)?;
+    get_model_route(db, &record.id)?
+        .ok_or_else(|| format!("Model route '{}' disappeared after write", record.id))
+}
+
+pub fn delete_model_route(db: &SqliteDbState, id: &str) -> Result<bool, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(false);
+    }
+    db.with_conn(|conn| db_delete(conn, table(), id))
+}
+
+pub fn set_model_route_enabled(
+    db: &SqliteDbState,
+    id: &str,
+    enabled: bool,
+) -> Result<PluginModelRouteRecord, String> {
+    let id = id.trim();
+    let patched = db.with_conn(|conn| {
+        db_patch_fields(conn, table(), id, &[("enabled", Value::Bool(enabled))])
+    })?;
+    patched
+        .map(record_from_value)
+        .transpose()?
+        .ok_or_else(|| format!("Model route '{id}' was not found"))
+}
+
+/// Merge a bulk import into the stored routes.
+///
+/// Items whose `model_id` already exists are skipped unless `merge_existing`
+/// is set (then a missing `(provider_id, target_model)` pair is appended).
+/// Multiple items for the same new `model_id` in one batch merge into a single
+/// new route.
+pub fn import_model_routes(
+    db: &SqliteDbState,
+    items: &[PluginModelRouteImportItem],
+    merge_existing: bool,
+) -> Result<PluginModelRouteImportResult, String> {
+    let mut routes = list_model_routes(db)?;
+    let mut created = 0_usize;
+    let mut updated = 0_usize;
+    let mut skipped = 0_usize;
+    // Routes added by this batch merge their own later items without needing
+    // `merge_existing`; only routes that already existed before the batch are
+    // subject to the skip rule.
+    let mut created_in_batch: HashSet<String> = HashSet::new();
+
+    for item in items {
+        let model_id = item.model_id.trim();
+        let provider_id = item.provider_id.trim();
+        let target_model = item.target_model.trim();
+        if model_id.is_empty()
+            || provider_id.is_empty()
+            || target_model.is_empty()
+            || provider_id == MODEL_ROUTER_PROVIDER_ID
+            || model_id.chars().any(char::is_control)
+        {
+            skipped += 1;
+            continue;
+        }
+        let target = ModelRouteTarget {
+            id: uuid::Uuid::new_v4().to_string(),
+            plugin_spec: item
+                .plugin_spec
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+            provider_id: provider_id.to_string(),
+            target_model: target_model.to_string(),
+            priority: item.priority.unwrap_or(0),
+            weight: item
+                .weight
+                .unwrap_or(DEFAULT_TARGET_WEIGHT)
+                .clamp(MIN_TARGET_WEIGHT, MAX_TARGET_WEIGHT),
+            enabled: true,
+        };
+        if let Some(route) = routes
+            .iter_mut()
+            .find(|route| route.model_id.trim() == model_id)
+        {
+            let created_by_this_batch = created_in_batch.contains(&route.id);
+            if !merge_existing && !created_by_this_batch {
+                skipped += 1;
+                continue;
+            }
+            if route.targets.iter().any(|existing| {
+                existing.provider_id == target.provider_id
+                    && existing.target_model == target.target_model
+            }) {
+                skipped += 1;
+                continue;
+            }
+            route.targets.push(target);
+            write_model_route(db, route)?;
+            if !created_by_this_batch {
+                updated += 1;
+            }
+        } else {
+            let record = PluginModelRouteRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                model_id: model_id.to_string(),
+                developer: item
+                    .developer
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                display_name: item
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                model_type: default_model_type(),
+                remark: String::new(),
+                model_card: PluginModelRouteCard::default(),
+                enabled: true,
+                load_balancer_strategy: POLICY_INHERIT.to_string(),
+                sticky_mode: POLICY_INHERIT.to_string(),
+                targets: vec![target],
+                sort_order: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            write_model_route(db, &record)?;
+            created_in_batch.insert(record.id.clone());
+            routes.push(record);
+            created += 1;
+        }
+    }
+
+    Ok(PluginModelRouteImportResult {
+        created,
+        updated,
+        skipped,
+        routes: list_model_routes(db)?,
+    })
+}
+
+/// Every enabled route that has at least one enabled target.
+///
+/// A route whose targets are all disabled (or that has no targets yet) can
+/// only answer `model_not_found`, so it never reaches a CLI catalog or an
+/// Agent CLI model list.
+pub fn list_enabled_routable_routes(
+    db: &SqliteDbState,
+) -> Result<Vec<PluginModelRouteRecord>, String> {
+    Ok(list_model_routes(db)?
+        .into_iter()
+        .filter(|route| route.enabled && route.targets.iter().any(|target| target.enabled))
+        .collect())
+}
+
+/// Every enabled route with at least one enabled target as a gateway model
+/// catalog entry.
+pub fn list_enabled_model_infos(db: &SqliteDbState) -> Result<Vec<PluginModelInfo>, String> {
+    Ok(list_enabled_routable_routes(db)?
+        .into_iter()
+        .filter_map(|route| {
+            let model_id = route.model_id.trim().to_string();
+            if model_id.is_empty() {
+                return None;
+            }
+            let display_name = route.display_name.trim();
+            let name = if display_name.is_empty() {
+                model_id.clone()
+            } else {
+                display_name.to_string()
+            };
+            Some(PluginModelInfo {
+                id: model_id,
+                name,
+                npm: MODEL_ROUTER_MODEL_NPM.to_string(),
+                ..PluginModelInfo::default()
+            })
+        })
+        .collect())
+}
+
+/// The virtual plugin provider row the CLI integration publishes for the
+/// router. Errors when no enabled route would be offered.
+pub fn provider_row_from_enabled_routes(db: &SqliteDbState) -> Result<PluginProviderRow, String> {
+    let models = list_enabled_model_infos(db)?;
+    if models.is_empty() {
+        return Err("请先在模型路由中至少启用一个模型".to_string());
+    }
+    Ok(PluginProviderRow {
+        id: MODEL_ROUTER_PROVIDER_ID.to_string(),
+        spec: MODEL_ROUTER_PLUGIN_SPEC.to_string(),
+        name: MODEL_ROUTER_DISPLAY_NAME.to_string(),
+        npm: MODEL_ROUTER_MODEL_NPM.to_string(),
+        models,
+        ..PluginProviderRow::default()
+    })
+}
+
+// ---- runtime selection ------------------------------------------------------
+
+/// Effective gateway-wide policy for one routing decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRouterPolicy {
+    pub load_balancer_strategy: String,
+    pub sticky_mode: String,
+    pub sticky_ttl_secs: u64,
+}
+
+impl Default for ModelRouterPolicy {
+    fn default() -> Self {
+        Self {
+            load_balancer_strategy: "adaptive".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: DEFAULT_STICKY_TTL_SECS,
+        }
+    }
+}
+
+impl ModelRouterPolicy {
+    pub fn from_settings(settings: &PluginSettings) -> Self {
+        let strategy = settings.model_router_load_balancer_strategy.trim();
+        let sticky_mode = settings.model_router_sticky_mode.trim();
+        Self {
+            load_balancer_strategy: if LOAD_BALANCER_STRATEGIES.contains(&strategy) {
+                strategy.to_string()
+            } else {
+                "adaptive".to_string()
+            },
+            sticky_mode: if STICKY_MODES.contains(&sticky_mode) {
+                sticky_mode.to_string()
+            } else {
+                "prefer_previous_channel".to_string()
+            },
+            sticky_ttl_secs: settings
+                .model_router_sticky_ttl_secs
+                .clamp(MIN_STICKY_TTL_SECS, MAX_STICKY_TTL_SECS),
+        }
+    }
+
+    pub fn sticky_ttl(&self) -> Duration {
+        Duration::from_secs(
+            self.sticky_ttl_secs
+                .clamp(MIN_STICKY_TTL_SECS, MAX_STICKY_TTL_SECS),
+        )
+    }
+
+    fn effective_strategy<'a>(&'a self, route: &'a PluginModelRouteRecord) -> &'a str {
+        let route_value = route.load_balancer_strategy.trim();
+        if route_value.is_empty() || route_value == POLICY_INHERIT {
+            self.load_balancer_strategy.as_str()
+        } else {
+            route_value
+        }
+    }
+
+    fn effective_sticky_mode<'a>(&'a self, route: &'a PluginModelRouteRecord) -> &'a str {
+        let route_value = route.sticky_mode.trim();
+        if route_value.is_empty() || route_value == POLICY_INHERIT {
+            self.sticky_mode.as_str()
+        } else {
+            route_value
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StickyEntry {
+    target_id: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct TargetRuntimeStats {
+    consecutive_failures: u32,
+    last_failure_at: Option<Instant>,
+    recent_attempts: VecDeque<Instant>,
+}
+
+#[derive(Default)]
+struct ModelRouterState {
+    sticky: HashMap<(String, String), StickyEntry>,
+    targets: HashMap<String, TargetRuntimeStats>,
+    /// Smooth weighted round-robin current weights per `(route id, priority, is_cooling)`.
+    smooth_weights: HashMap<(String, i32, bool), HashMap<String, i64>>,
+}
+
+/// In-memory routing state shared by every gateway request.
+#[derive(Default)]
+pub struct ModelRouterRuntime {
+    state: Mutex<ModelRouterState>,
+}
+
+impl ModelRouterRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ModelRouterState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Pin the channel that served a request to its session. The failure
+    /// counters reset here; a sticky entry is only written when a session key
+    /// is known.
+    pub fn record_success(
+        &self,
+        session_key: Option<&str>,
+        model_id: &str,
+        target_id: &str,
+        ttl: Duration,
+    ) {
+        let mut state = self.lock();
+        let stats = state.targets.entry(target_id.to_string()).or_default();
+        stats.consecutive_failures = 0;
+        stats.last_failure_at = None;
+        let Some(model_id) = Some(model_id.trim()).filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(session_key) = session_key.map(str::trim).filter(|key| !key.is_empty()) else {
+            return;
+        };
+        let now = Instant::now();
+        state.sticky.retain(|_, entry| entry.expires_at > now);
+        if state.sticky.len() >= STICKY_CAPACITY {
+            if let Some(oldest) = state
+                .sticky
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, _)| key.clone())
+            {
+                state.sticky.remove(&oldest);
+            }
+        }
+        state.sticky.insert(
+            (session_key.to_string(), model_id.to_string()),
+            StickyEntry {
+                target_id: target_id.to_string(),
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    /// Number of live sticky entries. Test-only: capacity is an internal
+    /// invariant users never observe directly.
+    #[cfg(test)]
+    fn sticky_entry_count(&self) -> usize {
+        self.lock().sticky.len()
+    }
+
+    /// One failed attempt against a channel.
+    pub fn record_failure(&self, target_id: &str) {
+        let mut state = self.lock();
+        let stats = state.targets.entry(target_id.to_string()).or_default();
+        stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
+        stats.last_failure_at = Some(Instant::now());
+    }
+
+    /// One attempt about to be sent to a channel; feeds the adaptive
+    /// strategy's recent-load window.
+    pub fn record_attempt(&self, target_id: &str) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        let stats = state.targets.entry(target_id.to_string()).or_default();
+        stats
+            .recent_attempts
+            .retain(|attempted_at| now.duration_since(*attempted_at) <= ADAPTIVE_WINDOW);
+        stats.recent_attempts.push_back(now);
+    }
+
+    /// Ordered fallback chain for one route.
+    ///
+    /// A live sticky entry hoists its channel to the front without disturbing
+    /// the order of the remaining candidates. The rest are grouped by
+    /// `priority` ascending; inside each group healthy channels come before
+    /// cooling ones and each subgroup is ordered by the effective strategy.
+    pub fn select_targets<F>(
+        &self,
+        route: &PluginModelRouteRecord,
+        policy: &ModelRouterPolicy,
+        session_key: Option<&str>,
+        cooldown_checker: F,
+    ) -> Vec<ModelRouteTarget>
+    where
+        F: Fn(&ModelRouteTarget) -> bool,
+    {
+        let mut state = self.lock();
+        let now = Instant::now();
+        let mut candidates: Vec<ModelRouteTarget> = route
+            .targets
+            .iter()
+            .filter(|target| target.enabled)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return candidates;
+        }
+
+        let mut sticky_target = None;
+        if policy.effective_sticky_mode(route) == "prefer_previous_channel" {
+            if let Some(session_key) = session_key.map(str::trim).filter(|key| !key.is_empty()) {
+                let key = (session_key.to_string(), route.model_id.trim().to_string());
+                let expired = state
+                    .sticky
+                    .get(&key)
+                    .is_some_and(|entry| entry.expires_at <= now);
+                if expired {
+                    state.sticky.remove(&key);
+                }
+                if let Some(target_id) = state.sticky.get(&key).map(|entry| entry.target_id.clone())
+                {
+                    if let Some(index) = candidates.iter().position(|target| target.id == target_id)
+                    {
+                        let target = candidates.remove(index);
+                        if cooldown_checker(&target) {
+                            // A cooling channel is not worth pinning to.
+                            candidates.insert(index, target);
+                        } else {
+                            sticky_target = Some(target);
+                        }
+                    }
+                }
+            }
+        }
+
+        let strategy = policy.effective_strategy(route);
+        let mut priorities: BTreeMap<i32, Vec<ModelRouteTarget>> = BTreeMap::new();
+        for target in candidates {
+            priorities.entry(target.priority).or_default().push(target);
+        }
+        let mut ordered = Vec::new();
+        if let Some(sticky) = sticky_target {
+            ordered.push(sticky);
+        }
+        for (priority, group) in priorities {
+            let (healthy, cooling): (Vec<_>, Vec<_>) = group
+                .into_iter()
+                .partition(|target| !cooldown_checker(target));
+            ordered.extend(order_group(
+                &mut state, &route.id, priority, false, strategy, healthy,
+            ));
+            ordered.extend(order_group(
+                &mut state, &route.id, priority, true, strategy, cooling,
+            ));
+        }
+        ordered
+    }
+}
+
+fn effective_weight(target: &ModelRouteTarget) -> u32 {
+    target.weight.clamp(MIN_TARGET_WEIGHT, MAX_TARGET_WEIGHT)
+}
+
+fn order_group(
+    state: &mut ModelRouterState,
+    route_id: &str,
+    priority: i32,
+    is_cooling: bool,
+    strategy: &str,
+    group: Vec<ModelRouteTarget>,
+) -> Vec<ModelRouteTarget> {
+    match strategy {
+        "weighted_round_robin" => {
+            order_weighted_round_robin(state, route_id, priority, is_cooling, group)
+        }
+        "failover" => order_by_weight(group),
+        _ => order_adaptive(state, group),
+    }
+}
+
+/// Highest weight first; equal weights keep their configured order.
+fn order_by_weight(mut group: Vec<ModelRouteTarget>) -> Vec<ModelRouteTarget> {
+    group.sort_by(|left, right| effective_weight(right).cmp(&effective_weight(left)));
+    group
+}
+
+/// Smooth weighted round-robin: the next channel is picked by current weight,
+/// then the rest of the chain follows by configured weight. The long-term
+/// selection ratio matches the weight ratio exactly (200:100 → 2:1).
+fn order_weighted_round_robin(
+    state: &mut ModelRouterState,
+    route_id: &str,
+    priority: i32,
+    is_cooling: bool,
+    group: Vec<ModelRouteTarget>,
+) -> Vec<ModelRouteTarget> {
+    if group.is_empty() {
+        return group;
+    }
+    let key = (route_id.to_string(), priority, is_cooling);
+    let currents = state.smooth_weights.entry(key).or_default();
+    let ids: HashSet<String> = group.iter().map(|target| target.id.clone()).collect();
+    currents.retain(|id, _| ids.contains(id));
+    let total: i64 = group
+        .iter()
+        .map(|target| i64::from(effective_weight(target)))
+        .sum();
+    for target in &group {
+        *currents.entry(target.id.clone()).or_insert(0) += i64::from(effective_weight(target));
+    }
+
+    let mut remaining = group;
+    let mut best_index = 0;
+    for index in 1..remaining.len() {
+        let current = currents.get(&remaining[index].id).copied().unwrap_or(0);
+        let best = currents
+            .get(&remaining[best_index].id)
+            .copied()
+            .unwrap_or(0);
+        if current > best {
+            best_index = index;
+        }
+    }
+    let picked = remaining.remove(best_index);
+    let current = currents.get(&picked.id).copied().unwrap_or(0);
+    currents.insert(picked.id.clone(), current - total);
+
+    let mut ordered = Vec::with_capacity(remaining.len() + 1);
+    ordered.push(picked);
+    ordered.extend(order_by_weight(remaining));
+    ordered
+}
+
+fn order_adaptive(
+    state: &mut ModelRouterState,
+    group: Vec<ModelRouteTarget>,
+) -> Vec<ModelRouteTarget> {
+    let now = Instant::now();
+    let mut scored: Vec<(f64, ModelRouteTarget)> = Vec::with_capacity(group.len());
+    for target in group {
+        let stats = state.targets.entry(target.id.clone()).or_default();
+        stats
+            .recent_attempts
+            .retain(|attempted_at| now.duration_since(*attempted_at) <= ADAPTIVE_WINDOW);
+        let score = adaptive_score(&target, stats, now);
+        scored.push((score, target));
+    }
+    // `sort_by` is stable: equal scores keep the configured order.
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .partial_cmp(&left.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored.into_iter().map(|(_, target)| target).collect()
+}
+
+fn adaptive_score(target: &ModelRouteTarget, stats: &TargetRuntimeStats, now: Instant) -> f64 {
+    let weight = f64::from(effective_weight(target));
+    let recent_count = stats.recent_attempts.len() as f64;
+    let weight_round_robin_score =
+        WEIGHT_ROUND_ROBIN_SCALE / (1.0 + (recent_count / (weight / 100.0)) / 15.0);
+    let error_aware_score = match stats.last_failure_at {
+        Some(last_failure) if now.duration_since(last_failure) <= ADAPTIVE_WINDOW => {
+            let elapsed = now.duration_since(last_failure).as_secs_f64();
+            let decay = 1.0 - (elapsed / ADAPTIVE_WINDOW.as_secs_f64()).clamp(0.0, 1.0);
+            (ERROR_AWARE_BASE_SCORE
+                - f64::from(stats.consecutive_failures) * ERROR_AWARE_FAILURE_PENALTY
+                - ERROR_AWARE_LAST_FAILURE_PENALTY * decay)
+                .max(0.0)
+        }
+        _ => ERROR_AWARE_BASE_SCORE,
+    };
+    error_aware_score + weight_round_robin_score
+}
+
+/// The session identity a request belongs to.
+///
+/// Header candidates are checked in a fixed order; when none is present the
+/// JSON body's `prompt_cache_key` and then `metadata.user_id` are used. Only
+/// non-empty strings count.
+pub fn extract_session_key(headers: &[(String, String)], body: &[u8]) -> Option<String> {
+    const HEADER_NAMES: [&str; 6] = [
+        "x-magpie-session",
+        "x-claude-code-session-id",
+        "x-session-id",
+        "session_id",
+        "x-openai-conversation-id",
+        "conversation-id",
+    ];
+    for name in HEADER_NAMES {
+        if let Some(value) = headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    if let Some(key) = value
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return Some(key.to_string());
+    }
+    value
+        .pointer("/metadata/user_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+}
+
+// ---- commands ---------------------------------------------------------------
+
+fn normalize_global_strategy(value: &str) -> Result<String, String> {
+    let value = value.trim().to_ascii_lowercase();
+    if LOAD_BALANCER_STRATEGIES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Invalid model router load balancer strategy '{value}'; expected adaptive, weighted_round_robin or failover"
+        ))
+    }
+}
+
+fn normalize_global_sticky_mode(value: &str) -> Result<String, String> {
+    let value = value.trim().to_ascii_lowercase();
+    if STICKY_MODES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Invalid model router sticky mode '{value}'; expected disabled or prefer_previous_channel"
+        ))
+    }
+}
+
+fn read_model_router_settings(
+    manager: &PluginManagerState,
+    gateway: Option<&crate::coding::proxy_gateway::ProxyGatewayState>,
+) -> Result<PluginModelRouterSettings, String> {
+    let settings = store::get_plugin_settings(manager.db())?;
+    let gateway_settings =
+        crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state(manager.db())?;
+    let (origin, gateway_running) =
+        super::cli_integration::gateway_origin(&gateway_settings, gateway);
+    Ok(PluginModelRouterSettings {
+        load_balancer_strategy: settings.model_router_load_balancer_strategy,
+        sticky_mode: settings.model_router_sticky_mode,
+        sticky_ttl_secs: settings
+            .model_router_sticky_ttl_secs
+            .clamp(MIN_STICKY_TTL_SECS, MAX_STICKY_TTL_SECS),
+        endpoint_url: format!(
+            "{}/v1",
+            super::cli_integration::plugin_root_url(&origin, MODEL_ROUTER_PROVIDER_ID)
+        ),
+        gateway_running,
+    })
+}
+
+#[tauri::command]
+pub fn plugins_model_routes_list(
+    manager: State<'_, PluginManagerState>,
+) -> Result<Vec<PluginModelRouteRecord>, String> {
+    list_model_routes(manager.db())
+}
+
+#[tauri::command]
+pub fn plugins_model_routes_upsert(
+    manager: State<'_, PluginManagerState>,
+    input: PluginModelRouteUpsertInput,
+) -> Result<PluginModelRouteRecord, String> {
+    upsert_model_route(manager.db(), input)
+}
+
+#[tauri::command]
+pub fn plugins_model_routes_delete(
+    manager: State<'_, PluginManagerState>,
+    id: String,
+) -> Result<bool, String> {
+    delete_model_route(manager.db(), &id)
+}
+
+#[tauri::command]
+pub fn plugins_model_routes_set_enabled(
+    manager: State<'_, PluginManagerState>,
+    id: String,
+    enabled: bool,
+) -> Result<PluginModelRouteRecord, String> {
+    set_model_route_enabled(manager.db(), &id, enabled)
+}
+
+#[tauri::command]
+pub fn plugins_model_routes_import(
+    manager: State<'_, PluginManagerState>,
+    items: Vec<PluginModelRouteImportItem>,
+    merge_existing: bool,
+) -> Result<PluginModelRouteImportResult, String> {
+    import_model_routes(manager.db(), &items, merge_existing)
+}
+
+#[tauri::command]
+pub fn plugins_model_router_get_settings(
+    manager: State<'_, PluginManagerState>,
+    gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,
+) -> Result<PluginModelRouterSettings, String> {
+    read_model_router_settings(manager.inner(), Some(gateway.inner()))
+}
+
+#[tauri::command]
+pub fn plugins_model_router_save_settings(
+    manager: State<'_, PluginManagerState>,
+    gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,
+    input: PluginModelRouterSettingsInput,
+) -> Result<PluginModelRouterSettings, String> {
+    let strategy = normalize_global_strategy(&input.load_balancer_strategy)?;
+    let sticky_mode = normalize_global_sticky_mode(&input.sticky_mode)?;
+    store::set_model_router_settings(manager.db(), &strategy, &sticky_mode, input.sticky_ttl_secs)?;
+    read_model_router_settings(manager.inner(), Some(gateway.inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> SqliteDbState {
+        SqliteDbState::in_memory_for_test().expect("in-memory database")
+    }
+
+    fn target(provider_id: &str, target_model: &str) -> ModelRouteTargetInput {
+        ModelRouteTargetInput {
+            provider_id: provider_id.to_string(),
+            target_model: target_model.to_string(),
+            ..ModelRouteTargetInput::default()
+        }
+    }
+
+    fn route_input(
+        model_id: &str,
+        targets: Vec<ModelRouteTargetInput>,
+    ) -> PluginModelRouteUpsertInput {
+        PluginModelRouteUpsertInput {
+            model_id: model_id.to_string(),
+            targets: Some(targets),
+            ..PluginModelRouteUpsertInput::default()
+        }
+    }
+
+    fn stored_route(model_id: &str, targets: Vec<ModelRouteTarget>) -> PluginModelRouteRecord {
+        PluginModelRouteRecord {
+            id: format!("route-{model_id}"),
+            model_id: model_id.to_string(),
+            developer: String::new(),
+            display_name: String::new(),
+            model_type: default_model_type(),
+            remark: String::new(),
+            model_card: PluginModelRouteCard::default(),
+            enabled: true,
+            load_balancer_strategy: POLICY_INHERIT.to_string(),
+            sticky_mode: POLICY_INHERIT.to_string(),
+            targets,
+            sort_order: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn stored_target(id: &str, provider_id: &str, weight: u32, priority: i32) -> ModelRouteTarget {
+        ModelRouteTarget {
+            id: id.to_string(),
+            plugin_spec: String::new(),
+            provider_id: provider_id.to_string(),
+            target_model: "upstream".to_string(),
+            priority,
+            weight,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn model_route_crud_roundtrips_through_sqlite() {
+        let db = test_db();
+        let mut input = route_input(
+            "smart-model",
+            vec![
+                target("channel-a", "vendor-a"),
+                target("channel-b", "vendor-b"),
+            ],
+        );
+        input.display_name = Some("Smart Model".to_string());
+        input.load_balancer_strategy = Some("failover".to_string());
+        let saved = upsert_model_route(&db, input).expect("create route");
+        assert_eq!(saved.model_id, "smart-model");
+        assert_eq!(saved.display_name, "Smart Model");
+        assert_eq!(saved.load_balancer_strategy, "failover");
+        assert_eq!(saved.targets.len(), 2);
+        assert!(saved.targets.iter().all(|target| !target.id.is_empty()));
+        assert!(!saved.created_at.is_empty());
+        assert_eq!(saved.created_at, saved.updated_at);
+
+        let listed = list_model_routes(&db).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].targets[0].provider_id, "channel-a");
+        assert_eq!(listed[0].created_at, saved.created_at);
+
+        let disabled = set_model_route_enabled(&db, &saved.id, false).unwrap();
+        assert!(!disabled.enabled);
+        assert!(list_enabled_model_infos(&db).unwrap().is_empty());
+
+        // Updating keeps the creation timestamp and the target ids.
+        let mut update = route_input("smart-model", vec![target("channel-b", "vendor-b")]);
+        update.id = Some(saved.id.clone());
+        update.enabled = Some(true);
+        let updated = upsert_model_route(&db, update).unwrap();
+        assert_eq!(updated.created_at, saved.created_at);
+        assert_eq!(updated.id, saved.id);
+
+        assert!(delete_model_route(&db, &saved.id).unwrap());
+        assert!(list_model_routes(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_validation_rejects_invalid_shapes() {
+        let db = test_db();
+
+        let error = upsert_model_route(&db, route_input("  ", vec![target("a", "m")]))
+            .expect_err("empty model id");
+        assert!(error.contains("model_id"), "{error}");
+
+        let error = upsert_model_route(&db, route_input("bad\u{7}model", vec![target("a", "m")]))
+            .expect_err("control char");
+        assert!(error.contains("control"), "{error}");
+
+        let error = upsert_model_route(
+            &db,
+            route_input("loop", vec![target(MODEL_ROUTER_PROVIDER_ID, "m")]),
+        )
+        .expect_err("self reference");
+        assert!(error.contains("itself"), "{error}");
+
+        let error = upsert_model_route(&db, route_input("empty-target", vec![target("a", "  ")]))
+            .expect_err("empty target model");
+        assert!(error.contains("target_model"), "{error}");
+
+        let error = upsert_model_route(&db, route_input("bad-strategy", vec![target("a", "m")]));
+        assert!(error.is_ok(), "default strategy is valid");
+        let mut bad = route_input("bad-strategy-2", vec![target("a", "m")]);
+        bad.load_balancer_strategy = Some("random".to_string());
+        assert!(upsert_model_route(&db, bad).is_err());
+        let mut bad = route_input("bad-sticky", vec![target("a", "m")]);
+        bad.sticky_mode = Some("sometimes".to_string());
+        assert!(upsert_model_route(&db, bad).is_err());
+    }
+
+    #[test]
+    fn route_weights_and_priorities_are_normalized() {
+        let db = test_db();
+        let mut light = target("a", "m");
+        light.weight = Some(0);
+        light.priority = Some(5);
+        let mut heavy = target("b", "m");
+        heavy.weight = Some(9_999);
+        heavy.priority = Some(0);
+        let input = route_input("weights", vec![light, heavy]);
+        let saved = upsert_model_route(&db, input).unwrap();
+        assert_eq!(saved.targets[0].weight, MIN_TARGET_WEIGHT);
+        assert_eq!(saved.targets[1].weight, MAX_TARGET_WEIGHT);
+        assert_eq!(saved.targets[0].priority, 5);
+        assert_eq!(saved.targets[1].priority, 0);
+        assert!(saved.targets.iter().all(|target| target.enabled));
+    }
+
+    #[test]
+    fn route_model_ids_are_unique_ignoring_surrounding_whitespace() {
+        let db = test_db();
+        upsert_model_route(&db, route_input("shared-model", vec![target("a", "m")])).unwrap();
+        let error =
+            upsert_model_route(&db, route_input("  shared-model  ", vec![target("b", "m")]))
+                .expect_err("duplicate model id");
+        assert!(error.contains("already exists"), "{error}");
+
+        // The route itself may be saved again under its own id.
+        let existing = list_model_routes(&db).unwrap().remove(0);
+        let mut update = route_input("shared-model", vec![target("a", "m")]);
+        update.id = Some(existing.id.clone());
+        assert!(upsert_model_route(&db, update).is_ok());
+    }
+
+    #[test]
+    fn legacy_route_json_decodes_with_card_field_defaults() {
+        let db = test_db();
+        // Shape written before the model-center fields existed.
+        let legacy_payload = serde_json::json!({
+            "modelId": "legacy-model",
+            "displayName": "Legacy",
+            "enabled": true,
+            "loadBalancerStrategy": "default",
+            "stickyMode": "default",
+            "targets": [{
+                "id": "target-legacy",
+                "pluginSpec": "",
+                "providerId": "channel-a",
+                "targetModel": "vendor-a",
+                "priority": 0,
+                "weight": 100,
+                "enabled": true
+            }]
+        });
+        db.with_conn(|conn| db_put(conn, table(), "legacy-route", &legacy_payload))
+            .unwrap();
+
+        let routes = list_model_routes(&db).unwrap();
+        assert_eq!(routes.len(), 1);
+        let route = &routes[0];
+        assert_eq!(route.model_id, "legacy-model");
+        assert_eq!(route.developer, "");
+        assert_eq!(route.model_type, DEFAULT_MODEL_TYPE);
+        assert_eq!(route.remark, "");
+        assert_eq!(route.model_card, PluginModelRouteCard::default());
+        assert_eq!(route.targets.len(), 1);
+        assert_eq!(list_enabled_model_infos(&db).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn route_without_targets_persists_but_is_not_published() {
+        let db = test_db();
+        let mut input = PluginModelRouteUpsertInput {
+            model_id: "draft-model".to_string(),
+            developer: Some("  Acme  ".to_string()),
+            model_type: Some(" Embedding ".to_string()),
+            remark: Some(" Fill channels later ".to_string()),
+            targets: None,
+            ..PluginModelRouteUpsertInput::default()
+        };
+        input.display_name = Some("Draft".to_string());
+        let saved = upsert_model_route(&db, input).expect("create route without targets");
+        assert!(saved.targets.is_empty());
+        assert_eq!(saved.developer, "Acme");
+        assert_eq!(saved.model_type, "embedding");
+        assert_eq!(saved.remark, "Fill channels later");
+        assert_eq!(saved.load_balancer_strategy, POLICY_INHERIT);
+        assert_eq!(saved.sticky_mode, POLICY_INHERIT);
+        assert!(saved.enabled);
+
+        // An explicitly empty list is equally valid.
+        let empty = upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                model_id: "draft-model-2".to_string(),
+                targets: Some(Vec::new()),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("create route with an empty target list");
+        assert!(empty.targets.is_empty());
+
+        assert_eq!(list_model_routes(&db).unwrap().len(), 2);
+        assert!(list_enabled_model_infos(&db).unwrap().is_empty());
+        assert!(list_enabled_routable_routes(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn updating_model_info_only_keeps_targets_policies_and_enabled() {
+        let db = test_db();
+        let mut create = route_input(
+            "info-model",
+            vec![
+                target("channel-a", "vendor-a"),
+                target("channel-b", "vendor-b"),
+            ],
+        );
+        create.display_name = Some("Original".to_string());
+        create.load_balancer_strategy = Some("failover".to_string());
+        create.sticky_mode = Some("prefer_previous_channel".to_string());
+        create.model_card = Some(PluginModelRouteCard {
+            context_limit: Some(128_000),
+            ..PluginModelRouteCard::default()
+        });
+        let created = upsert_model_route(&db, create).unwrap();
+
+        let update = PluginModelRouteUpsertInput {
+            id: Some(created.id.clone()),
+            model_id: "info-model".to_string(),
+            developer: Some("New Vendor".to_string()),
+            display_name: Some("Renamed".to_string()),
+            model_type: Some("rerank".to_string()),
+            remark: Some("Edited model info".to_string()),
+            model_card: Some(PluginModelRouteCard {
+                context_limit: Some(256_000),
+                reasoning: true,
+                ..PluginModelRouteCard::default()
+            }),
+            ..PluginModelRouteUpsertInput::default()
+        };
+        let updated = upsert_model_route(&db, update).unwrap();
+
+        assert_eq!(updated.targets, created.targets, "targets must survive");
+        assert_eq!(updated.load_balancer_strategy, "failover");
+        assert_eq!(updated.sticky_mode, "prefer_previous_channel");
+        assert!(updated.enabled);
+        assert_eq!(updated.developer, "New Vendor");
+        assert_eq!(updated.display_name, "Renamed");
+        assert_eq!(updated.model_type, "rerank");
+        assert_eq!(updated.remark, "Edited model info");
+        assert_eq!(updated.model_card.context_limit, Some(256_000));
+        assert!(updated.model_card.reasoning);
+    }
+
+    #[test]
+    fn updating_targets_and_policies_only_keeps_model_info_and_card() {
+        let db = test_db();
+        let mut create = route_input("target-model", vec![target("channel-a", "vendor-a")]);
+        create.developer = Some("Acme".to_string());
+        create.display_name = Some("Acme Chat".to_string());
+        create.model_type = Some("chat".to_string());
+        create.remark = Some("keep me".to_string());
+        create.model_card = Some(PluginModelRouteCard {
+            context_limit: Some(200_000),
+            max_output_tokens: Some(8_192),
+            tool_call: true,
+            vision: true,
+            reasoning: true,
+            temperature: true,
+            input_modalities: vec!["text".to_string(), "image".to_string()],
+            output_modalities: vec!["text".to_string()],
+        });
+        let created = upsert_model_route(&db, create).unwrap();
+
+        let update = PluginModelRouteUpsertInput {
+            id: Some(created.id.clone()),
+            model_id: "target-model".to_string(),
+            load_balancer_strategy: Some("weighted_round_robin".to_string()),
+            sticky_mode: Some("disabled".to_string()),
+            targets: Some(vec![
+                target("channel-b", "vendor-b"),
+                target("channel-c", "vendor-c"),
+            ]),
+            ..PluginModelRouteUpsertInput::default()
+        };
+        let updated = upsert_model_route(&db, update).unwrap();
+
+        assert_eq!(updated.targets.len(), 2);
+        assert_eq!(updated.targets[0].provider_id, "channel-b");
+        assert_eq!(updated.load_balancer_strategy, "weighted_round_robin");
+        assert_eq!(updated.sticky_mode, "disabled");
+        assert_eq!(updated.developer, "Acme");
+        assert_eq!(updated.display_name, "Acme Chat");
+        assert_eq!(updated.model_type, "chat");
+        assert_eq!(updated.remark, "keep me");
+        assert_eq!(updated.model_card, created.model_card);
+    }
+
+    #[test]
+    fn model_type_and_card_values_are_validated_and_cleaned() {
+        let db = test_db();
+        let mut bad_type = route_input("bad-type", vec![target("a", "m")]);
+        bad_type.model_type = Some("video".to_string());
+        let error = upsert_model_route(&db, bad_type).expect_err("invalid model type");
+        assert!(error.contains("model type"), "{error}");
+
+        let mut developer = route_input("bad-developer", vec![target("a", "m")]);
+        developer.developer = Some("bad\u{7}vendor".to_string());
+        let error = upsert_model_route(&db, developer).expect_err("control characters");
+        assert!(error.contains("developer"), "{error}");
+
+        let mut input = route_input("card-model", vec![target("a", "m")]);
+        input.model_type = Some(String::new());
+        input.model_card = Some(PluginModelRouteCard {
+            context_limit: Some(0),
+            max_output_tokens: Some(0),
+            input_modalities: vec![
+                " Image ".to_string(),
+                "image".to_string(),
+                "bogus".to_string(),
+                "TEXT".to_string(),
+                "pdf".to_string(),
+            ],
+            output_modalities: vec![
+                "AUDIO".to_string(),
+                "text".to_string(),
+                "text".to_string(),
+                "video".to_string(),
+            ],
+            ..PluginModelRouteCard::default()
+        });
+        let saved = upsert_model_route(&db, input).unwrap();
+        assert_eq!(saved.model_type, DEFAULT_MODEL_TYPE);
+        assert_eq!(saved.model_card.context_limit, None);
+        assert_eq!(saved.model_card.max_output_tokens, None);
+        assert_eq!(
+            saved.model_card.input_modalities,
+            vec!["image".to_string(), "text".to_string(), "pdf".to_string()]
+        );
+        assert_eq!(
+            saved.model_card.output_modalities,
+            vec!["audio".to_string(), "text".to_string()]
+        );
+    }
+
+    #[test]
+    fn importing_routes_merges_existing_entries_and_skips_duplicates() {
+        let db = test_db();
+        let items = vec![
+            PluginModelRouteImportItem {
+                model_id: "smart-model".to_string(),
+                display_name: Some("Smart".to_string()),
+                provider_id: "channel-a".to_string(),
+                target_model: "vendor-a".to_string(),
+                ..PluginModelRouteImportItem::default()
+            },
+            PluginModelRouteImportItem {
+                model_id: "smart-model".to_string(),
+                provider_id: "channel-b".to_string(),
+                target_model: "vendor-b".to_string(),
+                ..PluginModelRouteImportItem::default()
+            },
+            PluginModelRouteImportItem {
+                model_id: "other-model".to_string(),
+                provider_id: "channel-c".to_string(),
+                target_model: "vendor-c".to_string(),
+                ..PluginModelRouteImportItem::default()
+            },
+        ];
+
+        let first = import_model_routes(&db, &items, false).unwrap();
+        assert_eq!((first.created, first.updated, first.skipped), (2, 0, 0));
+        let smart = first
+            .routes
+            .iter()
+            .find(|route| route.model_id == "smart-model")
+            .unwrap();
+        // Same-batch items for one new model merge into a single route.
+        assert_eq!(smart.targets.len(), 2);
+        assert_eq!(smart.display_name, "Smart");
+
+        // Without merge, an existing model is skipped entirely.
+        let second = import_model_routes(&db, &items, false).unwrap();
+        assert_eq!((second.created, second.updated, second.skipped), (0, 0, 3));
+
+        // With merge, a new pair is appended and an existing pair is skipped.
+        let mut third_items = items.clone();
+        third_items.push(PluginModelRouteImportItem {
+            model_id: "smart-model".to_string(),
+            provider_id: "channel-z".to_string(),
+            target_model: "vendor-z".to_string(),
+            ..PluginModelRouteImportItem::default()
+        });
+        let third = import_model_routes(&db, &third_items, true).unwrap();
+        assert_eq!((third.created, third.updated, third.skipped), (0, 1, 3));
+        let smart = third
+            .routes
+            .iter()
+            .find(|route| route.model_id == "smart-model")
+            .unwrap();
+        assert_eq!(smart.targets.len(), 3);
+    }
+
+    #[test]
+    fn enabled_model_infos_publish_every_enabled_route() {
+        let db = test_db();
+        let mut first = route_input("alpha", vec![target("a", "m")]);
+        first.display_name = Some("Alpha Model".to_string());
+        upsert_model_route(&db, first).unwrap();
+        let second = upsert_model_route(&db, route_input("beta", vec![target("b", "m")])).unwrap();
+        set_model_route_enabled(&db, &second.id, false).unwrap();
+
+        let models = list_enabled_model_infos(&db).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "alpha");
+        assert_eq!(models[0].name, "Alpha Model");
+        assert_eq!(models[0].npm, MODEL_ROUTER_MODEL_NPM);
+
+        let row = provider_row_from_enabled_routes(&db).unwrap();
+        assert_eq!(row.id, MODEL_ROUTER_PROVIDER_ID);
+        assert_eq!(row.spec, MODEL_ROUTER_PLUGIN_SPEC);
+        assert_eq!(row.name, MODEL_ROUTER_DISPLAY_NAME);
+        assert_eq!(row.models.len(), 1);
+
+        let empty_db = test_db();
+        assert!(provider_row_from_enabled_routes(&empty_db)
+            .unwrap_err()
+            .contains("至少启用一个模型"));
+    }
+
+    #[test]
+    fn enabled_model_infos_skip_routes_without_enabled_targets() {
+        let db = test_db();
+        upsert_model_route(&db, route_input("alpha", vec![target("a", "m")])).unwrap();
+        let mut disabled = target("b", "m");
+        disabled.enabled = Some(false);
+        upsert_model_route(&db, route_input("no-targets", vec![disabled])).unwrap();
+        // One enabled target is enough to keep the route published.
+        let mut mixed_disabled = target("c", "m");
+        mixed_disabled.enabled = Some(false);
+        let mut mixed_enabled = target("d", "m");
+        mixed_enabled.enabled = Some(true);
+        upsert_model_route(
+            &db,
+            route_input("mixed", vec![mixed_disabled, mixed_enabled]),
+        )
+        .unwrap();
+
+        let ids = list_enabled_model_infos(&db)
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["alpha".to_string(), "mixed".to_string()]);
+
+        let row = provider_row_from_enabled_routes(&db).unwrap();
+        assert_eq!(row.models.len(), 2);
+    }
+
+    #[test]
+    fn provider_row_errors_when_every_enabled_route_has_only_disabled_targets() {
+        let db = test_db();
+        let mut disabled = target("a", "m");
+        disabled.enabled = Some(false);
+        upsert_model_route(&db, route_input("no-targets", vec![disabled])).unwrap();
+
+        let error = provider_row_from_enabled_routes(&db).unwrap_err();
+        assert!(error.contains("至少启用一个模型"), "{error}");
+    }
+
+    #[test]
+    fn sticky_disabled_mode_never_hoists_a_previous_channel() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-disabled",
+            vec![
+                stored_target("a", "channel-a", 1, 0),
+                stored_target("b", "channel-b", 100, 0),
+            ],
+        );
+        let disabled = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "disabled".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        let never_cooling = |_: &ModelRouteTarget| false;
+
+        // Successes are still recorded, but the disabled mode ignores them.
+        runtime.record_success(Some("session"), &route.model_id, "a", disabled.sticky_ttl());
+        let ordered = runtime.select_targets(&route, &disabled, Some("session"), never_cooling);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|target| target.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "the highest weight stays first"
+        );
+
+        // Switching the mode back proves the entry exists: the mode, not the
+        // write, is what suppresses the hoist.
+        let prefer = ModelRouterPolicy {
+            sticky_mode: "prefer_previous_channel".to_string(),
+            ..disabled.clone()
+        };
+        let ordered = runtime.select_targets(&route, &prefer, Some("session"), never_cooling);
+        assert_eq!(ordered[0].id, "a");
+    }
+
+    #[test]
+    fn sticky_cache_stays_bounded_and_evicts_the_earliest_expiring_entry() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-capacity",
+            vec![
+                stored_target("a", "channel-a", 1, 0),
+                stored_target("b", "channel-b", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        let never_cooling = |_: &ModelRouteTarget| false;
+
+        // Distinct TTLs make the expiry order the insertion order.
+        runtime.record_success(
+            Some("oldest"),
+            &route.model_id,
+            "a",
+            Duration::from_secs(30),
+        );
+        for index in 1..STICKY_CAPACITY {
+            runtime.record_success(
+                Some(&format!("session-{index}")),
+                &route.model_id,
+                "a",
+                Duration::from_secs(600 + index as u64),
+            );
+        }
+        assert_eq!(runtime.sticky_entry_count(), STICKY_CAPACITY);
+        assert_eq!(
+            runtime.select_targets(&route, &policy, Some("oldest"), never_cooling)[0].id,
+            "a",
+            "the cache is full but the earliest entry has not expired yet"
+        );
+
+        // One more write evicts the earliest expiry, never the newest entry.
+        runtime.record_success(
+            Some("newest"),
+            &route.model_id,
+            "a",
+            Duration::from_secs(3600),
+        );
+        assert_eq!(runtime.sticky_entry_count(), STICKY_CAPACITY);
+        assert_eq!(
+            runtime.select_targets(&route, &policy, Some("oldest"), never_cooling)[0].id,
+            "b",
+            "the earliest-expiring entry was evicted"
+        );
+        assert_eq!(
+            runtime.select_targets(&route, &policy, Some("session-1"), never_cooling)[0].id,
+            "a"
+        );
+        assert_eq!(
+            runtime.select_targets(&route, &policy, Some("newest"), never_cooling)[0].id,
+            "a"
+        );
+    }
+
+    #[test]
+    fn sticky_success_hoists_the_previous_channel_and_expires() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-model",
+            vec![
+                stored_target("a", "channel-a", 1, 0),
+                stored_target("b", "channel-b", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        let never_cooling = |_: &ModelRouteTarget| false;
+
+        // Without a session the highest weight wins: b.
+        let ordered = runtime.select_targets(&route, &policy, Some("session-1"), never_cooling);
+        assert_eq!(ordered[0].id, "b");
+
+        runtime.record_success(Some("session-1"), &route.model_id, "a", policy.sticky_ttl());
+        let ordered = runtime.select_targets(&route, &policy, Some("session-1"), never_cooling);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|target| target.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"],
+            "the previous channel is hoisted and removed from the remaining order"
+        );
+        // Another session is untouched.
+        let ordered = runtime.select_targets(&route, &policy, Some("session-2"), never_cooling);
+        assert_eq!(ordered[0].id, "b");
+
+        // An expired entry falls back to the ordinary ordering.
+        runtime.record_success(Some("session-3"), &route.model_id, "a", Duration::ZERO);
+        let ordered = runtime.select_targets(&route, &policy, Some("session-3"), never_cooling);
+        assert_eq!(ordered[0].id, "b");
+
+        // `disabled` sticky mode ignores recorded entries entirely.
+        let disabled = ModelRouterPolicy {
+            sticky_mode: "disabled".to_string(),
+            ..policy.clone()
+        };
+        let ordered = runtime.select_targets(&route, &disabled, Some("session-1"), never_cooling);
+        assert_eq!(ordered[0].id, "b");
+    }
+
+    #[test]
+    fn sticky_targets_that_are_cooling_are_not_pinned() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-cooling",
+            vec![
+                stored_target("a", "channel-a", 1, 0),
+                stored_target("b", "channel-b", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            ..ModelRouterPolicy::default()
+        };
+        runtime.record_success(Some("session"), &route.model_id, "a", policy.sticky_ttl());
+        let ordered =
+            runtime.select_targets(&route, &policy, Some("session"), |target| target.id == "a");
+        assert_eq!(ordered[0].id, "b");
+        assert_eq!(
+            ordered.len(),
+            2,
+            "the cooling sticky target stays a fallback"
+        );
+
+        // A channel that no longer exists under the route is ignored too.
+        runtime.record_success(Some("other"), &route.model_id, "gone", policy.sticky_ttl());
+        let ordered = runtime.select_targets(&route, &policy, Some("other"), |_| false);
+        assert_eq!(ordered[0].id, "b");
+    }
+
+    #[test]
+    fn priority_layers_order_before_strategy_scores() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "priority-model",
+            vec![
+                stored_target("low", "channel-low", 1_000, 5),
+                stored_target("high", "channel-high", 1, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            ..ModelRouterPolicy::default()
+        };
+        let ordered = runtime.select_targets(&route, &policy, None, |_| false);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|target| target.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "low"]
+        );
+    }
+
+    #[test]
+    fn cooling_targets_sort_behind_healthy_ones_inside_a_priority_layer() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "cooldown-model",
+            vec![
+                stored_target("a", "channel-a", 100, 0),
+                stored_target("b", "channel-b", 1, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            ..ModelRouterPolicy::default()
+        };
+        let ordered = runtime.select_targets(&route, &policy, None, |target| target.id == "a");
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|target| target.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+    }
+
+    #[test]
+    fn weighted_round_robin_matches_the_configured_ratio() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "wrr-model",
+            vec![
+                stored_target("heavy", "channel-heavy", 200, 0),
+                stored_target("light", "channel-light", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "weighted_round_robin".to_string(),
+            ..ModelRouterPolicy::default()
+        };
+        let mut counts = HashMap::new();
+        for _ in 0..30 {
+            let ordered = runtime.select_targets(&route, &policy, None, |_| false);
+            *counts.entry(ordered[0].id.clone()).or_insert(0_usize) += 1;
+        }
+        assert_eq!(counts.get("heavy").copied().unwrap_or(0), 20);
+        assert_eq!(counts.get("light").copied().unwrap_or(0), 10);
+
+        // The fallback chain still lists the heavier channel first.
+        let ordered = runtime.select_targets(&route, &policy, None, |_| false);
+        assert_eq!(ordered.len(), 2);
+    }
+
+    #[test]
+    fn adaptive_strategy_deprioritizes_recent_failures_and_uneven_load() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "adaptive-model",
+            vec![
+                stored_target("a", "channel-a", 100, 0),
+                stored_target("b", "channel-b", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "adaptive".to_string(),
+            ..ModelRouterPolicy::default()
+        };
+        assert_eq!(
+            runtime.select_targets(&route, &policy, None, |_| false)[0].id,
+            "a",
+            "equal scores keep the configured order"
+        );
+
+        // Two consecutive failures push a behind b.
+        runtime.record_failure("a");
+        runtime.record_failure("a");
+        assert_eq!(
+            runtime.select_targets(&route, &policy, None, |_| false)[0].id,
+            "b"
+        );
+
+        // A recovered channel gets its base score back.
+        runtime.record_success(None, &route.model_id, "a", policy.sticky_ttl());
+        assert_eq!(
+            runtime.select_targets(&route, &policy, None, |_| false)[0].id,
+            "a"
+        );
+
+        // Recent load on a's window deprioritizes it against a freshly used b?
+        // Use many attempts on a and none on b; b must lead.
+        for _ in 0..15 {
+            runtime.record_attempt("a");
+        }
+        assert_eq!(
+            runtime.select_targets(&route, &policy, None, |_| false)[0].id,
+            "b"
+        );
+    }
+
+    #[test]
+    fn session_keys_come_from_headers_then_the_body() {
+        let headers = vec![
+            ("X-Magpie-Session".to_string(), "  ".to_string()),
+            ("x-session-id".to_string(), " session-1 ".to_string()),
+        ];
+        assert_eq!(
+            extract_session_key(&headers, b"{}"),
+            Some("session-1".to_string())
+        );
+
+        let headers = vec![(
+            "x-claude-code-session-id".to_string(),
+            "claude-1".to_string(),
+        )];
+        assert_eq!(
+            extract_session_key(&headers, br#"{"prompt_cache_key":"body-1"}"#),
+            Some("claude-1".to_string())
+        );
+
+        assert_eq!(
+            extract_session_key(&[], br#"{"prompt_cache_key":"body-1"}"#),
+            Some("body-1".to_string())
+        );
+        assert_eq!(
+            extract_session_key(&[], br#"{"metadata":{"user_id":"user-1"}}"#),
+            Some("user-1".to_string())
+        );
+        assert_eq!(
+            extract_session_key(&[], br#"{"metadata":{"user_id":""}}"#),
+            None
+        );
+        assert_eq!(extract_session_key(&[], b"not json"), None);
+    }
+
+    #[test]
+    fn provider_detection_accepts_the_id_or_the_builtin_spec() {
+        assert!(is_model_router_provider(MODEL_ROUTER_PROVIDER_ID, None));
+        assert!(is_model_router_provider(" model-router ", None));
+        assert!(is_model_router_provider(
+            "other",
+            Some(MODEL_ROUTER_PLUGIN_SPEC)
+        ));
+        assert!(is_model_router_provider(
+            "other",
+            Some(" builtin:model-router ")
+        ));
+        assert!(!is_model_router_provider("other", None));
+        assert!(!is_model_router_provider("model-router-x", None));
+        assert!(!is_model_router_provider("other", Some("builtin:other")));
+    }
+
+    #[test]
+    fn global_policy_values_are_validated() {
+        assert_eq!(normalize_global_strategy(" Adaptive ").unwrap(), "adaptive");
+        assert_eq!(
+            normalize_global_strategy("weighted_round_robin").unwrap(),
+            "weighted_round_robin"
+        );
+        assert!(normalize_global_strategy("default").is_err());
+        assert!(normalize_global_sticky_mode("prefer_previous_channel").is_ok());
+        assert!(normalize_global_sticky_mode("sometimes").is_err());
+
+        let settings = PluginSettings {
+            model_router_load_balancer_strategy: "unknown".to_string(),
+            model_router_sticky_mode: "unknown".to_string(),
+            model_router_sticky_ttl_secs: 0,
+            ..PluginSettings::default()
+        };
+        let policy = ModelRouterPolicy::from_settings(&settings);
+        assert_eq!(policy.load_balancer_strategy, "adaptive");
+        assert_eq!(policy.sticky_mode, "prefer_previous_channel");
+        assert_eq!(policy.sticky_ttl_secs, MIN_STICKY_TTL_SECS);
+    }
+
+    #[test]
+    fn weighted_round_robin_keeps_ratio_when_a_sibling_is_cooling() {
+        let runtime = ModelRouterRuntime::new();
+        let route = PluginModelRouteRecord {
+            id: "route-wrr-cooling".to_string(),
+            model_id: "smart-model".to_string(),
+            developer: String::new(),
+            display_name: String::new(),
+            model_type: default_model_type(),
+            remark: String::new(),
+            model_card: PluginModelRouteCard::default(),
+            enabled: true,
+            load_balancer_strategy: "weighted_round_robin".to_string(),
+            sticky_mode: "disabled".to_string(),
+            targets: vec![
+                ModelRouteTarget {
+                    id: "t-heavy".to_string(),
+                    plugin_spec: String::new(),
+                    provider_id: "heavy".to_string(),
+                    target_model: "m".to_string(),
+                    priority: 0,
+                    weight: 200,
+                    enabled: true,
+                },
+                ModelRouteTarget {
+                    id: "t-light".to_string(),
+                    plugin_spec: String::new(),
+                    provider_id: "light".to_string(),
+                    target_model: "m".to_string(),
+                    priority: 0,
+                    weight: 100,
+                    enabled: true,
+                },
+                ModelRouteTarget {
+                    id: "t-cooling".to_string(),
+                    plugin_spec: String::new(),
+                    provider_id: "cooling".to_string(),
+                    target_model: "m".to_string(),
+                    priority: 0,
+                    weight: 100,
+                    enabled: true,
+                },
+            ],
+            sort_order: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let policy = ModelRouterPolicy::default();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for _ in 0..9 {
+            let ordered = runtime.select_targets(&route, &policy, None, |target| {
+                target.id == "t-cooling"
+            });
+            assert_eq!(ordered.last().unwrap().id, "t-cooling");
+            *counts.entry(ordered[0].id.clone()).or_insert(0) += 1;
+        }
+        assert_eq!(counts.get("t-heavy").copied(), Some(6));
+        assert_eq!(counts.get("t-light").copied(), Some(3));
+    }
+}

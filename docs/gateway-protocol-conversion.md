@@ -104,6 +104,19 @@ flowchart LR
 
 表中条件是经路由匹配后实际可达的 forwarded path。source helper 虽保留 `/responses`、`/chat/completions` 等内部别名，`/openai` 公开入口仍要求 `/v1`，不能据此声明 `/openai/responses` 可达。Grok 的 `/grok/v1` 只用于 `GET`/`HEAD` 根路径探测；正式请求必须使用 `/grok/v1/responses`。当前不接受 `/grok/v1/chat/completions` 或 `/grok/v1/responses/compact`。Kimi 同理：`/kimi/v1` 只用于 `GET`/`HEAD` 根路径探测，正式请求必须使用 `/kimi/v1/chat/completions`。如果 route 无法推导 source protocol，则不会创建 `ConversionRoute`，请求只能走 runtime 的普通转发/兼容路径；旧版 `/openai/v1/completions` 属于这种 runtime 特殊兼容，响应内容识别仍必须接受 `choices[].text`。
 
+### 3.1 内置模型路由（model-router）
+
+内置模型路由是 runtime 之前的用户自定义路由层：一个公开模型 id 映射到一组插件渠道（`provider_id + target_model`），请求按 sticky、priority 与负载均衡策略展开为渠道链。它只做“选渠道”，不改变每个渠道自己的 source -> target 协议转换：每次 attempt 仍按 §5 生成 `ConversionRoute`，再走 §6 的请求链路。
+
+- 持久化：路由记录存在现有 `plugin_entity` 表的 `model_route` kind（`tauri/src/plugins/model_router.rs`），没有新表或迁移；sticky、最近 attempt 与平滑加权轮询游标是进程内 `ModelRouterRuntime` 状态。
+- 直接路由：CLI 指向 `http://<host>:<port>/plugin/model-router/v1`。`GET /v1/models`、`GET /v1beta/models` 由 `runtime/upstream.rs::route_plugin_request()` 从已启用路由即时生成（不经过 Bun host）；`/v1/chat/completions`、`/v1/responses[/compact]`、`/v1/messages[/count_tokens]`、Gemini `:generateContent` / `:streamGenerateContent` 进入 `forward_plugin_inference()` 的 model-router 分支。
+- 接管 CLI：`meta.pluginProvider` 指向 `model-router` 的 takeover provider 在 `forward_to_upstream()` 进入候选循环前改为调用同一条 `forward_model_router_targets()` 链；`/openai/v1/models` 也改读即时路由列表。CLI key / agent id / privacy / middleware / 日志与 usage 语义沿用原路由。
+- 选择规则：启用的 target 先按 sticky（`prefer_previous_channel`，session key 依次取 `x-magpie-session`、`x-claude-code-session-id`、`x-session-id`、`session_id`、`x-openai-conversation-id`、`conversation-id`，再取 body 的 `prompt_cache_key`、`metadata.user_id`）置顶；其余按 `priority` 升序分层，每层健康渠道在前、冷却渠道在后，再按有效策略排序：`failover` 按权重降序；`weighted_round_robin` 使用平滑加权轮询选下一渠道；`adaptive` 按 5 分钟窗口内的失败惩罚与请求量打分。
+- 失败处理：模型缺失、路由停用或无启用 target 时，`/plugin/model-router/...` 返回 `{"error":"model_not_found"}` 404；所有 attempt 失败后返回最后一次 upstream 失败与真实 `attemptCount`，绝不静默透传；`RequestSchema` / `GatewayParse` 直接返回，不继续下一渠道。
+- 回归测试：`tauri/src/coding/proxy_gateway/runtime/model_router_tests.rs`（模型目录列表、404 拒绝、sticky、priority failover、Claude/Codex 接管链路）。
+
+模型路由不新增任何 provider/channel wire 兼容：每个 target 仍通过 `gateway_bridge` 解析端点，并按 §14 的 provider meta 执行兼容规则；兼容细节仍以 `docs/gateway-provider-compatibility.md` 为准。
+
 ## 4. Provider target protocol
 
 provider 读取在 `runtime/providers.rs`。`load_candidate_providers*()` 从对应 CLI provider 表加载记录，跳过 disabled provider 和 `category=official` provider，然后构造 `UpstreamProvider`。
@@ -1090,7 +1103,9 @@ single/failover 接管写入的 `supports_websockets` 描述本机网关能力�
 
 | 文件 | 职责 |
 |---|---|
-| `tauri/src/coding/proxy_gateway/runtime/upstream.rs` | 上游请求主编排、conversion route、body/header/path、response 回转、provider compat、lossy policy |
+| `tauri/src/coding/proxy_gateway/runtime/upstream.rs` | 上游请求主编排、conversion route、body/header/path、response 回转、provider compat、lossy policy、model-router 直通/接管分支 |
+| `tauri/src/plugins/model_router.rs` | 模型路由记录、策略校验、sticky/priority/负载均衡选择与进程内路由状态（§3.1） |
+| `tauri/src/coding/proxy_gateway/runtime/model_router_tests.rs` | 模型路由 gateway HTTP 回归：目录列表、404、sticky、failover、接管 |
 | `tauri/src/coding/proxy_gateway/runtime/websocket.rs` | Codex 同协议 WS 握手/回退、一对一 relay、逐轮生命周期与现有 observability 对接 |
 | `tauri/src/coding/proxy_gateway/runtime/routes.rs` | CLI 路由匹配、forwarded path、基础 URL 拼接 |
 | `tauri/src/coding/proxy_gateway/runtime/providers.rs` | provider 读取、target protocol、auth strategy、model mapping |

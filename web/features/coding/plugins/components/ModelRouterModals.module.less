@@ -1,0 +1,651 @@
+@import '../styles/pluginTheme.less';
+
+// These modals portal to `document.body`, outside the PluginsPage subtree, so
+// they mount the same `--pl-*` token pair here.
+.modalRoot {
+  .pluginThemeLight();
+
+  :global(svg.lucide) {
+    stroke-width: 1.75;
+  }
+}
+
+:global([data-theme='dark']) .modalRoot {
+  .pluginThemeDark();
+}
+
+.formFieldRow {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.formFieldRowTop {
+  align-items: start;
+}
+
+.selectWide {
+  min-width: 280px;
+  max-width: 100%;
+}
+
+.selectFull {
+  width: 100%;
+}
+
+.numberInput {
+  width: 100%;
+}
+
+.providerOption {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.providerOptionText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* Select dropdowns portal outside the modal theme root; use app-level tokens. */
+.providerOptionName {
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.providerOptionMeta {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.providerOptionWarning {
+  color: var(--color-status-warning);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+// ---- model info dialog ------------------------------------------------------
+
+.editorGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  align-items: start;
+  gap: 0 20px;
+}
+
+.editorColumn {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.editorColumnRight {
+  padding-left: 20px;
+  border-left: 1px solid var(--pl-divider);
+}
+
+.editorCardHeader {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editorCardHeading {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 200px;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.refillHost {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.editorGroup {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.editorGroupTitle {
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.capabilityGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+
+.modalityGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.modalityColumn {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.modalityLabel {
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.modalityList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.limitGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.limitField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.limitInput {
+  width: 100%;
+}
+
+.limitQuickRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.limitMeta {
+  margin-left: auto;
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.presetOption {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.presetOptionId {
+  flex: 0 0 auto;
+  color: var(--color-text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.presetOptionName {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presetOptionMeta {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+// ---- associations dialog ----------------------------------------------------
+
+.routeSummary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+}
+
+.routeSummaryText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.routeSummaryName {
+  overflow: hidden;
+  color: var(--pl-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routeSummaryMeta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.routeSummaryModelId {
+  overflow: hidden;
+  color: var(--pl-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.developerPill {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  padding: 0 7px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.policyGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.policyField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.targetHeader,
+.targetRow {
+  display: grid;
+  grid-template-columns:
+    minmax(140px, 1.1fr)
+    minmax(150px, 1.2fr)
+    84px
+    84px
+    48px
+    32px;
+  align-items: center;
+  gap: 8px;
+}
+
+.targetHeader {
+  padding: 0 2px;
+}
+
+.targetLabel {
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.targetRow {
+  min-width: 0;
+}
+
+.targetRowDisabled {
+  opacity: 0.55;
+}
+
+.targetModelCell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.fieldWarning {
+  flex-basis: 100%;
+  color: var(--pl-warning);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.protocolBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 5px;
+  border: 1px solid var(--pl-accent-border);
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.inlineWarning {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--pl-warning-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.previewGroups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.previewGroup {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.previewGroupHeader {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.previewPriority {
+  display: inline-flex;
+  min-height: 18px;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.previewGroupMeta {
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.previewRows {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.previewRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--pl-divider);
+  font-size: 11px;
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
+.previewRowDisabled {
+  opacity: 0.55;
+}
+
+.previewChannel {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+.previewChannelName {
+  overflow: hidden;
+  max-width: 200px;
+  color: var(--pl-text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.previewArrow {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+}
+
+.previewModel {
+  display: inline-block;
+  overflow: hidden;
+  max-width: 220px;
+  color: var(--pl-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.previewWeight {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.addRuleButton {
+  align-self: flex-start;
+}
+
+.iconTooltipHost {
+  display: inline-flex;
+}
+
+.endpointBlock {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.endpointBlockHeader {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.endpointList {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.endpointRow {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 168px minmax(0, 1fr) 30px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+}
+
+.endpointLabel {
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.endpointValue {
+  min-width: 0;
+  color: var(--pl-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.gatewayBadge {
+  display: inline-flex;
+  min-height: 18px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: var(--pl-radius-tag);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.gatewayRunning {
+  background: var(--pl-success-bg);
+  color: var(--pl-success);
+}
+
+.gatewayStopped {
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+}
+
+.quickTtl {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.importModelLine {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.importExistingBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .editorGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .editorColumnRight {
+    padding-top: 14px;
+    padding-left: 0;
+    border-top: 1px solid var(--pl-divider);
+    border-left: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .formFieldRow {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 6px;
+  }
+
+  .endpointRow {
+    grid-template-columns: minmax(0, 1fr) 30px;
+  }
+
+  .endpointLabel {
+    grid-column: 1 / -1;
+  }
+
+  .selectWide {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .policyGrid,
+  .modalityGrid,
+  .limitGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .targetHeader {
+    display: none;
+  }
+
+  .targetRow {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
