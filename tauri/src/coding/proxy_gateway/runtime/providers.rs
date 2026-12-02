@@ -194,14 +194,14 @@ pub(crate) async fn load_candidate_providers_with_settings_and_selection(
 /// may fall back to the other enabled rows, with the applied row first.
 pub(crate) async fn load_agent_candidate_providers(
     db: &SqliteDbState,
-    agent_id: &str,
+    provider_scope: &str,
     cli_key: GatewayCliKey,
     settings: Option<&ProxyGatewaySettings>,
     supports_failover: bool,
 ) -> Result<Vec<UpstreamProvider>, String> {
     let table = ScopedTable::new(
         "cli_provider",
-        TableScope::dynamic_cli(format!("agent:{agent_id}")),
+        TableScope::dynamic_cli(provider_scope.to_string()),
     );
     let order = OrderSpec::new(vec![
         OrderField::json_integer("sort_index", OrderDirection::Asc)?,
@@ -258,6 +258,14 @@ pub(crate) async fn load_agent_candidate_providers(
             .default_model
             .trim()
             .to_string();
+        // Agent providers may carry the same gateway metadata as native CLI
+        // providers (`customHeaders`, `modelRewrites`, `costMultiplier`, …).
+        // Reuse the one parser so both record shapes cannot drift.
+        let metadata = record
+            .meta
+            .as_ref()
+            .map(|meta| provider_meta_from_record(cli_key, &serde_json::json!({ "meta": meta }), settings))
+            .unwrap_or_default();
         providers.push(UpstreamProvider {
             cli_key,
             id: record.id,
@@ -269,7 +277,7 @@ pub(crate) async fn load_agent_candidate_providers(
             auth_strategy,
             is_full_url,
             sort_index: Some(record.sort_index as i32),
-            meta: ProviderGatewayMeta::default(),
+            meta: metadata,
             model_mapping: UpstreamModelMapping {
                 default_model: (!default_model.is_empty()).then_some(default_model),
                 ..UpstreamModelMapping::default()
@@ -3898,6 +3906,7 @@ base_url = "https://api.anthropic.com"
                 ..AgentModelDto::default()
             }],
             notes: None,
+            meta: None,
         };
         let anthropic =
             store::create_agent_provider(&db, "demo", &input("Anthropic", "anthropic", "claude"))
@@ -3909,7 +3918,7 @@ base_url = "https://api.anthropic.com"
 
         let single = load_agent_candidate_providers(
             &db,
-            "demo",
+            "agent:demo",
             GatewayCliKey::Claude,
             None,
             false,
@@ -3923,7 +3932,7 @@ base_url = "https://api.anthropic.com"
 
         let failover = load_agent_candidate_providers(
             &db,
-            "demo",
+            "agent:demo",
             GatewayCliKey::Claude,
             None,
             true,
@@ -3939,5 +3948,46 @@ base_url = "https://api.anthropic.com"
         );
         assert_eq!(failover[1].target_protocol, AiProtocol::GeminiNative);
         assert_eq!(failover[1].auth_strategy, ProviderAuthStrategy::GoogleApiKey);
+    }
+
+    /// Agent providers can carry the same `meta` gateway settings as native
+    /// CLI providers; they must reach `UpstreamProvider.meta`, not be ignored.
+    #[tokio::test]
+    async fn agent_provider_meta_is_parsed_like_a_native_provider() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = AgentProviderInput {
+            name: "With metadata".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: "k".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: "m".to_string(),
+            models: vec![AgentModelDto {
+                id: "m".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "customHeaders": [{ "op": "set", "name": "X-Test", "value": "1" }],
+                "modelRewrites": [{ "from": "old-model", "to": "new-model" }],
+                "costMultiplier": "1.5"
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input).unwrap();
+
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let meta = &candidates[0].meta;
+        let headers = meta.custom_headers.as_ref().expect("custom headers");
+        assert_eq!(headers[0].name, "X-Test");
+        assert_eq!(headers[0].value, "1");
+        let rewrites = meta.model_rewrites.as_ref().expect("model rewrites");
+        assert_eq!(rewrites[0].from, "old-model");
+        assert_eq!(rewrites[0].to, "new-model");
+        assert_eq!(meta.cost_multiplier, "1.5");
     }
 }

@@ -456,6 +456,7 @@ fn agent_models_from_plugin(
                 max_output_tokens: profile.output_limit,
                 supports_images,
                 supports_thinking: profile.reasoning.unwrap_or(false),
+                extra: None,
             }
         })
         .collect()
@@ -1915,9 +1916,9 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     };
 
     if let Some(agent) = &agent {
-        let record = agent_store::upsert_plugin_provider(
+        let record = agent_store::upsert_plugin_provider_in_scope(
             &db,
-            &agent.id,
+            &agent.provider_scope(),
             &row.id,
             &display_name,
             &endpoint,
@@ -2430,7 +2431,7 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
 
     if let Some(agent) = &agent {
         let models = gateway_bridge::models_for_cli(row, PluginAccountStrategy::AutoRotate, None);
-        let existing = agent_store::list_agent_providers(&db, &agent.id)?
+        let existing = agent_store::list_agent_providers_in_scope(&db, &agent.provider_scope())?
             .into_iter()
             .find(|provider| provider.plugin_provider_id.as_deref() == Some(row.id.as_str()));
         let old = existing
@@ -2454,9 +2455,9 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
                 }
             });
         let endpoint = plugin_direct_base_url(&origin, &row.id);
-        let record = agent_store::upsert_plugin_provider(
+        let record = agent_store::upsert_plugin_provider_in_scope(
             &db,
-            &agent.id,
+            &agent.provider_scope(),
             &row.id,
             &name,
             &endpoint,
@@ -2895,7 +2896,10 @@ mod tests {
         let stored_model = |db: &SqliteDbState| {
             // The built-in Antigravity agents share one provider scope, so the
             // row is stored under `agent:antigravity`, not `agent:<id>`.
-            agent_store::list_agent_providers(db, "antigravity_app")
+            agent_store::list_agent_providers_in_scope(
+                db,
+                crate::plugins::agent_rt::store::ANTIGRAVITY_SHARED_PROVIDER_SCOPE,
+            )
             .expect("list agent providers")
             .into_iter()
             .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))
@@ -3915,7 +3919,10 @@ mod tests {
         .expect("add the router provider to an Agent CLI");
 
         let stored_model = |db: &SqliteDbState| {
-            agent_store::list_agent_providers(db, "antigravity_app")
+            agent_store::list_agent_providers_in_scope(
+                db,
+                crate::plugins::agent_rt::store::ANTIGRAVITY_SHARED_PROVIDER_SCOPE,
+            )
             .expect("list agent providers")
             .into_iter()
             .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))

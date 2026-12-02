@@ -2,34 +2,25 @@ import React from 'react';
 import { Button, Descriptions, Modal, Typography } from 'antd';
 import { CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import type { AntigravityOfficialAccount } from '@/types/antigravity';
+import type { AgentOfficialAccount } from '@/services/pluginAgentsApi';
 
 const { Text } = Typography;
 const EMPTY_VALUE = '-';
 
-function formatUnixTimestamp(timestamp?: number | null): string {
-  if (!timestamp) {
+/**
+ * Reset/expiry fields arrive as strings: the generic DTO keeps epoch seconds
+ * as strings so drivers can also supply RFC3339 values without changing type.
+ */
+function formatTimestamp(value?: string | null): string {
+  if (!value) {
     return EMPTY_VALUE;
   }
-  return new Date(timestamp * 1000).toLocaleString();
-}
-
-function formatDateTime(dateStr?: string | null): string {
-  if (!dateStr) {
-    return EMPTY_VALUE;
+  const numeric = value.trim();
+  if (/^\d+$/.test(numeric)) {
+    return new Date(Number(numeric) * 1000).toLocaleString();
   }
-  const date = new Date(dateStr);
-  return Number.isNaN(date.getTime()) ? dateStr : date.toLocaleString();
-}
-
-function tokenPreview(
-  tokenKind: 'access' | 'refresh',
-  account: AntigravityOfficialAccount,
-): string {
-  const preview = tokenKind === 'access'
-    ? account.accessTokenPreview
-    : account.refreshTokenPreview;
-  return preview?.trim() || EMPTY_VALUE;
+  const date = new Date(numeric);
+  return Number.isNaN(date.getTime()) ? numeric : date.toLocaleString();
 }
 
 function renderTokenPreview(previewValue: string, onCopy: () => void): React.ReactNode {
@@ -61,7 +52,7 @@ function renderTokenPreview(previewValue: string, onCopy: () => void): React.Rea
 
 export interface AgentOfficialAccountDetailsModalProps {
   open: boolean;
-  account: AntigravityOfficialAccount | null;
+  account: AgentOfficialAccount | null;
   onClose: () => void;
   /** 复制动作走后端命令；本组件永远不读取、打印或持有 token 明文。 */
   onCopyToken: (kind: 'access' | 'refresh') => void;
@@ -70,8 +61,8 @@ export interface AgentOfficialAccountDetailsModalProps {
 /**
  * 插件版 agent 页的官方账号明细。
  *
- * 字段与格式与原生 Antigravity 页的详情弹窗一致；账号行来自同一份
- * `AntigravityOfficialAccount`，因此这里只负责展示后端给出的脱敏预览。
+ * 字段与格式与原生账号页的详情弹窗一致；账号行来自通用
+ * `AgentOfficialAccount`，因此这里只负责展示后端给出的脱敏预览。
  */
 const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModalProps> = ({
   open,
@@ -107,16 +98,13 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
             {account.limit5hText || EMPTY_VALUE}
           </Descriptions.Item>
           <Descriptions.Item label={t('antigravity.provider.officialAccount5hResetAt')}>
-            {formatUnixTimestamp(account.limit5hResetAt)}
+            {formatTimestamp(account.limit5hResetAt)}
           </Descriptions.Item>
           <Descriptions.Item label={t('antigravity.provider.officialAccountWeeklyLimit')}>
             {account.limitWeeklyText || EMPTY_VALUE}
           </Descriptions.Item>
           <Descriptions.Item label={t('antigravity.provider.officialAccountWeeklyResetAt')}>
-            {formatUnixTimestamp(account.limitWeeklyResetAt)}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountLastLimitRefreshAt')}>
-            {formatDateTime(account.lastLimitsFetchedAt)}
+            {formatTimestamp(account.limitWeeklyResetAt)}
           </Descriptions.Item>
           {account.lastError && (
             <Descriptions.Item label={t('antigravity.provider.officialAccountLastError')}>
@@ -126,20 +114,27 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
             </Descriptions.Item>
           )}
           <Descriptions.Item label={t('antigravity.provider.officialAccountTokenExpiresAt')}>
-            {formatUnixTimestamp(account.tokenExpiresAt)}
+            {formatTimestamp(account.tokenExpiresAt)}
           </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountAccessToken')}>
-            {renderTokenPreview(
-              tokenPreview('access', account),
-              () => onCopyToken('access'),
-            )}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountRefreshToken')}>
-            {renderTokenPreview(
-              tokenPreview('refresh', account),
-              () => onCopyToken('refresh'),
-            )}
-          </Descriptions.Item>
+          {account.accessTokenPreview?.trim() ? (
+            // Only render a copy action when the driver actually published a
+            // preview: file-snapshot accounts carry no token metadata, and the
+            // backend copy command would reject the request.
+            <Descriptions.Item label={t('antigravity.provider.officialAccountAccessToken')}>
+              {renderTokenPreview(
+                account.accessTokenPreview.trim(),
+                () => onCopyToken('access'),
+              )}
+            </Descriptions.Item>
+          ) : null}
+          {account.refreshTokenPreview?.trim() ? (
+            <Descriptions.Item label={t('antigravity.provider.officialAccountRefreshToken')}>
+              {renderTokenPreview(
+                account.refreshTokenPreview.trim(),
+                () => onCopyToken('refresh'),
+              )}
+            </Descriptions.Item>
+          ) : null}
         </Descriptions>
       )}
     </Modal>

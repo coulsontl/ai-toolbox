@@ -8,6 +8,7 @@ pub mod claude_plugins;
 pub mod custom_store;
 pub mod detection;
 pub mod path_utils;
+pub mod plugin_registry;
 pub mod types;
 
 pub use builtin::*;

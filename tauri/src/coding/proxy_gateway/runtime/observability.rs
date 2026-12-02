@@ -263,6 +263,7 @@ pub(super) fn record_gateway_observability_with_transport(
                 app_type_override: agent_app_type_from_path(
                     &request.path,
                     context.paths.as_ref(),
+                    context.plugin_manager.as_ref(),
                 ),
                 transport,
                 request_kind,
@@ -567,9 +568,15 @@ fn maybe_write_request_detail(
 /// `/agent/<id>/...` requests are attributed to the agent package's declared
 /// `gateway.usageGroup` when present, otherwise to the opaque `agent:<id>`
 /// bucket. They never masquerade as the protocol family that served them.
+///
+/// Sibling packages may share one `takeoverScope` (Antigravity App + CLI), so
+/// the manifest lives under the scope rather than the agent id. Discovery is
+/// consulted first to map the id to its scope; the id-keyed manifest stays as
+/// the fallback for unloaded plugins and tests without a plugin manager.
 fn agent_app_type_from_path(
     request_target: &str,
     paths: Option<&crate::coding::proxy_gateway::paths::ProxyGatewayPaths>,
+    plugin_manager: Option<&crate::plugins::PluginManagerState>,
 ) -> Option<String> {
     let (path, _) = split_request_target(request_target);
     let rest = path.strip_prefix("/agent/")?;
@@ -577,13 +584,37 @@ fn agent_app_type_from_path(
     if agent_id.is_empty() {
         return None;
     }
-    if let Some((Some(usage_group), _)) = paths.and_then(|paths| {
-        crate::coding::proxy_gateway::cli_proxy::agent::manifest_runtime_metadata(paths, agent_id)
-    }) {
-        let usage_group = usage_group.trim();
-        if !usage_group.is_empty() {
-            return Some(usage_group.to_string());
+    let usage_group_for_scope = |scope: &str| {
+        paths
+            .and_then(|paths| {
+                crate::coding::proxy_gateway::cli_proxy::agent::manifest_runtime_metadata(
+                    paths, scope,
+                )
+            })
+            .and_then(|metadata| metadata.usage_group)
+            .map(|usage_group| usage_group.trim().to_string())
+            .filter(|usage_group| !usage_group.is_empty())
+    };
+    if let Some(manager) = plugin_manager {
+        if let Ok(discovery) = crate::plugins::agent_rt::discovery_for_manager(manager) {
+            if let Some(agent) = discovery.agents.iter().find(|agent| agent.id == agent_id) {
+                if let Some(usage_group) = agent
+                    .gateway
+                    .usage_group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|usage_group| !usage_group.is_empty())
+                {
+                    return Some(usage_group.to_string());
+                }
+                if let Some(usage_group) = usage_group_for_scope(agent.takeover_scope()) {
+                    return Some(usage_group);
+                }
+            }
         }
+    }
+    if let Some(usage_group) = usage_group_for_scope(agent_id) {
+        return Some(usage_group);
     }
     Some(format!("agent:{agent_id}"))
 }
@@ -1785,5 +1816,56 @@ mod tests {
             detail.response_body.as_deref(),
             Some(r#"{"data":[{"id":"gpt-test"}]}"#)
         );
+    }
+
+    #[test]
+    fn shared_takeover_scope_attributes_both_siblings_to_the_usage_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("app-data");
+        let paths = ProxyGatewayPaths::new(app_data.clone());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, app_data);
+
+        // The built-ins materialise on the first discovery; the shared-scope
+        // manifest is what observability reads for `usageGroup`.
+        let discovery = crate::plugins::agent_rt::discovery_for_manager(&manager).unwrap();
+        assert!(discovery.agents.iter().any(|agent| agent.id == "antigravity_app"));
+        assert!(discovery.agents.iter().any(|agent| agent.id == "antigravity_cli"));
+
+        let manifest = crate::coding::proxy_gateway::cli_proxy::agent::AgentProxyManifest {
+            schema_version: 1,
+            managed_by: "ai-toolbox-agent-cli".to_string(),
+            agent_id: "antigravity_cli".to_string(),
+            agent_name: "Antigravity CLI".to_string(),
+            enabled: true,
+            base_origin: "http://127.0.0.1:3425".to_string(),
+            model: "m".to_string(),
+            usage_group: Some("antigravity".to_string()),
+            supports_failover: false,
+            takeover_scope: Some("antigravity".to_string()),
+            provider_scope: Some("agent:antigravity".to_string()),
+            direct: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            files: Vec::new(),
+        };
+        let scope_dir = paths.agent_cli_dir("antigravity");
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        std::fs::write(
+            scope_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        for target in [
+            "/agent/antigravity_app/v1/chat/completions",
+            "/agent/antigravity_cli/v1/chat/completions",
+        ] {
+            assert_eq!(
+                agent_app_type_from_path(target, Some(&paths), Some(&manager)),
+                Some("antigravity".to_string()),
+                "{target} must use the shared usage group"
+            );
+        }
     }
 }

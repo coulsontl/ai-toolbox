@@ -1,4 +1,5 @@
-import type { SessionTool } from './types';
+import type { SessionTool, SessionToolRef } from './types';
+import { isStaticSessionTool } from './types';
 
 export const SESSION_DETAIL_ROUTE_SUFFIX = '/sessions/detail';
 export const SESSION_MANAGER_REFRESH_EVENT = 'session-manager-refresh';
@@ -9,7 +10,7 @@ export interface SessionDetailRouteParams {
 }
 
 export interface SessionManagerRefreshEventDetail {
-  tool: SessionTool;
+  tool: SessionToolRef;
 }
 
 const SESSION_TOOL_BASE_PATH: Record<SessionTool, string> = {
@@ -35,14 +36,17 @@ const SESSION_TOOL_BASE_PATH: Record<SessionTool, string> = {
   codebuddy: '/coding/codebuddy',
 };
 
-export const getSessionToolBasePath = (tool: SessionTool) => SESSION_TOOL_BASE_PATH[tool];
+/** Plugin agents live on the generic plugin route tree (`/coding/agent`). */
+export const getSessionToolBasePath = (tool: SessionToolRef) => (
+  isStaticSessionTool(tool) ? SESSION_TOOL_BASE_PATH[tool] : '/coding/agent'
+);
 
-export const getSessionDetailRoutePath = (tool: SessionTool) => (
+export const getSessionDetailRoutePath = (tool: SessionToolRef) => (
   `${getSessionToolBasePath(tool)}${SESSION_DETAIL_ROUTE_SUFFIX}`
 );
 
 export const buildSessionDetailPath = (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePath: string,
   subagentSourcePath?: string,
 ) => {
@@ -66,7 +70,7 @@ export const parseSessionDetailSearchParams = (
   return subagentSourcePath ? { sourcePath, subagentSourcePath } : { sourcePath };
 };
 
-export const dispatchSessionManagerRefresh = (tool: SessionTool) => {
+export const dispatchSessionManagerRefresh = (tool: SessionToolRef) => {
   window.dispatchEvent(new CustomEvent<SessionManagerRefreshEventDetail>(
     SESSION_MANAGER_REFRESH_EVENT,
     { detail: { tool } },

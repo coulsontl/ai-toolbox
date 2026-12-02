@@ -309,12 +309,23 @@ pub async fn is_tool_installed_with_db_async(
     is_tool_installed(tool)
 }
 
-/// Get all tools (built-in + custom) as RuntimeTool
+/// Get all tools (built-in + custom + plugin agents) as RuntimeTool.
+///
+/// Plugin agents declare `library.skills` / `library.mcp`; the converted
+/// snapshot lives in [`super::plugin_registry`]. A key already present in the
+/// static lists is skipped so a plugin cannot shadow a built-in or custom tool.
 pub fn get_all_runtime_tools(custom_tools: &[CustomTool]) -> Vec<RuntimeTool> {
     let mut tools: Vec<RuntimeTool> = BUILTIN_TOOLS.iter().map(RuntimeTool::from).collect();
 
     for custom in custom_tools {
         tools.push(RuntimeTool::from(custom));
+    }
+
+    for plugin_tool in super::plugin_registry::get_plugin_runtime_tools() {
+        if tools.iter().any(|tool| tool.key == plugin_tool.key) {
+            continue;
+        }
+        tools.push(plugin_tool);
     }
 
     tools

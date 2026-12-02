@@ -580,6 +580,23 @@ export const agent = {
   icon: "aider",
   description: "Aider through the AI Toolbox gateway", // 同样支持 { zh, en }
   version: "1.0.0",
+  // 契约 v2：共享作用域。两个 agent 声明同一组 scope 时共享 provider 行、
+  // 接管 manifest 目录、提示词预设与官方账号快照。
+  storage: {
+    kind: "file",              // file | rootDir
+    // rootDir / rootDirEnv 目前只作为元数据下发给前端与诊断使用；
+    // 宿主不会用它改写 files[] 里声明的绝对路径。
+    rootDir: "~/.aider",       // kind = rootDir 时的默认根目录
+    rootDirEnv: "AIDER_HOME",  // 非空时优先于 rootDir
+    providerScope: "agent:aider_family",   // 缺省 agent:<id>
+    takeoverScope: "aider_family",         // 缺省 <id>，用作 agent-cli/<scope>/
+    promptScope: "agent:aider_family",     // 缺省 agent:<id>
+    officialAccountScope: "aider_family",  // 缺省 <id>
+  },
+  // gateway_only（默认）| single_active | multi_catalog
+  // multi_catalog 目前是预留模式：尚无“整本目录写入”链路，命令层会
+  // 拒绝单 provider apply。当前可用的直接模式只有 single_active。
+  providers: { mode: "gateway_only" },
   capabilities: {
     docsUrl: "https://aider.chat/docs/",
     providerList: { batchTest: true, dragSort: true }
@@ -604,10 +621,31 @@ export const agent = {
   probes: [
     { id: "login", kind: "file", path: "~/.aider/auth.json" },
     { id: "env_override", kind: "env", names: ["AIDER_GATEWAY_URL"] }
-  ]
+  ],
+  // 可选：插件自带的只读会话解析。宿主只注入 host.sqliteQuery /
+  // host.listFiles / host.readFileText 三个受控原语。
+  sessions: {
+    readOnly: true,
+    roots: [
+      { id: "store", kind: "sqlite", path: "~/.aider/sessions.db" },
+      { id: "logs", kind: "dir", path: "~/.aider/logs", extensions: ["jsonl"] }
+    ]
+  },
+  library: {
+    instructions: "~/.aider/RULES.md",
+    instructionTargets: ["~/.aider/RULES.md", "~/.aider/AGENTS.md"], // 多目标提示词
+    extraRuleGlobs: ["~/.aider/rules/*.md"],                          // 只读扫描
+    skills: "~/.aider/skills",
+    mcp: "~/.aider/mcp.json",
+    mcpFormat: "json",
+    mcpField: "mcpServers",
+    detectDir: "~/.aider"
+  }
 };
 
-export function connect({ gateway, model, base }) {
+// 网关接管入口。`projectDirect()` 用于 single_active / multi_catalog，
+// 直接写供应商 endpoint；`connect` 作为旧宿主的兼容别名。
+export function projectGateway({ gateway, model, base }) {
   // 返回 { files: { <fileId>: { set: {...}, delete: [...] } } }
   // 也可以返回 Magpie 的扁平 dotted-key map，落到 primary 文件。
   return {
@@ -621,6 +659,16 @@ export function connect({ gateway, model, base }) {
     delete: ["models.list"]
   };
 }
+export const connect = projectGateway;
+
+export function projectDirect({ provider, model, models }) {
+  return {
+    set: {
+      "provider.baseUrl": provider.baseUrl,
+      "provider.model": model,
+    },
+  };
+}
 
 export function formatModels({ models }) {
   return { list: models.map((m) => ({ modelId: m.id, displayName: m.name })) };
@@ -629,11 +677,20 @@ export function formatModels({ models }) {
 export function diagnose({ probes }) {
   return [];
 }
+
+// 仅当声明了 sessions 时才会被调用。
+export function listSessions({ limit, query }) { return []; }
+export function loadSessionMessages({ sourcePath }) { return []; }
+export function searchSessions({ query }) { return []; }
 ```
 
 ### 8.2 运行契约
 
-- `agent` 定义与 `connect()` 在进程内 `rquickjs` 沙箱执行，**禁止**直接读写文件或发网络请求；只允许包内相对 import。
+- `agent` 定义与投影函数在进程内 `rquickjs` 沙箱执行，**禁止**直接读写文件或发网络请求；只允许包内相对 import。
+- 网关接管调用 `projectGateway()`（缺失时回退 `connect()`）；`single_active` 调用 `projectDirect()`。两者返回同样的 `files` 补丁结构。
+- **`single_active` 不接收明文 `apiKey`**：出于安全策略，`provider` 只含 `{ id, name, baseUrl, apiFormat, defaultModel }`，`projectDirect()` 永远拿不到上游密钥。该模式适用于无密钥直连或由 CLI 自己完成登录/鉴权的场景；需要宿主注入密钥时请使用 `gateway_only`。
+- `multi_catalog` 当前为预留模式（尚无整本目录写入链路），命令层会拒绝单 provider apply；插件不要依赖它已可用。
+- 声明了 `sessions` 时，宿主只会向 `listSessions` / `loadSessionMessages` / `searchSessions` 注入只读的 `host.*` 原语；`connect` / `diagnose` / `inspectAccount` 等入口永远拿不到 `host`。
 - 宿主传入：
 
   ```js
@@ -649,17 +706,21 @@ export function diagnose({ probes }) {
 
 - 返回 `files` 时每项支持 `set` / `merge` / `delete`；`set` 的 key 是 dotted path。未知 file id 会直接让接管失败。
 - 支持格式：`json`、`jsonc`（json5）、`toml`（`toml_edit` 保留注释）、`yaml`、`env`。
-- **可写文件**必须位于用户 home 内；`~`、`$HOME`、`%VAR%`、`$VAR` 会被展开，`..` 会被拒绝，`.ssh` / `.aws` / `.gnupg` / `.kube` / `.bashrc` / `.zshrc` / `.profile` / `.gitconfig` / Windows `Start Menu` / `Startup` 一律拒绝，指向 home 外的符号链接也会拒绝。
+- **可写文件**必须位于用户 home 内；`~`、`$HOME`、`%VAR%`、`$VAR` 会被展开，`..` 会被拒绝，指向 home 外的符号链接也会拒绝。信任边界按“声明即授权”处理：插件只能写 `files[]` 声明的路径，宿主在解析清单时和每次读写前都会重新校验。
+- 路径黑名单（2026-12 收紧）：单段名拒绝 `.ssh` / `.aws` / `.gnupg` / `.kube` / `.git-credentials` / `.netrc` / `.npmrc` / `.docker` / `.bashrc` / `.zshrc` / `.profile` / `.gitconfig` / `LaunchAgents` / `LaunchDaemons` / Windows `Start Menu` / `Startup`；相对路径前缀额外拒绝 `.config/gh`、`.config/autostart`、`.claude/.credentials.json`、`.claude/settings.json`、`.codex/config.toml`、`.codex/auth.json`、`.gemini/settings.json`、`.gemini/oauth_creds.json`。Antigravity 使用的 `~/.gemini/config/config.json`、`~/.gemini/antigravity-cli/settings.json`、`~/.gemini/GEMINI.md`、`~/.gemini/antigravity/**`、`~/.antigravity/settings.json` 仍然可写。
 - **只读 probes** 允许使用 home 外的绝对路径（例如管理员策略文件），同样拒绝 `..`；未知环境变量保持原样，便于跨平台路径在其它系统上自然判定为“不存在”。
 - `diagnose()` 的每条 notice 使用 `title` / `message`，值可为字符串或 `{ zh, en }`，宿主界面按当前语言选择；不要把 `code` 当作标题。
 
 ### 8.3 接管与恢复
 
-- 第一次接管把每个文件的原始值与被管理字段写入 `<app_data>/plugins/../agent-cli/<id>/manifest.json`，并把原文件备份到 `backups/`。
+- 第一次接管把每个文件的原始值与被管理字段写入 `<app_data>/proxy-gateway/agent-cli/<takeoverScope>/manifest.json`，并把原文件备份到 `backups/`。
 - 恢复只回滚被管理字段与被删除的 key，用户后来新增/修改的其它字段保留；接管时新建的文件会被删除；二次接管复用第一份备份，并保留首轮的“原本是否存在”状态与字段清单。
+- **共享 takeover scope 的 manifest 是唯一的**：`restore_agent` / `agent_status` 始终按 `manifest.files` 处理全部被接管记录，而不是当前 agent 声明的 `files`。因此桌面版接管了 `main` + `legacy` 后，从 CLI 页取消应用也会把两个文件一起还原；CLI 再次接管时也不会丢掉它没声明的兄弟记录。
+- **共享 scope 的兄弟会联合投影**：从任一活跃 agent 应用供应商或修改默认模型时，宿主会对同 `takeoverScope` 的所有启用兄弟分别执行其 `projectGateway()` / `projectDirect()`，按绝对路径合并补丁（调用方字段优先）后一次写入共享 manifest。因此从 Antigravity CLI 页应用或改模型，也会同步刷新桌面版的 `~/.antigravity/settings.json`。
+- **备份与恢复是崩溃安全的**：首次写入若中途失败，磁盘上已有的 `backups/<id>.bak` 会原样复用，重试不会把已打补丁的内容误当成原始备份；恢复分两阶段，先还原全部文件（任一失败立即中止并保留全部 `.bak` 与 manifest，可安全重试），全部成功后才先删 `manifest.json`、再删备份与目录，避免 Windows 目录被短暂锁定时永久阻塞网关停止。
 - 目标文件在接管后被外部删除时，恢复会从备份把原文件写回；接管时新建的文件视为已清理，不会把恢复卡死。
 - 配置文件被外部修改后状态显示为 `drifted`，不会静默覆盖；恢复时按字段级 patch 尽量保留用户改动。
-- 应用/取消应用通过插件页完成；删除已应用的 provider 或停用 agent 会先取消应用。插件 agent **没有直连 provider 的模式**：应用写网关地址，取消应用恢复 agent 的官方配置（例如 Antigravity 回到 Google 登录），因此界面文案是「取消应用」而不是原生 CLI 的「恢复直连」。
+- 应用/取消应用通过插件页完成；删除已应用的 provider 或停用 agent 会先取消应用。`gateway_only` 模式应用写网关地址，取消应用恢复 agent 的官方配置（例如 Antigravity 回到 Google 登录），因此界面文案是「取消应用」而不是原生 CLI 的「恢复直连」；`single_active` / `multi_catalog` 直接写供应商 endpoint，不写网关地址。
 
 ### 8.4 网关路由
 
@@ -678,43 +739,47 @@ export function diagnose({ probes }) {
 3. 在 CLI 里发一条消息，确认网关请求日志的 app type 是 `agent:<id>`（声明了 `usageGroup` 时是该分组）；
 4. 点击「取消应用」，确认原文件其余字段未变化，agent 回到官方配置。
 
-### 8.6 能力声明与暂不支持范围
+### 8.6 能力声明与契约 v2 范围
 
 `agent.capabilities` 全部**保守默认关闭**，旧插件不声明时页面行为不变：
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `docsUrl` | `null` | 页头官方文档链接 |
-| `sessionTool` | `null` | 会话管理要读取的 provider id；必须命中共享会话管理器已有、且实际解析该产品会话存储的工具，声明后页面出现「会话管理」区块。工具同名不等于数据同源：共享 `antigravity` 工具只读 CLI 的 `~/.gemini/antigravity-cli`，不是 App 的 `~/.gemini/antigravity`。App 专用工具是只读的 `antigravity_app`（读 `~/.gemini/antigravity/conversation_summaries.db`） |
-| `previewConfig` / `customizeConfig` / `commonConfig` | `false` | 配置预览（已接入，只读）/ 自定义目录 / 通用配置 |
-| `prompt` | `false` | 全局提示词预设（已接入，见下）；必须同时声明 `library.instructions` |
-| `officialAccounts.mode` | `"none"` | `none` / `detect` / `managed`，首版只支持 `detect`（已接入状态检测） |
-| `officialAccounts.credentials` | `[]` | 官方账号凭据路径；只做 `exists()` 检测，绝不读取文件内容 |
+| `sessionTool` | `null` | 回退的会话管理 provider id；必须命中共享会话管理器已有、且实际解析该产品会话存储的工具。工具同名不等于数据同源：共享 `antigravity` 工具只读 CLI 的 `~/.gemini/antigravity-cli`。声明了顶层 `sessions` 时以前者为准（内置 Antigravity App 即走 `sessions` 的只读 `conversation_summaries.db` 解析） |
+| `previewConfig` / `customizeConfig` / `commonConfig` | `false` | 配置预览（已接入，只读）/ 自定义目录（未接入）/ 通用配置（已接入） |
+| `prompt` | `false` | 全局提示词预设（已接入，见下）；必须声明 `library.instructions` 或 `library.instructionTargets` |
+| `officialAccounts.mode` | `"none"` | `none` / `detect` / `managed`；`managed` 已接入（声明式文件快照或 `tool: "antigravity"` 原生桥接）。命令层强制校验：`none` 拒绝所有托管操作，`detect` 只读、拒绝保存/应用/删除/登录/刷新等写操作 |
+| `officialAccounts.tool` | `null` | `managed` 模式下复用的原生实现，目前支持 `antigravity` |
+| `officialAccounts.storage` | `null` | `{ kind: "file", file }` 时按字节搬运凭据文件；`keyring` 只解析、未接入驱动 |
+| `officialAccounts.credentials` | `[]` | `detect` 模式的凭据路径；只做 `exists()` 检测，绝不读取文件内容 |
 | `officialAccounts.conflictWithGateway` | `true` | 官方账号与网关模式互斥 |
 | `providerList.batchTest` | `false` | 供应商一键测试 |
 | `providerList.dragSort` | `false` | 自定义排序下拖拽供应商 |
 | `providerList.detailPanel` | `false` | 供应商详情面板（未接入） |
 | `providerList.connectivityStatus` | `false` | 卡片连通性状态（未接入） |
-| `models.management` | `"provider"` | `provider` / `full`，未知值回退 `provider`。`provider`：供应商弹窗内编辑模型 ID 列表与默认模型；`full`：弹窗只编辑连接字段，模型卡片区支持新增/编辑/复制/删除/设为主模型/拖拽排序/批量删除（已接入，内置 Antigravity 已声明 `full`） |
+| `models.management` | `"provider"` | `provider` / `full`，未知值回退 `provider`。`provider`：供应商弹窗内编辑模型 ID 列表与默认模型；`full`：弹窗只编辑连接字段，模型卡片区支持新增/编辑/复制/删除/设为主模型/拖拽排序/批量删除（内置 Antigravity 已声明 `full`） |
 
 `name` / `description` 可写字符串或 `{ zh, en }`；对象形态会同时下发 `nameI18n` / `descriptionI18n`，宿主兜底名取 `en`（为空回退 `zh`）。未知枚举值归一化为默认值，字段类型非法时整份 `capabilities` 回退默认，插件仍可加载。
 
-`previewConfig` 接入后，页头出现「预览配置」：有已应用 provider 时使用与「应用」相同的 `connect()` 输入，在内存中套用补丁；没有已应用 provider 时原样展示当前文件内容。预览**零写入**（不建目录、不备份、不写 manifest），网关未运行也可使用。该弹窗按文件分 Tab，是页面查看配置文件的唯一入口——页面本身不再有独立的「配置文件」区块；左侧栏固定有「供应商」「全局提示词」两个区块，声明 `sessionTool` 后再增加「会话管理」。
+契约 v2 的其余字段全部 `#[serde(default)]`，旧包零迁移：
 
-`officialAccounts.mode = "detect"` 时，官方账号以**只读卡片**的形式出现在供应商列表中（与供应商卡同列、排在所有供应商之前，参考原生 agy CLI 的官方账号呈现；搜索时随供应商列表一起隐藏）：只对 `officialAccounts.credentials` 声明的路径做 `exists()` 检查，不读取凭据内容，也不提供登录/切换/删除，只有刷新按钮。因为拿不到邮箱/套餐/配额，卡片不展示凭据文件路径，而是用一行聚合账号（「Google 账号」+ 已登录/默认标记 + 「登录由客户端管理」说明）表达检测结果；未检测到时显示空态。官方登录与网关冲突时提示写在卡片内，页面顶部不再重复显示告警。
+- **`storage`**：`kind`（`file` / `rootDir`）、`rootDir`、`rootDirEnv`，以及四个共享 scope。`providerScope` / `promptScope` 归一化为 `agent:<id>` 形式；`takeoverScope` / `officialAccountScope` 必须是文件系统安全的纯 id。命令层只通过 `provider_scope()` / `takeover_scope()` / `prompt_scope()` / `official_account_scope()` 取 scope。
+- **`providers.mode`**：`gateway_only`（默认，网关接管）、`single_active`（直接写单个 provider 上游）、`multi_catalog`（所有 provider 写入同一目录，没有单 provider applied 概念）。
+- **`library` 扩展**：`mcpField`、`skillsForceCopy`、`detectDir`、`instructionTargets`（多目标提示词白名单）、`extraRuleGlobs`（只读扫描的本地规则文件）。`library.skills` / `library.mcp` 会进入统一的 Skills / MCP 运行时工具注册表，并出现在系统托盘的动态 agent 区块。
+- **`sessions`**：`readOnly`（默认 `true`）+ `roots[]`（`{ id, kind: "sqlite" | "dir", path, displayPath, extensions }`）。宿主只向 `listSessions` / `loadSessionMessages` / `searchSessions` 注入受控的只读 `host.sqliteQuery` / `host.listFiles` / `host.readFileText`；SQL 只接受单条 `SELECT`，BLOB 单元格按 UTF-8 解码，目录访问拒绝 `..` 与 symlink 逃逸。未声明时页面回退 `capabilities.sessionTool`。
 
-`prompt` 接入后，供应商列表下方出现共享的「全局提示词」区块，语义与原生 CLI 一致：可保存多套预设、应用其中一套、禁用（清空目标文件）和拖拽排序。**目标文件只有一个，由 `library.instructions` 声明**（例如内置 Antigravity 的 `~/.gemini/config/GEMINI.md`，原生 CLI 与本 App 共用同一份全局规则文件）；`capabilities.prompt` 与 `library.instructions` 缺任意一个，页面不渲染该区块、命令直接报错。预设保存在 `cli_config` 的 `agent:<id>` 动态 scope（`kind = "prompt"`），与原生 CLI 同表不同 scope；写入路径复用 agent 的可写路径校验（必须在用户 home 内、拒绝 `.ssh` 等敏感路径与 symlink 逃逸）。
+`previewConfig` 接入后，页头出现「预览配置」：有已应用 provider 时使用与「应用」相同的投影输入，在内存中套用补丁；没有已应用 provider 时原样展示当前文件内容。预览**零写入**（不建目录、不备份、不写 manifest），网关未运行也可使用。该弹窗按文件分 Tab，是页面查看配置文件的唯一入口——页面本身不再有独立的「配置文件」区块。
 
-`sessionTool` 接入后，供应商 / 提示词下方出现共享的 `SessionManagerPanel`。它不新增插件专属 IPC，也不读取插件凭据：`sessionTool` 必须是共享会话管理器已支持、并且实际解析该产品会话存储的工具 id。普通工具沿用原生语义（本地/WSL 来源、时间筛选、列表、导出、导入、删除、详情）；插件页的会话详情统一打开 `/coding/agent-session/:agentId`，不注册静态的 per-tool 详情路由。
+`officialAccounts.mode = "managed"` 时，官方账号卡片是供应商列表成员：可登录、保存当前登录、切换（应用）、刷新、复制 token 与删除；`managed` 的两种驱动分别是声明式凭据文件快照（`storage.kind = "file"`，字节级搬运）和 `tool: "antigravity"` 原生桥接。明文 token 只通过后端剪贴板命令离开进程。`detect` 模式仍是只读卡片，只做 `exists()` 检测。
 
-共享 `antigravity` 工具只读取 Antigravity CLI（`agy`）的 `~/.gemini/antigravity-cli`（`conversations/*.db` 与 `brain/...`），而 Antigravity **App** 的会话在 `~/.gemini/antigravity`（`.pb` + `conversation_summaries.db`），两者数据完全不同。因此内置 Antigravity App 声明的是 App 专用的只读工具 **`antigravity_app`**：它直接读取 `conversation_summaries.db`，并通过 FTS 影子表 `conversations_fts_content` 重建消息（排除 `source = 'CORTEX_TRAJECTORY_SOURCE_CLI'` 的 CLI 行）。该工具只允许浏览：列表与详情可用，导入、导出、删除、重命名在前后端都不可用（面板隐藏选择/批量、导入、导出、删除与重命名入口，后端写操作直接报错）。未知 id 时页面隐藏该区块，避免挂载后每个列表请求都失败。
+`prompt` 接入后，供应商列表下方出现共享的「全局提示词」区块：可保存多套预设、应用其中一套、禁用（清空目标文件）和拖拽排序。可写目标来自 `library.instructionTargets`（多于一个时记录带 `target_file`，页面提供目标选择），未声明时回退单一路径 `library.instructions`；切换目标时会清空旧 target 中已应用的内容。预设保存在 `cli_config` 的动态 prompt scope（`kind = "prompt"`），与原生 CLI 同表不同 scope。
 
-`models.management = "full"` 接入后，模型列表从供应商弹窗移到卡片：「添加/编辑」使用共享 `ModelFormModal`（含「选择预设模型」入口，按供应商 `apiFormat` 选择预设目录），行上提供编辑、复制、删除、设为主模型与拖拽排序，工具栏提供批量删除。复制走「新增」流程并预填副本（id 为 `<原 id>-copy`、名称追加 ` copy`），由用户改成新 id，避免生成重复 id。供应商弹窗保留连接字段，保存时原样保留已存的 `models` / `defaultModel`。删除或改名正在使用的默认模型时，默认模型跟随调整。**保存已应用 provider（供应商弹窗与模型区所有写操作）时，前端按通用 SOP 执行取消应用 → 写 DB → 重新应用（`saveProviderWithTakeoverReengage`，对齐 Codex 的 `saveProviderWithGatewayReengage`）；未应用 provider 只写 DB。** 内置 Antigravity 已声明 `models: { management: "full" }`。
+`models.management = "full"` 接入后，模型列表从供应商弹窗移到卡片：「添加/编辑」使用共享 `ModelFormModal`（含「选择预设模型」入口），行上提供编辑、复制、删除、设为主模型与拖拽排序，工具栏提供批量删除。供应商弹窗保留连接字段，保存时原样保留已存的 `models` / `defaultModel`。保存已应用 provider 时由后端原子决定是否重新接管：只有有效默认模型变化才执行「取消应用 → 写 DB → 重新应用」。
 
 当前版本**暂不支持**：
 
-- 系统托盘
-- WSL / SSH 同步
-- 备份 / 恢复
-- 官方账号 `managed` 模式（首版只 `detect`）
+- WSL / SSH 文件同步（`sync` 目前只是声明式元数据）
+- 超出接管 manifest `backups/` 的备份 / 恢复
+- `customizeConfig` / `providerList.detailPanel` / `providerList.connectivityStatus`（已解析类型，页面尚未接线）
 - Gateway 多渠道路由 / failover（`supportsFailover = false`）

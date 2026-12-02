@@ -1708,6 +1708,7 @@ mod tests {
             forwarded_path: path.to_string(),
             query: None,
             agent_id: None,
+            source_protocol_override: None,
         }
     }
 

@@ -5,7 +5,7 @@ import { useLocation } from 'react-router-dom';
 
 import SessionDetailPage from '@/features/coding/shared/sessionManager/detail/SessionDetailPage';
 import { isSessionTool } from '@/features/coding/shared/sessionManager';
-import type { SessionTool } from '@/features/coding/shared/sessionManager';
+import type { SessionToolRef } from '@/features/coding/shared/sessionManager';
 import { listPluginAgents } from '@/services/pluginAgentsApi';
 
 import { agentIdFromPluginSessionPath, buildPluginSessionDetailPath } from '../utils/agentRoute';
@@ -24,7 +24,7 @@ const PluginSessionDetailPage: React.FC = () => {
     () => agentIdFromPluginSessionPath(location.pathname),
     [location.pathname],
   );
-  const [sessionTool, setSessionTool] = React.useState<SessionTool | null>(null);
+  const [sessionTool, setSessionTool] = React.useState<SessionToolRef | null>(null);
   const [loading, setLoading] = React.useState(true);
 
   React.useEffect(() => {
@@ -44,7 +44,12 @@ const PluginSessionDetailPage: React.FC = () => {
           return;
         }
         const agent = pluginList.agents.find((entry) => entry.id === agentId);
-        const declaredTool = agent?.capabilities?.sessionTool;
+        // Declared roots win: the same `agent:<id>` identity the list panel
+        // uses. The backend rejects every write for `agent:*` sessions, so the
+        // detail is always read-only regardless of what the manifest declares.
+        const declaredTool = agent?.sessions?.hasRoots
+          ? (`agent:${agent.id}` as const)
+          : agent?.capabilities?.sessionTool;
         if (isSessionTool(declaredTool)) {
           setSessionTool(declaredTool);
         }
@@ -79,6 +84,7 @@ const PluginSessionDetailPage: React.FC = () => {
   return (
     <SessionDetailPage
       tool={sessionTool}
+      readOnly
       basePath={`/coding/agent/${encodeURIComponent(agentId)}`}
       buildDetailPath={(sourcePath, subagentSourcePath) => (
         buildPluginSessionDetailPath(agentId, sourcePath, subagentSourcePath)

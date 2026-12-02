@@ -410,9 +410,14 @@ async fn dispatch_nested(
             )
             .await?;
             let record =
-                plugin_commands::plugins_set_enabled(manager_state(context), id.to_string(), true)
-                    .await
-                    .map_err(ApiError::from)?;
+                plugin_commands::plugins_set_enabled(
+                    context.app.clone(),
+                    manager_state(context),
+                    id.to_string(),
+                    true,
+                )
+                .await
+                .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(record)?))
         }
         (&Method::POST, id, "disable", "") => {
@@ -426,9 +431,14 @@ async fn dispatch_nested(
             )
             .await?;
             let record =
-                plugin_commands::plugins_set_enabled(manager_state(context), id.to_string(), false)
-                    .await
-                    .map_err(ApiError::from)?;
+                plugin_commands::plugins_set_enabled(
+                    context.app.clone(),
+                    manager_state(context),
+                    id.to_string(),
+                    false,
+                )
+                .await
+                .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(record)?))
         }
         (&Method::GET, id, "options", "") => {
@@ -481,6 +491,7 @@ async fn dispatch_nested(
             .await?;
             let purge_data = purge_data_requested(query, &body);
             plugin_commands::plugins_uninstall(
+                context.app.clone(),
                 manager_state(context),
                 id.to_string(),
                 Some(purge_data),

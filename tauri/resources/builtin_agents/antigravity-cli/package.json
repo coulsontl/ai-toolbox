@@ -1,0 +1,12 @@
+{
+  "name": "@ai-toolbox/agent-antigravity-cli",
+  "version": "1.0.0",
+  "description": "Official AI Toolbox wiring for Google Antigravity CLI (agy).",
+  "type": "module",
+  "private": true,
+  "magpie": {
+    "name": "Antigravity CLI",
+    "icon": "antigravity",
+    "agent": "./agent.js"
+  }
+}

@@ -31,6 +31,7 @@
 - **卡片布局下三端一个处置：区块进那张格子的详情侧栏（常开、无 caret），格子只陈述「当前登录: <账号>」。** 区块是一行一个账号、每行各有动作的**管理器**，一个格子放不下；格子第二行因此说它讲的这件事（`common.officialAccount.currentLogin`，值取该账号在自己那行的 label）——Codex 的官方格子、Kimi 的官方格子、ZCode 的官方账号格子因此逐字同形（2026-10-14 用户指定：「kimi和codex的官方账号卡片上也显示当前登录账号，不要显示主模型了」）。**那一行在任何状态下都必须说话**（同日用户报「为什么 codex 和 kimi 的卡片下面没有显示当前的账号啊」后定稿）：取值顺序＝**应用的账号（`isApplied`）→ 否则磁盘上那份登录（`isVirtual`）→ 否则 `common.officialAccount.currentLoginNone`（未登录）**，绝不留空——它的位置无论说不说都被共享卡片占着，空着读起来是坏卡片。**列表布局那侧一字未改**：卡片的 footer（Codex / Kimi）与自持卡片（ZCode）照旧，标题行、说明行、折叠都在。
 - **`loginAction` 是插槽，不是布尔开关。** Codex/Kimi 是一个按钮，ZCode 是「选 OAuth provider」的下拉菜单。做成 `showLogin` + `loginProviders` 之类的 prop，等于把下拉的形态知识塞进共享组件——它就不该知道一个 CLI 有几个官方 provider。
 - **行级动作按语义固定五个**（`onApply` / `onSaveLocal` / `onRefresh` / `onViewDetails` / `onDelete`），**谁传哪个就渲染哪个**。CLI 没有的动作不传即可，组件不做「这个 CLI 有没有这个能力」的判断。
+  - 通用插件账号还会在行上给出 `canRefresh` / `canSave`：`undefined` 保持旧行为（宿主传了 handler 就渲染），显式 `false` 时隐藏对应行内动作。这是驱动能力（例如文件快照没有 OAuth 登录）落在同一份行视图上的最小扩展，不改变既有原生 CLI。
 - **虚拟行（`isVirtual`）只给一个动作：保存。** 它镜像的是磁盘上已经生效的那份登录——切到它自己是无意义的，删掉它也不会让 CLI 登出。保存之后它变成普通行，切换/删除随之出现。
 - **已应用的行不画切换按钮**（画「默认」徽章）。曾把「切换」画成 disabled：一个灰掉的「切换」挨着「默认」，说的是同一件事两遍。
 - **`pending` 带的是 `{accountId, action}`，不是一个 id。** 同一时刻可能有两行在不同动作上（Codex 刷新一个、保存另一个），只给 id 会让转圈落在错误的按钮上。

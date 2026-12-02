@@ -7,8 +7,11 @@
 //! host process, one compiled middleware set and one page server.
 
 pub mod agent_commands;
+pub mod agent_official_accounts;
 pub mod agent_prompt;
 pub mod agent_rt;
+pub mod agent_sessions;
+pub mod agent_tray;
 pub mod background_tasks;
 pub mod bun_host;
 pub mod bun_runtime;
@@ -53,6 +56,8 @@ pub struct PluginManager {
     gateway: PluginGatewayState,
     /// Sticky-session and load-balancer state for the built-in model router.
     model_router: ModelRouterRuntime,
+    /// Cached `magpie.agent` discovery, invalidated on plugin reloads.
+    agents: agent_rt::AgentRegistry,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -88,6 +93,7 @@ impl PluginManager {
             middleware,
             gateway: PluginGatewayState::new(),
             model_router: ModelRouterRuntime::new(),
+            agents: agent_rt::AgentRegistry::default(),
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
         })
@@ -121,6 +127,11 @@ impl PluginManager {
     /// Sticky-session and load-balancer state shared by gateway requests.
     pub fn model_router(&self) -> &ModelRouterRuntime {
         &self.model_router
+    }
+
+    /// Cached discovery of built-in and plugin-declared agent CLIs.
+    pub fn agents(&self) -> &agent_rt::AgentRegistry {
+        &self.agents
     }
 
     /// The lazily started loopback server for plugin pages.
@@ -279,6 +290,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_commands::plugins_agents_set_official_account_index,
         agent_commands::plugins_cli_providers_list,
         agent_commands::plugins_cli_provider_create,
+        agent_commands::plugins_cli_provider_save,
         agent_commands::plugins_cli_provider_update,
         agent_commands::plugins_cli_provider_delete,
         agent_commands::plugins_cli_provider_set_disabled,
@@ -286,6 +298,14 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_commands::plugins_cli_provider_apply,
         agent_commands::plugins_cli_preview_config,
         agent_commands::plugins_cli_official_accounts_status,
+        // Managed official accounts: generic file snapshots or the native bridge
+        agent_official_accounts::plugins_cli_official_accounts_list,
+        agent_official_accounts::plugins_cli_official_accounts_save_local,
+        agent_official_accounts::plugins_cli_official_accounts_apply,
+        agent_official_accounts::plugins_cli_official_accounts_delete,
+        agent_official_accounts::plugins_cli_official_accounts_refresh,
+        agent_official_accounts::plugins_cli_official_accounts_login,
+        agent_official_accounts::plugins_cli_official_accounts_copy_token,
         agent_commands::plugins_cli_common_config_get,
         agent_commands::plugins_cli_common_config_save,
         agent_commands::plugins_cli_restore_direct,
@@ -302,6 +322,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_prompt::plugins_cli_prompt_config_disable,
         agent_prompt::plugins_cli_prompt_configs_reorder,
         agent_prompt::plugins_cli_prompt_local_save,
+        agent_prompt::plugins_cli_prompt_local_files,
     ];
     handler(invoke)
 }

@@ -33,7 +33,7 @@ import type {
   SessionExportFormat,
   SessionMeta,
   SessionSubagentMeta,
-  SessionTool,
+  SessionToolRef,
 } from '../types';
 import { isReadOnlySessionTool } from '../types';
 import {
@@ -51,11 +51,13 @@ import SessionDetailWorkbench from './SessionDetailWorkbench';
 import styles from './SessionDetailPage.module.less';
 
 interface SessionDetailPageProps {
-  tool: SessionTool;
+  tool: SessionToolRef;
   /** Overrides the tool's static page prefix, e.g. when hosted on a plugin page. */
   basePath?: string;
   /** Overrides how a session's detail URL is built. */
   buildDetailPath?: (sourcePath: string, subagentSourcePath?: string) => string;
+  /** Overrides the static read-only rule (plugin agents pass the manifest gate). */
+  readOnly?: boolean;
 }
 
 interface SessionDetailLocationState {
@@ -63,12 +65,12 @@ interface SessionDetailLocationState {
   fromScrollTop?: number;
 }
 
-const canRenameSession = (tool: SessionTool) => (
+const canRenameSession = (tool: SessionToolRef) => (
   tool === 'opencode' || tool === 'codex' || tool === 'pi'
 );
 
 const buildSessionExportFileName = (
-  tool: SessionTool,
+  tool: SessionToolRef,
   session: SessionMeta,
   exportFormat: SessionExportFormat,
 ) => `${tool}-session-${session.sessionId}.${exportFormat === 'grok_markdown' ? 'md' : 'json'}`;
@@ -77,6 +79,7 @@ const SessionDetailPage: React.FC<SessionDetailPageProps> = ({
   tool,
   basePath: basePathOverride,
   buildDetailPath: buildDetailPathOverride,
+  readOnly: readOnlyOverride,
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -113,7 +116,7 @@ const SessionDetailPage: React.FC<SessionDetailPageProps> = ({
   );
   const isSubagentDetail = Boolean(routeParams?.subagentSourcePath);
   const basePath = basePathOverride ?? getSessionToolBasePath(tool);
-  const readOnly = isReadOnlySessionTool(tool);
+  const readOnly = readOnlyOverride ?? isReadOnlySessionTool(tool);
   const sourcePath = routeParams?.sourcePath;
   const buildDetailPath = React.useCallback(
     (sessionSourcePath: string, subagentSourcePath?: string) => (

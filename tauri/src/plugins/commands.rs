@@ -105,6 +105,10 @@ fn installed_by_package(
 }
 
 pub(crate) async fn reload_runtimes(manager: &PluginManagerState) {
+    manager.agents().invalidate();
+    // Keep the Skills/MCP runtime tool snapshot in step with install, uninstall
+    // and enable toggles.
+    crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(manager);
     manager.gateway().clear_provider_cache();
     manager.middleware().reload().await;
     if let Err(error) = manager.page_server().sync_enabled_plugins(manager.db()) {
@@ -273,14 +277,56 @@ pub async fn plugins_install(
     Ok(record)
 }
 
+/// Agent ids contributed by one installed plugin package.
+fn agent_ids_for_plugin(
+    manager: &PluginManagerState,
+    plugin_id: &str,
+) -> Result<Vec<String>, String> {
+    let discovery = super::agent_rt::discovery_for_manager(manager)?;
+    Ok(discovery
+        .agents
+        .into_iter()
+        .filter(|agent| agent.source.plugin_id() == Some(plugin_id))
+        .map(|agent| agent.id)
+        .collect())
+}
+
+/// Whether the installed record advertises an agent contribution. This stays
+/// true even when the package fails to load, so the tray still refreshes.
+fn plugin_contributes_agents(
+    manager: &PluginManagerState,
+    plugin_id: &str,
+) -> Result<bool, String> {
+    Ok(store::get_installed_plugin(manager.db(), plugin_id)?
+        .map(|record| record.contributions.has_agent)
+        .unwrap_or(false))
+}
+
+/// Restore takeovers and clear applied providers before removing/disabling a
+/// plugin that contributes agents. Fails closed: a restore error aborts the
+/// uninstall/disable instead of leaving an orphaned gateway configuration.
+fn release_plugin_agents(
+    manager: &PluginManagerState,
+    plugin_id: &str,
+) -> Result<Vec<String>, String> {
+    let agent_ids = agent_ids_for_plugin(manager, plugin_id)?;
+    if !agent_ids.is_empty() {
+        super::agent_commands::release_agents_before_disable(manager, &agent_ids)?;
+    }
+    Ok(agent_ids)
+}
+
 #[tauri::command]
 pub async fn plugins_uninstall(
+    app: AppHandle,
     manager: State<'_, PluginManagerState>,
     id: String,
     purge_data: Option<bool>,
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
+    let contributes_agents = plugin_contributes_agents(&manager, &id)?;
+    let released_agents = release_plugin_agents(&manager, &id)?;
     installer::uninstall_plugin(manager.db(), manager.paths(), manager.bun(), &id).await?;
     let purge_result = if purge_data.unwrap_or(false) {
         // The record is gone already; a stale data folder is harmless, a
@@ -291,19 +337,34 @@ pub async fn plugins_uninstall(
         Ok(())
     };
     reload_runtimes(&manager).await;
+    if contributes_agents || !released_agents.is_empty() {
+        // The tray renders agent providers/prompts from live discovery; the
+        // plugin manager event path only emits `plugins-changed`.
+        let _ = app.emit("config-changed", "plugins");
+    }
     purge_result
 }
 
 #[tauri::command]
 pub async fn plugins_set_enabled(
+    app: AppHandle,
     manager: State<'_, PluginManagerState>,
     id: String,
     enabled: bool,
 ) -> Result<InstalledPluginRecord, String> {
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
+    let contributes_agents = plugin_contributes_agents(&manager, &id)?;
+    let released_agents = if enabled {
+        Vec::new()
+    } else {
+        release_plugin_agents(&manager, &id)?
+    };
     let record = store::set_plugin_enabled(manager.db(), &id, enabled)?;
     reload_runtimes(&manager).await;
+    if contributes_agents || !released_agents.is_empty() {
+        let _ = app.emit("config-changed", "plugins");
+    }
     Ok(record)
 }
 

@@ -847,6 +847,44 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = refresh_tray_menus(&app_handle).await;
                     });
                 }
+            } else if let Some(remaining) = event_id.strip_prefix("agent_cli_provider_") {
+                // Parse: agent_cli_provider_{agent_id}::{provider_id}. Agent ids
+                // never contain `:`, so the separator is unambiguous.
+                if let Some((agent_id, provider_id)) = remaining.split_once("::") {
+                    let agent_id = agent_id.to_string();
+                    let provider_id = provider_id.to_string();
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) =
+                            crate::plugins::agent_tray::apply_agent_tray_provider(
+                                &app_handle,
+                                &agent_id,
+                                &provider_id,
+                            )
+                        {
+                            eprintln!("Failed to apply agent provider: {error}");
+                        }
+                        let _ = refresh_tray_menus(&app_handle).await;
+                    });
+                }
+            } else if let Some(remaining) = event_id.strip_prefix("agent_cli_prompt_") {
+                if let Some((agent_id, prompt_id)) = remaining.split_once("::") {
+                    let agent_id = agent_id.to_string();
+                    let prompt_id = prompt_id.to_string();
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) =
+                            crate::plugins::agent_tray::apply_agent_tray_prompt(
+                                &app_handle,
+                                &agent_id,
+                                &prompt_id,
+                            )
+                        {
+                            eprintln!("Failed to apply agent prompt config: {error}");
+                        }
+                        let _ = refresh_tray_menus(&app_handle).await;
+                    });
+                }
             }
         })
         // macOS: 左键点击也显示菜单（与右键行为一致）
@@ -1473,6 +1511,95 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
         }
     };
     mcp_data.title = texts.mcp_header.to_string();
+
+    // Plugin CLI agent sections: header + provider submenu + prompt submenu.
+    // Their items live in the same scope as every other menu handle.
+    let mut agent_menu_sections: Vec<(
+        MenuItem<R>,
+        Option<Submenu<R>>,
+        Option<Submenu<R>>,
+    )> = Vec::new();
+    for section in crate::plugins::agent_tray::collect_agent_tray_sections(app) {
+        let header = MenuItem::with_id(
+            app,
+            format!("agent_cli_header_{}", section.agent_id),
+            &section.display_name,
+            false,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        let provider_submenu = if section.providers.is_empty() {
+            None
+        } else {
+            let current = section
+                .providers
+                .iter()
+                .find(|item| item.is_selected)
+                .map(|item| item.display_name.clone())
+                .unwrap_or_default();
+            let title = if current.is_empty() {
+                texts.provider.to_string()
+            } else {
+                format!("{} ({})", texts.provider, current)
+            };
+            let submenu = Submenu::with_id(
+                app,
+                format!("agent_cli_provider_submenu_{}", section.agent_id),
+                &title,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            for item in &section.providers {
+                let menu_item = CheckMenuItem::with_id(
+                    app,
+                    format!("agent_cli_provider_{}::{}", section.agent_id, item.id),
+                    &item.display_name,
+                    !item.is_disabled,
+                    item.is_selected,
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())?;
+                submenu.append(&menu_item).map_err(|e| e.to_string())?;
+            }
+            Some(submenu)
+        };
+        let prompt_submenu = if section.prompts.is_empty() {
+            None
+        } else {
+            let current = section
+                .prompts
+                .iter()
+                .find(|item| item.is_selected)
+                .map(|item| item.display_name.clone())
+                .unwrap_or_default();
+            let title = if current.is_empty() {
+                texts.global_prompt.to_string()
+            } else {
+                format!("{} ({})", texts.global_prompt, current)
+            };
+            let submenu = Submenu::with_id(
+                app,
+                format!("agent_cli_prompt_submenu_{}", section.agent_id),
+                &title,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            for item in &section.prompts {
+                let menu_item = CheckMenuItem::with_id(
+                    app,
+                    format!("agent_cli_prompt_{}::{}", section.agent_id, item.id),
+                    &item.display_name,
+                    true,
+                    item.is_selected,
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())?;
+                submenu.append(&menu_item).map_err(|e| e.to_string())?;
+            }
+            Some(submenu)
+        };
+        agent_menu_sections.push((header, provider_submenu, prompt_submenu));
+    }
 
     // Build flat menu - all menu items created in same scope to ensure valid lifetime
     let quit_item = MenuItem::with_id(app, TRAY_QUIT_MENU_ID, texts.quit, true, None::<&str>)
@@ -2438,6 +2565,17 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
             menu.append(header).map_err(|e| e.to_string())?;
         }
         if let Some(ref submenu) = openclaw_submenu {
+            menu.append(submenu).map_err(|e| e.to_string())?;
+        }
+        append_separator(&menu)?;
+    }
+    // Add plugin CLI agent sections (provider → prompt, per SOP).
+    for (header, provider_submenu, prompt_submenu) in &agent_menu_sections {
+        menu.append(header).map_err(|e| e.to_string())?;
+        if let Some(submenu) = provider_submenu {
+            menu.append(submenu).map_err(|e| e.to_string())?;
+        }
+        if let Some(submenu) = prompt_submenu {
             menu.append(submenu).map_err(|e| e.to_string())?;
         }
         append_separator(&menu)?;

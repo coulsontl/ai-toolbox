@@ -237,6 +237,15 @@ fn parse_anthropic_models_response(response_text: &str) -> Result<Vec<FetchedMod
 #[serde(rename_all = "kebab-case")]
 pub enum ConnectivityApiFormat {
     OpenaiCodexResponses,
+    /// Plain OpenAI Responses (`POST /responses`) without Codex-specific URL,
+    /// auth or forced streaming.
+    OpenaiResponses,
+    /// OpenAI Chat Completions (`POST /chat/completions`).
+    OpenaiChat,
+    /// Anthropic Messages (`POST /messages`).
+    AnthropicMessages,
+    /// Gemini Native (`POST /models/<model>:generateContent`).
+    GeminiNative,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,10 +290,13 @@ impl ConnectivityTestRequest {
     }
 
     fn effective_npm(&self) -> &str {
-        if self.is_codex() {
-            "@ai-sdk/openai"
-        } else {
-            &self.npm
+        match self.api_format {
+            Some(ConnectivityApiFormat::OpenaiCodexResponses)
+            | Some(ConnectivityApiFormat::OpenaiResponses) => "@ai-sdk/openai",
+            Some(ConnectivityApiFormat::OpenaiChat) => "@ai-sdk/openai-compatible",
+            Some(ConnectivityApiFormat::AnthropicMessages) => "@ai-sdk/anthropic",
+            Some(ConnectivityApiFormat::GeminiNative) => "@ai-sdk/google",
+            None => &self.npm,
         }
     }
 
@@ -298,6 +310,10 @@ impl ConnectivityTestRequest {
 pub struct ConnectivityTestResult {
     pub model_id: String,
     pub status: String,
+    /// HTTP status of the probe when a response was received. Agent CLI
+    /// connectivity results surface it; other callers can ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_byte_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -334,6 +350,7 @@ impl ConnectivityTestResult {
     fn build(
         model_id: &str,
         status: &str,
+        status_code: Option<u16>,
         first_byte_ms: Option<u64>,
         total_ms: Option<u64>,
         error_message: Option<String>,
@@ -346,6 +363,7 @@ impl ConnectivityTestResult {
         Self {
             model_id: model_id.to_string(),
             status: status.to_string(),
+            status_code,
             first_byte_ms,
             total_ms,
             error_message,
@@ -1481,7 +1499,7 @@ fn collect_stream_text(npm: &str, raw_text: &str) -> String {
     text
 }
 
-async fn run_connectivity_test_for_model(
+pub(crate) async fn run_connectivity_test_for_model(
     client: &reqwest::Client,
     request: &ConnectivityTestRequest,
     model_id: &str,
@@ -1615,6 +1633,7 @@ async fn run_connectivity_test_for_model(
                 status,
                 None,
                 None,
+                None,
                 Some(err.to_string()),
                 url,
                 request_headers_value,
@@ -1655,6 +1674,7 @@ async fn run_connectivity_test_for_model(
                 return ConnectivityTestResult::build(
                     model_id,
                     "error",
+                    Some(status_code.as_u16()),
                     first_byte_ms,
                     Some(start_time.elapsed().as_millis() as u64),
                     Some(err.to_string()),
@@ -1688,6 +1708,7 @@ async fn run_connectivity_test_for_model(
         return ConnectivityTestResult::build(
             model_id,
             "error",
+            Some(status_code.as_u16()),
             first_byte_ms,
             Some(total_ms),
             Some(if status_code.is_success() {
@@ -1706,6 +1727,7 @@ async fn run_connectivity_test_for_model(
     let mut result = ConnectivityTestResult::build(
         model_id,
         "success",
+        Some(status_code.as_u16()),
         first_byte_ms,
         Some(total_ms),
         None,
@@ -1762,6 +1784,7 @@ pub async fn test_provider_model_connectivity(
             results.push(ConnectivityTestResult::build(
                 model_id,
                 "error",
+                None,
                 None,
                 None,
                 Some("Missing Base URL".to_string()),
