@@ -984,7 +984,8 @@ mod tests {
         let credential_path = home.join(".demo/creds.json");
 
         write_credential(home, br#"{"token":"one"}"#);
-        save_file_local_account(&agent, &db).unwrap();
+        let saved = save_file_local_account(&agent, &db).unwrap();
+        apply_file_account(&agent, &db, &saved.id).unwrap();
         let mode = fs::metadata(&credential_path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
