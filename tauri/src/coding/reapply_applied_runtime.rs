@@ -96,12 +96,6 @@ pub async fn reapply_applied_runtime_after_restore<R: Runtime>(
     })
     .await;
 
-    let antigravity_app = app.clone();
-    reapply_cli(&mut summary, "antigravity", async move {
-        reapply_antigravity(&antigravity_app).await
-    })
-    .await;
-
     let zcode_app = app.clone();
     reapply_cli(&mut summary, "zcode", async move {
         reapply_zcode(&zcode_app).await
@@ -244,10 +238,6 @@ fn wsl_module_for_reapply_label(label: &str) -> Option<&'static str> {
         "grok" => Some("grok"),
         "kimi" => Some("kimi"),
         "gemini" => Some("geminicli"),
-        // `ALL_WSL_FILE_MODULES` carries "antigravity": without this arm a
-        // restore would re-apply the config but silently skip the follow-up
-        // WSL sync for it (the label→module lookup falls through to None).
-        "antigravity" => Some("antigravity"),
         "opencode" | "oh-my-openagent" | "oh-my-opencode-slim" => Some("opencode"),
         "pi" => Some("pi"),
         "oh_my_pi" => Some("oh_my_pi"),
@@ -285,7 +275,6 @@ pub fn unchanged_wsl_modules(changed_modules: &[String]) -> Vec<String> {
         "kimi",
         "openclaw",
         "geminicli",
-        "antigravity",
         "pi",
         "oh_my_pi",
         "omo_native",
@@ -719,71 +708,6 @@ async fn reapply_gemini<R: Runtime>(app: &AppHandle<R>) -> ReapplyCliResult {
 
     apply_record(&mut result, "prompt", prompt_id, |prompt_id| async move {
         gemini_cli::apply_prompt_config_internal_without_events(app.state(), app, &prompt_id).await
-    })
-    .await;
-    result
-}
-
-async fn reapply_antigravity<R: Runtime>(app: &AppHandle<R>) -> ReapplyCliResult {
-    use crate::coding::antigravity;
-
-    let db_state = app.state::<SqliteDbState>();
-    let db = db_state.db();
-    let mut result = ReapplyCliResult::default();
-    let provider_id = resolve_record_id(
-        &mut result,
-        "provider",
-        first_applied_provider_id(&db, DbTable::CliProvider(Cli::Antigravity)),
-    );
-    let prompt_id = resolve_record_id(
-        &mut result,
-        "prompt",
-        first_applied_prompt_id(&db, DbTable::CliConfig(Cli::Antigravity, CliConfigKind::Prompt)),
-    );
-    if provider_id.is_none() && prompt_id.is_none() {
-        return result;
-    }
-
-    match runtime_location::get_antigravity_runtime_location_async(&db).await {
-        Ok(location) => {
-            if let Err(error) = probe_runtime_path(location.host_path).await {
-                result.warnings.push(error);
-                return result;
-            }
-        }
-        Err(error) => {
-            result
-                .warnings
-                .push(format!("failed to resolve runtime path: {error}"));
-            return result;
-        }
-    }
-
-    if gateway_locked(app, GatewayCliKey::Antigravity) {
-        if let Some(provider_id) = provider_id {
-            result.warnings.push(format!(
-                "provider:{provider_id}: gateway takeover is active; direct provider projection was skipped"
-            ));
-        }
-    } else {
-        apply_record(
-            &mut result,
-            "provider",
-            provider_id,
-            |provider_id| async move {
-                antigravity::commands::apply_config_internal_without_events(&db, &provider_id).await
-            },
-        )
-        .await;
-    }
-
-    apply_record(&mut result, "prompt", prompt_id, |prompt_id| async move {
-        antigravity::commands::apply_prompt_config_internal_without_events(
-            app.state(),
-            app,
-            &prompt_id,
-        )
-        .await
     })
     .await;
     result
@@ -1336,10 +1260,6 @@ mod tests {
             Some("opencode")
         );
         assert_eq!(wsl_module_for_reapply_label("pi"), Some("pi"));
-        assert_eq!(
-            wsl_module_for_reapply_label("antigravity"),
-            Some("antigravity")
-        );
         // CodeBuddy has an applied-flag prompt record, so its re-apply must
         // also reach WSL. WorkBuddy deliberately has no arm: it has no
         // applied-flag record to rebuild, and claiming a WSL module for a

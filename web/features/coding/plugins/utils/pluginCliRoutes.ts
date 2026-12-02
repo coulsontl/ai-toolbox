@@ -17,7 +17,8 @@ const PLUGIN_CLI_PATHS: Record<string, string> = {
   kimi: '/coding/kimi',
   gemini: '/coding/geminicli',
   geminicli: '/coding/geminicli',
-  antigravity: '/coding/antigravity',
+  // Antigravity no longer has a native tab; its App/CLI targets are plugin
+  // agents (`agent:*`), which the prefix branch above resolves.
   opencode: '/coding/opencode',
   openclaw: '/coding/openclaw',
   pi: '/coding/pi',

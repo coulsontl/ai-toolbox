@@ -19,7 +19,7 @@
 - **虚拟回显行**：`list_kimi_official_accounts` 是前端入口（`list_kimi_official_accounts_with_state` 是存储视图，**不要**往里塞虚拟行——它喂给写入路径）。当磁盘上的登录没有任何已存账号与之指纹匹配时，列表头部合成一条 `is_virtual=true`、id 为 `__local__` 的行，只给「保存当前登录」一个动作（`save_kimi_official_local_account`）。保存后它变成普通行，切换/删除随之出现。
 
 - 模型行接入共享 `ModelListSection` 后**多出两个行级按钮**：复制、设为主模型（对应新增的 `handleCopyModel` / `handleSetPrimaryModel`）。行身份是 `model.key`（catalog 别名），不是上游 model id——见 `modelRows` 与 `rowKeyByDisplay` 的注释。
-- Gateway 现在是 direct → single → failover 三态。single 入口在已应用 provider 卡片的“网关代理”按钮；single/failover 接管期间锁定其他 provider 的直连应用入口，failover 卡片显示 P0/P1 优先级。
+- Gateway 现在是 direct → single → failover 三态。single 入口在已应用 provider 卡片的“网关代理”按钮；single/failover 接管期间锁定其他第三方 provider 的直连应用入口，**官方订阅卡片例外**：它改为可点击的“应用”，由后端原子执行恢复直连并切回官方登录。failover 卡片显示 P0/P1 优先级。
 - i18n 键集中在顶层 `kimi.*`（如 `kimi.provider.*`、`kimi.providerForm.*`）；全局提示词区块使用 `kimi.prompt.*`（`GlobalPromptSettings` 的 `translationKeyPrefix` 必须传 `kimi.prompt`，传不存在的键会直接把键名字面量渲染成展开栏标题）。
 - 侧边栏与其他 agent 页一致：`sidebarTitle` 只传 `t('kimi.title')` 纯字符串，section 图标经 `getIcon`（providers=Database / prompt=FileText / plugins=Appstore / sessions=Message），`onSectionSelect` 负责展开对应 Collapse（prompt/session 用 nonce 触发共享组件重挂载展开）。
 - 「查看额度」外链（kimi.com/code/console）只属于官方订阅语义：只在官方账号行展示，不要加回供应商列表头部等全局位置。

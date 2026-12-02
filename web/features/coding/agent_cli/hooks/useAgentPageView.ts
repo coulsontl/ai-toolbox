@@ -68,9 +68,17 @@ export function useAgentPageView({
       && status.state !== 'takeover_applied'
       ? status
       : null;
+    // `gateway_only` routes every provider through the gateway; `single_active`
+    // can write a matching protocol directly and only sends the rest through
+    // the gateway. The hint must state that difference — the old "everything
+    // goes through the gateway" sentence was wrong for the latter.
+    const providerMode = agent?.providers?.mode ?? 'gateway_only';
+    const providerHint = providerMode === 'single_active'
+      ? t('agentCli.providerHintDirect')
+      : t('agentCli.providerHint');
     const hintLines = buildHintLines([
       agent?.notice ?? '',
-      t('agentCli.providerHint'),
+      providerHint,
       // The conflict warning stays inside the official-account card, but the
       // restart requirement applies to every gateway apply and has no other home.
       t('agentCli.restartHint', { tool: localizedName }),

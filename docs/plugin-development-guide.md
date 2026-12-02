@@ -594,8 +594,9 @@ export const agent = {
     officialAccountScope: "aider_family",  // 缺省 <id>
   },
   // gateway_only（默认）| single_active | multi_catalog
-  // multi_catalog 目前是预留模式：尚无“整本目录写入”链路，命令层会
-  // 拒绝单 provider apply。当前可用的直接模式只有 single_active。
+  // single_active 同时支持 projectGateway（经本地网关）与 projectDirect
+  // （直接写上游），宿主按 provider 兼容性选择。multi_catalog 目前是预留
+  // 模式：尚无“整本目录写入”链路，命令层会拒绝单 provider apply。
   providers: { mode: "gateway_only" },
   capabilities: {
     docsUrl: "https://aider.chat/docs/",
@@ -643,7 +644,7 @@ export const agent = {
   }
 };
 
-// 网关接管入口。`projectDirect()` 用于 single_active / multi_catalog，
+// 网关代理入口。`projectDirect()` 用于 single_active 的直接写入，
 // 直接写供应商 endpoint；`connect` 作为旧宿主的兼容别名。
 export function projectGateway({ gateway, model, base }) {
   // 返回 { files: { <fileId>: { set: {...}, delete: [...] } } }
@@ -687,8 +688,8 @@ export function searchSessions({ query }) { return []; }
 ### 8.2 运行契约
 
 - `agent` 定义与投影函数在进程内 `rquickjs` 沙箱执行，**禁止**直接读写文件或发网络请求；只允许包内相对 import。
-- 网关接管调用 `projectGateway()`（缺失时回退 `connect()`）；`single_active` 调用 `projectDirect()`。两者返回同样的 `files` 补丁结构。
-- **`single_active` 不接收明文 `apiKey`**：出于安全策略，`provider` 只含 `{ id, name, baseUrl, apiFormat, defaultModel }`，`projectDirect()` 永远拿不到上游密钥。该模式适用于无密钥直连或由 CLI 自己完成登录/鉴权的场景；需要宿主注入密钥时请使用 `gateway_only`。
+- 网关代理调用 `projectGateway()`（缺失时回退 `connect()`）；`single_active` 的直接写入调用 `projectDirect()`。两者返回同样的 `files` 补丁结构。`single_active` 不强制直连：插件源的 provider、或 `api_format` 与 `gateway.protocol` 不一致（需要协议转换）的 provider 必须经网关，其余可直连。
+- **明文 `apiKey` 只给内置包**：出于安全策略，第三方插件的 `projectDirect()` 只收到 `{ id, name, baseUrl, apiFormat, defaultModel }`，永远拿不到上游密钥，适用于无密钥直连或由 CLI 自己完成登录/鉴权的场景；宿主内置包（如 Antigravity）的 `projectDirect()` 会额外收到 `apiKey`，用于把渠道密钥直接写进第一方配置。`projectGateway()` 无论包来源都拿不到密钥。
 - `multi_catalog` 当前为预留模式（尚无整本目录写入链路），命令层会拒绝单 provider apply；插件不要依赖它已可用。
 - 声明了 `sessions` 时，宿主只会向 `listSessions` / `loadSessionMessages` / `searchSessions` 注入只读的 `host.*` 原语；`connect` / `diagnose` / `inspectAccount` 等入口永远拿不到 `host`。
 - 宿主传入：
@@ -720,7 +721,7 @@ export function searchSessions({ query }) { return []; }
 - **备份与恢复是崩溃安全的**：首次写入若中途失败，磁盘上已有的 `backups/<id>.bak` 会原样复用，重试不会把已打补丁的内容误当成原始备份；恢复分两阶段，先还原全部文件（任一失败立即中止并保留全部 `.bak` 与 manifest，可安全重试），全部成功后才先删 `manifest.json`、再删备份与目录，避免 Windows 目录被短暂锁定时永久阻塞网关停止。
 - 目标文件在接管后被外部删除时，恢复会从备份把原文件写回；接管时新建的文件视为已清理，不会把恢复卡死。
 - 配置文件被外部修改后状态显示为 `drifted`，不会静默覆盖；恢复时按字段级 patch 尽量保留用户改动。
-- 应用/取消应用通过插件页完成；删除已应用的 provider 或停用 agent 会先取消应用。`gateway_only` 模式应用写网关地址，取消应用恢复 agent 的官方配置（例如 Antigravity 回到 Google 登录），因此界面文案是「取消应用」而不是原生 CLI 的「恢复直连」；`single_active` / `multi_catalog` 直接写供应商 endpoint，不写网关地址。
+- 应用/取消应用通过插件页完成；删除已应用的 provider 或停用 agent 会先取消应用。`gateway_only` 模式应用写网关地址，取消应用恢复 agent 的官方配置（例如 Antigravity 回到 Google 登录），因此界面文案是「取消应用」而不是原生 CLI 的「恢复直连」；`single_active` 的直连投影写供应商 endpoint、不写网关地址，但同一插件也可以按 provider 兼容性切回网关代理。直连接管不阻止停止网关，状态里 `direct = true` 且不会报 `GatewayStopped`。
 
 ### 8.4 网关路由
 
@@ -765,7 +766,7 @@ export function searchSessions({ query }) { return []; }
 契约 v2 的其余字段全部 `#[serde(default)]`，旧包零迁移：
 
 - **`storage`**：`kind`（`file` / `rootDir`）、`rootDir`、`rootDirEnv`，以及四个共享 scope。`providerScope` / `promptScope` 归一化为 `agent:<id>` 形式；`takeoverScope` / `officialAccountScope` 必须是文件系统安全的纯 id。命令层只通过 `provider_scope()` / `takeover_scope()` / `prompt_scope()` / `official_account_scope()` 取 scope。
-- **`providers.mode`**：`gateway_only`（默认，网关接管）、`single_active`（直接写单个 provider 上游）、`multi_catalog`（所有 provider 写入同一目录，没有单 provider applied 概念）。
+- **`providers.mode`**：`gateway_only`（默认，网关接管）、`single_active`（单 provider：可直连写上游，也可按 provider 兼容性走网关代理）、`multi_catalog`（所有 provider 写入同一目录，没有单 provider applied 概念）。`gateway.protocol` 声明包写出的协议；需要协议转换的渠道必须经网关。
 - **`library` 扩展**：`mcpField`、`skillsForceCopy`、`detectDir`、`instructionTargets`（多目标提示词白名单）、`extraRuleGlobs`（只读扫描的本地规则文件）。`library.skills` / `library.mcp` 会进入统一的 Skills / MCP 运行时工具注册表，并出现在系统托盘的动态 agent 区块。
 - **`sessions`**：`readOnly`（默认 `true`）+ `roots[]`（`{ id, kind: "sqlite" | "dir", path, displayPath, extensions }`）。宿主只向 `listSessions` / `loadSessionMessages` / `searchSessions` 注入受控的只读 `host.sqliteQuery` / `host.listFiles` / `host.readFileText`；SQL 只接受单条 `SELECT`，BLOB 单元格按 UTF-8 解码，目录访问拒绝 `..` 与 symlink 逃逸。未声明时页面回退 `capabilities.sessionTool`。
 

@@ -29,7 +29,6 @@ const TAB_TO_MODULE: Record<string, string> = {
   kimi: 'kimi',
   openclaw: 'openclaw',
   geminicli: 'geminicli',
-  antigravity: 'antigravity',
   zcode: 'zcode',
   pi: 'pi',
   oh_my_pi: 'oh_my_pi',
@@ -39,7 +38,7 @@ const TAB_TO_MODULE: Record<string, string> = {
   workbuddy: 'workbuddy',
   codebuddy: 'codebuddy',
 };
-const ALL_CODING_MODULES = ['opencode', 'claude', 'claude_desktop', 'codex', 'grok', 'kimi', 'geminicli', 'antigravity', 'zcode', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'];
+const ALL_CODING_MODULES = ['opencode', 'claude', 'claude_desktop', 'codex', 'grok', 'kimi', 'geminicli', 'zcode', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'];
 
 export function useSSHSync() {
   const [config, setConfig] = useState<SSHSyncConfig | null>(null);

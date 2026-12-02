@@ -256,7 +256,7 @@ fn assert_stream_response(protocol: &str, body: &str, case: &str) {
     );
 }
 
-const CLI_ENTRIES: [(GatewayCliKey, &str, &str); 10] = [
+const CLI_ENTRIES: [(GatewayCliKey, &str, &str); 9] = [
     (
         GatewayCliKey::Claude,
         "anthropic_messages",
@@ -291,11 +291,6 @@ const CLI_ENTRIES: [(GatewayCliKey, &str, &str); 10] = [
         GatewayCliKey::Gemini,
         "gemini_native",
         "/gemini/v1beta/models/test-model:generateContent",
-    ),
-    (
-        GatewayCliKey::Antigravity,
-        "gemini_native",
-        "/antigravity/v1beta/models/test-model:generateContent",
     ),
     (
         GatewayCliKey::Workbuddy,

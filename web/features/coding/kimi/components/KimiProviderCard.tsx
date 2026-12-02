@@ -210,9 +210,6 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
   const isOfficialProvider = provider.category === 'official';
   const isLocalProvider = provider.id === KIMI_LOCAL_PROVIDER_ID;
 
-  // `__local__` is a local-file bridge, not a managed applied preset.
-  const showRuntimeApplied = isApplied && !isLocalProvider;
-
   const baseUrl = React.useMemo(
     () => extractKimiBaseUrl(provider.settingsConfig),
     [provider.settingsConfig],
@@ -279,6 +276,11 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
   const gatewayFailoverActive = isGatewayFailoverMode(gatewayMode);
   const gatewayAggregateActive = isGatewayAggregateMode(gatewayMode);
   const gatewayProxyActive = isGatewayProxyMode(gatewayMode);
+  // `__local__` is a local-file bridge, not a managed applied preset. The
+  // official channel never routes through the gateway, so during a takeover it
+  // states 不参与代理, not 已应用.
+  const showRuntimeApplied =
+    isApplied && !isLocalProvider && !(isOfficialProvider && gatewayProxyActive);
   const priorityEntry = gatewayFailoverActive
     ? gatewayStatus?.provider_priorities.find((entry) => entry.provider_id === provider.id)
     : undefined;
@@ -310,7 +312,15 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
   const showDirectApplyAction = showApplyAction && !needsGatewayProxy;
   const showGatewaySwitchAction = canSwitchGatewayProvider;
   const showGatewayLockedApply =
-    gatewayProxyActive && !isApplied && !canSwitchGatewayProvider;
+    gatewayProxyActive && !isApplied && !canSwitchGatewayProvider && !isOfficialProvider;
+  // The official card is the way back out of gateway takeover: the backend
+  // atomically restores the 1P configuration when it becomes the primary.
+  const showApplyOfficialAction = gatewayProxyActive && isOfficialProvider;
+  const officialApplyDisabledReason = provider.isDisabled
+    ? t('common.disabled')
+    : !gatewayStatus?.can_restore_direct
+      ? t('gateway.proxy.applyOfficialUnavailableBackup')
+      : undefined;
   const applyWithProxyDisabled = provider.isDisabled || !gatewayCanApplyProxy;
 
   const refreshTrayAfterGatewayChange = () => {
@@ -372,6 +382,22 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.switchFailed', { error: errorMessage }));
+    } finally {
+      setEngagingGatewayProxy(false);
+    }
+  };
+
+  /** Leave the gateway and restore the official 1P configuration. */
+  const handleApplyOfficialFromGateway = async () => {
+    setEngagingGatewayProxy(true);
+    try {
+      const nextStatus = await switchProxyGatewayPrimaryProvider('kimi', provider.id);
+      await onGatewayStatusChange?.(nextStatus);
+      refreshTrayAfterGatewayChange();
+      message.success(t('gateway.proxy.notice.restored'));
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      message.error(t('gateway.proxy.notice.restoreFailed', { error: errorMessage }));
     } finally {
       setEngagingGatewayProxy(false);
     }
@@ -489,6 +515,26 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
         <Tooltip title={t('gateway.proxy.applyLockedTooltip')}>
           <span>
             <Button type="link" size="small" icon={<CheckOutlined />} disabled>
+              {t('kimi.provider.apply')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {showApplyOfficialAction && (
+        <Tooltip
+          title={
+            officialApplyDisabledReason ?? t('gateway.proxy.applyOfficialHint')
+          }
+        >
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckOutlined />}
+              onClick={() => void handleApplyOfficialFromGateway()}
+              disabled={Boolean(officialApplyDisabledReason)}
+              loading={engagingGatewayProxy}
+            >
               {t('kimi.provider.apply')}
             </Button>
           </span>

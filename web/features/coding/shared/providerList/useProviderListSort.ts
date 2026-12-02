@@ -47,6 +47,12 @@ export function useProviderListSort(moduleKey: string): ProviderListSortState {
   const setSortMode = React.useCallback(
     (mode: ProviderSortMode) => {
       setSortModeState(mode);
+      // A page whose shared preference key is still unknown (the manifest is
+      // loading) may call this before `moduleKey` resolves; never persist an
+      // empty preference key.
+      if (!moduleKey) {
+        return;
+      }
       const cached = readCachedProviderListState();
       patchCachedProviderListState({
         sort_modes: { ...cached.sort_modes, [moduleKey]: mode },
@@ -57,12 +63,15 @@ export function useProviderListSort(moduleKey: string): ProviderListSortState {
   );
 
   const lastUsedAt = React.useCallback(
-    (providerId: string) => lastUsed[`${moduleKey}:${providerId}`],
+    (providerId: string) => (moduleKey ? lastUsed[`${moduleKey}:${providerId}`] : undefined),
     [moduleKey, lastUsed],
   );
 
   const noteProviderUsed = React.useCallback(
     (providerId: string) => {
+      if (!moduleKey) {
+        return;
+      }
       const key = `${moduleKey}:${providerId}`;
       const now = new Date().toISOString();
       const cached = readCachedProviderListState();

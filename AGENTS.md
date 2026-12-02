@@ -49,7 +49,6 @@ This document provides essential information for AI coding agents working on thi
 | `tauri/src/coding/grok/` | Grok CLI 后端 provider、config/auth、官方账号、prompt、plugin 与同步约束 |
 | `tauri/src/coding/kimi/` | Kimi Code CLI 后端 provider、config/credentials、官方账号、prompt 与同步约束 |
 | `tauri/src/coding/gemini_cli/` | Gemini CLI 后端配置、env/settings、prompt、usage、tray 与 WSL/SSH/备份同步约束 |
-| `tauri/src/coding/antigravity/` | Antigravity CLI 后端配置、env/settings、prompt、usage、tray 与 WSL/SSH/备份同步约束 |
 | `tauri/src/coding/mcp/` | MCP Server 后端存储、工具配置同步、导入导出与 WSL 联动 |
 | `tauri/src/coding/open_code/` | OpenCode 后端配置文件、provider、prompt、tray 与 WSL 同步约束 |
 | `tauri/src/coding/open_claw/` | OpenClaw 后端配置文件与 WSL 同步约束 |
@@ -84,10 +83,9 @@ This document provides essential information for AI coding agents working on thi
 | `web/features/coding/codex/` | Codex 前端页面、根目录配置、provider 与 prompt 交互 |
 | `web/features/coding/grok/` | Grok CLI 前端页面、根目录配置、provider、官方账号、plugin、prompt 与 session 交互 |
 | `web/features/coding/geminicli/` | Gemini CLI 前端页面、根目录配置、provider、prompt、usage 与 session 交互 |
-| `web/features/coding/antigravity/` | Antigravity 前端页面、根目录配置、provider、prompt、usage 与 session 交互 |
 | `web/features/coding/kimi/` | Kimi Code CLI 前端页面、根目录配置、provider、官方账号、prompt 与通用配置交互 |
 | `web/features/coding/gateway/` | Gateway 前端页面、统计/明细/设置 Tab、顶部入口与 visibleTabs 可见性 |
-| `web/features/coding/plugins/` | 插件中心前端工作台（已安装/渠道账号/市场注册/运行时日志）、顶栏入口、17 CLI 共享卡片扩展与网关门控 |
+| `web/features/coding/plugins/` | 插件中心前端工作台（已安装/渠道账号/市场注册/运行时日志）、顶栏入口、16 个内置 CLI 与动态 agent 的共享卡片扩展与网关门控 |
 | `web/features/coding/image/` | Image 前端页面、工作台、渠道管理、历史与结果交互 |
 | `web/features/coding/mcp/` | MCP 前端页面、服务器管理、导入流程与工具同步交互 |
 | `web/features/coding/opencode/` | OpenCode 前端页面、配置路径、provider、prompt 与模型刷新交互 |
@@ -101,7 +99,8 @@ This document provides essential information for AI coding agents working on thi
 | `tauri/src/db/` | SQLite JSONB 存储层：schema/迁移、读改写语义、change hook 与备份拷贝边界 |
 | `tauri/src/settings/` | 应用设置存储、adapter 全量替换语义、CLI 路径覆盖与托盘联动 |
 | `tauri/src/settings/backup/` | 备份恢复（本地/WebDAV/GitHub-Gitee 仓库）、可选加密、自动备份与恢复后续链路 |
-| `tauri/src/plugins/` | Magpie 兼容插件宿主：SQLite v38 `plugin_entity`、多市场源注册、按需 Bun Provider 宿主、`rquickjs` 网关中间件与 17 CLI 集成桥接 |
+| `tauri/src/plugins/` | Magpie 兼容插件宿主：SQLite v38 `plugin_entity`、多市场源注册、按需 Bun Provider 宿主、`rquickjs` 网关中间件与 16 个内置 CLI + 动态 agent CLI 集成桥接 |
+| `tauri/src/plugins/antigravity_accounts/` | Antigravity App/CLI 共享官方账号驱动：`gemini:antigravity` 凭据库、OAuth PKCE 回调、Cloud Code 额度刷新与共享账号作用域 |
 | `tauri/src/control_api/` | 本机 Agent 控制面：loopback HTTP、Bearer 鉴权、L0/L1/L2 授权弹窗、按 CLI 复用既有命令、凭据脱敏与 `aitoolbox` 安装 |
 | `tauri/src/coding/image/` | Image 后端渠道配置、任务、资产落盘、图片 API 调用与备份联动 |
 
@@ -1270,7 +1269,7 @@ Several places hardcode a list of tab or page/module keys. Adding a new tab with
 
 Two distinct key sets — do not conflate:
 
-- Sidebar-only (15 keys, coding tools only): `SIDEBAR_PAGE_KEYS` in `web/services/settingsApi.ts`, mirrored by `default_sidebar_hidden_by_page` in `tauri/src/settings/types.rs`. Order: opencode, claudecode, claudedesktop, codex, grok, geminicli, antigravity, zcode, kimi, openclaw, pi, oh_my_pi, omo_native, hermes, dsh.
+- Sidebar-only (14 keys, coding tools only): `SIDEBAR_PAGE_KEYS` in `web/services/settingsApi.ts`, mirrored by `default_sidebar_hidden_by_page` in `tauri/src/settings/types.rs`. Order: opencode, claudecode, claudedesktop, codex, grok, geminicli, zcode, kimi, openclaw, pi, oh_my_pi, omo_native, hermes, dsh.
 - visible_tabs full set (includes non-coding tools like gateway/image/ssh/wsl): `CURRENT_DEFAULT_VISIBLE_TABS` in `tauri/src/settings/adapter.rs`, mirrored by `AppSettings::default().visible_tabs` in `tauri/src/settings/types.rs` and by `defaultSettings.visible_tabs` in `web/services/settingsApi.ts`.
 
 ### When Adding or Changing a Tab

@@ -43,7 +43,6 @@ const MODULE_NAMES: Record<string, string> = {
   kimi: 'Kimi',
   openclaw: 'OpenClaw',
   geminicli: 'Gemini',
-  antigravity: 'Antigravity CLI',
   zcode: 'ZCode',
   pi: 'Pi',
   oh_my_pi: 'omp',
@@ -64,7 +63,6 @@ const MODULE_COLORS: Record<string, string> = {
   kimi: 'lime',
   openclaw: 'green',
   geminicli: 'cyan',
-  antigravity: 'geekblue',
   zcode: 'volcano',
   pi: 'magenta',
   oh_my_pi: 'magenta',
@@ -105,7 +103,6 @@ const MODULE_TO_TAB: Record<string, string> = {
   kimi: 'kimi',
   openclaw: 'openclaw',
   geminicli: 'geminicli',
-  antigravity: 'antigravity',
   zcode: 'zcode',
   pi: 'pi',
   oh_my_pi: 'oh_my_pi',
@@ -116,7 +113,7 @@ const MODULE_TO_TAB: Record<string, string> = {
   codebuddy: 'codebuddy',
 };
 
-const ALL_MODULE_KEYS = ['opencode', 'claude', 'claude_desktop', 'codex', 'grok', 'kimi', 'geminicli', 'antigravity', 'zcode', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'];
+const ALL_MODULE_KEYS = ['opencode', 'claude', 'claude_desktop', 'codex', 'grok', 'kimi', 'geminicli', 'zcode', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'];
 
 interface SSHSyncModalProps {
   open: boolean;
@@ -255,9 +252,7 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
       mappingId === 'geminicli-env' ||
       mappingId === 'geminicli-settings' ||
       mappingId === 'geminicli-prompt' ||
-      mappingId === 'geminicli-oauth' ||
-      mappingId === 'antigravity-env' ||
-      mappingId === 'antigravity-settings'
+      mappingId === 'geminicli-oauth'
     ) {
       const fileName = normalizedLocalPath.split('/').pop();
       return formatWslDisplayPath(fileName ? `${linuxRootPath}/${fileName}` : status.linuxPath);

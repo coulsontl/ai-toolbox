@@ -1256,12 +1256,6 @@ pub fn run() {
                 {
                     warn!("Gemini CLI 默认配置初始化失败: {}", e);
                 }
-                if let Err(e) =
-                    coding::antigravity::init_antigravity_provider_from_settings(&db_state).await
-                {
-                    warn!("Antigravity 默认配置初始化失败: {}", e);
-                }
-
                 // Gateway plugin system: persistence, markets, the on-demand
                 // Bun host and the in-process middleware engine.
                 let plugin_manager =
@@ -1287,6 +1281,22 @@ pub fn run() {
                 let tools_manager_for_startup = plugin_manager.clone();
                 app.manage(plugin_manager);
                 info!("插件管理器已注册到应用");
+
+                // One-time (idempotent) native-Antigravity data migration.
+                // Runs off the startup path; a failure is logged and must not
+                // block the app from launching.
+                let migration_manager = tools_manager_for_startup.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let paths = crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(
+                        migration_manager.paths().app_data_dir().to_path_buf(),
+                    );
+                    if let Err(error) = plugins::agent_rt::store::migrate_antigravity_shared_scopes(
+                        migration_manager.db(),
+                        &paths,
+                    ) {
+                        warn!("Antigravity 共享作用域迁移失败: {error}");
+                    }
+                });
                 tauri::async_runtime::spawn(async move {
                     middleware_for_startup.reload().await;
                 });
@@ -2845,32 +2855,6 @@ pub fn run() {
             coding::gemini_cli::delete_gemini_cli_official_account,
             coding::gemini_cli::refresh_gemini_cli_official_account_limits,
             coding::gemini_cli::copy_gemini_cli_official_account_token,
-            // Antigravity
-            coding::antigravity::get_antigravity_config_path,
-            coding::antigravity::get_antigravity_root_path_info,
-            coding::antigravity::reveal_antigravity_config_folder,
-            coding::antigravity::read_antigravity_settings,
-            coding::antigravity::get_antigravity_official_provider,
-            coding::antigravity::get_antigravity_common_config,
-            coding::antigravity::extract_antigravity_common_config_from_current_file,
-            coding::antigravity::save_antigravity_common_config,
-            coding::antigravity::fetch_antigravity_official_models,
-            coding::antigravity::list_antigravity_prompt_configs,
-            coding::antigravity::create_antigravity_prompt_config,
-            coding::antigravity::update_antigravity_prompt_config,
-            coding::antigravity::delete_antigravity_prompt_config,
-            coding::antigravity::disable_antigravity_prompt_config,
-            coding::antigravity::apply_antigravity_prompt_config,
-            coding::antigravity::reorder_antigravity_prompt_configs,
-            coding::antigravity::save_antigravity_local_prompt_config,
-            coding::antigravity::list_antigravity_local_rule_files,
-            coding::antigravity::list_antigravity_official_accounts,
-            coding::antigravity::start_antigravity_official_account_oauth,
-            coding::antigravity::save_antigravity_official_local_account,
-            coding::antigravity::apply_antigravity_official_account,
-            coding::antigravity::delete_antigravity_official_account,
-            coding::antigravity::refresh_antigravity_official_account_limits,
-            coding::antigravity::copy_antigravity_official_account_token,
             // ZCode
             coding::zcode::get_zcode_config_file_path,
             coding::zcode::get_zcode_root_path_info,

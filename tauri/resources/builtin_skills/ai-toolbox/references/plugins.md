@@ -67,7 +67,7 @@ Provider 插件登录后，可以在「插件中心 → 渠道与账号 → 添�
 
 Claude Code、Claude Desktop、Codex、Grok、Kimi、Gemini CLI、ZCode、WorkBuddy、CodeBuddy、OpenCode、OpenClaw、Pi、Oh My Pi、OMO Native、Hermes、DSH。
 
-也可以在对应 CLI Tab 中点击「从插件导入」。Antigravity CLI 只支持 Google 官方 OAuth，不支持添加自定义供应商。
+也可以在对应 CLI Tab 中点击「从插件导入」。Antigravity App/CLI 通过内置插件 Agent 页面管理，走动态 `agent:<id>` CLI target，不在上述静态 CLI 列表中。
 
 账号能力包括：
 

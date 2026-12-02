@@ -81,6 +81,19 @@ export interface OfficialAccountsSectionProps {
    * and `OfficialAccountCount`.
    */
   headingTitle?: string;
+  /**
+   * Extra tags for a `standalone` host's heading line, rendered right after the
+   * account count (`已应用` / `不参与代理`). An `embedded` host ignores them:
+   * its heading is the provider card's own name row.
+   */
+  headingTags?: ReactNode;
+  /**
+   * The card-level action of a `standalone` host, rendered at the far end of
+   * the heading line. The plugin CLI's managed-account card uses it for its
+   * 「应用」 (switch the CLI back to the official configuration); hosts with no
+   * card-level action pass nothing and keep the original heading layout.
+   */
+  headingAction?: ReactNode;
   /** The list's own title — `账号列表` — carried by every host, collapsible or not. */
   listTitle: string;
   /**

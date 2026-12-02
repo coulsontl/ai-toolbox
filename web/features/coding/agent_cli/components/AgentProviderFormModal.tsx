@@ -59,9 +59,10 @@ export interface AgentProviderFormModalProps {
   modelManagement: boolean;
   /**
    * The manifest's provider interaction model. Billing / custom headers /
-   * model rewrites are gateway-only metadata; direct (`single_active`) and
-   * `multi_catalog` CLIs have no gateway in the write path, so those sections
-   * must not appear.
+   * model rewrites are gateway metadata: `gateway_only` always writes them, and
+   * `single_active` channels can also be routed through the local gateway
+   * (protocol mismatch or plugin source), so both modes edit them. Only
+   * `multi_catalog` has no per-provider gateway write path.
    */
   providerMode?: AgentProvidersConfig['mode'];
   onCancel: () => void;
@@ -109,11 +110,11 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
 
   const labelCol = { span: language === 'zh-CN' ? 4 : 6 };
   const wrapperCol = { span: 20 };
-  // Gateway-only metadata belongs to the gateway write path. `single_active`
-  // writes the provider's endpoint directly and `multi_catalog` has no apply
-  // action, so both hide those sections instead of collecting values no
-  // consumer reads.
-  const isGatewayMode = providerMode === 'gateway_only';
+  // Gateway metadata belongs to the gateway write path. A `single_active`
+  // channel can be applied directly or through the local gateway (protocol
+  // mismatch / plugin source), so it keeps these sections; only `multi_catalog`
+  // has no per-provider apply and therefore no gateway write path.
+  const isGatewayMode = providerMode === 'gateway_only' || providerMode === 'single_active';
   // A new key per open session: the notes fold starts collapsed again, and a
   // copied provider's note is not carried over from the source's session.
   const notesResetKey = `${open ? 'open' : 'closed'}:${provider?.id ?? 'new'}:${isCopy ? 'copy' : 'normal'}`;

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Alert, Typography } from 'antd';
-import { WarningOutlined } from '@ant-design/icons';
+import { InfoCircleOutlined, WarningOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type {
   AgentDiagnosticNotice,
@@ -53,6 +53,7 @@ const AgentPageNotices: React.FC<AgentPageNoticesProps> = ({
             marginBottom: takeoverWarning || warnings.length > 0 ? 4 : 16,
           }}
         >
+          <InfoCircleOutlined style={{ marginRight: 6 }} />
           {description}
         </Text>
       ) : null}

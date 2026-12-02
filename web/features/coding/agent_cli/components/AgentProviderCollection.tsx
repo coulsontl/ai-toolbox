@@ -14,14 +14,16 @@ export interface AgentProviderCollectionProps {
   supportsModelFetch: boolean;
   modelManagement: boolean;
   providerMode: AgentProviderMode;
+  gatewayProtocol: string;
+  statusDirect: boolean;
+  gatewayRunning: boolean;
+  localizedToolName: string;
   takeoverActive: boolean;
-  canRestoreDirect: boolean;
   canDragProviders: boolean;
   batch: ProviderBatchSelection<string>;
   busyProviderId: string | null;
   applyingProviderId: string | null;
   takeoverBusy: boolean;
-  unapplyBusy: boolean;
   modelSelectionProviderId: string | null;
   selectedModelIdsByProvider: Record<string, string[]>;
   handlers: AgentProviderCardHandlers;
@@ -41,14 +43,16 @@ const AgentProviderCollection: React.FC<AgentProviderCollectionProps> = ({
   supportsModelFetch,
   modelManagement,
   providerMode,
+  gatewayProtocol,
+  statusDirect,
+  gatewayRunning,
+  localizedToolName,
   takeoverActive,
-  canRestoreDirect,
   canDragProviders,
   batch,
   busyProviderId,
   applyingProviderId,
   takeoverBusy,
-  unapplyBusy,
   modelSelectionProviderId,
   selectedModelIdsByProvider,
   handlers,
@@ -70,14 +74,16 @@ const AgentProviderCollection: React.FC<AgentProviderCollectionProps> = ({
         supportsModelFetch={supportsModelFetch}
         modelManagement={modelManagement}
         providerMode={providerMode}
+        gatewayProtocol={gatewayProtocol}
+        statusDirect={statusDirect}
+        gatewayRunning={gatewayRunning}
+        localizedToolName={localizedToolName}
         takeoverActive={takeoverActive}
-        canRestoreDirect={canRestoreDirect}
         canDragProviders={canDragProviders}
         batch={batch}
         busy={busyProviderId === item.provider.id}
         takeoverBusy={takeoverBusy}
         applying={applyingProviderId === item.provider.id}
-        unapplyBusy={unapplyBusy}
         modelSelectionMode={modelSelectionProviderId === item.provider.id}
         selectedModelIds={selectedModelIdsByProvider[item.provider.id] ?? []}
         handlers={handlers}

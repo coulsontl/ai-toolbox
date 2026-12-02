@@ -1,7 +1,8 @@
 import React from 'react';
-import { Button, Space, Tag, Typography } from 'antd';
+import { Button, Space, Tooltip, Typography } from 'antd';
 import {
   ApiOutlined,
+  CheckOutlined,
   CopyOutlined,
   DeleteOutlined,
   EditOutlined,
@@ -10,7 +11,12 @@ import {
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
+import { BarChart2 } from 'lucide-react';
+import AppliedTag from '@/components/common/AppliedTag';
+import ProxyTag from '@/components/common/ProxyTag';
 import ProviderNameLink from '@/components/common/ProviderNameLink';
+import { isPluginRoutedProvider } from '@/features/coding/shared/gateway';
 import type { ProviderBatchSelection } from '@/features/coding/shared/providerList';
 import type { ProviderViewMode } from '@/features/coding/shared/providerList/useProviderListViewPrefs';
 import {
@@ -37,6 +43,7 @@ import type {
   AgentProvider,
   AgentProviderMode,
 } from '@/services/pluginAgentsApi';
+import { agentProviderNeedsGatewayProxy } from '../utils/agentGatewayProxyNeed';
 
 const { Text } = Typography;
 
@@ -44,8 +51,16 @@ export interface AgentProviderCardHandlers {
   onEdit: (provider: AgentProvider) => void;
   onCopy: (provider: AgentProvider) => void;
   onDelete: (provider: AgentProvider) => void;
-  onApply: (provider: AgentProvider) => void;
-  onUnapply: () => void;
+  /** Apply the provider's own endpoint (protocol matches the CLI). */
+  onApplyDirect: (provider: AgentProvider) => void;
+  /** Apply the provider through the local gateway (protocol/plugin needs it). */
+  onApplyWithProxy: (provider: AgentProvider) => void;
+  /** Move an applied-direct provider onto the gateway. */
+  onEngageProxy: (provider: AgentProvider) => void;
+  /** Switch the gateway's primary provider to this row. */
+  onSwitchProxy: (provider: AgentProvider) => void;
+  /** Leave the gateway and apply this provider's endpoint directly. */
+  onRestoreDirectProvider: (provider: AgentProvider) => void;
   onToggleDisabled: (provider: AgentProvider, enabled: boolean) => void;
   onSyncPluginModels: (provider: AgentProvider) => void;
   onTestConnectivity: (provider: AgentProvider) => void;
@@ -71,8 +86,15 @@ export interface AgentProviderCardProps {
   modelManagement: boolean;
   /** `gateway_only` applies through the gateway; direct modes write the endpoint. */
   providerMode: AgentProviderMode;
+  /** The protocol the manifest declares (compared with `provider.apiFormat`). */
+  gatewayProtocol: string;
+  /** The current takeover wrote a direct endpoint instead of the gateway URL. */
+  statusDirect: boolean;
+  /** Whether the local proxy gateway is running; gates the proxy buttons. */
+  gatewayRunning: boolean;
+  /** Localized CLI name, interpolated into the protocol-mismatch hint. */
+  localizedToolName: string;
   takeoverActive: boolean;
-  canRestoreDirect: boolean;
   canDragProviders: boolean;
   batch: ProviderBatchSelection<string>;
   /** Test / plugin-sync work on this card; it never spins the apply button. */
@@ -81,7 +103,6 @@ export interface AgentProviderCardProps {
   takeoverBusy: boolean;
   /** This card's apply is in flight. */
   applying: boolean;
-  unapplyBusy: boolean;
   modelSelectionMode: boolean;
   selectedModelIds: string[];
   handlers: AgentProviderCardHandlers;
@@ -94,10 +115,16 @@ export interface AgentProviderCardProps {
  *
  * The interaction model comes from `providers.mode`, not from the visual card
  * style: `multi_catalog` has no per-provider apply (a provider is never
- * "applied"; one model is made default), so no primary action is passed and
- * its cells use the per-provider enable switch in the action slot. A CLI that
- * happens to use the `opencode` card style but declares `gateway_only` /
+ * "applied"; one model is made default), so no apply/proxy buttons are passed
+ * and its cells use the per-provider enable switch in the action slot. A CLI
+ * that happens to use the `opencode` card style but declares `gateway_only` /
  * `single_active` still gets the apply action.
+ *
+ * For the two apply modes the card mirrors `CodexProviderCard`'s state machine
+ * (see `utils/agentGatewayProxyNeed.ts` for the "must use the gateway?"
+ * predicate): applied-direct → 网关代理; applied-proxied → 恢复直连 (locked when
+ * the provider cannot run without the gateway); unapplied → 应用 (direct when
+ * the protocol matches) or 应用并代理; another row while proxied → 切换代理.
  */
 const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
   provider,
@@ -106,57 +133,225 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
   supportsModelFetch,
   modelManagement,
   providerMode,
+  gatewayProtocol,
+  statusDirect,
+  gatewayRunning,
+  localizedToolName,
   takeoverActive,
-  canRestoreDirect,
   canDragProviders,
   batch,
   busy,
   takeoverBusy,
   applying,
-  unapplyBusy,
   modelSelectionMode,
   selectedModelIds,
   handlers,
 }) => {
   const { t } = useTranslation();
-
-  const showsUnapply = takeoverActive && provider.isApplied;
-  // A plugin agent never talks to the upstream provider directly: applying
-  // writes the gateway URL into the agent's own config, and unapplying
-  // restores the agent's official configuration (Antigravity goes back to
-  // Google login). This is NOT the native CLIs' "restore direct", so protocol
-  // comparison must not gate it; only a missing backup makes unapply
-  // impossible.
-  const unapplyUnavailable = provider.isApplied && takeoverActive && !canRestoreDirect;
-  const primaryBlockedReason = provider.isDisabled
-    ? t('agentCli.disabled')
-    : showsUnapply && unapplyUnavailable
-      ? t('agentCli.state.restoreUnavailable')
-      : undefined;
-  const primaryBlocked = provider.isDisabled || (showsUnapply && unapplyUnavailable);
+  const navigate = useNavigate();
 
   // `multi_catalog` writes every provider into one catalog and has no
-  // per-provider apply action; `single_active` applies one provider directly
-  // and unapplying restores the official configuration.
+  // per-provider apply action.
   const isMultiCatalog = providerMode === 'multi_catalog';
-  // Only the card whose action is running spins; every other apply/unapply is
-  // disabled while the config file is being rewritten.
-  const primaryLoading = showsUnapply ? unapplyBusy : applying;
-  const primaryTakeoverBlocked = takeoverBusy && !primaryLoading;
+  /**
+   * The exact question the Codex card asks: a `gateway_only` agent, a
+   * plugin-backed row, or a protocol that differs from `gateway.protocol` can
+   * never be written as a direct endpoint.
+   */
+  const needsGatewayProxy = React.useMemo(
+    () => agentProviderNeedsGatewayProxy(provider, providerMode, gatewayProtocol),
+    [gatewayProtocol, provider, providerMode],
+  );
+  /**
+   * `direct` on the takeover status tells whether the current takeover wrote
+   * the provider's own endpoint. A takeover without that flag is a gateway
+   * takeover, so the card shows the proxy state (the same meaning as the native
+   * CLIs' `gatewayProxyActive`).
+   */
+  const gatewayProxyActive = takeoverActive && !statusDirect;
+  const showRuntimeApplied = provider.isApplied && takeoverActive;
+  const showProxyTag = showRuntimeApplied && gatewayProxyActive;
+  // Every apply/proxy action rewrites the same config file. While one is in
+  // flight, the other actions on every card stay disabled; only the running
+  // one spins (`applying` / `unapplyBusy` own their own loading).
+  const actionsBlocked = takeoverBusy && !applying;
+
+  // Applied direct (`single_active`): the only remaining runtime move is onto
+  // the gateway. `gateway_only` never reaches this branch (its takeovers are
+  // always proxied).
+  const showGatewayProxyAction =
+    !isMultiCatalog &&
+    showRuntimeApplied &&
+    !gatewayProxyActive &&
+    providerMode === 'single_active' &&
+    !provider.isDisabled;
+  // Applied proxied: restore direct only when the provider can actually run
+  // without the gateway. `gateway_only` and plugin-routed rows keep the
+  // takeover and explain why on hover.
+  const canShowRestoreDirect =
+    !isMultiCatalog && showRuntimeApplied && gatewayProxyActive && !needsGatewayProxy;
+  const canShowRestoreDirectUnavailable =
+    !isMultiCatalog && showRuntimeApplied && gatewayProxyActive && needsGatewayProxy;
+  // Another third-party row while the gateway owns the runtime: switch the
+  // gateway's primary provider to it. A disabled row stays visible but locked,
+  // so the card says why it cannot take over.
+  const canSwitchProxy =
+    !isMultiCatalog &&
+    gatewayProxyActive &&
+    !showRuntimeApplied &&
+    !provider.isDisabled;
+  const showLockedApply =
+    !isMultiCatalog &&
+    gatewayProxyActive &&
+    !showRuntimeApplied &&
+    provider.isDisabled;
+  const showApplyWithProxyAction =
+    !isMultiCatalog &&
+    !gatewayProxyActive &&
+    !showRuntimeApplied &&
+    needsGatewayProxy;
+  const showDirectApplyAction =
+    !isMultiCatalog &&
+    !gatewayProxyActive &&
+    !showRuntimeApplied &&
+    !needsGatewayProxy;
+
+  /**
+   * The restore-direct hint splits by the reason the provider cannot run
+   * direct. The protocol sentence names the CLI; the gateway-only and plugin
+   * sentences name the structural block instead.
+   */
+  const restoreDirectUnavailableTitle = providerMode === 'gateway_only'
+    ? t('gateway.proxy.restoreDirectUnavailableHintGatewayOnly')
+    : (Boolean(provider.pluginProviderId)
+        || isPluginRoutedProvider({ meta: provider.meta, baseUrl: provider.baseUrl }))
+      ? t('gateway.proxy.restoreDirectUnavailableHintPlugin')
+      : t('gateway.proxy.restoreDirectUnavailableHintProtocol', { cli: localizedToolName });
+
+  const applyWithProxyDisabled = provider.isDisabled || !gatewayRunning || actionsBlocked;
+  const applyWithProxyTooltip = provider.isDisabled
+    ? t('agentCli.disabled')
+    : !gatewayRunning
+      ? t('gateway.proxy.needGatewayRunningTooltip')
+      : t('gateway.proxy.applyWithProxyHint');
+
+  // The only action that lives in `primaryAction` is the direct apply — the
+  // same split the Codex card makes (proxy variants live in `gatewayActions`).
   const primaryAction: ProviderCardActions['primaryAction'] | undefined =
-    isMultiCatalog
-      ? undefined
-      : {
-      label: showsUnapply ? t('agentCli.unapply') : t('agentCli.apply'),
-      onClick: () => (showsUnapply ? handlers.onUnapply() : handlers.onApply(provider)),
-      loading: primaryLoading,
-      disabled: primaryBlocked || primaryTakeoverBlocked,
-      disabledReason: primaryBlockedReason,
-      // `locked` keeps the greyed action visible with its reason; the shared
-      // renderer reads `tooltip` on that branch.
-      locked: primaryBlocked,
-      tooltip: primaryBlocked ? primaryBlockedReason : undefined,
-    };
+    showDirectApplyAction
+      ? {
+          label: t('agentCli.apply'),
+          icon: <CheckOutlined />,
+          onClick: () => handlers.onApplyDirect(provider),
+          loading: applying,
+          disabled: provider.isDisabled || actionsBlocked,
+          disabledReason: provider.isDisabled ? t('agentCli.disabled') : undefined,
+        }
+      : undefined;
+
+  /**
+   * The apply / proxy matrix, identical to `CodexProviderCard`:
+   *
+   * 1. applied direct → 网关代理;
+   * 2. applied proxied → 恢复直连 (clickable when the protocol matches,
+   *    locked otherwise);
+   * 3. not applied, not proxied → 应用 (direct) or 应用并代理;
+   * 4. gateway owns the runtime, another row → 切换代理 (or a locked 应用 when
+   *    that row is disabled).
+   */
+  const gatewayActions = (
+    <>
+      {showGatewayProxyAction && (
+        <Tooltip
+          title={
+            gatewayRunning
+              ? t('gateway.proxy.singleHint')
+              : t('gateway.proxy.needGatewayRunningTooltip')
+          }
+        >
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<ApiOutlined />}
+              onClick={() => handlers.onEngageProxy(provider)}
+              disabled={!gatewayRunning || actionsBlocked}
+              loading={applying}
+            >
+              {t('gateway.proxy.singleButton')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {canShowRestoreDirect && (
+        <Tooltip title={t('gateway.proxy.restoreDirectHint')}>
+          <Button
+            type="link"
+            size="small"
+            onClick={() => handlers.onRestoreDirectProvider(provider)}
+            disabled={actionsBlocked}
+            loading={applying}
+          >
+            {t('gateway.proxy.restoreDirectButton')}
+          </Button>
+        </Tooltip>
+      )}
+      {canShowRestoreDirectUnavailable && (
+        <Tooltip title={restoreDirectUnavailableTitle}>
+          <Button type="link" size="small" disabled>
+            {t('gateway.proxy.restoreDirectButton')}
+          </Button>
+        </Tooltip>
+      )}
+      {showApplyWithProxyAction && (
+        <Tooltip title={applyWithProxyTooltip}>
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckOutlined />}
+              onClick={() => handlers.onApplyWithProxy(provider)}
+              disabled={applyWithProxyDisabled}
+              loading={applying}
+            >
+              {t('gateway.proxy.applyWithProxyButton')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {canSwitchProxy && (
+        <Tooltip
+          title={
+            gatewayRunning
+              ? t('gateway.proxy.switchPrimaryHint')
+              : t('gateway.proxy.needGatewayRunningTooltip')
+          }
+        >
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckOutlined />}
+              onClick={() => handlers.onSwitchProxy(provider)}
+              disabled={!gatewayRunning || actionsBlocked}
+              loading={applying}
+            >
+              {t('gateway.proxy.switchPrimaryButton')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {showLockedApply && (
+        <Tooltip title={t('agentCli.disabled')}>
+          <span>
+            <Button type="link" size="small" icon={<CheckOutlined />} disabled>
+              {t('agentCli.apply')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+    </>
+  );
 
   const providerState: ProviderCardState = {
     isDisabled: provider.isDisabled,
@@ -165,7 +360,7 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
       ? { label: t('plugins.kind.provider'), providerId: provider.pluginProviderId }
       : undefined,
     dimmed: provider.isDisabled,
-    accent: provider.isApplied ? 'applied' : undefined,
+    accent: showRuntimeApplied ? 'applied' : undefined,
     draggable: canDragProviders,
     sortableId: provider.id,
     selectable: batch.selectionMode && batch.isSelectable(provider.id),
@@ -192,6 +387,7 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
     // list would become unreachable after switching to the compact layout.
     onAddModel: modelManagement ? () => handlers.onAddModel(provider) : undefined,
     onTestConnectivity: () => handlers.onTestConnectivity(provider),
+    gatewayActions,
     primaryAction,
   };
 
@@ -251,11 +447,33 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
 
   const modelSection = buildModelSection();
 
-  /** The state tags of a provider, shared by both layouts. */
+  /**
+   * The state tags of a provider, shared by both layouts: the same
+   * `AppliedTag` / `ProxyTag` / statistics pair the Codex card uses. The
+   * disabled state is carried by `dimmed` and the switch itself, so the tag row
+   * does not repeat it.
+   */
   const statusTags = (
     <>
-      {provider.isApplied ? <Tag color="blue">{t('agentCli.applied')}</Tag> : null}
-      {provider.isDisabled ? <Tag>{t('agentCli.disabled')}</Tag> : null}
+      {showRuntimeApplied ? <AppliedTag>{t('agentCli.applied')}</AppliedTag> : null}
+      {showProxyTag ? <ProxyTag>{t('gateway.proxy.proxyTag')}</ProxyTag> : null}
+      {showProxyTag ? (
+        <Tooltip title={t('gateway.proxy.statisticsTooltip')}>
+          <BarChart2
+            size={14}
+            aria-label={t('gateway.proxy.statisticsTooltip')}
+            onClick={(event) => {
+              event.stopPropagation();
+              navigate('/gateway/statistics');
+            }}
+            style={{
+              color: 'var(--color-text-tertiary)',
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          />
+        </Tooltip>
+      ) : null}
     </>
   );
 
@@ -384,7 +602,14 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
           title: <ProviderNameLink name={provider.name} baseUrl={provider.baseUrl} />,
           statusTags,
           sections: buildDetailSections(),
-          primaryActions: renderProviderPrimaryAction(primaryAction),
+          // The panel renders the same computed actions the grid cell does, so
+          // "the sidebar offers what the card offers" is a fact about the code.
+          primaryActions: (
+            <>
+              {gatewayActions}
+              {renderProviderPrimaryAction(primaryAction)}
+            </>
+          ),
           secondaryActions: (
             <Space size={4} wrap>
               <Button

@@ -73,7 +73,7 @@ interface RepositoryFormValues {
   directory: string;
 }
 
-const TOOL_ORDER = ['opencode', 'claude', 'claude_desktop', 'codex', 'grok', 'geminicli', 'antigravity', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh'];
+const TOOL_ORDER = ['opencode', 'claude', 'claude_desktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh'];
 
 // Static keys (not template literals) so the i18n key scanner sees every one.
 const EXCLUDE_PATTERN_ISSUE_MESSAGE_KEYS: Record<RustRegexIssue, string> = {

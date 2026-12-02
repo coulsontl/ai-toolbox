@@ -49,6 +49,11 @@ export function useProviderListViewPrefs(moduleKey: string): ProviderListViewPre
   const setViewMode = React.useCallback(
     (mode: ProviderViewMode) => {
       setViewModeState(mode);
+      // The manifest may not have supplied the shared key yet; an empty key
+      // must never reach the backend or the shared cache.
+      if (!moduleKey) {
+        return;
+      }
       const cached = readCachedProviderListState();
       patchCachedProviderListState({
         view_modes: { ...cached.view_modes, [moduleKey]: mode },

@@ -309,7 +309,6 @@ const CLI_TARGETS: &[(&str, &str, &str)] = &[
     ("grok", "Grok CLI", "gateway_takeover"),
     ("kimi", "Kimi CLI", "gateway_takeover"),
     ("geminicli", "Gemini CLI", "gateway_takeover"),
-    ("antigravity", "Antigravity", "gateway_takeover"),
     ("zcode", "ZCode", "direct_plugin_route"),
     ("workbuddy", "WorkBuddy", "direct_plugin_route"),
     ("codebuddy", "CodeBuddy", "direct_plugin_route"),
@@ -321,13 +320,6 @@ const CLI_TARGETS: &[(&str, &str, &str)] = &[
     ("hermes", "Hermes", "direct_plugin_route"),
     ("dsh", "DSH", "direct_plugin_route"),
 ];
-
-/// Antigravity CLI (`agy`) has no custom-provider path: it only supports
-/// Google OAuth plus an optional GCP project, and the module explicitly
-/// rejects API keys and custom base URLs. Writing a fake provider would look
-/// configured while never working.
-const ANTIGRAVITY_REASON: &str =
-    "Antigravity CLI 只支持 Google 官方 OAuth，没有自定义供应商/API Key/Base URL 入口，无法接入插件 provider。";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -388,16 +380,13 @@ enum FileCli {
 pub fn cli_targets() -> Vec<PluginCliTarget> {
     CLI_TARGETS
         .iter()
-        .map(|(cli_key, label, mode)| {
-            let supported = *cli_key != "antigravity";
-            PluginCliTarget {
-                cli_key: (*cli_key).to_string(),
-                label: (*label).to_string(),
-                mode: (*mode).to_string(),
-                supported,
-                reason: (!supported).then(|| ANTIGRAVITY_REASON.to_string()),
-                icon: None,
-            }
+        .map(|(cli_key, label, mode)| PluginCliTarget {
+            cli_key: (*cli_key).to_string(),
+            label: (*label).to_string(),
+            mode: (*mode).to_string(),
+            supported: true,
+            reason: None,
+            icon: None,
         })
         .collect()
 }
@@ -1872,9 +1861,6 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
         Some(agent) => agent.cli_key(),
         None => normalize_cli_key(&input.cli_key)?,
     };
-    if cli_key == "antigravity" {
-        return Err(ANTIGRAVITY_REASON.to_string());
-    }
     // The built-in model router is not hosted by a Bun plugin, so it never
     // appears in the host's provider listing; its virtual row is derived from
     // the enabled routes instead.
@@ -2432,9 +2418,6 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
         Some(agent) => agent.cli_key(),
         None => normalize_cli_key(&cli_key)?,
     };
-    if cli_key == "antigravity" {
-        return Err(ANTIGRAVITY_REASON.to_string());
-    }
     let is_model_router = is_model_router_provider(&plugin_provider_id, None);
     // Custom channels are stored in SQLite too; they never need the Bun host,
     // so skip the plugin listing entirely.
@@ -3001,7 +2984,6 @@ mod tests {
                 "grok",
                 "kimi",
                 "geminicli",
-                "antigravity",
                 "zcode",
                 "workbuddy",
                 "codebuddy",
@@ -3020,17 +3002,9 @@ mod tests {
                 "gateway_takeover" | "direct_plugin_route"
             ));
             assert!(target.icon.is_none(), "static tabs carry no agent icon");
+            assert!(target.supported);
+            assert!(target.reason.is_none());
         }
-        let antigravity = targets
-            .iter()
-            .find(|target| target.cli_key == "antigravity")
-            .unwrap();
-        assert!(!antigravity.supported);
-        assert!(antigravity.reason.is_some());
-        assert!(targets
-            .iter()
-            .filter(|target| target.cli_key != "antigravity")
-            .all(|target| target.supported && target.reason.is_none()));
     }
 
     #[test]

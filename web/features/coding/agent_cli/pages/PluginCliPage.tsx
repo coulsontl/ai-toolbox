@@ -11,7 +11,9 @@ import AgentOfficialAccountDetailsModal from '@/features/coding/agent_cli/compon
 import AgentPageNotices from '@/features/coding/agent_cli/components/AgentPageNotices';
 import AgentProviderCollection from '@/features/coding/agent_cli/components/AgentProviderCollection';
 import AgentProviderFormModal from '@/features/coding/agent_cli/components/AgentProviderFormModal';
-import AgentProviderSection from '@/features/coding/agent_cli/components/AgentProviderSection';
+import AgentProviderSection, {
+  AGENT_PROVIDER_SORT_MODES,
+} from '@/features/coding/agent_cli/components/AgentProviderSection';
 import FetchModelsModal from '@/components/common/FetchModelsModal';
 import ModelFormModal from '@/components/common/ModelFormModal';
 import type { ModelFormCapability } from '@/components/common/ModelFormModal';
@@ -19,11 +21,11 @@ import ProviderConnectivityTestModal from '@/features/coding/shared/providerConn
 import SectionSidebarLayout from '@/components/layout/SectionSidebarLayout/SectionSidebarLayout';
 import SidebarSettingsModal from '@/components/common/SidebarSettingsModal';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
-import type { ProviderSortMode } from '@/features/coding/shared/providerList';
 import {
+  useProviderListSort,
   useProviderListViewPrefs,
   type ProviderViewMode,
-} from '@/features/coding/shared/providerList/useProviderListViewPrefs';
+} from '@/features/coding/shared/providerList';
 import PluginPanelSlot from '@/features/coding/plugins/components/PluginPanelSlot';
 import { usePluginBridgeTheme } from '@/features/coding/plugins/utils/pluginPageTheme';
 import { SessionManagerPanel } from '@/features/coding/shared/sessionManager';
@@ -115,6 +117,7 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
     loading,
     loadError,
     loadAll,
+    configVersion,
     official,
   } = useAgentCliData(agentId);
 
@@ -133,8 +136,19 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
   const sidebarHidden = sidebarHiddenByPage.agent_cli;
   const [collapsed, setCollapsed] = React.useState(false);
   const [keyword, setKeyword] = React.useState('');
-  const [sortMode, setSortMode] = React.useState<ProviderSortMode>('custom');
-  const { viewMode, setViewMode } = useProviderListViewPrefs(`agent:${agentId}`);
+  // Sibling agents that declare the same `storage.providerScope` (the built-in
+  // Antigravity App/CLI pair) share one provider-list preference key, so a
+  // sort or layout change on one page is already in effect on the other. The
+  // manifest loads asynchronously; until then the key is empty and the hooks
+  // neither persist nor hydrate an empty key.
+  const prefsKey = agent
+    ? (agent.storage?.providerScope?.trim() || (agentId ? `agent:${agentId}` : ''))
+    : '';
+  const { sortMode: storedSortMode, setSortMode } = useProviderListSort(prefsKey);
+  const { viewMode, setViewMode } = useProviderListViewPrefs(prefsKey);
+  // `recent` is part of the shared preset but agent rows carry no last-used
+  // timestamp; a stored mode outside this page's set falls back to custom.
+  const sortMode = AGENT_PROVIDER_SORT_MODES.includes(storedSortMode) ? storedSortMode : 'custom';
   const bridgeTheme = usePluginBridgeTheme();
 
   // The apply/re-apply success toasts must mention the restart requirement,
@@ -174,6 +188,10 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
     [providers],
   );
   const takeoverActive = Boolean(status && status.state !== 'not_taken_over');
+  // `direct` says the current takeover wrote the provider's own endpoint; a
+  // takeover without it routes through the local gateway.
+  const statusDirect = status?.direct === true;
+  const gatewayProxyActive = takeoverActive && !statusDirect;
   // The account card cannot answer a provider query, and leaving it in would
   // make "no matches" look like a list that still has a member.
   const showManagedOfficialCard = official.managedEnabled && keyword.trim() === '';
@@ -262,7 +280,12 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
       accounts={official.officialAccounts}
       loading={official.officialAccountsLoading}
       error={official.officialAccountsError}
-      takeoverActive={takeoverActive}
+      isOfficialActive={!takeoverActive}
+      gatewayProxyActive={gatewayProxyActive}
+      canRestoreOfficial={status?.canRestoreDirect === true}
+      applyingOfficial={providerActions.unapplyBusy}
+      takeoverBusy={providerActions.takeoverBusy}
+      onApplyOfficial={() => void providerActions.handleApplyOfficial()}
       oauthPending={official.officialOauthPending}
       pending={official.officialPending}
       sortableId={OFFICIAL_ACCOUNT_CARD_ID}
@@ -370,13 +393,15 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
           cardStyle={agent.ui.cardStyle} supportsModelFetch={agent.ui.supportsModelFetch}
           modelManagement={modelManagement}
           providerMode={providerMode}
+          gatewayProtocol={agent.gateway.protocol}
+          statusDirect={statusDirect}
+          gatewayRunning={status?.gatewayRunning === true}
+          localizedToolName={localizedName}
           takeoverActive={takeoverActive}
-          canRestoreDirect={status?.canRestoreDirect === true}
           canDragProviders={canDragProviders} batch={collection.batch}
           busyProviderId={providerActions.busyProviderId}
           applyingProviderId={providerActions.applyingProviderId}
           takeoverBusy={providerActions.takeoverBusy}
-          unapplyBusy={providerActions.unapplyBusy}
           modelSelectionProviderId={modelManager.modelSelectionProviderId}
           selectedModelIdsByProvider={modelManager.selectedModelIdsByProvider}
           handlers={providerCardHandlers}
@@ -396,6 +421,7 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
             toolName={localizedName}
             promptFileName={firstPromptTarget}
             collapseKey={`agent-cli-prompt-${agent.id}`}
+            refreshKey={configVersion}
             onUpdated={() => void loadAll(true)}
             targetFileOptions={
               promptTargetFiles.length > 1

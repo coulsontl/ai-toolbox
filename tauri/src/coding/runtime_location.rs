@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use crate::coding::open_code::shell_env;
 use crate::coding::{
-    antigravity, claude_code, codebuddy, codex, dsh, gemini_cli, grok, hermes, kimi, oh_my_pi,
-    omo_native, open_claw, open_code, pi, workbuddy, zcode,
+    claude_code, codebuddy, codex, dsh, gemini_cli, grok, hermes, kimi, oh_my_pi, omo_native,
+    open_claw, open_code, pi, workbuddy, zcode,
 };
 use crate::db::helpers::{db_get, db_patch_fields};
 use crate::db::schema::{Cli, CliConfigKind, DbTable};
@@ -1825,22 +1825,12 @@ pub async fn get_antigravity_runtime_location_async(
 }
 
 async fn resolve_antigravity_runtime_location_uncached_async(
-    db: &crate::db::SqliteDbState,
+    _db: &crate::db::SqliteDbState,
 ) -> Result<RuntimeLocationInfo, String> {
-    let path_info =
-        get_custom_path_from_record(db, DbTable::CliConfig(Cli::Antigravity, CliConfigKind::Common), "common", |value| {
-            crate::coding::antigravity::adapter::from_db_value_common(value)
-                .root_dir
-                .filter(|path| !path.trim().is_empty())
-        })
-        .await;
-
-    let (path, source) = if let Some(path) = path_info {
-        (PathBuf::from(path), "custom".to_string())
-    } else {
-        resolve_antigravity_path_without_db()
-    };
-
+    // The native Antigravity provider/common-config tables are gone. The CLI
+    // plugin still needs a runtime root for session import, so resolve it from
+    // env > shell profile > default only (no DB-backed custom root).
+    let (path, source) = resolve_antigravity_path_without_db();
     Ok(build_runtime_location(path, source))
 }
 
@@ -1940,8 +1930,9 @@ fn antigravity_prompt_path_for_location(location: &RuntimeLocationInfo) -> PathB
             }
         }
     }
-    antigravity::get_antigravity_prompt_path()
-        .unwrap_or_else(|_| PathBuf::from(antigravity::DEFAULT_ANTIGRAVITY_PROMPT_FILE))
+    dirs::home_dir()
+        .map(|home| home.join(".gemini").join("config").join("GEMINI.md"))
+        .unwrap_or_else(|| PathBuf::from("~/.gemini/config/GEMINI.md"))
 }
 
 /// `$HOME/.gemini` as seen by `agy` (all global rule targets live under it).
@@ -2038,10 +2029,7 @@ pub async fn get_antigravity_prompt_wsl_target_path_async(db: &crate::db::Sqlite
 /// the WSL/SSH target is a fixed path rather than one derived from the
 /// (host-side) runtime root directory.
 fn antigravity_prompt_wsl_target_path() -> String {
-    format!(
-        "~/.gemini/config/{}",
-        antigravity::DEFAULT_ANTIGRAVITY_PROMPT_FILE
-    )
+    "~/.gemini/config/GEMINI.md".to_string()
 }
 
 pub fn get_openclaw_runtime_location_sync(
@@ -2761,24 +2749,38 @@ fn resolve_gemini_cli_path_without_db() -> (PathBuf, String) {
     )
 }
 
+fn antigravity_root_dir_from_home_override(home_dir: &str) -> Option<PathBuf> {
+    let trimmed = home_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.file_name().and_then(|name| name.to_str()) == Some("antigravity-cli") {
+        Some(candidate)
+    } else {
+        Some(candidate.join(".gemini").join("antigravity-cli"))
+    }
+}
+
 fn resolve_antigravity_path_without_db() -> (PathBuf, String) {
-    if let Some(env_root_dir) = antigravity::get_antigravity_root_dir_from_env() {
+    if let Some(env_root_dir) = std::env::var("ANTIGRAVITY_CLI_HOME")
+        .ok()
+        .and_then(|value| antigravity_root_dir_from_home_override(&value))
+    {
         return (env_root_dir, "env".to_string());
     }
 
-    if let Some(shell_root_dir) = shell_env::get_env_from_shell_config(
-        antigravity::ANTIGRAVITY_CLI_HOME_ENV_KEY,
-    )
-    .and_then(|home_dir| antigravity::get_antigravity_root_dir_from_home_override(&home_dir))
+    if let Some(shell_root_dir) =
+        shell_env::get_env_from_shell_config("ANTIGRAVITY_CLI_HOME")
+            .and_then(|home_dir| antigravity_root_dir_from_home_override(&home_dir))
     {
         return (shell_root_dir, "shell".to_string());
     }
 
-    (
-        antigravity::get_antigravity_default_root_dir()
-            .unwrap_or_else(|_| PathBuf::from("~/.gemini/antigravity-cli")),
-        "default".to_string(),
-    )
+    let default_root_dir = dirs::home_dir()
+        .map(|home| home.join(".gemini").join("antigravity-cli"))
+        .unwrap_or_else(|| PathBuf::from("~/.gemini/antigravity-cli"));
+    (default_root_dir, "default".to_string())
 }
 
 fn resolve_pi_path_without_db() -> (PathBuf, String) {

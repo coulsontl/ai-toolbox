@@ -5463,13 +5463,7 @@ pub async fn select_codex_provider(
         );
     }
     let db = state.db();
-    let provider = query_codex_provider_by_id(&db, &id).await?;
     apply_config_internal(&db, &app, &id, false).await?;
-    if provider.category == "official" {
-        sync_codex_official_account_apply_status(&db, &id).await?;
-    } else {
-        clear_all_codex_official_account_apply_status(&db).await?;
-    }
     Ok(())
 }
 
@@ -5787,6 +5781,15 @@ async fn apply_config_internal_with_events<R: tauri::Runtime>(
 
     // Update is_applied status in SQLite.
     update_is_applied_status(db, provider_id).await?;
+    // Keep official account markers consistent no matter which path applied
+    // the provider (page, tray, gateway switch): only an official runtime may
+    // own account "applied" tags.
+    let provider = query_codex_provider_by_id(db, provider_id).await?;
+    if provider.category == "official" {
+        sync_codex_official_account_apply_status(db, provider_id).await?;
+    } else {
+        clear_all_codex_official_account_apply_status(db).await?;
+    }
 
     if emit_config_changed {
         let payload = if from_tray { "tray" } else { "window" };

@@ -172,8 +172,6 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
   });
   const isOfficialProvider = provider.category === 'official';
   const isLocalProvider = provider.id === LOCAL_CONFIG_ID;
-  // `__local__` is a local-file bridge, not a managed applied preset.
-  const showRuntimeApplied = isApplied && !isLocalProvider;
   const settingsConfigApiFormat = settingsConfig as {
     apiFormat?: unknown;
     api_format?: unknown;
@@ -240,6 +238,11 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
   const gatewayFailoverActive = isGatewayFailoverMode(gatewayMode);
   const gatewayAggregateActive = isGatewayAggregateMode(gatewayMode);
   const gatewayProxyActive = isGatewayProxyMode(gatewayMode);
+  // `__local__` is a local-file bridge, not a managed applied preset. The
+  // official subscription never routes through the gateway, so while the
+  // gateway owns the runtime it states 不参与代理, not 已应用.
+  const showRuntimeApplied =
+    isApplied && !isLocalProvider && !(isOfficialProvider && gatewayProxyActive);
   const priorityEntry = gatewayFailoverActive
     ? gatewayStatus?.provider_priorities.find((entry) => entry.provider_id === provider.id)
     : undefined;
@@ -366,6 +369,22 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.switchFailed', { error: errorMessage }));
+    } finally {
+      setSwitchingGatewayProvider(false);
+    }
+  };
+
+  /** Leave the gateway and restore the official 1P configuration. */
+  const handleApplyOfficialFromGateway = async () => {
+    setSwitchingGatewayProvider(true);
+    try {
+      const nextStatus = await switchProxyGatewayPrimaryProvider('claude', provider.id);
+      await onGatewayStatusChange?.(nextStatus);
+      refreshTrayAfterGatewayChange();
+      message.success(t('gateway.proxy.notice.restored'));
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      message.error(t('gateway.proxy.notice.restoreFailed', { error: errorMessage }));
     } finally {
       setSwitchingGatewayProvider(false);
     }
@@ -658,7 +677,16 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
   const showApplyWithProxyAction = showApplyAction && needsGatewayProxy;
   const showDirectApplyAction = showApplyAction && !needsGatewayProxy;
   const showGatewaySwitchAction = canSwitchGatewayProvider;
-  const showGatewayLockedApply = gatewayProxyActive && !isApplied && !canSwitchGatewayProvider;
+  const showGatewayLockedApply =
+    gatewayProxyActive && !isApplied && !canSwitchGatewayProvider && !isOfficialProvider;
+  // The official card is the way back out of gateway takeover: the backend
+  // atomically restores the 1P configuration when it becomes the primary.
+  const showApplyOfficialAction = gatewayProxyActive && isOfficialProvider;
+  const officialApplyDisabledReason = provider.isDisabled
+    ? t('common.disabled')
+    : !gatewayStatus?.can_restore_direct
+      ? t('gateway.proxy.applyOfficialUnavailableBackup')
+      : undefined;
   const applyWithProxyDisabled = provider.isDisabled || !gatewayCanApplyProxy;
 
   const gatewayActions = (
@@ -746,6 +774,26 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
         <Tooltip title={t('gateway.proxy.applyLockedTooltip')}>
           <span>
             <Button type="link" size="small" icon={<CheckOutlined />} disabled>
+              {t('claudecode.provider.apply')}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      {showApplyOfficialAction && (
+        <Tooltip
+          title={
+            officialApplyDisabledReason ?? t('gateway.proxy.applyOfficialHint')
+          }
+        >
+          <span>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckOutlined />}
+              onClick={() => void handleApplyOfficialFromGateway()}
+              disabled={Boolean(officialApplyDisabledReason)}
+              loading={switchingGatewayProvider}
+            >
               {t('claudecode.provider.apply')}
             </Button>
           </span>

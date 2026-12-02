@@ -472,6 +472,7 @@
     "proxy": {
       "singleButton": "Gateway Proxy",
       "singleHint": "Route this channel's requests through the local gateway",
+      "needGatewayRunningTooltip": "Start the local gateway first.",
       "applyWithProxyButton": "Apply with Proxy",
       "applyWithProxyHint": "This channel protocol requires the local gateway. Applying it will enable Gateway proxy for this CLI.",
       "applyWithProxyDisabledTooltip": "This channel protocol requires the local gateway. Start the gateway first.",
@@ -482,7 +483,11 @@
       "restoreDirectUnavailableHintProtocol": "This provider's API protocol differs from {{cli}}'s native protocol; direct mode would fail, so the gateway must stay for protocol conversion.",
       "restoreDirectUnavailableHintModel": "This provider's model names (with [1m] markers or non claude-* form) aren't recognized by {{cli}}'s model menu; direct mode would break, so the gateway must stay for model-name conversion.",
       "restoreDirectUnavailableHintBoth": "Both the API protocol and model names of this provider need gateway conversion; direct mode is unavailable.",
+      "restoreDirectUnavailableHintGatewayOnly": "Every channel of this plugin CLI must go through the local gateway; direct mode is unavailable.",
+      "restoreDirectUnavailableHintPlugin": "This channel is served by a plugin and is reachable only through the local gateway; direct mode is unavailable.",
       "applyLockedTooltip": "This CLI is routed through Gateway. Restore direct mode before switching channels.",
+      "applyOfficialHint": "Leave Gateway proxy and switch this CLI back to its official channel.",
+      "applyOfficialUnavailableBackup": "The original configuration backup is missing; cannot switch back to the official channel.",
       "commonConfigSaveLockedTooltip": "This CLI is routed through Gateway. Restore direct mode before saving common config.",
       "rootDirectorySaveLockedTooltip": "This CLI is routed through Gateway. Restore direct mode before changing the config root directory.",
       "notice": {
@@ -1318,9 +1323,6 @@
         "geminiCliSettings": "Gemini Settings",
         "geminiCliPrompt": "Gemini Global Prompt",
         "geminiCliOauth": "Gemini OAuth Credentials",
-        "antigravityEnv": "Antigravity CLI Environment",
-        "antigravitySettings": "Antigravity CLI Settings",
-        "antigravityPrompt": "Antigravity CLI Global Prompt",
         "zcodeProviderConfig": "ZCode Provider Config",
         "zcodePrompt": "ZCode Global Prompt",
         "zcodeCliConfig": "ZCode CLI Config",
@@ -1554,7 +1556,8 @@
       "hint": "Choose which modules to display in the top tab bar. Drag to reorder coding tabs.",
       "codingTabs": "Left",
       "otherModules": "Right",
-      "sort": "Sort"
+      "sort": "Sort",
+      "antigravityMovedToPlugins": "Antigravity / Antigravity CLI has moved to Plugins. Install or enable it in Plugins to control whether its tab is shown."
     },
     "proxy": {
       "modeLabel": "Proxy Mode",
@@ -3844,19 +3847,7 @@
     }
   },
   "antigravity": {
-    "title": "Antigravity CLI Configuration",
-    "configPath": "Configuration Path",
-    "openFolder": "Open Folder",
-    "viewDocs": "Documentation",
-    "refreshConfig": "Refresh Config",
-    "emptyText": "No provider configurations yet. Click the button above to add one.",
-    "prompts": "Global Prompts",
     "provider": {
-      "official": "Antigravity CLI Official Account",
-      "displayName": "Antigravity CLI Official Account",
-      "notes": "Notes",
-      "applied": "Applied",
-      "apply": "Apply",
       "officialAccountLocal": "Local official login",
       "officialAccountLocalTag": "Local",
       "officialAccountDeleteConfirm": "Are you sure you want to delete account \"{{name}}\"?",
@@ -3867,7 +3858,6 @@
       "officialAccount5hResetAt": "5h Reset Time",
       "officialAccountWeeklyLimit": "Weekly Limit",
       "officialAccountWeeklyResetAt": "Weekly Reset Time",
-      "officialAccountLastLimitRefreshAt": "Quota Refresh Time",
       "officialAccountLastError": "Last Error",
       "officialAccountTokenExpiresAt": "Token Expires At",
       "officialAccountAccessToken": "Access Token",
@@ -3876,55 +3866,10 @@
       "appliedCannotDelete": "Cannot delete applied account"
     },
     "officialAccounts": {
-      "title": "Antigravity CLI Accounts",
       "empty": "No saved accounts yet. Sign in to add one.",
-      "hint": "Switching writes the account's OAuth credentials to the OS credential store (gemini:antigravity), replacing the current login.",
-      "applyHint": "Switch Antigravity CLI to this account",
       "loginOauth": "OAuth Login",
-      "loggingIn": "Starting Antigravity CLI OAuth login...",
-      "loginSuccess": "Antigravity CLI account linked successfully!",
       "saveLocalSuccess": "Current local login saved",
-      "useDefault": "Use Default Configuration",
-      "refreshQuota": "Refresh Quota",
-      "refreshSuccess": "Quota refreshed successfully",
-      "viewDetails": "View Details"
-    },
-    "preview": {
-      "currentConfigTitle": "Current Antigravity CLI Configuration Preview"
-    },
-    "promptRules": {
-      "layeringHint": "Loading rules: Antigravity CLI layers ~/.gemini/config/GEMINI.md, ~/.gemini/config/AGENTS.md, ~/.gemini/GEMINI.md (shared with Gemini CLI), ~/.gemini/AGENTS.md, and ~/.gemini/config/rules/*.md under $HOME (independent of custom root directory).",
-      "optionConfigGemini": "~/.gemini/config/GEMINI.md (Recommended)",
-      "optionConfigGeminiHint": "Dedicated to Antigravity CLI without conflicting with Gemini CLI's ~/.gemini/GEMINI.md.",
-      "optionHomeGemini": "~/.gemini/GEMINI.md (Shared with Gemini CLI)",
-      "optionHomeGeminiHint": "Shared with Gemini CLI; applying, switching, or disabling a preset will overwrite or clear this file.",
-      "otherLocalFilesTitle": "Other Active Local Rule Files ({{count}})",
-      "tagSharedGemini": "Shared with Gemini CLI",
-      "tagRulesDir": "rules dir",
-      "previewFile": "Preview"
-    },
-    "rootPathSource": {
-      "customize": "Customize Config Directory",
-      "modal": {
-        "title": "Customize Antigravity CLI Config Directory",
-        "currentSource": "Current Source",
-        "sourceCustom": "In-App Setting",
-        "sourceEnv": "Environment Variable ANTIGRAVITY_CLI_HOME",
-        "sourceShell": "Shell Config ANTIGRAVITY_CLI_HOME",
-        "sourceDefault": "Default Path",
-        "customPath": "Config Directory",
-        "reset": "Reset to Default",
-        "description": "Antigravity CLI .env, settings.json, and tmp are derived from this directory; the global prompt is written to a rules file under $HOME/.gemini (default ~/.gemini/config/GEMINI.md) and does not follow this directory.",
-        "envWarningTitle": "Environment Variable Required",
-        "envWarningDesc": "App-level custom path only affects AI Toolbox. If Antigravity CLI itself should use it, set ANTIGRAVITY_CLI_HOME.",
-        "placeholder": "Enter or select Antigravity CLI root directory",
-        "saveSuccess": "Antigravity CLI root directory saved",
-        "resetSuccess": "Reset to default root directory",
-        "folderOnlyTitle": "Please select a folder",
-        "folderOnlyDesc": "Do not select a specific file. Antigravity CLI will derive .env, settings.json, and tmp inside the selected folder.",
-        "envHint": "Currently controlled by environment variable: {{path}}",
-        "shellHint": "Currently controlled by shell config: {{path}}"
-      }
+      "refreshSuccess": "Quota refreshed successfully"
     }
   },
   "openclaw": {
@@ -7808,6 +7753,7 @@
     "modelIdRequired": "Enter a model ID",
     "deleted": "Deleted",
     "appliedNotice": "The {{tool}} configuration is now taken over; restart {{tool}} to apply it",
+    "appliedDirectNotice": "Applied the {{tool}} configuration; restart {{tool}} to apply it",
     "unappliedNotice": "Unapplied; restart {{tool}} to use the official configuration",
     "deleteTitle": "Delete provider",
     "deleteConfirm": "Delete \"{{name}}\"?",
@@ -7816,6 +7762,7 @@
     "reappliedNotice": "Saved and re-engaged; restart {{tool}} to apply",
     "emptyHint": "Import a channel from the plugin market, or add an OpenAI-compatible provider manually.",
     "providerHint": "Provider requests go through the local proxy gateway; applying writes the gateway address into the plugin's config files.",
+    "providerHintDirect": "Same-protocol channels can connect directly or use the local gateway proxy; cross-protocol and plugin channels always go through the local gateway proxy.",
     "restartHint": "Restart {{tool}} after changing the gateway settings.",
     "pluginNotice": "Plugin notice",
     "filesTitle": "Configuration files",

@@ -1121,6 +1121,29 @@ fn emit_sync_requests<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
     let _ = _app.emit("wsl-sync-request-geminicli", ());
 }
 
+/// Clear every persisted official account's applied marker.
+pub async fn clear_all_gemini_cli_official_account_apply_status(
+    db: &crate::db::SqliteDbState,
+) -> Result<(), String> {
+    update_official_account_apply_status(db, None).await
+}
+
+/// Mirror the on-disk Gemini CLI login onto the persisted official accounts of
+/// `provider_id`, the same way the Codex/Grok/Kimi apply paths do. No official
+/// runtime on disk clears every marker.
+pub async fn sync_gemini_cli_official_account_apply_status(
+    db: &crate::db::SqliteDbState,
+    provider_id: &str,
+) -> Result<(), String> {
+    let local_auth = read_oauth_creds_from_disk(db).await?;
+    if !auth_has_official_runtime(&local_auth) {
+        return update_official_account_apply_status(db, None).await;
+    }
+    let account = find_matching_official_account(db, provider_id, &local_auth).await?;
+    update_official_account_apply_status(db, account.as_ref().map(|account| account.id.as_str()))
+        .await
+}
+
 pub async fn ensure_gemini_cli_provider_has_no_official_accounts(
     db: &crate::db::SqliteDbState,
     provider_id: &str,

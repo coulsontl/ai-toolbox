@@ -37,7 +37,8 @@ pub(super) async fn antigravity_refresh_applied_pass(
     db: &SqliteDbState,
     app: &AppHandle,
 ) -> Result<(), String> {
-    crate::coding::antigravity::refresh_applied_antigravity_accounts_if_needed(db, app).await
+    crate::plugins::antigravity_accounts::refresh_applied_antigravity_accounts_if_needed(db, app)
+        .await
 }
 
 pub(super) async fn plugins_background_pass(

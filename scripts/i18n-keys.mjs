@@ -84,7 +84,6 @@ const DEFAULT_DYNAMIC_IDENTIFIER_VALUES_BY_FILE = {
   // `i18n:prune` then deletes copy the modal still asks for at runtime.
   'web/features/coding/shared/useRootDirectoryConfig.ts': {
     translationKeyPrefix: [
-      'antigravity',
       'claudecode',
       'codebuddy',
       'codex',

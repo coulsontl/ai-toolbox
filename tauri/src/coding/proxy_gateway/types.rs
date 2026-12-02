@@ -75,7 +75,6 @@ impl GatewayCliKey {
             Self::Grok,
             Self::Kimi,
             Self::Gemini,
-            Self::Antigravity,
             Self::Workbuddy,
             Self::Codebuddy,
         ]

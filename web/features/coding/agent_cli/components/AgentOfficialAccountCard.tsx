@@ -1,8 +1,11 @@
 import React from 'react';
-import { Alert, Button, Space, Spin } from 'antd';
-import { LinkOutlined, SyncOutlined } from '@ant-design/icons';
+import { Alert, Button, Space, Spin, Tag, Tooltip } from 'antd';
+import { CheckOutlined, LinkOutlined, SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import AppliedTag from '@/components/common/AppliedTag';
 import { CardShell } from '@/features/coding/shared/providerCardVariants';
+import type { ProviderCardActions } from '@/features/coding/shared/providerCardVariants/types';
+import { renderProviderPrimaryAction } from '@/features/coding/shared/providerCardVariants/providerCardActions';
 import {
   OfficialAccountCount,
   OfficialAccountHeadingIcon,
@@ -19,8 +22,17 @@ export interface AgentOfficialAccountCardProps {
   loading: boolean;
   /** Already-localized load failure; rendered as an alert, never as "not signed in". */
   error: string;
-  /** Gateway takeover is active, so no account is the runtime's current one. */
-  takeoverActive: boolean;
+  /** No takeover is active, so the official configuration is the runtime. */
+  isOfficialActive: boolean;
+  /** A third-party takeover routes this CLI through the local gateway. */
+  gatewayProxyActive: boolean;
+  /** The takeover backup exists, so the CLI can switch back to official. */
+  canRestoreOfficial: boolean;
+  /** The switch-back-to-official action is in flight. */
+  applyingOfficial: boolean;
+  /** Another apply/unapply is rewriting the config file. */
+  takeoverBusy: boolean;
+  onApplyOfficial: () => void;
   oauthPending: boolean;
   pending: OfficialAccountPendingAction | null;
   /** Sortable id, so the card can be dragged among the provider cards. */
@@ -51,7 +63,12 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
   accounts,
   loading,
   error,
-  takeoverActive,
+  isOfficialActive,
+  gatewayProxyActive,
+  canRestoreOfficial,
+  applyingOfficial,
+  takeoverBusy,
+  onApplyOfficial,
   oauthPending,
   pending,
   sortableId,
@@ -78,14 +95,54 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
 
   /**
    * 接管期间不要把这些账号标成“默认”：登录凭据仍然真实存在，但运行时当前使用的
-   * 是网关，不是某个官方账号。卡片第二行的“当前登录”仍显示真实登录，因为它描述
-   * 的是凭据状态而不是运行时。
+   * 是第三方渠道或网关，不是某个官方账号。卡片第二行的“当前登录”仍显示真实登录，
+   * 因为它描述的是凭据状态而不是运行时。
    */
   const displayRows = React.useMemo(
-    () => (takeoverActive
-      ? accountRows.map((row) => ({ ...row, isApplied: false }))
-      : accountRows),
-    [accountRows, takeoverActive],
+    () => (isOfficialActive
+      ? accountRows
+      : accountRows.map((row) => ({ ...row, isApplied: false }))),
+    [accountRows, isOfficialActive],
+  );
+
+  /**
+   * The card-level 应用 (switch the CLI back to the official configuration) only
+   * exists while the official channel is not the runtime. It mirrors Codex: the
+   * row-level 切换 is hidden in that state because the escape hatch is this one
+   * action, not a choice between two accounts.
+   */
+  const primaryAction: ProviderCardActions['primaryAction'] | undefined =
+    isOfficialActive
+      ? undefined
+      : {
+          label: t('agentCli.apply'),
+          icon: <CheckOutlined />,
+          onClick: onApplyOfficial,
+          loading: applyingOfficial,
+          // `locked` keeps the greyed action visible with its reason; a missing
+          // backup is the only thing that makes switching back impossible.
+          locked: !canRestoreOfficial,
+          disabled: takeoverBusy && !applyingOfficial,
+          disabledReason: !canRestoreOfficial
+            ? t('agentCli.state.restoreUnavailable')
+            : undefined,
+          tooltip: !canRestoreOfficial
+            ? t('agentCli.state.restoreUnavailable')
+            : undefined,
+        };
+
+  /** 已应用 / 不参与代理, rendered beside the heading and the grid title. */
+  const officialStatusTags = (
+    <>
+      {isOfficialActive ? (
+        <AppliedTag>{t('agentCli.applied')}</AppliedTag>
+      ) : null}
+      {gatewayProxyActive ? (
+        <Tooltip title={t('gateway.takeover.officialBypassedTooltip')}>
+          <Tag color="gold">{t('gateway.takeover.officialBypassedTag')}</Tag>
+        </Tooltip>
+      ) : null}
+    </>
   );
 
   const accountById = (id: string) => accounts.find((account) => account.id === id);
@@ -134,6 +191,11 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
         ? {
             collapsed: accountsCollapsed,
             onToggleCollapsed: () => setAccountsCollapsed((current) => !current),
+            // The list card's heading line states the runtime tags and carries
+            // the card-level 应用; the detail sidebar states the same facts in
+            // its own title/status row instead.
+            headingTags: officialStatusTags,
+            headingAction: renderProviderPrimaryAction(primaryAction),
           }
         : {})}
       hint={t('agentCli.officialManagedHint')}
@@ -144,12 +206,17 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
       pending={pending}
       actionsDisabled={oauthPending}
       onSaveLocal={() => onSaveCurrent()}
-      onApply={(row) => {
-        const account = accountById(row.id);
-        if (account) {
-          onApply(account);
-        }
-      }}
+      // Option 3A, same as Codex: while a third-party channel owns the
+      // runtime, the row-level 切换 is withheld — the card-level 应用 is the
+      // one escape hatch back to official.
+      onApply={isOfficialActive
+        ? (row) => {
+            const account = accountById(row.id);
+            if (account) {
+              onApply(account);
+            }
+          }
+        : undefined}
       onDelete={(row) => {
         const account = accountById(row.id);
         if (account) {
@@ -206,7 +273,13 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
         locateAnchor={false}
         memberKind="official-account"
         namePrefix={<OfficialAccountHeadingIcon />}
-        nameTags={<OfficialAccountCount count={accounts.length} />}
+        nameTags={(
+          <>
+            <OfficialAccountCount count={accounts.length} />
+            {officialStatusTags}
+          </>
+        )}
+        actions={{ primaryAction }}
         subtitle={showCurrentLogin
           ? [{
               label: t('common.officialAccount.currentLogin'),
@@ -219,6 +292,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
         providerState={{
           draggable: !dragDisabled,
           sortableId,
+          accent: isOfficialActive ? 'applied' : undefined,
         }}
         detail={{
           title: (
@@ -227,18 +301,28 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
               {t('common.officialAccount.headingTitle')}
             </Space>
           ),
-          statusTags: <OfficialAccountCount count={accounts.length} />,
+          statusTags: (
+            <>
+              <OfficialAccountCount count={accounts.length} />
+              {officialStatusTags}
+            </>
+          ),
           sections: [{
             key: 'officialAccounts',
             content: renderAccountBlock(false),
           }],
+          primaryActions: renderProviderPrimaryAction(primaryAction),
         }}
       />
     );
   }
 
   return (
-    <CardShell sortableId={sortableId} draggable={!dragDisabled}>
+    <CardShell
+      sortableId={sortableId}
+      draggable={!dragDisabled}
+      accent={isOfficialActive ? 'applied' : undefined}
+    >
       {renderAccountBlock(true)}
     </CardShell>
   );

@@ -2422,6 +2422,15 @@ fn lookup_provider_name<'a>(
     if let Some(name) = names.get(&(app_type.to_string(), provider_id.to_string())) {
         return Some(name);
     }
+    // The Antigravity App/CLI plugins share one official provider scope. Their
+    // agents may declare a `usageGroup` of `antigravity`, so the usage row's
+    // app_type is the native spelling while the provider lives in
+    // `agent:antigravity`.
+    if app_type == "antigravity" {
+        if let Some(name) = names.get(&("agent:antigravity".to_string(), provider_id.to_string())) {
+            return Some(name);
+        }
+    }
     names
         .get(&(AGENT_ANY_APP_TYPE.to_string(), provider_id.to_string()))
         .map(String::as_str)
@@ -3891,22 +3900,22 @@ mod tests {
         );
     }
 
-    /// The agent fallback must never override a native provider with the same
-    /// id under the exact app_type.
+    /// The exact shared-scope provider must win over the generic agent
+    /// fallback when both carry the same id.
     #[test]
-    fn exact_native_provider_names_win_over_the_agent_fallback() {
+    fn exact_shared_scope_provider_name_wins_over_the_agent_fallback() {
         let db = test_db();
-        insert_provider_for_cli(
+        insert_agent_provider(
             &db,
-            GatewayCliKey::Antigravity,
+            "antigravity",
             "shared-provider",
-            "Native Antigravity Channel",
+            "Shared Scope Channel",
         );
         insert_agent_provider(
             &db,
             "antigravity_app",
             "shared-provider",
-            "Agent Antigravity Channel",
+            "Usage Group Fallback Channel",
         );
         let mut detail = make_detail_for_cli(
             GatewayCliKey::Antigravity,
@@ -3918,14 +3927,14 @@ mod tests {
         );
         detail.summary.app_type_override = Some("antigravity".to_string());
         record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
-            .expect("record native request");
+            .expect("record antigravity request");
 
         let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
-            .expect("native provider stats");
+            .expect("antigravity provider stats");
         assert_eq!(providers.len(), 1);
         assert_eq!(
             providers[0].provider_name.as_deref(),
-            Some("Native Antigravity Channel")
+            Some("Shared Scope Channel")
         );
     }
 
@@ -4615,13 +4624,13 @@ mod tests {
     }
 
     #[test]
-    fn load_provider_names_resolves_antigravity_provider_display_name() {
+    fn load_provider_names_resolves_antigravity_provider_display_name_from_agent_scope() {
         let db = test_db();
-        insert_provider_for_cli(
+        insert_agent_provider(
             &db,
-            GatewayCliKey::Antigravity,
+            "antigravity",
             "provider-agy",
-            "Antigravity Display Name",
+            "Antigravity Agent Display Name",
         );
         record_request_summary(
             &db,
@@ -4649,8 +4658,8 @@ mod tests {
         assert_eq!(provider_rows[0].provider_id, "provider-agy");
         assert_eq!(
             provider_rows[0].provider_name.as_deref(),
-            Some("Antigravity Display Name"),
-            "Antigravity usage rows must resolve display names from antigravity_provider"
+            Some("Antigravity Agent Display Name"),
+            "Antigravity usage rows must resolve display names from agent:antigravity"
         );
         assert_eq!(provider_rows[0].request_count, 1);
         assert_eq!(provider_rows[0].total_tokens, 20);
