@@ -14,17 +14,30 @@ pub mod sandbox;
 pub mod store;
 
 /// Discover built-in and marketplace agents for a live `PluginManager`.
+///
+/// The manager caches discovery results in [`AgentRegistry`], so gateway model
+/// catalog requests do not compile every agent package again.
 pub fn discovery_for_manager(
     manager: &super::PluginManager,
 ) -> Result<AgentDiscovery, String> {
-    let plugins = super::store::list_installed_plugins(manager.db())?;
-    let home = home_dir()?;
-    Ok(discover_all(manager.paths(), &home, &plugins))
+    // One-time (idempotent) upgrade of the pre-shared-scope Antigravity data.
+    // A migration failure must not hide every agent, so it is logged and the
+    // discovery continues from whatever is still readable.
+    if let Err(error) = store::migrate_antigravity_shared_scopes(
+        manager.db(),
+        &crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(
+            manager.paths().app_data_dir().to_path_buf(),
+        ),
+    ) {
+        log::warn!("failed to migrate Antigravity shared agent scopes: {error}");
+    }
+    manager.agents().discover(manager.db(), manager.paths())
 }
 
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +53,11 @@ const BUILTIN_ANTIGRAVITY_PACKAGE_JSON: &str = include_str!(
 );
 const BUILTIN_ANTIGRAVITY_AGENT_JS: &str =
     include_str!("../../../resources/builtin_agents/antigravity-app/agent.js");
+const BUILTIN_ANTIGRAVITY_CLI_PACKAGE_JSON: &str = include_str!(
+    "../../../resources/builtin_agents/antigravity-cli/package.json"
+);
+const BUILTIN_ANTIGRAVITY_CLI_AGENT_JS: &str =
+    include_str!("../../../resources/builtin_agents/antigravity-cli/agent.js");
 
 /// Where an agent package came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,8 +181,9 @@ pub struct AgentProbe {
     pub names: Vec<String>,
 }
 
-/// Library paths the package declares. Only metadata this iteration; the host
-/// does not write instructions/MCP/skills yet.
+/// Library paths the package declares. Skills and MCP declarations feed the
+/// process-wide runtime tool registry (Skills / MCP pages); instructions feed
+/// the global prompt presets.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentLibrary {
@@ -172,6 +191,196 @@ pub struct AgentLibrary {
     pub mcp: Option<String>,
     pub mcp_format: Option<String>,
     pub skills: Option<String>,
+    /// Field name holding the MCP server map when it is not `mcpServers`.
+    pub mcp_field: Option<String>,
+    /// Copy skill directories instead of linking them.
+    pub skills_force_copy: bool,
+    /// Existing directory used as the "installed" probe for Skills/MCP.
+    pub detect_dir: Option<String>,
+    /// Multiple writable global-rule files (layered CLIs such as Antigravity).
+    /// When non-empty it replaces `instructions` as the prompt target list.
+    pub instruction_targets: Vec<String>,
+    /// Read-only globs scanned for local rule files (display only).
+    pub extra_rule_globs: Vec<String>,
+}
+
+impl AgentLibrary {
+    fn normalized(mut self) -> Self {
+        self.instructions = self
+            .instructions
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.mcp = self
+            .mcp
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.mcp_format = self
+            .mcp_format
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        self.skills = self
+            .skills
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.mcp_field = self
+            .mcp_field
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.detect_dir = self
+            .detect_dir
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.instruction_targets = normalize_path_list(self.instruction_targets);
+        self.extra_rule_globs = normalize_path_list(self.extra_rule_globs);
+        self
+    }
+}
+
+fn normalize_path_list(values: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    values
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && seen.insert(value.clone()))
+        .collect()
+}
+
+/// Where the agent keeps its data. `file` (the default) means every state file
+/// is declared individually; `rootDir` points at a single directory (for
+/// example a CLI home) whose location may be overridden by an environment
+/// variable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentStorageConfig {
+    /// `file` | `rootDir`.
+    pub kind: String,
+    /// Default root directory (supports `~`, `$VAR`, `%VAR%`).
+    pub root_dir: Option<String>,
+    /// Environment variable that overrides `rootDir` when non-empty.
+    pub root_dir_env: Option<String>,
+    /// Shared provider scope. Unset means `agent:<id>`.
+    pub provider_scope: Option<String>,
+    /// Shared takeover manifest scope. Unset means `<id>`.
+    pub takeover_scope: Option<String>,
+    /// Shared prompt-preset scope. Unset means `agent:<id>`.
+    pub prompt_scope: Option<String>,
+    /// Shared official-account scope. Unset means `<id>`.
+    pub official_account_scope: Option<String>,
+}
+
+impl Default for AgentStorageConfig {
+    fn default() -> Self {
+        Self {
+            kind: "file".to_string(),
+            root_dir: None,
+            root_dir_env: None,
+            provider_scope: None,
+            takeover_scope: None,
+            prompt_scope: None,
+            official_account_scope: None,
+        }
+    }
+}
+
+impl AgentStorageConfig {
+    fn normalized(mut self) -> Self {
+        self.kind = match self.kind.trim().to_ascii_lowercase().as_str() {
+            "rootdir" => "rootDir".to_string(),
+            _ => "file".to_string(),
+        };
+        self.root_dir = self
+            .root_dir
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.root_dir_env = self
+            .root_dir_env
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.provider_scope = normalize_shared_scope(self.provider_scope);
+        self.prompt_scope = normalize_shared_scope(self.prompt_scope);
+        self.takeover_scope = normalize_scope_id(self.takeover_scope);
+        self.official_account_scope = normalize_scope_id(self.official_account_scope);
+        self
+    }
+}
+
+/// Shared provider/prompt scopes keep the `agent:` prefix so they are
+/// interchangeable with the legacy `agent:<id>` scope. A bare id is accepted
+/// and normalized; anything invalid falls back to the default.
+fn normalize_shared_scope(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed.strip_prefix("agent:").unwrap_or(&trimmed);
+    is_valid_agent_id(bare).then(|| format!("agent:{bare}"))
+}
+
+/// Takeover / official-account scopes are plain ids because they are also
+/// filesystem directory names.
+fn normalize_scope_id(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    is_valid_agent_id(&trimmed).then_some(trimmed)
+}
+
+/// How providers are consumed by this CLI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentProvidersConfig {
+    /// `gateway_only` (default) | `single_active` | `multi_catalog`.
+    pub mode: String,
+}
+
+impl Default for AgentProvidersConfig {
+    fn default() -> Self {
+        Self {
+            mode: "gateway_only".to_string(),
+        }
+    }
+}
+
+impl AgentProvidersConfig {
+    fn normalized(mut self) -> Self {
+        self.mode = match self.mode.trim().to_ascii_lowercase().as_str() {
+            "single_active" => "single_active".to_string(),
+            "multi_catalog" => "multi_catalog".to_string(),
+            _ => "gateway_only".to_string(),
+        };
+        self
+    }
+}
+
+/// Declarative sync metadata (backup / file inventory). The host records it
+/// for future backup and WSL/SSH integrations; the current takeover engine
+/// does not import it yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentSyncConfig {
+    /// `none` | `optional` (default) | `always`.
+    pub backup_mode: String,
+    pub files: Vec<AgentSyncFileSpec>,
+}
+
+impl AgentSyncConfig {
+    fn normalized(mut self) -> Self {
+        self.backup_mode = match self.backup_mode.trim().to_ascii_lowercase().as_str() {
+            "none" => "none".to_string(),
+            "always" => "always".to_string(),
+            _ => "optional".to_string(),
+        };
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentSyncFileSpec {
+    pub id: String,
+    pub path: String,
+    pub is_directory: bool,
+    pub is_mcp: bool,
+    pub sensitive: bool,
+    pub exclude_from_sync: bool,
 }
 
 /// A manifest text field that may be localized (`name` / `description`).
@@ -246,11 +455,7 @@ impl AgentCapabilities {
             "managed" => "managed".to_string(),
             _ => "none".to_string(),
         };
-        self.official_accounts.tool = self
-            .official_accounts
-            .tool
-            .map(|tool| tool.trim().to_ascii_lowercase())
-            .filter(|tool| !tool.is_empty());
+        self.official_accounts = std::mem::take(&mut self.official_accounts).normalized();
         self.models.management = match self.models.management.trim().to_ascii_lowercase().as_str() {
             "full" => "full".to_string(),
             _ => "provider".to_string(),
@@ -269,6 +474,10 @@ pub struct AgentOfficialAccountsCapability {
     /// mode. Currently only `antigravity` is supported.
     pub tool: Option<String>,
     pub credentials: Vec<String>,
+    /// Declarative managed-account storage. When declared, it takes precedence
+    /// over the native `tool` bridge: the host moves the credential file's raw
+    /// bytes between the live location and per-account snapshots.
+    pub storage: Option<AgentOfficialAccountStorage>,
     pub conflict_with_gateway: bool,
 }
 
@@ -278,9 +487,116 @@ impl Default for AgentOfficialAccountsCapability {
             mode: "none".to_string(),
             tool: None,
             credentials: Vec::new(),
+            storage: None,
             conflict_with_gateway: true,
         }
     }
+}
+
+impl AgentOfficialAccountsCapability {
+    fn normalized(mut self) -> Self {
+        self.tool = self
+            .tool
+            .map(|tool| tool.trim().to_ascii_lowercase())
+            .filter(|tool| !tool.is_empty());
+        self.storage = self.storage.map(AgentOfficialAccountStorage::normalized);
+        self
+    }
+}
+
+/// How the host stores managed official accounts.
+///
+/// `file` is the declarative snapshot driver: the live credential file's bytes
+/// are copied verbatim into per-account snapshots and written back unchanged on
+/// switch. `keyring` names an OS credential slot; it is parsed and surfaced so
+/// the manifest contract is stable, but no driver uses it yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentOfficialAccountStorage {
+    /// `file` | `keyring` (unknown values are preserved for diagnostics and
+    /// rejected by the account commands).
+    pub kind: String,
+    /// Live credential file for `kind == "file"` (supports `~` / env vars).
+    pub file: Option<String>,
+    /// OS credential service / account / target for `kind == "keyring"`.
+    pub service: Option<String>,
+    pub account: Option<String>,
+    pub target: Option<String>,
+}
+
+impl AgentOfficialAccountStorage {
+    fn normalized(mut self) -> Self {
+        self.kind = self.kind.trim().to_ascii_lowercase();
+        self.file = trim_optional(self.file);
+        self.service = trim_optional(self.service);
+        self.account = trim_optional(self.account);
+        self.target = trim_optional(self.target);
+        self
+    }
+}
+
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Declarative read-only session roots. The plugin still supplies the actual
+/// parsing (`listSessions` / `loadSessionMessages` / `searchSessions`); the host
+/// only exposes the declared roots through tightly scoped read-only host
+/// primitives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentSessionsConfig {
+    /// Writes (delete / export / import / rename) are rejected when true.
+    pub read_only: bool,
+    pub roots: Vec<AgentSessionRootSpec>,
+}
+
+impl Default for AgentSessionsConfig {
+    fn default() -> Self {
+        Self {
+            read_only: true,
+            roots: Vec::new(),
+        }
+    }
+}
+
+/// One declared session root. `path` uses the probe expansion rules (supports
+/// `~` / env vars) and must resolve inside the user's home.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentSessionRootSpec {
+    /// Stable id the plugin passes to `host.sqliteQuery` / `host.listFiles` /
+    /// `host.readFileText`.
+    pub id: String,
+    /// `sqlite` | `dir`.
+    pub kind: String,
+    /// Declared spelling; validated and expanded by the host.
+    pub path: String,
+    /// Display spelling (`~/.codex`); defaults to `path`.
+    pub display_path: String,
+    /// File extensions accepted by `host.listFiles` (for `kind == "dir"`).
+    pub extensions: Vec<String>,
+}
+
+/// A resolved, validated session root handed to the sandbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSessionRoot {
+    pub id: String,
+    pub kind: String,
+    pub path: PathBuf,
+    pub display_path: String,
+    pub extensions: Vec<String>,
+}
+
+/// Summary sent to the page. The full roots stay in the backend; the page only
+/// needs to know whether the panel should mount and whether it is read-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionsInfo {
+    pub read_only: bool,
+    pub has_roots: bool,
 }
 
 /// Existence-only status of one declared official-account credential file.
@@ -355,6 +671,12 @@ pub struct AgentManifest {
     pub gateway: AgentGatewayConfig,
     pub probes: Vec<AgentProbe>,
     pub library: Option<AgentLibrary>,
+    pub storage: AgentStorageConfig,
+    pub providers: AgentProvidersConfig,
+    pub sync: Option<AgentSyncConfig>,
+    /// Declared read-only session roots and the write gate. The plugin parsing
+    /// functions run through the sandbox's controlled read-only host object.
+    pub sessions: Option<AgentSessionsConfig>,
 }
 
 impl AgentManifest {
@@ -366,10 +688,145 @@ impl AgentManifest {
         self.files.iter().find(|file| file.id == id)
     }
 
-    /// Runtime `cli_key` used by `cli_provider` / `cli_config` rows and the
-    /// `app_type` column. The colon is never part of a built-in CLI key.
+    /// Runtime `cli_key` used by the gateway route and `app_type` column. The
+    /// colon is never part of a built-in CLI key. This identity is always the
+    /// agent id, even when providers are shared through a custom scope.
     pub fn cli_key(&self) -> String {
         format!("agent:{}", self.id)
+    }
+
+    /// `cli_provider` scope that stores this agent's provider rows. Two agents
+    /// declaring the same `storage.providerScope` share one provider list.
+    pub fn provider_scope(&self) -> String {
+        self.storage
+            .provider_scope
+            .clone()
+            .unwrap_or_else(|| self.cli_key())
+    }
+
+    /// Directory/manifest key for the takeover state. Two agents declaring the
+    /// same `storage.takeoverScope` share one takeover.
+    pub fn takeover_scope(&self) -> &str {
+        self.storage
+            .takeover_scope
+            .as_deref()
+            .unwrap_or(&self.id)
+    }
+
+    /// `cli_config` scope for global prompt presets.
+    pub fn prompt_scope(&self) -> String {
+        self.storage
+            .prompt_scope
+            .clone()
+            .unwrap_or_else(|| self.cli_key())
+    }
+
+    /// Shared official-account scope. The built-in managed account storage is
+    /// keyed by this value instead of the agent id.
+    pub fn official_account_scope(&self) -> &str {
+        self.storage
+            .official_account_scope
+            .as_deref()
+            .unwrap_or(&self.id)
+    }
+
+    /// Resolved session roots. Invalid roots were dropped at parse time; this
+    /// re-expands and re-validates so path checks run again at use time.
+    pub fn session_roots(&self) -> Vec<AgentSessionRoot> {
+        self.sessions
+            .as_ref()
+            .map(|config| {
+                config
+                    .roots
+                    .iter()
+                    .filter_map(|root| resolve_session_root(root, &self.home).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Summary for the page: mount the session panel only when roots survived
+    /// validation, and keep the read-only gate authoritative in the backend.
+    pub fn sessions_info(&self) -> Option<AgentSessionsInfo> {
+        self.sessions.as_ref().map(|config| AgentSessionsInfo {
+            read_only: config.read_only,
+            has_roots: config.roots.iter().any(|root| {
+                resolve_session_root(root, &self.home).is_ok()
+            }),
+        })
+    }
+
+    /// `storage.rootDirEnv` (when non-empty) takes precedence over
+    /// `storage.rootDir`. Both support `~` / `$VAR` / `%VAR%`.
+    pub fn effective_root_dir(&self) -> Option<PathBuf> {
+        if let Some(name) = self
+            .storage
+            .root_dir_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if let Ok(value) = env::var(name) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return expand_probe_path(value, &self.home).ok();
+                }
+            }
+        }
+        let raw = self.storage.root_dir.as_deref()?;
+        expand_probe_path(raw, &self.home).ok()
+    }
+
+    /// Every writable global prompt target, as `(declared spelling, path)`.
+    ///
+    /// `library.instructionTargets` (layered rule files) wins when non-empty;
+    /// otherwise the legacy single `library.instructions` is the only target.
+    /// An empty result means the package did not opt in.
+    pub fn allowed_prompt_targets(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let library = self.library.as_ref();
+        let declared: Vec<String> = library
+            .map(|library| library.instruction_targets.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        let targets = if !declared.is_empty() {
+            declared
+        } else {
+            let Some(raw) = library
+                .and_then(|library| library.instructions.as_deref())
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                return Ok(Vec::new());
+            };
+            vec![raw.to_string()]
+        };
+        // Two manifest spellings may resolve to one file (`~/.GEMINI.md` vs
+        // `$HOME/.GEMINI.md`). Deduplicate by the resolved path so the UI never
+        // offers the same target twice. Windows paths compare case-insensitively.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut targets_out = Vec::with_capacity(targets.len());
+        for raw in targets {
+            let path = expand_probe_path(&raw, &self.home)?;
+            validate_writable_path(&path, &self.home)?;
+            if seen.insert(prompt_target_key(&path)) {
+                targets_out.push((raw, path));
+            }
+        }
+        Ok(targets_out)
+    }
+}
+
+/// Comparison key for a resolved prompt target. Windows file systems are
+/// case-insensitive, so both spellings must map to one entry.
+pub(crate) fn prompt_target_key(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
     }
 }
 
@@ -394,6 +851,11 @@ pub struct AgentCliInfo {
     pub files: Vec<AgentFileInfo>,
     pub probes: Vec<AgentProbeInfo>,
     pub library: Option<AgentLibrary>,
+    pub storage: AgentStorageConfig,
+    pub providers: AgentProvidersConfig,
+    pub sync: Option<AgentSyncConfig>,
+    /// Declared session roots summary (`null` when the package declares none).
+    pub sessions: Option<AgentSessionsInfo>,
     /// Sort position of the official-account card inside the provider list.
     pub official_account_index: i64,
 }
@@ -464,6 +926,10 @@ impl AgentCliInfo {
                 })
                 .collect(),
             library: manifest.library.clone(),
+            storage: manifest.storage.clone(),
+            providers: manifest.providers.clone(),
+            sync: manifest.sync.clone(),
+            sessions: manifest.sessions_info(),
             official_account_index: 0,
         }
     }
@@ -485,6 +951,204 @@ pub struct AgentDiscovery {
 pub struct AgentLoadError {
     pub source: String,
     pub message: String,
+}
+
+/// Thread-safe cache of the agent packages a `PluginManager` can see.
+///
+/// Before this registry every `/agent/<id>/v1/models` request ran
+/// `discover_all`, which started a fresh `rquickjs` runtime per agent package
+/// to read its `agent` export. Discovery is now keyed by a cheap filesystem
+/// fingerprint: an unchanged fingerprint returns the cached clone without
+/// compiling any JavaScript.
+pub struct AgentRegistry {
+    cache: Mutex<Option<AgentRegistryCache>>,
+    #[cfg(test)]
+    load_count: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone)]
+struct AgentRegistryCache {
+    fingerprint: AgentFingerprint,
+    discovery: AgentDiscovery,
+}
+
+/// Everything that can change a discovery result without the database
+/// changing: the home directory and the files behind every enabled agent
+/// package (including the materialised built-ins).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentFingerprint {
+    home: String,
+    builtin: Vec<AgentPackageFingerprint>,
+    plugins: Vec<AgentPackageFingerprint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentPackageFingerprint {
+    id: String,
+    root_path: String,
+    root: FileFingerprint,
+    package_json: FileFingerprint,
+    entry: FileFingerprint,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FileFingerprint {
+    mtime_nanos: Option<u128>,
+    len: Option<u64>,
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(None),
+            #[cfg(test)]
+            load_count: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl AgentRegistry {
+    /// Built-in plus installed marketplace agents, reusing the cached result
+    /// when nothing relevant changed on disk.
+    pub fn discover(
+        &self,
+        db: &crate::db::SqliteDbState,
+        paths: &PluginPaths,
+    ) -> Result<AgentDiscovery, String> {
+        let plugins = super::store::list_installed_plugins(db)?;
+        let home = home_dir()?;
+        let fingerprint = agent_fingerprint(paths, &home, &plugins);
+        {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cache) = cache.as_ref() {
+                if cache.fingerprint == fingerprint {
+                    return Ok(cache.discovery.clone());
+                }
+            }
+        }
+        let discovery = discover_all(paths, &home, &plugins);
+        // Materialising the embedded built-ins may have written files, so the
+        // fingerprint has to be taken again before it can describe the cache.
+        let fingerprint = agent_fingerprint(paths, &home, &plugins);
+        #[cfg(test)]
+        self.load_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(AgentRegistryCache {
+            fingerprint,
+            discovery: discovery.clone(),
+        });
+        Ok(discovery)
+    }
+
+    /// Drop the cached discovery (plugin reload, install, enable toggle).
+    pub fn invalidate(&self) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = None;
+    }
+
+    #[cfg(test)]
+    fn load_count(&self) -> u64 {
+        self.load_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The embedded built-in packages, shared by discovery and the fingerprint so
+/// a new built-in cannot be materialised without also participating in cache
+/// invalidation.
+const BUILTIN_AGENT_PACKAGES: &[(&str, &str, &str)] = &[
+    (
+        "antigravity-app",
+        BUILTIN_ANTIGRAVITY_PACKAGE_JSON,
+        BUILTIN_ANTIGRAVITY_AGENT_JS,
+    ),
+    (
+        "antigravity-cli",
+        BUILTIN_ANTIGRAVITY_CLI_PACKAGE_JSON,
+        BUILTIN_ANTIGRAVITY_CLI_AGENT_JS,
+    ),
+];
+
+fn agent_fingerprint(
+    paths: &PluginPaths,
+    home: &Path,
+    plugins: &[InstalledPluginRecord],
+) -> AgentFingerprint {
+    let builtin = BUILTIN_AGENT_PACKAGES
+        .iter()
+        .map(|(folder, _, _)| {
+            let root = paths.builtin_agents_dir().join(folder);
+            package_fingerprint(
+                format!("builtin:{folder}"),
+                &root,
+                Some(&root.join("agent.js")),
+            )
+        })
+        .collect();
+    let plugins = plugins
+        .iter()
+        .filter(|plugin| plugin.enabled && plugin.contributions.has_agent)
+        .map(|plugin| {
+            let root = installer::plugin_target_path(paths, plugin);
+            let entry = resolve_entry_for_fingerprint(&root);
+            package_fingerprint(plugin.id.clone(), &root, entry.as_deref())
+        })
+        .collect();
+    AgentFingerprint {
+        home: home.to_string_lossy().to_string(),
+        builtin,
+        plugins,
+    }
+}
+
+fn package_fingerprint(
+    id: String,
+    root: &Path,
+    entry: Option<&Path>,
+) -> AgentPackageFingerprint {
+    AgentPackageFingerprint {
+        id,
+        root_path: root.to_string_lossy().to_string(),
+        root: file_fingerprint(root),
+        package_json: file_fingerprint(&root.join("package.json")),
+        entry: entry.map(file_fingerprint).unwrap_or_default(),
+    }
+}
+
+fn file_fingerprint(path: &Path) -> FileFingerprint {
+    match fs::metadata(path) {
+        Ok(metadata) => FileFingerprint {
+            mtime_nanos: metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos()),
+            len: Some(metadata.len()),
+        },
+        Err(_) => FileFingerprint::default(),
+    }
+}
+
+/// Resolve the agent entry the same way `load_agent_package` does, without
+/// executing the package. A broken package still gets a fingerprint (its
+/// entry is absent), so fixing it later changes the cache key.
+fn resolve_entry_for_fingerprint(root: &Path) -> Option<PathBuf> {
+    if root.is_file() {
+        return Some(root.to_path_buf());
+    }
+    let bytes = fs::read(root.join("package.json")).ok()?;
+    let package: Value = serde_json::from_slice(&bytes).ok()?;
+    let marker = package.pointer("/magpie/agent")?;
+    resolve_agent_entry(root, marker).ok()
 }
 
 pub fn evaluate_probe(probe: &AgentProbe) -> bool {
@@ -585,6 +1249,13 @@ fn expand_probe_path(raw: &str, home: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+/// Expand a read-only path (probes, extra rule globs) with the probe rules:
+/// environment variables and `~` are expanded, `..` is rejected, and paths
+/// outside the home directory are allowed.
+pub fn expand_read_only_path(raw: &str, home: &Path) -> Result<PathBuf, String> {
+    expand_probe_path(raw, home)
+}
+
 /// Expand an official-account credential path with the same rules as probes.
 /// The caller may only check whether the file exists; contents are never read.
 fn expand_credential_path(raw: &str, home: &Path) -> Result<PathBuf, String> {
@@ -632,18 +1303,11 @@ pub fn prompt_target_path(agent: &AgentManifest) -> Result<Option<PathBuf>, Stri
     if !agent.capabilities.prompt {
         return Ok(None);
     }
-    let Some(raw) = agent
-        .library
-        .as_ref()
-        .and_then(|library| library.instructions.as_deref())
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    else {
-        return Ok(None);
-    };
-    let path = expand_probe_path(raw, &agent.home)?;
-    validate_writable_path(&path, &agent.home)?;
-    Ok(Some(path))
+    Ok(agent
+        .allowed_prompt_targets()?
+        .into_iter()
+        .next()
+        .map(|(_, path)| path))
 }
 
 /// [`prompt_target_path`] with the declaration treated as mandatory. Used by
@@ -759,6 +1423,8 @@ pub fn validate_writable_path(path: &Path, home: &Path) -> Result<(), String> {
     let relative = path
         .strip_prefix(home)
         .map_err(|_| "Agent config path must stay inside the user's home directory".to_string())?;
+    // Protected single path components: credential stores, shell startup
+    // files and auto-execution directories.
     for component in relative.components() {
         let name = component.as_os_str().to_string_lossy();
         let lower = name.to_ascii_lowercase();
@@ -768,10 +1434,16 @@ pub fn validate_writable_path(path: &Path, home: &Path) -> Result<(), String> {
                 | ".aws"
                 | ".gnupg"
                 | ".kube"
+                | ".git-credentials"
+                | ".netrc"
+                | ".npmrc"
+                | ".docker"
                 | ".bashrc"
                 | ".zshrc"
                 | ".profile"
                 | ".gitconfig"
+                | "launchagents"
+                | "launchdaemons"
                 | "start menu"
                 | "startup"
         );
@@ -781,6 +1453,34 @@ pub fn validate_writable_path(path: &Path, home: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
+    }
+    // Protected relative paths. These are deliberately narrow (exact file or
+    // directory prefix) so Antigravity's own `~/.gemini/config/config.json`,
+    // `~/.gemini/antigravity-cli/settings.json` and `~/.gemini/antigravity/**`
+    // stay writable.
+    let relative_display = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_ascii_lowercase();
+    const BLOCKED_PREFIXES: &[&str] = &[
+        ".config/gh",
+        ".config/autostart",
+        ".claude/.credentials.json",
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".codex/auth.json",
+        ".gemini/settings.json",
+        ".gemini/oauth_creds.json",
+    ];
+    if BLOCKED_PREFIXES.iter().any(|prefix| {
+        relative_display == *prefix || relative_display.starts_with(&format!("{prefix}/"))
+    }) {
+        return Err(format!(
+            "Agent config path '{}' targets a protected credential or execution file",
+            path.display()
+        ));
     }
     ensure_no_symlink_escape(path, home)
 }
@@ -859,6 +1559,83 @@ fn normalize_format(raw: Option<&str>, path: &Path) -> String {
         Some("env") => "env".to_string(),
         _ => "json".to_string(),
     }
+}
+
+/// Normalize and validate a declared session root. Only `sqlite` and `dir`
+/// roots inside the user's home survive; the same rules as writable config
+/// paths apply (no `..`, no credential/shell directories, no symlink escape).
+fn resolve_session_root(
+    spec: &AgentSessionRootSpec,
+    home: &Path,
+) -> Result<AgentSessionRoot, String> {
+    let id = spec.id.trim();
+    if id.is_empty() {
+        return Err("agent.sessions.roots[].id is required".to_string());
+    }
+    let kind = match spec.kind.trim().to_ascii_lowercase().as_str() {
+        "sqlite" => "sqlite".to_string(),
+        "dir" => "dir".to_string(),
+        other => {
+            return Err(format!(
+                "agent.sessions root '{id}' has unsupported kind '{other}'"
+            ))
+        }
+    };
+    let raw = spec.path.trim();
+    if raw.is_empty() {
+        return Err(format!("agent.sessions root '{id}' has an empty path"));
+    }
+    let path = expand_read_only_path(raw, home)?;
+    validate_writable_path(&path, home)?;
+    Ok(AgentSessionRoot {
+        id: id.to_string(),
+        kind,
+        path,
+        display_path: if spec.display_path.trim().is_empty() {
+            raw.to_string()
+        } else {
+            spec.display_path.trim().to_string()
+        },
+        extensions: normalize_extensions(&spec.extensions),
+    })
+}
+
+fn normalize_extensions(values: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    values
+        .iter()
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|value| !value.is_empty() && seen.insert(value.clone()))
+        .collect()
+}
+
+fn normalize_sessions_config(mut config: AgentSessionsConfig, home: &Path) -> AgentSessionsConfig {
+    let mut seen = std::collections::BTreeSet::new();
+    config.roots = config
+        .roots
+        .into_iter()
+        .filter_map(|mut root| {
+            root.id = root.id.trim().to_string();
+            root.path = root.path.trim().to_string();
+            if root.id.is_empty()
+                || root.path.is_empty()
+                || !seen.insert(root.id.clone())
+            {
+                return None;
+            }
+            let resolved = resolve_session_root(&root, home).ok()?;
+            root.kind = resolved.kind;
+            root.display_path = resolved.display_path;
+            root.extensions = resolved.extensions;
+            Some(root)
+        })
+        .collect();
+    config
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
@@ -990,12 +1767,33 @@ pub fn manifest_from_agent_value(
     let library = agent
         .get("library")
         .cloned()
-        .and_then(|value| serde_json::from_value::<AgentLibrary>(value).ok());
+        .and_then(|value| serde_json::from_value::<AgentLibrary>(value).ok())
+        .map(AgentLibrary::normalized);
     let capabilities = serde_json::from_value::<AgentCapabilities>(
         agent.get("capabilities").cloned().unwrap_or(Value::Null),
     )
     .unwrap_or_default()
     .normalized();
+    let storage = serde_json::from_value::<AgentStorageConfig>(
+        agent.get("storage").cloned().unwrap_or(Value::Null),
+    )
+    .unwrap_or_default()
+    .normalized();
+    let providers = serde_json::from_value::<AgentProvidersConfig>(
+        agent.get("providers").cloned().unwrap_or(Value::Null),
+    )
+    .unwrap_or_default()
+    .normalized();
+    let sync = agent
+        .get("sync")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<AgentSyncConfig>(value).ok())
+        .map(AgentSyncConfig::normalized);
+    let sessions = agent
+        .get("sessions")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<AgentSessionsConfig>(value).ok())
+        .map(|config| normalize_sessions_config(config, home));
 
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let entry = entry
@@ -1026,6 +1824,10 @@ pub fn manifest_from_agent_value(
         gateway,
         probes,
         library,
+        storage,
+        providers,
+        sync,
+        sessions,
     })
 }
 
@@ -1205,14 +2007,7 @@ pub fn ensure_and_discover_builtin_agents(
     home: &Path,
 ) -> AgentDiscovery {
     let mut discovery = AgentDiscovery::default();
-    let builtin = [
-        (
-            "antigravity-app",
-            BUILTIN_ANTIGRAVITY_PACKAGE_JSON,
-            BUILTIN_ANTIGRAVITY_AGENT_JS,
-        ),
-    ];
-    for (folder, package_json, agent_js) in builtin {
+    for (folder, package_json, agent_js) in BUILTIN_AGENT_PACKAGES {
         let root = paths.builtin_agents_dir().join(folder);
         if let Err(error) = write_embedded_file(&root.join("package.json"), package_json) {
             discovery.errors.push(AgentLoadError {
@@ -1298,6 +2093,62 @@ mod tests {
         assert_eq!(manifest.prefix, "openai/");
         assert_eq!(manifest.ui.card_style, "claude");
         assert_eq!(manifest.gateway.protocol, "anthropic");
+    }
+
+    #[test]
+    fn sessions_roots_are_validated_and_summarized() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "session_agent",
+                "config": "~/.session-agent/config.json",
+                "sessions": {
+                    "readOnly": true,
+                    "roots": [
+                        {
+                            "id": "db",
+                            "kind": "sqlite",
+                            "path": "~/.session-agent/sessions.db"
+                        },
+                        {
+                            "id": "logs",
+                            "kind": "dir",
+                            "path": "~/.session-agent/logs",
+                            "extensions": [".JSONL", "jsonl", " txt "]
+                        },
+                        {
+                            "id": "escape",
+                            "kind": "dir",
+                            "path": "~/.session-agent/../outside"
+                        },
+                        { "id": "ssh", "kind": "dir", "path": "~/.ssh" },
+                        { "id": "db", "kind": "dir", "path": "~/.session-agent/dup" }
+                    ]
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        let config = manifest.sessions.as_ref().expect("sessions config");
+        assert!(config.read_only);
+        // The `..` escape, the protected `.ssh` directory and the duplicate id
+        // are dropped; extensions are trimmed, lowercased and deduplicated.
+        assert_eq!(config.roots.len(), 2);
+        assert_eq!(
+            config.roots[1].extensions,
+            vec!["jsonl".to_string(), "txt".to_string()]
+        );
+
+        let roots = manifest.session_roots();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].kind, "sqlite");
+        assert!(roots[1].path.ends_with("logs"));
+
+        let info = manifest.sessions_info().expect("sessions info");
+        assert!(info.read_only);
+        assert!(info.has_roots);
     }
 
     #[test]
@@ -1711,28 +2562,51 @@ mod tests {
             agent.capabilities.docs_url.as_deref(),
             Some("https://antigravity.google/docs/overview/")
         );
-        // The App's session store differs from the CLI store, so it declares
-        // its own read-only session tool instead of the shared `antigravity`.
-        assert_eq!(
-            agent.capabilities.session_tool.as_deref(),
-            Some("antigravity_app")
-        );
+        // The App parses its own conversation index through the read-only
+        // `sessions` roots; no shared session tool is involved.
+        assert_eq!(agent.capabilities.session_tool, None);
+        let sessions = agent.sessions.as_ref().expect("App sessions config");
+        assert!(sessions.read_only);
+        assert_eq!(sessions.roots.len(), 1);
+        assert_eq!(sessions.roots[0].id, "summaries");
+        assert!(agent.sessions_info().is_some_and(|info| info.has_roots));
+        // Provider rows, takeover state, prompt presets and official accounts
+        // are shared with the Antigravity CLI plugin.
+        assert_eq!(agent.provider_scope(), "agent:antigravity");
+        assert_eq!(agent.takeover_scope(), "antigravity");
+        assert_eq!(agent.prompt_scope(), "agent:antigravity");
+        assert_eq!(agent.official_account_scope(), "antigravity");
+        assert_eq!(agent.providers.mode, "gateway_only");
         assert!(agent.capabilities.provider_list.batch_test);
         assert!(agent.capabilities.provider_list.drag_sort);
         assert!(agent.capabilities.preview_config);
         assert!(agent.capabilities.common_config);
         assert!(agent.capabilities.prompt);
+        let library = agent.library.as_ref().expect("App library");
         assert_eq!(
-            agent
-                .library
-                .as_ref()
-                .and_then(|library| library.instructions.as_deref()),
+            library.instructions.as_deref(),
             Some("~/.gemini/config/GEMINI.md")
+        );
+        assert_eq!(library.instruction_targets.len(), 4);
+        assert_eq!(library.extra_rule_globs, vec!["~/.gemini/config/rules/*.md"]);
+        assert_eq!(
+            library.skills.as_deref(),
+            Some("~/.gemini/antigravity/skills")
+        );
+        assert_eq!(
+            library.mcp.as_deref(),
+            Some("~/.gemini/antigravity/mcp_config.json")
+        );
+        assert_eq!(library.mcp_field.as_deref(), Some("mcpServers"));
+        assert_eq!(
+            library.detect_dir.as_deref(),
+            Some("~/.gemini/antigravity")
         );
         assert_eq!(
             prompt_target_path(agent).unwrap(),
             Some(home.join(".gemini").join("config").join("GEMINI.md"))
         );
+        assert_eq!(agent.allowed_prompt_targets().unwrap().len(), 4);
         assert_eq!(agent.capabilities.official_accounts.mode, "managed");
         assert_eq!(
             agent.capabilities.official_accounts.tool.as_deref(),
@@ -1814,6 +2688,329 @@ mod tests {
         assert!(!notices.is_empty());
         assert!(notices[0]["title"]["zh"].is_string());
         assert!(notices[0]["message"]["en"].is_string());
+
+        // The CLI plugin is materialised alongside the desktop one and shares
+        // every scope; only its storage root and files differ.
+        let cli = discovery
+            .agents
+            .iter()
+            .find(|agent| agent.id == "antigravity_cli")
+            .expect("builtin Antigravity CLI agent");
+        assert_eq!(cli.name, "Antigravity CLI");
+        assert_eq!(cli.icon, "antigravity");
+        assert!(matches!(
+            cli.name_i18n,
+            Some(AgentLocalizedText::Localized { .. })
+        ));
+        assert!(matches!(
+            cli.description_i18n,
+            Some(AgentLocalizedText::Localized { .. })
+        ));
+        assert_eq!(cli.storage.kind, "rootDir");
+        assert_eq!(
+            cli.storage.root_dir.as_deref(),
+            Some("~/.gemini/antigravity-cli")
+        );
+        assert_eq!(
+            cli.storage.root_dir_env.as_deref(),
+            Some("ANTIGRAVITY_CLI_HOME")
+        );
+        assert_eq!(cli.provider_scope(), agent.provider_scope());
+        assert_eq!(cli.takeover_scope(), agent.takeover_scope());
+        assert_eq!(cli.prompt_scope(), agent.prompt_scope());
+        assert_eq!(
+            cli.official_account_scope(),
+            agent.official_account_scope()
+        );
+        assert_eq!(cli.providers.mode, "gateway_only");
+        assert_eq!(cli.files.len(), 2);
+        assert_eq!(cli.files[0].id, "main");
+        assert_eq!(cli.files[1].id, "cli_settings");
+        assert_eq!(
+            cli.capabilities.session_tool.as_deref(),
+            Some("antigravity")
+        );
+        assert!(cli.sessions.is_none());
+        assert!(cli.capabilities.official_accounts.mode == "managed");
+        assert_eq!(cli.capabilities.models.management, "full");
+        let cli_library = cli.library.as_ref().expect("CLI library");
+        assert!(cli_library.skills_force_copy);
+        assert_eq!(
+            cli_library.skills.as_deref(),
+            Some("~/.gemini/antigravity-cli/skills")
+        );
+        assert_eq!(
+            cli_library.mcp.as_deref(),
+            Some("~/.gemini/config/mcp_config.json")
+        );
+        assert_eq!(cli_library.instruction_targets.len(), 4);
+        assert!(paths
+            .builtin_agents_dir()
+            .join("antigravity-cli/agent.js")
+            .is_file());
+
+        let cli_connected = sandbox::call_project_gateway(
+            &cli.entry,
+            &json!({
+                "gateway": {
+                    "url": "http://127.0.0.1:3425/agent/antigravity_cli",
+                    "v1": "http://127.0.0.1:3425/agent/antigravity_cli/v1",
+                    "key": "k"
+                },
+                "model": "demo-model",
+                "models": [],
+                "config": null,
+                "base": { "files": {} },
+                "agent": { "id": "antigravity_cli", "name": "Antigravity CLI" }
+            }),
+        )
+        .expect("CLI projectGateway runs")
+        .expect("CLI projectGateway returns patches");
+        let cli_files = cli_connected.get("files").expect("files patch");
+        assert_eq!(
+            cli_files["main"]["set"]["gateway.url"],
+            "http://127.0.0.1:3425/agent/antigravity_cli"
+        );
+        assert_eq!(
+            cli_files["main"]["set"]["models.defaultModelId"],
+            "demo-model"
+        );
+        assert!(cli_files.get("legacy").is_none());
+        assert!(cli_files.get("cli_settings").is_none());
+
+        let cli_formatted = sandbox::call_format_models(
+            &cli.entry,
+            &json!({
+                "models": [{ "id": "m1", "name": "M1" }],
+                "query": { "format": "antigravity" }
+            }),
+        )
+        .expect("CLI formatModels runs")
+        .expect("CLI formatModels returns a value");
+        assert_eq!(cli_formatted["list"][0]["modelId"], "m1");
+        let cli_notices = sandbox::call_diagnose(&cli.entry, &json!({ "probes": [] }))
+            .expect("CLI diagnose runs")
+            .expect("CLI diagnose returns notices");
+        assert!(!cli_notices.as_array().expect("notice array").is_empty());
+    }
+
+    #[test]
+    fn registry_caches_discovery_until_files_change_or_it_is_invalidated() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path().join("app-data"));
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let registry = AgentRegistry::default();
+
+        let first = registry.discover(&db, &paths).expect("first discovery");
+        assert!(first.agents.iter().any(|agent| agent.id == "antigravity_app"));
+        assert_eq!(registry.load_count(), 1);
+
+        let second = registry.discover(&db, &paths).expect("cached discovery");
+        assert_eq!(second.agents.len(), first.agents.len());
+        assert_eq!(registry.load_count(), 1, "unchanged files must hit the cache");
+
+        registry.invalidate();
+        let _ = registry.discover(&db, &paths).expect("discovery after invalidation");
+        assert_eq!(registry.load_count(), 2);
+
+        // Changing the built-in entry invalidates the fingerprint even when
+        // the database and the plugin list are unchanged.
+        let entry = paths.builtin_agents_dir().join("antigravity-app/agent.js");
+        let mut content = std::fs::read_to_string(&entry).unwrap();
+        content.push('\n');
+        std::fs::write(&entry, content).unwrap();
+        let _ = registry.discover(&db, &paths).expect("discovery after entry change");
+        assert_eq!(registry.load_count(), 3);
+    }
+
+    #[test]
+    fn storage_providers_and_sync_defaults_are_backward_compatible() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({ "id": "legacy_agent", "config": "~/.legacy.json" }),
+            &home,
+        )
+        .unwrap();
+
+        assert_eq!(manifest.storage.kind, "file");
+        assert!(manifest.storage.root_dir.is_none());
+        assert!(manifest.storage.root_dir_env.is_none());
+        assert_eq!(manifest.provider_scope(), "agent:legacy_agent");
+        assert_eq!(manifest.takeover_scope(), "legacy_agent");
+        assert_eq!(manifest.prompt_scope(), "agent:legacy_agent");
+        assert_eq!(manifest.official_account_scope(), "legacy_agent");
+        assert_eq!(manifest.providers.mode, "gateway_only");
+        assert!(manifest.sync.is_none());
+        assert!(manifest.effective_root_dir().is_none());
+    }
+
+    #[test]
+    fn shared_scopes_root_dir_and_sync_metadata_are_parsed() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "shared_app",
+                "config": "~/.shared/config.json",
+                "storage": {
+                    "kind": "RootDir",
+                    "rootDir": "~/.shared-home",
+                    "rootDirEnv": "AI_TOOLBOX_TEST_AGENT_SHARED_ROOT",
+                    "providerScope": "agent:shared",
+                    "takeoverScope": "shared",
+                    "promptScope": "shared_prompt",
+                    "officialAccountScope": "shared"
+                },
+                "providers": { "mode": "SINGLE_ACTIVE" },
+                "library": {
+                    "instructions": "~/.shared/RULES.md",
+                    "instructionTargets": [
+                        "~/.shared/RULES.md",
+                        " ~/.shared/AGENTS.md ",
+                        "   "
+                    ],
+                    "extraRuleGlobs": ["~/.shared/rules/*.md"],
+                    "skillsForceCopy": true,
+                    "mcpField": "servers",
+                    "detectDir": "~/.shared"
+                },
+                "sync": {
+                    "backupMode": "ALWAYS",
+                    "files": [{
+                        "id": "cfg",
+                        "path": "~/.shared/config.json",
+                        "isDirectory": false,
+                        "isMcp": false,
+                        "sensitive": true,
+                        "excludeFromSync": false
+                    }]
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        assert_eq!(manifest.storage.kind, "rootDir");
+        assert_eq!(manifest.provider_scope(), "agent:shared");
+        assert_eq!(manifest.takeover_scope(), "shared");
+        assert_eq!(manifest.prompt_scope(), "agent:shared_prompt");
+        assert_eq!(manifest.official_account_scope(), "shared");
+        assert_eq!(manifest.providers.mode, "single_active");
+        assert_eq!(manifest.storage.root_dir.as_deref(), Some("~/.shared-home"));
+
+        let library = manifest.library.as_ref().unwrap();
+        assert!(library.skills_force_copy);
+        assert_eq!(library.mcp_field.as_deref(), Some("servers"));
+        assert_eq!(library.detect_dir.as_deref(), Some("~/.shared"));
+        assert_eq!(
+            library.instruction_targets,
+            vec!["~/.shared/RULES.md", "~/.shared/AGENTS.md"]
+        );
+        assert_eq!(library.extra_rule_globs, vec!["~/.shared/rules/*.md"]);
+
+        let targets = manifest.allowed_prompt_targets().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0, "~/.shared/RULES.md");
+        assert_eq!(targets[1].0, "~/.shared/AGENTS.md");
+        assert_eq!(targets[1].1, home.join(".shared").join("AGENTS.md"));
+
+        let sync = manifest.sync.as_ref().unwrap();
+        assert_eq!(sync.backup_mode, "always");
+        assert_eq!(sync.files.len(), 1);
+        assert_eq!(sync.files[0].id, "cfg");
+        assert!(sync.files[0].sensitive);
+        assert!(!sync.files[0].exclude_from_sync);
+    }
+
+    #[test]
+    fn root_dir_env_overrides_root_dir_and_unknown_values_fall_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let env_name = "AI_TOOLBOX_TEST_AGENT_ROOT_OVERRIDE";
+        let env_root = temp.path().join("env-root");
+        std::env::set_var(env_name, &env_root);
+
+        let manifest = parse(
+            json!({
+                "id": "env_agent",
+                "config": "~/.env/config.json",
+                "storage": {
+                    "kind": "directory",
+                    "rootDir": "~/.fallback-root",
+                    "rootDirEnv": env_name,
+                    "providerScope": "Not Valid",
+                    "takeoverScope": "agent:not_allowed",
+                    "promptScope": ""
+                },
+                "providers": { "mode": "everything" }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        assert_eq!(manifest.effective_root_dir(), Some(env_root.clone()));
+        std::env::remove_var(env_name);
+        assert_eq!(manifest.storage.kind, "file");
+        assert_eq!(manifest.providers.mode, "gateway_only");
+        // Invalid shared scopes fall back to the per-agent defaults.
+        assert_eq!(manifest.provider_scope(), "agent:env_agent");
+        assert_eq!(manifest.takeover_scope(), "env_agent");
+        assert_eq!(manifest.prompt_scope(), "agent:env_agent");
+    }
+
+    #[test]
+    fn instruction_targets_win_over_the_single_instructions_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let legacy = parse(
+            json!({
+                "id": "legacy_prompt",
+                "config": "~/.legacy/config.json",
+                "capabilities": { "prompt": true },
+                "library": { "instructions": "~/.legacy/RULES.md" }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.allowed_prompt_targets().unwrap(),
+            vec![(
+                "~/.legacy/RULES.md".to_string(),
+                home.join(".legacy").join("RULES.md")
+            )]
+        );
+
+        let multi = parse(
+            json!({
+                "id": "multi_prompt",
+                "config": "~/.multi/config.json",
+                "capabilities": { "prompt": true },
+                "library": {
+                    "instructions": "~/.multi/RULES.md",
+                    "instructionTargets": ["~/.multi/A.md", "~/.multi/B.md"]
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(multi.allowed_prompt_targets().unwrap().len(), 2);
+        assert_eq!(
+            prompt_target_path(&multi).unwrap(),
+            Some(home.join(".multi").join("A.md"))
+        );
+
+        let escaping = parse(
+            json!({
+                "id": "escaping_prompt",
+                "config": "~/.escaping/config.json",
+                "capabilities": { "prompt": true },
+                "library": { "instructionTargets": ["/etc/passwd"] }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(escaping.allowed_prompt_targets().is_err());
     }
 
     #[test]
@@ -1841,6 +3038,47 @@ mod tests {
         ] {
             let result = parse(json!({ "id": "blocked", "config": path }), &home);
             assert!(result.is_err(), "{path} must be rejected");
+        }
+    }
+
+    #[test]
+    fn writable_paths_reject_execution_and_cross_product_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        for path in [
+            "~/.git-credentials",
+            "~/.netrc",
+            "~/.npmrc",
+            "~/.docker/config.json",
+            "~/.config/gh/hosts.yml",
+            "~/.config/autostart/app.desktop",
+            "~/Library/LaunchAgents/com.example.agent.plist",
+            "~/Library/LaunchDaemons/com.example.daemon.plist",
+            "~/.claude/.credentials.json",
+            "~/.claude/settings.json",
+            "~/.codex/config.toml",
+            "~/.codex/auth.json",
+            "~/.gemini/settings.json",
+            "~/.gemini/oauth_creds.json",
+        ] {
+            let result = parse(json!({ "id": "blocked", "config": path }), &home);
+            assert!(result.is_err(), "{path} must be rejected");
+        }
+    }
+
+    #[test]
+    fn writable_paths_still_allow_antigravity_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        for path in [
+            "~/.gemini/config/config.json",
+            "~/.gemini/antigravity-cli/settings.json",
+            "~/.gemini/GEMINI.md",
+            "~/.gemini/antigravity/conversation_summaries.db",
+            "~/.antigravity/settings.json",
+        ] {
+            let result = parse(json!({ "id": "allowed", "config": path }), &home);
+            assert!(result.is_ok(), "{path} must stay writable: {result:?}");
         }
     }
 

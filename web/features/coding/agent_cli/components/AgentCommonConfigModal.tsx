@@ -97,16 +97,9 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
         </Button>,
       ]}
     >
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 12 }}
-        message={t('agentCli.commonConfigDescription')}
-        description={configPath
-          ? `${t('agentCli.commonConfigPath')}: ${configPath}`
-          : undefined}
-      />
       {loadError ? (
+        // A blocking failure replaces the editor, so it stays above it: there
+        // is nothing below to explain.
         <Alert
           type="error"
           showIcon
@@ -118,17 +111,30 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
           )}
         />
       ) : (
-        <Spin spinning={loading}>
-          <JsonEditor
-            value={configValue}
-            onChange={(value) => setConfigValue(value)}
-            mode="text"
-            height={420}
-            minHeight={240}
-            maxHeight={720}
-            resizable
+        <>
+          <Spin spinning={loading}>
+            <JsonEditor
+              value={configValue}
+              onChange={(value) => setConfigValue(value)}
+              mode="text"
+              height={420}
+              minHeight={240}
+              maxHeight={720}
+              resizable
+            />
+          </Spin>
+          {/* Non-blocking explanation belongs below what it explains; above
+              the editor it reads as a banner to dismiss (SOP §4.0.2). */}
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginTop: 12 }}
+            message={t('agentCli.commonConfigDescription')}
+            description={configPath
+              ? `${t('agentCli.commonConfigPath')}: ${configPath}`
+              : undefined}
           />
-        </Spin>
+        </>
       )}
     </Modal>
   );

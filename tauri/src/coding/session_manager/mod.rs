@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tauri::Manager;
 
 use crate::coding::runtime_location::{
     build_windows_unc_path, expand_home_from_user_root, get_antigravity_runtime_location_async,
@@ -161,7 +162,7 @@ pub struct SessionMessageBlock {
     pub metadata: Option<Value>,
 }
 
-pub(super) fn assign_missing_message_ids(messages: &mut [SessionMessage], provider_id: &str) {
+pub(crate) fn assign_missing_message_ids(messages: &mut [SessionMessage], provider_id: &str) {
     for (index, message) in messages.iter_mut().enumerate() {
         if message
             .id
@@ -729,8 +730,88 @@ impl ToolSessionContext {
     }
 }
 
+/// Resolve a dynamic plugin-agent session tool (`agent:<id>`).
+///
+/// The id keeps its case (plugin ids are case-sensitive); only agents that
+/// declare `sessions` participate, everything else falls back to the static
+/// [`SessionTool`] parser.
+fn plugin_agent_for_tool(
+    app: &tauri::AppHandle,
+    tool: &str,
+) -> Option<crate::plugins::agent_rt::AgentManifest> {
+    let agent_id = tool.strip_prefix("agent:")?;
+    if agent_id.is_empty() {
+        return None;
+    }
+    let manager = app.try_state::<crate::plugins::PluginManagerState>()?;
+    let agent = crate::plugins::agent_commands::find_agent(&manager, agent_id).ok()?;
+    agent.sessions.as_ref()?;
+    Some(agent)
+}
+
+fn plugin_agent_write_error(agent: &crate::plugins::agent_rt::AgentManifest) -> String {
+    if agent
+        .sessions
+        .as_ref()
+        .is_some_and(|sessions| sessions.read_only)
+    {
+        "Agent CLI sessions are read-only".to_string()
+    } else {
+        "Agent CLI session writes are not supported".to_string()
+    }
+}
+
+/// Build the list page for a plugin agent. Pagination is intentionally
+/// absent: the plugin returns the full filtered list and the shared UI
+/// replaces its rows in one go.
+fn plugin_agent_session_page(
+    agent: &crate::plugins::agent_rt::AgentManifest,
+    query: Option<String>,
+    path_filter: Option<String>,
+    page_size: u32,
+    time_range: SessionTimeRange,
+    now_ms: i64,
+) -> Result<SessionListPage, String> {
+    let mut items = match query.as_deref() {
+        Some(query) => crate::plugins::agent_sessions::search_agent_session_matches(agent, query)?,
+        None => crate::plugins::agent_sessions::scan_agent_sessions(agent, 2000, None)?,
+    };
+    if let Some(path_filter) = path_filter.as_deref() {
+        items.retain(|item| {
+            item.project_dir.as_deref() == Some(path_filter)
+                || item.source_path == path_filter
+        });
+    }
+    let bounds = time_range.bounds(now_ms);
+    items.retain(|item| session_activity_in_range(item, bounds.as_ref()));
+    let mut available_paths: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.project_dir.clone())
+        .collect();
+    available_paths.sort();
+    available_paths.dedup();
+    let total = items.len();
+    Ok(SessionListPage {
+        items,
+        page: 1,
+        page_size,
+        total,
+        has_more: false,
+        partial: false,
+        cache_state: Some("fresh".to_string()),
+        meta_complete: true,
+        message_search_complete: true,
+        available_paths: Some(available_paths),
+        available_sources: vec![SessionSourceOption {
+            source: "local".to_string(),
+            distro: None,
+        }],
+    })
+}
+
 #[tauri::command]
 pub async fn list_tool_sessions(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     query: Option<String>,
@@ -742,7 +823,6 @@ pub async fn list_tool_sessions(
     load_mode: Option<String>,
     time_range: Option<String>,
 ) -> Result<SessionListPage, String> {
-    let session_tool = SessionTool::parse(tool.trim())?;
     let query = normalize_query(query);
     let path_filter = normalize_query(path_filter);
     let page = page.unwrap_or(1).max(1);
@@ -752,6 +832,23 @@ pub async fn list_tool_sessions(
     let load_mode = SessionListLoadMode::parse(load_mode)?;
     let time_range = SessionTimeRange::parse(time_range)?;
     let now_ms = Utc::now().timestamp_millis();
+
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return tauri::async_runtime::spawn_blocking(move || {
+            plugin_agent_session_page(
+                &agent,
+                query,
+                path_filter,
+                page_size,
+                time_range,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|error| format!("Failed to list sessions: {error}"))?;
+    }
+
+    let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -774,17 +871,35 @@ pub async fn list_tool_sessions(
 
 #[tauri::command]
 pub async fn list_tool_session_paths(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     limit: Option<u32>,
     force_refresh: Option<bool>,
 ) -> Result<Vec<String>, String> {
-    let session_tool = SessionTool::parse(tool.trim())?;
     let limit = limit
         .map(|value| value as usize)
         .unwrap_or(DEFAULT_SESSION_PATH_LIMIT)
         .clamp(1, MAX_SESSION_PATH_LIMIT);
     let force_refresh = force_refresh.unwrap_or(false);
+
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let mut paths: Vec<String> =
+                crate::plugins::agent_sessions::scan_agent_sessions(&agent, 2000, None)?
+                    .into_iter()
+                    .filter_map(|session| session.project_dir)
+                    .collect();
+            paths.sort();
+            paths.dedup();
+            paths.truncate(limit);
+            Ok(paths)
+        })
+        .await
+        .map_err(|error| format!("Failed to list session paths: {error}"))?;
+    }
+
+    let session_tool = SessionTool::parse(tool.trim())?;
     let context = resolve_context(&state.db(), session_tool).await?;
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -796,10 +911,25 @@ pub async fn list_tool_session_paths(
 
 #[tauri::command]
 pub async fn get_tool_session_detail(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
 ) -> Result<SessionDetail, String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let messages =
+                crate::plugins::agent_sessions::load_agent_session_messages(&agent, &source_path)?;
+            let meta = crate::plugins::agent_sessions::agent_session_meta_for_source(
+                &agent,
+                &source_path,
+            )?;
+            Ok(SessionDetail { meta, messages })
+        })
+        .await
+        .map_err(|error| format!("Failed to load session detail: {error}"))?;
+    }
+
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
@@ -810,10 +940,15 @@ pub async fn get_tool_session_detail(
 
 #[tauri::command]
 pub async fn list_tool_session_subagents(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
 ) -> Result<Vec<SessionSubagentMeta>, String> {
+    if plugin_agent_for_tool(&app, tool.trim()).is_some() {
+        return Ok(Vec::new());
+    }
+
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
@@ -826,11 +961,16 @@ pub async fn list_tool_session_subagents(
 
 #[tauri::command]
 pub async fn get_tool_subagent_session_detail(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     parent_source_path: String,
     subagent_source_path: String,
 ) -> Result<SessionDetail, String> {
+    if plugin_agent_for_tool(&app, tool.trim()).is_some() {
+        return Err("Agent CLI sessions have no subagent sessions".to_string());
+    }
+
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
@@ -843,11 +983,16 @@ pub async fn get_tool_subagent_session_detail(
 
 #[tauri::command]
 pub async fn delete_tool_session(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
     cleanup: Option<CodexCleanupOptions>,
 ) -> Result<DeleteToolSessionResult, String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return Err(plugin_agent_write_error(&agent));
+    }
+
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
@@ -860,11 +1005,16 @@ pub async fn delete_tool_session(
 
 #[tauri::command]
 pub async fn delete_tool_sessions(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_paths: Vec<String>,
     cleanup: Option<CodexCleanupOptions>,
 ) -> Result<DeleteToolSessionsResult, String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return Err(plugin_agent_write_error(&agent));
+    }
+
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
@@ -969,12 +1119,16 @@ pub async fn clean_codex_scratch_residue(
 
 #[tauri::command]
 pub async fn export_tool_session(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
     export_path: String,
     export_format: Option<String>,
 ) -> Result<(), String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return Err(plugin_agent_write_error(&agent));
+    }
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
     let normalized_tool = session_tool.as_str().to_string();
@@ -994,12 +1148,16 @@ pub async fn export_tool_session(
 
 #[tauri::command]
 pub async fn export_tool_sessions(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_paths: Vec<String>,
     export_dir: String,
     export_format: Option<String>,
 ) -> Result<ExportToolSessionsResult, String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return Err(plugin_agent_write_error(&agent));
+    }
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
     let normalized_tool = session_tool.as_str().to_string();
@@ -1019,10 +1177,14 @@ pub async fn export_tool_sessions(
 
 #[tauri::command]
 pub async fn import_tool_session(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     import_path: String,
 ) -> Result<(), String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return Err(plugin_agent_write_error(&agent));
+    }
     let session_tool = SessionTool::parse(tool.trim())?;
     let context = resolve_context(&state.db(), session_tool).await?;
     let normalized_tool = session_tool.as_str().to_string();
@@ -1036,11 +1198,15 @@ pub async fn import_tool_session(
 
 #[tauri::command]
 pub async fn rename_tool_session(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
     title: String,
 ) -> Result<(), String> {
+    if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        return Err(plugin_agent_write_error(&agent));
+    }
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 

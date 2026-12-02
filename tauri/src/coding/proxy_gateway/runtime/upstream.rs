@@ -1283,9 +1283,9 @@ async fn route_agent_models_request(
             "no agent package declares this id",
         );
     };
-    let models = match crate::plugins::agent_rt::store::catalog_models(
+    let models = match crate::plugins::agent_rt::store::catalog_models_in_scope(
         db,
-        &agent.id,
+        &agent.provider_scope(),
         agent.ui.supports_failover,
     ) {
         Ok(models) => models,
@@ -1727,7 +1727,7 @@ pub(super) async fn route_request_with_options(
         &middleware_state,
     )
     .await;
-    if let Some(task) = (route.cli_key == GatewayCliKey::Codex)
+    if let Some(task) = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
         .then(|| {
             crate::coding::proxy_gateway::runtime::compat::codex_aux_task::classify_codex_aux_task(
                 request,
@@ -1886,6 +1886,7 @@ fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
         forwarded_path: plugin_route.forwarded_path.clone(),
         query: plugin_route.query.clone(),
         agent_id: None,
+        source_protocol_override: None,
     }
 }
 
@@ -2987,8 +2988,9 @@ fn middleware_request_info_for_protocol(
         model: extract_requested_model(request, route).unwrap_or_default(),
         stream: request_declares_streaming(request) || route_declares_streaming(route),
         path: route.forwarded_path.clone(),
-        // Magpie's `ctx.agent` is the CLI family the request came from.
-        agent: route.cli_key.as_str().to_string(),
+        // Magpie's `ctx.agent` is the caller identity: `agent:<id>` for plugin
+        // CLIs, the native CLI key otherwise.
+        agent: route.identity_label(),
         caller: Some(middleware_caller(request, route)),
         source_protocol: source_protocol
             .map(middleware_protocol_name)
@@ -3026,7 +3028,7 @@ fn middleware_caller(request: &DebugHttpRequest, route: &GatewayRoute) -> Value 
         return json!({ "agent": agent, "name": name, "via": via });
     }
     json!({
-        "agent": route.cli_key.as_str(),
+        "agent": route.identity_label(),
         "name": route.route_name,
         "via": [],
     })
@@ -3126,7 +3128,7 @@ fn gateway_hook_context(
         "model": extract_requested_model(request, route).unwrap_or_default(),
         "stream": request_declares_streaming(request) || route_declares_streaming(route),
         "path": route.forwarded_path,
-        "agent": route.cli_key.as_str(),
+        "agent": route.identity_label(),
         "session": gateway_hook_session(request),
         "origin": gateway_hook_origin(request, is_loopback_peer),
         "kind": gateway_hook_kind(request),
@@ -4501,6 +4503,7 @@ fn is_cli_route_probe(request: &DebugHttpRequest, route: &GatewayRoute) -> bool 
 fn is_gateway_hello_probe(request: &DebugHttpRequest, route: &GatewayRoute) -> bool {
     matches!(request.method.as_str(), "GET" | "HEAD")
         && route.forwarded_path == "/api/hello"
+        && !route.is_agent()
         && matches!(
             route.cli_key,
             GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop
@@ -4518,7 +4521,7 @@ async fn forward_to_upstream(
 ) -> DebugHttpResponse {
     let requested_model =
         extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
-    let aux_task = (route.cli_key == GatewayCliKey::Codex)
+    let aux_task = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
         .then(|| {
             crate::coding::proxy_gateway::runtime::compat::codex_aux_task::classify_codex_aux_task(
                 request,
@@ -4611,7 +4614,11 @@ async fn forward_to_upstream(
         .filter(|selection| selection.mode == GatewayProxyMode::Aggregate);
     // Claude family + Codex default-model rewrite only run in failover mode.
     // Grok always rewrites when allowed (CLI takeover hardcodes model=grok-build).
+    // Agent routes borrow a native `cli_key` only for protocol conversion: the
+    // model names in their catalog are authoritative, so per-CLI family and
+    // default-model mapping must never rewrite them.
     let apply_failover_model_mapping = allow_provider_model_mapping
+        && !route.is_agent()
         && aggregate_selection.is_none()
         && !provider_candidates
             .selection
@@ -5497,7 +5504,7 @@ async fn send_upstream_request(
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
-    let aux_task = (route.cli_key == GatewayCliKey::Codex)
+    let aux_task = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
         .then(|| classify_codex_aux_task(request))
         .flatten();
     let aux_shaping = aux_task.as_ref().is_some_and(CodexAuxTask::is_shaped);
@@ -10658,7 +10665,11 @@ fn route_declares_streaming(route: &GatewayRoute) -> bool {
 }
 
 fn route_is_openai_responses_compact(route: &GatewayRoute) -> bool {
-    super::compat::codex_responses_compact::is_codex_responses_compact_route(route)
+    // The legacy compact endpoint is a Codex protocol quirk. Agent routes
+    // borrow Codex/Grok pipelines for plain Responses traffic and must not be
+    // treated as a Codex compact request.
+    !route.is_agent()
+        && super::compat::codex_responses_compact::is_codex_responses_compact_route(route)
 }
 
 fn should_attempt_thinking_budget_rectifier(
@@ -11522,6 +11533,7 @@ fn should_attempt_thinking_signature_rectifier(
 ) -> bool {
     enabled
         && route.cli_key == GatewayCliKey::Claude
+        && !route.is_agent()
         && !should_stream_response(request, route, headers, status_code)
         && (400..500).contains(&status_code)
 }
@@ -15969,6 +15981,13 @@ fn strip_one_m_context_marker(model: &str) -> &str {
 }
 
 fn source_protocol_from_route(route: &GatewayRoute) -> Option<AiProtocol> {
+    // Agent routes record the protocol the plugin CLI actually speaks. The
+    // borrowed `cli_key` only selects the conversion pipeline and must not
+    // redefine the source protocol (e.g. `/agent/x/v1/messages` is
+    // Anthropic Messages even though the pipeline is Claude's).
+    if let Some(protocol) = route.source_protocol_override {
+        return Some(protocol);
+    }
     match route.cli_key {
         GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop => {
             if matches!(
@@ -18359,6 +18378,7 @@ mod tests {
             forwarded_path: forwarded_path.to_string(),
             query: None,
             agent_id: None,
+            source_protocol_override: None,
         }
     }
 
@@ -28534,6 +28554,64 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             assert_eq!(caller["name"], route.route_name, "{path}");
             assert_eq!(caller["via"], json!([]), "{path}");
         }
+    }
+
+    #[test]
+    fn agent_routes_report_agent_identity_and_protocol_not_the_borrowed_cli() {
+        for (path, expected_protocol) in [
+            (
+                "/agent/my_agent/v1/chat/completions",
+                AiProtocol::OpenAiChat,
+            ),
+            ("/agent/my_agent/v1/messages", AiProtocol::AnthropicMessages),
+            (
+                "/agent/my_agent/v1/responses",
+                AiProtocol::OpenAiResponses,
+            ),
+            (
+                "/agent/my_agent/v1beta/models/gemini-2.5:generateContent",
+                AiProtocol::GeminiNative,
+            ),
+        ] {
+            let request = DebugHttpRequest {
+                id: 1,
+                method: "POST".to_string(),
+                path: path.to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"m"}"#.to_vec(),
+            };
+            let route = match_agent_route(path)
+                .unwrap_or_else(|| panic!("{path}"))
+                .into_gateway_route();
+            assert_eq!(
+                source_protocol_from_route(&route),
+                Some(expected_protocol),
+                "{path}"
+            );
+            assert_eq!(route.identity_label(), "agent:my_agent", "{path}");
+            assert!(route.is_agent(), "{path}");
+            let info =
+                middleware_request_info(&request, &route, source_protocol_from_route(&route));
+            assert_eq!(info.agent, "agent:my_agent", "{path}");
+            let caller = info.caller.expect("caller");
+            assert_eq!(caller["agent"], "agent:my_agent", "{path}");
+            assert_eq!(caller["name"], "agent", "{path}");
+            let context = gateway_hook_context(&request, &route, true);
+            assert_eq!(context["agent"], "agent:my_agent", "{path}");
+            assert_eq!(context["caller"]["agent"], "agent:my_agent", "{path}");
+            assert_eq!(
+                context["protocol"],
+                middleware_protocol_name(expected_protocol),
+                "{path}"
+            );
+        }
+
+        // A borrowed Grok pipeline must not reclassify an agent's Responses
+        // request as a Codex legacy compact request.
+        let compact = match_agent_route("/agent/my_agent/v1/responses/compact")
+            .expect("agent compact path")
+            .into_gateway_route();
+        assert!(!route_is_openai_responses_compact(&compact));
     }
 
     #[test]

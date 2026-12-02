@@ -50,7 +50,7 @@ import type {
   SessionSourceMode,
   SessionSourceOption,
   SessionTimeRange,
-  SessionTool,
+  SessionToolRef,
 } from './types';
 import { isReadOnlySessionTool } from './types';
 import { CODEX_CLEANUP_REPORT_KEYS, requestCodexCleanupPlan } from './codexCleanupOptions';
@@ -78,7 +78,7 @@ import styles from './SessionManagerPanel.module.less';
 const { Text } = Typography;
 
 interface SessionManagerPanelProps {
-  tool: SessionTool;
+  tool: SessionToolRef;
   translationKey?: string;
   expandNonce?: number;
   refreshNonce?: number;
@@ -87,6 +87,8 @@ interface SessionManagerPanelProps {
   onSourceModeChange?: (sourceMode: SessionSourceMode) => void;
   /** Overrides the built-in detail route, for tools hosted on a plugin page. */
   detailPathBuilder?: (session: SessionMeta) => string;
+  /** Overrides the static read-only rule (plugin agents pass the manifest gate). */
+  readOnly?: boolean;
 }
 
 const PAGE_SIZE = 10;
@@ -129,7 +131,7 @@ const debugSessionManager = (event: string, payload: Record<string, unknown>) =>
 };
 
 const buildCompleteAllSessionsKey = (
-  tool: SessionTool,
+  tool: SessionToolRef,
   query: string,
   pathFilter: string,
   refreshNonce: number,
@@ -192,7 +194,7 @@ const buildSessionPathOptionsFromValues = (
 ];
 
 interface SessionManagerContentProps {
-  tool: SessionTool;
+  tool: SessionToolRef;
   expanded: boolean;
   refreshNonce?: number;
   manualRefreshNonce?: number;
@@ -200,6 +202,7 @@ interface SessionManagerContentProps {
   timeRange: SessionTimeRange;
   showRuntimeSourceTag: boolean;
   detailPathBuilder?: (session: SessionMeta) => string;
+  readOnly?: boolean;
   onAvailableSourcesChange: (sources: SessionSourceOption[]) => void;
   onMetadataRefreshStateChange: (reason: MetadataRefreshReason) => void;
 }
@@ -213,6 +216,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
   timeRange,
   showRuntimeSourceTag,
   detailPathBuilder,
+  readOnly: readOnlyOverride,
   onAvailableSourcesChange,
   onMetadataRefreshStateChange,
 }) => {
@@ -220,7 +224,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
   const navigate = useNavigate();
   const location = useLocation();
   const { isActive, rememberScrollPosition } = useKeepAlive();
-  const readOnly = isReadOnlySessionTool(tool);
+  const readOnly = readOnlyOverride ?? isReadOnlySessionTool(tool);
   const [query, setQuery] = React.useState('');
   const [debouncedQuery, setDebouncedQuery] = React.useState('');
   const [pathFilter, setPathFilter] = React.useState('');
@@ -1298,6 +1302,7 @@ const SessionManagerPanel: React.FC<SessionManagerPanelProps> = ({
   sourceMode: controlledSourceMode,
   onSourceModeChange,
   detailPathBuilder,
+  readOnly,
 }) => {
   const { t } = useTranslation();
   const [expanded, setExpanded] = React.useState(false);
@@ -1488,6 +1493,7 @@ const SessionManagerPanel: React.FC<SessionManagerPanelProps> = ({
               timeRange={timeRange}
               showRuntimeSourceTag={showSourceSwitcher && effectiveSourceMode === 'all'}
               detailPathBuilder={detailPathBuilder}
+              readOnly={readOnly}
               onAvailableSourcesChange={handleAvailableSourcesChange}
               onMetadataRefreshStateChange={setMetadataRefreshReason}
             />

@@ -11,24 +11,31 @@
 //! `installed` flag that is false until the user installs them from the market.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
 use crate::db::helpers::{
-    db_create, db_delete, db_get, db_list, db_patch_fields, db_put, db_update_applied_status,
+    db_count, db_create, db_delete, db_get, db_list, db_patch_fields, db_put, db_transaction,
+    db_update_applied_status,
 };
 use crate::db::schema::{
-    Cli, DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind, ScopedTable, TableScope,
+    Cli, CliConfigKind, DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind,
+    ScopedTable, TableScope,
 };
 use crate::db::SqliteDbState;
 
 use super::AgentManifest;
 
-fn provider_table(agent_id: &str) -> ScopedTable {
+/// `cli_provider` scope table for one provider scope. Agent scopes always keep
+/// the `agent:` prefix (`agent:<id>` by default, or a shared
+/// `storage.providerScope`), so a provider scope is directly usable here.
+pub fn provider_table_for_scope(scope: &str) -> ScopedTable {
     ScopedTable::new(
         DbTable::CliProvider(Cli::Claude).name(),
-        TableScope::dynamic_cli(format!("agent:{agent_id}")),
+        TableScope::dynamic_cli(scope.to_string()),
     )
 }
 
@@ -44,7 +51,7 @@ pub fn agent_cli_key(agent_id: &str) -> String {
 /// snake_case string in the JSON record so the frontend can switch on it.
 pub const DEFAULT_AGENT_API_FORMAT: &str = "openai_chat";
 
-fn normalize_api_format(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_api_format(raw: &str) -> Result<String, String> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['/', '-'], "_");
     if normalized.is_empty() {
         return Ok(DEFAULT_AGENT_API_FORMAT.to_string());
@@ -67,6 +74,10 @@ pub struct AgentModelRecord {
     pub max_output_tokens: Option<u64>,
     pub supports_images: bool,
     pub supports_thinking: bool,
+    /// Agent-owned model metadata, passed through untouched. Gateway routing
+    /// never reads it; it exists so plugins can persist display/limits data
+    /// that later UI iterations understand.
+    pub extra: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -91,6 +102,17 @@ pub struct AgentProviderRecord {
     /// plugin center can refresh its model list in place.
     #[serde(default)]
     pub plugin_provider_id: Option<String>,
+    /// Record lifecycle timestamps (RFC3339). Create writes both; update keeps
+    /// `created_at` and refreshes `updated_at`.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// Optional gateway metadata (custom headers, model rewrites, cost
+    /// multipliers, …) parsed by `runtime/providers.rs` exactly like a native
+    /// CLI provider's `data.meta`.
+    #[serde(default)]
+    pub meta: Option<Value>,
 }
 
 // ---- Tauri DTOs (camelCase) -------------------------------------------------
@@ -104,6 +126,8 @@ pub struct AgentModelDto {
     pub max_output_tokens: Option<u64>,
     pub supports_images: bool,
     pub supports_thinking: bool,
+    #[serde(default)]
+    pub extra: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -121,6 +145,9 @@ pub struct AgentProviderDto {
     pub is_disabled: bool,
     pub sort_index: i64,
     pub plugin_provider_id: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub meta: Option<Value>,
 }
 
 impl From<&AgentProviderRecord> for AgentProviderDto {
@@ -142,6 +169,7 @@ impl From<&AgentProviderRecord> for AgentProviderDto {
                     max_output_tokens: model.max_output_tokens,
                     supports_images: model.supports_images,
                     supports_thinking: model.supports_thinking,
+                    extra: model.extra.clone(),
                 })
                 .collect(),
             notes: record.notes.clone(),
@@ -149,6 +177,9 @@ impl From<&AgentProviderRecord> for AgentProviderDto {
             is_disabled: record.is_disabled,
             sort_index: record.sort_index,
             plugin_provider_id: record.plugin_provider_id.clone(),
+            created_at: record.created_at.clone(),
+            updated_at: record.updated_at.clone(),
+            meta: record.meta.clone(),
         }
     }
 }
@@ -166,6 +197,9 @@ pub struct AgentProviderInput {
     /// `None` keeps the stored note, so partial updates (model save, model
     /// fetch, plugin sync) cannot wipe it. `Some("")` clears it explicitly.
     pub notes: Option<String>,
+    /// `None` keeps the stored metadata; `Some(value)` replaces it. Mirrors
+    /// `notes` so partial updates cannot drop gateway settings.
+    pub meta: Option<Value>,
 }
 
 fn default_api_format() -> String {
@@ -213,6 +247,7 @@ impl AgentProviderInput {
                 max_output_tokens: model.max_output_tokens,
                 supports_images: model.supports_images,
                 supports_thinking: model.supports_thinking,
+                extra: model.extra.clone(),
             });
         }
         let default_model = if self.default_model.trim().is_empty() {
@@ -370,11 +405,18 @@ pub fn list_agent_providers(
     db: &SqliteDbState,
     agent_id: &str,
 ) -> Result<Vec<AgentProviderRecord>, String> {
+    list_agent_providers_in_scope(db, &agent_cli_key(agent_id))
+}
+
+pub fn list_agent_providers_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+) -> Result<Vec<AgentProviderRecord>, String> {
     let order = OrderSpec::new(vec![
         OrderField::json_integer("sort_index", OrderDirection::Asc)?,
         OrderField::json_text("created_at", OrderDirection::Asc)?,
     ]);
-    let values = db.with_conn(|conn| db_list(conn, provider_table(agent_id), Some(&order)))?;
+    let values = db.with_conn(|conn| db_list(conn, provider_table_for_scope(scope), Some(&order)))?;
     values
         .into_iter()
         .map(|value| {
@@ -389,7 +431,15 @@ pub fn get_agent_provider(
     agent_id: &str,
     provider_id: &str,
 ) -> Result<Option<AgentProviderRecord>, String> {
-    let value = db.with_conn(|conn| db_get(conn, provider_table(agent_id), provider_id))?;
+    get_agent_provider_in_scope(db, &agent_cli_key(agent_id), provider_id)
+}
+
+pub fn get_agent_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    provider_id: &str,
+) -> Result<Option<AgentProviderRecord>, String> {
+    let value = db.with_conn(|conn| db_get(conn, provider_table_for_scope(scope), provider_id))?;
     value
         .map(|value| {
             serde_json::from_value(value)
@@ -398,18 +448,37 @@ pub fn get_agent_provider(
         .transpose()
 }
 
+/// Normalize optional provider metadata: `null` or `{}` clears stored metadata,
+/// while omitting the field on update (`None`) preserves the existing value.
+fn normalize_meta_value(meta: Option<&Value>) -> Option<Value> {
+    match meta {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) if map.is_empty() => None,
+        Some(other) => Some(other.clone()),
+    }
+}
+
 pub fn create_agent_provider(
     db: &SqliteDbState,
     agent_id: &str,
     input: &AgentProviderInput,
 ) -> Result<AgentProviderRecord, String> {
+    create_agent_provider_in_scope(db, &agent_cli_key(agent_id), input)
+}
+
+pub fn create_agent_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    input: &AgentProviderInput,
+) -> Result<AgentProviderRecord, String> {
     let normalized = input.normalized()?;
-    let sort_index = list_agent_providers(db, agent_id)?
+    let sort_index = list_agent_providers_in_scope(db, scope)?
         .iter()
         .map(|provider| provider.sort_index)
         .max()
         .unwrap_or(-1)
         + 1;
+    let now = chrono::Utc::now().to_rfc3339();
     let record = AgentProviderRecord {
         id: String::new(),
         name: normalized.name,
@@ -423,10 +492,13 @@ pub fn create_agent_provider(
         is_disabled: false,
         sort_index,
         plugin_provider_id: None,
+        created_at: Some(now.clone()),
+        updated_at: Some(now),
+        meta: normalize_meta_value(input.meta.as_ref()),
     };
     let value = serde_json::to_value(&record)
         .map_err(|error| format!("Failed to encode provider: {error}"))?;
-    let created = db.with_conn(|conn| db_create(conn, provider_table(agent_id), &value))?;
+    let created = db.with_conn(|conn| db_create(conn, provider_table_for_scope(scope), &value))?;
     serde_json::from_value(created).map_err(|error| format!("Invalid provider record: {error}"))
 }
 
@@ -436,7 +508,16 @@ pub fn update_agent_provider(
     provider_id: &str,
     input: &AgentProviderInput,
 ) -> Result<AgentProviderRecord, String> {
-    let Some(existing) = get_agent_provider(db, agent_id, provider_id)? else {
+    update_agent_provider_in_scope(db, &agent_cli_key(agent_id), provider_id, input)
+}
+
+pub fn update_agent_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    provider_id: &str,
+    input: &AgentProviderInput,
+) -> Result<AgentProviderRecord, String> {
+    let Some(existing) = get_agent_provider_in_scope(db, scope, provider_id)? else {
         return Err("Provider not found".to_string());
     };
     let mut normalized = input.normalized()?;
@@ -458,10 +539,16 @@ pub fn update_agent_provider(
         is_disabled: existing.is_disabled,
         sort_index: existing.sort_index,
         plugin_provider_id: existing.plugin_provider_id,
+        created_at: existing.created_at.clone(),
+        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+        meta: match input.meta.as_ref() {
+            None => existing.meta,
+            Some(value) => normalize_meta_value(Some(value)),
+        },
     };
     let value = serde_json::to_value(&record)
         .map_err(|error| format!("Failed to encode provider: {error}"))?;
-    db.with_conn(|conn| db_put(conn, provider_table(agent_id), provider_id, &value))?;
+    db.with_conn(|conn| db_put(conn, provider_table_for_scope(scope), provider_id, &value))?;
     Ok(record)
 }
 
@@ -470,7 +557,15 @@ pub fn delete_agent_provider(
     agent_id: &str,
     provider_id: &str,
 ) -> Result<bool, String> {
-    db.with_conn(|conn| db_delete(conn, provider_table(agent_id), provider_id))
+    delete_agent_provider_in_scope(db, &agent_cli_key(agent_id), provider_id)
+}
+
+pub fn delete_agent_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    provider_id: &str,
+) -> Result<bool, String> {
+    db.with_conn(|conn| db_delete(conn, provider_table_for_scope(scope), provider_id))
 }
 
 pub fn set_agent_provider_disabled(
@@ -479,10 +574,19 @@ pub fn set_agent_provider_disabled(
     provider_id: &str,
     disabled: bool,
 ) -> Result<(), String> {
+    set_agent_provider_disabled_in_scope(db, &agent_cli_key(agent_id), provider_id, disabled)
+}
+
+pub fn set_agent_provider_disabled_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    provider_id: &str,
+    disabled: bool,
+) -> Result<(), String> {
     db.with_conn(|conn| {
         db_patch_fields(
             conn,
-            provider_table(agent_id),
+            provider_table_for_scope(scope),
             provider_id,
             &[("is_disabled", json!(disabled))],
         )
@@ -496,9 +600,17 @@ pub fn set_applied_agent_provider(
     agent_id: &str,
     provider_id: Option<&str>,
 ) -> Result<(), String> {
+    set_applied_agent_provider_in_scope(db, &agent_cli_key(agent_id), provider_id)
+}
+
+pub fn set_applied_agent_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    provider_id: Option<&str>,
+) -> Result<(), String> {
     let now = chrono::Local::now().to_rfc3339();
     db.with_conn_mut(|conn| {
-        db_update_applied_status(conn, provider_table(agent_id), provider_id, &now)
+        db_update_applied_status(conn, provider_table_for_scope(scope), provider_id, &now)
     })
 }
 
@@ -507,11 +619,19 @@ pub fn reorder_agent_providers(
     agent_id: &str,
     ordered_ids: &[String],
 ) -> Result<(), String> {
+    reorder_agent_providers_in_scope(db, &agent_cli_key(agent_id), ordered_ids)
+}
+
+pub fn reorder_agent_providers_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    ordered_ids: &[String],
+) -> Result<(), String> {
     db.with_conn(|conn| {
         for (index, id) in ordered_ids.iter().enumerate() {
             db_patch_fields(
                 conn,
-                provider_table(agent_id),
+                provider_table_for_scope(scope),
                 id,
                 &[("sort_index", json!(index as i64))],
             )?;
@@ -524,7 +644,14 @@ pub fn applied_agent_provider(
     db: &SqliteDbState,
     agent_id: &str,
 ) -> Result<Option<AgentProviderRecord>, String> {
-    Ok(list_agent_providers(db, agent_id)?
+    applied_agent_provider_in_scope(db, &agent_cli_key(agent_id))
+}
+
+pub fn applied_agent_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+) -> Result<Option<AgentProviderRecord>, String> {
+    Ok(list_agent_providers_in_scope(db, scope)?
         .into_iter()
         .find(|provider| provider.is_applied))
 }
@@ -539,7 +666,15 @@ pub fn catalog_models(
     agent_id: &str,
     supports_failover: bool,
 ) -> Result<Vec<AgentModelRecord>, String> {
-    let providers = list_agent_providers(db, agent_id)?;
+    catalog_models_in_scope(db, &agent_cli_key(agent_id), supports_failover)
+}
+
+pub fn catalog_models_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    supports_failover: bool,
+) -> Result<Vec<AgentModelRecord>, String> {
+    let providers = list_agent_providers_in_scope(db, scope)?;
     if !supports_failover {
         let Some(applied) = providers
             .iter()
@@ -589,10 +724,29 @@ pub fn upsert_plugin_provider(
     base_url: &str,
     models: Vec<AgentModelRecord>,
 ) -> Result<AgentProviderRecord, String> {
-    let existing = list_agent_providers(db, agent_id)?
+    upsert_plugin_provider_in_scope(
+        db,
+        &agent_cli_key(agent_id),
+        plugin_provider_id,
+        name,
+        base_url,
+        models,
+    )
+}
+
+pub fn upsert_plugin_provider_in_scope(
+    db: &SqliteDbState,
+    scope: &str,
+    plugin_provider_id: &str,
+    name: &str,
+    base_url: &str,
+    models: Vec<AgentModelRecord>,
+) -> Result<AgentProviderRecord, String> {
+    let existing = list_agent_providers_in_scope(db, scope)?
         .into_iter()
         .find(|provider| provider.plugin_provider_id.as_deref() == Some(plugin_provider_id));
     let default_model = models.first().map(|model| model.id.clone()).unwrap_or_default();
+    let now = chrono::Utc::now().to_rfc3339();
     let record = AgentProviderRecord {
         id: existing.as_ref().map(|row| row.id.clone()).unwrap_or_default(),
         name: name.to_string(),
@@ -624,21 +778,285 @@ pub fn upsert_plugin_provider(
         sort_index: existing
             .as_ref()
             .map(|row| row.sort_index)
-            .unwrap_or_else(|| list_agent_providers(db, agent_id).map(|rows| rows.len()).unwrap_or(0) as i64),
+            .unwrap_or_else(|| list_agent_providers_in_scope(db, scope).map(|rows| rows.len()).unwrap_or(0) as i64),
         plugin_provider_id: Some(plugin_provider_id.to_string()),
+        created_at: Some(
+            existing
+                .as_ref()
+                .and_then(|row| row.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+        ),
+        updated_at: Some(now),
+        meta: existing.as_ref().and_then(|row| row.meta.clone()),
     };
     if let Some(existing) = existing {
         let value = serde_json::to_value(&record)
             .map_err(|error| format!("Failed to encode provider: {error}"))?;
-        db.with_conn(|conn| db_put(conn, provider_table(agent_id), &existing.id, &value))?;
+        db.with_conn(|conn| {
+            db_put(conn, provider_table_for_scope(scope), &existing.id, &value)
+        })?;
         Ok(record)
     } else {
         let value = serde_json::to_value(&record)
             .map_err(|error| format!("Failed to encode provider: {error}"))?;
-        let created = db.with_conn(|conn| db_create(conn, provider_table(agent_id), &value))?;
+        let created =
+            db.with_conn(|conn| db_create(conn, provider_table_for_scope(scope), &value))?;
         serde_json::from_value(created)
             .map_err(|error| format!("Invalid provider record: {error}"))
     }
+}
+
+// ---- Antigravity shared scopes ---------------------------------------------
+
+/// Provider/prompt scope shared by the Antigravity App and CLI plugins.
+pub const ANTIGRAVITY_SHARED_PROVIDER_SCOPE: &str = "agent:antigravity";
+/// Prompt scope shared by the Antigravity App and CLI plugins.
+pub const ANTIGRAVITY_SHARED_PROMPT_SCOPE: &str = "agent:antigravity";
+/// Takeover directory/manifest scope shared by the Antigravity App and CLI
+/// plugins.
+pub const ANTIGRAVITY_SHARED_TAKEOVER_SCOPE: &str = "antigravity";
+
+const LEGACY_ANTIGRAVITY_AGENT_SCOPE: &str = "agent:antigravity_app";
+const LEGACY_ANTIGRAVITY_TAKEOVER_SCOPE: &str = "antigravity_app";
+const NATIVE_ANTIGRAVITY_PROMPT_SCOPE: &str = "antigravity";
+
+fn prompt_table_for_scope(scope: &str) -> ScopedTable {
+    ScopedTable::new(
+        DbTable::CliConfig(Cli::Claude, CliConfigKind::Prompt).name(),
+        TableScope::dynamic_cli_kind(scope.to_string(), CliConfigKind::Prompt.as_str()),
+    )
+}
+
+/// Upgrade the pre-shared-scope Antigravity data written by older builds.
+///
+/// The App and CLI plugins now share one provider scope, one prompt scope and
+/// one takeover directory. This migration moves the old
+/// `agent:antigravity_app` rows to `agent:antigravity`, copies the native
+/// Antigravity prompt presets when the shared scope would otherwise be empty
+/// (never deleting the native rows), and moves
+/// `agent-cli/antigravity_app/` to `agent-cli/antigravity/` with its backups.
+///
+/// Every step is idempotent: it checks whether legacy data still exists before
+/// writing, never duplicates a row, and a second call is a no-op. It only
+/// touches the database and gateway paths it is given, so tests never read or
+/// write real user state.
+pub fn migrate_antigravity_shared_scopes(
+    db: &SqliteDbState,
+    gateway_paths: &ProxyGatewayPaths,
+) -> Result<(), String> {
+    // Discovery and every agent command call this opportunistically, and they
+    // can run on different threads (gateway request + UI). Serialize the whole
+    // migration so two runs cannot interleave their table moves or file renames.
+    static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = MIGRATION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    migrate_antigravity_providers(db)?;
+    migrate_antigravity_prompts(db)?;
+    migrate_antigravity_takeover_dir(gateway_paths)?;
+    Ok(())
+}
+
+fn migrate_antigravity_providers(db: &SqliteDbState) -> Result<(), String> {
+    let legacy_table = provider_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
+    let legacy_count = db.with_conn(|conn| db_count(conn, legacy_table.clone()))?;
+    if legacy_count == 0 {
+        return Ok(());
+    }
+    let legacy_rows = db.with_conn(|conn| db_list(conn, legacy_table.clone(), None))?;
+    let target_table = provider_table_for_scope(ANTIGRAVITY_SHARED_PROVIDER_SCOPE);
+
+    db.with_conn_mut(|conn| {
+        db_transaction(conn, |transaction| {
+            for value in &legacy_rows {
+                let id = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Legacy Antigravity provider record is missing its id".to_string())?
+                    .to_string();
+                // A row already present in the shared scope wins; the legacy
+                // row is still removed so a later run does not retry forever.
+                if db_get(transaction, target_table.clone(), &id)?.is_none() {
+                    db_put(transaction, target_table.clone(), &id, value)?;
+                }
+                db_delete(transaction, legacy_table.clone(), &id)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+fn migrate_antigravity_prompts(db: &SqliteDbState) -> Result<(), String> {
+    let target_table = prompt_table_for_scope(ANTIGRAVITY_SHARED_PROMPT_SCOPE);
+    let legacy_table = prompt_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
+    let native_table = prompt_table_for_scope(NATIVE_ANTIGRAVITY_PROMPT_SCOPE);
+    // The legacy plugin-page rows are merged row by row even when the shared
+    // scope already has presets: a partial earlier run must not strand them.
+    let legacy_rows = db.with_conn(|conn| db_list(conn, legacy_table.clone(), None))?;
+    let native_rows = db.with_conn(|conn| db_list(conn, native_table.clone(), None))?;
+    if legacy_rows.is_empty() && native_rows.is_empty() {
+        return Ok(());
+    }
+
+    db.with_conn_mut(|conn| {
+        db_transaction(conn, |transaction| {
+            // Move presets created on the old plugin page first; a target row
+            // with the same id already wins, but the legacy row is still
+            // removed so a later run does not retry forever.
+            for value in &legacy_rows {
+                let id = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Legacy Antigravity prompt record is missing its id".to_string())?
+                    .to_string();
+                if db_get(transaction, target_table.clone(), &id)?.is_none() {
+                    db_put(transaction, target_table.clone(), &id, value)?;
+                }
+                db_delete(transaction, legacy_table.clone(), &id)?;
+            }
+            // The native Antigravity presets are only seeded once, when the
+            // shared scope is still empty after the legacy merge. They are
+            // copied, never moved, so the native page keeps working.
+            if !native_rows.is_empty()
+                && db_count(transaction, target_table.clone())? == 0
+            {
+                for value in &native_rows {
+                    let id = value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            "Native Antigravity prompt record is missing its id".to_string()
+                        })?
+                        .to_string();
+                    db_put(transaction, target_table.clone(), &id, value)?;
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+fn migrate_antigravity_takeover_dir(gateway_paths: &ProxyGatewayPaths) -> Result<(), String> {
+    let target_dir = gateway_paths.agent_cli_dir(ANTIGRAVITY_SHARED_TAKEOVER_SCOPE);
+    let legacy_dir = gateway_paths.agent_cli_dir(LEGACY_ANTIGRAVITY_TAKEOVER_SCOPE);
+    let target_manifest = target_dir.join("manifest.json");
+    let legacy_manifest = legacy_dir.join("manifest.json");
+    if target_manifest.is_file() || !legacy_manifest.is_file() {
+        return Ok(());
+    }
+
+    let bytes = std::fs::read(&legacy_manifest).map_err(|error| {
+        format!(
+            "Failed to read legacy Antigravity manifest '{}': {error}",
+            legacy_manifest.display()
+        )
+    })?;
+    let mut manifest: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "Invalid legacy Antigravity manifest '{}': {error}",
+            legacy_manifest.display()
+        )
+    })?;
+    let object = manifest.as_object_mut().ok_or_else(|| {
+        format!(
+            "Legacy Antigravity manifest '{}' is not a JSON object",
+            legacy_manifest.display()
+        )
+    })?;
+    // The manifest is now read through the shared scope, so its recorded
+    // scopes must point there; the old values would misroute the gateway.
+    object.insert(
+        "providerScope".to_string(),
+        Value::String(ANTIGRAVITY_SHARED_PROVIDER_SCOPE.to_string()),
+    );
+    object.insert(
+        "takeoverScope".to_string(),
+        Value::String(ANTIGRAVITY_SHARED_TAKEOVER_SCOPE.to_string()),
+    );
+
+    let legacy_backups = legacy_dir.join("backups");
+    if legacy_backups.is_dir() {
+        copy_directory(&legacy_backups, &target_dir.join("backups"))?;
+    }
+    std::fs::create_dir_all(&target_dir).map_err(|error| {
+        format!(
+            "Failed to create Antigravity takeover directory '{}': {error}",
+            target_dir.display()
+        )
+    })?;
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| format!("Failed to serialize Antigravity manifest: {error}"))?;
+    // A unique suffix keeps concurrent runs from clobbering each other's
+    // partial write (the process-wide mutex normally prevents it, but a stale
+    // temp file from a crashed run must not be reused either).
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0)
+    );
+    let temporary = target_manifest.with_extension(format!("json.{suffix}.tmp"));
+    std::fs::write(&temporary, text).map_err(|error| {
+        format!(
+            "Failed to write '{}': {error}",
+            temporary.display()
+        )
+    })?;
+    std::fs::rename(&temporary, &target_manifest).map_err(|error| {
+        format!(
+            "Failed to install '{}': {error}",
+            target_manifest.display()
+        )
+    })?;
+    // The backup copies are in place and the manifest now points at the new
+    // directory. Remove the old manifest first: even if Windows keeps the
+    // directory locked, a second run must not see a legacy manifest and try to
+    // migrate again.
+    match std::fs::remove_file(&legacy_manifest) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            log::warn!(
+                "failed to remove legacy Antigravity manifest '{}': {error}",
+                legacy_manifest.display()
+            );
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(&legacy_dir) {
+        log::warn!(
+            "failed to remove legacy Antigravity takeover directory '{}': {error}",
+            legacy_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(target).map_err(|error| {
+        format!("Failed to create '{}': {error}", target.display())
+    })?;
+    let entries = std::fs::read_dir(source)
+        .map_err(|error| format!("Failed to read '{}': {error}", source.display()))?;
+    for entry in entries.flatten() {
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("Failed to inspect '{}': {error}", entry.path().display()))?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory(&entry.path(), &destination)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &destination).map_err(|error| {
+                format!(
+                    "Failed to copy '{}' to '{}': {error}",
+                    entry.path().display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub fn agent_manifest_by_id<'a>(
@@ -671,6 +1089,9 @@ mod tests {
             is_disabled: false,
             sort_index: 2,
             plugin_provider_id: Some("x".to_string()),
+            created_at: Some("2026-01-01T00:00:00Z".to_string()),
+            updated_at: Some("2026-01-01T00:00:00Z".to_string()),
+            meta: None,
         };
         let value = serde_json::to_value(AgentProviderDto::from(&record)).unwrap();
         assert_eq!(value["pluginProviderId"], "x");
@@ -766,6 +1187,7 @@ mod tests {
                 })
                 .collect(),
             notes: None,
+            meta: None,
         }
     }
 
@@ -857,6 +1279,252 @@ mod tests {
 
         assert!(is_builtin_agent_installed(&db, "antigravity_app").unwrap());
         assert!(!is_agent_enabled(&db, "antigravity_app").unwrap());
+    }
+
+    #[test]
+    fn agents_sharing_a_provider_scope_share_rows_and_applied_state() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let scope = "agent:shared_family";
+
+        let created =
+            create_agent_provider_in_scope(&db, scope, &provider_input("A", "openai_chat", "", &["m1"]))
+                .unwrap();
+        let from_other_agent = list_agent_providers_in_scope(&db, "agent:shared_family").unwrap();
+        assert_eq!(from_other_agent.len(), 1);
+        assert_eq!(from_other_agent[0].id, created.id);
+
+        set_applied_agent_provider_in_scope(&db, scope, Some(&created.id)).unwrap();
+        let applied = applied_agent_provider_in_scope(&db, scope).unwrap().unwrap();
+        assert_eq!(applied.id, created.id);
+
+        // Legacy wrappers still map to the per-agent `agent:<id>` scope.
+        assert!(list_agent_providers(&db, "unrelated_agent").unwrap().is_empty());
+        assert!(list_agent_providers_in_scope(&db, "agent:shared_family")
+            .unwrap()
+            .len()
+            == 1);
+    }
+
+    fn put_row(db: &SqliteDbState, table: ScopedTable, id: &str, value: Value) {
+        db.with_conn(|conn| db_put(conn, table.clone(), id, &value))
+            .unwrap();
+    }
+
+    fn list_ids(db: &SqliteDbState, table: ScopedTable) -> Vec<String> {
+        db.with_conn(|conn| db_list(conn, table, None))
+            .unwrap()
+            .into_iter()
+            .filter_map(|value| {
+                value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn antigravity_migration_moves_providers_without_losing_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let legacy_table = provider_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
+        let target_table = provider_table_for_scope(ANTIGRAVITY_SHARED_PROVIDER_SCOPE);
+        put_row(
+            &db,
+            legacy_table.clone(),
+            "p1",
+            json!({
+                "id": "p1",
+                "name": "Legacy channel",
+                "base_url": "https://example.com/v1",
+                "api_key": "secret",
+                "api_format": "openai_chat",
+                "default_model": "m1",
+                "models": [],
+                "notes": "kept note",
+                "is_applied": true,
+                "is_disabled": false,
+                "sort_index": 3,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "meta": { "customHeaders": { "set": [] } }
+            }),
+        );
+        // The shared scope already owns a row with the same id: it must win,
+        // and the legacy duplicate must still be removed.
+        put_row(
+            &db,
+            target_table.clone(),
+            "p2",
+            json!({
+                "id": "p2",
+                "name": "Target wins",
+                "base_url": "https://example.com/v1",
+                "api_key": "k",
+                "api_format": "openai_chat",
+                "default_model": "m",
+                "models": [],
+                "notes": "",
+                "is_applied": false,
+                "is_disabled": false,
+                "sort_index": 0
+            }),
+        );
+        put_row(
+            &db,
+            legacy_table.clone(),
+            "p2",
+            json!({
+                "id": "p2",
+                "name": "Legacy conflict",
+                "base_url": "https://example.com/v1",
+                "api_key": "k",
+                "api_format": "openai_chat",
+                "default_model": "m",
+                "models": [],
+                "notes": "",
+                "is_applied": false,
+                "is_disabled": false,
+                "sort_index": 0
+            }),
+        );
+
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+
+        let moved = list_agent_providers_in_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE).unwrap();
+        let legacy_provider = moved.iter().find(|row| row.id == "p1").unwrap();
+        assert_eq!(legacy_provider.notes, "kept note");
+        assert!(legacy_provider.is_applied);
+        assert_eq!(legacy_provider.sort_index, 3);
+        assert!(legacy_provider.meta.is_some());
+        assert_eq!(
+            moved.iter().find(|row| row.id == "p2").unwrap().name,
+            "Target wins"
+        );
+        assert!(list_ids(&db, legacy_table.clone()).is_empty());
+
+        // The second pass must not copy anything again.
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        assert_eq!(
+            list_agent_providers_in_scope(&db, ANTIGRAVITY_SHARED_PROVIDER_SCOPE)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(list_ids(&db, legacy_table).is_empty());
+    }
+
+    #[test]
+    fn antigravity_migration_prefers_plugin_prompts_and_copies_native_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let legacy_table = prompt_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
+        let native_table = prompt_table_for_scope(NATIVE_ANTIGRAVITY_PROMPT_SCOPE);
+        let target_table = prompt_table_for_scope(ANTIGRAVITY_SHARED_PROMPT_SCOPE);
+        put_row(
+            &db,
+            legacy_table.clone(),
+            "plugin-prompt",
+            json!({
+                "name": "Plugin preset",
+                "content": "# Plugin",
+                "is_applied": true,
+                "sort_index": 0
+            }),
+        );
+        put_row(
+            &db,
+            native_table.clone(),
+            "native-prompt",
+            json!({
+                "name": "Native preset",
+                "content": "# Native",
+                "is_applied": false,
+                "sort_index": 1
+            }),
+        );
+
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+
+        // The old plugin preset wins; the native preset is not copied on top of
+        // it, and it stays readable on the native page.
+        assert_eq!(list_ids(&db, target_table.clone()), vec!["plugin-prompt"]);
+        assert!(list_ids(&db, legacy_table).is_empty());
+        assert_eq!(list_ids(&db, native_table.clone()), vec!["native-prompt"]);
+
+        // A fresh install with only native presets gets a copy in the shared
+        // scope, and the native rows are never deleted.
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let legacy_table = prompt_table_for_scope(LEGACY_ANTIGRAVITY_AGENT_SCOPE);
+        put_row(
+            &db,
+            native_table.clone(),
+            "native-prompt",
+            json!({
+                "name": "Native preset",
+                "content": "# Native",
+                "is_applied": true,
+                "sort_index": 0
+            }),
+        );
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        assert_eq!(list_ids(&db, target_table.clone()), vec!["native-prompt"]);
+        assert_eq!(list_ids(&db, native_table), vec!["native-prompt"]);
+        assert!(list_ids(&db, legacy_table).is_empty());
+
+        // Re-running is a no-op: still one copied row.
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        assert_eq!(list_ids(&db, target_table), vec!["native-prompt"]);
+    }
+
+    #[test]
+    fn antigravity_migration_moves_the_takeover_directory_with_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        let legacy_dir = paths.agent_cli_dir(LEGACY_ANTIGRAVITY_TAKEOVER_SCOPE);
+        std::fs::create_dir_all(legacy_dir.join("backups")).unwrap();
+        std::fs::write(
+            legacy_dir.join("manifest.json"),
+            json!({
+                "schemaVersion": 1,
+                "managedBy": "ai-toolbox-agent-cli",
+                "agentId": "antigravity_app",
+                "agentName": "Antigravity",
+                "enabled": true,
+                "baseOrigin": "http://127.0.0.1:3425",
+                "model": "m",
+                "providerScope": "agent:antigravity_app",
+                "takeoverScope": "antigravity_app",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "files": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(legacy_dir.join("backups/main.bak"), "{\"keep\":1}").unwrap();
+
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+
+        let target_dir = paths.agent_cli_dir(ANTIGRAVITY_SHARED_TAKEOVER_SCOPE);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(target_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["providerScope"], ANTIGRAVITY_SHARED_PROVIDER_SCOPE);
+        assert_eq!(manifest["takeoverScope"], ANTIGRAVITY_SHARED_TAKEOVER_SCOPE);
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("backups/main.bak")).unwrap(),
+            "{\"keep\":1}"
+        );
+        assert!(!legacy_dir.exists());
+
+        // The second pass sees the new manifest and does nothing.
+        migrate_antigravity_shared_scopes(&db, &paths).unwrap();
+        assert!(target_dir.join("manifest.json").is_file());
+        assert!(!legacy_dir.exists());
     }
 
     #[test]

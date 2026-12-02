@@ -6,8 +6,6 @@ mod first_output;
 mod header_preserving_client;
 mod http_io;
 mod middleware;
-#[cfg(test)]
-mod model_router_tests;
 mod observability;
 mod observations;
 mod pipeline;
@@ -780,9 +778,10 @@ impl GatewayRuntimeContext {
         })
     }
 
-    /// Plugin CLI candidates. The takeover manifest only contributes runtime
-    /// flags (`supports_failover`); provider selection still lives in the
-    /// `agent:<id>` provider rows.
+    /// Plugin CLI candidates. The package declares the (possibly shared)
+    /// takeover and provider scopes; the manifest remains the fallback when
+    /// the package cannot be discovered. Provider selection itself lives in
+    /// the resolved provider scope's `cli_provider` rows.
     async fn load_agent_candidate_providers(
         &self,
         db: &SqliteDbState,
@@ -790,17 +789,33 @@ impl GatewayRuntimeContext {
         cli_key: GatewayCliKey,
     ) -> Result<ProviderCandidates, String> {
         let settings = self.settings_snapshot();
-        let supports_failover = self
-            .paths
-            .as_ref()
-            .and_then(|paths| {
-                super::cli_proxy::agent::manifest_runtime_metadata(paths, agent_id)
-            })
-            .map(|(_, supports_failover)| supports_failover)
-            .unwrap_or(false);
+        let mut takeover_scope = agent_id.to_string();
+        let mut provider_scope = format!("agent:{agent_id}");
+        let mut supports_failover = false;
+        if let Some(manager) = self.plugin_manager.as_ref() {
+            if let Ok(discovery) = crate::plugins::agent_rt::discovery_for_manager(manager) {
+                if let Some(agent) = discovery
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == agent_id)
+                {
+                    takeover_scope = agent.takeover_scope().to_string();
+                    provider_scope = agent.provider_scope();
+                    supports_failover = agent.ui.supports_failover;
+                }
+            }
+        }
+        if let Some(metadata) = self.paths.as_ref().and_then(|paths| {
+            super::cli_proxy::agent::manifest_runtime_metadata(paths, &takeover_scope)
+        }) {
+            if let Some(scope) = metadata.provider_scope {
+                provider_scope = scope;
+            }
+            supports_failover = metadata.supports_failover;
+        }
         let providers = providers::load_agent_candidate_providers(
             db,
-            agent_id,
+            &provider_scope,
             cli_key,
             Some(&settings),
             supports_failover,
@@ -1293,6 +1308,9 @@ pub(crate) async fn health_check_socket_async(addr: SocketAddr) -> ProxyGatewayH
         error: None,
     }
 }
+
+#[cfg(test)]
+mod model_router_tests;
 
 #[cfg(test)]
 mod tests {

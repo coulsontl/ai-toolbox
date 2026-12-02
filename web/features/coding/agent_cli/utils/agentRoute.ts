@@ -51,8 +51,8 @@ export function agentIdFromPathname(pathname: string): string {
  * route.
  *
  * `KeepAliveOutlet` leaves this page mounted when the user opens a different
- * tab, and `useLocation()` then reports that tab's path (`/coding/antigravity`,
- * …). Replacing the id with `''` recreates every agent-scoped service, and the
+ * tab, and `useLocation()` then reports that tab's path (a different coding
+ * route). Replacing the id with `''` recreates every agent-scoped service, and the
  * hidden prompt section immediately calls the backend with `agent:` — which
  * surfaces as a global "operation failed" toast on the tab the user is viewing.
  */

@@ -330,7 +330,7 @@ const OfficialAccountsSection: React.FC<OfficialAccountsSectionProps> = ({
                 </div>
 
                 <Space size={4} wrap>
-                  {onRefresh && (
+                  {onRefresh && account.canRefresh !== false && (
                     <Button
                       type="text"
                       size="small"
@@ -362,7 +362,7 @@ const OfficialAccountsSection: React.FC<OfficialAccountsSectionProps> = ({
                       only be switched to, and only while it is not the one the
                       CLI is already using — a disabled "switch" next to a
                       "default" tag says the same thing twice. */}
-                  {account.isVirtual && onSaveLocal && (
+                  {account.isVirtual && onSaveLocal && account.canSave !== false && (
                     <Button
                       type="text"
                       size="small"

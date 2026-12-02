@@ -101,11 +101,19 @@ sequenceDiagram
 - 两个时间字段都缺失（ts<=0）的会话在选了具体时间档时一律排除（无法证明在范围内），只在 `all` 视图可见；不要把它们归入"更早"。
 - Auto 模式的 quick 首屏守卫包含 `time_range == All`：选了时间档后 auto 等价 full collect。`cache-first` + 时间档仍可用：fresh 完整缓存直接返回过滤后完整列表，未命中则 quick recent 过滤后 `partial=true` 由前端后台 `full` 补全，最终列表一定是全量过滤结果。
 
+## 插件 Agent 会话（`agent:<id>`）
+
+- 共享命令在 `SessionTool::parse` **之前**识别动态 tool 名 `agent:<id>`（保留大小写）。通过 `AppHandle::try_state::<PluginManagerState>()` 找到插件 agent，只有声明了 `sessions` 的才委托给 `plugins::agent_sessions`；其余 `agent:*` 仍按未知静态工具报错。
+- `list_tool_sessions` / `list_tool_session_paths` / `get_tool_session_detail` / `list_tool_session_subagents` 走只读委托：列表调用插件 `listSessions`（或 `searchSessions`，缺失时回退 list + 宿主元数据匹配）并映射 `provider_id = agent:<id>`；详情调用 `loadSessionMessages`，消息缺失 id 时统一走 `assign_missing_message_ids`；子代理列表恒为空。列表语义仍是“一次性完整替换”：`page=1`、`has_more=false`、`meta_complete=true`，时间档与路径过滤在宿主侧应用。
+- `delete_tool_session(s)` / `export_tool_session(s)` / `import_tool_session` / `rename_tool_session` 在 `sessions.readOnly == true`（默认）时直接返回 `Agent CLI sessions are read-only`；`readOnly == false` 时当前也没有写原语，返回明确的不支持错误。子代理详情恒报错（列表为空，UI 不会进入）。
+- 安全边界完全在 `plugins::agent_sessions` 与 `sandbox::call_session_function`：插件拿不到任意文件/网络，只在声明的 roots 上执行单条 SELECT（只读连接 + `query_only`）和受限目录读写；BLOB 优先 UTF-8 解码。这里**不要**再把 `source_path` 直接交给本模块的静态工具解析器，也不要为插件单独写一套前端 IPC。
+
 ## 跨模块依赖
 
 - 依赖 `runtime_location` 决议四个工具当前运行时根。
 - Pi sessionDir 与 OpenCode data root 的解析同时由 Gateway 本地用量采集复用，必须继续共用 XDG_DATA_HOME / WSL 用户路径规则；不要在采集器里另写一套路径推断，也不要因为扫描用量而修改会话原始 SQLite。
 - 依赖 `web/features/coding/shared/sessionManager/` 作为唯一前端入口。
+- 反向依赖 `plugins::agent_sessions` 处理动态 `agent:<id>`；插件 manifest 的 `sessions.roots` 由 `plugins::agent_rt` 解析并校验。
 - 与四个工具模块的会话子实现强耦合。
 
 ## 典型变更场景（按需）

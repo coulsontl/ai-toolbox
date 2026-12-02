@@ -11,6 +11,25 @@ pub(super) struct GatewayRoute {
     /// `agent:<id>` scope instead of the CLI table, while `cli_key` still
     /// names the protocol family whose pipeline handles the request.
     pub(super) agent_id: Option<String>,
+    /// The client protocol of an `/agent/<id>/...` route. Agent routes borrow
+    /// a native `cli_key` only to select the conversion pipeline; this field
+    /// keeps the real source protocol independent of that borrowed identity.
+    pub(super) source_protocol_override: Option<AiProtocol>,
+}
+
+impl GatewayRoute {
+    /// The identity logs, hooks and middleware see. Agent routes must never be
+    /// reported as the native CLI whose pipeline they borrow.
+    pub(super) fn identity_label(&self) -> String {
+        self.agent_id
+            .as_deref()
+            .map(|agent_id| format!("agent:{agent_id}"))
+            .unwrap_or_else(|| self.cli_key.as_str().to_string())
+    }
+
+    pub(super) fn is_agent(&self) -> bool {
+        self.agent_id.is_some()
+    }
 }
 
 /// A `/agent/<id>/...` route served for a plugin CLI.
@@ -40,12 +59,17 @@ impl AgentRoute {
             // conversion total for callers that only ask for a route.
             AgentRouteKind::Probe | AgentRouteKind::Models => GatewayCliKey::Kimi,
         };
+        let source_protocol_override = match self.kind {
+            AgentRouteKind::Inference { source_protocol, .. } => Some(source_protocol),
+            AgentRouteKind::Probe | AgentRouteKind::Models => None,
+        };
         GatewayRoute {
             cli_key,
             route_name: "agent",
             forwarded_path: self.forwarded_path,
             query: self.query,
             agent_id: Some(self.agent_id),
+            source_protocol_override,
         }
     }
 }
@@ -116,6 +140,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
             forwarded_path,
             query,
             agent_id: None,
+            source_protocol_override: None,
         }),
         None => match strip_cli_prefix(&path, "/anthropic") {
             Some(forwarded_path) => Some(GatewayRoute {
@@ -124,6 +149,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                 forwarded_path,
                 query,
                 agent_id: None,
+                source_protocol_override: None,
             }),
             None => match strip_cli_prefix(&path, "/openai") {
                 Some(forwarded_path)
@@ -135,6 +161,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                         forwarded_path,
                         query,
                         agent_id: None,
+                        source_protocol_override: None,
                     })
                 }
                 _ => match strip_cli_prefix(&path, "/grok") {
@@ -147,6 +174,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                             forwarded_path,
                             query,
                             agent_id: None,
+                            source_protocol_override: None,
                         })
                     }
                     _ => match strip_cli_prefix(&path, "/kimi") {
@@ -162,6 +190,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                 forwarded_path,
                                 query,
                                 agent_id: None,
+                                source_protocol_override: None,
                             })
                         }
                         _ => match strip_cli_prefix(&path, "/gemini") {
@@ -172,6 +201,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                     forwarded_path,
                                     query,
                                     agent_id: None,
+                                    source_protocol_override: None,
                                 })
                             }
                             _ => match strip_cli_prefix(&path, "/antigravity") {
@@ -184,6 +214,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                         forwarded_path,
                                         query,
                                         agent_id: None,
+                                        source_protocol_override: None,
                                     })
                                 }
                                 _ => match_openai_chat_route(
@@ -230,6 +261,7 @@ fn match_openai_chat_route(
         forwarded_path,
         query,
         agent_id: None,
+        source_protocol_override: None,
     })
 }
 
@@ -451,6 +483,17 @@ mod tests {
         );
         let route = chat.into_gateway_route();
         assert_eq!(route.agent_id.as_deref(), Some("my_agent"));
+        assert_eq!(
+            route.source_protocol_override,
+            Some(AiProtocol::OpenAiChat)
+        );
+        assert_eq!(route.identity_label(), "agent:my_agent");
+        assert!(route.is_agent());
+
+        let native = match_gateway_route("/kimi/v1/chat/completions").expect("native route");
+        assert_eq!(native.source_protocol_override, None);
+        assert_eq!(native.identity_label(), GatewayCliKey::Kimi.as_str());
+        assert!(!native.is_agent());
 
         let messages =
             match_agent_route("/agent/my_agent/v1/messages").expect("agent messages");

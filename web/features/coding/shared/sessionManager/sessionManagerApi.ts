@@ -12,12 +12,12 @@ import type {
   SessionSourceMode,
   SessionSubagentMeta,
   SessionTimeRange,
-  SessionTool,
+  SessionToolRef,
   SessionExportFormat,
 } from './types';
 
 interface ListToolSessionsInput {
-  tool: SessionTool;
+  tool: SessionToolRef;
   query?: string;
   pathFilter?: string;
   page?: number;
@@ -78,7 +78,7 @@ export const listToolSessions = async ({
 };
 
 export const listToolSessionPaths = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   limit = 200,
   forceRefresh = false,
 ): Promise<string[]> => {
@@ -90,7 +90,7 @@ export const listToolSessionPaths = async (
 };
 
 export const getToolSessionDetail = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePath: string,
 ): Promise<SessionDetail> => {
   return await invoke<SessionDetail>('get_tool_session_detail', {
@@ -100,7 +100,7 @@ export const getToolSessionDetail = async (
 };
 
 export const listToolSessionSubagents = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePath: string,
 ): Promise<SessionSubagentMeta[]> => {
   return await invoke<SessionSubagentMeta[]>('list_tool_session_subagents', {
@@ -110,7 +110,7 @@ export const listToolSessionSubagents = async (
 };
 
 export const getToolSubagentSessionDetail = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   parentSourcePath: string,
   subagentSourcePath: string,
 ): Promise<SessionDetail> => {
@@ -122,7 +122,7 @@ export const getToolSubagentSessionDetail = async (
 };
 
 export const deleteToolSession = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePath: string,
   cleanup?: CodexCleanupOptions,
 ): Promise<DeleteToolSessionResult> => {
@@ -134,7 +134,7 @@ export const deleteToolSession = async (
 };
 
 export const deleteToolSessions = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePaths: string[],
   cleanup?: CodexCleanupOptions,
 ): Promise<DeleteToolSessionsResult> => {
@@ -152,7 +152,7 @@ export const deleteToolSessions = async (
  * dialog shows no cleanup options.
  */
 export const previewCodexSessionCleanup = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePaths: string[],
 ): Promise<CodexCleanupPreview> => {
   return await invoke<CodexCleanupPreview>('preview_codex_session_cleanup', {
@@ -162,7 +162,7 @@ export const previewCodexSessionCleanup = async (
 };
 
 export const exportToolSession = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePath: string,
   exportPath: string,
   exportFormat: SessionExportFormat = 'ai_toolbox',
@@ -176,7 +176,7 @@ export const exportToolSession = async (
 };
 
 export const exportToolSessions = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePaths: string[],
   exportDir: string,
   exportFormat: SessionExportFormat = 'ai_toolbox',
@@ -190,7 +190,7 @@ export const exportToolSessions = async (
 };
 
 export const importToolSession = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   importPath: string,
 ): Promise<void> => {
   await invoke('import_tool_session', {
@@ -200,7 +200,7 @@ export const importToolSession = async (
 };
 
 export const renameToolSession = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePath: string,
   title: string,
 ): Promise<void> => {

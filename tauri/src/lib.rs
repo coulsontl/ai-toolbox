@@ -1284,10 +1284,19 @@ pub fn run() {
                 info!("SQLite 主数据库状态已注册到应用");
 
                 let middleware_for_startup = plugin_manager.middleware().clone();
+                let tools_manager_for_startup = plugin_manager.clone();
                 app.manage(plugin_manager);
                 info!("插件管理器已注册到应用");
                 tauri::async_runtime::spawn(async move {
                     middleware_for_startup.reload().await;
+                });
+                // Populate the process-wide runtime tool snapshot once at cold
+                // start, so the Skills/MCP pages show plugin-declared tools
+                // immediately instead of after the first plugin command.
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(
+                        &tools_manager_for_startup,
+                    );
                 });
 
                 app.manage(coding::proxy_gateway::ProxyGatewayState::default());

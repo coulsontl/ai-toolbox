@@ -75,6 +75,18 @@ pub struct AgentProxyManifest {
     /// on every request.
     #[serde(default)]
     pub supports_failover: bool,
+    /// Directory/manifest key this takeover lives under. Unset means the
+    /// legacy `agentId` key. Two agents may share one takeover scope.
+    #[serde(default)]
+    pub takeover_scope: Option<String>,
+    /// Provider scope the gateway must read for this agent. Unset means the
+    /// legacy `agent:<id>` scope.
+    #[serde(default)]
+    pub provider_scope: Option<String>,
+    /// The configuration talks to an upstream provider directly instead of
+    /// the local gateway (`single_active` / `multi_catalog`).
+    #[serde(default)]
+    pub direct: bool,
     pub created_at: String,
     pub updated_at: String,
     pub files: Vec<AgentProxyFileRecord>,
@@ -93,11 +105,23 @@ impl AgentProxyManifest {
             model: model.to_string(),
             usage_group: None,
             supports_failover: false,
+            takeover_scope: None,
+            provider_scope: None,
+            direct: false,
             created_at: now.clone(),
             updated_at: now,
             files: Vec::new(),
         }
     }
+}
+
+/// Manifest facts the gateway needs without re-parsing the package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentManifestRuntimeMetadata {
+    pub usage_group: Option<String>,
+    pub supports_failover: bool,
+    pub provider_scope: Option<String>,
+    pub direct: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,20 +216,27 @@ struct FilePatch {
 }
 
 /// Runtime metadata the gateway needs without parsing the agent package.
+///
+/// `scope` is the agent's takeover scope (`agent.takeover_scope()`).
 pub fn manifest_runtime_metadata(
     paths: &ProxyGatewayPaths,
-    agent_id: &str,
-) -> Option<(Option<String>, bool)> {
-    let manifest = read_manifest(paths, agent_id).ok().flatten()?;
-    Some((manifest.usage_group, manifest.supports_failover))
+    scope: &str,
+) -> Option<AgentManifestRuntimeMetadata> {
+    let manifest = read_manifest(paths, scope).ok().flatten()?;
+    Some(AgentManifestRuntimeMetadata {
+        usage_group: manifest.usage_group,
+        supports_failover: manifest.supports_failover,
+        provider_scope: manifest.provider_scope,
+        direct: manifest.direct,
+    })
 }
 
-pub fn manifest_path(paths: &ProxyGatewayPaths, agent_id: &str) -> PathBuf {
-    paths.agent_cli_dir(agent_id).join("manifest.json")
+pub fn manifest_path(paths: &ProxyGatewayPaths, scope: &str) -> PathBuf {
+    paths.agent_cli_dir(scope).join("manifest.json")
 }
 
-fn backup_dir(paths: &ProxyGatewayPaths, agent_id: &str) -> PathBuf {
-    paths.agent_cli_dir(agent_id).join("backups")
+fn backup_dir(paths: &ProxyGatewayPaths, scope: &str) -> PathBuf {
+    paths.agent_cli_dir(scope).join("backups")
 }
 
 /// Whether any plugin-agent takeover manifest is enabled.
@@ -218,9 +249,9 @@ pub fn has_active_takeover(paths: &ProxyGatewayPaths) -> bool {
 
 fn read_manifest(
     paths: &ProxyGatewayPaths,
-    agent_id: &str,
+    scope: &str,
 ) -> Result<Option<AgentProxyManifest>, String> {
-    let path = manifest_path(paths, agent_id);
+    let path = manifest_path(paths, scope);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -247,7 +278,11 @@ fn write_manifest(
     paths: &ProxyGatewayPaths,
     manifest: &AgentProxyManifest,
 ) -> Result<(), String> {
-    let path = manifest_path(paths, &manifest.agent_id);
+    let scope = manifest
+        .takeover_scope
+        .as_deref()
+        .unwrap_or(&manifest.agent_id);
+    let path = manifest_path(paths, scope);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create '{}': {error}", parent.display()))?;
@@ -370,6 +405,28 @@ fn env_key_of_line(line: &str) -> Option<String> {
     let (key, _) = trimmed.split_once('=')?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_string())
+}
+
+/// Reject newline injection into `.env`-style files. A key or quoted value
+/// containing a line break would serialize as an extra `KEY=value` line and
+/// let a plugin write fields it never declared.
+fn validate_env_patch(patch: &FilePatch) -> Result<(), String> {
+    for key in patch.set.keys().chain(patch.delete.iter()) {
+        if key.contains(['\n', '\r']) {
+            return Err("ENV keys must not contain newline characters".to_string());
+        }
+        if key.trim().is_empty() {
+            return Err("ENV keys must not be empty".to_string());
+        }
+    }
+    for value in patch.set.values() {
+        if let Value::String(text) = value {
+            if text.contains(['\n', '\r']) {
+                return Err("ENV values must not contain newline characters".to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_env_patch(content: &str, patch: &FilePatch) -> String {
@@ -574,7 +631,10 @@ fn apply_file_patch(
             }
             Ok(output)
         }
-        "env" => Ok(apply_env_patch(content, patch)),
+        "env" => {
+            validate_env_patch(patch)?;
+            Ok(apply_env_patch(content, patch))
+        }
         _ => {
             let mut document = parse_config(format, content)?;
             apply_json_patch_value(&mut document, patch)?;
@@ -676,15 +736,28 @@ fn parse_file_patch(entry: &Value) -> Result<FilePatch, String> {
 
 fn backup_one(
     paths: &ProxyGatewayPaths,
-    agent_id: &str,
+    scope: &str,
     file: &AgentFileSpec,
     content: &[u8],
 ) -> Result<(String, String, u64), String> {
-    let directory = backup_dir(paths, agent_id);
+    let directory = backup_dir(paths, scope);
     fs::create_dir_all(&directory)
         .map_err(|error| format!("Failed to create '{}': {error}", directory.display()))?;
     let relative = format!("{}.bak", file.id);
     let path = directory.join(&relative);
+    // A previous attempt may have written the original backup and then failed
+    // before the manifest was persisted (crash, later file, disk error). That
+    // `.bak` still holds the true original bytes, so never overwrite it with
+    // the already-patched content this retry would read from disk.
+    if path.is_file() {
+        let bytes = fs::read(&path)
+            .map_err(|error| format!("Failed to read '{}': {error}", path.display()))?;
+        return Ok((
+            format!("backups/{relative}"),
+            sha256_hex(&bytes),
+            bytes.len() as u64,
+        ));
+    }
     fs::write(&path, content)
         .map_err(|error| format!("Failed to back up '{}': {error}", path.display()))?;
     Ok((
@@ -694,24 +767,24 @@ fn backup_one(
     ))
 }
 
-fn remove_backup_file(paths: &ProxyGatewayPaths, agent_id: &str, record: &AgentProxyFileRecord) {
+fn remove_backup_file(paths: &ProxyGatewayPaths, scope: &str, record: &AgentProxyFileRecord) {
     let relative = record
         .backup_rel_path
         .strip_prefix("backups/")
         .unwrap_or(record.backup_rel_path.as_str());
-    let _ = fs::remove_file(backup_dir(paths, agent_id).join(relative));
+    let _ = fs::remove_file(backup_dir(paths, scope).join(relative));
 }
 
 fn restore_backup_bytes(
     paths: &ProxyGatewayPaths,
-    agent_id: &str,
+    scope: &str,
     record: &AgentProxyFileRecord,
 ) -> Result<Vec<u8>, String> {
     let relative = record
         .backup_rel_path
         .strip_prefix("backups/")
         .ok_or_else(|| "Invalid agent backup path".to_string())?;
-    let path = backup_dir(paths, agent_id).join(relative);
+    let path = backup_dir(paths, scope).join(relative);
     fs::read(&path).map_err(|error| {
         format!(
             "Cannot restore '{}': backup '{}' is unavailable ({error})",
@@ -816,12 +889,44 @@ fn probe_values(agent: &AgentManifest) -> Value {
     )
 }
 
-/// Build the `connect()` input exactly as the takeover command does. Preview
-/// shares this so a previewed file matches what applying would write.
+/// Shared files / agent identity half of the projection input. Both the
+/// gateway and the direct projections receive the same view of the world.
+fn projection_base(agent: &AgentManifest) -> Result<(Value, String, Value), String> {
+    let base_files = base_files_for_connect(agent)?;
+    let primary = agent
+        .primary_file()
+        .ok_or_else(|| "The agent declares no config file".to_string())?;
+    let primary_config = base_files
+        .get(primary.id.as_str())
+        .and_then(|entry| entry.get("config"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok((base_files, primary.id.clone(), primary_config))
+}
+
+fn projection_agent(agent: &AgentManifest) -> Value {
+    let primary_path = agent
+        .primary_file()
+        .map(|file| file.display_path.clone())
+        .unwrap_or_default();
+    serde_json::json!({
+        "id": agent.id,
+        "name": agent.name,
+        "config": primary_path,
+    })
+}
+
+/// Build the `connect()` / `projectGateway()` input exactly as the takeover
+/// command does. Preview shares this so a previewed file matches what applying
+/// would write. `models` carries the applied provider's real catalog and
+/// `provider` the non-sensitive connection fields; neither ever includes the
+/// upstream API key.
 fn connect_input(
     agent: &AgentManifest,
     gateway_origin: &str,
     model: &str,
+    models: &[Value],
+    provider: Option<&Value>,
 ) -> Result<Value, String> {
     let gateway_origin = gateway_origin.trim().trim_end_matches('/');
     if gateway_origin.is_empty() {
@@ -834,45 +939,59 @@ fn connect_input(
     let endpoint_root = format!("{gateway_origin}/agent/{}", agent.id);
     let gateway_v1 = format!("{endpoint_root}/v1");
     let api_key = format!("ai-toolbox-agent-{}", agent.id);
-    let base_files = base_files_for_connect(agent)?;
-    let primary = agent
-        .primary_file()
-        .ok_or_else(|| "The agent declares no config file".to_string())?;
-    Ok(serde_json::json!({
+    let (base_files, _primary_id, primary_config) = projection_base(agent)?;
+    let mut input = serde_json::json!({
         "gateway": {
             "url": endpoint_root,
             "v1": gateway_v1,
             "key": api_key,
         },
         "model": format!("{}{}", agent.prefix, model),
-        "models": [],
-        "config": base_files
-            .get(primary.id.as_str())
-            .and_then(|entry| entry.get("config"))
-            .cloned()
-            .unwrap_or(Value::Null),
+        "models": models,
+        "config": primary_config,
         "base": { "files": base_files },
-        "agent": {
-            "id": agent.id,
-            "name": agent.name,
-            "config": primary.display_path,
-        },
+        "agent": projection_agent(agent),
+    });
+    if let Some(provider) = provider {
+        input["provider"] = provider.clone();
+    }
+    Ok(input)
+}
+
+/// Build the `projectDirect()` input for `single_active` / `multi_catalog`
+/// agents. Direct mode never sees the gateway block: the CLI talks to the
+/// upstream provider itself.
+fn direct_input(
+    agent: &AgentManifest,
+    model: &str,
+    models: &[Value],
+    provider: &Value,
+) -> Result<Value, String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("Select a model before applying this agent".to_string());
+    }
+    let (base_files, _primary_id, primary_config) = projection_base(agent)?;
+    Ok(serde_json::json!({
+        "model": format!("{}{}", agent.prefix, model),
+        "models": models,
+        "provider": provider,
+        "config": primary_config,
+        "base": { "files": base_files },
+        "agent": projection_agent(agent),
     }))
 }
 
-fn connect_patches(
+fn parse_projection_patches(
     agent: &AgentManifest,
-    gateway_origin: &str,
+    value: Option<Value>,
     model: &str,
 ) -> Result<BTreeMap<String, FilePatch>, String> {
-    let input = connect_input(agent, gateway_origin, model)?;
-    let connected = sandbox::call_connect(&agent.entry, &input)
-        .map_err(|error| format!("{CONNECT_FAILED_MESSAGE}: {error}"))?;
     let primary = agent
         .primary_file()
         .ok_or_else(|| "The agent declares no config file".to_string())?;
     let known: BTreeSet<String> = agent.files.iter().map(|file| file.id.clone()).collect();
-    let mut patches = match connected {
+    let mut patches = match value {
         Some(value) => parse_connect_result(&value, &primary.id, &known)?,
         None => BTreeMap::new(),
     };
@@ -891,6 +1010,31 @@ fn connect_patches(
     Ok(patches)
 }
 
+fn gateway_patches(
+    agent: &AgentManifest,
+    gateway_origin: &str,
+    model: &str,
+    models: &[Value],
+    provider: Option<&Value>,
+) -> Result<BTreeMap<String, FilePatch>, String> {
+    let input = connect_input(agent, gateway_origin, model, models, provider)?;
+    let connected = sandbox::call_project_gateway(&agent.entry, &input)
+        .map_err(|error| format!("{CONNECT_FAILED_MESSAGE}: {error}"))?;
+    parse_projection_patches(agent, connected, model)
+}
+
+fn direct_patches(
+    agent: &AgentManifest,
+    model: &str,
+    models: &[Value],
+    provider: &Value,
+) -> Result<BTreeMap<String, FilePatch>, String> {
+    let input = direct_input(agent, model, models, provider)?;
+    let connected = sandbox::call_project_direct(&agent.entry, &input)
+        .map_err(|error| format!("{CONNECT_FAILED_MESSAGE}: {error}"))?;
+    parse_projection_patches(agent, connected, model)
+}
+
 /// Project what `connect()` would write without touching the disk.
 ///
 /// With an applied provider this runs the same `connect()` input as
@@ -899,10 +1043,19 @@ fn connect_patches(
 /// and an empty body.
 pub fn preview_agent_config(
     agent: &AgentManifest,
-    applied_provider: Option<(&str, &str)>,
+    applied_provider: Option<(&str, &str, &[Value], Option<&Value>)>,
 ) -> Result<Vec<AgentConfigPreview>, String> {
     let patches = match applied_provider {
-        Some((gateway_origin, model)) => connect_patches(agent, gateway_origin, model)?,
+        Some((gateway_origin, model, models, provider)) => {
+            if agent.providers.mode == "gateway_only" {
+                gateway_patches(agent, gateway_origin, model, models, provider)?
+            } else {
+                let provider = provider.ok_or_else(|| {
+                    "This agent applies providers directly, but no provider was found".to_string()
+                })?;
+                direct_patches(agent, model, models, provider)?
+            }
+        }
         None => BTreeMap::new(),
     };
 
@@ -935,23 +1088,28 @@ fn common_config_file(agent: &AgentManifest) -> Result<&AgentFileSpec, String> {
     let file = agent
         .primary_file()
         .ok_or_else(|| "Agent has no config file".to_string())?;
-    if file.format != "json" {
-        return Err("Common config editing is only supported for JSON files".to_string());
+    if !matches!(file.format.as_str(), "json" | "jsonc" | "toml" | "yaml") {
+        return Err(format!(
+            "Common config editing is not supported for '{}' files",
+            file.format
+        ));
     }
     crate::plugins::agent_rt::validate_writable_path(&file.path, &agent.home)?;
     Ok(file)
 }
 
-/// Parse the primary JSON document. A missing file reads as an empty object.
-fn read_common_document(path: &Path) -> Result<Value, String> {
-    let content = read_file_if_exists(path)?;
-    let text = content
+fn read_file_text(path: &Path) -> Result<String, String> {
+    Ok(read_file_if_exists(path)?
         .as_ref()
         .map(|bytes| String::from_utf8_lossy(bytes).to_string())
-        .unwrap_or_default();
-    let document = parse_config("json", &text)?;
+        .unwrap_or_default())
+}
+
+/// Parse the primary config document. A missing file reads as an empty object.
+fn read_common_document(file: &AgentFileSpec) -> Result<Value, String> {
+    let document = parse_config(&file.format, &read_file_text(&file.path)?)?;
     if !document.is_object() {
-        return Err("Common config must be a JSON object".to_string());
+        return Err("Common config must be a mapping/object".to_string());
     }
     Ok(document)
 }
@@ -963,7 +1121,7 @@ fn managed_common_fields(
     file_id: &str,
 ) -> Result<BTreeSet<String>, String> {
     let mut fields = BTreeSet::new();
-    if let Some(manifest) = read_manifest(paths, &agent.id)? {
+    if let Some(manifest) = read_manifest(paths, agent.takeover_scope())? {
         if let Some(record) = manifest.files.iter().find(|record| record.id == file_id) {
             fields.extend(record.managed_fields.iter().cloned());
             fields.extend(record.deleted_fields.iter().cloned());
@@ -1036,7 +1194,7 @@ pub fn read_common_config(
     agent: &AgentManifest,
 ) -> Result<AgentCommonConfig, String> {
     let file = common_config_file(agent)?;
-    let document = read_common_document(&file.path)?;
+    let document = read_common_document(file)?;
     let managed = managed_common_fields(paths, agent, &file.id)?;
     Ok(AgentCommonConfig {
         file_id: file.id.clone(),
@@ -1059,9 +1217,13 @@ pub fn save_common_config(
 ) -> Result<(), String> {
     let file = common_config_file(agent)?;
     if !value.is_object() {
-        return Err("Common config must be a JSON object".to_string());
+        return Err("Common config must be a mapping/object".to_string());
     }
-    let document = read_common_document(&file.path)?;
+    let original_text = read_file_text(&file.path)?;
+    let document = parse_config(&file.format, &original_text)?;
+    if !document.is_object() {
+        return Err("Common config must be a mapping/object".to_string());
+    }
     let managed = managed_common_fields(paths, agent, &file.id)?;
     let visible = visible_common_view(&document, &managed)?;
 
@@ -1077,68 +1239,206 @@ pub fn save_common_config(
         }
     }
 
-    let mut merged = document;
+    // Field-level patch against the live text: TOML keeps its comments and
+    // ordering, YAML/JSON keep every managed field the editor never saw.
+    let mut patch = FilePatch::default();
     for leaf in current_leaves.difference(&submitted_leaves) {
-        remove_json_dotted(&mut merged, leaf)?;
+        patch.delete.insert(leaf.clone());
     }
     for leaf in &submitted_leaves {
         let submitted = get_json_dotted(value, leaf)
             .cloned()
             .ok_or_else(|| format!("Invalid field path '{leaf}'"))?;
-        set_json_dotted(&mut merged, leaf, submitted)?;
+        patch.set.insert(leaf.clone(), submitted);
     }
-
-    let mut output = serde_json::to_string_pretty(&merged)
-        .map_err(|error| format!("Failed to serialize JSON: {error}"))?;
-    output.push('\n');
-    atomic_write(&file.path, &output)
+    let next_text = apply_file_patch(&file.format, &original_text, &patch)?;
+    atomic_write(&file.path, &next_text)
 }
 
-/// Take over an agent CLI.
+/// Take over an agent CLI through the local gateway.
 ///
 /// `gateway_origin` is the gateway root (for example
 /// `http://127.0.0.1:3425`). The agent endpoint root is
 /// `<origin>/agent/<id>` and its OpenAI-compatible base is `<root>/v1`.
+/// `models` is the applied provider's real catalog; `provider` carries the
+/// non-sensitive connection fields (never the upstream API key).
 pub fn engage_agent(
     paths: &ProxyGatewayPaths,
     agent: &AgentManifest,
     gateway_origin: &str,
     model: &str,
+    models: &[Value],
+    provider: Option<&Value>,
 ) -> Result<AgentTakeoverStatus, String> {
-    let patches = connect_patches(agent, gateway_origin, model)?;
-    let gateway_origin = gateway_origin.trim().trim_end_matches('/');
-    let model = model.trim();
+    engage_shared_agents(
+        paths,
+        agent,
+        &[],
+        Some(gateway_origin),
+        model,
+        models,
+        provider,
+    )
+}
 
-    let existing = read_manifest(paths, &agent.id)?;
-    let mut manifest = existing
+/// Take over an agent CLI by writing the provider's own endpoint into the
+/// config (`single_active` / `multi_catalog`). The CLI talks to the upstream
+/// directly; no gateway address is written.
+pub fn apply_direct_agent(
+    paths: &ProxyGatewayPaths,
+    agent: &AgentManifest,
+    provider: &Value,
+    model: &str,
+    models: &[Value],
+) -> Result<AgentTakeoverStatus, String> {
+    engage_shared_agents(paths, agent, &[], None, model, models, Some(provider))
+}
+
+/// Take over `caller` together with every active sibling sharing its takeover
+/// scope. `gateway_origin` selects gateway mode; `None` means direct mode and
+/// requires `provider`.
+///
+/// Siblings are projected with their own package files (`projectGateway` /
+/// `projectDirect`) but the same applied provider data, so one shared manifest
+/// always describes the complete set of patched files.
+pub fn engage_shared_agents(
+    paths: &ProxyGatewayPaths,
+    caller: &AgentManifest,
+    siblings: &[AgentManifest],
+    gateway_origin: Option<&str>,
+    model: &str,
+    models: &[Value],
+    provider: Option<&Value>,
+) -> Result<AgentTakeoverStatus, String> {
+    let gateway_mode = caller.providers.mode == "gateway_only";
+    let mut projections: Vec<(&AgentManifest, BTreeMap<String, FilePatch>)> =
+        Vec::with_capacity(siblings.len() + 1);
+    for agent in std::iter::once(caller).chain(siblings.iter()) {
+        let patches = if gateway_mode {
+            let origin =
+                gateway_origin.ok_or_else(|| "The gateway is not running".to_string())?;
+            gateway_patches(agent, origin, model, models, provider)?
+        } else {
+            let provider = provider.ok_or_else(|| {
+                "This agent applies providers directly, but no provider was found".to_string()
+            })?;
+            direct_patches(agent, model, models, provider)?
+        };
+        projections.push((agent, patches));
+    }
+
+    let model = model.trim();
+    let mut seed = if gateway_mode {
+        let origin = gateway_origin
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/');
+        AgentProxyManifest::new(&caller.id, &caller.name, origin, model)
+    } else {
+        let base_origin = provider
+            .and_then(|provider| provider.get("baseUrl"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/');
+        AgentProxyManifest::new(&caller.id, &caller.name, base_origin, model)
+    };
+    seed.direct = !gateway_mode;
+    apply_manifest_projections(paths, caller, projections, seed)
+}
+
+/// One file that a joint projection will write.
+struct MergedProjectionFile<'a> {
+    file: &'a AgentFileSpec,
+    /// Home directory of the package that declared the file. Every path is
+    /// validated against its own package before writing.
+    home: &'a Path,
+    patch: FilePatch,
+}
+
+/// Joint projection of the caller and every active sibling that shares its
+/// takeover scope. Panes are merged by absolute path: the caller is processed
+/// first, so its fields win when a sibling patches the same path, while files
+/// only the sibling declares are still written.
+fn apply_manifest_projections(
+    paths: &ProxyGatewayPaths,
+    caller: &AgentManifest,
+    projections: Vec<(&AgentManifest, BTreeMap<String, FilePatch>)>,
+    seed: AgentProxyManifest,
+) -> Result<AgentTakeoverStatus, String> {
+    let scope = caller.takeover_scope();
+    let seed_direct = seed.direct;
+    let seed_base_origin = seed.base_origin.clone();
+    let seed_model = seed.model.clone();
+    let mut manifest = read_manifest(paths, scope)?
         .filter(|manifest| manifest.enabled)
-        .unwrap_or_else(|| {
-            AgentProxyManifest::new(&agent.id, &agent.name, gateway_origin, model)
-        });
-    manifest.agent_name = agent.name.clone();
-    manifest.base_origin = gateway_origin.to_string();
-    manifest.model = model.to_string();
-    manifest.usage_group = agent.gateway.usage_group.clone();
-    manifest.supports_failover = agent.ui.supports_failover;
+        .unwrap_or(seed);
+    manifest.agent_id = caller.id.clone();
+    manifest.agent_name = caller.name.clone();
+    manifest.takeover_scope = Some(caller.takeover_scope().to_string());
+    manifest.provider_scope = Some(caller.provider_scope());
+    manifest.usage_group = caller.gateway.usage_group.clone();
+    manifest.direct = seed_direct;
+    manifest.supports_failover = !manifest.direct && caller.ui.supports_failover;
+    manifest.base_origin = seed_base_origin;
+    manifest.model = seed_model;
     manifest.updated_at = Utc::now().to_rfc3339();
 
-    let previous_records: BTreeMap<String, AgentProxyFileRecord> = manifest
+    let mut merged: BTreeMap<String, MergedProjectionFile> = BTreeMap::new();
+    for (agent, patches) in &projections {
+        for file in &agent.files {
+            let Some(patch) = patches.get(&file.id) else {
+                continue;
+            };
+            if patch.set.is_empty() && patch.delete.is_empty() {
+                continue;
+            }
+            let key = file.path.to_string_lossy().to_string();
+            match merged.entry(key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(MergedProjectionFile {
+                        file,
+                        home: agent.home.as_path(),
+                        patch: patch.clone(),
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let target = entry.get_mut();
+                    // First writer wins per field. `projections` lists the
+                    // caller first, so sibling fields never override it.
+                    for (field, value) in &patch.set {
+                        if !target.patch.set.contains_key(field)
+                            && !target.patch.delete.contains(field)
+                        {
+                            target.patch.set.insert(field.clone(), value.clone());
+                        }
+                    }
+                    for field in &patch.delete {
+                        if !target.patch.set.contains_key(field)
+                            && !target.patch.delete.contains(field)
+                        {
+                            target.patch.delete.insert(field.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Records are matched by id *and* path: two packages may reuse a file id
+    // for different files, and reusing the wrong backup would corrupt restore.
+    let previous_records: BTreeMap<(String, String), AgentProxyFileRecord> = manifest
         .files
         .iter()
-        .map(|record| (record.id.clone(), record.clone()))
+        .map(|record| ((record.id.clone(), record.path.clone()), record.clone()))
         .collect();
     let mut next_records: Vec<AgentProxyFileRecord> = Vec::new();
 
-    for file in &agent.files {
-        let Some(patch) = patches.get(&file.id) else {
-            continue;
-        };
-        if patch.set.is_empty() && patch.delete.is_empty() {
-            continue;
-        }
-        crate::plugins::agent_rt::validate_writable_path(&file.path, &agent.home)?;
+    for (path_key, projected) in &merged {
+        let file = projected.file;
+        crate::plugins::agent_rt::validate_writable_path(&file.path, projected.home)?;
         let original = read_file_if_exists(&file.path)?;
-        let previous = previous_records.get(&file.id);
+        let previous = previous_records.get(&(file.id.clone(), path_key.clone()));
         // Re-engaging must not forget what the first takeover saw: a file this
         // plugin created has to stay "created" so restoring removes it, even
         // though the second pass finds it on disk.
@@ -1151,11 +1451,11 @@ pub fn engage_agent(
             .map(|bytes| String::from_utf8_lossy(bytes).to_string())
             .unwrap_or_default();
         let current_text = original_text.clone();
-        let next_text = apply_file_patch(&file.format, &current_text, patch)?;
+        let next_text = apply_file_patch(&file.format, &current_text, &projected.patch)?;
 
         let (backup_rel_path, backup_sha256, backup_size) = match previous {
             Some(previous) => {
-                let path = backup_dir(paths, &agent.id).join(
+                let path = backup_dir(paths, scope).join(
                     previous
                         .backup_rel_path
                         .strip_prefix("backups/")
@@ -1175,7 +1475,7 @@ pub fn engage_agent(
             }
             None => {
                 let bytes = original.clone().unwrap_or_default();
-                let (rel, sha, size) = backup_one(paths, &agent.id, file, &bytes)?;
+                let (rel, sha, size) = backup_one(paths, scope, file, &bytes)?;
                 (rel, Some(sha), Some(size))
             }
         };
@@ -1183,7 +1483,7 @@ pub fn engage_agent(
         atomic_write(&file.path, &next_text)?;
 
         let mut expected = BTreeMap::new();
-        for (path, value) in &patch.set {
+        for (path, value) in &projected.patch.set {
             if !value.is_null() {
                 expected.insert(path.clone(), value.clone());
             }
@@ -1191,8 +1491,8 @@ pub fn engage_agent(
         let mut managed_fields: Vec<String> = previous
             .map(|previous| previous.managed_fields.clone())
             .unwrap_or_default();
-        managed_fields.extend(patch.set.keys().cloned());
-        for path in &patch.delete {
+        managed_fields.extend(projected.patch.set.keys().cloned());
+        for path in &projected.patch.delete {
             if !managed_fields.contains(path) {
                 managed_fields.push(path.clone());
             }
@@ -1202,7 +1502,7 @@ pub fn engage_agent(
         let mut deleted_fields: Vec<String> = previous
             .map(|previous| previous.deleted_fields.clone())
             .unwrap_or_default();
-        deleted_fields.extend(patch.delete.iter().cloned());
+        deleted_fields.extend(projected.patch.delete.iter().cloned());
         deleted_fields.sort();
         deleted_fields.dedup();
         next_records.push(AgentProxyFileRecord {
@@ -1220,6 +1520,22 @@ pub fn engage_agent(
         });
     }
 
+    // Two plugins may share one takeover scope (Antigravity App patches `main`
+    // and `legacy`, Antigravity CLI patches only `main`). A re-engage by the
+    // narrower package must not drop the sibling's records: the file is still
+    // patched, and without its record restore could never undo it.
+    let touched: BTreeSet<(String, String)> = next_records
+        .iter()
+        .map(|record| (record.id.clone(), record.path.clone()))
+        .collect();
+    let untouched: Vec<AgentProxyFileRecord> = manifest
+        .files
+        .iter()
+        .filter(|record| !touched.contains(&(record.id.clone(), record.path.clone())))
+        .cloned()
+        .collect();
+    next_records.extend(untouched);
+
     if next_records.is_empty() {
         return Err("The agent plugin produced no file changes".to_string());
     }
@@ -1227,7 +1543,7 @@ pub fn engage_agent(
     write_manifest(paths, &manifest)?;
     Ok(agent_status_from_manifest(
         paths,
-        agent,
+        caller,
         Some(&manifest),
         false,
     ))
@@ -1238,9 +1554,13 @@ pub fn restore_agent(
     paths: &ProxyGatewayPaths,
     agent: &AgentManifest,
 ) -> Result<AgentTakeoverStatus, String> {
-    let Some(manifest) = read_manifest(paths, &agent.id)? else {
+    let scope = agent.takeover_scope();
+    let Some(manifest) = read_manifest(paths, scope)? else {
         return Ok(AgentTakeoverStatus::not_taken_over(&agent.id));
     };
+    // Phase 1: restore every file but keep every backup. A failure on file 2
+    // must leave file 1's `.bak` (and the manifest) in place so a retry can
+    // finish the restore instead of permanently losing the originals.
     for record in &manifest.files {
         let path = PathBuf::from(&record.path);
         crate::plugins::agent_rt::validate_writable_path(&path, &agent.home)?;
@@ -1256,13 +1576,12 @@ pub fn restore_agent(
             // The app (or the user) removed the file after takeover. Put the
             // original content back from the backup instead of deadlocking:
             // otherwise the takeover can never be cleared again.
-            let backup_bytes = restore_backup_bytes(paths, &agent.id, record)?;
+            let backup_bytes = restore_backup_bytes(paths, scope, record)?;
             let backup_text = String::from_utf8_lossy(&backup_bytes);
             atomic_write(&path, &backup_text)?;
-            remove_backup_file(paths, &agent.id, record);
             continue;
         };
-        let backup_bytes = restore_backup_bytes(paths, &agent.id, record)?;
+        let backup_bytes = restore_backup_bytes(paths, scope, record)?;
         let current_text = String::from_utf8_lossy(&current_bytes);
         let backup_text = String::from_utf8_lossy(&backup_bytes);
         parse_config(&record.format, &current_text)
@@ -1284,9 +1603,25 @@ pub fn restore_agent(
         // the backup value above already covers it.
         let restored = apply_file_patch(&record.format, &current_text, &patch)?;
         atomic_write(&path, &restored)?;
-        remove_backup_file(paths, &agent.id, record);
     }
-    let directory = paths.agent_cli_dir(&agent.id);
+    // Phase 2: remove the manifest *before* the backups. Even when Windows
+    // briefly locks the backup directory, a missing manifest means the stop
+    // preflight no longer sees this takeover.
+    let manifest_file = manifest_path(paths, scope);
+    match fs::remove_file(&manifest_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to remove agent manifest '{}': {error}",
+                manifest_file.display()
+            ))
+        }
+    }
+    for record in &manifest.files {
+        remove_backup_file(paths, scope, record);
+    }
+    let directory = paths.agent_cli_dir(scope);
     let _ = fs::remove_dir_all(directory);
     Ok(AgentTakeoverStatus::not_taken_over(&agent.id))
 }
@@ -1298,7 +1633,7 @@ pub fn agent_status(
     gateway_running: bool,
     current_origin: Option<&str>,
 ) -> AgentTakeoverStatus {
-    let manifest = match read_manifest(paths, &agent.id) {
+    let manifest = match read_manifest(paths, agent.takeover_scope()) {
         Ok(manifest) => manifest,
         Err(error) => {
             let mut status = AgentTakeoverStatus::not_taken_over(&agent.id);
@@ -1307,12 +1642,17 @@ pub fn agent_status(
             return status;
         }
     };
+    let direct = manifest.as_ref().is_some_and(|manifest| manifest.direct);
     let mut status =
         agent_status_from_manifest(paths, agent, manifest.as_ref(), !gateway_running);
-    if matches!(
-        status.state,
-        AgentTakeoverState::TakeoverApplied | AgentTakeoverState::GatewayStopped
-    ) {
+    // A direct takeover points at the upstream provider, so the gateway
+    // address changing is irrelevant.
+    if !direct
+        && matches!(
+            status.state,
+            AgentTakeoverState::TakeoverApplied | AgentTakeoverState::GatewayStopped
+        )
+    {
         if let (Some(base), Some(current)) = (status.base_origin.as_deref(), current_origin) {
             if base.trim_end_matches('/') != current.trim_end_matches('/') {
                 status.state = AgentTakeoverState::OutdatedOrigin;
@@ -1339,7 +1679,7 @@ fn agent_status_from_manifest(
     let mut backup_available = true;
     for record in &manifest.files {
         let path = PathBuf::from(&record.path);
-        let backup_path = backup_dir(paths, &agent.id).join(
+        let backup_path = backup_dir(paths, agent.takeover_scope()).join(
             record
                 .backup_rel_path
                 .strip_prefix("backups/")
@@ -1508,7 +1848,7 @@ export function connect({ gateway, model }) {
 
         let preview = preview_agent_config(
             &agent,
-            Some(("http://127.0.0.1:3425", "demo-model")),
+            Some(("http://127.0.0.1:3425", "demo-model", &[], None)),
         )
         .unwrap();
 
@@ -1601,6 +1941,31 @@ export function connect({ gateway, model }) {
     }
 
     #[test]
+    fn env_patch_rejects_newline_injection() {
+        let mut key_injection = FilePatch::default();
+        key_injection
+            .set
+            .insert("FOO\nBAR".to_string(), json!("value"));
+        assert!(apply_file_patch("env", "A=1\n", &key_injection).is_err());
+
+        let mut value_injection = FilePatch::default();
+        value_injection
+            .set
+            .insert("FOO".to_string(), json!("one\nBAR=two"));
+        assert!(apply_file_patch("env", "A=1\n", &value_injection).is_err());
+
+        let mut carriage_return = FilePatch::default();
+        carriage_return
+            .set
+            .insert("FOO".to_string(), json!("one\rBAR=two"));
+        assert!(apply_file_patch("env", "A=1\n", &carriage_return).is_err());
+
+        let mut delete_injection = FilePatch::default();
+        delete_injection.delete.insert("FOO\nBAR".to_string());
+        assert!(apply_file_patch("env", "A=1\n", &delete_injection).is_err());
+    }
+
+    #[test]
     fn takeover_and_restore_round_trip_preserves_app_fields() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
@@ -1613,7 +1978,7 @@ export function connect({ gateway, model }) {
         let root = temp.path().join("package");
         let agent = test_agent(&root, &home);
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
-        let status = engage_agent(&paths, &agent, "http://127.0.0.1:3425", "demo-model").unwrap();
+        let status = engage_agent(&paths, &agent, "http://127.0.0.1:3425", "demo-model", &[], None).unwrap();
         assert_eq!(status.state, AgentTakeoverState::TakeoverApplied);
         let patched: Value = serde_json::from_str(
             &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
@@ -1653,7 +2018,7 @@ export function connect({ gateway, model }) {
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
         assert!(!has_active_takeover(&paths));
 
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "demo-model").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "demo-model", &[], None).unwrap();
         assert!(has_active_takeover(&paths));
 
         // A disabled manifest stays on disk for reference but is not active.
@@ -1680,7 +2045,7 @@ export function connect({ gateway, model }) {
         let root = temp.path().join("package");
         let agent = test_agent(&root, &home);
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "m").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "m", &[], None).unwrap();
         assert!(home.join(".demo/config.json").is_file());
         restore_agent(&paths, &agent).unwrap();
         assert!(!home.join(".demo/config.json").exists());
@@ -1699,8 +2064,8 @@ export function connect({ gateway, model }) {
         let root = temp.path().join("package");
         let agent = test_agent(&root, &home);
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "one").unwrap();
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "two").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "one", &[], None).unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "two", &[], None).unwrap();
         restore_agent(&paths, &agent).unwrap();
         let restored: Value = serde_json::from_str(
             &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
@@ -1718,10 +2083,10 @@ export function connect({ gateway, model }) {
         let root = temp.path().join("package");
         let agent = test_agent(&root, &home);
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "one").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "one", &[], None).unwrap();
         // The second engage finds the file it created itself; it must keep
         // remembering that the file did not exist before the takeover.
-        engage_agent(&paths, &agent, "http://127.0.0.1:3426", "two").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3426", "two", &[], None).unwrap();
         restore_agent(&paths, &agent).unwrap();
         assert!(!home.join(".demo/config.json").exists());
     }
@@ -1739,7 +2104,7 @@ export function connect({ gateway, model }) {
         let root = temp.path().join("package");
         let agent = test_agent(&root, &home);
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "m").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "m", &[], None).unwrap();
         std::fs::remove_file(home.join(".demo/config.json")).unwrap();
 
         restore_agent(&paths, &agent).unwrap();
@@ -1962,6 +2327,582 @@ export function connect({ gateway, model }) {
         assert_eq!(config.value["theme"], "dark");
     }
 
+    fn test_agent_with_options(
+        root: &Path,
+        home: &Path,
+        files: Value,
+        extra: Value,
+    ) -> AgentManifest {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("agent.js"), "export const agent = {}").unwrap();
+        let mut value = json!({
+            "id": "demo",
+            "name": "Demo",
+            "config": "~/.demo/config.json",
+            "model": "model",
+            "files": files,
+        });
+        if let (Some(target), Some(source)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, item) in source {
+                target.insert(key.clone(), item.clone());
+            }
+        }
+        manifest_from_agent_value(
+            root,
+            &root.join("agent.js"),
+            &value,
+            home,
+            crate::plugins::agent_rt::AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn connect_receives_the_real_model_catalog_and_provider_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(home.join(".demo/config.json"), "{}").unwrap();
+        let root = temp.path().join("package");
+        let agent = test_agent(&root, &home);
+        // `test_agent` installs a stub module; rewrite it with the projection
+        // the sandbox reads at call time.
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function connect({ models, provider }) {
+  return {
+    set: {
+      "models.count": (models || []).length,
+      "models.first": ((models || [])[0] || {}).id || "",
+      "provider.name": (provider || {}).name || "",
+    },
+  };
+}
+"#,
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        let models = vec![
+            json!({ "id": "m1", "name": "M1" }),
+            json!({ "id": "m2", "name": "M2" }),
+        ];
+        let provider = json!({ "name": "Channel", "baseUrl": "https://example.com/v1" });
+        engage_agent(
+            &paths,
+            &agent,
+            "http://127.0.0.1:3425",
+            "m1",
+            &models,
+            Some(&provider),
+        )
+        .unwrap();
+        let patched: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patched["models"]["count"], 2);
+        assert_eq!(patched["models"]["first"], "m1");
+        assert_eq!(patched["provider"]["name"], "Channel");
+    }
+
+    #[test]
+    fn project_direct_writes_the_provider_endpoint_without_a_gateway_address() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(home.join(".demo/config.json"), r#"{"keep":1}"#).unwrap();
+        let root = temp.path().join("package");
+        let agent = test_agent_with_options(
+            &root,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true }
+            ]),
+            json!({ "providers": { "mode": "single_active" } }),
+        );
+        // `test_agent_with_options` installs a stub module; rewrite it with
+        // the projection the sandbox reads at call time.
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function projectDirect({ provider, model, models }) {
+  return {
+    set: {
+      "provider.baseUrl": provider.baseUrl,
+      "provider.model": model,
+      "provider.modelCount": (models || []).length,
+    },
+  };
+}
+"#,
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        let provider = json!({ "name": "Direct", "baseUrl": "https://api.example.com/v1" });
+        let models = vec![json!({ "id": "m1" }), json!({ "id": "m2" })];
+        let status =
+            apply_direct_agent(&paths, &agent, &provider, "m1", &models).unwrap();
+        assert_eq!(status.state, AgentTakeoverState::TakeoverApplied);
+
+        let patched: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patched["provider"]["baseUrl"], "https://api.example.com/v1");
+        assert_eq!(patched["provider"]["model"], "m1");
+        assert_eq!(patched["provider"]["modelCount"], 2);
+        assert_eq!(patched["keep"], 1);
+        assert!(patched.get("gateway").is_none());
+
+        // The gateway address changing is irrelevant in direct mode.
+        let status = agent_status(&paths, &agent, true, Some("http://127.0.0.1:9999"));
+        assert_eq!(status.state, AgentTakeoverState::TakeoverApplied);
+        restore_agent(&paths, &agent).unwrap();
+        let restored: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["keep"], 1);
+        // Restore reverses managed fields patch-by-patch; the container the
+        // direct projection created stays behind as an empty object, matching
+        // what the gateway projection already does for fresh nested keys.
+        assert!(restored["provider"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn agents_sharing_a_takeover_scope_share_the_manifest_and_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(home.join(".demo/config.json"), r#"{"keep":1}"#).unwrap();
+        let root = temp.path().join("package");
+        let agent_a = test_agent(&root, &home);
+        let mut agent_b = test_agent_with_options(
+            &root,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true }
+            ]),
+            json!({ "storage": { "takeoverScope": "demo" } }),
+        );
+        // Same id is rejected as a duplicate; give B its own id but the shared
+        // takeover scope and the same files.
+        agent_b.id = "demo_sibling".to_string();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        engage_agent(&paths, &agent_a, "http://127.0.0.1:3425", "m", &[], None).unwrap();
+        // B sees A's takeover through the shared scope.
+        let status = agent_status(&paths, &agent_b, true, Some("http://127.0.0.1:3425"));
+        assert_eq!(status.state, AgentTakeoverState::TakeoverApplied);
+        // Restoring through either agent restores the one shared config.
+        restore_agent(&paths, &agent_b).unwrap();
+        let restored: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored, json!({ "keep": 1 }));
+        assert_eq!(
+            agent_status(&paths, &agent_a, true, Some("http://127.0.0.1:3425")).state,
+            AgentTakeoverState::NotTakenOver
+        );
+    }
+
+    #[test]
+    fn a_shared_takeover_scope_keeps_sibling_records_through_re_engage_and_restores_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::write(
+            home.join(".demo/config.json"),
+            r#"{"keep":1,"models":{"list":["a"]}}"#,
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        // A (the desktop package) patches `main` and creates `legacy`.
+        let agent_a = test_agent_with_connect(&temp.path().join("package-a"), &home);
+        engage_agent(&paths, &agent_a, "http://127.0.0.1:3425", "m", &[], None).unwrap();
+        assert!(home.join(".demo/legacy.json").is_file());
+
+        // B (the CLI package) shares the takeover scope but only patches
+        // `main`. Re-engaging must keep A's `legacy` record.
+        let package_b = temp.path().join("package-b");
+        let mut agent_b = test_agent_with_options(
+            &package_b,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true }
+            ]),
+            json!({ "storage": { "takeoverScope": "demo" } }),
+        );
+        agent_b.id = "demo_sibling".to_string();
+        std::fs::write(
+            package_b.join("agent.js"),
+            r#"
+export const agent = {};
+export function connect({ gateway, model }) {
+  return {
+    files: {
+      main: { set: { "gateway.url": gateway.url, "models.defaultModelId": model } },
+    },
+  };
+}
+"#,
+        )
+        .unwrap();
+
+        // The narrower package can read the shared manifest and restore it
+        // even though it does not declare `legacy` itself.
+        let status_b = agent_status(&paths, &agent_b, true, Some("http://127.0.0.1:3425"));
+        assert_eq!(status_b.state, AgentTakeoverState::TakeoverApplied);
+        assert!(status_b.can_restore_direct);
+        assert!(status_b.files.iter().any(|file| file.id == "legacy"));
+
+        engage_agent(&paths, &agent_b, "http://127.0.0.1:3425", "m", &[], None).unwrap();
+
+        let manifest: AgentProxyManifest =
+            serde_json::from_slice(&std::fs::read(manifest_path(&paths, "demo")).unwrap()).unwrap();
+        assert!(manifest.files.iter().any(|record| record.id == "main"));
+        assert!(
+            manifest.files.iter().any(|record| record.id == "legacy"),
+            "re-engaging through the narrower package must keep the sibling record"
+        );
+
+        // Restoring through B must still undo every record in the shared
+        // manifest, including the file B never declared.
+        restore_agent(&paths, &agent_b).unwrap();
+        assert!(!home.join(".demo/legacy.json").exists());
+        let restored: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["keep"], 1);
+        assert_eq!(restored["models"]["list"][0], "a");
+        assert!(restored.get("model").is_none());
+        assert!(restored.get("gateway").is_none() || restored["gateway"] == json!({}));
+        assert!(!has_active_takeover(&paths));
+    }
+
+    #[test]
+    fn a_failed_first_apply_reuses_the_original_backup_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let main_path = home.join(".demo/a.json");
+        let second_path = home.join(".demo/z.json");
+        std::fs::write(&main_path, r#"{"keep":1}"#).unwrap();
+        std::fs::write(&second_path, "{}").unwrap();
+        let original_main = std::fs::read(&main_path).unwrap();
+
+        let root = temp.path().join("package");
+        let agent = test_agent_with_options(
+            &root,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/a.json", "format": "json", "primary": true },
+                { "id": "second", "path": "~/.demo/z.json", "format": "json" }
+            ]),
+            json!({}),
+        );
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function connect({ model }) {
+  return { files: {
+    main: { set: { "model": model } },
+    second: { set: { "second..model": model } },
+  } };
+}
+"#,
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        // The first apply writes `main` and then fails on `second`'s invalid
+        // dotted field path (the projection itself still reads fine).
+        assert!(
+            engage_agent(&paths, &agent, "http://127.0.0.1:3425", "one", &[], None).is_err()
+        );
+        let backup = paths.agent_cli_dir("demo").join("backups/main.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), original_main);
+        let patched_main: Value =
+            serde_json::from_slice(&std::fs::read(&main_path).unwrap()).unwrap();
+        assert_eq!(patched_main["model"], "one");
+        // No manifest was persisted, so the retry has no record to reuse.
+        assert!(!manifest_path(&paths, "demo").is_file());
+
+        // Retrying with a valid sibling patch must reuse the original backup,
+        // never re-capture the already-patched file as the "original".
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function connect({ model }) {
+  return { files: {
+    main: { set: { "model": model } },
+    second: { set: { "second.model": model } },
+  } };
+}
+"#,
+        )
+        .unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "two", &[], None).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), original_main);
+
+        restore_agent(&paths, &agent).unwrap();
+        let restored: Value =
+            serde_json::from_slice(&std::fs::read(&main_path).unwrap()).unwrap();
+        assert_eq!(restored, json!({ "keep": 1 }));
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_backups_and_retries_successfully() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let main_path = home.join(".demo/a.json");
+        let second_path = home.join(".demo/z.json");
+        std::fs::write(&main_path, r#"{"keep":1}"#).unwrap();
+        std::fs::write(&second_path, r#"{"keep":2}"#).unwrap();
+
+        let root = temp.path().join("package");
+        let agent = test_agent_with_options(
+            &root,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/a.json", "format": "json", "primary": true },
+                { "id": "second", "path": "~/.demo/z.json", "format": "json" }
+            ]),
+            json!({}),
+        );
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function connect({ model }) {
+  return { files: {
+    main: { set: { "model": model } },
+    second: { set: { "second.model": model } },
+  } };
+}
+"#,
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "one", &[], None).unwrap();
+
+        // Break the second file so restore fails after restoring `main`.
+        std::fs::write(&second_path, "{ broken").unwrap();
+        assert!(restore_agent(&paths, &agent).is_err());
+        assert!(
+            paths.agent_cli_dir("demo").join("backups/main.bak").is_file(),
+            "phase 1 must keep every backup"
+        );
+        assert!(
+            manifest_path(&paths, "demo").is_file(),
+            "phase 2 must not run after a phase 1 failure"
+        );
+
+        std::fs::write(&second_path, "{}").unwrap();
+        restore_agent(&paths, &agent).unwrap();
+        let restored_main: Value =
+            serde_json::from_slice(&std::fs::read(&main_path).unwrap()).unwrap();
+        assert_eq!(restored_main, json!({ "keep": 1 }));
+        assert!(!paths.agent_cli_dir("demo").join("backups/main.bak").exists());
+        assert!(!manifest_path(&paths, "demo").exists());
+    }
+
+    #[test]
+    fn shared_scope_siblings_are_projected_together_on_apply_and_reengage() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        std::fs::create_dir_all(home.join(".antigravity")).unwrap();
+        std::fs::write(home.join(".demo/config.json"), "{}").unwrap();
+        std::fs::write(home.join(".antigravity/settings.json"), "{}").unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        // App-like sibling: patches `main` and `legacy`.
+        let app_root = temp.path().join("package-app");
+        let app = test_agent_with_options(
+            &app_root,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true },
+                { "id": "legacy", "path": "~/.antigravity/settings.json", "format": "json" }
+            ]),
+            json!({ "storage": { "takeoverScope": "shared" } }),
+        );
+        std::fs::write(
+            app_root.join("agent.js"),
+            r#"
+export const agent = {};
+export function projectGateway({ model }) {
+  return { files: {
+    main: { set: { "main.model": model } },
+    legacy: { set: { "legacy.model": model } },
+  } };
+}
+"#,
+        )
+        .unwrap();
+
+        // CLI-like caller: patches only `main`.
+        let cli_root = temp.path().join("package-cli");
+        let mut cli = test_agent_with_options(
+            &cli_root,
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true }
+            ]),
+            json!({ "storage": { "takeoverScope": "shared" } }),
+        );
+        cli.id = "demo_cli".to_string();
+        std::fs::write(
+            cli_root.join("agent.js"),
+            r#"
+export const agent = {};
+export function projectGateway({ model }) {
+  return { files: { main: { set: { "main.model": model } } } };
+}
+"#,
+        )
+        .unwrap();
+
+        let siblings = std::slice::from_ref(&app);
+        engage_shared_agents(
+            &paths,
+            &cli,
+            siblings,
+            Some("http://127.0.0.1:3425"),
+            "m1",
+            &[],
+            None,
+        )
+        .unwrap();
+        let main: Value =
+            serde_json::from_slice(&std::fs::read(home.join(".demo/config.json")).unwrap())
+                .unwrap();
+        let legacy: Value =
+            serde_json::from_slice(&std::fs::read(home.join(".antigravity/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(main["main"]["model"], "m1");
+        assert_eq!(legacy["legacy"]["model"], "m1");
+
+        // A model save through the narrower caller re-engages the shared
+        // manifest, so the sibling's legacy file follows too.
+        engage_shared_agents(
+            &paths,
+            &cli,
+            siblings,
+            Some("http://127.0.0.1:3425"),
+            "m2",
+            &[],
+            None,
+        )
+        .unwrap();
+        let legacy: Value =
+            serde_json::from_slice(&std::fs::read(home.join(".antigravity/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(legacy["legacy"]["model"], "m2");
+        let manifest: AgentProxyManifest =
+            serde_json::from_slice(&std::fs::read(manifest_path(&paths, "shared")).unwrap())
+                .unwrap();
+        assert!(manifest.files.iter().any(|record| record.id == "legacy"));
+    }
+
+    fn test_config_agent(
+        root: &Path,
+        home: &Path,
+        path: &str,
+        format: &str,
+    ) -> AgentManifest {
+        test_agent_with_options(
+            root,
+            home,
+            json!([{ "id": "main", "path": path, "format": format, "primary": true }]),
+            json!({}),
+        )
+    }
+
+    #[test]
+    fn common_config_supports_toml_and_keeps_comments_and_managed_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".demo")).unwrap();
+        let config_path = home.join(".demo/config.toml");
+        std::fs::write(
+            &config_path,
+            "# keep me\n[gateway]\nurl = \"http://old\"\nenabled = true\n\n[models]\ndefault = \"m\"\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+        let root = temp.path().join("package");
+        let agent = test_config_agent(&root, &home, "~/.demo/config.toml", "toml");
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+        write_common_config_manifest(&paths, &agent, "main", &["gateway.url"], &[]);
+
+        let config = read_common_config(&paths, &agent).unwrap();
+        assert_eq!(config.format, "toml");
+        assert!(config.value["gateway"].get("url").is_none());
+        assert_eq!(config.value["gateway"]["enabled"], true);
+        assert_eq!(config.value["models"]["theme"], "dark");
+
+        save_common_config(
+            &paths,
+            &agent,
+            &json!({
+                "gateway": { "enabled": false },
+                "models": { "default": "m", "theme": "light" }
+            }),
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(raw.contains("# keep me"), "TOML comments must survive");
+        assert!(raw.contains("url = \"http://old\""), "managed URL must survive");
+        assert!(raw.contains("theme = \"light\""));
+        assert!(raw.contains("enabled = false"));
+
+        let error = save_common_config(&paths, &agent, &json!({ "gateway": { "url": "http://new" } }))
+            .unwrap_err();
+        assert!(error.contains("gateway.url"));
+
+        let yaml_path = home.join(".demo/config.yaml");
+        std::fs::write(
+            &yaml_path,
+            "gateway:\n  url: http://old\n  enabled: true\nmodels:\n  theme: dark\n",
+        )
+        .unwrap();
+        let yaml_agent = test_config_agent(
+            &temp.path().join("yaml-package"),
+            &home,
+            "~/.demo/config.yaml",
+            "yaml",
+        );
+        write_common_config_manifest(&paths, &yaml_agent, "main", &["gateway.url"], &[]);
+        let config = read_common_config(&paths, &yaml_agent).unwrap();
+        assert!(config.value["gateway"].get("url").is_none());
+        save_common_config(
+            &paths,
+            &yaml_agent,
+            &json!({ "gateway": { "enabled": true }, "models": { "theme": "light" } }),
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(raw.contains("url: http://old"));
+        assert!(raw.contains("theme: light"));
+        assert!(save_common_config(
+            &paths,
+            &yaml_agent,
+            &json!({ "gateway": { "url": "http://new" } }),
+        )
+        .is_err());
+    }
+
     #[test]
     fn status_reports_drift() {
         let temp = tempfile::tempdir().unwrap();
@@ -1971,7 +2912,7 @@ export function connect({ gateway, model }) {
         let root = temp.path().join("package");
         let agent = test_agent(&root, &home);
         let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
-        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "m").unwrap();
+        engage_agent(&paths, &agent, "http://127.0.0.1:3425", "m", &[], None).unwrap();
         let mut current: Value = serde_json::from_str(
             &std::fs::read_to_string(home.join(".demo/config.json")).unwrap(),
         )

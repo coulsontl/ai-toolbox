@@ -147,7 +147,11 @@ impl From<&CustomTool> for RuntimeToolAdapter {
     }
 }
 
-/// Get all tool adapters (built-in + custom)
+/// Get all tool adapters (built-in + custom + plugin agents).
+///
+/// Plugin agents join the Skills list only when they declare
+/// `library.skills`; a key or path already owned by a static adapter is
+/// skipped.
 pub fn get_all_tool_adapters(custom_tools: &[CustomTool]) -> Vec<RuntimeToolAdapter> {
     let mut adapters: Vec<RuntimeToolAdapter> = default_tool_adapters()
         .iter()
@@ -158,10 +162,34 @@ pub fn get_all_tool_adapters(custom_tools: &[CustomTool]) -> Vec<RuntimeToolAdap
         adapters.push(RuntimeToolAdapter::from(tool));
     }
 
+    for tool in tools::plugin_registry::get_plugin_runtime_tools() {
+        let Some(relative_skills_dir) = tool.relative_skills_dir else {
+            continue;
+        };
+        let duplicate = adapters.iter().any(|adapter| {
+            adapter.key == tool.key || adapter.relative_skills_dir == relative_skills_dir
+        });
+        if duplicate {
+            continue;
+        }
+        adapters.push(RuntimeToolAdapter {
+            key: tool.key,
+            display_name: tool.display_name,
+            relative_skills_dir: relative_skills_dir.clone(),
+            relative_detect_dir: tool
+                .relative_detect_dir
+                .clone()
+                .unwrap_or_else(|| relative_skills_dir.clone()),
+            is_custom: true,
+            force_copy: tool.force_copy,
+            icon_url: tool.icon_url,
+        });
+    }
+
     adapters
 }
 
-/// Find adapter by key (supports both built-in and custom)
+/// Find adapter by key (supports built-in, custom and plugin-agent tools)
 pub fn runtime_adapter_by_key(
     key: &str,
     custom_tools: &[CustomTool],
@@ -171,10 +199,13 @@ pub fn runtime_adapter_by_key(
         return Some(RuntimeToolAdapter::from(&adapter));
     }
     // Check custom tools
-    custom_tools
-        .iter()
-        .find(|t| t.key == key)
-        .map(RuntimeToolAdapter::from)
+    if let Some(tool) = custom_tools.iter().find(|t| t.key == key) {
+        return Some(RuntimeToolAdapter::from(tool));
+    }
+    // Check plugin agents
+    get_all_tool_adapters(custom_tools)
+        .into_iter()
+        .find(|adapter| adapter.key == key)
 }
 
 /// Check if a tool is installed

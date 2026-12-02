@@ -8,14 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Emitter;
 
+use crate::coding::open_code::models_api::{
+    run_connectivity_test_for_model, ConnectivityApiFormat, ConnectivityTestRequest,
+};
 use crate::coding::proxy_gateway::cli_proxy::agent as agent_proxy;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::plugins::agent_rt::store::{
-    AgentModelDto, AgentModelRecord, AgentProviderDto, AgentProviderInput,
+    AgentModelDto, AgentModelRecord, AgentProviderDto, AgentProviderInput, AgentProviderRecord,
 };
 use crate::plugins::agent_rt::{self, store, AgentCliInfo, AgentLoadError, AgentManifest};
-use crate::plugins::{store as plugin_store, PluginManagerState};
+use crate::plugins::PluginManagerState;
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,14 +47,120 @@ pub struct AgentProviderConnectivityInput {
 }
 
 fn discover(manager: &PluginManagerState) -> Result<(Vec<AgentManifest>, Vec<AgentLoadError>), String> {
-    let plugins = plugin_store::list_installed_plugins(manager.db())?;
-    let home = agent_rt::home_dir()?;
-    let discovery = agent_rt::discover_all(manager.paths(), &home, &plugins);
+    // Idempotent upgrade of the pre-shared-scope Antigravity rows. Every agent
+    // command funnels through here (provider, prompt, official-account and
+    // takeover entries), so the first command after an upgrade migrates the
+    // data before anything reads it.
+    if let Err(error) = store::migrate_antigravity_shared_scopes(
+        manager.db(),
+        &ProxyGatewayPaths::new(manager.paths().app_data_dir().to_path_buf()),
+    ) {
+        log::warn!("failed to migrate Antigravity shared agent scopes: {error}");
+    }
+    let discovery = manager.agents().discover(manager.db(), manager.paths())?;
     Ok((discovery.agents, discovery.errors))
 }
 
 fn gateway_paths(manager: &PluginManagerState) -> ProxyGatewayPaths {
     ProxyGatewayPaths::new(manager.paths().app_data_dir().to_path_buf())
+}
+
+/// Every agent the user currently has active. Built-in agents must be both
+/// installed and enabled; marketplace agents only need the enable switch,
+/// because discovery already drops disabled plugin packages.
+fn active_agents(manager: &PluginManagerState) -> Result<Vec<AgentManifest>, String> {
+    let (agents, _errors) = discover(manager)?;
+    let enabled = store::load_agent_enabled_map(manager.db())?;
+    let mut active = Vec::new();
+    for agent in agents {
+        if !enabled.get(&agent.id).copied().unwrap_or(true) {
+            continue;
+        }
+        let is_active = match agent.source {
+            agent_rt::AgentSource::Builtin => {
+                store::is_builtin_agent_installed(manager.db(), &agent.id)?
+            }
+            agent_rt::AgentSource::Plugin(_) => true,
+        };
+        if is_active {
+            active.push(agent);
+        }
+    }
+    Ok(active)
+}
+
+/// Active agents other than `agent` that share its takeover scope. Their
+/// projection must be re-applied together with the caller's.
+fn active_takeover_siblings(
+    manager: &PluginManagerState,
+    agent: &AgentManifest,
+) -> Result<Vec<AgentManifest>, String> {
+    Ok(active_agents(manager)?
+        .into_iter()
+        .filter(|sibling| {
+            sibling.id != agent.id && sibling.takeover_scope() == agent.takeover_scope()
+        })
+        .collect())
+}
+
+/// Clear takeover state for `targets` while preserving shared scopes that a
+/// still-active sibling owns.
+///
+/// `active` must already exclude the targets. Restoring a takeover fails
+/// closed: a failure aborts the whole disable/uninstall instead of leaving an
+/// orphaned gateway configuration with no restore record.
+pub(crate) fn release_takeovers(
+    db: &crate::db::SqliteDbState,
+    paths: &ProxyGatewayPaths,
+    targets: &[&AgentManifest],
+    active: &[AgentManifest],
+) -> Result<(), String> {
+    for target in targets {
+        if !active
+            .iter()
+            .any(|sibling| sibling.takeover_scope() == target.takeover_scope())
+        {
+            agent_proxy::restore_agent(paths, target)?;
+        }
+        if !active
+            .iter()
+            .any(|sibling| sibling.provider_scope() == target.provider_scope())
+        {
+            store::set_applied_agent_provider_in_scope(
+                db,
+                &target.provider_scope(),
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Disable/uninstall preflight shared by the agent page and the plugin
+/// manager: restore takeovers no active sibling still needs and clear applied
+/// providers only when their whole provider scope is going away.
+pub(crate) fn release_agents_before_disable(
+    manager: &PluginManagerState,
+    target_ids: &[String],
+) -> Result<(), String> {
+    let (agents, _errors) = discover(manager)?;
+    let targets: Vec<&AgentManifest> = agents
+        .iter()
+        .filter(|agent| target_ids.contains(&agent.id))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let active: Vec<AgentManifest> = active_agents(manager)?
+        .into_iter()
+        .filter(|agent| !target_ids.contains(&agent.id))
+        .collect();
+    release_takeovers(
+        manager.db(),
+        &gateway_paths(manager),
+        &targets,
+        &active,
+    )
 }
 
 pub(crate) fn find_agent(
@@ -81,11 +190,258 @@ fn gateway_origin(gateway_state: &ProxyGatewayState) -> Result<(bool, Option<Str
     Ok((status.running, status.base_url))
 }
 
+fn emit_config_changed(app: &tauri::AppHandle) {
+    let _ = app.emit("config-changed", "window");
+}
+
+/// Whether the CLI reaches providers through the local gateway. Direct modes
+/// (`single_active` / `multi_catalog`) write the upstream endpoint itself.
+fn uses_gateway(agent: &AgentManifest) -> bool {
+    agent.providers.mode == "gateway_only"
+}
+
+/// The `models` array handed to `connect()` / `projectDirect()`. This is the
+/// real provider catalog, not a hard-coded empty list.
+pub(crate) fn provider_models_json(provider: &AgentProviderRecord) -> Vec<Value> {
+    provider
+        .models
+        .iter()
+        .map(|model| {
+            serde_json::json!({
+                "id": model.id,
+                "name": model.name,
+                "maxContextTokens": model.max_context_tokens,
+                "maxOutputTokens": model.max_output_tokens,
+                "supportsImages": model.supports_images,
+                "supportsThinking": model.supports_thinking,
+                "extra": model.extra,
+            })
+        })
+        .collect()
+}
+
+/// Non-sensitive connection fields passed to plugins. The upstream API key is
+/// deliberately never included.
+pub(crate) fn provider_connection_json(provider: &AgentProviderRecord) -> Value {
+    serde_json::json!({
+        "id": provider.id,
+        "name": provider.name,
+        "baseUrl": provider.base_url,
+        "apiFormat": provider.api_format,
+        "defaultModel": provider.default_model,
+    })
+}
+
+fn effective_provider_model(provider: &AgentProviderRecord) -> Result<String, String> {
+    let model = effective_default_model(&provider.default_model, &provider.models);
+    if model.is_empty() {
+        return Err("Add at least one model to this provider".to_string());
+    }
+    Ok(model)
+}
+
+/// Apply one provider in the mode the package declares. Gateway mode needs the
+/// running gateway origin; direct modes never do.
+///
+/// Every still-active sibling sharing the caller's takeover scope is projected
+/// too, so a shared manifest stays consistent (for example applying from the
+/// Antigravity CLI page must refresh the desktop app's legacy settings file).
+fn engage_provider(
+    manager: &PluginManagerState,
+    paths: &ProxyGatewayPaths,
+    agent: &AgentManifest,
+    provider: &AgentProviderRecord,
+    gateway_origin: Option<&str>,
+    model: &str,
+) -> Result<agent_proxy::AgentTakeoverStatus, String> {
+    let models = provider_models_json(provider);
+    let provider_json = provider_connection_json(provider);
+    let siblings = active_takeover_siblings(manager, agent)?;
+    agent_proxy::engage_shared_agents(
+        paths,
+        agent,
+        &siblings,
+        gateway_origin,
+        model,
+        &models,
+        Some(&provider_json),
+    )
+}
+
+/// Result of the atomic provider save used by the agent provider page.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProviderSaveResult {
+    pub provider: AgentProviderDto,
+    /// Present only when the save forced a re-takeover.
+    pub status: Option<agent_proxy::AgentTakeoverStatus>,
+    pub reengaged: bool,
+}
+
+/// The model the CLI configuration points at: the explicit default model,
+/// otherwise the first catalog entry.
+fn effective_default_model(default_model: &str, models: &[AgentModelRecord]) -> String {
+    let default_model = default_model.trim();
+    if !default_model.is_empty() {
+        return default_model.to_string();
+    }
+    models
+        .iter()
+        .find_map(|model| {
+            let id = model.id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The effective default model `store::update_agent_provider` will persist for
+/// this input. Mirrors `AgentProviderInput::normalized` without touching the
+/// database, so the re-takeover decision can be made before any write.
+fn effective_input_default_model(input: &AgentProviderInput) -> String {
+    let default_model = input.default_model.trim();
+    if !default_model.is_empty() {
+        return default_model.to_string();
+    }
+    input
+        .models
+        .iter()
+        .find_map(|model| {
+            let id = model.id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Create or update an agent provider and keep the takeover consistent with
+/// the saved model.
+///
+/// - A new provider is persisted as-is.
+/// - An un-applied provider, or one whose CLI is not taken over, is only
+///   written to the database.
+/// - An applied provider whose effective default model is unchanged is also
+///   only written to the database, even when the gateway is stopped. This is
+///   what makes editing notes / adding non-default models safe while the
+///   gateway is down.
+/// - Only a changed effective default model re-runs the takeover chain
+///   (`restore -> update DB -> engage`). Every precondition is checked before
+///   touching the database or disk, so a failure can never break a takeover
+///   that was working.
+pub(crate) fn save_agent_provider_internal(
+    manager: &PluginManagerState,
+    gateway_state: &ProxyGatewayState,
+    agent_id: &str,
+    provider_id: Option<&str>,
+    input: &AgentProviderInput,
+) -> Result<AgentProviderSaveResult, String> {
+    let agent = find_agent(manager, agent_id)?;
+    let scope = agent.provider_scope();
+    let Some(provider_id) = provider_id else {
+        let record = store::create_agent_provider_in_scope(manager.db(), &scope, input)?;
+        return Ok(AgentProviderSaveResult {
+            provider: AgentProviderDto::from(&record),
+            status: None,
+            reengaged: false,
+        });
+    };
+    let existing = store::get_agent_provider_in_scope(manager.db(), &scope, provider_id)?
+        .ok_or_else(|| "Provider not found".to_string())?;
+    let old_model = effective_default_model(&existing.default_model, &existing.models);
+    let new_model = effective_input_default_model(input);
+    let gateway_mode = uses_gateway(&agent);
+    // Direct mode writes the upstream endpoint itself, so a URL/format change
+    // must re-take over even when the default model is unchanged. Gateway mode
+    // keeps using the same local endpoint, so only the model matters there.
+    let connection_changed = old_model != new_model
+        || (agent.providers.mode == "single_active"
+            && (existing.base_url.trim_end_matches('/') != input.base_url.trim().trim_end_matches('/')
+                || existing.api_format != store::normalize_api_format(&input.api_format)?));
+    let (running, origin) = gateway_origin(gateway_state)?;
+    let status = existing.is_applied.then(|| {
+        agent_proxy::agent_status(
+            &gateway_paths(manager),
+            &agent,
+            running,
+            origin.as_deref(),
+        )
+    });
+    let taken_over = status
+        .as_ref()
+        .is_some_and(|status| status.state != agent_proxy::AgentTakeoverState::NotTakenOver);
+    if !existing.is_applied || !taken_over || !connection_changed {
+        let record = store::update_agent_provider_in_scope(manager.db(), &scope, provider_id, input)?;
+        let _ = gateway_state.clear_provider_cache();
+        return Ok(AgentProviderSaveResult {
+            provider: AgentProviderDto::from(&record),
+            status: None,
+            reengaged: false,
+        });
+    }
+
+    // The CLI config points at the default model, so changing it requires a
+    // real re-takeover. Fail closed before mutating anything: a restore that
+    // cannot be followed by an engage would leave the CLI pointing at a dead
+    // local gateway.
+    if gateway_mode && !running {
+        return Err(
+            "Start the proxy gateway before changing the applied provider's default model"
+                .to_string(),
+        );
+    }
+    if gateway_mode {
+        let _ = origin
+            .as_deref()
+            .ok_or_else(|| "The gateway has no address yet".to_string())?;
+    }
+    if new_model.is_empty() {
+        return Err("Add at least one model to this provider".to_string());
+    }
+    if !status
+        .as_ref()
+        .is_some_and(|status| status.can_restore_direct)
+    {
+        return Err(
+            "Cannot change the default model because the original config backup is unavailable; restore direct mode first"
+                .to_string(),
+        );
+    }
+
+    let paths = gateway_paths(manager);
+    agent_proxy::restore_agent(&paths, &agent)?;
+    let record =
+        match store::update_agent_provider_in_scope(manager.db(), &scope, provider_id, input) {
+            Ok(record) => record,
+            Err(error) => {
+                // Put the previous takeover back; the database still describes it.
+                let _ = engage_provider(manager, &paths, &agent, &existing, origin.as_deref(), &old_model);
+                return Err(error);
+            }
+        };
+    let next_status =
+        match engage_provider(manager, &paths, &agent, &record, origin.as_deref(), &new_model) {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = store::set_applied_agent_provider_in_scope(
+                    manager.db(),
+                    &scope,
+                    None,
+                );
+                return Err(error);
+            }
+        };
+    let _ = gateway_state.clear_provider_cache();
+    Ok(AgentProviderSaveResult {
+        provider: AgentProviderDto::from(&record),
+        status: Some(next_status),
+        reengaged: true,
+    })
+}
+
 #[tauri::command]
 pub fn plugins_agents_list(
     manager: tauri::State<'_, PluginManagerState>,
 ) -> Result<AgentCliListDto, String> {
     let (agents, errors) = discover(&manager)?;
+    crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let enabled = store::load_agent_enabled_map(manager.db())?;
     let mut infos = Vec::with_capacity(agents.len());
     for agent in &agents {
@@ -113,11 +469,13 @@ pub fn plugins_agents_set_enabled(
 ) -> Result<AgentCliInfo, String> {
     let agent = find_agent(&manager, &agent_id)?;
     if !enabled {
-        // Never leave an orphaned takeover behind a hidden sidebar entry.
-        let _ = agent_proxy::restore_agent(&gateway_paths(&manager), &agent)?;
-        store::set_applied_agent_provider(manager.db(), &agent.id, None)?;
+        // Never leave an orphaned takeover behind a hidden sidebar entry, but
+        // keep the shared takeover/provider state while an active sibling
+        // (Antigravity App vs CLI) still uses it.
+        release_agents_before_disable(&manager, &[agent.id.clone()])?;
     }
     store::set_agent_enabled(manager.db(), &agent.id, enabled)?;
+    crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
     let index = store::official_account_index(manager.db(), &agent.id)?;
     Ok(AgentCliInfo::from_manifest(&agent, enabled).with_official_account_index(index))
@@ -140,6 +498,7 @@ pub fn plugins_agents_install(
     }
     store::set_builtin_agent_installed(manager.db(), &agent.id, true)?;
     store::set_agent_enabled(manager.db(), &agent.id, true)?;
+    crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
     let index = store::official_account_index(manager.db(), &agent.id)?;
     Ok(AgentCliInfo::from_manifest(&agent, true).with_official_account_index(index))
@@ -161,11 +520,12 @@ pub fn plugins_agents_uninstall(
                 .to_string(),
         );
     }
-    // Never leave an orphaned takeover behind a hidden tab.
-    let _ = agent_proxy::restore_agent(&gateway_paths(&manager), &agent);
-    store::set_applied_agent_provider(manager.db(), &agent.id, None)?;
+    // Never leave an orphaned takeover behind a hidden tab; a still-active
+    // sibling keeps the shared takeover/provider state.
+    release_agents_before_disable(&manager, &[agent.id.clone()])?;
     store::set_builtin_agent_installed(manager.db(), &agent.id, false)?;
     store::set_agent_enabled(manager.db(), &agent.id, false)?;
+    crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
     Ok(())
 }
@@ -186,11 +546,13 @@ pub fn plugins_cli_providers_list(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentProviderDto>, String> {
-    find_agent(&manager, &agent_id)?;
-    Ok(store::list_agent_providers(manager.db(), &agent_id)?
-        .iter()
-        .map(AgentProviderDto::from)
-        .collect())
+    let agent = find_agent(&manager, &agent_id)?;
+    Ok(
+        store::list_agent_providers_in_scope(manager.db(), &agent.provider_scope())?
+            .iter()
+            .map(AgentProviderDto::from)
+            .collect(),
+    )
 }
 
 #[tauri::command]
@@ -199,104 +561,192 @@ pub fn plugins_cli_provider_create(
     agent_id: String,
     input: AgentProviderInput,
 ) -> Result<AgentProviderDto, String> {
-    find_agent(&manager, &agent_id)?;
-    let record = store::create_agent_provider(manager.db(), &agent_id, &input)?;
+    let agent = find_agent(&manager, &agent_id)?;
+    let record = store::create_agent_provider_in_scope(
+        manager.db(),
+        &agent.provider_scope(),
+        &input,
+    )?;
     Ok(AgentProviderDto::from(&record))
 }
 
+/// Atomic save used by the agent provider page. `providerId: None` creates a
+/// row; otherwise the existing row is updated. Returns the take-over status
+/// only when the save re-engaged the CLI.
+#[tauri::command]
+pub fn plugins_cli_provider_save(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    agent_id: String,
+    provider_id: Option<String>,
+    input: AgentProviderInput,
+) -> Result<AgentProviderSaveResult, String> {
+    let result = save_agent_provider_internal(
+        &manager,
+        &gateway_state,
+        &agent_id,
+        provider_id.as_deref(),
+        &input,
+    )?;
+    emit_config_changed(&app);
+    Ok(result)
+}
+
+/// Legacy update command kept for older frontends. It shares the atomic save
+/// path (including the re-takeover rules) but only returns the provider DTO.
 #[tauri::command]
 pub fn plugins_cli_provider_update(
     manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
     input: AgentProviderInput,
 ) -> Result<AgentProviderDto, String> {
-    find_agent(&manager, &agent_id)?;
-    let record = store::update_agent_provider(manager.db(), &agent_id, &provider_id, &input)?;
-    Ok(AgentProviderDto::from(&record))
+    Ok(save_agent_provider_internal(
+        &manager,
+        &gateway_state,
+        &agent_id,
+        Some(&provider_id),
+        &input,
+    )?
+    .provider)
 }
 
 #[tauri::command]
 pub fn plugins_cli_provider_delete(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
 ) -> Result<(), String> {
-    find_agent(&manager, &agent_id)?;
-    if let Some(provider) = store::get_agent_provider(manager.db(), &agent_id, &provider_id)? {
+    let agent = find_agent(&manager, &agent_id)?;
+    let scope = agent.provider_scope();
+    if let Some(provider) =
+        store::get_agent_provider_in_scope(manager.db(), &scope, &provider_id)?
+    {
         if provider.is_applied {
-            let agent = find_agent(&manager, &agent_id)?;
             agent_proxy::restore_agent(&gateway_paths(&manager), &agent)?;
         }
     }
-    store::delete_agent_provider(manager.db(), &agent_id, &provider_id)?;
+    store::delete_agent_provider_in_scope(manager.db(), &scope, &provider_id)?;
     // Deleting the applied row leaves no applied provider; the scope helper
     // above already cleared it when it was applied, but a manual cleanup makes
     // the invariant explicit for records written by older builds.
-    if store::applied_agent_provider(manager.db(), &agent_id)?.is_none() {
-        let _ = store::set_applied_agent_provider(manager.db(), &agent_id, None)?;
+    if store::applied_agent_provider_in_scope(manager.db(), &scope)?.is_none() {
+        let _ = store::set_applied_agent_provider_in_scope(manager.db(), &scope, None)?;
     }
+    let _ = gateway_state.clear_provider_cache();
+    emit_config_changed(&app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn plugins_cli_provider_set_disabled(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
     disabled: bool,
 ) -> Result<(), String> {
     let agent = find_agent(&manager, &agent_id)?;
+    let scope = agent.provider_scope();
     if disabled {
-        if let Some(provider) = store::get_agent_provider(manager.db(), &agent_id, &provider_id)? {
+        if let Some(provider) =
+            store::get_agent_provider_in_scope(manager.db(), &scope, &provider_id)?
+        {
             if provider.is_applied {
                 agent_proxy::restore_agent(&gateway_paths(&manager), &agent)?;
-                store::set_applied_agent_provider(manager.db(), &agent_id, None)?;
+                store::set_applied_agent_provider_in_scope(manager.db(), &scope, None)?;
             }
         }
     }
-    store::set_agent_provider_disabled(manager.db(), &agent_id, &provider_id, disabled)
+    store::set_agent_provider_disabled_in_scope(
+        manager.db(),
+        &scope,
+        &provider_id,
+        disabled,
+    )?;
+    let _ = gateway_state.clear_provider_cache();
+    emit_config_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn plugins_cli_providers_reorder(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     ordered_ids: Vec<String>,
 ) -> Result<(), String> {
-    find_agent(&manager, &agent_id)?;
-    store::reorder_agent_providers(manager.db(), &agent_id, &ordered_ids)
+    let agent = find_agent(&manager, &agent_id)?;
+    store::reorder_agent_providers_in_scope(
+        manager.db(),
+        &agent.provider_scope(),
+        &ordered_ids,
+    )?;
+    emit_config_changed(&app);
+    Ok(())
+}
+
+/// Core apply path shared by the Tauri command and the tray menu.
+pub(crate) fn apply_agent_provider_internal(
+    manager: &PluginManagerState,
+    gateway_state: &ProxyGatewayState,
+    agent: &AgentManifest,
+    provider_id: &str,
+) -> Result<agent_proxy::AgentTakeoverStatus, String> {
+    if agent.providers.mode == "multi_catalog" {
+        return Err(
+            "This agent writes every provider into one catalog; single-provider apply is not supported"
+                .to_string(),
+        );
+    }
+    if !store::is_agent_enabled(manager.db(), &agent.id)? {
+        return Err(format!("Agent CLI '{}' is disabled", agent.id));
+    }
+    let scope = agent.provider_scope();
+    let provider = store::get_agent_provider_in_scope(manager.db(), &scope, provider_id)?
+        .ok_or_else(|| "Provider not found".to_string())?;
+    if provider.is_disabled {
+        return Err("This provider is disabled".to_string());
+    }
+    let (running, origin) = gateway_origin(gateway_state)?;
+    if uses_gateway(agent) && !running {
+        return Err("Start the proxy gateway before taking over an agent".to_string());
+    }
+    let model = effective_provider_model(&provider)?;
+    let status = engage_provider(
+        manager,
+        &gateway_paths(manager),
+        agent,
+        &provider,
+        origin.as_deref(),
+        &model,
+    )?;
+    store::set_applied_agent_provider_in_scope(manager.db(), &scope, Some(provider_id))?;
+    let _ = gateway_state.clear_provider_cache();
+    Ok(status)
 }
 
 #[tauri::command]
 pub fn plugins_cli_provider_apply(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
-    let provider = store::get_agent_provider(manager.db(), &agent_id, &provider_id)?
-        .ok_or_else(|| "Provider not found".to_string())?;
-    if provider.is_disabled {
-        return Err("This provider is disabled".to_string());
-    }
-    let (running, origin) = gateway_origin(&gateway_state)?;
-    if !running {
-        return Err("Start the proxy gateway before taking over an agent".to_string());
-    }
-    let origin = origin.ok_or_else(|| "The gateway has no address yet".to_string())?;
-    let model = if provider.default_model.trim().is_empty() {
-        provider
-            .models
-            .first()
-            .map(|model| model.id.clone())
-            .ok_or_else(|| "Add at least one model to this provider".to_string())?
-    } else {
-        provider.default_model.clone()
-    };
-    let status = agent_proxy::engage_agent(&gateway_paths(&manager), &agent, &origin, &model)?;
-    store::set_applied_agent_provider(manager.db(), &agent_id, Some(&provider_id))?;
+    let status = apply_agent_provider_internal(
+        &manager,
+        &gateway_state,
+        &agent,
+        &provider_id,
+    )?;
+    emit_config_changed(&app);
     Ok(status)
 }
 
@@ -328,7 +778,10 @@ pub fn plugins_cli_preview_config(
     agent_id: String,
 ) -> Result<Vec<agent_proxy::AgentConfigPreview>, String> {
     let agent = find_agent(&manager, &agent_id)?;
-    let applied_input = match store::applied_agent_provider(manager.db(), &agent_id)? {
+    let applied_input = match store::applied_agent_provider_in_scope(
+        manager.db(),
+        &agent.provider_scope(),
+    )? {
         Some(provider) => {
             let model = if provider.default_model.trim().is_empty() {
                 provider
@@ -340,15 +793,22 @@ pub fn plugins_cli_preview_config(
                 provider.default_model.clone()
             };
             let origin = preview_gateway_origin(&manager, &gateway_state)?;
-            Some((origin, model))
+            let models = provider_models_json(&provider);
+            let provider_json = provider_connection_json(&provider);
+            Some((origin, model, models, Some(provider_json)))
         }
         None => None,
     };
     agent_proxy::preview_agent_config(
         &agent,
-        applied_input
-            .as_ref()
-            .map(|(origin, model)| (origin.as_str(), model.as_str())),
+        applied_input.as_ref().map(|(origin, model, models, provider)| {
+            (
+                origin.as_str(),
+                model.as_str(),
+                models.as_slice(),
+                provider.as_ref(),
+            )
+        }),
     )
 }
 
@@ -388,12 +848,16 @@ pub fn plugins_cli_common_config_save(
 
 #[tauri::command]
 pub fn plugins_cli_restore_direct(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
     let status = agent_proxy::restore_agent(&gateway_paths(&manager), &agent)?;
-    store::set_applied_agent_provider(manager.db(), &agent_id, None)?;
+    store::set_applied_agent_provider_in_scope(manager.db(), &agent.provider_scope(), None)?;
+    let _ = gateway_state.clear_provider_cache();
+    emit_config_changed(&app);
     Ok(status)
 }
 
@@ -428,10 +892,16 @@ pub fn plugins_cli_list_models(
     agent_id: String,
 ) -> Result<Vec<AgentModelDto>, String> {
     let agent = find_agent(&manager, &agent_id)?;
-    Ok(store::catalog_models(manager.db(), &agent_id, agent.ui.supports_failover)?
+    Ok(
+        store::catalog_models_in_scope(
+            manager.db(),
+            &agent.provider_scope(),
+            agent.ui.supports_failover,
+        )?
         .iter()
         .map(AgentModelDto::from)
-        .collect())
+        .collect(),
+    )
 }
 
 impl From<&AgentModelRecord> for AgentModelDto {
@@ -443,8 +913,58 @@ impl From<&AgentModelRecord> for AgentModelDto {
             max_output_tokens: record.max_output_tokens,
             supports_images: record.supports_images,
             supports_thinking: record.supports_thinking,
+            extra: record.extra.clone(),
         }
     }
+}
+
+/// Map an agent provider's wire format onto the shared connectivity engine.
+/// The engine picks URL, auth and request shape from this enum, so agent
+/// providers go through exactly the same probe path as native CLI providers.
+fn connectivity_api_format(api_format: &str) -> (ConnectivityApiFormat, &'static str) {
+    match api_format {
+        "anthropic" => (
+            ConnectivityApiFormat::AnthropicMessages,
+            "@ai-sdk/anthropic",
+        ),
+        "gemini" => (ConnectivityApiFormat::GeminiNative, "@ai-sdk/google"),
+        "openai_responses" => (ConnectivityApiFormat::OpenaiResponses, "@ai-sdk/openai"),
+        _ => (
+            ConnectivityApiFormat::OpenaiChat,
+            "@ai-sdk/openai-compatible",
+        ),
+    }
+}
+
+/// Flatten `meta.customHeaders` `set` rows into the header map the shared
+/// connectivity engine accepts. Other ops need a base header map the probe
+/// does not have, so they are skipped.
+fn connectivity_custom_headers(meta: Option<&Value>) -> Option<Value> {
+    let meta = meta?;
+    let items = meta
+        .get("customHeaders")
+        .or_else(|| meta.get("custom_headers"))?
+        .as_array()?;
+    let mut headers = serde_json::Map::new();
+    for item in items {
+        let op = item.get("op").and_then(Value::as_str).unwrap_or("set");
+        if op != "set" {
+            continue;
+        }
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let Some(value) = item.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        headers.insert(name.to_string(), Value::String(value.to_string()));
+    }
+    (!headers.is_empty()).then(|| Value::Object(headers))
 }
 
 #[tauri::command]
@@ -453,11 +973,15 @@ pub async fn plugins_cli_test_connectivity(
     agent_id: String,
     input: AgentProviderConnectivityInput,
 ) -> Result<AgentProviderConnectivityResult, String> {
-    find_agent(&manager, &agent_id)?;
-    let (base_url, api_key, api_format, model) =
+    let agent = find_agent(&manager, &agent_id)?;
+    let (base_url, api_key, api_format, model, meta) =
         if let Some(provider_id) = input.provider_id.as_deref() {
-            let provider = store::get_agent_provider(manager.db(), &agent_id, provider_id)?
-                .ok_or_else(|| "Provider not found".to_string())?;
+            let provider = store::get_agent_provider_in_scope(
+                manager.db(),
+                &agent.provider_scope(),
+                provider_id,
+            )?
+            .ok_or_else(|| "Provider not found".to_string())?;
             let model = input
                 .model
                 .clone()
@@ -474,7 +998,13 @@ pub async fn plugins_cli_test_connectivity(
                         default_model.to_string()
                     }
                 });
-            (provider.base_url, provider.api_key, provider.api_format, model)
+            (
+                provider.base_url,
+                provider.api_key,
+                provider.api_format,
+                model,
+                provider.meta,
+            )
         } else {
             (
                 input.base_url.clone().unwrap_or_default(),
@@ -484,88 +1014,328 @@ pub async fn plugins_cli_test_connectivity(
                     .clone()
                     .unwrap_or_else(|| store::DEFAULT_AGENT_API_FORMAT.to_string()),
                 input.model.clone().unwrap_or_default(),
+                None,
             )
         };
     if base_url.trim().is_empty() || model.trim().is_empty() {
         return Err("Base URL and model are required".to_string());
     }
     let base_url = base_url.trim().trim_end_matches('/');
-    let client = crate::http_client::client_with_timeout(manager.db(), 30).await?;
-    let started = std::time::Instant::now();
-    let response = match api_format.as_str() {
-        "anthropic" => {
-            let body = serde_json::json!({
-                "model": model,
-                "messages": [{ "role": "user", "content": "ping" }],
-                "max_tokens": 1,
-                "stream": false,
-            });
-            client
-                .post(format!("{base_url}/messages"))
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .await
-        }
-        "openai_responses" => {
-            let body = serde_json::json!({
-                "model": model,
-                "input": "ping",
-                "max_output_tokens": 16,
-                "stream": false,
-            });
-            client
-                .post(format!("{base_url}/responses"))
-                .bearer_auth(&api_key)
-                .json(&body)
-                .send()
-                .await
-        }
-        "gemini" => {
-            let body = serde_json::json!({
-                "contents": [{ "parts": [{ "text": "ping" }] }],
-                "generationConfig": { "maxOutputTokens": 1 },
-            });
-            client
-                .post(format!("{base_url}/models/{model}:generateContent"))
-                .header("x-goog-api-key", &api_key)
-                .json(&body)
-                .send()
-                .await
-        }
-        _ => {
-            let body = serde_json::json!({
-                "model": model,
-                "messages": [{ "role": "user", "content": "ping" }],
-                "max_tokens": 1,
-                "stream": false,
-            });
-            client
-                .post(format!("{base_url}/chat/completions"))
-                .bearer_auth(&api_key)
-                .json(&body)
-                .send()
-                .await
-        }
+    let (connectivity_format, npm) = connectivity_api_format(&api_format);
+    let request = ConnectivityTestRequest {
+        npm: npm.to_string(),
+        api_format: Some(connectivity_format),
+        provider_id: None,
+        base_url: base_url.to_string(),
+        api_key: Some(api_key),
+        reasoning_effort: None,
+        headers: connectivity_custom_headers(meta.as_ref()),
+        prompt: "ping".to_string(),
+        temperature: None,
+        max_tokens: Some(1),
+        max_output_tokens: Some(16),
+        stream: Some(false),
+        body: None,
+        model_ids: vec![model.clone()],
+        timeout_secs: Some(30),
+        config_value_mode: None,
+        vision_probe: false,
     };
-    let latency_ms = started.elapsed().as_millis() as u64;
-    match response {
-        Ok(response) => {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Ok(AgentProviderConnectivityResult {
-                ok: status.is_success(),
-                status_code: Some(status.as_u16()),
-                latency_ms,
-                message: text.chars().take(300).collect(),
-            })
+    let client = crate::http_client::client_with_timeout(manager.db(), 30).await?;
+    let result = run_connectivity_test_for_model(&client, &request, &model).await;
+    let message = result.error_message.clone().unwrap_or_else(|| {
+        serde_json::to_string(&result.response_body.clone().unwrap_or(Value::Null))
+            .unwrap_or_default()
+    });
+    Ok(AgentProviderConnectivityResult {
+        ok: result.status == "success",
+        status_code: result.status_code,
+        latency_ms: result.total_ms.or(result.first_byte_ms).unwrap_or(0),
+        message: message.chars().take(300).collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::SqliteDbState;
+
+    fn provider_input(default_model: &str, models: &[&str]) -> AgentProviderInput {
+        AgentProviderInput {
+            name: "Provider".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: "key".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: default_model.to_string(),
+            models: models
+                .iter()
+                .map(|id| AgentModelDto {
+                    id: id.to_string(),
+                    ..AgentModelDto::default()
+                })
+                .collect(),
+            notes: None,
+            meta: None,
         }
-        Err(error) => Ok(AgentProviderConnectivityResult {
-            ok: false,
-            status_code: None,
-            latency_ms,
-            message: error.to_string(),
-        }),
+    }
+
+    #[test]
+    fn antigravity_app_and_cli_share_provider_rows_and_applied_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+
+        let app = find_agent(&manager, "antigravity_app").unwrap();
+        let cli = find_agent(&manager, "antigravity_cli").unwrap();
+        assert_eq!(app.provider_scope(), "agent:antigravity");
+        assert_eq!(app.provider_scope(), cli.provider_scope());
+        assert_eq!(app.takeover_scope(), cli.takeover_scope());
+        assert_eq!(app.official_account_scope(), cli.official_account_scope());
+
+        let created = store::create_agent_provider_in_scope(
+            manager.db(),
+            &app.provider_scope(),
+            &provider_input("", &["m1"]),
+        )
+        .unwrap();
+        let from_cli = store::list_agent_providers_in_scope(
+            manager.db(),
+            &cli.provider_scope(),
+        )
+        .unwrap();
+        assert_eq!(from_cli.len(), 1);
+        assert_eq!(from_cli[0].id, created.id);
+
+        store::set_applied_agent_provider_in_scope(
+            manager.db(),
+            &app.provider_scope(),
+            Some(&created.id),
+        )
+        .unwrap();
+        let from_cli = store::list_agent_providers_in_scope(
+            manager.db(),
+            &cli.provider_scope(),
+        )
+        .unwrap();
+        assert!(from_cli[0].is_applied);
+    }
+
+    fn test_agent_manifest(
+        home: &std::path::Path,
+        id: &str,
+        takeover_scope: &str,
+        provider_scope: &str,
+    ) -> AgentManifest {
+        let root = home.join(format!("package-{id}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = root.join("agent.js");
+        std::fs::write(&entry, "export const agent = {}").unwrap();
+        agent_rt::manifest_from_agent_value(
+            &root,
+            &entry,
+            &serde_json::json!({
+                "id": id,
+                "name": id,
+                "config": "~/.demo/config.json",
+                "storage": {
+                    "takeoverScope": takeover_scope,
+                    "providerScope": provider_scope,
+                }
+            }),
+            home,
+            agent_rt::AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .unwrap()
+    }
+
+    fn write_test_manifest(
+        paths: &ProxyGatewayPaths,
+        home: &std::path::Path,
+        scope: &str,
+        agent_id: &str,
+    ) {
+        use agent_proxy::{AgentProxyFileRecord, AgentProxyManifest};
+        let manifest = AgentProxyManifest {
+            schema_version: 1,
+            managed_by: "ai-toolbox-agent-cli".to_string(),
+            agent_id: agent_id.to_string(),
+            agent_name: agent_id.to_string(),
+            enabled: true,
+            base_origin: "http://127.0.0.1:3425".to_string(),
+            model: "m".to_string(),
+            usage_group: None,
+            supports_failover: false,
+            takeover_scope: Some(scope.to_string()),
+            provider_scope: Some(format!("agent:{agent_id}")),
+            direct: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            files: vec![AgentProxyFileRecord {
+                id: "main".to_string(),
+                format: "json".to_string(),
+                path: home.join(".demo/config.json").to_string_lossy().to_string(),
+                existed: false,
+                backup_rel_path: "backups/main.bak".to_string(),
+                backup_sha256: None,
+                backup_size: None,
+                managed_fields: Vec::new(),
+                deleted_fields: Vec::new(),
+                expected: Default::default(),
+                created: true,
+            }],
+        };
+        let directory = paths.agent_cli_dir(scope);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn disabling_a_shared_agent_keeps_state_while_a_sibling_is_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        let target = test_agent_manifest(&home, "demo_app", "demo", "agent:demo");
+        let sibling = test_agent_manifest(&home, "demo_cli", "demo", "agent:demo");
+        write_test_manifest(&paths, &home, "demo", "demo_app");
+
+        let provider = store::create_agent_provider_in_scope(
+            &db,
+            &target.provider_scope(),
+            &provider_input("", &["m"]),
+        )
+        .unwrap();
+        store::set_applied_agent_provider_in_scope(
+            &db,
+            &target.provider_scope(),
+            Some(&provider.id),
+        )
+        .unwrap();
+        let manifest_file = paths.agent_cli_dir("demo").join("manifest.json");
+
+        // A still-active sibling shares both scopes: nothing may be released.
+        release_takeovers(&db, &paths, &[&target], std::slice::from_ref(&sibling)).unwrap();
+        assert!(manifest_file.is_file(), "sibling takeover must survive");
+        assert_eq!(
+            store::applied_agent_provider_in_scope(&db, &target.provider_scope())
+                .unwrap()
+                .map(|provider| provider.id),
+            Some(provider.id.clone())
+        );
+
+        // The last sibling leaves: the shared takeover and applied row go away.
+        release_takeovers(&db, &paths, &[&target], &[]).unwrap();
+        assert!(!manifest_file.exists(), "last sibling must restore");
+        assert!(
+            store::applied_agent_provider_in_scope(&db, &target.provider_scope())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn disabling_clears_applied_state_but_keeps_a_shared_takeover_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let paths = ProxyGatewayPaths::new(temp.path().join("app-data"));
+
+        let target = test_agent_manifest(&home, "demo_app", "demo", "agent:demo");
+        // Same takeover scope, different provider scope.
+        let sibling = test_agent_manifest(&home, "demo_cli", "demo", "agent:demo_cli");
+        write_test_manifest(&paths, &home, "demo", "demo_app");
+        let provider = store::create_agent_provider_in_scope(
+            &db,
+            &target.provider_scope(),
+            &provider_input("", &["m"]),
+        )
+        .unwrap();
+        store::set_applied_agent_provider_in_scope(
+            &db,
+            &target.provider_scope(),
+            Some(&provider.id),
+        )
+        .unwrap();
+
+        release_takeovers(&db, &paths, &[&target], std::slice::from_ref(&sibling)).unwrap();
+        assert!(paths.agent_cli_dir("demo").join("manifest.json").is_file());
+        assert!(
+            store::applied_agent_provider_in_scope(&db, &target.provider_scope())
+                .unwrap()
+                .is_none(),
+            "an orphaned provider scope must be cleared"
+        );
+    }
+
+    #[test]
+    fn effective_default_model_prefers_the_explicit_value() {
+        assert_eq!(
+            effective_input_default_model(&provider_input("explicit", &["m1"])),
+            "explicit"
+        );
+        assert_eq!(
+            effective_input_default_model(&provider_input("", &["m1", "m2"])),
+            "m1"
+        );
+        assert_eq!(
+            effective_input_default_model(&provider_input("  ", &[" "])),
+            ""
+        );
+
+        let record = store::AgentProviderRecord {
+            default_model: String::new(),
+            models: vec![AgentModelRecord {
+                id: "m".to_string(),
+                ..AgentModelRecord::default()
+            }],
+            ..store::AgentProviderRecord::default()
+        };
+        assert_eq!(
+            effective_default_model(&record.default_model, &record.models),
+            "m"
+        );
+    }
+
+    /// An un-applied provider is a pure database edit: it must not need a
+    /// running gateway, and it must never trigger a re-takeover.
+    #[test]
+    fn updating_an_unapplied_provider_does_not_require_the_gateway() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+        let gateway_state = ProxyGatewayState::default();
+
+        let created = save_agent_provider_internal(
+            &manager,
+            &gateway_state,
+            "antigravity_app",
+            None,
+            &provider_input("", &["m1"]),
+        )
+        .expect("create agent provider");
+        assert!(!created.reengaged);
+        assert!(created.status.is_none());
+
+        let mut update = provider_input("", &["m1"]);
+        update.notes = Some("edited while the gateway is stopped".to_string());
+        let saved = save_agent_provider_internal(
+            &manager,
+            &gateway_state,
+            "antigravity_app",
+            Some(&created.provider.id),
+            &update,
+        )
+        .expect("update unapplied provider");
+        assert!(!saved.reengaged);
+        assert!(saved.status.is_none());
+        assert_eq!(saved.provider.notes, "edited while the gateway is stopped");
     }
 }

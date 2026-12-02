@@ -53,6 +53,13 @@ export interface OfficialAccountRowView {
   isVirtual: boolean;
   /** Already-formatted refresh failure; replaces `metaLines` when present. */
   lastError?: string;
+  /**
+   * Per-row action availability. `undefined` keeps the legacy behavior (the
+   * action renders whenever the host supplies its handler); generic plugin
+   * accounts set these from `canRefresh` / `canLogin`.
+   */
+  canRefresh?: boolean;
+  canSave?: boolean;
 }
 
 /** The row-level actions, named by what they do rather than where they sit. */

@@ -1,5 +1,5 @@
 import { previewCodexSessionCleanup } from './sessionManagerApi';
-import type { CodexCleanupOptions, CodexCleanupPreview, SessionTool } from './types';
+import type { CodexCleanupOptions, CodexCleanupPreview, SessionToolRef } from './types';
 import {
   describeCleanupReport,
   isRemovableWorkspace,
@@ -8,7 +8,7 @@ import {
 } from './codexCleanupPolicy';
 
 /** Whether a tool's sessions can have Codex scratch residue. */
-export const supportsCodexCleanup = (tool: SessionTool): boolean => tool === 'codex';
+export const supportsCodexCleanup = (tool: SessionToolRef): boolean => tool === 'codex';
 
 /** One selectable cleanup action in the delete confirmation. */
 export interface CodexCleanupDialogRow {
@@ -140,7 +140,7 @@ export const describeCodexCleanupOutcome = (
  * `null`, which renders today's confirmation with no cleanup options.
  */
 export const requestCodexCleanupPlan = async (
-  tool: SessionTool,
+  tool: SessionToolRef,
   sourcePaths: string[],
 ): Promise<CodexCleanupDialogPlan | null> => {
   if (!supportsCodexCleanup(tool) || sourcePaths.length === 0) {

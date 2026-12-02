@@ -19,6 +19,14 @@ use std::time::{Duration as StdDuration, Instant};
 
 type ProviderNameMap = HashMap<(String, String), String>;
 
+/// Fallback `app_type` key for agent providers.
+///
+/// Agent providers live in the dynamic `agent:<id>` scope, but their request
+/// rows may be filed under a manifest `usageGroup` (for example
+/// `antigravity`). The fallback row lets the same provider name resolve for
+/// both spellings; an exact `(app_type, provider_id)` hit always wins.
+const AGENT_ANY_APP_TYPE: &str = "__agent_any__";
+
 const MAX_PAGE_SIZE: u32 = 100;
 const ROLLUP_THROTTLE_SECONDS: u64 = 300;
 const ONE_M_CONTEXT_MARKER: &str = "[1m]";
@@ -798,7 +806,8 @@ pub fn request_logs(
                     method: row.get(18)?,
                     path: row.get(19)?,
                     provider_id: provider_id.clone(),
-                    provider_name: provider_names.get(&(app_type, provider_id)).cloned(),
+                    provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
+                        .map(str::to_string),
                     upstream_model_id: row.get(3)?,
                     reasoning_effort: row.get(21)?,
                     service_tier: row.get(27)?,
@@ -1125,9 +1134,8 @@ pub fn provider_stats(
                 let cli_key = cli_key_from_app_type(&app_type)?;
                 Some(GatewayProviderStats {
                     cli_key,
-                    provider_name: provider_names
-                        .get(&(app_type, provider_id.clone()))
-                        .cloned(),
+                    provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
+                        .map(str::to_string),
                     provider_id,
                     request_count: item.request_count,
                     total_tokens: item.total_tokens,
@@ -2029,13 +2037,22 @@ fn build_detail_where(
         .filter(|value| !value.is_empty())
     {
         let needle = provider_name.to_ascii_lowercase();
-        let mut matches = provider_names
-            .iter()
-            .filter(|(_, name)| name.to_ascii_lowercase().contains(&needle))
-            .map(|((app_type, provider_id), _)| (app_type.clone(), provider_id.clone()))
-            .collect::<Vec<_>>();
-        matches.sort();
-        matches.dedup();
+        let mut exact_matches = Vec::new();
+        let mut agent_provider_ids = Vec::new();
+        for ((app_type, provider_id), name) in provider_names.iter() {
+            if !name.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            if app_type == AGENT_ANY_APP_TYPE {
+                agent_provider_ids.push(provider_id.clone());
+            } else {
+                exact_matches.push((app_type.clone(), provider_id.clone()));
+            }
+        }
+        exact_matches.sort();
+        exact_matches.dedup();
+        agent_provider_ids.sort();
+        agent_provider_ids.dedup();
         let mut parts = Vec::new();
         parts.push(format!("LOWER(l.provider_id) LIKE ?{}", params.len() + 1));
         parts.push(format!(
@@ -2043,13 +2060,19 @@ fn build_detail_where(
             params.len() + 1
         ));
         params.push(Box::new(format!("%{needle}%")));
-        for (app_type, provider_id) in matches {
+        for (app_type, provider_id) in exact_matches {
             parts.push(format!(
                 "(l.app_type = ?{} AND l.provider_id = ?{})",
                 params.len() + 1,
                 params.len() + 2
             ));
             params.push(Box::new(app_type));
+            params.push(Box::new(provider_id));
+        }
+        // Agent providers may write under their manifest `usageGroup` instead
+        // of `agent:<id>`, so the fallback entry only constrains the provider.
+        for provider_id in agent_provider_ids {
+            parts.push(format!("l.provider_id = ?{}", params.len() + 1));
             params.push(Box::new(provider_id));
         }
         conditions.push(format!("({})", parts.join(" OR ")));
@@ -2364,18 +2387,44 @@ fn load_provider_names(conn: &Connection) -> Result<ProviderNameMap, String> {
     for row in rows {
         let (cli_key, id, name) =
             row.map_err(|error| format!("Failed to read provider name row: {error}"))?;
+        let Some(name) = name
+            .map(|value| value.trim().to_string())
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if cli_key.starts_with("agent:") {
+            // Agent providers are indexed under their exact dynamic app_type
+            // and under a fallback that ignores a manifest `usageGroup`, so
+            // grouped request rows still resolve the name.
+            names.insert((cli_key.clone(), id.clone()), name.clone());
+            names.insert((AGENT_ANY_APP_TYPE.to_string(), id), name);
+            continue;
+        }
         let Some(app_type) = app_type_for_provider_cli_key(&cli_key) else {
             continue;
         };
-        if let Some(name) = name
-            .map(|value| value.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            names.insert((app_type.to_string(), id), name);
-        }
+        names.insert((app_type.to_string(), id), name);
     }
     load_opencode_provider_names(conn, &mut names)?;
     Ok(names)
+}
+
+/// Resolve a provider display name from the usage maps.
+///
+/// An exact `(app_type, provider_id)` entry always wins; agent providers then
+/// fall back to the `usageGroup`-agnostic entry.
+fn lookup_provider_name<'a>(
+    names: &'a ProviderNameMap,
+    app_type: &str,
+    provider_id: &str,
+) -> Option<&'a str> {
+    if let Some(name) = names.get(&(app_type.to_string(), provider_id.to_string())) {
+        return Some(name);
+    }
+    names
+        .get(&(AGENT_ANY_APP_TYPE.to_string(), provider_id.to_string()))
+        .map(String::as_str)
 }
 
 /// `cli_provider.cli_key` -> the `app_type` its proxy rows are written under.
@@ -3067,7 +3116,8 @@ pub fn request_log_detail_from_summary(
                             .filter(|value| !value.trim().is_empty())
                             .unwrap_or_default(),
                         provider_id: Some(provider_id.clone()),
-                        provider_name: provider_names.get(&(app_type, provider_id)).cloned(),
+                        provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
+                            .map(str::to_string),
                         provider_type: row.get(17)?,
                         cost_multiplier: row.get(18)?,
                         pricing_model_source: row.get(19)?,
@@ -3225,7 +3275,7 @@ mod tests {
     use crate::coding::proxy_gateway::types::GatewayCliKey;
     use crate::coding::proxy_gateway::types::{DataSourceBreakdownInput, GatewayRequestLogSummary};
     use crate::db::helpers::db_put;
-    use crate::db::schema::{Cli, DbTable};
+    use crate::db::schema::{Cli, DbTable, ScopedTable, TableScope};
     use rusqlite::params;
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -3267,6 +3317,29 @@ mod tests {
             .map(|_| ())
         })
         .expect("insert provider");
+    }
+
+    /// Agent providers live in the dynamic `agent:<id>` scope of the same
+    /// `cli_provider` table.
+    fn insert_agent_provider(db: &SqliteDbState, agent_id: &str, id: &str, name: &str) {
+        let table = ScopedTable::new(
+            DbTable::CliProvider(Cli::Claude).name(),
+            TableScope::dynamic_cli(format!("agent:{agent_id}")),
+        );
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                table.clone(),
+                id,
+                &json!({
+                    "name": name,
+                    "is_applied": true,
+                    "sort_index": 0,
+                }),
+            )
+            .map(|_| ())
+        })
+        .expect("insert agent provider");
     }
 
     fn insert_rollup(db: &SqliteDbState) {
@@ -3759,6 +3832,133 @@ mod tests {
                 .expect("grouped agent summary");
         assert_eq!(grouped_summary.total_requests, 1);
         assert_eq!(grouped_summary.total_tokens, 6);
+    }
+
+    /// A provider saved under `agent:<id>` must resolve its display name for
+    /// request rows that carry the same dynamic app_type.
+    #[test]
+    fn agent_provider_names_resolve_for_the_agent_app_type() {
+        let db = test_db();
+        insert_agent_provider(&db, "aider", "provider-aider", "Aider Channel");
+        let mut detail = make_detail_for_cli(
+            GatewayCliKey::Kimi,
+            "trace-agent-aider-name",
+            "provider-aider",
+            200,
+            3,
+            2,
+        );
+        detail.summary.app_type_override = Some("agent:aider".to_string());
+        record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record agent request");
+
+        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Agent), true)
+            .expect("agent provider stats");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider_name.as_deref(), Some("Aider Channel"));
+    }
+
+    /// A manifest `usageGroup` makes the request row use a native app_type
+    /// (`antigravity`), while the provider row stays in `agent:antigravity_app`.
+    /// The provider name must still resolve.
+    #[test]
+    fn grouped_agent_provider_names_fall_back_to_the_agent_scope() {
+        let db = test_db();
+        insert_agent_provider(
+            &db,
+            "antigravity_app",
+            "provider-agy-agent",
+            "Antigravity Agent Channel",
+        );
+        let mut detail = make_detail_for_cli(
+            GatewayCliKey::Gemini,
+            "trace-agent-grouped-name",
+            "provider-agy-agent",
+            200,
+            4,
+            2,
+        );
+        detail.summary.app_type_override = Some("antigravity".to_string());
+        record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record grouped agent request");
+
+        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
+            .expect("grouped provider stats");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(
+            providers[0].provider_name.as_deref(),
+            Some("Antigravity Agent Channel")
+        );
+    }
+
+    /// The agent fallback must never override a native provider with the same
+    /// id under the exact app_type.
+    #[test]
+    fn exact_native_provider_names_win_over_the_agent_fallback() {
+        let db = test_db();
+        insert_provider_for_cli(
+            &db,
+            GatewayCliKey::Antigravity,
+            "shared-provider",
+            "Native Antigravity Channel",
+        );
+        insert_agent_provider(
+            &db,
+            "antigravity_app",
+            "shared-provider",
+            "Agent Antigravity Channel",
+        );
+        let mut detail = make_detail_for_cli(
+            GatewayCliKey::Antigravity,
+            "trace-native-priority",
+            "shared-provider",
+            200,
+            2,
+            1,
+        );
+        detail.summary.app_type_override = Some("antigravity".to_string());
+        record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record native request");
+
+        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
+            .expect("native provider stats");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(
+            providers[0].provider_name.as_deref(),
+            Some("Native Antigravity Channel")
+        );
+    }
+
+    /// Filtering by provider display name must also find grouped agent rows,
+    /// which are filed under a non-agent app_type.
+    #[test]
+    fn provider_name_filter_finds_grouped_agent_rows() {
+        let db = test_db();
+        insert_agent_provider(
+            &db,
+            "antigravity_app",
+            "provider-agy-filter",
+            "Antigravity Agent Channel",
+        );
+        let mut detail = make_detail_for_cli(
+            GatewayCliKey::Gemini,
+            "trace-filter-grouped-agent",
+            "provider-agy-filter",
+            200,
+            2,
+            1,
+        );
+        detail.summary.app_type_override = Some("antigravity".to_string());
+        record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record grouped agent request");
+
+        let filters = GatewayRequestLogFilters {
+            provider_name: Some("Antigravity Agent".to_string()),
+            ..Default::default()
+        };
+        let logs = request_logs(&db, &filters, 0, 100, true).expect("filtered request logs");
+        assert_eq!(logs.data.len(), 1);
+        assert_eq!(logs.data[0].trace_id, "trace-filter-grouped-agent");
     }
 
     #[test]

@@ -2,9 +2,41 @@ import React from 'react';
 import { Form, Input, Modal, Select, Spin } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { useAppStore } from '@/stores';
-import type { AgentApiFormat, AgentProvider } from '@/services/pluginAgentsApi';
+import type {
+  AgentApiFormat,
+  AgentProvider,
+  AgentProvidersConfig,
+} from '@/services/pluginAgentsApi';
 import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
+import {
+  getBillingConfigFromMeta,
+  mergeBillingConfigIntoMeta,
+  type BillingConfigState,
+  type GatewayProviderBillingMeta,
+} from '@/features/coding/shared/providerBilling/billingConfigUtils';
+import {
+  getCustomHeadersFromMeta,
+  mergeCustomHeadersIntoMeta,
+  type CustomHeadersState,
+  type GatewayProviderHeadersMeta,
+} from '@/features/coding/shared/providerHeaders/customHeadersUtils';
+import {
+  getModelRewritesFromMeta,
+  mergeModelRewritesIntoMeta,
+  type GatewayProviderModelRewritesMeta,
+  type ModelRewritesState,
+} from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
 import { API_FORMAT_VALUES, parseModelIds } from '../utils/agentProviderForm';
+
+/**
+ * Gateway-owned keys the dialog edits. `meta` also carries unrelated keys
+ * (plugin references, provider profile data), so every merge helper only
+ * touches its own subset.
+ */
+type AgentProviderMeta =
+  & GatewayProviderBillingMeta
+  & GatewayProviderHeadersMeta
+  & GatewayProviderModelRewritesMeta;
 
 export interface AgentProviderFormValues {
   name: string;
@@ -14,6 +46,8 @@ export interface AgentProviderFormValues {
   defaultModel?: string;
   modelIds: string;
   notes?: string;
+  /** Merged billing / headers / rewrites; `null` clears the stored metadata. */
+  meta?: Record<string, unknown> | null;
 }
 
 export interface AgentProviderFormModalProps {
@@ -23,6 +57,13 @@ export interface AgentProviderFormModalProps {
   isCopy?: boolean;
   /** `models.management === 'full'`: the card's model section owns the list. */
   modelManagement: boolean;
+  /**
+   * The manifest's provider interaction model. Billing / custom headers /
+   * model rewrites are gateway-only metadata; direct (`single_active`) and
+   * `multi_catalog` CLIs have no gateway in the write path, so those sections
+   * must not appear.
+   */
+  providerMode?: AgentProvidersConfig['mode'];
   onCancel: () => void;
   onSubmit: (values: AgentProviderFormValues) => Promise<void>;
 }
@@ -33,9 +74,12 @@ export interface AgentProviderFormModalProps {
  * It follows the same shape as every other coding provider form (§4.2.6 of the
  * onboarding SOP): the top fields stay here, while `ProviderFormSections` owns
  * the sections below them — the model list in the `modelMapping` slot and the
- * notes editor, which is a real field of `AgentProvider`. Billing / headers /
- * rewrites / service tiers are gateway-owned and an agent provider stores none
- * of them, so they are switched off rather than rendered as false fields.
+ * notes editor, which is a real field of `AgentProvider`. The gateway-owned
+ * billing / headers / rewrites sections write into `provider.meta` and render
+ * only for `providers.mode === 'gateway_only'`; the form reads their subset
+ * back on open and merges only those keys on submit, so unrelated metadata is
+ * never cleared. Service tiers stay off — an agent provider has no per-model
+ * tier override surface.
  *
  * The dialog only edits fields. Sync / fetch / connectivity live on the card
  * and its model section, so the user can run them without this form open.
@@ -45,6 +89,7 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
   provider = null,
   isCopy = false,
   modelManagement,
+  providerMode = 'gateway_only',
   onCancel,
   onSubmit,
 }) => {
@@ -52,9 +97,23 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
   const language = useAppStore((state) => state.language);
   const [form] = Form.useForm<AgentProviderFormValues>();
   const [submitting, setSubmitting] = React.useState(false);
+  const [billingConfig, setBillingConfig] = React.useState<BillingConfigState>(
+    () => getBillingConfigFromMeta(),
+  );
+  const [customHeaders, setCustomHeaders] = React.useState<CustomHeadersState>(
+    () => getCustomHeadersFromMeta(),
+  );
+  const [modelRewrites, setModelRewrites] = React.useState<ModelRewritesState>(
+    () => getModelRewritesFromMeta(),
+  );
 
   const labelCol = { span: language === 'zh-CN' ? 4 : 6 };
   const wrapperCol = { span: 20 };
+  // Gateway-only metadata belongs to the gateway write path. `single_active`
+  // writes the provider's endpoint directly and `multi_catalog` has no apply
+  // action, so both hide those sections instead of collecting values no
+  // consumer reads.
+  const isGatewayMode = providerMode === 'gateway_only';
   // A new key per open session: the notes fold starts collapsed again, and a
   // copied provider's note is not carried over from the source's session.
   const notesResetKey = `${open ? 'open' : 'closed'}:${provider?.id ?? 'new'}:${isCopy ? 'copy' : 'normal'}`;
@@ -86,6 +145,12 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
       modelIds: provider?.models.map((model) => model.id).join('\n') ?? '',
       notes: provider?.notes ?? '',
     });
+    // Gateway sections only read their own keys; unknown keys stay untouched
+    // in `meta` and are spread back by the merge helpers on submit.
+    const meta = provider?.meta as AgentProviderMeta | null | undefined;
+    setBillingConfig(getBillingConfigFromMeta(meta ?? undefined));
+    setCustomHeaders(getCustomHeadersFromMeta(meta));
+    setModelRewrites(getModelRewritesFromMeta(meta));
   }, [form, isCopy, open, provider]);
 
   /**
@@ -100,9 +165,23 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
     } catch {
       return;
     }
+    // Chain the subset merges so each helper only rewrites its own keys.
+    // `null` (rather than `undefined`) tells the backend to clear the metadata
+    // when the user emptied every gateway section.
+    const meta = mergeModelRewritesIntoMeta(
+      mergeCustomHeadersIntoMeta(
+        mergeBillingConfigIntoMeta(provider?.meta ?? undefined, billingConfig),
+        customHeaders,
+      ),
+      modelRewrites,
+    );
+    const submitted: AgentProviderFormValues = {
+      ...values,
+      meta: (meta ?? null) as Record<string, unknown> | null,
+    };
     setSubmitting(true);
     try {
-      await onSubmit(values);
+      await onSubmit(submitted);
     } finally {
       setSubmitting(false);
     }
@@ -182,9 +261,15 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
 
           <ProviderFormSections
             editable
-            showBilling={false}
-            showCustomHeaders={false}
-            showModelRewrites={false}
+            showBilling={isGatewayMode}
+            billing={billingConfig}
+            onBillingChange={setBillingConfig}
+            showCustomHeaders={isGatewayMode}
+            customHeaders={customHeaders}
+            onCustomHeadersChange={setCustomHeaders}
+            showModelRewrites={isGatewayMode}
+            modelRewrites={modelRewrites}
+            onModelRewritesChange={setModelRewrites}
             showModelServiceTiers={false}
             showNotes
             notesRows={2}

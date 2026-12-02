@@ -1,0 +1,991 @@
+//! Generic managed official accounts for plugin CLI agents.
+//!
+//! Two drivers share one DTO and one set of commands:
+//!
+//! - **Declarative file snapshots** (`officialAccounts.storage.kind == "file"`):
+//!   the live credential file's raw bytes are copied verbatim into per-account
+//!   snapshots stored in `cli_config`, and switching writes the snapshot back
+//!   byte-for-byte. Display metadata may come from the plugin's optional
+//!   `inspectAccount({ raw })`, but display parsing never drives the byte
+//!   transfer.
+//! - **Native bridge** (`officialAccounts.tool == "antigravity"`): the host
+//!   reuses the existing Antigravity official-account implementation and
+//!   converts its records to the generic DTO. Tokens only ever leave the
+//!   backend through the clipboard command.
+//!
+//! All commands are registered in `plugins::invoke_handler`, never in
+//! `lib.rs` (Windows 1 MiB main-thread stack).
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{Emitter, Manager};
+
+use crate::coding::antigravity::types::AntigravityOfficialAccount;
+use crate::coding::db_new_id;
+use crate::coding::local_bridge::LOCAL_CONFIG_ID;
+use crate::db::helpers::{
+    db_delete, db_get, db_list, db_patch_where_bool, db_put, db_transaction,
+    db_update_applied_status,
+};
+use crate::db::schema::{
+    Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec, ScopedTable,
+    TableScope,
+};
+use crate::db::SqliteDbState;
+use crate::plugins::agent_commands::find_agent;
+use crate::plugins::agent_rt::sandbox;
+use crate::plugins::agent_rt::{self, AgentManifest};
+use crate::plugins::PluginManagerState;
+
+/// Frontend account row, independent of any one CLI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOfficialAccountDto {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub project_id: Option<String>,
+    pub plan_type: Option<String>,
+    pub is_applied: bool,
+    pub is_virtual: bool,
+    pub can_refresh: bool,
+    pub can_login: bool,
+    pub limit_5h_text: Option<String>,
+    pub limit_5h_reset_at: Option<String>,
+    pub limit_weekly_text: Option<String>,
+    pub limit_weekly_reset_at: Option<String>,
+    pub limit_short_label: Option<String>,
+    pub last_error: Option<String>,
+    pub access_token_preview: Option<String>,
+    pub refresh_token_preview: Option<String>,
+    pub token_expires_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl AgentOfficialAccountDto {
+    fn from_record(id: String, record: &OfficialAccountSnapshotRecord) -> Self {
+        Self {
+            id,
+            name: record.name.clone(),
+            email: record.email.clone(),
+            project_id: None,
+            plan_type: record.plan_type.clone(),
+            is_applied: record.is_applied,
+            is_virtual: false,
+            can_refresh: true,
+            can_login: false,
+            limit_5h_text: None,
+            limit_5h_reset_at: None,
+            limit_weekly_text: None,
+            limit_weekly_reset_at: None,
+            limit_short_label: None,
+            last_error: None,
+            access_token_preview: None,
+            refresh_token_preview: None,
+            token_expires_at: None,
+            updated_at: record.updated_at.clone(),
+        }
+    }
+}
+
+fn from_antigravity_account(account: AntigravityOfficialAccount) -> AgentOfficialAccountDto {
+    AgentOfficialAccountDto {
+        id: account.id,
+        name: account.name,
+        email: account.email,
+        project_id: account.project_id,
+        plan_type: account.plan_type,
+        is_applied: account.is_applied,
+        is_virtual: account.is_virtual,
+        can_refresh: true,
+        can_login: true,
+        limit_5h_text: account.limit_5h_text,
+        limit_5h_reset_at: account.limit_5h_reset_at.map(|value| value.to_string()),
+        limit_weekly_text: account.limit_weekly_text,
+        limit_weekly_reset_at: account.limit_weekly_reset_at.map(|value| value.to_string()),
+        limit_short_label: account.limit_short_label,
+        last_error: account.last_error,
+        access_token_preview: account.access_token_preview,
+        refresh_token_preview: account.refresh_token_preview,
+        token_expires_at: account.token_expires_at.map(|value| value.to_string()),
+        updated_at: Some(account.updated_at),
+    }
+}
+
+/// Persisted snapshot row. Keys stay snake_case to match the native records in
+/// the same table; the frontend only sees the DTO.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct OfficialAccountSnapshotRecord {
+    name: String,
+    email: Option<String>,
+    plan_type: Option<String>,
+    /// Dedupe key supplied by `inspectAccount` (never derived from bytes).
+    subject: Option<String>,
+    /// Raw credential file bytes, base64 encoded so the round trip is exact.
+    content_base64: String,
+    is_applied: bool,
+    sort_index: Option<i64>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+impl OfficialAccountSnapshotRecord {
+    fn from_value(value: Value) -> Result<(String, Self), String> {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let record = serde_json::from_value(value)
+            .map_err(|error| format!("Invalid official-account snapshot: {error}"))?;
+        Ok((id, record))
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "name": self.name,
+            "email": self.email,
+            "plan_type": self.plan_type,
+            "subject": self.subject,
+            "content_base64": self.content_base64,
+            "is_applied": self.is_applied,
+            "sort_index": self.sort_index,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AgentOfficialAccountInspect {
+    name: Option<String>,
+    email: Option<String>,
+    plan_type: Option<String>,
+    subject: Option<String>,
+}
+
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+impl AgentOfficialAccountInspect {
+    fn normalized(mut self) -> Self {
+        self.name = trim_optional(self.name);
+        self.email = trim_optional(self.email);
+        self.plan_type = trim_optional(self.plan_type);
+        self.subject = trim_optional(self.subject);
+        self
+    }
+}
+
+enum OfficialAccountDriver {
+    File(PathBuf),
+    Antigravity,
+}
+
+/// Resolve the managed-account driver. The declared `mode` is authoritative:
+/// `none` rejects every managed operation, and `detect` is read-only, so a
+/// package cannot drift into writes by declaring storage without `managed`.
+fn resolve_driver(
+    agent: &AgentManifest,
+    allow_write: bool,
+) -> Result<OfficialAccountDriver, String> {
+    let capability = &agent.capabilities.official_accounts;
+    match capability.mode.as_str() {
+        "managed" => {}
+        "detect" if allow_write => {
+            return Err(format!(
+                "Agent CLI '{}' only detects official accounts; managed write operations are disabled",
+                agent.id
+            ))
+        }
+        "detect" => {}
+        _ => {
+            return Err(format!(
+                "Agent CLI '{}' does not declare managed official accounts",
+                agent.id
+            ))
+        }
+    }
+    if let Some(storage) = capability.storage.as_ref() {
+        return match storage.kind.as_str() {
+            "file" => Ok(OfficialAccountDriver::File(credential_file_path(
+                agent, storage,
+            )?)),
+            "keyring" => Err(format!(
+                "Agent CLI '{}' declares keyring official-account storage, which is not supported yet",
+                agent.id
+            )),
+            other => Err(format!(
+                "Agent CLI '{}' declares unsupported official-account storage kind '{}'",
+                agent.id, other
+            )),
+        };
+    }
+    if capability.tool.as_deref() == Some("antigravity") {
+        return Ok(OfficialAccountDriver::Antigravity);
+    }
+    Err(format!(
+        "Agent CLI '{}' does not declare managed official accounts",
+        agent.id
+    ))
+}
+
+fn credential_file_path(
+    agent: &AgentManifest,
+    storage: &agent_rt::AgentOfficialAccountStorage,
+) -> Result<PathBuf, String> {
+    let raw = storage
+        .file
+        .as_deref()
+        .ok_or_else(|| "officialAccounts.storage.file is required for file storage".to_string())?;
+    let path = agent_rt::expand_read_only_path(raw, &agent.home)?;
+    agent_rt::validate_writable_path(&path, &agent.home)?;
+    Ok(path)
+}
+
+fn snapshot_table(scope: &str) -> ScopedTable {
+    ScopedTable::new(
+        DbTable::CliConfig(Cli::Claude, CliConfigKind::Settings).name(),
+        TableScope::dynamic_cli_kind(format!("official_account:{scope}"), "snapshot"),
+    )
+}
+
+fn snapshot_order() -> Result<OrderSpec, String> {
+    Ok(OrderSpec::new(vec![
+        OrderField::json_integer("sort_index", OrderDirection::Asc)?,
+        OrderField::json_text("created_at", OrderDirection::Asc)?,
+    ]))
+}
+
+fn list_snapshot_records(
+    db: &SqliteDbState,
+    agent: &AgentManifest,
+) -> Result<Vec<(String, OfficialAccountSnapshotRecord)>, String> {
+    let table = snapshot_table(agent.official_account_scope());
+    let order = snapshot_order()?;
+    let values = db.with_conn(|conn| db_list(conn, table, Some(&order)))?;
+    values
+        .into_iter()
+        .map(OfficialAccountSnapshotRecord::from_value)
+        .collect()
+}
+
+fn get_snapshot_record(
+    db: &SqliteDbState,
+    agent: &AgentManifest,
+    account_id: &str,
+) -> Result<Option<OfficialAccountSnapshotRecord>, String> {
+    let value = db.with_conn(|conn| {
+        db_get(
+            conn,
+            snapshot_table(agent.official_account_scope()),
+            account_id,
+        )
+    })?;
+    value
+        .map(|value| OfficialAccountSnapshotRecord::from_value(value).map(|(_, record)| record))
+        .transpose()
+}
+
+fn decode_snapshot(record: &OfficialAccountSnapshotRecord) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(record.content_base64.as_bytes())
+        .map_err(|error| format!("Stored official-account snapshot is not valid base64: {error}"))
+}
+
+fn encode_snapshot(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn inspect_credential(agent: &AgentManifest, bytes: &[u8]) -> Option<AgentOfficialAccountInspect> {
+    let raw = std::str::from_utf8(bytes).ok()?;
+    match sandbox::call_inspect_account(&agent.entry, &json!({ "raw": raw })) {
+        Ok(Some(value)) => serde_json::from_value::<AgentOfficialAccountInspect>(value)
+            .ok()
+            .map(AgentOfficialAccountInspect::normalized),
+        Ok(None) => None,
+        Err(_) => {
+            // Display metadata is enrichment only; never block a byte-exact
+            // save because the plugin's inspector is broken. Do not log the
+            // JS exception text: it can echo credential material.
+            log::warn!(
+                "agent CLI '{}' inspectAccount failed; ignoring display metadata",
+                agent.id
+            );
+            None
+        }
+    }
+}
+
+fn virtual_local_account(
+    inspect: Option<&AgentOfficialAccountInspect>,
+    is_applied: bool,
+    updated_at: Option<String>,
+) -> AgentOfficialAccountDto {
+    AgentOfficialAccountDto {
+        id: LOCAL_CONFIG_ID.to_string(),
+        name: inspect
+            .and_then(|inspect| inspect.name.clone().or_else(|| inspect.email.clone()))
+            .unwrap_or_default(),
+        email: inspect.and_then(|inspect| inspect.email.clone()),
+        project_id: None,
+        plan_type: inspect.and_then(|inspect| inspect.plan_type.clone()),
+        is_applied,
+        is_virtual: true,
+        can_refresh: true,
+        // File snapshots have no OAuth flow; the row is adopted through the
+        // save-local action instead.
+        can_login: false,
+        limit_5h_text: None,
+        limit_5h_reset_at: None,
+        limit_weekly_text: None,
+        limit_weekly_reset_at: None,
+        limit_short_label: None,
+        last_error: None,
+        access_token_preview: None,
+        refresh_token_preview: None,
+        token_expires_at: None,
+        updated_at,
+    }
+}
+
+fn list_file_accounts(
+    agent: &AgentManifest,
+    db: &SqliteDbState,
+) -> Result<Vec<AgentOfficialAccountDto>, String> {
+    let OfficialAccountDriver::File(credential_path) = resolve_driver(agent, false)? else {
+        return Err("Agent CLI does not use file official-account storage".to_string());
+    };
+    let records = list_snapshot_records(db, agent)?;
+    let mut accounts: Vec<AgentOfficialAccountDto> = records
+        .iter()
+        .map(|(id, record)| AgentOfficialAccountDto::from_record(id.clone(), record))
+        .collect();
+
+    match fs::read(&credential_path) {
+        Ok(bytes) => {
+            let live_is_saved = records.iter().any(|(_, record)| {
+                decode_snapshot(record)
+                    .map(|snapshot| snapshot == bytes)
+                    .unwrap_or(false)
+            });
+            if !live_is_saved {
+                let inspect = inspect_credential(agent, &bytes);
+                let is_applied = !records.iter().any(|(_, record)| record.is_applied);
+                accounts.push(virtual_local_account(inspect.as_ref(), is_applied, None));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to read the official-account credential file '{}': {error}",
+                credential_path.display()
+            ))
+        }
+    }
+    Ok(accounts)
+}
+
+fn find_matching_snapshot(
+    records: &[(String, OfficialAccountSnapshotRecord)],
+    inspect: Option<&AgentOfficialAccountInspect>,
+    live_bytes: &[u8],
+) -> Option<String> {
+    if let Some(subject) = inspect.and_then(|inspect| inspect.subject.as_deref()) {
+        if let Some((id, _)) = records
+            .iter()
+            .find(|(_, record)| record.subject.as_deref() == Some(subject))
+        {
+            return Some(id.clone());
+        }
+    }
+    if let Some(email) = inspect.and_then(|inspect| inspect.email.as_deref()) {
+        if let Some((id, _)) = records.iter().find(|(_, record)| {
+            record
+                .email
+                .as_deref()
+                .is_some_and(|saved| saved.eq_ignore_ascii_case(email))
+        }) {
+            return Some(id.clone());
+        }
+    }
+    records
+        .iter()
+        .find(|(_, record)| {
+            decode_snapshot(record)
+                .map(|snapshot| snapshot == live_bytes)
+                .unwrap_or(false)
+        })
+        .map(|(id, _)| id.clone())
+}
+
+fn save_file_local_account(
+    agent: &AgentManifest,
+    db: &SqliteDbState,
+) -> Result<AgentOfficialAccountDto, String> {
+    let OfficialAccountDriver::File(credential_path) = resolve_driver(agent, true)? else {
+        return Err("Agent CLI does not use file official-account storage".to_string());
+    };
+    let live_bytes = fs::read(&credential_path).map_err(|error| {
+        format!(
+            "No local official-account credential found at '{}': {error}",
+            credential_path.display()
+        )
+    })?;
+    let inspect = inspect_credential(agent, &live_bytes);
+    let records = list_snapshot_records(db, agent)?;
+    let existing_id = find_matching_snapshot(&records, inspect.as_ref(), &live_bytes);
+    let existing = existing_id.as_ref().and_then(|id| {
+        records
+            .iter()
+            .find(|(record_id, _)| record_id == id)
+            .map(|(_, record)| record)
+    });
+    let now = Local::now().to_rfc3339();
+    let account_id = existing_id.unwrap_or_else(db_new_id);
+    let created_at = existing
+        .and_then(|record| record.created_at.clone())
+        .or_else(|| Some(now.clone()));
+    let sort_index = existing.and_then(|record| record.sort_index);
+
+    let record = OfficialAccountSnapshotRecord {
+        name: inspect
+            .as_ref()
+            .and_then(|inspect| inspect.name.clone().or_else(|| inspect.email.clone()))
+            .unwrap_or_else(|| "Local account".to_string()),
+        email: inspect.as_ref().and_then(|inspect| inspect.email.clone()),
+        plan_type: inspect
+            .as_ref()
+            .and_then(|inspect| inspect.plan_type.clone()),
+        subject: inspect.as_ref().and_then(|inspect| inspect.subject.clone()),
+        content_base64: encode_snapshot(&live_bytes),
+        is_applied: true,
+        sort_index,
+        created_at,
+        updated_at: Some(now.clone()),
+    };
+
+    let table = snapshot_table(agent.official_account_scope());
+    let applied_path = JsonFieldPath::new("is_applied")?;
+    db.with_conn_mut(|conn| {
+        db_transaction(conn, |tx| {
+            db_patch_where_bool(
+                tx,
+                table.clone(),
+                &applied_path,
+                true,
+                &[("is_applied", json!(false)), ("updated_at", json!(now))],
+            )?;
+            db_put(tx, table.clone(), &account_id, &record.to_value())
+        })
+    })?;
+
+    Ok(AgentOfficialAccountDto::from_record(account_id, &record))
+}
+
+fn apply_file_account(
+    agent: &AgentManifest,
+    db: &SqliteDbState,
+    account_id: &str,
+) -> Result<(), String> {
+    let OfficialAccountDriver::File(credential_path) = resolve_driver(agent, true)? else {
+        return Err("Agent CLI does not use file official-account storage".to_string());
+    };
+    if account_id == LOCAL_CONFIG_ID {
+        return Err(
+            "The live local account is already applied; save it before switching accounts"
+                .to_string(),
+        );
+    }
+    let record = get_snapshot_record(db, agent, account_id)?
+        .ok_or_else(|| format!("Official account not found: {account_id}"))?;
+    let bytes = decode_snapshot(&record)?;
+    write_credential_bytes(&credential_path, &bytes)?;
+
+    let now = Local::now().to_rfc3339();
+    db.with_conn_mut(|conn| {
+        db_update_applied_status(
+            conn,
+            snapshot_table(agent.official_account_scope()),
+            Some(account_id),
+            &now,
+        )
+    })
+}
+
+fn write_credential_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| {
+        format!(
+            "Credential path '{}' has no parent directory",
+            path.display()
+        )
+    })?;
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "Failed to create credential directory '{}': {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        format!(
+            "Failed to create a temporary credential file in '{}': {error}",
+            parent.display()
+        )
+    })?;
+    temporary
+        .write_all(bytes)
+        .map_err(|error| format!("Failed to write the credential snapshot: {error}"))?;
+    temporary
+        .persist(path)
+        .map_err(|error| format!("Failed to replace '{}': {}", path.display(), error.error))?;
+    set_credential_permissions(path)
+}
+
+#[cfg(unix)]
+fn set_credential_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("Failed to restrict credential permissions: {error}"))
+}
+
+#[cfg(not(unix))]
+fn set_credential_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn delete_file_account(
+    agent: &AgentManifest,
+    db: &SqliteDbState,
+    account_id: &str,
+) -> Result<(), String> {
+    let OfficialAccountDriver::File(_) = resolve_driver(agent, true)? else {
+        return Err("Agent CLI does not use file official-account storage".to_string());
+    };
+    if account_id == LOCAL_CONFIG_ID {
+        return Err("The live local official account cannot be deleted".to_string());
+    }
+    let record = get_snapshot_record(db, agent, account_id)?
+        .ok_or_else(|| format!("Official account not found: {account_id}"))?;
+    if record.is_applied {
+        return Err("The applied official account cannot be deleted".to_string());
+    }
+    db.with_conn(|conn| {
+        db_delete(
+            conn,
+            snapshot_table(agent.official_account_scope()),
+            account_id,
+        )
+    })?;
+    Ok(())
+}
+
+fn refresh_file_account(
+    agent: &AgentManifest,
+    db: &SqliteDbState,
+    account_id: &str,
+) -> Result<AgentOfficialAccountDto, String> {
+    let OfficialAccountDriver::File(credential_path) = resolve_driver(agent, true)? else {
+        return Err("Agent CLI does not use file official-account storage".to_string());
+    };
+    if account_id == LOCAL_CONFIG_ID {
+        let bytes = fs::read(&credential_path).map_err(|error| {
+            format!(
+                "No local official-account credential found at '{}': {error}",
+                credential_path.display()
+            )
+        })?;
+        let inspect = inspect_credential(agent, &bytes);
+        let is_applied = !list_snapshot_records(db, agent)?
+            .iter()
+            .any(|(_, record)| record.is_applied);
+        return Ok(virtual_local_account(inspect.as_ref(), is_applied, None));
+    }
+
+    let mut record = get_snapshot_record(db, agent, account_id)?
+        .ok_or_else(|| format!("Official account not found: {account_id}"))?;
+    let bytes = decode_snapshot(&record)?;
+    if let Some(inspect) = inspect_credential(agent, &bytes) {
+        if let Some(name) = inspect.name.or_else(|| inspect.email.clone()) {
+            record.name = name;
+        }
+        record.email = inspect.email.or(record.email);
+        record.plan_type = inspect.plan_type.or(record.plan_type);
+        record.subject = inspect.subject.or(record.subject);
+    }
+    let now = Local::now().to_rfc3339();
+    record.updated_at = Some(now);
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            snapshot_table(agent.official_account_scope()),
+            account_id,
+            &record.to_value(),
+        )
+    })?;
+    Ok(AgentOfficialAccountDto::from_record(
+        account_id.to_string(),
+        &record,
+    ))
+}
+
+fn native_state(app: &tauri::AppHandle) -> Result<tauri::State<'_, SqliteDbState>, String> {
+    app.try_state::<SqliteDbState>()
+        .ok_or_else(|| "SQLite state is unavailable".to_string())
+}
+
+async fn resolve_antigravity_provider_id(db: &SqliteDbState) -> Result<String, String> {
+    crate::coding::antigravity::commands::init_antigravity_provider_from_settings(db).await?;
+    crate::coding::antigravity::commands::list_antigravity_providers_from_sqlite(db)?
+        .into_iter()
+        .find(|provider| provider.category == "official")
+        .map(|provider| provider.id)
+        .ok_or_else(|| "Antigravity official provider not found".to_string())
+}
+
+fn emit_config_changed(app: &tauri::AppHandle) {
+    let _ = app.emit("config-changed", "window");
+}
+
+// ---- Commands ---------------------------------------------------------------
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_list(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<Vec<AgentOfficialAccountDto>, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, false)? {
+        OfficialAccountDriver::File(_) => list_file_accounts(&agent, manager.db()),
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            let accounts =
+                crate::coding::antigravity::official_accounts::list_antigravity_official_accounts(
+                    state,
+                    provider_id,
+                )
+                .await?;
+            Ok(accounts.into_iter().map(from_antigravity_account).collect())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_save_local(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<AgentOfficialAccountDto, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    let account = match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => save_file_local_account(&agent, manager.db())?,
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            from_antigravity_account(
+                crate::coding::antigravity::official_accounts::
+                    save_antigravity_official_local_account(state, provider_id)
+                    .await?,
+            )
+        }
+    };
+    emit_config_changed(&app);
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_apply(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    account_id: String,
+) -> Result<(), String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => {
+            apply_file_account(&agent, manager.db(), &account_id)?;
+        }
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            crate::coding::antigravity::official_accounts::apply_antigravity_official_account(
+                app.clone(),
+                state,
+                provider_id,
+                account_id,
+            )
+            .await?;
+        }
+    }
+    emit_config_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_delete(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    account_id: String,
+) -> Result<(), String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => {
+            delete_file_account(&agent, manager.db(), &account_id)?;
+        }
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            crate::coding::antigravity::official_accounts::delete_antigravity_official_account(
+                state,
+                provider_id,
+                account_id,
+            )
+            .await?;
+        }
+    }
+    emit_config_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_refresh(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    account_id: String,
+) -> Result<AgentOfficialAccountDto, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => refresh_file_account(&agent, manager.db(), &account_id),
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            Ok(from_antigravity_account(
+                crate::coding::antigravity::official_accounts::
+                    refresh_antigravity_official_account_limits(
+                        state,
+                        provider_id,
+                        account_id,
+                    )
+                    .await?,
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_login(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<AgentOfficialAccountDto, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => Err(format!(
+            "Agent CLI '{}' signs in through its own client; sign in there and save the local account",
+            agent.id
+        )),
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            let account = crate::coding::antigravity::official_accounts::
+                start_antigravity_official_account_oauth(state, provider_id)
+                .await?;
+            emit_config_changed(&app);
+            Ok(from_antigravity_account(account))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_copy_token(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    account_id: String,
+    token_kind: String,
+) -> Result<(), String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, false)? {
+        OfficialAccountDriver::File(_) => Err(format!(
+            "Token copy is not supported for agent CLI '{}'",
+            agent.id
+        )),
+        OfficialAccountDriver::Antigravity => {
+            let provider_id = resolve_antigravity_provider_id(manager.db()).await?;
+            let state = native_state(&app)?;
+            crate::coding::antigravity::official_accounts::copy_antigravity_official_account_token(
+                state,
+                crate::coding::antigravity::types::AntigravityOfficialAccountTokenCopyInput {
+                    provider_id,
+                    account_id,
+                    token_kind,
+                },
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::agent_rt::AgentSource;
+
+    const INSPECT_JS: &str = r#"
+        export function inspectAccount({ raw }) {
+          if (String(raw).includes("one")) {
+            return {
+              name: "Alice",
+              email: "alice@example.com",
+              planType: "PRO",
+              subject: "alice",
+            };
+          }
+          return {
+            name: "Bob",
+            email: "bob@example.com",
+            planType: "ULTRA",
+            subject: "bob",
+          };
+        }
+    "#;
+
+    fn fixture_agent(home: &Path, entry_source: &str) -> AgentManifest {
+        let package = home.join("package");
+        fs::create_dir_all(&package).unwrap();
+        let entry = package.join("agent.js");
+        fs::write(&entry, entry_source).unwrap();
+        let value = json!({
+            "id": "demo",
+            "name": "Demo",
+            "config": "~/.demo/config.json",
+            "capabilities": {
+                "officialAccounts": {
+                    "mode": "managed",
+                    "storage": { "kind": "file", "file": "~/.demo/creds.json" }
+                }
+            }
+        });
+        agent_rt::manifest_from_agent_value(
+            &package,
+            &entry,
+            &value,
+            home,
+            AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .expect("agent manifest")
+    }
+
+    fn write_credential(home: &Path, content: &[u8]) {
+        let path = home.join(".demo/creds.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn file_snapshot_lifecycle_is_byte_exact() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let agent = fixture_agent(home, INSPECT_JS);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let credential_path = home.join(".demo/creds.json");
+
+        let first_bytes = br#"{"token":"one"}"#;
+        write_credential(home, first_bytes);
+
+        // The unsaved live login appears as a virtual row.
+        let listed = list_file_accounts(&agent, &db).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_virtual);
+        // File storage adopts the live login through save-local, not OAuth.
+        assert!(!listed[0].can_login);
+        assert!(listed[0].can_refresh);
+        assert!(listed[0].is_applied);
+        assert_eq!(listed[0].name, "Alice");
+        assert_eq!(listed[0].email.as_deref(), Some("alice@example.com"));
+
+        // Saving adopts it and marks it applied.
+        let saved = save_file_local_account(&agent, &db).unwrap();
+        assert!(!saved.is_virtual);
+        assert!(saved.is_applied);
+        assert_eq!(saved.plan_type.as_deref(), Some("PRO"));
+        assert_eq!(fs::read(&credential_path).unwrap(), first_bytes);
+
+        let listed = list_file_accounts(&agent, &db).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].is_virtual);
+        assert!(listed[0].is_applied);
+
+        // Re-saving the same identity dedupes instead of adding a row.
+        let saved_again = save_file_local_account(&agent, &db).unwrap();
+        assert_eq!(saved_again.id, saved.id);
+        assert_eq!(list_snapshot_records(&db, &agent).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn switching_writes_the_snapshot_back_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let agent = fixture_agent(home, INSPECT_JS);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let credential_path = home.join(".demo/creds.json");
+
+        write_credential(home, br#"{"token":"one"}"#);
+        let first = save_file_local_account(&agent, &db).unwrap();
+
+        write_credential(home, br#"{"token":"two"}"#);
+        let second = save_file_local_account(&agent, &db).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(second.is_applied);
+        assert_eq!(fs::read(&credential_path).unwrap(), br#"{"token":"two"}"#);
+
+        apply_file_account(&agent, &db, &first.id).unwrap();
+        assert_eq!(fs::read(&credential_path).unwrap(), br#"{"token":"one"}"#);
+
+        let rows = list_file_accounts(&agent, &db).unwrap();
+        let first_row = rows.iter().find(|row| row.id == first.id).unwrap();
+        let second_row = rows.iter().find(|row| row.id == second.id).unwrap();
+        assert!(first_row.is_applied);
+        assert!(!second_row.is_applied);
+
+        // The applied account is protected; the inactive one deletes.
+        assert!(delete_file_account(&agent, &db, &first.id).is_err());
+        delete_file_account(&agent, &db, &second.id).unwrap();
+        assert!(get_snapshot_record(&db, &agent, &second.id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn applying_a_snapshot_sets_restrictive_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let agent = fixture_agent(home, INSPECT_JS);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let credential_path = home.join(".demo/creds.json");
+
+        write_credential(home, br#"{"token":"one"}"#);
+        save_file_local_account(&agent, &db).unwrap();
+        let mode = fs::metadata(&credential_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}

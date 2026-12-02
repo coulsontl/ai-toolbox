@@ -11,11 +11,11 @@ import {
 } from '@/features/coding/shared/officialAccounts';
 import type { ProviderViewMode } from '@/features/coding/shared/providerList';
 import { ProviderCompactCard } from '@/features/coding/shared/providerCardView';
-import { buildAntigravityAccountRows } from '@/features/coding/antigravity/utils/officialAccountRows';
-import type { AntigravityOfficialAccount } from '@/types/antigravity';
+import { buildAgentOfficialAccountRows } from '../utils/agentOfficialAccountRows';
+import type { AgentOfficialAccount } from '@/services/pluginAgentsApi';
 
 export interface AgentOfficialAccountCardProps {
-  accounts: AntigravityOfficialAccount[];
+  accounts: AgentOfficialAccount[];
   loading: boolean;
   /** Already-localized load failure; rendered as an alert, never as "not signed in". */
   error: string;
@@ -27,20 +27,22 @@ export interface AgentOfficialAccountCardProps {
   sortableId: string;
   dragDisabled: boolean;
   viewMode: ProviderViewMode;
+  /** Only drivers that support OAuth show the sign-in entry. */
+  loginAvailable: boolean;
   onLogin: () => void;
   onSaveCurrent: () => void;
-  onApply: (account: AntigravityOfficialAccount) => void;
-  onDelete: (account: AntigravityOfficialAccount) => void;
-  onRefresh: (account: AntigravityOfficialAccount) => void;
-  onViewDetails: (account: AntigravityOfficialAccount) => void;
+  onApply: (account: AgentOfficialAccount) => void;
+  onDelete: (account: AgentOfficialAccount) => void;
+  onRefresh: (account: AgentOfficialAccount) => void;
+  onViewDetails: (account: AgentOfficialAccount) => void;
   onRetry: () => void;
 }
 
 /**
  * 插件版 agent 列表里的官方账号卡片。
  *
- * 它复用原生 Antigravity 的账号存储（`managed` 模式），因此行映射走
- * `buildAntigravityAccountRows`，区块本身是共享的 `OfficialAccountsSection`。
+ * 账号行来自通用 `AgentOfficialAccount`，行映射走
+ * `buildAgentOfficialAccountRows`，区块本身是共享的 `OfficialAccountsSection`。
  * 与 ZCode 的官方账号卡片一样，它是 provider 列表的成员而不是一个 provider：
  * 列表布局用 `CardShell` 外壳，卡片布局用 `ProviderCompactCard`，两种视图共享
  * 同一份账号块（卡片视图把它放进详情侧栏）。
@@ -55,6 +57,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
   sortableId,
   dragDisabled,
   viewMode,
+  loginAvailable,
   onLogin,
   onSaveCurrent,
   onApply,
@@ -69,7 +72,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
   const [accountsCollapsed, setAccountsCollapsed] = React.useState(false);
 
   const accountRows = React.useMemo(
-    () => buildAntigravityAccountRows(accounts, t),
+    () => buildAgentOfficialAccountRows(accounts, t),
     [accounts, t],
   );
 
@@ -94,7 +97,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
   // 加载中且尚无数据、或加载失败且尚无数据时，不要显示“未登录”：那不是事实。
   const showCurrentLogin = accounts.length > 0 || (!loading && !error);
 
-  const loginAction = (
+  const loginAction = loginAvailable ? (
     <Button
       type="text"
       size="small"
@@ -106,7 +109,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
     >
       {t('antigravity.officialAccounts.loginOauth')}
     </Button>
-  );
+  ) : undefined;
 
   const errorAlert = error ? (
     <Alert

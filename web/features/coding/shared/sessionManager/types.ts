@@ -26,18 +26,34 @@ export const SESSION_TOOLS = [
 
 export type SessionTool = (typeof SESSION_TOOLS)[number];
 
-export function isSessionTool(value: unknown): value is SessionTool {
-  return typeof value === 'string' && (SESSION_TOOLS as readonly string[]).includes(value);
+/** Dynamic tool id for a plugin agent whose manifest declares `sessions`. */
+export type AgentSessionTool = `agent:${string}`;
+
+/** Static built-in tool or a dynamic plugin-agent tool. */
+export type SessionToolRef = SessionTool | AgentSessionTool;
+
+export function isStaticSessionTool(tool: SessionToolRef): tool is SessionTool {
+  return (SESSION_TOOLS as readonly string[]).includes(tool);
+}
+
+export function isSessionTool(value: unknown): value is SessionToolRef {
+  return typeof value === 'string'
+    && (isStaticSessionTool(value as SessionToolRef)
+      || (value.startsWith('agent:') && value.length > 'agent:'.length));
 }
 
 /**
  * Tools that only allow browsing sessions.
  *
+ * Plugin-agent sessions are read-only by default (the primitive set exposes no
+ * write path); hosts may pass an explicit `readOnly` override to the panel.
  * The backend rejects every write for these tools, so the UI must hide
  * select/bulk, import, export, delete and rename instead of offering actions
  * that would fail.
  */
-export const isReadOnlySessionTool = (tool: SessionTool) => tool === 'antigravity_app';
+export const isReadOnlySessionTool = (tool: SessionToolRef) => (
+  tool === 'antigravity_app' || tool.startsWith('agent:')
+);
 
 export type SessionSourceMode = 'all' | 'local' | 'wsl';
 export type SessionTimeRange = 'all' | 'today' | '7d' | '30d' | 'older_30d';
@@ -46,7 +62,7 @@ export type SessionListCacheState = 'none' | 'quick' | 'stale' | 'fresh';
 export type SessionExportFormat = 'ai_toolbox' | 'grok_markdown' | 'grok_native';
 
 export interface SessionMeta {
-  providerId: SessionTool;
+  providerId: SessionToolRef;
   sessionId: string;
   title?: string;
   summary?: string;

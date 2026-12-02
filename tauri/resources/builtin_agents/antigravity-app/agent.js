@@ -3,10 +3,15 @@
 // Antigravity 2.30+ reads `~/.gemini/config/config.json`; 2.15-2.29 read
 // `~/.antigravity/settings.json`. Neither version reads the other file, so the
 // host patches both; a file that does not exist is created and removed again on
-// restore. This module is pure: it never reads or writes files.
+// restore. This module is pure: it never reads or writes files outside the
+// read-only `host.*` primitives used by the session exports.
 //
 // Official accounts reuse the native Antigravity account storage (OS credential
 // store `gemini:antigravity`); `managed` mode is implemented by the host.
+//
+// Provider rows, takeover state, global prompt presets and official accounts are
+// shared with the Antigravity CLI plugin (`antigravity_cli`) through the scopes
+// below, so both pages edit one set of data.
 
 export const agent = {
   id: "antigravity_app",
@@ -16,25 +21,33 @@ export const agent = {
   },
   icon: "antigravity",
   description: {
-    zh: "⚠️ 当前版本正在开发中，请勿安装。\n\n通过 AI Toolbox 网关使用 Google Antigravity 桌面版。",
-    en: "⚠️ This version is still under development. Do not install it.\n\nGoogle Antigravity desktop app through the AI Toolbox gateway.",
+    zh: "通过 AI Toolbox 网关使用 Google Antigravity 桌面版，与 Antigravity CLI 互通供应商、官方账号与全局提示词。",
+    en: "Google Antigravity desktop app through the AI Toolbox gateway, sharing providers, official accounts and global prompts with Antigravity CLI.",
   },
   version: "1.0.0",
+  storage: {
+    kind: "file",
+    providerScope: "agent:antigravity",
+    takeoverScope: "antigravity",
+    promptScope: "agent:antigravity",
+    officialAccountScope: "antigravity",
+  },
+  providers: {
+    // Every provider reaches the upstream through the local gateway.
+    mode: "gateway_only",
+  },
   capabilities: {
     docsUrl: "https://antigravity.google/docs/overview/",
-    // The App has its own read-only session parser: it reads the App's
-    // `~/.gemini/antigravity/conversation_summaries.db` (the FTS shadow table
-    // `conversations_fts_content`) rather than the CLI store the shared
-    // `antigravity` tool parses (`~/.gemini/antigravity-cli`). Sessions are
-    // browse-only: no import, export, delete or rename.
-    sessionTool: "antigravity_app",
+    // The App keeps its conversation index in its own SQLite database. The
+    // plugin parses it through the read-only `sessions` roots below, so no
+    // shared session tool (and no plugin-specific IPC) is involved.
     previewConfig: true,
     // The common-config editor only touches the primary JSON file and hides
     // every field the gateway takeover owns.
     commonConfig: true,
-    // Global prompt presets write `library.instructions` below. The native
-    // Antigravity CLI reads the same shared rules file, so a preset applies to
-    // both the desktop app and the CLI.
+    // Global prompt presets write the shared Gemini rules files below. The
+    // native Antigravity CLI reads the same files, so a preset applies to both
+    // the desktop app and the CLI.
     prompt: true,
     officialAccounts: {
       // The host reuses the native Antigravity account storage; no credential
@@ -123,9 +136,30 @@ export const agent = {
     // Shared global rules file: the native Antigravity CLI also reads this
     // path, so prompt presets and hand-written rules stay in one place.
     instructions: "~/.gemini/config/GEMINI.md",
-    mcp: null,
-    mcpFormat: null,
-    skills: null,
+    instructionTargets: [
+      "~/.gemini/config/GEMINI.md",
+      "~/.gemini/config/AGENTS.md",
+      "~/.gemini/GEMINI.md",
+      "~/.gemini/AGENTS.md",
+    ],
+    extraRuleGlobs: ["~/.gemini/config/rules/*.md"],
+    skills: "~/.gemini/antigravity/skills",
+    mcp: "~/.gemini/antigravity/mcp_config.json",
+    mcpFormat: "json",
+    mcpField: "mcpServers",
+    detectDir: "~/.gemini/antigravity",
+  },
+  // Read-only App conversation index. The plugin parses it through
+  // `host.sqliteQuery`; the host validates the root and only accepts SELECT.
+  sessions: {
+    readOnly: true,
+    roots: [
+      {
+        id: "summaries",
+        kind: "sqlite",
+        path: "~/.gemini/antigravity/conversation_summaries.db",
+      },
+    ],
   },
 };
 
@@ -147,7 +181,7 @@ function gatewayPatch(gateway, model) {
   };
 }
 
-export function connect({ gateway, model }) {
+export function projectGateway({ gateway, model }) {
   return {
     files: {
       main: gatewayPatch(gateway, model),
@@ -155,6 +189,10 @@ export function connect({ gateway, model }) {
     },
   };
 }
+
+// Older hosts call `connect()`; keep the alias so both entry points behave the
+// same.
+export const connect = projectGateway;
 
 export function formatModels({ models, query }) {
   if (!query || query.format !== "antigravity") {
@@ -169,6 +207,395 @@ export function formatModels({ models, query }) {
     supportsThinking: model.supportsThinking ?? false,
   }));
   return { list };
+}
+
+// ---- Read-only App sessions -------------------------------------------------
+//
+// The App's `conversation_summaries.db` declares an FTS5 virtual table, but its
+// shadow table `conversations_fts_content` is an ordinary table, which is what
+// we read here. `c1 = -1` rows carry titles; other rows carry message bodies.
+// `c8` / `c9` hold JSON offset arrays (`[[step, utf8ByteOffset], ...]`) as BLOBs,
+// and the host decodes BLOBs as UTF-8; CAST keeps that explicit.
+
+const APP_SOURCE_PREFIX = "antigravity_app:";
+const CLI_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CLI";
+const SUMMARY_MAX_CHARS = 160;
+
+function cleanText(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const text = String(value).trim();
+  return text.length > 0 ? text : null;
+}
+
+// Parses ISO timestamps (`2026-12-01 04:28:22.5768766+00:00`) and epoch
+// seconds/milliseconds into milliseconds.
+function parseTimestamp(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return null;
+    }
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  const text = String(value).trim();
+  if (!text) {
+    return null;
+  }
+  if (/^\d+$/.test(text)) {
+    const numeric = Number(text);
+    return Math.round(numeric < 1e12 ? numeric * 1000 : numeric);
+  }
+  const normalized = text.replace(" ", "T");
+  const direct = Date.parse(normalized);
+  if (!Number.isNaN(direct)) {
+    return direct;
+  }
+  // Date.parse does not agree on more than millisecond precision everywhere;
+  // truncate the fraction and retry.
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(normalized);
+  if (!match) {
+    return null;
+  }
+  const fraction = match[3] ? match[3].slice(0, 4) : "";
+  const zone = match[4] || "Z";
+  const parsed = Date.parse(`${match[1]}T${match[2]}${fraction}${zone}`);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function workspaceUriToPath(uri) {
+  if (typeof uri !== "string") {
+    return null;
+  }
+  const trimmed = uri.trim();
+  if (!trimmed.startsWith("file://")) {
+    return null;
+  }
+  const rest = trimmed.slice("file://".length);
+  const hadRoot = rest.startsWith("/");
+  const body = hadRoot ? rest.slice(1) : rest;
+  if (!body) {
+    return null;
+  }
+  const isDriveLetter = body.length >= 2 && /[A-Za-z]/.test(body[0]) && body[1] === ":";
+  return isDriveLetter || !hadRoot ? body : `/${body}`;
+}
+
+function primaryWorkspace(raw) {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  try {
+    const value = JSON.parse(String(raw));
+    if (!Array.isArray(value) || typeof value[0] !== "string") {
+      return null;
+    }
+    return workspaceUriToPath(value[0]);
+  } catch (error) {
+    return null;
+  }
+}
+
+function truncateSummary(text) {
+  const characters = Array.from(text);
+  if (characters.length <= SUMMARY_MAX_CHARS) {
+    return text;
+  }
+  return `${characters.slice(0, SUMMARY_MAX_CHARS).join("")}...`;
+}
+
+function buildSessionMeta(row, titles) {
+  const conversationId = cleanText(row.conversation_id);
+  if (!conversationId) {
+    return null;
+  }
+  let title = cleanText(row.title);
+  if (!title && titles.has(conversationId)) {
+    title = cleanText(titles.get(conversationId));
+  }
+  const preview = cleanText(row.preview);
+  const summary = preview ? truncateSummary(preview) : title;
+  const lastModifiedAt = parseTimestamp(row.last_modified_time);
+  const lastUserInputAt = parseTimestamp(row.last_user_input_time);
+  return {
+    sessionId: conversationId,
+    title: title,
+    summary: summary,
+    projectDir: primaryWorkspace(row.workspace_uris),
+    createdAt: lastUserInputAt !== null ? lastUserInputAt : lastModifiedAt,
+    lastActiveAt: lastModifiedAt !== null ? lastModifiedAt : lastUserInputAt,
+    sourcePath: `${APP_SOURCE_PREFIX}${conversationId}`,
+  };
+}
+
+function collectSessions(term, bodyHitIds) {
+  let rows;
+  try {
+    rows = host.sqliteQuery(
+      "summaries",
+      // The host truncates at 2000 rows; ordering newest-first keeps that cap
+      // from silently dropping the most recent conversations.
+      "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, last_user_input_time FROM conversation_summaries WHERE COALESCE(source, '') <> ?1 ORDER BY last_modified_time DESC LIMIT 2000",
+      [CLI_SOURCE],
+    );
+  } catch (error) {
+    // A missing/older database simply has no sessions; the native parser
+    // degrades the same way instead of failing the whole panel.
+    return [];
+  }
+  let titleRows = [];
+  try {
+    titleRows = host.sqliteQuery(
+      "summaries",
+      "SELECT CAST(c0 AS TEXT) AS c0, CAST(c10 AS TEXT) AS c10 FROM conversations_fts_content WHERE c1 = -1",
+      [],
+    );
+  } catch (error) {
+    // The FTS shadow table is optional; the summary title still wins.
+  }
+  const titles = new Map();
+  for (const row of titleRows) {
+    const id = cleanText(row.c0);
+    const title = cleanText(row.c10);
+    if (id && title && !titles.has(id)) {
+      titles.set(id, title);
+    }
+  }
+
+  const query = (term || "").toLowerCase();
+  const sessions = [];
+  for (const row of rows) {
+    const meta = buildSessionMeta(row, titles);
+    if (!meta) {
+      continue;
+    }
+    if (query) {
+      const metadataMatch = [meta.sessionId, meta.title, meta.summary, meta.projectDir].some(
+        (value) => typeof value === "string" && value.toLowerCase().includes(query),
+      );
+      const bodyMatch = bodyHitIds ? bodyHitIds.has(meta.sessionId) : false;
+      if (!metadataMatch && !bodyMatch) {
+        continue;
+      }
+    }
+    sessions.push(meta);
+  }
+  sessions.sort((left, right) => {
+    const leftTime = left.lastActiveAt !== null ? left.lastActiveAt : left.createdAt || 0;
+    const rightTime = right.lastActiveAt !== null ? right.lastActiveAt : right.createdAt || 0;
+    return rightTime - leftTime;
+  });
+  return sessions;
+}
+
+export function listSessions({ limit, query }) {
+  const maximum = Math.max(1, Math.min(2000, Number(limit) || 200));
+  const term = query === null || query === undefined ? "" : String(query).trim();
+  return collectSessions(term, null).slice(0, maximum);
+}
+
+export function searchSessions({ query }) {
+  const term = query === null || query === undefined ? "" : String(query).trim();
+  if (!term) {
+    return listSessions({ limit: 200, query: "" });
+  }
+  let bodyRows = [];
+  try {
+    bodyRows = host.sqliteQuery(
+      "summaries",
+      "SELECT DISTINCT CAST(c0 AS TEXT) AS c0 FROM conversations_fts_content WHERE c1 >= 0 AND (instr(lower(coalesce(CAST(c13 AS TEXT), '')), lower(?1)) > 0 OR instr(lower(coalesce(CAST(c14 AS TEXT), '')), lower(?1)) > 0)",
+      [term],
+    );
+  } catch (error) {
+    // Without the FTS shadow table only metadata matches, same as the native
+    // parser falling back to a metadata scan.
+  }
+  const hits = new Set();
+  for (const row of bodyRows) {
+    const id = cleanText(row.c0);
+    if (id) {
+      hits.add(id);
+    }
+  }
+  return collectSessions(term, hits).slice(0, 200);
+}
+
+function utf8CodePointByteLength(codePoint) {
+  if (codePoint < 0x80) {
+    return 1;
+  }
+  if (codePoint < 0x800) {
+    return 2;
+  }
+  if (codePoint < 0x10000) {
+    return 3;
+  }
+  return 4;
+}
+
+function utf8ByteLengthOfString(text) {
+  let total = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const codePoint = text.codePointAt(index);
+    total += utf8CodePointByteLength(codePoint);
+    if (codePoint > 0xffff) {
+      index += 1;
+    }
+  }
+  return total;
+}
+
+// Maps UTF-8 byte offsets to JS (UTF-16) indices in one pass. A target that
+// falls inside a multi-byte code point is simply absent, which is how the
+// native parser treats a non-boundary offset.
+function utf8IndexMap(text, targets) {
+  const wanted = Array.from(new Set(targets)).sort((left, right) => left - right);
+  const indexes = new Map();
+  if (wanted.length === 0) {
+    return indexes;
+  }
+  let wantedIndex = 0;
+  let byteIndex = 0;
+  let textIndex = 0;
+  while (true) {
+    while (wantedIndex < wanted.length && wanted[wantedIndex] === byteIndex) {
+      indexes.set(wanted[wantedIndex], textIndex);
+      wantedIndex += 1;
+    }
+    if (wantedIndex >= wanted.length || textIndex >= text.length) {
+      break;
+    }
+    const codePoint = text.codePointAt(textIndex);
+    byteIndex += utf8CodePointByteLength(codePoint);
+    textIndex += codePoint > 0xffff ? 2 : 1;
+  }
+  while (wantedIndex < wanted.length && wanted[wantedIndex] === byteIndex) {
+    indexes.set(wanted[wantedIndex], textIndex);
+    wantedIndex += 1;
+  }
+  return indexes;
+}
+
+// Slices `text` by UTF-8 byte offsets without materialising a byte array.
+// `indexMap` is reused across the messages of one chunk.
+function utf8ByteSlice(text, startByte, endByte, indexMap) {
+  if (startByte < 0 || endByte < startByte) {
+    return null;
+  }
+  const indexes = indexMap || utf8IndexMap(text, [startByte, endByte]);
+  const startIndex = indexes.get(startByte);
+  const endIndex = indexes.get(endByte);
+  if (startIndex === undefined || endIndex === undefined) {
+    return null;
+  }
+  return text.slice(startIndex, endIndex);
+}
+
+function parseStepOffsets(raw) {
+  const text = cleanText(raw);
+  if (!text) {
+    return null;
+  }
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const offsets = [];
+  for (const item of value) {
+    if (!Array.isArray(item) || item.length < 2) {
+      return null;
+    }
+    const step = item[0];
+    const offset = item[1];
+    if (!Number.isInteger(step) || !Number.isInteger(offset) || offset < 0) {
+      return null;
+    }
+    offsets.push([step, offset]);
+  }
+  return offsets;
+}
+
+function collectChunkEntries(chunkIndex, role, order, offsetsRaw, body, entries) {
+  if (body === null || body === undefined) {
+    return;
+  }
+  const text = String(body);
+  if (!text) {
+    return;
+  }
+  const offsets = parseStepOffsets(offsetsRaw);
+  if (offsets && offsets.length > 0) {
+    const totalBytes = utf8ByteLengthOfString(text);
+    const boundaries = [];
+    for (let index = 0; index < offsets.length; index += 1) {
+      boundaries.push(offsets[index][1]);
+      boundaries.push(index + 1 < offsets.length ? offsets[index + 1][1] : totalBytes);
+    }
+    const indexes = utf8IndexMap(text, boundaries);
+    for (let index = 0; index < offsets.length; index += 1) {
+      const step = offsets[index][0];
+      const start = offsets[index][1];
+      const end = index + 1 < offsets.length ? offsets[index + 1][1] : totalBytes;
+      if (start > end) {
+        continue;
+      }
+      const sliced = utf8ByteSlice(text, start, end, indexes);
+      if (sliced === null) {
+        continue;
+      }
+      const trimmed = sliced.trim();
+      if (trimmed) {
+        entries.push({ step: step, chunkIndex: chunkIndex, order: order, role: role, text: trimmed });
+      }
+    }
+    return;
+  }
+  // No usable offsets: keep the whole body as one message instead of dropping
+  // it, matching the native App parser.
+  const trimmed = text.trim();
+  if (trimmed) {
+    entries.push({ step: chunkIndex, chunkIndex: chunkIndex, order: order, role: role, text: trimmed });
+  }
+}
+
+export function loadSessionMessages({ sourcePath }) {
+  const raw = sourcePath === null || sourcePath === undefined ? "" : String(sourcePath);
+  if (!raw.startsWith(APP_SOURCE_PREFIX)) {
+    return [];
+  }
+  const conversationId = raw.slice(APP_SOURCE_PREFIX.length).trim();
+  if (!conversationId) {
+    return [];
+  }
+  let rows;
+  try {
+    rows = host.sqliteQuery(
+      "summaries",
+      "SELECT c1, CAST(c8 AS TEXT) AS c8, CAST(c9 AS TEXT) AS c9, CAST(c13 AS TEXT) AS c13, CAST(c14 AS TEXT) AS c14 FROM conversations_fts_content WHERE c0 = ?1 AND c1 >= 0 ORDER BY c1",
+      [conversationId],
+    );
+  } catch (error) {
+    return [];
+  }
+  const entries = [];
+  for (const row of rows) {
+    const chunkIndex = Number(row.c1) || 0;
+    collectChunkEntries(chunkIndex, "user", 0, row.c8, row.c13, entries);
+    collectChunkEntries(chunkIndex, "assistant", 1, row.c9, row.c14, entries);
+  }
+  entries.sort(
+    (left, right) =>
+      left.step - right.step || left.order - right.order || left.chunkIndex - right.chunkIndex,
+  );
+  return entries.map((entry) => ({ role: entry.role, content: entry.text }));
 }
 
 export function diagnose({ probes }) {
@@ -240,12 +667,12 @@ export function diagnose({ probes }) {
       level: "info",
       code: "agy_follows_gateway",
       title: {
-        zh: "agy CLI 可能共用网关配置",
-        en: "The agy CLI may share the gateway configuration",
+        zh: "agy CLI 与桌面版共用配置",
+        en: "The agy CLI shares the gateway configuration",
       },
       message: {
-        zh: "agy CLI 可能读取同一份网关配置，因此它的请求也会经过 AI Toolbox。",
-        en: "The agy CLI may share this gateway configuration, so its requests are also routed through AI Toolbox.",
+        zh: "Antigravity CLI 与桌面版共用供应商、官方账号与全局提示词；切换其中任意一处，另一端都会同步。",
+        en: "Antigravity CLI and the desktop app share providers, official accounts and global prompts; changing one side updates the other.",
       },
     });
   }
