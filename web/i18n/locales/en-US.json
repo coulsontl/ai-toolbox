@@ -7132,7 +7132,8 @@
       "priorityMeta": "{{count}} rules",
       "modelCount": "{{count}} models",
       "table": {
-        "model": "Model",
+        "name": "Name",
+        "modelId": "Model ID",
         "enabled": "Enabled",
         "strategy": "Strategy",
         "associatedChannels": "Associated Channels",

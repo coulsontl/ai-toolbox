@@ -683,6 +683,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   };
 
   const renderRouteRow = (route: PluginModelRouteRecord) => {
+    const displayName = route.displayName.trim() || route.modelId;
     const { strategy: strategyText, sticky: stickyText } = formatRouteStrategy(route);
     const enabledTargetCount = route.targets.filter((target) => target.enabled).length;
     const availableChannelCount = availableChannelCountByRoute.get(route.id) ?? 0;
@@ -708,15 +709,13 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
               onChange={(event) => toggleRouteSelected(route.id, event.target.checked)}
             />
           </div>
-          <div className={styles.modelCell}>
-            <span className={styles.modelText}>
-              <code className={styles.modelId} title={route.modelId}>{route.modelId}</code>
-              {route.displayName ? (
-                <span className={styles.modelName} title={route.displayName}>
-                  {route.displayName}
-                </span>
-              ) : null}
+          <div className={styles.nameCell}>
+            <span className={styles.modelName} title={displayName}>
+              {displayName}
             </span>
+          </div>
+          <div className={styles.modelIdCell}>
+            <code className={styles.modelId} title={route.modelId}>{route.modelId}</code>
           </div>
           <div className={styles.strategyCell}>
             <span className={styles.strategyName} title={strategyText}>{strategyText}</span>
@@ -1067,7 +1066,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                   onChange={(event) => handleToggleSelectAll(event.target.checked)}
                 />
               </span>
-              <span>{t('plugins.routes.table.model')}</span>
+              <span>{t('plugins.routes.table.name')}</span>
+              <span>{t('plugins.routes.table.modelId')}</span>
               <span>{t('plugins.routes.table.strategy')}</span>
               <span>{t('plugins.routes.table.associatedChannels')}</span>
               <span>{t('plugins.routes.table.enabled')}</span>
