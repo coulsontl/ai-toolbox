@@ -5364,6 +5364,10 @@ pub async fn update_codex_provider(
         {
             eprintln!("Failed to auto-apply updated config: {}", e);
         } else {
+            // Model edits on the applied provider must reach Paseo too; this
+            // update path rewrites the live config without going through
+            // `apply_config_internal_with_events`.
+            sync_paseo_models_after_apply(&db, &id).await;
             #[cfg(target_os = "windows")]
             let _ = app.emit("wsl-sync-request-codex", ());
         }

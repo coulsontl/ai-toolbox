@@ -18,7 +18,7 @@
 - common config 是供应商共享默认值，provider 显式配置必须在应用时覆盖 common。入库拆分只能删除与 common 值相同的重复项，不得仅因字段同名就删除不同值；尤其要保留 provider 自己的 `model`、`model_reasoning_effort` 和 provider table 字段。
 - `auth.json` 与 `config.toml` 混有 Codex runtime 自有字段；AI Toolbox 只能改受管字段，不能整文件覆盖运行时状态。
 - `apply_config_internal` 统一负责写文件、更新 `is_applied`、发 `config-changed` 和 `wsl-sync-request-codex`。
-- `apply_config_internal_with_events` 写盘后会 best-effort 调用 `coding::paseo::sync_local_models`（仅 `AppSettings.sync_codex_models_to_paseo` 开启时）。Paseo 写失败只能记日志，不能回滚渠道 apply；模型列表规则见 `tauri/src/coding/paseo/AGENTS.md`。
+- `apply_config_internal_with_events` 写盘后会 best-effort 调用 `coding::paseo::sync_local_models`（仅 `AppSettings.sync_codex_models_to_paseo` 开启时）。`update_codex_provider` 在已应用渠道重写 live 配置成功后也必须调用同一同步，否则卡片上新增/编辑/删除模型只会更新 `config.toml` 与 catalog 文件而 Paseo 列表保持旧值。Paseo 写失败只能记日志，不能回滚渠道 apply；模型列表规则见 `tauri/src/coding/paseo/AGENTS.md`。
 - Codex 官方订阅的模型下拉来源是共享模型目录，而不是 Codex 本地账号文件。远程目录不可用时使用内置兜底；账号 quota/plan 只影响可用性判断，不应阻断 provider 表单读取模型列表。
 - 当 provider 表为空、当前 Codex root 没有 API key / base_url 这类三方本地配置，并且本地 `auth.json` 有有效官方登录态时，启动初始化和 provider 列表懒加载会自动创建持久化 official 默认 provider；新建 provider 必须使用新的 `codex_provider` id，不复用 official account 记录里的 `provider_id`。
 - 启动初始化和 provider 列表懒加载必须使用同一套 official-only 判断；如果本地同时存在官方登录态和三方 `base_url` / API key 配置，应保留 `__local__` 临时 provider 语义，不要在启动阶段持久化默认 provider。
@@ -147,7 +147,7 @@ sequenceDiagram
 - 改额度刷新 / 凭证准备 / 401 恢复时，跑 `cargo test --lib usage_credential_tests -- --test-threads=1`：这 19 个用例覆盖 issue #440 的全部验收场景（复用库内凭证不交换、过期续期、采纳运行时新凭证、跨账号不借用、未应用不改 live、401 强制恢复、二次 401 要求重授权、refresh token 被拒/缺失、轮换先落库、瞬态错误不交换、`__local__` 续期与 401 恢复、后台收敛未应用账号、锁内重读、切换账号后不写 live、坏快照不发请求、账号头跟随最终凭证、失败保留旧窗口）。用例依赖 `TEST_AUTH_ROOT` 与 `TEST_ENDPOINTS` 两个进程级测试钩子，**必须串行执行**；新增用例要复用 `TestEnv` / `MockServer` 并拿 `TEST_GUARD`，`MockServer` 的 accept 循环已处理 Windows 上 accept 继承非阻塞的问题，别删 `set_nonblocking(false)`。
 - 至少验证：common/provider 合并后顶层键仍在根级，表结构未错位。
 - 改无项目对话残留逻辑时，跑 `cargo test --lib scratch_workspace`，并核对四条底线：真实项目路径不匹配模式、含 `.git` 的目录被拒绝、symlink 组件被拒绝、`projects` 表被删空后整表移除且文件其余内容（注释、`#:schema`）原样保留。
-- 至少验证：编辑已应用配置后仍会发出 `wsl-sync-request-codex`。
+- 至少验证：编辑已应用配置后仍会发出 `wsl-sync-request-codex`；编辑已应用渠道的模型后（含新增/删除/排序/设为默认），`~/.paseo/config.json` 的 `agents.providers.codex.models` 也会随之更新。
 - 至少验证：prompt 应用会改写当前根目录下的 active prompt 文件。
 - 至少验证：存在非空 `AGENTS.override.md` 时，prompt 读取、应用、删除和 WSL/SSH 动态映射都作用于 `AGENTS.override.md`，且切回 `AGENTS.md` 时远端 stale override 会被清理。
 - 改历史同步时，至少验证本机/WSL source 解析、`sqlite_home`/`CODEX_SQLITE_HOME` 与 `state_<N>.sqlite` 取最大版本、新旧 `threads` schema、`sessions/` + `archived_sessions/` 与 `.jsonl`/`.jsonl.zst` 的所有 `session_meta` 行往返、plain/zst mtime 保留、plain/zst 同名去重、WAL 无 `-shm` 只读打开、定向 provider 选择（含显式空选择报错）、`provider_breakdown` 分类排序、`get_codex_history_legacy_hint` 单次 DB 探测、`session_index.jsonl` 重建、pre-sync 备份和恢复最新备份。回归：`cargo test --lib coding::codex::history_sync` 与 `cargo test --test coding codex_history_sync`。

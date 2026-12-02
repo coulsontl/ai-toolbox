@@ -22,6 +22,7 @@
 - 原子写：本机走同目录临时文件 + persist；WSL 走 `write_wsl_file`；SSH 走 `write_remote_file_atomic`（同目录 `mktemp` + `mv`）。
 - 目标端没有 `~/.paseo/config.json` 时跳过，不主动创建 Paseo home。
 - 同步是 best-effort：apply / WSL / SSH 的主流程不能因为 Paseo 写失败而失败；reload 失败只记日志。
+- 触发时机不止 apply：`set_*_paseo_model_sync_enabled` 开启时立即同步一次；已应用渠道经 `update_claude_provider` / `update_codex_provider` 重写 live 配置成功后也会同步，这样卡片上的模型新增/编辑/删除/排序/设为默认都能进入 Paseo。未应用渠道的编辑不触发。
 
 ## 关键流程
 

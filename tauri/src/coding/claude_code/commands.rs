@@ -779,11 +779,19 @@ pub async fn update_claude_provider(
 
     // 如果该配置当前是应用状态，立即重新写入到配置文件
     if content.is_applied {
-        if let Err(e) =
-            apply_config_to_file_with_context(&db, &id, None, previous_provider_merge_context).await
+        match apply_config_to_file_with_context(&db, &id, None, previous_provider_merge_context)
+            .await
         {
-            eprintln!("Failed to auto-apply updated config: {}", e);
-            // 不中断更新流程，只记录错误
+            Ok(()) => {
+                // Model edits on the applied provider must reach Paseo too; this
+                // update path rewrites the live config without going through
+                // `apply_config_internal_with_events`.
+                sync_paseo_models_after_apply(&db, &id).await;
+            }
+            Err(e) => {
+                eprintln!("Failed to auto-apply updated config: {}", e);
+                // 不中断更新流程，只记录错误
+            }
         }
     }
 
