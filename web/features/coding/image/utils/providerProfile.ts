@@ -15,7 +15,11 @@ interface ImageProviderProfile {
   defaultBaseUrl?: string;
   parameterVisibility: ImageParameterVisibility;
   usesModelProfileVisibility: boolean;
+  maxReferenceImages?: number;
+  referenceMimeTypes?: string[];
 }
+
+export const DEFAULT_MAX_REFERENCE_IMAGES = 16;
 
 export const DEFAULT_IMAGE_PARAMETER_VISIBILITY: ImageParameterVisibility = {
   size: true,
@@ -62,6 +66,8 @@ export const IMAGE_PROVIDER_PROFILES: Record<ImageProviderKind, ImageProviderPro
       outputCompression: false,
     },
     usesModelProfileVisibility: false,
+    maxReferenceImages: 1,
+    referenceMimeTypes: ['image/jpeg', 'image/jpg', 'image/png'],
   },
   gemini: {
     kind: 'gemini',
@@ -100,3 +106,18 @@ export const IMAGE_PROVIDER_KIND_OPTIONS = IMAGE_PROVIDER_KIND_OPTION_ORDER.map(
 export const getImageProviderProfile = (
   providerKind: ImageProviderKind
 ): ImageProviderProfile => IMAGE_PROVIDER_PROFILES[providerKind];
+
+export const getImageReferenceLimit = (providerKind: ImageProviderKind): number =>
+  IMAGE_PROVIDER_PROFILES[providerKind].maxReferenceImages ?? DEFAULT_MAX_REFERENCE_IMAGES;
+
+export const isImageReferenceMimeTypeAllowed = (
+  providerKind: ImageProviderKind,
+  mimeType: string
+): boolean => {
+  const allowedMimeTypes = IMAGE_PROVIDER_PROFILES[providerKind].referenceMimeTypes;
+  if (!allowedMimeTypes || !mimeType) {
+    return true;
+  }
+
+  return allowedMimeTypes.includes(mimeType);
+};
