@@ -69,6 +69,9 @@ use crate::coding::proxy_gateway::usage_parser::{
 };
 use crate::db::SqliteDbState;
 use crate::http_client::{self, ProxyMode};
+use crate::plugins::custom_channels::{
+    self as custom_channels, ChannelEndpoint, CustomChannelEndpoint, CustomChannelKeyPlan,
+};
 use crate::plugins::gateway_bridge::{
     self, PluginAccountStrategy, PluginGatewayBody, PluginModelInfo, PluginProviderRef,
 };
@@ -119,6 +122,15 @@ const COPILOT_TOKEN_CACHE_MAX_ENTRIES: usize = 256;
 // `MAX_BYTES x MAX_CONCURRENT_CONNECTIONS` (= 128, `runtime.rs`).
 const STREAM_SEMANTIC_PROBE_MAX_CHUNKS: usize = 1024;
 const STREAM_SEMANTIC_PROBE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Upper bound on in-place API-key switches for one custom-channel request.
+/// Matches the plugin account rotation cap so a channel can never multiply one
+/// client request into an unbounded burst of vendor calls.
+const MAX_CUSTOM_CHANNEL_KEY_SWITCHES: usize = 4;
+/// Cooldown for a custom-channel key the vendor answered `401` for.
+const CUSTOM_CHANNEL_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
+/// Cooldown for a `429` without a usable `Retry-After`.
+const CUSTOM_CHANNEL_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Hard cap for the body a plugin host hands back as `wire_request.body`.
 /// Mirrors the host-side default; the setting can only lower it.
@@ -1964,6 +1976,59 @@ async fn route_plugin_request(
         }
     }
 
+    // Custom channels live in SQLite and are spoken to directly; their model
+    // catalog must work even when this build session has no Bun plugin runtime.
+    if let PluginRouteKind::Models { gemini } = plugin_route.kind {
+        if custom_channels::is_custom_provider(&plugin_route.provider_id, None) {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return json_response(
+                    405,
+                    "Method Not Allowed",
+                    json!({"error": "method_not_allowed"}),
+                    route.route_name,
+                    None,
+                    "the plugin model list only accepts GET and HEAD",
+                );
+            }
+            let Some(db) = context.db.as_ref() else {
+                return plugin_failure_response(
+                    &route,
+                    503,
+                    "gateway_provider_state_missing",
+                    "Proxy gateway was started without database access",
+                );
+            };
+            return match custom_channels::resolve_channel_endpoint(
+                None,
+                db,
+                None,
+                &plugin_route.provider_id,
+                "",
+                AiProtocol::OpenAiChat,
+            )
+            .await
+            {
+                Ok(ChannelEndpoint::DirectHttp(endpoint)) => {
+                    let endpoint = custom_channels::plugin_endpoint_from_custom(&endpoint);
+                    if gemini {
+                        plugin_gemini_models_response(&endpoint)
+                    } else {
+                        plugin_models_response(&endpoint)
+                    }
+                }
+                Ok(ChannelEndpoint::PluginHost(_)) => plugin_failure_response(
+                    &route,
+                    502,
+                    "custom_channel_unavailable",
+                    "Custom channels cannot be resolved through the plugin host",
+                ),
+                Err(message) => {
+                    plugin_failure_response(&route, 502, "custom_channel_unavailable", &message)
+                }
+            };
+        }
+    }
+
     let manager = context.plugin_manager.as_ref();
     if manager.is_none() && !matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) {
         return plugin_failure_response(
@@ -2122,6 +2187,238 @@ pub(super) fn request_skips_privacy(request: &DebugHttpRequest) -> bool {
     matches!(request.method.as_str(), "GET" | "HEAD") && request.body.is_empty()
 }
 
+/// Gateway auth style for a custom channel's wire protocol.
+fn custom_channel_auth_strategy(protocol: AiProtocol) -> ProviderAuthStrategy {
+    match protocol {
+        AiProtocol::AnthropicMessages => ProviderAuthStrategy::AnthropicApiKey,
+        AiProtocol::GeminiNative => ProviderAuthStrategy::GoogleApiKey,
+        AiProtocol::OpenAiChat | AiProtocol::OpenAiResponses => ProviderAuthStrategy::Bearer,
+    }
+}
+
+/// Build the native (non-plugin) upstream provider for a custom channel.
+fn custom_channel_provider(
+    route: &GatewayRoute,
+    endpoint: &CustomChannelEndpoint,
+) -> UpstreamProvider {
+    UpstreamProvider {
+        supports_websockets: None,
+        cli_key: route.cli_key,
+        id: endpoint.provider_id.clone(),
+        name: if endpoint.provider_name.trim().is_empty() {
+            endpoint.provider_id.clone()
+        } else {
+            endpoint.provider_name.clone()
+        },
+        base_url: endpoint.base_url.clone(),
+        api_key: endpoint.api_key.clone(),
+        target_protocol: endpoint.target_protocol,
+        auth_strategy: custom_channel_auth_strategy(endpoint.target_protocol),
+        is_full_url: false,
+        sort_index: None,
+        meta: custom_channel_provider_meta(endpoint),
+        model_mapping: UpstreamModelMapping::default(),
+        plugin_provider: None,
+    }
+}
+
+/// The provider meta a custom channel contributes: its header/body overrides
+/// and transform options. Empty lists stay `None` so unrelated providers pay
+/// no per-request work.
+fn custom_channel_provider_meta(endpoint: &CustomChannelEndpoint) -> ProviderGatewayMeta {
+    ProviderGatewayMeta {
+        custom_headers: (!endpoint.header_overrides.is_empty())
+            .then(|| endpoint.header_overrides.clone()),
+        body_overrides: (!endpoint.body_overrides.is_empty())
+            .then(|| endpoint.body_overrides.clone()),
+        transform_options: (!endpoint.transform_options.is_empty())
+            .then(|| endpoint.transform_options.clone()),
+        ..ProviderGatewayMeta::default()
+    }
+}
+
+/// Apply a custom channel's transform options and body overrides to the final
+/// upstream body. Non-JSON bodies and JSON values that are not objects are
+/// left untouched; the response pipeline and header injection are unaffected.
+fn apply_custom_channel_body_overlays(
+    provider: &UpstreamProvider,
+    body: &mut Vec<u8>,
+) -> Result<(), GatewayForwardError> {
+    let Ok(mut parsed) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    if !parsed.is_object() {
+        return Ok(());
+    }
+    if let Some(options) = provider.meta.transform_options.as_ref() {
+        custom_channels::apply_custom_transform_options(
+            options,
+            provider.target_protocol,
+            &mut parsed,
+        );
+    }
+    if let Some(overrides) = provider.meta.body_overrides.as_ref() {
+        custom_channels::apply_custom_body_overrides(overrides, &mut parsed);
+    }
+    *body = serde_json::to_vec(&parsed).map_err(|error| {
+        GatewayForwardError::new(
+            format!("Failed to serialize upstream body after custom overrides: {error}"),
+            GatewayFailureKind::GatewayParse,
+        )
+    })?;
+    Ok(())
+}
+
+/// A resolved custom-channel takeover: the vendor model id (when the record
+/// maps one) plus the keys this request may rotate through.
+struct CustomChannelOverride {
+    upstream_model_id: Option<String>,
+    key_plan: CustomChannelKeyPlan,
+}
+
+/// Apply a custom-channel takeover override in place.
+///
+/// Returns the resolved override. Returns `Ok(None)` (and changes nothing)
+/// when the reference is not a custom channel.
+fn apply_custom_channel_override(
+    db: &SqliteDbState,
+    provider: &mut UpstreamProvider,
+    reference: &PluginProviderRef,
+    requested_model: &str,
+    upstream_model_id: &str,
+) -> Result<Option<CustomChannelOverride>, String> {
+    if !custom_channels::is_custom_provider(&reference.provider_id, Some(&reference.plugin_spec)) {
+        return Ok(None);
+    }
+    let lookup_model = if upstream_model_id.trim().is_empty() {
+        requested_model
+    } else {
+        upstream_model_id
+    };
+    let endpoint =
+        custom_channels::resolve_custom_channel_endpoint(db, &reference.provider_id, lookup_model)?;
+    provider.base_url = endpoint.base_url.clone();
+    provider.api_key = endpoint.api_key.clone();
+    provider.target_protocol = endpoint.target_protocol;
+    provider.auth_strategy = custom_channel_auth_strategy(endpoint.target_protocol);
+    provider.is_full_url = false;
+    // The channel record owns these three knobs; a takeover provider row must
+    // not keep stale values from an earlier configuration.
+    provider.meta.custom_headers =
+        (!endpoint.header_overrides.is_empty()).then(|| endpoint.header_overrides.clone());
+    provider.meta.body_overrides =
+        (!endpoint.body_overrides.is_empty()).then(|| endpoint.body_overrides.clone());
+    provider.meta.transform_options =
+        (!endpoint.transform_options.is_empty()).then(|| endpoint.transform_options.clone());
+    Ok(Some(CustomChannelOverride {
+        upstream_model_id: endpoint.upstream_model_id.clone(),
+        key_plan: CustomChannelKeyPlan::from_endpoint(&endpoint),
+    }))
+}
+
+/// Send one already-resolved direct endpoint provider (Bun plugin or custom
+/// channel) and shape the reply like the direct plugin route expects.
+#[allow(clippy::too_many_arguments)]
+async fn send_resolved_endpoint_request(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    route: &GatewayRoute,
+    provider: &mut UpstreamProvider,
+    requested_model: &str,
+    upstream_model_id: &str,
+    privacy: Option<&PrivacyRequest>,
+    middleware_state: &MiddlewareState,
+    custom_channel_keys: Option<&CustomChannelKeyPlan>,
+) -> DebugHttpResponse {
+    let settings = context.settings_snapshot();
+    let app_config = settings.effective_app_config(route.cli_key);
+    let upstream_response_snapshot_limit = settings
+        .store_response_body
+        .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
+    let result = send_upstream_request(
+        context,
+        request,
+        db,
+        route,
+        provider,
+        requested_model,
+        upstream_model_id,
+        settings.thinking_rectifier_enabled,
+        settings.responses_encrypted_content_rectifier_enabled,
+        settings.thinking_budget_rectifier_enabled,
+        settings.cache_injection_enabled,
+        settings.codex_compaction_native_passthrough_enabled,
+        None,
+        app_config.non_streaming_timeout_secs,
+        app_config.streaming_idle_timeout_secs,
+        upstream_response_snapshot_limit,
+        privacy,
+        middleware_state,
+        custom_channel_keys,
+    )
+    .await;
+
+    match result {
+        Ok(mut response) => {
+            response.cli_key = Some(route.cli_key);
+            response.provider_id = Some(provider.id.clone());
+            response.provider_name = Some(provider.name.clone());
+            response.provider_type = provider.meta.provider_type.clone();
+            response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
+            response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
+            response.requested_model = Some(requested_model.to_string());
+            response.upstream_model_id = Some(upstream_model_id.to_string());
+            response.attempt_count = 1;
+            response.provider_attempt_count = 1;
+            response
+        }
+        Err(error) => {
+            if matches!(
+                error.kind,
+                GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
+            ) {
+                local_request_schema_failure_response(
+                    route,
+                    provider,
+                    requested_model,
+                    upstream_model_id,
+                    error,
+                    1,
+                    1,
+                    false,
+                )
+            } else {
+                let category = model_health::classify_failure(error.kind).category;
+                let mut response = json_response(
+                    502,
+                    "Bad Gateway",
+                    json!({
+                        "error": "upstream_forward_failed",
+                        "message": error.message,
+                    }),
+                    route.route_name,
+                    None,
+                    "plugin upstream forwarding failed before a response was available",
+                );
+                response.cli_key = Some(route.cli_key);
+                response.provider_id = Some(provider.id.clone());
+                response.provider_name = Some(provider.name.clone());
+                response.requested_model = Some(requested_model.to_string());
+                response.upstream_model_id = Some(upstream_model_id.to_string());
+                response.upstream_request_body = error.upstream_request_body;
+                response.target_protocol = Some(provider.target_protocol);
+                response.upstream_response_body = error.upstream_response_body;
+                response.upstream_response_body_bytes = error.upstream_response_body_bytes;
+                response.error_category = Some(category.to_string());
+                response.attempt_count = 1;
+                response.provider_attempt_count = 1;
+                response
+            }
+        }
+    }
+}
+
 /// Forward one `/plugin/<provider_id>` inference request. The provider is
 /// synthesized from the plugin listing; conversion, SSE rewriting, usage
 /// parsing and response shaping all come from `send_upstream_request`.
@@ -2200,6 +2497,105 @@ async fn forward_plugin_inference(
         .await;
     }
 
+    let requested_model =
+        extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
+
+    // Custom channels are plain HTTP endpoints stored in SQLite: they must
+    // work even when no Bun plugin runtime is present.
+    if custom_channels::is_custom_provider(&plugin_route.provider_id, None) {
+        let endpoint = match custom_channels::resolve_channel_endpoint(
+            None,
+            db,
+            None,
+            &plugin_route.provider_id,
+            &requested_model,
+            AiProtocol::OpenAiChat,
+        )
+        .await
+        {
+            Ok(ChannelEndpoint::DirectHttp(endpoint)) => endpoint,
+            Ok(ChannelEndpoint::PluginHost(_)) => {
+                let mut response = plugin_failure_response(
+                    route,
+                    502,
+                    "custom_channel_unavailable",
+                    "Custom channels cannot be resolved through the plugin host",
+                );
+                response.privacy = privacy;
+                return finalize_middleware_response(
+                    response,
+                    middleware_request.as_ref(),
+                    &middleware_state,
+                );
+            }
+            Err(message) => {
+                let mut response =
+                    plugin_failure_response(route, 502, "custom_channel_unavailable", &message);
+                response.privacy = privacy;
+                return finalize_middleware_response(
+                    response,
+                    middleware_request.as_ref(),
+                    &middleware_state,
+                );
+            }
+        };
+
+        // Anthropic `count_tokens` must never be silently converted into a
+        // billable non-Anthropic generation call.
+        let raw_request_path = request.path.split('?').next().unwrap_or_default();
+        if raw_request_path.ends_with("/count_tokens")
+            && endpoint.target_protocol != AiProtocol::AnthropicMessages
+        {
+            let mut response = plugin_failure_response(
+                route,
+                501,
+                "unsupported_endpoint",
+                &format!(
+                    "Custom channel '{}' uses {} protocol and does not support /v1/messages/count_tokens.",
+                    endpoint.provider_id,
+                    endpoint.target_protocol.as_str()
+                ),
+            );
+            response.privacy = privacy;
+            return finalize_middleware_response(
+                response,
+                middleware_request.as_ref(),
+                &middleware_state,
+            );
+        }
+
+        let mut provider = custom_channel_provider(route, &endpoint);
+        let custom_channel_keys = CustomChannelKeyPlan::from_endpoint(&endpoint);
+        let upstream_model_id = endpoint
+            .upstream_model_id
+            .clone()
+            .unwrap_or_else(|| requested_model.clone());
+        let response = send_resolved_endpoint_request(
+            context,
+            request,
+            db,
+            route,
+            &mut provider,
+            &requested_model,
+            &upstream_model_id,
+            privacy.as_ref(),
+            &middleware_state,
+            Some(&custom_channel_keys),
+        )
+        .await;
+        return finish_plugin_inference_response(
+            context,
+            request,
+            route,
+            middleware_request.as_ref(),
+            &middleware_state,
+            gateway_hook_run,
+            privacy,
+            response,
+        )
+        .await;
+    }
+
     let Some(manager) = context.plugin_manager.as_ref() else {
         let mut response = plugin_failure_response(
             route,
@@ -2216,8 +2612,6 @@ async fn forward_plugin_inference(
             &middleware_state,
         );
     };
-    let requested_model =
-        extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
     let endpoint = match gateway_bridge::resolve_plugin_provider_endpoint(
         manager,
         None,
@@ -2290,18 +2684,13 @@ async fn forward_plugin_inference(
         }),
     };
 
-    let settings = context.settings_snapshot();
-    let app_config = settings.effective_app_config(route.cli_key);
-    let upstream_response_snapshot_limit = settings
-        .store_response_body
-        .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
     // This direct route has no user model mapping, so the plugin's vendor id
     // (when it declares one) is what the upstream must receive.
     let upstream_model_id = endpoint
         .upstream_model_id
         .clone()
         .unwrap_or_else(|| requested_model.clone());
-    let result = send_upstream_request(
+    let response = send_resolved_endpoint_request(
         context,
         request,
         db,
@@ -2309,78 +2698,11 @@ async fn forward_plugin_inference(
         &mut provider,
         &requested_model,
         &upstream_model_id,
-        settings.thinking_rectifier_enabled,
-        settings.responses_encrypted_content_rectifier_enabled,
-        settings.thinking_budget_rectifier_enabled,
-        settings.cache_injection_enabled,
-        settings.codex_compaction_native_passthrough_enabled,
-        None,
-        app_config.non_streaming_timeout_secs,
-        app_config.streaming_idle_timeout_secs,
-        upstream_response_snapshot_limit,
         privacy.as_ref(),
         &middleware_state,
+        None,
     )
     .await;
-
-    let response = match result {
-        Ok(mut response) => {
-            response.cli_key = Some(route.cli_key);
-            response.provider_id = Some(provider.id.clone());
-            response.provider_name = Some(provider.name.clone());
-            response.provider_type = provider.meta.provider_type.clone();
-            response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
-            response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
-            response.requested_model = Some(requested_model.clone());
-            response.upstream_model_id = Some(upstream_model_id.clone());
-            response.attempt_count = 1;
-            response.provider_attempt_count = 1;
-            response
-        }
-        Err(error) => {
-            if matches!(
-                error.kind,
-                GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
-            ) {
-                local_request_schema_failure_response(
-                    route,
-                    &provider,
-                    &requested_model,
-                    &upstream_model_id,
-                    error,
-                    1,
-                    1,
-                    false,
-                )
-            } else {
-                let category = model_health::classify_failure(error.kind).category;
-                let mut response = json_response(
-                    502,
-                    "Bad Gateway",
-                    json!({
-                        "error": "upstream_forward_failed",
-                        "message": error.message,
-                    }),
-                    route.route_name,
-                    None,
-                    "plugin upstream forwarding failed before a response was available",
-                );
-                response.cli_key = Some(route.cli_key);
-                response.provider_id = Some(provider.id.clone());
-                response.provider_name = Some(provider.name.clone());
-                response.requested_model = Some(requested_model.clone());
-                response.upstream_model_id = Some(upstream_model_id.clone());
-                response.upstream_request_body = error.upstream_request_body;
-                response.target_protocol = Some(provider.target_protocol);
-                response.upstream_response_body = error.upstream_response_body;
-                response.upstream_response_body_bytes = error.upstream_response_body_bytes;
-                response.error_category = Some(category.to_string());
-                response.attempt_count = 1;
-                response.provider_attempt_count = 1;
-                response
-            }
-        }
-    };
     finish_plugin_inference_response(
         context,
         request,
@@ -2679,8 +3001,9 @@ async fn forward_model_router_targets(
     let mut unsupported_count_tokens: Option<(String, AiProtocol)> = None;
     for target in targets {
         let plugin_spec = target.plugin_spec.trim();
-        let endpoint = match gateway_bridge::resolve_plugin_provider_endpoint(
-            manager,
+        let endpoint = match custom_channels::resolve_channel_endpoint(
+            Some(manager),
+            db,
             (!plugin_spec.is_empty()).then_some(plugin_spec),
             &target.provider_id,
             &target.target_model,
@@ -2694,42 +3017,58 @@ async fn forward_model_router_targets(
                 continue;
             }
         };
+        // A custom channel bypasses the Bun host entirely: it becomes a plain
+        // native provider with the channel's own key and protocol. A plugin
+        // channel keeps the existing host-backed provider shape.
+        let (mut provider, upstream_model_id, custom_channel_keys) = match endpoint {
+            ChannelEndpoint::PluginHost(endpoint) => {
+                let provider = UpstreamProvider {
+                    supports_websockets: None,
+                    cli_key: route.cli_key,
+                    id: endpoint.provider_id.clone(),
+                    name: if endpoint.provider_name.trim().is_empty() {
+                        endpoint.provider_id.clone()
+                    } else {
+                        endpoint.provider_name.clone()
+                    },
+                    base_url: endpoint.base_url.clone(),
+                    api_key: "plugin-managed".to_string(),
+                    target_protocol: endpoint.target_protocol,
+                    auth_strategy: ProviderAuthStrategy::Bearer,
+                    is_full_url: false,
+                    sort_index: None,
+                    meta: ProviderGatewayMeta::default(),
+                    model_mapping: UpstreamModelMapping::default(),
+                    plugin_provider: Some(PluginProviderRef {
+                        plugin_spec: endpoint.plugin_spec.clone(),
+                        provider_id: endpoint.provider_id.clone(),
+                        account_key: None,
+                        account_strategy: PluginAccountStrategy::AutoRotate,
+                    }),
+                };
+                let upstream_model_id = endpoint
+                    .upstream_model_id
+                    .clone()
+                    .unwrap_or_else(|| target.target_model.clone());
+                (provider, upstream_model_id, None)
+            }
+            ChannelEndpoint::DirectHttp(endpoint) => {
+                let provider = custom_channel_provider(route, &endpoint);
+                let upstream_model_id = endpoint
+                    .upstream_model_id
+                    .clone()
+                    .unwrap_or_else(|| target.target_model.clone());
+                let key_plan = CustomChannelKeyPlan::from_endpoint(&endpoint);
+                (provider, upstream_model_id, Some(key_plan))
+            }
+        };
         // Anthropic `count_tokens` must never be silently converted into a
         // billable non-Anthropic generation call. In mixed-protocol routes,
         // skip non-Anthropic targets so a later Anthropic target can serve it.
-        if wants_count_tokens && endpoint.target_protocol != AiProtocol::AnthropicMessages {
-            unsupported_count_tokens
-                .get_or_insert((endpoint.provider_id.clone(), endpoint.target_protocol));
+        if wants_count_tokens && provider.target_protocol != AiProtocol::AnthropicMessages {
+            unsupported_count_tokens.get_or_insert((provider.id.clone(), provider.target_protocol));
             continue;
         }
-        let mut provider = UpstreamProvider {
-            supports_websockets: None,
-            cli_key: route.cli_key,
-            id: endpoint.provider_id.clone(),
-            name: if endpoint.provider_name.trim().is_empty() {
-                endpoint.provider_id.clone()
-            } else {
-                endpoint.provider_name.clone()
-            },
-            base_url: endpoint.base_url.clone(),
-            api_key: "plugin-managed".to_string(),
-            target_protocol: endpoint.target_protocol,
-            auth_strategy: ProviderAuthStrategy::Bearer,
-            is_full_url: false,
-            sort_index: None,
-            meta: ProviderGatewayMeta::default(),
-            model_mapping: UpstreamModelMapping::default(),
-            plugin_provider: Some(PluginProviderRef {
-                plugin_spec: endpoint.plugin_spec.clone(),
-                provider_id: endpoint.provider_id.clone(),
-                account_key: None,
-                account_strategy: PluginAccountStrategy::AutoRotate,
-            }),
-        };
-        let upstream_model_id = endpoint
-            .upstream_model_id
-            .clone()
-            .unwrap_or_else(|| target.target_model.clone());
         let health_key = model_router_health_key(route, &target);
         attempt_count += 1;
         manager.model_router().record_attempt(&target.id);
@@ -2745,6 +3084,7 @@ async fn forward_model_router_targets(
             upstream_response_snapshot_limit,
             privacy,
             middleware_state,
+            custom_channel_keys.as_ref(),
         )
         .await;
         match result {
@@ -2893,6 +3233,7 @@ async fn send_model_router_target_request(
     upstream_response_snapshot_limit: Option<usize>,
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
+    custom_channel_keys: Option<&CustomChannelKeyPlan>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     #[cfg(test)]
     if let Some(sender) = MODEL_ROUTER_TEST_SENDER.with(|slot| slot.borrow().clone()) {
@@ -2927,6 +3268,7 @@ async fn send_model_router_target_request(
         upstream_response_snapshot_limit,
         privacy,
         middleware_state,
+        custom_channel_keys,
     )
     .await
 }
@@ -4943,6 +5285,7 @@ async fn forward_to_upstream(
                 upstream_response_snapshot_limit,
                 privacy,
                 middleware_state,
+                None,
             )
             .await
             {
@@ -5503,11 +5846,19 @@ async fn send_upstream_request(
     upstream_response_snapshot_limit: Option<usize>,
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
+    custom_channel_keys: Option<&CustomChannelKeyPlan>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     let aux_task = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
         .then(|| classify_codex_aux_task(request))
         .flatten();
     let aux_shaping = aux_task.as_ref().is_some_and(CodexAuxTask::is_shaped);
+    // The session identity for credential scheduling. Extracted lazily only
+    // for plugin/custom channels so ordinary native providers pay nothing.
+    let mut plugin_session_key =
+        (provider.plugin_provider.is_some() || custom_channel_keys.is_some())
+            .then(|| model_router::extract_session_key(&request.headers, &request.body))
+            .flatten();
+    let mut custom_channel_keys = custom_channel_keys.cloned();
     // Plugin providers delegate the transport, not the routing: resolve the
     // endpoint and its protocol first so conversion, URL building and headers
     // all see the effective provider. Also recognize custom providers whose
@@ -5542,41 +5893,78 @@ async fn send_upstream_request(
             // endpoint replaces it with a base URL that still needs the
             // protocol path appended.
             provider.is_full_url = false;
+            if plugin_session_key.is_none() {
+                plugin_session_key =
+                    model_router::extract_session_key(&request.headers, &request.body);
+            }
         }
     }
     let mut plugin_endpoint: Option<gateway_bridge::PluginProviderEndpoint> = None;
     let mut plugin_account: Option<String> = None;
+    let mut custom_upstream_model_id: Option<String> = None;
     if let Some(reference) = provider.plugin_provider.clone() {
-        let Some(manager) = context.plugin_manager.as_ref() else {
-            return Err(GatewayForwardError::new(
-                format!(
-                    "Plugin provider '{}' requires the plugin runtime, which is not available",
-                    provider.name
-                ),
-                GatewayFailureKind::Connection,
-            ));
-        };
-        let plugin_lookup_model = if !upstream_model_id.trim().is_empty() {
-            upstream_model_id
+        if custom_channels::is_custom_provider(&reference.provider_id, Some(&reference.plugin_spec))
+        {
+            // A custom channel is resolved straight from SQLite: rewrite the
+            // provider into its real endpoint and send over native HTTP. This
+            // must be decided before the plugin-runtime check so a takeover
+            // record works without any Bun host.
+            if let Some(resolved) = apply_custom_channel_override(
+                db,
+                provider,
+                &reference,
+                requested_model,
+                upstream_model_id,
+            )
+            .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?
+            {
+                custom_upstream_model_id = resolved.upstream_model_id;
+                custom_channel_keys = Some(resolved.key_plan);
+            }
+            provider.plugin_provider = None;
+            plugin_endpoint = None;
+            plugin_account = None;
+            middleware_state.clear_accounts();
+            if plugin_session_key.is_none() {
+                plugin_session_key =
+                    model_router::extract_session_key(&request.headers, &request.body);
+            }
         } else {
-            requested_model
-        };
-        let endpoint = gateway_bridge::resolve_plugin_provider_endpoint(
-            manager,
-            Some(&reference.plugin_spec),
-            &reference.provider_id,
-            plugin_lookup_model,
-            provider.target_protocol,
-        )
-        .await
-        .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?;
-        provider.target_protocol = endpoint.target_protocol;
-        provider.base_url = endpoint.base_url.clone();
-        // The plugin endpoint is always a base URL; never keep the `##`
-        // full-URL marker from the placeholder/local route.
-        provider.is_full_url = false;
-        plugin_account = Some(gateway_bridge::select_plugin_account(manager, &reference));
-        plugin_endpoint = Some(endpoint);
+            let Some(manager) = context.plugin_manager.as_ref() else {
+                return Err(GatewayForwardError::new(
+                    format!(
+                        "Plugin provider '{}' requires the plugin runtime, which is not available",
+                        provider.name
+                    ),
+                    GatewayFailureKind::Connection,
+                ));
+            };
+            let plugin_lookup_model = if !upstream_model_id.trim().is_empty() {
+                upstream_model_id
+            } else {
+                requested_model
+            };
+            let endpoint = gateway_bridge::resolve_plugin_provider_endpoint(
+                manager,
+                Some(&reference.plugin_spec),
+                &reference.provider_id,
+                plugin_lookup_model,
+                provider.target_protocol,
+            )
+            .await
+            .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?;
+            provider.target_protocol = endpoint.target_protocol;
+            provider.base_url = endpoint.base_url.clone();
+            // The plugin endpoint is always a base URL; never keep the `##`
+            // full-URL marker from the placeholder/local route.
+            provider.is_full_url = false;
+            plugin_account = Some(gateway_bridge::select_plugin_account_with_session(
+                manager,
+                &reference,
+                plugin_session_key.as_deref(),
+            ));
+            plugin_endpoint = Some(endpoint);
+        }
     } else {
         // A failover run can move from a plugin channel to a plain API-key
         // provider. Forget the plugin account the earlier attempt put into
@@ -5584,13 +5972,29 @@ async fn send_upstream_request(
         middleware_state.clear_accounts();
     }
     // A plugin-declared vendor model id must reach the body, the Gemini path
-    // model segment and the host call, not just the client-facing alias.
+    // model segment and the host call, not just the client-facing alias. A
+    // custom channel's own `apiId` mapping wins for the same reason.
     let plugin_upstream_model = plugin_endpoint.as_ref().and_then(|endpoint| {
         plugin_upstream_model_id(endpoint, requested_model, upstream_model_id)
     });
-    let upstream_model_id = plugin_upstream_model
+    let upstream_model_id = custom_upstream_model_id
         .as_deref()
+        .or(plugin_upstream_model.as_deref())
         .unwrap_or(upstream_model_id);
+    // Pick the starting API key for a custom channel; every key travels with
+    // the request so retries never re-read the record.
+    if let Some(keys) = custom_channel_keys.as_ref() {
+        if keys.api_keys.len() > 1 {
+            if let Some(selected) = custom_channels::select_custom_channel_key(
+                &keys.provider_id,
+                &keys.key_strategy,
+                plugin_session_key.as_deref(),
+                &keys.api_keys,
+            ) {
+                provider.api_key = selected;
+            }
+        }
+    }
     let compact_compat = CodexResponsesCompactCompat::new(route, provider);
     let remote_compaction = RemoteCompactionCompat::resolve(
         route,
@@ -5655,6 +6059,12 @@ async fn send_upstream_request(
         {
             upstream_body = rectified;
         }
+    }
+    // Custom-channel body overlays run on the final converted body, before
+    // privacy preparation, logging and header construction, so what is sent
+    // (and what the request detail reports as `upstream_request_body`) matches.
+    if provider.meta.transform_options.is_some() || provider.meta.body_overrides.is_some() {
+        apply_custom_channel_body_overlays(provider, &mut upstream_body)?;
     }
     // An `onAccount` middleware may pass the selected account over before
     // anything is sent. The next candidate keeps the router's rotation and
@@ -5784,7 +6194,7 @@ async fn send_upstream_request(
     let mut headers = headers_with_middleware_mutations(
         &base_headers,
         middleware_state,
-        provider_header_mutations,
+        provider_header_mutations.clone(),
     );
     // A rectifier retry that never re-runs `onProvider` must not inherit the
     // first attempt's provider header patch.
@@ -5826,7 +6236,7 @@ async fn send_upstream_request(
     // switches off means the host is not asked for a wire request at all.
     let capture_settings = context.settings_snapshot();
     let plugin_capture = plugin_request_capture(&capture_settings);
-    let captured_request: CapturedUpstreamRequest;
+    let mut captured_request: CapturedUpstreamRequest;
     let response = if let (Some(endpoint), Some(manager), Some(reference)) = (
         plugin_endpoint.as_ref(),
         context.plugin_manager.as_ref(),
@@ -5850,6 +6260,7 @@ async fn send_upstream_request(
             &upstream_body,
             plugin_proxy.as_deref(),
             plugin_account.as_deref().unwrap_or(&reference.provider_id),
+            plugin_session_key.as_deref(),
             plugin_capture,
             move |next_account| {
                 let account_check = account_check.clone();
@@ -5882,22 +6293,98 @@ async fn send_upstream_request(
             body: reply.body,
         }
     } else {
-        captured_request = captured_gateway_request(&headers.map, &capture_settings);
-        send_request_once(
-            &client,
-            method.clone(),
-            &upstream_url,
-            headers.clone(),
-            upstream_body.clone(),
-            non_streaming_timeout_secs.max(1),
-            streaming_idle_timeout_secs.max(1),
-            header_preserving_proxy.clone(),
-        )
-        .await
-        .map_err(|mut error| {
-            error.upstream_request_body = Some(upstream_body_snapshot.clone());
-            error
-        })?
+        // Custom channels may hold several API keys: a 401 / 429 switches to
+        // the next scheduled key in place, before the response reaches the
+        // retry / failover machinery. Every key travels with the request, so
+        // this never re-reads the database.
+        let mut key_switches_left = custom_channel_keys
+            .as_ref()
+            .map(|keys| keys.api_keys.len().min(MAX_CUSTOM_CHANNEL_KEY_SWITCHES))
+            .filter(|limit| *limit > 0)
+            .unwrap_or(0);
+        let mut tried_keys = HashSet::new();
+        if !provider.api_key.trim().is_empty() {
+            tried_keys.insert(provider.api_key.clone());
+        }
+        loop {
+            captured_request = captured_gateway_request(&headers.map, &capture_settings);
+            let response = send_request_once(
+                &client,
+                method.clone(),
+                &upstream_url,
+                headers.clone(),
+                upstream_body.clone(),
+                non_streaming_timeout_secs.max(1),
+                streaming_idle_timeout_secs.max(1),
+                header_preserving_proxy.clone(),
+            )
+            .await
+            .map_err(|mut error| {
+                error.upstream_request_body = Some(upstream_body_snapshot.clone());
+                error
+            })?;
+
+            let Some(keys) = custom_channel_keys.as_ref() else {
+                break response;
+            };
+            let status = response.status().as_u16();
+            if keys.api_keys.len() > 1 && key_switches_left > 0 && matches!(status, 401 | 429) {
+                let cooldown = if status == 401 {
+                    CUSTOM_CHANNEL_AUTH_COOLDOWN
+                } else {
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|raw| {
+                            gateway_bridge::parse_retry_after_header(Some(raw), SystemTime::now())
+                        })
+                        .unwrap_or(CUSTOM_CHANNEL_RATE_LIMIT_COOLDOWN)
+                };
+                custom_channels::mark_custom_channel_key_cooldown(
+                    &keys.provider_id,
+                    &provider.api_key,
+                    cooldown,
+                );
+                tried_keys.insert(provider.api_key.clone());
+                let next = custom_channels::select_custom_channel_key(
+                    &keys.provider_id,
+                    &keys.key_strategy,
+                    plugin_session_key.as_deref(),
+                    &keys.api_keys,
+                )
+                .filter(|next| !tried_keys.contains(next));
+                let Some(next) = next else {
+                    break response;
+                };
+                key_switches_left -= 1;
+                provider.api_key = next;
+                let key_headers = build_upstream_headers(request, provider, Some(&upstream_body))
+                    .map_err(|message| GatewayForwardError {
+                        message,
+                        kind: GatewayFailureKind::GatewayParse,
+                        upstream_request_body: None,
+                        upstream_response_body: None,
+                        upstream_response_body_bytes: 0,
+                    })?;
+                headers = headers_with_middleware_mutations(
+                    &key_headers,
+                    middleware_state,
+                    provider_header_mutations.clone(),
+                );
+                drop(response);
+                continue;
+            }
+            if status < 400 {
+                custom_channels::record_custom_channel_key_success(
+                    &keys.provider_id,
+                    &keys.key_strategy,
+                    plugin_session_key.as_deref(),
+                    &provider.api_key,
+                );
+            }
+            break response;
+        }
     };
 
     let status = response.status();
@@ -6110,6 +6597,7 @@ async fn send_upstream_request(
             provider,
             plugin_endpoint.as_ref(),
             plugin_account.as_deref(),
+            plugin_session_key.as_deref(),
             &plugin_account_guard,
             &client,
             &method,
@@ -6296,6 +6784,7 @@ async fn send_upstream_request(
                     provider,
                     plugin_endpoint.as_ref(),
                     plugin_account.as_deref(),
+                    plugin_session_key.as_deref(),
                     &plugin_account_guard,
                     &client,
                     &method,
@@ -6365,6 +6854,7 @@ async fn send_upstream_request(
                         provider,
                         plugin_endpoint.as_ref(),
                         plugin_account.as_deref(),
+                        plugin_session_key.as_deref(),
                         &plugin_account_guard,
                         &client,
                         &method,
@@ -6427,6 +6917,7 @@ async fn send_upstream_request(
                     provider,
                     plugin_endpoint.as_ref(),
                     plugin_account.as_deref(),
+                    plugin_session_key.as_deref(),
                     &plugin_account_guard,
                     &client,
                     &method,
@@ -6484,6 +6975,7 @@ async fn send_upstream_request(
                     provider,
                     plugin_endpoint.as_ref(),
                     plugin_account.as_deref(),
+                    plugin_session_key.as_deref(),
                     &plugin_account_guard,
                     &client,
                     &method,
@@ -6756,6 +7248,7 @@ pub(super) async fn run_websocket_aux_http(
         upstream_response_snapshot_limit,
         privacy,
         &middleware_state,
+        None,
     )
     .await;
 
@@ -6905,6 +7398,7 @@ async fn send_retry_attempt(
     provider: &UpstreamProvider,
     plugin_endpoint: Option<&gateway_bridge::PluginProviderEndpoint>,
     plugin_account: Option<&str>,
+    plugin_session_key: Option<&str>,
     account_guard: &PluginAccountGuard,
     client: &reqwest::Client,
     method: &reqwest::Method,
@@ -6938,6 +7432,7 @@ async fn send_retry_attempt(
             upstream_body,
             plugin_proxy.as_deref(),
             plugin_account.unwrap_or(&reference.provider_id),
+            plugin_session_key,
             plugin_request_capture(&capture_settings),
             move |next_account| {
                 let account_check = account_check.clone();
@@ -18277,7 +18772,8 @@ fn save_health_registry_if_needed(context: &GatewayRuntimeContext, changed: bool
 mod tests {
     use super::*;
     use crate::coding::proxy_gateway::types::{
-        CustomHeaderOverride, ModelRewriteRule, ModelServiceTierRule, ProxyGatewaySettings,
+        CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions, ModelRewriteRule,
+        ModelServiceTierRule, ProxyGatewaySettings,
     };
 
     fn debug_request(body: &[u8]) -> DebugHttpRequest {
@@ -29916,6 +30412,650 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             Err(error) => error,
         };
         assert!(error.message.contains("unsupported content-encoding"));
+    }
+
+    // ---- custom channels ---------------------------------------------------
+
+    fn create_custom_channel_for_gateway(
+        db: &SqliteDbState,
+        protocol: &str,
+        base_url: &str,
+        model_id: &str,
+        api_id: &str,
+    ) -> String {
+        create_custom_channel_with_keys(
+            db,
+            protocol,
+            base_url,
+            model_id,
+            api_id,
+            "sk-test-1234567890",
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_custom_channel_with_keys(
+        db: &SqliteDbState,
+        protocol: &str,
+        base_url: &str,
+        model_id: &str,
+        api_id: &str,
+        api_key: &str,
+        key_strategy: Option<&str>,
+    ) -> String {
+        custom_channels::create_custom_channel(
+            db,
+            custom_channels::CustomChannelCreateInput {
+                name: "Custom Channel".to_string(),
+                protocol: protocol.to_string(),
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                key_strategy: key_strategy.map(str::to_string),
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                models: vec![custom_channels::CustomChannelModel {
+                    id: model_id.to_string(),
+                    name: String::new(),
+                    api_id: api_id.to_string(),
+                }],
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id
+    }
+
+    fn gateway_test_settings() -> ProxyGatewaySettings {
+        ProxyGatewaySettings {
+            request_log_enabled: false,
+            metrics_enabled: false,
+            ..ProxyGatewaySettings::default()
+        }
+    }
+
+    #[test]
+    fn custom_channel_provider_is_native_and_injects_protocol_auth() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        for (protocol, cli_key, expected_header) in [
+            ("openai-chat", GatewayCliKey::Kimi, "authorization"),
+            ("openai-responses", GatewayCliKey::Grok, "authorization"),
+            ("anthropic", GatewayCliKey::Claude, "x-api-key"),
+            ("gemini", GatewayCliKey::Gemini, "x-goog-api-key"),
+        ] {
+            let channel_id = create_custom_channel_for_gateway(
+                &db,
+                protocol,
+                "https://custom.example",
+                "model-a",
+                "",
+            );
+            let endpoint =
+                custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a")
+                    .expect("resolve custom endpoint");
+            let provider = custom_channel_provider(&gateway_route(cli_key, "/v1"), &endpoint);
+            assert!(
+                provider.plugin_provider.is_none(),
+                "{protocol}: custom channels must never use the Bun host"
+            );
+            assert_eq!(provider.api_key, "sk-test-1234567890");
+            assert_eq!(provider.base_url, "https://custom.example");
+            assert!(!provider.is_full_url);
+
+            let headers =
+                build_upstream_headers(&debug_request(b"{}"), &provider, Some(b"{}")).unwrap();
+            assert!(
+                headers.map.contains_key(expected_header),
+                "{protocol}: expected {expected_header}, got {:?}",
+                headers.map.keys().collect::<Vec<_>>()
+            );
+            if protocol == "anthropic" {
+                assert!(
+                    !headers.map.contains_key("authorization"),
+                    "Anthropic custom channels auth with x-api-key only"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_channel_models_route_works_without_a_plugin_manager() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            "https://custom.example",
+            "public-model",
+            "vendor-model",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+
+        let openai = tauri::async_runtime::block_on(route_request(
+            &request_with_method("GET", &format!("/plugin/{channel_id}/v1/models")),
+            &context,
+        ));
+        assert_eq!(openai.status_code, 200);
+        let body: Value = serde_json::from_slice(&openai.body).unwrap();
+        assert_eq!(body["data"][0]["id"], "public-model");
+        assert_eq!(body["data"][0]["name"], "public-model");
+        assert_eq!(body["data"][0]["owned_by"], channel_id.as_str());
+
+        let gemini = tauri::async_runtime::block_on(route_request(
+            &request_with_method("GET", &format!("/plugin/{channel_id}/v1beta/models")),
+            &context,
+        ));
+        assert_eq!(gemini.status_code, 200);
+        let body: Value = serde_json::from_slice(&gemini.body).unwrap();
+        assert_eq!(body["models"][0]["name"], "models/public-model");
+
+        let missing = tauri::async_runtime::block_on(route_request(
+            &request_with_method("GET", "/plugin/custom-missing/v1/models"),
+            &context,
+        ));
+        assert_eq!(missing.status_code, 502);
+        assert_eq!(
+            missing.error_category.as_deref(),
+            Some("custom_channel_unavailable")
+        );
+    }
+
+    #[test]
+    fn model_router_targets_dispatch_custom_channels_without_plugin_rows() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            "https://custom.example",
+            "public-model",
+            "vendor-model",
+        );
+        model_router::upsert_model_route(
+            &db,
+            model_router::PluginModelRouteUpsertInput {
+                model_id: "smart-model".to_string(),
+                targets: Some(vec![model_router::ModelRouteTargetInput {
+                    provider_id: channel_id.clone(),
+                    target_model: "public-model".to_string(),
+                    ..model_router::ModelRouteTargetInput::default()
+                }]),
+                ..model_router::PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("install model route");
+
+        // No Bun provider rows are seeded: resolving this target must read the
+        // custom channel from SQLite alone.
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+
+        let seen = Arc::new(Mutex::new(
+            Vec::<(String, String, AiProtocol, String)>::new(),
+        ));
+        let log = seen.clone();
+        set_model_router_test_sender(Some(Arc::new(
+            move |provider_id, upstream_model_id, protocol, base_url| {
+                log.lock().unwrap().push((
+                    provider_id.clone(),
+                    upstream_model_id.clone(),
+                    protocol,
+                    base_url.clone(),
+                ));
+                Box::pin(async move {
+                    Ok(json_response(
+                        200,
+                        "OK",
+                        json!({"ok": true}),
+                        "test",
+                        None,
+                        "custom channel test sender",
+                    ))
+                })
+            },
+        )));
+
+        let body = br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#;
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", "/plugin/model-router/v1/chat/completions", body),
+            &context,
+        ));
+        set_model_router_test_sender(None);
+
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.provider_id.as_deref(), Some(channel_id.as_str()));
+        assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-model"));
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![(
+                channel_id,
+                "vendor-model".to_string(),
+                AiProtocol::OpenAiChat,
+                "https://custom.example".to_string(),
+            )],
+            "the router must send the custom channel's vendor model directly"
+        );
+    }
+
+    fn debug_request_with_path(method: &str, path: &str, body: &[u8]) -> DebugHttpRequest {
+        DebugHttpRequest {
+            id: 1,
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: body.to_vec(),
+        }
+    }
+
+    fn header_end_index(bytes: &[u8]) -> Option<usize> {
+        bytes
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| index + 4)
+    }
+
+    /// Minimal one-shot HTTP JSON server for exercising the native transport.
+    fn spawn_mock_json_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<Mutex<String>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock address");
+        let captured = Arc::new(Mutex::new(String::new()));
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let mut header_end: Option<(usize, usize)> = None;
+            loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(_) => break,
+                };
+                request.extend_from_slice(&buffer[..read]);
+                if header_end.is_none() {
+                    if let Some(end) = header_end_index(&request) {
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.trim() == "content-length" {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        header_end = Some((end, length));
+                    }
+                }
+                if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
+                    break;
+                }
+            }
+            *sink.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    /// A mock upstream answering a fixed script of responses, one per
+    /// connection (the gateway closes each attempt before retrying a key).
+    fn spawn_scripted_mock_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock address");
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for (status_line, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let mut header_end: Option<(usize, usize)> = None;
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    if header_end.is_none() {
+                        if let Some(end) = header_end_index(&request) {
+                            let headers =
+                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.trim() == "content-length" {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            header_end = Some((end, length));
+                        }
+                    }
+                    if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
+                        break;
+                    }
+                }
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    const CHAT_OK_BODY: &str = r#"{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+
+    fn authorization_of(request: &str) -> String {
+        request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn custom_channel_key_failover_switches_keys_on_429_without_bun() {
+        let (base_url, captured) = spawn_scripted_mock_server(vec![
+            ("429 Too Many Requests", r#"{"error":"rate limited"}"#),
+            ("200 OK", CHAT_OK_BODY),
+            ("200 OK", CHAT_OK_BODY),
+        ]);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        // `fixed` holds the selected key until it cools: the 429 moves it to
+        // the second key, and the next request stays there.
+        let channel_id = create_custom_channel_with_keys(
+            &db,
+            "openai-chat",
+            &base_url,
+            "model-a",
+            "",
+            "sk-key-1111, sk-key-2222",
+            Some("fixed"),
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+        let body = br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}]}"#;
+
+        let first = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                body,
+            ),
+            &context,
+        ));
+        assert_eq!(first.status_code, 200, "{:?}", first.body);
+
+        let second = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                body,
+            ),
+            &context,
+        ));
+        assert_eq!(second.status_code, 200, "{:?}", second.body);
+
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(authorization_of(&requests[0]), "Bearer sk-key-1111");
+        assert_eq!(
+            authorization_of(&requests[1]),
+            "Bearer sk-key-2222",
+            "the 429 must switch to the next scheduled key"
+        );
+        assert_eq!(
+            authorization_of(&requests[2]),
+            "Bearer sk-key-2222",
+            "fixed keeps the switched key for the next request"
+        );
+    }
+
+    #[test]
+    fn custom_channel_key_failover_switches_keys_on_401_without_bun() {
+        let (base_url, captured) = spawn_scripted_mock_server(vec![
+            ("401 Unauthorized", r#"{"error":"invalid key"}"#),
+            ("200 OK", CHAT_OK_BODY),
+        ]);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_with_keys(
+            &db,
+            "openai-chat",
+            &base_url,
+            "model-a",
+            "",
+            "sk-key-1111\nsk-key-2222",
+            None,
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(authorization_of(&requests[0]), "Bearer sk-key-1111");
+        assert_eq!(authorization_of(&requests[1]), "Bearer sk-key-2222");
+    }
+
+    #[test]
+    fn custom_channel_overrides_reach_the_wire_and_skip_disabled_keys_without_bun() {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = custom_channels::create_custom_channel(
+            &db,
+            custom_channels::CustomChannelCreateInput {
+                name: "Overrides".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: base_url.clone(),
+                api_key: "sk-disabled-1111, sk-active-2222".to_string(),
+                key_strategy: None,
+                header_overrides: Some(vec![CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "X-Channel-Test".to_string(),
+                    value: "on".to_string(),
+                    ..CustomHeaderOverride::default()
+                }]),
+                body_overrides: Some(vec![CustomBodyOverride {
+                    op: "set".to_string(),
+                    path: "metadata.tier".to_string(),
+                    value: Some(json!("gold")),
+                    ..CustomBodyOverride::default()
+                }]),
+                transform_options: Some(CustomTransformOptions {
+                    force_array_stop: true,
+                    ..CustomTransformOptions::default()
+                }),
+                models: vec![custom_channels::CustomChannelModel {
+                    id: "model-a".to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id;
+        custom_channels::update_custom_channel(
+            &db,
+            custom_channels::CustomChannelUpdateInput {
+                id: channel_id.clone(),
+                name: None,
+                protocol: None,
+                base_url: None,
+                api_key: None,
+                api_keys: None,
+                disabled_api_keys: Some(vec!["sk-disabled-1111".to_string()]),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                models: None,
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("disable the first key");
+
+        // No plugin manager: this is the pure zero-Bun custom-channel path.
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}],"stop":"END"}"#,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let request = captured.lock().unwrap().clone();
+        let request_lower = request.to_ascii_lowercase();
+        assert!(
+            request_lower.contains("x-channel-test: on"),
+            "header override must reach the wire: {request}"
+        );
+        assert_eq!(
+            authorization_of(&request),
+            "Bearer sk-active-2222",
+            "a disabled key must never be scheduled"
+        );
+        let sent: Value = serde_json::from_str(
+            request
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("request body"),
+        )
+        .expect("request body json");
+        assert_eq!(
+            sent["stop"],
+            json!(["END"]),
+            "transformOptions must rewrite the final body"
+        );
+        assert_eq!(
+            sent["metadata"]["tier"],
+            json!("gold"),
+            "bodyOverrides must rewrite the final body"
+        );
+    }
+
+    #[test]
+    fn takeover_plugin_reference_to_a_custom_channel_sends_native_http() {
+        use crate::db::helpers::db_create;
+        use crate::db::schema::{Cli, DbTable};
+
+        let (base_url, captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_test","type":"message","role":"assistant","model":"vendor-model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "anthropic",
+            &base_url,
+            "public-model",
+            "vendor-model",
+        );
+        db.with_conn(|conn| {
+            db_create(
+                conn,
+                DbTable::CliProvider(Cli::Claude),
+                &json!({
+                    "name": "Custom takeover",
+                    "category": "custom",
+                    "settings_config": "{}",
+                    "extra_settings_config": "{}",
+                    "is_applied": true,
+                    "is_disabled": false,
+                    "sort_index": 0,
+                    "meta": {
+                        "apiFormat": "anthropic_messages",
+                        "pluginProvider": {
+                            "pluginSpec": custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                            "providerId": channel_id,
+                            "accountStrategy": "auto_rotate"
+                        }
+                    }
+                }),
+            )
+        })
+        .expect("insert takeover provider");
+
+        // No plugin manager at all: the takeover path must still resolve the
+        // custom channel from SQLite and send over native HTTP.
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+        let body = br#"{"model":"public-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", "/anthropic/v1/messages", body),
+            &context,
+        ));
+
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+        let request = captured.lock().unwrap().clone();
+        assert!(
+            request.starts_with("POST /v1/messages"),
+            "native Anthropic path expected, got: {request}"
+        );
+        let request_lower = request.to_ascii_lowercase();
+        assert!(
+            request_lower.contains("x-api-key: sk-test-1234567890"),
+            "custom channel auth missing: {request}"
+        );
+        assert!(
+            !request_lower.contains("authorization:"),
+            "plugin placeholder auth must not leak: {request}"
+        );
+        let request_body = request.split("\r\n\r\n").nth(1).expect("request body");
+        let sent: Value = serde_json::from_str(request_body).expect("request body json");
+        assert_eq!(sent["model"], "vendor-model");
     }
 }
 

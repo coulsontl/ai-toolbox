@@ -20,9 +20,22 @@
   object-fit: cover;
 }
 
+.monochromeImage {
+  filter: grayscale(1);
+  opacity: 0.72;
+}
+
 .brandImage {
   display: block;
   object-fit: contain;
+}
+
+/* Model Routes opt out of brand chrome: a quiet tile keeps focus on the
+   model name and the controls beside it. */
+.monochrome {
+  border-color: var(--color-border-card);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
 }
 
 .rawBrand {

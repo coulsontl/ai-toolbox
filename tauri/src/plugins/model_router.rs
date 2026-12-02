@@ -56,6 +56,10 @@ const MODEL_ROUTE_TYPES: &[&str] = &["chat", "embedding", "rerank", "image"];
 const DEFAULT_MODEL_TYPE: &str = "chat";
 const ALLOWED_INPUT_MODALITIES: &[&str] = &["text", "image", "audio", "video", "pdf"];
 const ALLOWED_OUTPUT_MODALITIES: &[&str] = &["text", "image", "audio"];
+/// Canonical ordering matches the row order the UI offers. `ultra` is not
+/// user-selectable here; only the Codex writer's own catalogue knows it.
+pub(crate) const ALLOWED_REASONING_EFFORTS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Sticky cache capacity; expired entries are purged first, then the entry
 /// that expires soonest is evicted.
@@ -129,6 +133,11 @@ pub struct PluginModelRouteCard {
     pub input_modalities: Vec<String>,
     #[serde(default)]
     pub output_modalities: Vec<String>,
+    /// Thinking / reasoning effort levels the model accepts. When non-empty the
+    /// CLI integration projects exactly these levels into each CLI's own
+    /// reasoning configuration; older records deserialize as empty.
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
 }
 
 /// One persisted model route.
@@ -421,6 +430,9 @@ fn normalize_model_card(mut card: PluginModelRouteCard) -> PluginModelRouteCard 
     card.input_modalities = normalize_modalities(card.input_modalities, ALLOWED_INPUT_MODALITIES);
     card.output_modalities =
         normalize_modalities(card.output_modalities, ALLOWED_OUTPUT_MODALITIES);
+    // Same trim / lowercase / allowed-value / first-seen dedupe as modalities.
+    card.reasoning_efforts =
+        normalize_modalities(card.reasoning_efforts, ALLOWED_REASONING_EFFORTS);
     card
 }
 
@@ -1608,6 +1620,7 @@ mod tests {
             temperature: true,
             input_modalities: vec!["text".to_string(), "image".to_string()],
             output_modalities: vec!["text".to_string()],
+            reasoning_efforts: Vec::new(),
         });
         let created = upsert_model_route(&db, create).unwrap();
 
@@ -1666,6 +1679,14 @@ mod tests {
                 "text".to_string(),
                 "video".to_string(),
             ],
+            reasoning_efforts: vec![
+                " HIGH ".to_string(),
+                "high".to_string(),
+                "Medium".to_string(),
+                "bogus".to_string(),
+                "NONE".to_string(),
+                "  ".to_string(),
+            ],
             ..PluginModelRouteCard::default()
         });
         let saved = upsert_model_route(&db, input).unwrap();
@@ -1680,6 +1701,29 @@ mod tests {
             saved.model_card.output_modalities,
             vec!["audio".to_string(), "text".to_string()]
         );
+        assert_eq!(
+            saved.model_card.reasoning_efforts,
+            vec!["high".to_string(), "medium".to_string(), "none".to_string()]
+        );
+
+        // Persistence survives a fresh read and serializes camelCase for the UI.
+        let stored = get_model_route_by_model_id(&db, "card-model")
+            .unwrap()
+            .expect("stored route");
+        assert_eq!(
+            stored.model_card.reasoning_efforts,
+            vec!["high".to_string(), "medium".to_string(), "none".to_string()]
+        );
+        let value = serde_json::to_value(&stored).unwrap();
+        assert_eq!(
+            value["modelCard"]["reasoningEfforts"],
+            serde_json::json!(["high", "medium", "none"])
+        );
+
+        // Records written before the field existed decode as an empty list.
+        let legacy: PluginModelRouteCard =
+            serde_json::from_value(serde_json::json!({ "contextLimit": 1000 })).unwrap();
+        assert!(legacy.reasoning_efforts.is_empty());
     }
 
     #[test]

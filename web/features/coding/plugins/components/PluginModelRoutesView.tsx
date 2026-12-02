@@ -2,15 +2,11 @@ import React from 'react';
 import { App, Checkbox, Input, Spin, Switch, Tooltip } from 'antd';
 import {
   Boxes,
-  Brain,
   ChevronDown,
   ChevronRight,
   ChevronsDown,
   ChevronsUp,
   CircleAlert,
-  Copy,
-  Eye,
-  Layers,
   Link2,
   Pencil,
   Plus,
@@ -24,19 +20,20 @@ import {
   Trash2,
   TriangleAlert,
   Upload,
-  Wrench,
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   deletePluginModelRoute,
   getPluginModelRouterSettings,
+  listCustomChannels,
   listPluginAccounts,
   listPluginModelRoutes,
   listPluginProviders,
   MODEL_ROUTER_PLUGIN_SPEC,
   MODEL_ROUTER_PROVIDER_ID,
   setPluginModelRouteEnabled,
+  type CustomChannelView,
   type ModelRouteLoadBalancerStrategy,
   type ModelRouteStickyMode,
   type PluginAccountSummary,
@@ -45,7 +42,7 @@ import {
   type PluginProviderModel,
   type PluginProviderRow,
 } from '@/services';
-import { copyTextToClipboard } from '@/services/clipboardApi';
+import { customChannelToProviderRow } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   countAvailableRouteChannels,
@@ -94,6 +91,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const [routes, setRoutes] = React.useState<PluginModelRouteRecord[]>([]);
   const [providers, setProviders] = React.useState<PluginProviderRow[]>([]);
+  const [customChannels, setCustomChannels] = React.useState<CustomChannelView[]>([]);
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>(initialAccounts);
   const [settings, setSettings] = React.useState<PluginModelRouterSettings | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -157,16 +155,40 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     return counts;
   }, [accounts]);
 
+  // Custom channels have no sign-in accounts; an enabled channel is usable on
+  // its own. They still read as one "account" in pickers and tooltips.
+  const accountlessProviderIds = React.useMemo(
+    () => new Set(
+      customChannels.filter((channel) => channel.enabled).map((channel) => channel.id),
+    ),
+    [customChannels],
+  );
+
+  const channelAccountCounts = React.useMemo(() => {
+    const counts = { ...accountCountByProvider };
+    for (const channel of customChannels) {
+      counts[channel.id] = channel.enabled ? 1 : 0;
+    }
+    return counts;
+  }, [accountCountByProvider, customChannels]);
+
   const loadAll = React.useCallback(async (manual: boolean) => {
     if (manual) {
       setRefreshing(true);
     } else {
       setLoading(true);
     }
-    const [routesResult, settingsResult, providersResult, accountsResult] = await Promise.allSettled([
+    const [
+      routesResult,
+      settingsResult,
+      providersResult,
+      customResult,
+      accountsResult,
+    ] = await Promise.allSettled([
       listPluginModelRoutes(),
       getPluginModelRouterSettings(),
       hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
+      listCustomChannels(),
       listPluginAccounts(),
     ]);
 
@@ -181,15 +203,25 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     if (settingsResult.status === 'fulfilled') {
       setSettings(settingsResult.value);
     }
+
+    const mergedProviders: PluginProviderRow[] = [];
+    const providerErrors: string[] = [];
     if (providersResult.status === 'fulfilled') {
-      setProviders(providersResult.value);
-      setProvidersLoadError(null);
+      mergedProviders.push(...providersResult.value);
     } else if (hasProviderPlugins) {
-      setProvidersLoadError(formatPluginError(providersResult.reason));
-    } else {
-      setProviders([]);
-      setProvidersLoadError(null);
+      providerErrors.push(formatPluginError(providersResult.reason));
     }
+    if (customResult.status === 'fulfilled') {
+      setCustomChannels(customResult.value);
+      mergedProviders.push(...customResult.value.map(customChannelToProviderRow));
+    } else {
+      providerErrors.push(formatPluginError(customResult.reason));
+    }
+    setProviders(mergedProviders);
+    setProvidersLoadError(
+      providerErrors.length > 0 ? providerErrors.join(' · ') : null,
+    );
+
     if (accountsResult.status === 'fulfilled') {
       setAccounts(accountsResult.value);
     }
@@ -197,9 +229,9 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     if (manual) {
       if (routesError) {
         message.error(t('plugins.routes.loadFailed', { error: routesError }));
-      } else if (providersResult.status === 'rejected' && hasProviderPlugins) {
+      } else if (providerErrors.length > 0) {
         message.warning(t('plugins.routes.providersLoadFailed', {
-          error: formatPluginError(providersResult.reason),
+          error: providerErrors.join(' · '),
         }));
       } else {
         message.success(t('plugins.page.notice.refreshed'));
@@ -211,17 +243,29 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   }, [hasProviderPlugins, message, t]);
 
   const reloadProviders = React.useCallback(async () => {
-    if (!hasProviderPlugins) {
-      setProviders([]);
-      setProvidersLoadError(null);
-      return;
-    }
     setProvidersReloading(true);
     try {
-      setProviders(await listPluginProviders());
-      setProvidersLoadError(null);
-    } catch (error) {
-      setProvidersLoadError(formatPluginError(error));
+      const [pluginRows, customRows] = await Promise.allSettled([
+        hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
+        listCustomChannels(),
+      ]);
+      const mergedProviders: PluginProviderRow[] = [];
+      const providerErrors: string[] = [];
+      if (pluginRows.status === 'fulfilled') {
+        mergedProviders.push(...pluginRows.value);
+      } else {
+        providerErrors.push(formatPluginError(pluginRows.reason));
+      }
+      if (customRows.status === 'fulfilled') {
+        setCustomChannels(customRows.value);
+        mergedProviders.push(...customRows.value.map(customChannelToProviderRow));
+      } else {
+        providerErrors.push(formatPluginError(customRows.reason));
+      }
+      setProviders(mergedProviders);
+      setProvidersLoadError(
+        providerErrors.length > 0 ? providerErrors.join(' · ') : null,
+      );
     } finally {
       setProvidersReloading(false);
     }
@@ -305,10 +349,10 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const renderDeveloperIcon = (developer: string, size: number) => {
     if (!isBuiltinModelRouteDeveloper(developer)) {
-      return <PluginIcon icon="" name={developer} size={size} />;
+      return <PluginIcon icon="" name={developer} size={size} monochrome />;
     }
     if (developer !== 'other') {
-      return <PluginIcon icon="" name={MODEL_DEVELOPER_BRAND[developer]} size={size} />;
+      return <PluginIcon icon="" name={MODEL_DEVELOPER_BRAND[developer]} size={size} monochrome />;
     }
     return (
       <span className={styles.otherFamilyIcon} style={{ width: size, height: size }}>
@@ -352,11 +396,16 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     for (const route of routes) {
       counts.set(
         route.id,
-        countAvailableRouteChannels(route.targets, providerIdSet, accountCountByProvider),
+        countAvailableRouteChannels(
+          route.targets,
+          providerIdSet,
+          accountCountByProvider,
+          accountlessProviderIds,
+        ),
       );
     }
     return counts;
-  }, [accountCountByProvider, providerIdSet, routes]);
+  }, [accountCountByProvider, accountlessProviderIds, providerIdSet, routes]);
 
   const enabledModels = React.useMemo<PluginProviderModel[]>(
     () => routes
@@ -587,17 +636,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     });
   };
 
-  const handleCopyModelId = async (modelId: string) => {
-    try {
-      await copyTextToClipboard(modelId);
-      message.success(t('plugins.routes.modelIdCopied'));
-    } catch (error) {
-      message.error(
-        t('plugins.routes.copyFailed', { error: formatPluginError(error) }),
-      );
-    }
-  };
-
   const handleDelete = (route: PluginModelRouteRecord) => {
     modal.confirm({
       title: t('plugins.routes.deleteConfirmTitle'),
@@ -644,42 +682,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     setAssociationsTarget(null);
   };
 
-  const renderCapabilities = (route: PluginModelRouteRecord) => {
-    const card = normalizeModelRouteCard(route.modelCard);
-    const capabilities: Array<{ key: string; label: string; icon: React.ReactNode }> = [];
-    if (card.toolCall) {
-      capabilities.push({
-        key: 'toolCall',
-        label: t('plugins.routes.capabilities.toolCall'),
-        icon: <Wrench size={12} aria-hidden="true" />,
-      });
-    }
-    if (card.vision) {
-      capabilities.push({
-        key: 'vision',
-        label: t('plugins.routes.capabilities.vision'),
-        icon: <Eye size={12} aria-hidden="true" />,
-      });
-    }
-    if (card.reasoning) {
-      capabilities.push({
-        key: 'reasoning',
-        label: t('plugins.routes.capabilities.reasoning'),
-        icon: <Brain size={12} aria-hidden="true" />,
-      });
-    }
-    if (capabilities.length === 0) {
-      return <span className={styles.capabilityNone}>—</span>;
-    }
-    return capabilities.map((capability) => (
-      <Tooltip key={capability.key} title={capability.label}>
-        <span className={styles.capabilityTag} aria-label={capability.label}>
-          {capability.icon}
-        </span>
-      </Tooltip>
-    ));
-  };
-
   const renderRouteRow = (route: PluginModelRouteRecord) => {
     const { strategy: strategyText, sticky: stickyText } = formatRouteStrategy(route);
     const enabledTargetCount = route.targets.filter((target) => target.enabled).length;
@@ -689,6 +691,12 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       : availableChannelCount === 0
         ? t('plugins.routes.links.channelsNone')
         : t('plugins.routes.links.channelsTooltip', { count: availableChannelCount });
+    const associationTooltip = `${channelsTooltip} · ${
+      t('plugins.routes.channels.countTooltip', {
+        enabled: enabledTargetCount,
+        total: route.targets.length,
+      })
+    }`;
 
     return (
       <div key={route.id} className={styles.routeItem}>
@@ -710,44 +718,21 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
               ) : null}
             </span>
           </div>
-          <div className={styles.capabilityCell}>
-            {renderCapabilities(route)}
-          </div>
           <div className={styles.strategyCell}>
             <span className={styles.strategyName} title={strategyText}>{strategyText}</span>
             <span className={styles.strategyMeta} title={stickyText}>{stickyText}</span>
           </div>
-          <div className={styles.linksCell}>
-            <Tooltip
-              title={t('plugins.routes.channels.countTooltip', {
-                enabled: enabledTargetCount,
-                total: route.targets.length,
-              })}
-            >
+          <div className={styles.associatedCell}>
+            <Tooltip title={associationTooltip}>
               <button
                 type="button"
-                className={styles.linkPill}
-                aria-label={`${t('plugins.routes.links.rules')}: ${enabledTargetCount}/${route.targets.length}`}
-                onClick={() => openAssociations(route)}
-              >
-                <Link2 size={12} aria-hidden="true" />
-                <span>{enabledTargetCount}/{route.targets.length}</span>
-              </button>
-            </Tooltip>
-            <Tooltip title={channelsTooltip}>
-              <button
-                type="button"
-                className={`${styles.linkPill} ${
-                  availableChannelCount === 0 && !providersLoadError
-                    ? styles.linkPillWarning
-                    : ''
-                }`}
+                className={styles.channelPill}
                 aria-label={`${t('plugins.routes.links.channels')}: ${
                   providersLoadError ? '—' : availableChannelCount
                 }`}
                 onClick={() => openAssociations(route)}
               >
-                <Layers size={12} aria-hidden="true" />
+                <Link2 size={13} className={styles.channelPillIcon} aria-hidden="true" />
                 <span>{providersLoadError ? '—' : availableChannelCount}</span>
               </button>
             </Tooltip>
@@ -762,16 +747,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             />
           </div>
           <div className={styles.actionsCell}>
-            <Tooltip title={t('plugins.routes.associations.action')}>
-              <button
-                type="button"
-                className={styles.rowIconButton}
-                aria-label={t('plugins.routes.associations.action')}
-                onClick={() => openAssociations(route)}
-              >
-                <Link2 size={14} />
-              </button>
-            </Tooltip>
             <Tooltip title={t('plugins.routes.edit')}>
               <button
                 type="button"
@@ -780,16 +755,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                 onClick={() => openEdit(route)}
               >
                 <Pencil size={14} />
-              </button>
-            </Tooltip>
-            <Tooltip title={t('plugins.routes.modelIdCopy')}>
-              <button
-                type="button"
-                className={styles.rowIconButton}
-                aria-label={t('plugins.routes.modelIdCopy')}
-                onClick={() => void handleCopyModelId(route.modelId)}
-              >
-                <Copy size={14} />
               </button>
             </Tooltip>
             <Tooltip title={t('plugins.routes.delete')}>
@@ -1103,9 +1068,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                 />
               </span>
               <span>{t('plugins.routes.table.model')}</span>
-              <span>{t('plugins.routes.table.capabilities')}</span>
               <span>{t('plugins.routes.table.strategy')}</span>
-              <span>{t('plugins.routes.table.associations')}</span>
+              <span>{t('plugins.routes.table.associatedChannels')}</span>
               <span>{t('plugins.routes.table.enabled')}</span>
               <span className={styles.tableHeaderActions}>
                 {t('plugins.routes.table.actions')}
@@ -1153,7 +1117,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
         open={associationsOpen}
         route={associationsTarget}
         providers={providers}
-        accountCounts={accountCountByProvider}
+        accountCounts={channelAccountCounts}
         onClose={closeAssociations}
         onSaved={() => {
           closeAssociations();

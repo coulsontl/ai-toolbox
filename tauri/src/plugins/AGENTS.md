@@ -11,6 +11,7 @@
 - 插件账号的真实 OAuth/API 凭据不在 SQLite 中，而是以 OpenCode/Magpie 兼容格式保存在 `<app_data>/plugins/plugin-auth.json`（`0600` 权限，读写必须经过 `store::acquire_auth_file_lock` 排他锁）。Tauri 命令 DTO 与诊断日志绝不返回或记录明文 `access`/`refresh`/`key`。
 - 账号展示与签到元数据存于 `PluginAccountMetaRecord`（`plugin_entity` / `AccountMeta`）：除显示名、启用态、排序外，持久化 `quota` / `quota_updated_at`（`plugins_account_usage` 与 `plugins_account_check` 仅在快照含真实内容时落盘——宿主会把空响应归一化为全空对象，全空或仅 `error` 不覆盖旧快照，随 `plugins_list_accounts` 返回供前端秒开）以及全部 `#[serde(default)]` 的 `auto_checkin` 与 `last_checkin_day` / `last_checkin_until` / `last_checkin_outcome` / `last_checkin_at` / `last_checkin_message` / `last_checkin_credit` / `last_checkin_streak`，旧记录零迁移。
 - 渠道级自动签到开关存于 `PluginSettings.provider_auto_checkin: HashMap<provider_id, bool>`（同样 `#[serde(default)]`，零迁移），由 `plugins_set_provider_auto_checkin` 单独写入；`store::resolve_provider_auto_checkin` 合并它和旧账号级 `auto_checkin`：显式渠道值优先，未记录的渠道只要任一账号旧标记为 `true` 就视为开启。`plugins_save_settings` 会保留该字段，避免运行时设置表单把它覆盖清空。
+- 渠道级账号调度策略存于 `PluginSettings.provider_account_strategy: HashMap<provider_id, String>`（`#[serde(default)]`，零迁移），由 `plugins_set_provider_account_strategy` 单独写入、`save_plugin_settings` 同样保留；`store::resolve_provider_account_strategy` 读取并归一化，缺省为 `round_robin`。统一策略枚举与内存状态在 `plugins/credential_schedule.rs`：`sticky`（同 session 绑定 30 分钟，失效/冷却后随机改绑）、`random`、`round_robin`（旧 `AutoRotate` 行为）、`round_robin_on_success`（选中不前进，成功才前进）、`priority`（总是第一个可用）、`fixed`（当前槽可用就保持，否则前移到下一个可用）；全部候选都冷却时回退到最早恢复的候选。`PluginAccountRouter` 与自定义渠道多 Key 轮换共用同一个 `CredentialSlotRouter`；`Single` 账号策略仍固定 `account_key`，不读取渠道级策略。账号显示顺序由 `plugins_reorder_accounts` 写入 `PluginAccountMetaRecord.sort_index`（0..n），未列出的账号按原相对顺序排在后面。
 - 自动更新设置同样落在 `PluginSettings`：`auto_update_enabled`（`#[serde(default)]`，默认关闭）、`auto_update_interval_hours`（serde 默认 24，`save_plugin_settings` 统一 clamp 到 `1..=720`）、`last_auto_update_check_at`（`Option<String>`，**后端独占**：只有 `store::set_last_auto_update_check_at` 能写，任何 `save_plugin_settings` / `PUT /v1/plugins/settings` 都无条件保留 DB 中的值，包括调用方传来的过期非空时间戳）。
 - 市场离线兜底数据来自编译期嵌入的 `tauri/resources/magpie_market_fallback.json`；拉取失败时内置源回退到该快照，自定义源回退到各自本地缓存，并记录 `last_error`。
 - CLI Tab 的插件关联事实源分两类：6 个网关接管型 DB CLI（Claude Code / Claude Desktop / Codex / Grok / Kimi / Gemini CLI）以 `cli_provider` 记录的 `data.meta.pluginProvider` 为准；10 个文件配置型 CLI（OpenCode / OpenClaw / Pi / Oh My Pi / OmO Native / Hermes / DSH / ZCode / WorkBuddy / CodeBuddy）以各模块规范配置文件中指向本机网关 `/plugin/<provider_id>/v1` 的供应商节点为准；Antigravity CLI 仅支持 Google 官方 OAuth，刻意标记 `supported: false`。
@@ -231,11 +232,22 @@ plugins_cli_prompt_local_save / plugins_cli_prompt_local_files
 - `cd tauri && cargo test --lib proxy_gateway:: --jobs 2`
 - `pnpm exec tsc --noEmit && pnpm run test:official-accounts-shared && pnpm run i18n:check`
 
+## 自定义渠道（`custom_channels.rs`）
+
+用户自定义的上游 HTTP 渠道（`builtin:custom-channel` / id 前缀 `custom-`），直接复用网关原生 HTTP 协议转换、鉴权与故障转移，**全程不依赖、不拉起 Bun**。
+
+- 记录存 `plugin_entity` 的 `CustomChannel` kind（`as_str = "custom_channel"`），零迁移；协议严格限定 `openai-chat` / `openai-responses` / `anthropic` / `gemini`，`baseUrl` 校验 http/https 并拒绝指向本机网关 `/plugin/` 的自环地址。
+- 多 API Key 与调度：`apiKeys`（由逗号/中文逗号/换行分隔解析、trim 去空并保序去重，兼容旧记录 `apiKey`）与 `keyStrategy`（默认 `round_robin`，与插件账号共用 `CredentialSlotRouter`）；桌面端 `CustomChannelView` 按用户明确要求返回明文 `apiKeys` 及 `disabledApiKeys`（严禁写日志，且 Control API 不暴露）。`disabledApiKeys` 在更新时受「至少保留 1 个启用 Key」保护，网关仅在 `active_api_keys()` 内选 Key，遇 `401/429` 自动冷却切换重试。
+- 覆盖设置与转换选项：记录保存 `headerOverrides`（复用网关 `CustomHeaderOverride`）、`bodyOverrides`（点分路径 `set/set_if_absent/delete/rename/copy/array_*`）与 `transformOptions`（`forceArrayInstructions` / `forceArrayInputs` / `forceArrayStop` / `replaceDeveloperRoleWithSystem` / `reasoningEffortMapping`）。网关在协议转换后的最终请求体上依次执行 `transformOptions` 与 `bodyOverrides`，`headerOverrides` 走既有 `inject_custom_headers`；模型拉取与连通性测试自动携带 `set` 请求头与 body 变换。
+- 6 个命令（`plugins_{list,create,update,delete}_custom_channel`、`plugins_fetch_custom_channel_models`、`plugins_test_custom_channel_model`）收口在 `plugins::invoke_handler`，禁止进 `lib.rs`；create/update/delete 成功 emit `config-changed`。
+- 三条零 Bun 网关链路（模型路由 target、`/plugin/<custom_id>/...` 直连、`meta.pluginProvider` 接管）与 CLI 集成（`plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models`）均在 `plugin_manager` / Bun 列表之前识别 `is_custom_provider`，直接走原生 HTTP。
+
 ## 内置模型路由（`model_router.rs`）
 
 `model-router` / `builtin:model-router` 是内置网关插件 provider，不对应任何 Bun 包。
 
 - 路由记录存 `plugin_entity` 的 `ModelRoute` kind（`as_str = "model_route"`），零迁移；公开模型 id 去空白后唯一，target 的 `provider_id` 禁止指向 `model-router` 自身，权重归一到 `1..=1000`。
+- 路由卡的 `reasoningEfforts`（`PluginModelRouteCard.reasoning_efforts`，`#[serde(default)]`，零迁移，旧记录为空列表）在 `normalize_model_card` 中 trim + 小写、只保留 `none/minimal/low/medium/high/xhigh/max` 并按首见顺序去重；非空同样视为「已配置」（`is_unconfigured_route_card`）。`resolve_cli_model_profiles` 用它替换 `profile.variants`：与预设键同名（忽略大小写）的变体对象原样复用，其余生成 `{reasoningEffort: level}`，从而流入 OpenCode `variants`、Codex `reasoningLevels`、Grok `reasoningEfforts`、Pi/DSH `thinkingLevelMap` / `reasoningEfforts`、OMP `thinking`；声明档位同时把该模型的 `reasoning` 视为开启。
 - 7 个命令（`plugins_model_routes_*` / `plugins_model_router_*`）收口在 `plugins::invoke_handler`，禁止进 `lib.rs`。
 - 路由策略字段（`loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs`）只由 `store::set_model_router_settings` 写入；通用 `save_plugin_settings` 必须保留 DB 中的旧值，否则设置页整包保存会覆盖策略。
 - `plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 对 `model-router` 使用由已启用路由生成的虚拟 `PluginProviderRow`，不启动 Bun；没有已启用路由时报「请先在模型路由中至少启用一个模型」。

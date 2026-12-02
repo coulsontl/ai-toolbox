@@ -624,11 +624,23 @@ pub async fn fetch_provider_models(
     state: tauri::State<'_, SqliteDbState>,
     request: FetchModelsRequest,
 ) -> Result<FetchModelsResponse, String> {
+    fetch_provider_models_with_db(state.inner(), request).await
+}
+
+/// Shared body of [`fetch_provider_models`], also reused by custom channels.
+///
+/// Kept separate from the Tauri command so callers that already hold a
+/// [`SqliteDbState`] (or are not Tauri commands at all) can discover models
+/// through the exact same auth/proxy/parsing path.
+pub(crate) async fn fetch_provider_models_with_db(
+    state: &SqliteDbState,
+    request: FetchModelsRequest,
+) -> Result<FetchModelsResponse, String> {
     // Pi / OMP credentials are resolved in that tool's own runtime, so they are
     // resolved before the provider fallback to keep another tool's stored
     // credential out of the config value syntax.
     let (api_key, headers) = resolve_credentials(
-        &state,
+        state,
         request.provider_id.as_deref(),
         request.api_key.as_deref(),
         request.headers.as_ref(),
@@ -648,7 +660,7 @@ pub async fn fetch_provider_models(
         && matches!(request.sdk_type.as_deref(), Some("@ai-sdk/google"));
 
     // Create HTTP client with timeout and proxy support
-    let client = http_client::client_with_timeout(&state, 30).await?;
+    let client = http_client::client_with_timeout(state, 30).await?;
 
     // Build request URL based on API type and SDK type
     // Use custom_url if provided, otherwise calculate it
@@ -1504,6 +1516,20 @@ pub(crate) async fn run_connectivity_test_for_model(
     request: &ConnectivityTestRequest,
     model_id: &str,
 ) -> ConnectivityTestResult {
+    run_connectivity_test_for_model_with_body_transform(client, request, model_id, None).await
+}
+
+/// Same probe as [`run_connectivity_test_for_model`], with an optional hook to
+/// rewrite the final request body before it is sent.
+///
+/// Custom channels use it to apply their `transformOptions` / `bodyOverrides`
+/// so the probe exercises the exact shape the gateway would forward.
+pub(crate) async fn run_connectivity_test_for_model_with_body_transform(
+    client: &reqwest::Client,
+    request: &ConnectivityTestRequest,
+    model_id: &str,
+    body_transform: Option<&(dyn Fn(&mut Value) + Sync)>,
+) -> ConnectivityTestResult {
     let start_time = Instant::now();
     let stream_enabled = request.streaming();
     let npm = request.effective_npm();
@@ -1550,6 +1576,9 @@ pub(crate) async fn run_connectivity_test_for_model(
     }
     if let Some(user_id) = anthropic_user_id.as_deref() {
         ensure_anthropic_metadata(&mut body, user_id);
+    }
+    if let Some(transform) = body_transform {
+        transform(&mut body);
     }
 
     let mut req_builder = client.post(&url).json(&body);

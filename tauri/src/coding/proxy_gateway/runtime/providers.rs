@@ -42,7 +42,7 @@ fn selection_manifest_cache() -> &'static Mutex<HashMap<String, SelectionManifes
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct UpstreamProvider {
     pub(crate) cli_key: GatewayCliKey,
     pub(crate) id: String,
@@ -1378,6 +1378,8 @@ fn provider_meta_from_record(
         .map(|value| normalize_pricing_model_source(&value))
         .unwrap_or_else(|| default_pricing_model_source.clone()),
         custom_headers: custom_headers_from_meta(meta_value),
+        body_overrides: None,
+        transform_options: None,
         model_rewrites: model_rewrites_from_meta(meta_value),
         model_service_tiers: model_service_tiers_from_meta(meta_value),
         declared_models: Vec::new(),

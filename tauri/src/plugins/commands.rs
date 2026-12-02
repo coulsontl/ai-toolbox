@@ -10,6 +10,7 @@ use crate::db::SqliteDbState;
 use super::bun_host::auth::{self, PluginAccountSummary};
 use super::bun_host::{BunHostStatus, RuntimeLogEntry};
 use super::bun_runtime::{BunPathProbe, BunRuntimeStatus};
+use super::credential_schedule::{schedule_strategy_or_default, DEFAULT_SCHEDULE_STRATEGY};
 use super::gateway_bridge;
 use super::installer;
 use super::market;
@@ -71,11 +72,13 @@ fn attach_provider_option_values(db: &SqliteDbState, listing: Value) -> Result<V
     Ok(Value::Array(rows))
 }
 
-/// Attach the effective channel-level auto check-in switch to each provider
-/// row. Resolution includes the legacy account-level fallback, so the UI can
-/// show one switch per channel without a second request.
-fn attach_provider_auto_checkin(db: &SqliteDbState, listing: Value) -> Result<Value, String> {
+/// Attach the effective channel-level settings to each provider row: the auto
+/// check-in switch (including the legacy account-level fallback) and the
+/// account scheduling strategy. Both are persisted outside the host listing,
+/// so they must be merged in here for every provider list response.
+fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value, String> {
     let switches = store::resolve_provider_auto_checkin(db)?;
+    let strategies = store::get_plugin_settings(db)?.provider_account_strategy;
     let Some(rows) = listing.as_array() else {
         return Ok(listing);
     };
@@ -84,9 +87,21 @@ fn attach_provider_auto_checkin(db: &SqliteDbState, listing: Value) -> Result<Va
         .map(|row| {
             let mut row = row.clone();
             if let Some(object) = row.as_object_mut() {
-                let provider_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-                let enabled = switches.get(provider_id).copied().unwrap_or(false);
+                let provider_id = object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let enabled = switches.get(&provider_id).copied().unwrap_or(false);
                 object.insert("autoCheckin".to_string(), Value::Bool(enabled));
+                let strategy = strategies
+                    .get(&provider_id)
+                    .map(|strategy| schedule_strategy_or_default(strategy))
+                    .unwrap_or(DEFAULT_SCHEDULE_STRATEGY);
+                object.insert(
+                    "accountStrategy".to_string(),
+                    Value::String(strategy.to_string()),
+                );
             }
             row
         })
@@ -1102,7 +1117,7 @@ pub async fn plugins_list_providers(
     let params = gateway_bridge::provider_listing_params(&manager).await?;
     let listing = manager.host().providers(params).await?;
     let listing = attach_provider_option_values(manager.db(), listing)?;
-    attach_provider_auto_checkin(manager.db(), listing)
+    attach_provider_settings(manager.db(), listing)
 }
 
 #[tauri::command]
@@ -1120,7 +1135,7 @@ pub async fn plugins_refresh_provider_models(
     let params = gateway_bridge::provider_listing_params(&manager).await?;
     let listing = manager.host().providers(params).await?;
     let listing = attach_provider_option_values(manager.db(), listing)?;
-    attach_provider_auto_checkin(manager.db(), listing)
+    attach_provider_settings(manager.db(), listing)
 }
 
 #[tauri::command]
@@ -1414,6 +1429,95 @@ pub fn plugins_set_provider_auto_checkin(
     enabled: bool,
 ) -> Result<bool, String> {
     store::set_provider_auto_checkin(manager.db(), &provider_id, enabled)
+}
+
+/// Persist one channel-level account scheduling strategy and return its
+/// canonical spelling.
+#[tauri::command]
+pub fn plugins_set_provider_account_strategy(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    strategy: String,
+) -> Result<String, String> {
+    store::set_provider_account_strategy(manager.db(), &provider_id, &strategy)
+}
+
+/// Persist the display order of one provider's accounts.
+///
+/// `account_keys` is the user's order. Keys that do not belong to this
+/// provider are dropped; the provider's accounts missing from the list keep
+/// their current relative order after the listed ones. Every account gets a
+/// contiguous `sort_index`, creating default metadata when it has none.
+fn reorder_plugin_accounts(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    plugin_id: &str,
+    account_keys: &[String],
+) -> Result<Vec<PluginAccountSummary>, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let plugin_id = plugin_id.trim();
+    if plugin_id.is_empty() {
+        return Err("Plugin id cannot be empty".to_string());
+    }
+    let accounts = auth::list_accounts(manager.db(), manager.paths())?;
+    let provider_accounts = accounts
+        .iter()
+        .filter(|account| account.provider == provider_id)
+        .map(|account| account.account.clone())
+        .collect::<Vec<_>>();
+
+    let mut ordered: Vec<String> = Vec::with_capacity(provider_accounts.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for key in account_keys {
+        let key = key.trim();
+        if key.is_empty()
+            || !provider_accounts.iter().any(|account| account == key)
+            || !seen.insert(key.to_string())
+        {
+            continue;
+        }
+        ordered.push(key.to_string());
+    }
+    for account in provider_accounts {
+        if seen.insert(account.clone()) {
+            ordered.push(account);
+        }
+    }
+
+    let mut metas = store::list_account_metas(manager.db())?
+        .into_iter()
+        .map(|meta| (meta.id.clone(), meta))
+        .collect::<HashMap<_, _>>();
+    for (index, account_key) in ordered.iter().enumerate() {
+        let mut meta = metas.remove(account_key).unwrap_or_else(|| PluginAccountMetaRecord {
+            id: account_key.clone(),
+            plugin_id: plugin_id.to_string(),
+            provider_id: provider_id.to_string(),
+            ..PluginAccountMetaRecord::default()
+        });
+        if meta.plugin_id.trim().is_empty() {
+            meta.plugin_id = plugin_id.to_string();
+        }
+        if meta.provider_id.trim().is_empty() {
+            meta.provider_id = provider_id.to_string();
+        }
+        meta.sort_index = index as i64;
+        store::upsert_account_meta(manager.db(), &meta)?;
+    }
+    auth::list_accounts(manager.db(), manager.paths())
+}
+
+#[tauri::command]
+pub fn plugins_reorder_accounts(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    plugin_id: String,
+    account_keys: Vec<String>,
+) -> Result<Vec<PluginAccountSummary>, String> {
+    reorder_plugin_accounts(manager.inner(), &provider_id, &plugin_id, &account_keys)
 }
 
 #[tauri::command]
@@ -1876,12 +1980,96 @@ mod tests {
             {"id": "unknown", "name": "Unknown"},
             "not-an-object",
         ]);
-        let merged = attach_provider_auto_checkin(&db, listing).unwrap();
+        store::set_provider_account_strategy(&db, "demo", "priority").unwrap();
+
+        let merged = attach_provider_settings(&db, listing).unwrap();
         let rows = merged.as_array().unwrap();
         assert_eq!(rows[0]["autoCheckin"], true);
         assert_eq!(rows[1]["autoCheckin"], false);
         assert_eq!(rows[2]["autoCheckin"], false);
         assert_eq!(rows[3], json!("not-an-object"));
+        assert_eq!(rows[0]["accountStrategy"], "priority");
+        assert_eq!(rows[1]["accountStrategy"], "round_robin");
+        assert_eq!(rows[2]["accountStrategy"], "round_robin");
+    }
+
+    fn provider_order_test_manager() -> (tempfile::TempDir, crate::plugins::PluginManagerState) {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            json!({
+                "demo": { "type": "oauth", "access": "one" },
+                "demo#2": { "type": "oauth", "access": "two" },
+                "demo#3": { "type": "oauth", "access": "three" },
+                "other": { "type": "api", "key": "four" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (root, manager)
+    }
+
+    #[test]
+    fn reorder_accounts_persists_sort_indices_in_list_accounts_order() {
+        let (_root, manager) = provider_order_test_manager();
+        let accounts = reorder_plugin_accounts(
+            &manager,
+            "demo",
+            "demo-plugin",
+            &["demo#3".to_string(), "demo".to_string()],
+        )
+        .expect("reorder accounts");
+
+        let demo_order = accounts
+            .iter()
+            .filter(|account| account.provider == "demo")
+            .map(|account| account.account.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            demo_order,
+            vec!["demo#3", "demo", "demo#2"],
+            "listed accounts come first; unlisted ones keep their trailing order"
+        );
+        assert_eq!(
+            accounts
+                .iter()
+                .filter(|account| account.provider == "demo")
+                .map(|account| account.sort_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // The freshly created metadata is enabled and scoped to the provider.
+        let metas = store::list_account_metas(manager.db()).unwrap();
+        let demo3 = metas
+            .iter()
+            .find(|meta| meta.id == "demo#3")
+            .expect("metadata created for the reordered account");
+        assert!(demo3.enabled);
+        assert_eq!(demo3.plugin_id, "demo-plugin");
+        assert_eq!(demo3.provider_id, "demo");
+        assert_eq!(
+            gateway_bridge::enabled_accounts(&manager, "demo").unwrap(),
+            vec![
+                "demo#3".to_string(),
+                "demo".to_string(),
+                "demo#2".to_string()
+            ]
+        );
+
+        // A second reorder with an empty list keeps the current order stable.
+        let again = reorder_plugin_accounts(&manager, "demo", "demo-plugin", &[]).unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .filter(|account| account.provider == "demo")
+                .map(|account| account.account.as_str())
+                .collect::<Vec<_>>(),
+            vec!["demo#3", "demo", "demo#2"]
+        );
     }
 
     #[test]
@@ -1897,7 +2085,7 @@ mod tests {
             },
         )
         .unwrap();
-        let merged = attach_provider_auto_checkin(&db, json!([{"id": "demo"}])).unwrap();
+        let merged = attach_provider_settings(&db, json!([{"id": "demo"}])).unwrap();
         assert_eq!(merged[0]["autoCheckin"], true);
     }
 

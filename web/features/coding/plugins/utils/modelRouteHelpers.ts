@@ -449,12 +449,15 @@ export function computePriorityWeightPreview<T extends ModelRouteWeightedTarget>
 
 /**
  * Count distinct channels a route can currently reach: the rule is enabled,
- * the channel still exists, and at least one account is signed in.
+ * the channel still exists, and at least one account is signed in — unless the
+ * channel is accountless (a user-defined channel authenticates with its own
+ * API key, so it is usable without a plugin sign-in).
  */
 export function countAvailableRouteChannels(
   targets: ReadonlyArray<Pick<ModelRouteTarget, 'providerId' | 'enabled'>>,
   availableProviderIds: ReadonlySet<string>,
   accountCountByProvider: Readonly<Record<string, number>>,
+  accountlessProviderIds: ReadonlySet<string> = new Set(),
 ): number {
   const reachable = new Set<string>();
   for (const target of targets) {
@@ -464,7 +467,8 @@ export function countAvailableRouteChannels(
     if (!availableProviderIds.has(target.providerId)) {
       continue;
     }
-    if ((accountCountByProvider[target.providerId] ?? 0) <= 0) {
+    const hasAccount = (accountCountByProvider[target.providerId] ?? 0) > 0;
+    if (!hasAccount && !accountlessProviderIds.has(target.providerId)) {
       continue;
     }
     reachable.add(target.providerId);
@@ -474,6 +478,21 @@ export function countAvailableRouteChannels(
 
 // ---- model card -------------------------------------------------------------
 
+/** Thinking levels the model router can advertise for a route. */
+export const MODEL_ROUTE_REASONING_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export type ModelRouteReasoningEffort = (typeof MODEL_ROUTE_REASONING_EFFORTS)[number];
+
+const REASONING_EFFORT_SET: ReadonlySet<string> = new Set(MODEL_ROUTE_REASONING_EFFORTS);
+
 /** Blank capability card used by the create form and for legacy records. */
 export const DEFAULT_MODEL_ROUTE_CARD: PluginModelRouteCard = {
   contextLimit: null,
@@ -481,10 +500,48 @@ export const DEFAULT_MODEL_ROUTE_CARD: PluginModelRouteCard = {
   toolCall: false,
   vision: false,
   reasoning: false,
+  reasoningEfforts: [],
   temperature: true,
   inputModalities: ['text'],
   outputModalities: ['text'],
 };
+
+/** Keep only supported levels, de-duplicated and in canonical order. */
+function normalizeReasoningEfforts(
+  values: readonly string[] | undefined,
+): ModelRouteReasoningEffort[] {
+  const seen = new Set<string>();
+  for (const value of values ?? []) {
+    const token = value.trim().toLowerCase();
+    if (REASONING_EFFORT_SET.has(token)) {
+      seen.add(token);
+    }
+  }
+  return MODEL_ROUTE_REASONING_EFFORTS.filter((level) => seen.has(level));
+}
+
+/**
+ * Effort levels declared by a preset's variants.
+ *
+ * Variant keys are matched case-insensitively against the supported levels;
+ * explicitly disabled variants are skipped so a preset never advertises a
+ * level the provider has turned off.
+ */
+export function collectPresetReasoningEfforts(
+  variants: PresetModel['variants'],
+): ModelRouteReasoningEffort[] {
+  const found = new Set<string>();
+  for (const [key, variant] of Object.entries(variants ?? {})) {
+    if (variant?.disabled) {
+      continue;
+    }
+    const level = key.trim().toLowerCase();
+    if (REASONING_EFFORT_SET.has(level)) {
+      found.add(level);
+    }
+  }
+  return MODEL_ROUTE_REASONING_EFFORTS.filter((level) => found.has(level));
+}
 
 const positiveLimitOrNull = (value: number | null | undefined): number | null => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -523,6 +580,7 @@ export function normalizeModelRouteCard(
     toolCall: Boolean(card?.toolCall),
     vision: Boolean(card?.vision) || resolvedInputs.includes('image'),
     reasoning: Boolean(card?.reasoning),
+    reasoningEfforts: normalizeReasoningEfforts(card?.reasoningEfforts),
     temperature: card?.temperature !== false,
     inputModalities: resolvedInputs,
     outputModalities: outputModalities.length > 0 ? outputModalities : ['text'],
@@ -625,6 +683,7 @@ export function presetModelToRouteFields(
       toolCall: Boolean(preset.tool_call),
       vision: Boolean(preset.attachment) || inputModalities.includes('image'),
       reasoning: Boolean(preset.reasoning),
+      reasoningEfforts: collectPresetReasoningEfforts(preset.variants),
       temperature: preset.temperature !== false,
       inputModalities,
       outputModalities,

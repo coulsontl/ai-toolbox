@@ -21,10 +21,6 @@
   gap: 12px;
 }
 
-.formFieldRowTop {
-  align-items: start;
-}
-
 .selectWide {
   min-width: 280px;
   max-width: 100%;
@@ -80,7 +76,7 @@
 
 .editorGrid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
   align-items: start;
   gap: 0 20px;
 }
@@ -95,6 +91,19 @@
 .editorColumnRight {
   padding-left: 20px;
   border-left: 1px solid var(--pl-divider);
+}
+
+/* Narrow left column: label above control keeps long labels and inputs legible. */
+.verticalField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.fieldInput {
+  width: 100%;
+  resize: vertical;
 }
 
 .editorCardHeader {
@@ -134,14 +143,20 @@
 }
 
 .capabilityGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.effortGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
   gap: 6px 10px;
 }
 
 .modalityGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 12px;
 }
 
@@ -161,8 +176,10 @@
 
 .modalityList {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
 }
 
 .limitGrid {
@@ -313,10 +330,11 @@
 .targetRow {
   display: grid;
   grid-template-columns:
-    minmax(140px, 1.1fr)
-    minmax(150px, 1.2fr)
-    84px
-    84px
+    minmax(160px, 1.15fr)
+    minmax(180px, 1.35fr)
+    104px
+    66px
+    72px
     48px
     32px;
   align-items: center;
@@ -334,6 +352,10 @@
   line-height: 1.35;
 }
 
+.targetLabelCenter {
+  text-align: center;
+}
+
 .targetRow {
   min-width: 0;
 }
@@ -343,15 +365,29 @@
 }
 
 .targetModelCell {
+  min-width: 0;
+}
+
+.targetProtocolCell {
   display: flex;
   min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
+  align-items: center;
+}
+
+.protocolEmpty {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.targetSwitchCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
 }
 
 .fieldWarning {
-  flex-basis: 100%;
   color: var(--pl-warning);
   font-size: 10.5px;
   line-height: 1.45;
@@ -387,8 +423,11 @@
 
 .previewGroups {
   display: flex;
+  max-height: 320px;
   flex-direction: column;
   gap: 8px;
+  overflow: auto;
+  padding-right: 2px;
 }
 
 .previewGroup {

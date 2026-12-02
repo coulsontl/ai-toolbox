@@ -32,6 +32,7 @@ use crate::db::SqliteDbState;
 
 use super::bun_host::auth::list_accounts;
 use super::bun_host::protocol::CapturedWireRequest;
+use super::credential_schedule::{ChannelScheduleStrategy, CredentialSlotRouter};
 use super::store;
 use super::types::PluginAccountMetaRecord;
 use super::PluginManagerState;
@@ -168,13 +169,15 @@ const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Upper bound on account switches for one logical request (429 only).
 const MAX_ACCOUNT_SWITCHES: usize = 4;
 
-/// In-memory account selection state: a per-provider round-robin cursor and
-/// a rate-limit cooldown table. Nothing here is persisted; a restart simply
-/// starts the rotation over.
+/// In-memory account selection state: the shared credential-slot router with
+/// a per-provider cursor, cooldown table and sticky bindings.
+///
+/// Nothing here is persisted; a restart simply starts the rotation over. The
+/// scheduling mode itself comes from `PluginSettings.provider_account_strategy`
+/// and is passed in by the caller.
 #[derive(Default)]
 pub struct PluginAccountRouter {
-    cursors: Mutex<HashMap<String, usize>>,
-    cooldowns: Mutex<HashMap<String, Instant>>,
+    inner: CredentialSlotRouter,
 }
 
 impl PluginAccountRouter {
@@ -182,7 +185,7 @@ impl PluginAccountRouter {
         Self::default()
     }
 
-    /// Pick the account for one attempt.
+    /// Pick the account for one attempt with the legacy round-robin schedule.
     ///
     /// `candidates` are the provider's enabled, signed-in account keys in
     /// display order. An empty list means the provider authenticates without
@@ -194,6 +197,29 @@ impl PluginAccountRouter {
         pinned: Option<&str>,
         candidates: &[String],
     ) -> String {
+        self.select_with_session(
+            provider_id,
+            strategy,
+            pinned,
+            ChannelScheduleStrategy::RoundRobin,
+            None,
+            candidates,
+        )
+    }
+
+    /// Pick the account for one attempt under an explicit scheduling mode.
+    ///
+    /// `Single` keeps the old pin semantics and never consults `schedule`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_with_session(
+        &self,
+        provider_id: &str,
+        strategy: PluginAccountStrategy,
+        pinned: Option<&str>,
+        schedule: ChannelScheduleStrategy,
+        session_key: Option<&str>,
+        candidates: &[String],
+    ) -> String {
         if candidates.is_empty() {
             return provider_id.to_string();
         }
@@ -203,41 +229,21 @@ impl PluginAccountRouter {
             }
             return candidates[0].clone();
         }
+        self.inner
+            .select(provider_id, schedule, session_key, candidates)
+            .unwrap_or_else(|| provider_id.to_string())
+    }
 
-        let now = Instant::now();
-        let mut cooldowns = self
-            .cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cooldowns.retain(|_, until| *until > now);
-        let is_available =
-            |account: &String| !cooldowns.contains_key(&cooldown_key(provider_id, account));
-
-        let mut cursor = self
-            .cursors
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let start = cursor.get(provider_id).copied().unwrap_or(0);
-        for offset in 0..candidates.len() {
-            let index = (start + offset) % candidates.len();
-            if is_available(&candidates[index]) {
-                cursor.insert(provider_id.to_string(), index + 1);
-                return candidates[index].clone();
-            }
-        }
-        // Every account is cooling down: use the one that frees up first so
-        // the request is still attempted rather than failing locally.
-        let soonest = candidates
-            .iter()
-            .min_by_key(|account| {
-                cooldowns
-                    .get(&cooldown_key(provider_id, account))
-                    .copied()
-                    .unwrap_or(now)
-            })
-            .cloned()
-            .unwrap_or_else(|| provider_id.to_string());
-        soonest
+    /// Record one successful request for the account that served it.
+    pub fn record_success(
+        &self,
+        provider_id: &str,
+        schedule: ChannelScheduleStrategy,
+        session_key: Option<&str>,
+        account: &str,
+    ) {
+        self.inner
+            .record_success(provider_id, schedule, session_key, account);
     }
 
     /// Cool an account down after the upstream answered 429.
@@ -248,34 +254,13 @@ impl PluginAccountRouter {
     /// Cool an account down for an explicit duration (a `Retry-After`, or a
     /// sign-in the host marked expired).
     pub fn mark_rate_limited_for(&self, provider_id: &str, account: &str, duration: Duration) {
-        let mut cooldowns = self
-            .cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cooldowns.insert(
-            cooldown_key(provider_id, account),
-            Instant::now() + duration,
-        );
+        self.inner.mark_cooldown(provider_id, account, duration);
     }
 
     /// The accounts of `provider_id` that are currently cooling down.
     pub fn cooling_down(&self, provider_id: &str) -> Vec<String> {
-        let now = Instant::now();
-        let prefix = format!("{provider_id}\u{1}");
-        let mut cooldowns = self
-            .cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cooldowns.retain(|_, until| *until > now);
-        cooldowns
-            .keys()
-            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
-            .collect()
+        self.inner.cooling_down(provider_id)
     }
-}
-
-fn cooldown_key(provider_id: &str, account: &str) -> String {
-    format!("{provider_id}\u{1}{account}")
 }
 
 /// Whether an account's cached quota snapshot says it has nothing left to
@@ -802,10 +787,35 @@ pub fn enabled_accounts(
         .collect())
 }
 
+/// The channel-level scheduling mode of one plugin provider.
+///
+/// `Single` channels never consult it: their pinned account stays authoritative.
+pub fn provider_account_schedule(
+    manager: &PluginManagerState,
+    reference: &PluginProviderRef,
+) -> ChannelScheduleStrategy {
+    if reference.account_strategy != PluginAccountStrategy::AutoRotate {
+        return ChannelScheduleStrategy::RoundRobin;
+    }
+    store::resolve_provider_account_strategy(manager.db(), &reference.provider_id)
+        .map(|strategy| ChannelScheduleStrategy::from_name_or_default(&strategy))
+        .unwrap_or_default()
+}
+
 /// Pick the account one request will start on.
 pub fn select_plugin_account(
     manager: &PluginManagerState,
     reference: &PluginProviderRef,
+) -> String {
+    select_plugin_account_with_session(manager, reference, None)
+}
+
+/// Pick the account one request will start on, honoring the provider's
+/// configured scheduling mode and (for `sticky`) the request's session.
+pub fn select_plugin_account_with_session(
+    manager: &PluginManagerState,
+    reference: &PluginProviderRef,
+    session_key: Option<&str>,
 ) -> String {
     let candidates = enabled_accounts(manager, &reference.provider_id).unwrap_or_default();
     let selectable = preferred_account_candidates(
@@ -814,10 +824,12 @@ pub fn select_plugin_account(
         &candidates,
         chrono::Utc::now(),
     );
-    manager.gateway().accounts.select(
+    manager.gateway().accounts.select_with_session(
         &reference.provider_id,
         reference.account_strategy,
         reference.account_key.as_deref(),
+        provider_account_schedule(manager, reference),
+        session_key,
         &selectable,
     )
 }
@@ -883,6 +895,7 @@ pub async fn send_via_plugin_host_with_capture(
         body,
         proxy,
         initial_account,
+        None,
         capture,
         |_account| std::future::ready(true),
     )
@@ -908,6 +921,7 @@ pub async fn send_via_plugin_host_with_account_check<F, Fut>(
     body: &[u8],
     proxy: Option<&str>,
     initial_account: &str,
+    session_key: Option<&str>,
     capture: Option<PluginRequestCapture>,
     mut allow_account: F,
 ) -> Result<PluginFetchReply, String>
@@ -916,6 +930,7 @@ where
     Fut: Future<Output = bool> + Send,
 {
     let capture = capture.filter(|capture| capture.headers || capture.body);
+    let schedule = provider_account_schedule(manager, reference);
     let candidates = enabled_accounts(manager, &reference.provider_id)?;
     // Rotation prefers accounts whose cached quota is not used up; a fresh
     // snapshot is not required — the persisted one is the conservative guess
@@ -976,6 +991,8 @@ where
                     if let Some(next) = select_allowed_account(
                         manager,
                         reference,
+                        schedule,
+                        session_key,
                         &selectable,
                         &account,
                         &mut allow_account,
@@ -1020,6 +1037,8 @@ where
             if let Some(next) = select_allowed_account(
                 manager,
                 reference,
+                schedule,
+                session_key,
                 &selectable,
                 &account,
                 &mut allow_account,
@@ -1037,6 +1056,14 @@ where
         manager
             .gateway()
             .clear_sign_in_notified(&reference.provider_id, &account);
+        if response.status < 400 {
+            manager.gateway().accounts.record_success(
+                &reference.provider_id,
+                schedule,
+                session_key,
+                &account,
+            );
+        }
         return Ok(PluginFetchReply {
             status: response.status,
             headers: plugin_headers(&response.headers),
@@ -1056,9 +1083,12 @@ where
 /// `{ skip: true }`) are removed from this attempt's pool, and the search
 /// continues until one is accepted or none is left. `None` means "keep the
 /// current reply": every remaining candidate is cooling down or vetoed.
+#[allow(clippy::too_many_arguments)]
 async fn select_allowed_account<F, Fut>(
     manager: &PluginManagerState,
     reference: &PluginProviderRef,
+    schedule: ChannelScheduleStrategy,
+    session_key: Option<&str>,
     candidates: &[String],
     current: &str,
     allow_account: &mut F,
@@ -1073,10 +1103,12 @@ where
         .cloned()
         .collect();
     while !pool.is_empty() {
-        let next = manager.gateway().accounts.select(
+        let next = manager.gateway().accounts.select_with_session(
             &reference.provider_id,
             reference.account_strategy,
             reference.account_key.as_deref(),
+            schedule,
+            session_key,
             &pool,
         );
         if !pool.iter().any(|account| account == &next) {
@@ -1130,7 +1162,13 @@ fn notify_sign_in_expired(
 /// The `Retry-After` of a plugin reply, as a cooldown. Accepts decimal
 /// seconds and an HTTP-date, and clamps to 5s..=1h.
 pub fn parse_retry_after(headers: &[(String, String)], now: SystemTime) -> Option<Duration> {
-    let raw = header_value(headers, "retry-after")?;
+    parse_retry_after_header(header_value(headers, "retry-after"), now)
+}
+
+/// A single `Retry-After` value as a clamped cooldown. Shared with the custom
+/// channel key rotation, which reads the header from a `reqwest` response.
+pub fn parse_retry_after_header(value: Option<&str>, now: SystemTime) -> Option<Duration> {
+    let raw = value.map(str::trim).filter(|value| !value.is_empty())?;
     let duration = if let Ok(seconds) = raw.parse::<u64>() {
         Duration::from_secs(seconds)
     } else {
@@ -1528,16 +1566,202 @@ mod tests {
 
         // The plugin vetoes `demo#2`, so the rotation moves on to `demo#3`.
         let mut veto_second = |account: String| async move { account != "demo#2" };
-        let picked =
-            select_allowed_account(&manager, &reference, &accounts, "demo", &mut veto_second).await;
+        let picked = select_allowed_account(
+            &manager,
+            &reference,
+            ChannelScheduleStrategy::RoundRobin,
+            None,
+            &accounts,
+            "demo",
+            &mut veto_second,
+        )
+        .await;
         assert_eq!(picked.as_deref(), Some("demo#3"));
 
         // Every candidate vetoed: the caller keeps its current reply.
         let mut veto_all = |_account: String| async move { false };
         assert_eq!(
-            select_allowed_account(&manager, &reference, &accounts, "demo", &mut veto_all).await,
+            select_allowed_account(
+                &manager,
+                &reference,
+                ChannelScheduleStrategy::RoundRobin,
+                None,
+                &accounts,
+                "demo",
+                &mut veto_all,
+            )
+            .await,
             None
         );
+    }
+
+    fn select_scheduled(
+        router: &PluginAccountRouter,
+        schedule: ChannelScheduleStrategy,
+        session_key: Option<&str>,
+    ) -> String {
+        router.select_with_session(
+            "demo",
+            PluginAccountStrategy::AutoRotate,
+            None,
+            schedule,
+            session_key,
+            &candidates(),
+        )
+    }
+
+    #[test]
+    fn sticky_schedule_pins_a_session_until_its_slot_cools() {
+        let router = PluginAccountRouter::new();
+        let first = select_scheduled(&router, ChannelScheduleStrategy::Sticky, Some("session-1"));
+        assert!(candidates().contains(&first));
+        for _ in 0..5 {
+            assert_eq!(
+                select_scheduled(&router, ChannelScheduleStrategy::Sticky, Some("session-1")),
+                first
+            );
+        }
+
+        // A cooling pinned slot is replaced and the session rebinds, even after
+        // the original slot recovers.
+        router.mark_rate_limited("demo", &first);
+        let rebound = select_scheduled(&router, ChannelScheduleStrategy::Sticky, Some("session-1"));
+        assert_ne!(rebound, first);
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Sticky, Some("session-1")),
+            rebound
+        );
+    }
+
+    #[test]
+    fn random_schedule_varies_between_requests() {
+        let router = PluginAccountRouter::new();
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            seen.insert(select_scheduled(
+                &router,
+                ChannelScheduleStrategy::Random,
+                None,
+            ));
+        }
+        assert_eq!(seen.len(), candidates().len());
+    }
+
+    #[test]
+    fn priority_schedule_takes_the_first_available_in_order() {
+        let router = PluginAccountRouter::new();
+        for _ in 0..2 {
+            assert_eq!(
+                select_scheduled(&router, ChannelScheduleStrategy::Priority, None),
+                "demo"
+            );
+        }
+        router.mark_rate_limited("demo", "demo");
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Priority, None),
+            "demo#2"
+        );
+        router.mark_rate_limited("demo", "demo#2");
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Priority, None),
+            "demo#3"
+        );
+    }
+
+    #[test]
+    fn fixed_schedule_holds_its_slot_until_it_cools() {
+        let router = PluginAccountRouter::new();
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Fixed, None),
+            "demo"
+        );
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Fixed, None),
+            "demo"
+        );
+        router.mark_rate_limited("demo", "demo");
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Fixed, None),
+            "demo#2"
+        );
+        router.mark_rate_limited_for("demo", "demo", Duration::ZERO);
+        assert_eq!(
+            select_scheduled(&router, ChannelScheduleStrategy::Fixed, None),
+            "demo#2",
+            "a recovered earlier slot must not pull the cursor back"
+        );
+    }
+
+    #[test]
+    fn round_robin_on_success_advances_only_after_a_successful_request() {
+        let router = PluginAccountRouter::new();
+        let schedule = ChannelScheduleStrategy::RoundRobinOnSuccess;
+        assert_eq!(select_scheduled(&router, schedule, None), "demo");
+        assert_eq!(select_scheduled(&router, schedule, None), "demo");
+        router.record_success("demo", schedule, None, "demo");
+        assert_eq!(select_scheduled(&router, schedule, None), "demo#2");
+        router.record_success("demo", schedule, None, "demo#2");
+        assert_eq!(select_scheduled(&router, schedule, None), "demo#3");
+    }
+
+    #[test]
+    fn every_schedule_falls_back_to_the_soonest_recovery_when_all_cool() {
+        let router = PluginAccountRouter::new();
+        router.mark_rate_limited_for("demo", "demo", Duration::from_secs(10));
+        router.mark_rate_limited_for("demo", "demo#2", Duration::from_secs(20));
+        router.mark_rate_limited_for("demo", "demo#3", Duration::from_secs(30));
+        for schedule in [
+            ChannelScheduleStrategy::Sticky,
+            ChannelScheduleStrategy::Random,
+            ChannelScheduleStrategy::RoundRobin,
+            ChannelScheduleStrategy::RoundRobinOnSuccess,
+            ChannelScheduleStrategy::Priority,
+            ChannelScheduleStrategy::Fixed,
+        ] {
+            assert_eq!(
+                select_scheduled(&router, schedule, Some("session-1")),
+                "demo",
+                "{schedule:?} must fall back to the soonest recovery"
+            );
+        }
+    }
+
+    #[test]
+    fn single_strategy_ignores_the_channel_schedule_and_keeps_its_pin() {
+        let router = PluginAccountRouter::new();
+        let accounts = candidates();
+        for schedule in [
+            ChannelScheduleStrategy::Sticky,
+            ChannelScheduleStrategy::Random,
+            ChannelScheduleStrategy::RoundRobin,
+            ChannelScheduleStrategy::RoundRobinOnSuccess,
+            ChannelScheduleStrategy::Priority,
+            ChannelScheduleStrategy::Fixed,
+        ] {
+            assert_eq!(
+                router.select_with_session(
+                    "demo",
+                    PluginAccountStrategy::Single,
+                    Some("demo#3"),
+                    schedule,
+                    Some("session-1"),
+                    &accounts,
+                ),
+                "demo#3"
+            );
+            // A missing pinned key still falls back to the first account.
+            assert_eq!(
+                router.select_with_session(
+                    "demo",
+                    PluginAccountStrategy::Single,
+                    Some("missing"),
+                    schedule,
+                    Some("session-1"),
+                    &accounts,
+                ),
+                "demo"
+            );
+        }
     }
 
     #[test]

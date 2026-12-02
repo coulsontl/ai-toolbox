@@ -20,6 +20,7 @@ import {
   type PluginCliTarget,
   type PluginProviderRow,
 } from '@/services';
+import { isCustomChannelProvider } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { getPluginCliPath } from '../utils/pluginCliRoutes';
 import styles from './PluginModals.module.less';
@@ -106,7 +107,9 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
     setSelectedCliKeys([]);
     setDisplayName(provider.name || provider.id);
     setAccountStrategy(
-      provider.id === MODEL_ROUTER_PROVIDER_ID || accounts.length > 1
+      provider.id === MODEL_ROUTER_PROVIDER_ID
+        || isCustomChannelProvider(provider)
+        || accounts.length > 1
         ? 'auto_rotate'
         : 'single',
     );
@@ -121,9 +124,12 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
 
   const selectedTarget = (target: PluginCliTarget) => selectedCliKeys.includes(target.cliKey);
 
-  // The model router is a virtual built-in channel with no signed-in account
-  // of its own; the gateway resolves upstream accounts per route instead.
+  // The model router and custom channels are virtual channels with no
+  // signed-in account of their own: the router resolves upstream accounts per
+  // route, and custom channels authenticate with their own API key.
   const isModelRouterProvider = provider?.id === MODEL_ROUTER_PROVIDER_ID;
+  const isAccountlessProvider = isModelRouterProvider
+    || isCustomChannelProvider(provider);
 
   const selectedTargets = React.useMemo(
     () => targets.filter((target) => selectedCliKeys.includes(target.cliKey)),
@@ -137,7 +143,7 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
   );
   // File-direct CLIs always rotate accounts; only gateway takeovers honour the
   // strategy selector, and only when there is more than one account to choose.
-  const gatewayAccountStrategy = isModelRouterProvider
+  const gatewayAccountStrategy = isAccountlessProvider
     ? 'auto_rotate'
     : accounts.length > 1
       ? accountStrategy
@@ -184,7 +190,7 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
       setSubmitError(t('plugins.addToCli.needTarget'));
       return;
     }
-    if (accounts.length === 0 && !isModelRouterProvider) {
+    if (accounts.length === 0 && !isAccountlessProvider) {
       setSubmitError(t('plugins.addToCli.needAccount'));
       return;
     }

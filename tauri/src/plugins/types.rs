@@ -408,6 +408,12 @@ pub struct PluginSettings {
     /// channel, its explicit value wins from then on.
     #[serde(default)]
     pub provider_auto_checkin: HashMap<String, bool>,
+    /// Explicit per-provider account scheduling strategies, keyed by provider
+    /// id. Missing providers use `round_robin`. Written by
+    /// `store::set_provider_account_strategy`; the generic settings save
+    /// preserves the stored map.
+    #[serde(default)]
+    pub provider_account_strategy: HashMap<String, String>,
     /// Whether the background pass checks enabled, unpinned npm plugins.
     #[serde(default)]
     pub auto_update_enabled: bool,
@@ -437,6 +443,7 @@ impl Default for PluginSettings {
             npm_registry: default_npm_registry(),
             follow_app_proxy: true,
             provider_auto_checkin: HashMap::new(),
+            provider_account_strategy: HashMap::new(),
             auto_update_enabled: false,
             auto_update_interval_hours: default_auto_update_interval_hours(),
             last_auto_update_check_at: None,

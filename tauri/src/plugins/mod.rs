@@ -17,6 +17,8 @@ pub mod bun_host;
 pub mod bun_runtime;
 pub mod cli_integration;
 pub mod commands;
+pub mod credential_schedule;
+pub mod custom_channels;
 pub mod gateway_bridge;
 pub mod installer;
 pub mod market;
@@ -250,6 +252,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_account_checkin,
         commands::plugins_account_set_auto_checkin,
         commands::plugins_set_provider_auto_checkin,
+        commands::plugins_set_provider_account_strategy,
+        commands::plugins_reorder_accounts,
         commands::plugins_account_set_enabled,
         commands::plugins_set_provider_option,
         // Plugin tools -> central MCP server
@@ -272,6 +276,13 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_page_bridge_files,
         // Built-in model router: routes, policy and endpoint
         model_router::plugins_model_routes_list,
+        // User-defined custom channels (direct HTTP, no Bun host)
+        custom_channels::plugins_list_custom_channels,
+        custom_channels::plugins_create_custom_channel,
+        custom_channels::plugins_update_custom_channel,
+        custom_channels::plugins_delete_custom_channel,
+        custom_channels::plugins_fetch_custom_channel_models,
+        custom_channels::plugins_test_custom_channel_model,
         model_router::plugins_model_routes_upsert,
         model_router::plugins_model_routes_delete,
         model_router::plugins_model_routes_set_enabled,
