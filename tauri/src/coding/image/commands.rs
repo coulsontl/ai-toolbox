@@ -81,6 +81,7 @@ enum ImageProviderAdapter {
     OpenAiCompatible,
     Gemini,
     OpenAiResponses,
+    MiniMax,
 }
 
 impl ImageProviderAdapter {
@@ -89,6 +90,7 @@ impl ImageProviderAdapter {
             PROVIDER_KIND_OPENAI_COMPATIBLE => Ok(Self::OpenAiCompatible),
             PROVIDER_KIND_GEMINI => Ok(Self::Gemini),
             PROVIDER_KIND_OPENAI_RESPONSES => Ok(Self::OpenAiResponses),
+            "minimax" => Ok(Self::MiniMax),
             value => Err(format!("Unsupported image provider kind: {}", value)),
         }
     }
@@ -108,6 +110,7 @@ impl ImageProviderAdapter {
             Self::OpenAiCompatible => Err(format!("Unsupported image job mode: {}", mode)),
             Self::Gemini => Ok(format!("models/{}:generateContent", model_id.trim())),
             Self::OpenAiResponses => Ok("responses".to_string()),
+            Self::MiniMax => Ok("image_generation".to_string()),
         }
     }
 
@@ -142,7 +145,7 @@ impl ImageProviderAdapter {
     ) -> Result<String, String> {
         let request_path = self.resolve_request_path(channel, mode, model_id)?;
         match self {
-            Self::OpenAiCompatible | Self::OpenAiResponses => {
+            Self::OpenAiCompatible | Self::OpenAiResponses | Self::MiniMax => {
                 Ok(build_image_api_url(&channel.base_url, &request_path))
             }
             Self::Gemini => Ok(build_gemini_api_url(&channel.base_url, &request_path)),
@@ -168,7 +171,7 @@ impl ImageProviderAdapter {
                 "Content-Type": "application/json",
                 "Accept-Encoding": IMAGE_REQUEST_ACCEPT_ENCODING,
             }),
-            Self::OpenAiResponses => json!({
+            Self::OpenAiResponses | Self::MiniMax => json!({
                 "Authorization": "Bearer ***",
                 "Content-Type": "application/json",
                 "Accept-Encoding": IMAGE_REQUEST_ACCEPT_ENCODING,
@@ -192,6 +195,7 @@ impl ImageProviderAdapter {
                     Ok(build_text_to_image_request_body(input, &output_format))
                 }
             }
+            Self::MiniMax => build_minimax_image_body(input, false),
             Self::Gemini => build_gemini_request_body(input, false),
             Self::OpenAiResponses => Ok(build_responses_request_body_snapshot(input, false)),
         }
@@ -207,6 +211,8 @@ impl ImageProviderAdapter {
             // Applies to both generations and edits: H3 requests are not
             // idempotent and a retry generates and bills another image.
             (timeout.max(IMAGE_MINIMAX_H3_MIN_TIMEOUT_SECONDS), 1)
+        } else if self == Self::MiniMax {
+            (timeout, 1)
         } else {
             (timeout, IMAGE_REQUEST_MAX_ATTEMPTS)
         }
@@ -240,6 +246,10 @@ impl ImageProviderAdapter {
                     progress_context,
                 )
                 .await
+            }
+            Self::MiniMax => {
+                execute_minimax_image_request(state, channel, input, request_url, progress_context)
+                    .await
             }
             Self::OpenAiResponses => {
                 execute_responses_generation_request(
@@ -970,6 +980,143 @@ fn build_responses_request_body_snapshot(
             tool_choice_mode: ResponsesToolChoiceMode::Required,
         },
     )
+}
+
+fn build_minimax_image_body(
+    input: &CreateImageJobInput,
+    include_images: bool,
+) -> Result<serde_json::Value, String> {
+    if input.model_id.trim() != "image-01" {
+        return Err("MiniMax subject references require image-01".into());
+    }
+    if input.prompt.chars().count() > 1500 {
+        return Err("MiniMax image prompts must be at most 1500 characters".into());
+    }
+    let mut body = json!({"model": "image-01", "prompt": input.prompt, "response_format": "url"});
+    if input.mode == ImageJobMode::ImageToImage.as_str() {
+        if input.references.is_empty() {
+            return Err("MiniMax image-to-image requires a subject reference".into());
+        }
+        let mut subjects = Vec::with_capacity(input.references.len());
+        for reference in &input.references {
+            let bytes = decode_base64_bytes(&reference.base64_data)?;
+            if bytes.len() >= 10_000_000 {
+                return Err("MiniMax reference images must be smaller than 10 MB".into());
+            }
+            let mime = match image::guess_format(&bytes) {
+                Ok(image::ImageFormat::Png) => "image/png",
+                Ok(image::ImageFormat::Jpeg) => "image/jpeg",
+                _ => return Err("MiniMax reference images must be JPEG or PNG".into()),
+            };
+            let image_file = if include_images {
+                format!(
+                    "data:{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            } else {
+                format!("data:{mime};base64,[redacted]")
+            };
+            subjects.push(json!({"type":"character", "image_file":image_file}));
+        }
+        body["subject_reference"] = json!(subjects);
+    }
+    Ok(body)
+}
+
+async fn execute_minimax_image_request(
+    state: &SqliteDbState,
+    channel: &ImageChannelDto,
+    input: &CreateImageJobInput,
+    request_url: &str,
+    progress: &ImageJobProgressContext<'_>,
+) -> Result<Vec<GeneratedImageResult>, String> {
+    let client =
+        http_client::client_for_single_image_request(state, progress.timeout_seconds).await?;
+    let body = build_minimax_image_body(input, true)?;
+    emit_image_job_progress(progress, "request_start", 1, None, None, None, None);
+    let context = format!(
+        "mode={} channel={} url={request_url}",
+        input.mode, channel.name
+    );
+    let response = client
+        .post(request_url)
+        .bearer_auth(channel.api_key.trim())
+        .header("Accept-Encoding", IMAGE_REQUEST_ACCEPT_ENCODING)
+        .json(&body)
+        .send()
+        .await
+        .and_then(|res| res.error_for_status())
+        .map_err(|e| format!("MiniMax image request failed: {context}: {e}"))?;
+    let payload: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Invalid MiniMax image response: {context}: {e}"))?;
+    let urls = minimax_output_urls(&payload).map_err(|e| format!("{context}: {e}"))?;
+    let download_client =
+        http_client::client_with_timeout_no_compression(state, progress.timeout_seconds).await?;
+    let mut images = Vec::with_capacity(urls.len());
+    for url in urls {
+        let bytes = download_client
+            .get(url)
+            .header("Accept-Encoding", IMAGE_REQUEST_ACCEPT_ENCODING)
+            .send()
+            .await
+            .and_then(|res| res.error_for_status())
+            .map_err(|e| {
+                format!(
+                    "MiniMax image download failed: {context}: {}",
+                    e.without_url()
+                )
+            })?
+            .bytes()
+            .await
+            .map_err(|e| {
+                format!(
+                    "MiniMax image download failed: {context}: {}",
+                    e.without_url()
+                )
+            })?;
+        let format = image::guess_format(&bytes)
+            .map_err(|_| format!("MiniMax download contained no recognizable image: {context}"))?;
+        images.push(generated_image_result(
+            bytes.to_vec(),
+            format.to_mime_type().into(),
+        ));
+    }
+    Ok(images)
+}
+
+fn minimax_output_urls(payload: &serde_json::Value) -> Result<Vec<url::Url>, String> {
+    if let Some(code) = payload
+        .pointer("/base_resp/status_code")
+        .and_then(|v| v.as_i64())
+    {
+        if code != 0 {
+            let message = payload
+                .pointer("/base_resp/status_msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image request failed");
+            return Err(format!("MiniMax image error {code}: {message}"));
+        }
+    }
+    let urls = payload
+        .pointer("/data/image_urls")
+        .and_then(|v| v.as_array())
+        .filter(|v| !v.is_empty())
+        .ok_or("MiniMax returned no image URLs")?;
+    urls.iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| url::Url::parse(s).ok())
+                .filter(|url| {
+                    url.scheme() == "https"
+                        && url.has_host()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+                .ok_or_else(|| "MiniMax returned an invalid image URL".to_string())
+        })
+        .collect()
 }
 
 fn is_minimax_h3_image(model_id: &str) -> bool {
@@ -4323,6 +4470,38 @@ mod tests {
             payload["output"][0]["result"],
             serde_json::Value::String("aGVsbG8=".to_string())
         );
+    }
+
+    #[test]
+    fn minimax_subject_reference_snapshot_omits_image_bytes() {
+        let mut input = sample_image_to_image_input("image-01");
+        input.references.truncate(1);
+        input.references[0].base64_data = "iVBORw0KGgo=".into();
+        for base in ["https://api.minimax.io", "https://api.minimaxi.com/v1"] {
+            let channel =
+                sample_channel_with_provider("minimax", base, "fixture", "image-01", None, None);
+            let snapshot = build_request_snapshot(&channel, &input).unwrap();
+            assert_eq!(
+                snapshot.request_url,
+                format!("{}/v1/image_generation", base.trim_end_matches("/v1"))
+            );
+            assert!(!snapshot.request_body_json.contains("iVBORw0KGgo="));
+            assert!(snapshot.request_body_json.contains("[redacted]"));
+        }
+        assert_eq!(
+            build_minimax_image_body(&input, true).unwrap(),
+            json!({
+                "model":"image-01", "prompt":input.prompt, "response_format":"url",
+                "subject_reference":[{"type":"character","image_file":"data:image/png;base64,iVBORw0KGgo="}]
+            })
+        );
+        assert_eq!(minimax_output_urls(&json!({"base_resp":{"status_code":0}, "data":{"image_urls":["https://example.org/result.png"]}})).unwrap()[0].as_str(), "https://example.org/result.png");
+        assert!(
+            minimax_output_urls(&json!({"base_resp":{"status_code":123}}))
+                .unwrap_err()
+                .contains("123")
+        );
+        assert!(minimax_output_urls(&json!({"data":{"image_urls":[]}})).is_err());
     }
 
     #[test]

@@ -188,3 +188,16 @@ test('provider profiles centralize path capability and default base url', () => 
     'https://generativelanguage.googleapis.com/v1beta'
   );
 });
+
+test('MiniMax subject reference jobs hide unsupported output controls', () => {
+  const profile = getImageProviderProfile('minimax');
+  assert.equal(profile.defaultBaseUrl, 'https://api.minimax.io');
+  assert.equal(profile.supportsCustomPaths, false);
+  assert.deepEqual(getImageParameterVisibility('minimax', 'image-01'), {
+    size: false,
+    quality: false,
+    outputFormat: false,
+    moderation: false,
+    outputCompression: false,
+  });
+});
