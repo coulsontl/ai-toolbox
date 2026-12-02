@@ -331,6 +331,9 @@ pub fn save_plugin_settings(
         // Channel check-in switches are written by `set_provider_auto_checkin`;
         // preserving them here keeps an unrelated save from silently erasing them.
         next.provider_auto_checkin = existing.provider_auto_checkin;
+        // Channel account scheduling is written by its own command for the
+        // same reason: a full settings save must never reset it.
+        next.provider_account_strategy = existing.provider_account_strategy;
         // The update timestamp is backend-owned. Preserve it even when the caller
         // sends a stale value, so a full save can never roll back a fresher check.
         next.last_auto_update_check_at = existing.last_auto_update_check_at;
@@ -431,6 +434,52 @@ pub fn set_provider_auto_checkin(
         )
     })?;
     Ok(enabled)
+}
+
+/// Persist one channel-level account scheduling strategy.
+///
+/// This is the only writer of `PluginSettings.provider_account_strategy`
+/// entries; `save_plugin_settings` preserves whatever is stored here.
+pub fn set_provider_account_strategy(
+    db: &SqliteDbState,
+    provider_id: &str,
+    strategy: &str,
+) -> Result<String, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let strategy = super::credential_schedule::normalize_schedule_strategy(strategy)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        settings
+            .provider_account_strategy
+            .insert(provider_id.to_string(), strategy.clone());
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })?;
+    Ok(strategy)
+}
+
+/// The effective account scheduling strategy of one plugin provider.
+pub fn resolve_provider_account_strategy(
+    db: &SqliteDbState,
+    provider_id: &str,
+) -> Result<String, String> {
+    let settings = get_plugin_settings(db)?;
+    Ok(super::credential_schedule::schedule_strategy_or_default(
+        settings
+            .provider_account_strategy
+            .get(provider_id.trim())
+            .map(String::as_str)
+            .unwrap_or_default(),
+    )
+    .to_string())
 }
 
 /// The provider id an account metadata row belongs to. Older rows may only
@@ -971,6 +1020,42 @@ mod tests {
         );
         assert_eq!(saved.model_router_sticky_mode, "disabled");
         assert_eq!(saved.model_router_sticky_ttl_secs, 60);
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+    }
+
+    #[test]
+    fn provider_account_strategy_persists_and_survives_generic_saves() {
+        let db = test_db();
+        assert_eq!(
+            resolve_provider_account_strategy(&db, "demo").unwrap(),
+            "round_robin"
+        );
+
+        // The canonical spelling is what gets stored and returned.
+        assert_eq!(
+            set_provider_account_strategy(&db, "demo", "  Sticky ").unwrap(),
+            "sticky"
+        );
+        assert_eq!(
+            resolve_provider_account_strategy(&db, "demo").unwrap(),
+            "sticky"
+        );
+        assert_eq!(
+            resolve_provider_account_strategy(&db, "never-set").unwrap(),
+            "round_robin"
+        );
+        assert!(set_provider_account_strategy(&db, "demo", "sometimes").is_err());
+        assert!(set_provider_account_strategy(&db, "  ", "sticky").is_err());
+
+        // The runtime settings form must not clear the per-provider map.
+        let mut settings = get_plugin_settings(&db).unwrap();
+        settings.provider_account_strategy.clear();
+        settings.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &settings).unwrap();
+        assert_eq!(
+            saved.provider_account_strategy.get("demo"),
+            Some(&"sticky".to_string())
+        );
         assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
     }
 

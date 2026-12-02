@@ -231,6 +231,7 @@ const ImportChannelModelsModal: React.FC<ImportChannelModelsModalProps> = ({
                         icon={provider.icon}
                         name={provider.name || provider.id}
                         size={20}
+                        monochrome
                       />
                       <span className={styles.providerOptionText}>
                         <span className={styles.providerOptionName}>

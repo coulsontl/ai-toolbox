@@ -537,15 +537,14 @@
 .routeTableHeader,
 .routeRow {
   display: grid;
-  min-width: 880px;
+  min-width: 760px;
   grid-template-columns:
     24px
-    minmax(210px, 1.8fr)
-    92px
+    minmax(230px, 1.8fr)
     minmax(150px, 1.1fr)
-    minmax(120px, 0.9fr)
+    minmax(96px, 0.6fr)
     48px
-    120px;
+    88px;
   align-items: center;
   gap: 10px;
 }
@@ -579,7 +578,7 @@
 .familyRow {
   display: flex;
   width: 100%;
-  min-width: 880px;
+  min-width: 760px;
   min-height: 34px;
   align-items: center;
   gap: 8px;
@@ -699,32 +698,6 @@
   white-space: nowrap;
 }
 
-.capabilityCell {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 4px;
-  overflow: hidden;
-}
-
-.capabilityTag {
-  display: inline-flex;
-  width: 22px;
-  height: 22px;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--pl-border);
-  border-radius: 6px;
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-secondary);
-}
-
-.capabilityNone {
-  color: var(--pl-text-muted);
-  font-size: 11px;
-}
-
 .strategyCell {
   display: flex;
   min-width: 0;
@@ -750,28 +723,27 @@
   white-space: nowrap;
 }
 
-.linksCell {
+.associatedCell {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 6px;
 }
 
-.linkPill {
+.channelPill {
   display: inline-flex;
-  min-width: 42px;
-  height: 22px;
+  min-width: 54px;
+  height: 24px;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 0 7px;
+  gap: 5px;
+  padding: 0 10px;
   border: 1px solid var(--pl-border);
   border-radius: 999px;
   background: var(--pl-surface);
   color: var(--pl-text-secondary);
   cursor: pointer;
   font: inherit;
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   line-height: 1;
@@ -781,9 +753,9 @@
     border-color 150ms var(--pl-ease);
 
   &:hover {
-    border-color: var(--pl-accent-border);
-    background: var(--pl-accent-bg);
-    color: var(--pl-accent-text);
+    border-color: var(--pl-border-strong);
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
   }
 
   &:focus-visible {
@@ -792,16 +764,9 @@
   }
 }
 
-.linkPillWarning {
-  border-color: var(--pl-warning-border);
-  background: var(--pl-warning-bg);
-  color: var(--pl-warning);
-
-  &:hover {
-    border-color: var(--pl-warning-border);
-    background: var(--pl-warning-bg);
-    color: var(--pl-warning);
-  }
+.channelPillIcon {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
 }
 
 .enabledCell {
@@ -880,7 +845,7 @@
   .batchClear,
   .routeRow,
   .familyRow,
-  .linkPill,
+  .channelPill,
   .rowIconButton,
   .spin {
     transition: none;

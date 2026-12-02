@@ -11,6 +11,7 @@ import {
   getPluginBunStatus,
   getPluginMiddlewareStates,
   getPluginSettings,
+  listCustomChannels,
   listInstalledPlugins,
   listPluginAccounts,
   listPluginActions,
@@ -96,6 +97,7 @@ const PluginsPage: React.FC = () => {
 
   const [installedPlugins, setInstalledPlugins] = React.useState<InstalledPluginRecord[]>([]);
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>([]);
+  const [enabledCustomChannelCount, setEnabledCustomChannelCount] = React.useState(0);
   const [modelRoutesCount, setModelRoutesCount] = React.useState(0);
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
@@ -178,6 +180,7 @@ const PluginsPage: React.FC = () => {
         listPluginActions(),
         listPluginPanels(),
         listPluginModelRoutes(),
+        listCustomChannels(),
       ]),
     ]);
     const [
@@ -222,10 +225,16 @@ const PluginsPage: React.FC = () => {
     if (slotResults[1].status === 'fulfilled') {
       setPluginPanels(slotResults[1].value);
     }
-    // The routes command may not exist on an older backend; a failure only
-    // clears the sidebar badge instead of raising the page-level error.
+    // The routes and custom-channel commands may not exist on an older
+    // backend; a failure only clears the sidebar badge instead of raising the
+    // page-level error.
     setModelRoutesCount(
       slotResults[2].status === 'fulfilled' ? slotResults[2].value.length : 0,
+    );
+    setEnabledCustomChannelCount(
+      slotResults[3].status === 'fulfilled'
+        ? slotResults[3].value.filter((channel) => channel.enabled).length
+        : 0,
     );
 
     const firstFailure = results.find(
@@ -513,6 +522,7 @@ const PluginsPage: React.FC = () => {
       listPluginActions(),
       listPluginPanels(),
       listPluginModelRoutes(),
+      listCustomChannels(),
     ]);
     const [
       installedResult,
@@ -521,6 +531,7 @@ const PluginsPage: React.FC = () => {
       actionsResult,
       panelsResult,
       modelRoutesResult,
+      customChannelsResult,
     ] = results;
     if (installedResult.status === 'fulfilled') {
       setInstalledPlugins(installedResult.value);
@@ -540,6 +551,11 @@ const PluginsPage: React.FC = () => {
     }
     if (modelRoutesResult.status === 'fulfilled') {
       setModelRoutesCount(modelRoutesResult.value.length);
+    }
+    if (customChannelsResult.status === 'fulfilled') {
+      setEnabledCustomChannelCount(
+        customChannelsResult.value.filter((channel) => channel.enabled).length,
+      );
     }
   }, []);
 
@@ -698,8 +714,9 @@ const PluginsPage: React.FC = () => {
 
   const tabCounts: Record<PluginsPageTab, number> = {
     installed: installedPlugins.length,
-    // The badge matches the per-channel capsules: signed-in account count.
-    accounts: accounts.length,
+    // Signed-in plugin accounts plus enabled custom channels, matching the
+    // channel table's "usable now" reading.
+    accounts: accounts.length + enabledCustomChannelCount,
     routes: modelRoutesCount,
     market: marketCount ?? markets.reduce((sum, market) => sum + market.pluginCount, 0),
     runtime: middlewareStates.length,
@@ -838,6 +855,9 @@ const PluginsPage: React.FC = () => {
                 active={keepAliveActive && !isPageRoute && activeTab === 'accounts'}
                 refreshKey={refreshKey}
                 installedPlugins={installedPlugins}
+                hasProviderPlugins={installedPlugins.some(
+                  (plugin) => plugin.enabled && plugin.hasProviderEntry,
+                )}
                 providerActions={providerActions}
                 onTriggerAction={(action, provider) =>
                   handleTriggerPluginAction(action, { provider })}

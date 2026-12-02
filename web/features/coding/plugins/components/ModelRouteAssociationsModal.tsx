@@ -233,7 +233,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       title={route
         ? t('plugins.routes.associations.title', { modelId: route.modelId })
         : ''}
-      width={780}
+      width="min(1080px, 92vw)"
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
@@ -242,7 +242,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       <div className={modalStyles.content}>
         {route ? (
           <div className={styles.routeSummary}>
-            <PluginIcon icon="" name={brandName} size={30} />
+            <PluginIcon icon="" name={brandName} size={30} monochrome />
             <div className={styles.routeSummaryText}>
               <span className={styles.routeSummaryName}>
                 {route.displayName || route.modelId}
@@ -323,15 +323,20 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                   {t('plugins.routes.editor.targetModel')}
                 </span>
                 <span className={styles.targetLabel}>
+                  {t('plugins.routes.editor.protocol')}
+                </span>
+                <span className={styles.targetLabel}>
                   {t('plugins.routes.editor.priority')}
                 </span>
                 <span className={styles.targetLabel}>
                   {t('plugins.routes.editor.weight')}
                 </span>
-                <span className={styles.targetLabel}>
+                <span className={`${styles.targetLabel} ${styles.targetLabelCenter}`}>
                   {t('plugins.routes.editor.ruleEnabled')}
                 </span>
-                <span />
+                <span className={styles.targetLabel}>
+                  {t('plugins.routes.editor.deleteColumn')}
+                </span>
               </div>
 
               {targets.map((target) => {
@@ -382,6 +387,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                               icon={optionProvider.icon}
                               name={optionProvider.name || optionProvider.id}
                               size={20}
+                              monochrome
                             />
                             <span className={styles.providerOptionText}>
                               <span className={styles.providerOptionName}>
@@ -415,9 +421,13 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                           return label.includes(needle) || value.includes(needle);
                         }}
                       />
+                    </div>
+                    <div className={styles.targetProtocolCell}>
                       {protocol ? (
                         <span className={styles.protocolBadge}>{protocol}</span>
-                      ) : null}
+                      ) : (
+                        <span className={styles.protocolEmpty}>—</span>
+                      )}
                     </div>
                     <InputNumber
                       className={styles.numberInput}
@@ -440,12 +450,14 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                         weight: typeof value === 'number' ? value : 1,
                       })}
                     />
-                    <Switch
-                      size="small"
-                      checked={target.enabled}
-                      aria-label={t('plugins.routes.editor.ruleEnabled')}
-                      onChange={(checked) => updateTarget(target.key, { enabled: checked })}
-                    />
+                    <div className={styles.targetSwitchCell}>
+                      <Switch
+                        size="small"
+                        checked={target.enabled}
+                        aria-label={t('plugins.routes.editor.ruleEnabled')}
+                        onChange={(checked) => updateTarget(target.key, { enabled: checked })}
+                      />
+                    </div>
                     <Tooltip title={t('plugins.routes.editor.removeRule')}>
                       <span className={styles.iconTooltipHost}>
                         <button
@@ -515,6 +527,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                                 icon={provider.icon}
                                 name={provider.name || provider.id}
                                 size={16}
+                                monochrome
                               />
                             ) : null}
                             <span

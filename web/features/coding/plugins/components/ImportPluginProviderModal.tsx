@@ -11,10 +11,15 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import {
   addPluginProviderToCli,
+  listCustomChannels,
   listPluginProviders,
   type AddPluginProviderToCliResult,
   type PluginProviderRow,
 } from '@/services';
+import {
+  customChannelToProviderRow,
+  isCustomChannelProvider,
+} from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { getPluginCliPath } from '../utils/pluginCliRoutes';
 import PluginIcon from './PluginIcon';
@@ -61,14 +66,33 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
   const loadProviders = React.useCallback(async () => {
     setLoading(true);
     setLoadError(null);
-    try {
-      const rows = await listPluginProviders();
-      setProviders(rows.filter((provider) => provider.signedIn));
-    } catch (loadFailure) {
-      setLoadError(formatPluginError(loadFailure));
-    } finally {
-      setLoading(false);
+    const [pluginResult, customResult] = await Promise.allSettled([
+      listPluginProviders(),
+      listCustomChannels(),
+    ]);
+
+    const rows: PluginProviderRow[] = [];
+    const errors: string[] = [];
+    if (pluginResult.status === 'fulfilled') {
+      rows.push(...pluginResult.value.filter((provider) => provider.signedIn));
+    } else {
+      errors.push(formatPluginError(pluginResult.reason));
     }
+    if (customResult.status === 'fulfilled') {
+      // A custom channel is importable once it is enabled and has models;
+      // unlike a plugin channel it never has a sign-in account to check.
+      rows.push(...customResult.value
+        .filter((channel) => channel.enabled && channel.models.length > 0)
+        .map(customChannelToProviderRow));
+    } else {
+      errors.push(formatPluginError(customResult.reason));
+    }
+
+    setProviders(rows);
+    // One source failing must not hide the other; only a total failure is a
+    // page-level error.
+    setLoadError(rows.length === 0 && errors.length > 0 ? errors.join(' · ') : null);
+    setLoading(false);
   }, []);
 
   React.useEffect(() => {
@@ -208,7 +232,9 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
                           {provider.name || provider.id}
                         </span>
                         <span className={styles.providerOptionMeta}>
-                          {provider.spec || provider.npm}
+                          {isCustomChannelProvider(provider)
+                            ? t('plugins.accounts.source.custom')
+                            : provider.spec || provider.npm}
                           {' · '}
                           {t('plugins.accounts.modelsCount', { count: provider.models.length })}
                         </span>

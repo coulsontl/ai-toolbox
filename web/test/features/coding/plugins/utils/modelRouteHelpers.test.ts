@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 
 import {
   collectPresetModelsForDeveloper,
+  collectPresetReasoningEfforts,
   computePriorityWeightPreview,
   countAvailableRouteChannels,
   DEFAULT_MODEL_ROUTE_CARD,
@@ -13,6 +14,7 @@ import {
   groupModelRoutesByFamily,
   inferModelFamily,
   inferPluginProtocolLabel,
+  MODEL_ROUTE_REASONING_EFFORTS,
   normalizeModelRouteCard,
   presetModelToRouteFields,
   resolveModelRouteDeveloper,
@@ -300,6 +302,35 @@ test('countAvailableRouteChannels deduplicates enabled, existing, signed-in chan
   assert.equal(countAvailableRouteChannels(targets, new Set(), {}), 0);
 });
 
+test('countAvailableRouteChannels treats accountless custom channels as usable', () => {
+  const targets = [
+    { providerId: 'custom-enabled', enabled: true },
+    { providerId: 'custom-enabled', enabled: true },
+    { providerId: 'custom-disabled', enabled: true },
+    { providerId: 'plugin-empty', enabled: true },
+  ];
+
+  assert.equal(
+    countAvailableRouteChannels(
+      targets,
+      new Set(['custom-enabled', 'custom-disabled', 'plugin-empty']),
+      {},
+      new Set(['custom-enabled', 'custom-disabled']),
+    ),
+    2,
+  );
+  // An accountless channel that is no longer in the merged list is not usable.
+  assert.equal(
+    countAvailableRouteChannels(
+      targets,
+      new Set(['plugin-empty']),
+      {},
+      new Set(['custom-enabled', 'custom-disabled']),
+    ),
+    0,
+  );
+});
+
 const presetFixture = (patch: {
   id: string;
   name?: string;
@@ -310,6 +341,7 @@ const presetFixture = (patch: {
   tool_call?: boolean;
   temperature?: boolean;
   modalities?: { input: string[]; output: string[] };
+  variants?: Record<string, { disabled?: boolean }>;
 }) => ({
   id: patch.id,
   name: patch.name ?? patch.id,
@@ -320,6 +352,7 @@ const presetFixture = (patch: {
   tool_call: patch.tool_call,
   temperature: patch.temperature,
   modalities: patch.modalities,
+  variants: patch.variants,
 });
 
 test('collectPresetModelsForDeveloper flattens, filters and dedupes in JSON order', () => {
@@ -438,4 +471,60 @@ test('presetModelToRouteFields keeps attachment-only vision without adding image
   }));
   assert.equal(fields.modelCard.vision, true);
   assert.deepEqual(fields.modelCard.inputModalities, ['text']);
+});
+
+test('collectPresetReasoningEfforts keeps enabled variant keys in canonical order', () => {
+  assert.deepEqual(MODEL_ROUTE_REASONING_EFFORTS, [
+    'none',
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+  ]);
+  assert.deepEqual(
+    collectPresetReasoningEfforts({
+      max: {},
+      HIGH: {},
+      low: {},
+      medium: { disabled: true },
+      xhigh: { disabled: true },
+      fast: {},
+    }),
+    ['low', 'high', 'max'],
+  );
+  assert.deepEqual(collectPresetReasoningEfforts({}), []);
+  assert.deepEqual(collectPresetReasoningEfforts(undefined), []);
+});
+
+test('presetModelToRouteFields maps preset variants onto reasoning efforts', () => {
+  const fields = presetModelToRouteFields(presetFixture({
+    id: 'reasoning-test',
+    reasoning: true,
+    variants: {
+      low: {},
+      medium: {},
+      high: {},
+      max: { disabled: true },
+    },
+  }));
+
+  assert.equal(fields.modelCard.reasoning, true);
+  assert.deepEqual(fields.modelCard.reasoningEfforts, ['low', 'medium', 'high']);
+});
+
+test('normalizeModelRouteCard filters, dedupes and orders reasoning efforts', () => {
+  assert.deepEqual(DEFAULT_MODEL_ROUTE_CARD.reasoningEfforts, []);
+  assert.deepEqual(normalizeModelRouteCard({ reasoningEfforts: [] }).reasoningEfforts, []);
+  assert.deepEqual(
+    normalizeModelRouteCard({
+      reasoningEfforts: ['MAX', 'low', 'LOW', 'medium', 'bogus', ' high '],
+    }).reasoningEfforts,
+    ['low', 'medium', 'high', 'max'],
+  );
+  assert.deepEqual(
+    normalizeModelRouteCard({ reasoningEfforts: ['bogus'] }).reasoningEfforts,
+    [],
+  );
 });

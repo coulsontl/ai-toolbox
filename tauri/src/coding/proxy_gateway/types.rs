@@ -417,7 +417,9 @@ pub struct AppProxyConfig {
     pub pricing_model_source: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// `Eq` is absent because `CustomBodyOverride` carries `serde_json::Value`,
+// which only implements `PartialEq` (floats).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct ProviderGatewayMeta {
     #[serde(rename = "gatewayProfile", alias = "gateway_profile")]
@@ -462,6 +464,25 @@ pub struct ProviderGatewayMeta {
     /// fingerprint managed by `inject_copilot_headers`.
     #[serde(default, rename = "customHeaders", alias = "custom_headers")]
     pub custom_headers: Option<Vec<CustomHeaderOverride>>,
+    /// Provider-level ordered JSON body overrides applied to the final upstream
+    /// request body, right before it is sent. Used by custom channels.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "bodyOverrides",
+        alias = "body_overrides"
+    )]
+    pub body_overrides: Option<Vec<CustomBodyOverride>>,
+    /// Provider-level request-shape normalizations (array coercions, role and
+    /// reasoning-effort rewrites) applied before `body_overrides`. Used by
+    /// custom channels.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "transformOptions",
+        alias = "transform_options"
+    )]
+    pub transform_options: Option<CustomTransformOptions>,
     /// Provider-level user-defined exact model rewrite rules (issue #321).
     /// When the CLI requests `from`, the gateway forwards `to` to this
     /// provider instead. Applied in every proxy mode (connectivity tests
@@ -542,6 +563,80 @@ pub struct CustomHeaderOverride {
     pub to: String,
 }
 
+/// Optional match condition for `array_remove`: keep only array elements whose
+/// `path` value does not equal `eq`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomBodyOverrideMatch {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub eq: String,
+}
+
+/// One JSON-body override operation for a custom channel, mirroring axonhub's
+/// flat `OverrideOperation` shape (body subset).
+///
+/// `path` is a dot-separated object path (`a.b.c`). Supported ops:
+/// `set`, `set_if_absent`, `delete`, `rename`, `copy`, `array_append`,
+/// `array_prepend`, `array_insert`, `array_remove`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomBodyOverride {
+    /// One of: set, set_if_absent, delete, rename, copy,
+    /// array_append, array_prepend, array_insert, array_remove
+    pub op: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#match: Option<CustomBodyOverrideMatch>,
+}
+
+/// One reasoning-effort rewrite: when the upstream body carries `from`
+/// (case-insensitive), it is replaced with `to`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningEffortMappingRule {
+    pub from: String,
+    pub to: String,
+}
+
+/// Request-shape normalizations applied to a custom channel's final upstream
+/// body before `body_overrides`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomTransformOptions {
+    #[serde(default)]
+    pub force_array_instructions: bool,
+    #[serde(default)]
+    pub force_array_inputs: bool,
+    #[serde(default)]
+    pub force_array_stop: bool,
+    #[serde(default)]
+    pub replace_developer_role_with_system: bool,
+    #[serde(default)]
+    pub reasoning_effort_mapping: Vec<ReasoningEffortMappingRule>,
+}
+
+impl CustomTransformOptions {
+    /// Whether every option is at its default (a no-op transform).
+    pub fn is_empty(&self) -> bool {
+        !self.force_array_instructions
+            && !self.force_array_inputs
+            && !self.force_array_stop
+            && !self.replace_developer_role_with_system
+            && self.reasoning_effort_mapping.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayProviderProfileReference {
     pub tool: Option<String>,
@@ -590,6 +685,8 @@ impl Default for ProviderGatewayMeta {
             fast_cost_multiplier: None,
             ultrafast_cost_multiplier: None,
             custom_headers: None,
+            body_overrides: None,
+            transform_options: None,
             model_rewrites: None,
             model_service_tiers: None,
             declared_models: Vec::new(),

@@ -1,0 +1,741 @@
+/**
+ * Pure helpers behind the custom-channel UI.
+ *
+ * Custom channels live in the plugin database but are not served by a plugin
+ * package. They are projected into the same `PluginProviderRow` shape the rest
+ * of the plugin center already understands, so the accounts table, the
+ * add-to-CLI flow and the model router can treat them as normal channels.
+ *
+ * Everything here is deterministic and dependency-free (type-only imports) so
+ * it can be unit tested without React, Tauri or the Bun host.
+ */
+
+import type { TFunction } from 'i18next';
+import type { PresetModel } from '@/constants/presetModels';
+import type {
+  ChannelScheduleStrategy,
+  CustomBodyOverride,
+  CustomChannelModel,
+  CustomChannelProtocol,
+  CustomChannelView,
+  CustomHeaderOverride,
+  CustomTransformOptions,
+  PluginProviderModel,
+  PluginProviderRow,
+  ReasoningEffortMappingRule,
+} from '@/services';
+
+/** Scheduling strategies in display order, shared by channels and plugin accounts. */
+export const CHANNEL_SCHEDULE_STRATEGIES: readonly ChannelScheduleStrategy[] = [
+  'sticky',
+  'random',
+  'round_robin',
+  'round_robin_on_success',
+  'priority',
+  'fixed',
+];
+
+/**
+ * Masked key preview plus the hidden-key count, e.g. `sk-12...ab (+2)`.
+ *
+ * The backend stores only previews, so this never reconstructs a key.
+ */
+export function formatCustomChannelKeyPreview(
+  channel: Pick<CustomChannelView, 'hasApiKey' | 'apiKeyPreview' | 'keyCount'>,
+): string {
+  if (!channel.hasApiKey) {
+    return '';
+  }
+  const preview = channel.apiKeyPreview.trim();
+  if (!preview) {
+    return '';
+  }
+  return channel.keyCount > 1 ? `${preview} (+${channel.keyCount - 1})` : preview;
+}
+
+/** Localized label for a custom channel's multi-key scheduling strategy. */
+export function customChannelKeyStrategyLabel(
+  t: TFunction,
+  strategy: ChannelScheduleStrategy,
+): string {
+  switch (strategy) {
+    case 'sticky':
+      return t('plugins.accounts.strategy.key.sticky');
+    case 'random':
+      return t('plugins.accounts.strategy.key.random');
+    case 'round_robin':
+      return t('plugins.accounts.strategy.key.roundRobin');
+    case 'round_robin_on_success':
+      return t('plugins.accounts.strategy.key.roundRobinOnSuccess');
+    case 'priority':
+      return t('plugins.accounts.strategy.key.priority');
+    case 'fixed':
+      return t('plugins.accounts.strategy.key.fixed');
+    default:
+      return strategy;
+  }
+}
+
+/** Compact label for the channel table's key summary line. */
+export function customChannelKeyStrategyShortLabel(
+  t: TFunction,
+  strategy: ChannelScheduleStrategy,
+): string {
+  switch (strategy) {
+    case 'sticky':
+      return t('plugins.accounts.strategy.short.sticky');
+    case 'random':
+      return t('plugins.accounts.strategy.short.random');
+    case 'round_robin':
+      return t('plugins.accounts.strategy.short.roundRobin');
+    case 'round_robin_on_success':
+      return t('plugins.accounts.strategy.short.roundRobinOnSuccess');
+    case 'priority':
+      return t('plugins.accounts.strategy.short.priority');
+    case 'fixed':
+      return t('plugins.accounts.strategy.short.fixed');
+    default:
+      return strategy;
+  }
+}
+
+/** Localized label for the same strategies applied to plugin accounts. */
+export function pluginAccountStrategyLabel(
+  t: TFunction,
+  strategy: ChannelScheduleStrategy,
+): string {
+  switch (strategy) {
+    case 'sticky':
+      return t('plugins.accounts.strategy.account.sticky');
+    case 'random':
+      return t('plugins.accounts.strategy.account.random');
+    case 'round_robin':
+      return t('plugins.accounts.strategy.account.roundRobin');
+    case 'round_robin_on_success':
+      return t('plugins.accounts.strategy.account.roundRobinOnSuccess');
+    case 'priority':
+      return t('plugins.accounts.strategy.account.priority');
+    case 'fixed':
+      return t('plugins.accounts.strategy.account.fixed');
+    default:
+      return strategy;
+  }
+}
+
+/** Must match `CUSTOM_CHANNEL_PLUGIN_SPEC` in `@/services/pluginsApi`. */
+const CUSTOM_CHANNEL_PLUGIN_SPEC = 'builtin:custom-channel';
+
+/** Must match `CUSTOM_CHANNEL_ID_PREFIX` in `@/services/pluginsApi`. */
+const CUSTOM_CHANNEL_ID_PREFIX = 'custom-';
+
+/** npm package the gateway uses for each custom-channel protocol. */
+export const CUSTOM_CHANNEL_PROTOCOL_NPM: Readonly<Record<CustomChannelProtocol, string>> = {
+  'openai-chat': '@ai-sdk/openai-compatible',
+  'openai-responses': '@ai-sdk/openai',
+  anthropic: '@ai-sdk/anthropic',
+  gemini: '@ai-sdk/google',
+};
+
+/** Protocol choices shown in the editor, in a stable display order. */
+export const CUSTOM_CHANNEL_PROTOCOLS: readonly CustomChannelProtocol[] = [
+  'openai-chat',
+  'openai-responses',
+  'anthropic',
+  'gemini',
+];
+
+/** One quick-start template that only fills protocol and base URL. */
+export interface CustomChannelPreset {
+  id: string;
+  /** Brand label; only the blank template needs a translated label. */
+  label: string;
+  protocol: CustomChannelProtocol;
+  baseUrl: string;
+}
+
+/** Common upstream templates; fields stay editable after applying one. */
+export const CUSTOM_CHANNEL_PRESETS: readonly CustomChannelPreset[] = [
+  {
+    id: 'blank',
+    label: '',
+    protocol: 'openai-chat',
+    baseUrl: '',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    protocol: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.deepseek.com/v1',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    protocol: 'openai-chat',
+    baseUrl: 'https://openrouter.ai/api/v1',
+  },
+  {
+    id: 'siliconflow',
+    label: 'SiliconFlow',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+  },
+];
+
+/** npm group that supplies quick-add preset models for one protocol. */
+const PROTOCOL_PRESET_NPM: Readonly<Record<CustomChannelProtocol, string>> = {
+  'openai-chat': '@ai-sdk/openai-compatible',
+  'openai-responses': '@ai-sdk/openai',
+  anthropic: '@ai-sdk/anthropic',
+  gemini: '@ai-sdk/google',
+};
+
+/** Fill the optional fields and trim the required model identifiers. */
+export function normalizeCustomChannelModel(model: {
+  id: string;
+  name?: string;
+  apiId?: string;
+}): CustomChannelModel {
+  const id = model.id.trim();
+  const apiId = model.apiId?.trim() || id;
+  const name = model.name?.trim() || id;
+  return { id, name, apiId };
+}
+
+/**
+ * Parse comma/newline separated model IDs.
+ *
+ * Accepts ASCII and full-width Chinese separators and semicolons, trims every
+ * token, drops empties and keeps the first occurrence of each duplicate.
+ */
+export function parseCustomChannelModelIds(raw: string): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const token of raw.split(/[\n,，;；]+/)) {
+    const id = token.trim();
+    if (!id || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+/** Append models by `id`, never overwriting or duplicating an existing entry. */
+export function mergeCustomChannelModels(
+  current: readonly CustomChannelModel[],
+  additions: readonly CustomChannelModel[],
+): CustomChannelModel[] {
+  const seen = new Set(current.map((model) => model.id));
+  const merged = [...current];
+  for (const addition of additions) {
+    const normalized = normalizeCustomChannelModel(addition);
+    if (!normalized.id || seen.has(normalized.id)) {
+      continue;
+    }
+    seen.add(normalized.id);
+    merged.push(normalized);
+  }
+  return merged;
+}
+
+/** Project one stored model into the plugin provider model shape. */
+function toProviderModel(
+  model: CustomChannelModel,
+  npm: string,
+): PluginProviderModel {
+  return {
+    id: model.id,
+    name: model.name || model.id,
+    npm,
+    url: '',
+    apiId: model.apiId || model.id,
+    context: 0,
+    input: 0,
+    output: 0,
+    reasoning: false,
+    image: false,
+    imageSaid: false,
+    inputs: [],
+    inputsSaid: false,
+    outputs: ['text'],
+    outputsSaid: true,
+    temperature: true,
+    released: '',
+    variants: [],
+    free: false,
+    rate: 0,
+    rateWas: 0,
+    fast: false,
+    serviceTiers: [],
+    decides: false,
+    searches: false,
+    also: [],
+  };
+}
+
+/**
+ * Project a custom channel into the provider row every plugin consumer reads.
+ *
+ * Custom channels have no sign-in accounts: the API key belongs to the channel
+ * itself, so `signedIn` is always true and downstream account checks must be
+ * skipped via {@link isCustomChannelProvider}.
+ */
+export function customChannelToProviderRow(channel: CustomChannelView): PluginProviderRow {
+  const npm = CUSTOM_CHANNEL_PROTOCOL_NPM[channel.protocol];
+  return {
+    id: channel.id,
+    spec: CUSTOM_CHANNEL_PLUGIN_SPEC,
+    kind: 'custom',
+    name: channel.name,
+    npm,
+    api: channel.baseUrl,
+    methods: [],
+    single: false,
+    icon: '',
+    usage: false,
+    checkin: false,
+    calls: false,
+    renews: false,
+    renewLead: 0,
+    rotating: false,
+    options: [],
+    signedIn: true,
+    authType: 'api',
+    accountId: '',
+    fellBack: false,
+    listError: '',
+    accounts: [],
+    models: channel.models.map((model) => toProviderModel(model, npm)),
+  };
+}
+
+/** Whether a provider row is a user-defined channel rather than a plugin one. */
+export function isCustomChannelProvider(
+  provider: Pick<PluginProviderRow, 'id' | 'spec' | 'kind'> | null | undefined,
+): boolean {
+  if (!provider) {
+    return false;
+  }
+  return provider.kind === 'custom'
+    || provider.spec === CUSTOM_CHANNEL_PLUGIN_SPEC
+    || provider.id.startsWith(CUSTOM_CHANNEL_ID_PREFIX);
+}
+
+/** Human-scannable origin of a base URL; an invalid URL falls back verbatim. */
+export function getCustomChannelOrigin(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) {
+    return '';
+  }
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed;
+  }
+}
+
+/** One merged row in the accounts table. */
+export interface ChannelListRow {
+  provider: PluginProviderRow;
+  /** Present only for user-defined channels. */
+  customChannel: CustomChannelView | null;
+  accountCount: number;
+}
+
+/** Source segmented control value. */
+export type ChannelSourceFilter = 'all' | 'plugin' | 'custom';
+
+export interface ChannelFilterOptions {
+  search?: string;
+  source?: ChannelSourceFilter;
+  /** Custom channels are always visible; empty plugin rows need this flag. */
+  showEmptyPlugins?: boolean;
+}
+
+/**
+ * Apply the search box, source segment and empty-plugin visibility together.
+ *
+ * Search covers the channel name/ID/spec/npm/API URL, protocol, remark, masked
+ * key preview and every model ID/name/upstream mapping.
+ */
+export function filterChannelRows(
+  rows: readonly ChannelListRow[],
+  options: ChannelFilterOptions = {},
+): ChannelListRow[] {
+  const needle = options.search?.trim().toLowerCase() ?? '';
+  const source = options.source ?? 'all';
+  return rows.filter((row) => {
+    const customChannel = row.customChannel;
+    if (source === 'plugin' && customChannel) {
+      return false;
+    }
+    if (source === 'custom' && !customChannel) {
+      return false;
+    }
+    if (!customChannel && !options.showEmptyPlugins && row.accountCount === 0) {
+      return false;
+    }
+    if (!needle) {
+      return true;
+    }
+    const parts: string[] = [
+      row.provider.id,
+      row.provider.name,
+      row.provider.spec,
+      row.provider.npm,
+      row.provider.api,
+    ];
+    for (const model of row.provider.models) {
+      parts.push(model.id, model.name, model.apiId);
+    }
+    if (customChannel) {
+      parts.push(
+        customChannel.protocol,
+        customChannel.baseUrl,
+        customChannel.remark,
+        customChannel.apiKeyPreview,
+      );
+    }
+    return parts.join(' ').toLowerCase().includes(needle);
+  });
+}
+
+/** Totals shown by the filter bar and the source segment. */
+export interface ChannelStats {
+  channels: number;
+  models: number;
+  pluginChannels: number;
+  customChannels: number;
+  emptyPluginChannels: number;
+}
+
+export function computeChannelStats(rows: readonly ChannelListRow[]): ChannelStats {
+  let pluginChannels = 0;
+  let customChannels = 0;
+  let emptyPluginChannels = 0;
+  let models = 0;
+  for (const row of rows) {
+    models += row.provider.models.length;
+    if (row.customChannel) {
+      customChannels += 1;
+    } else {
+      pluginChannels += 1;
+      if (row.accountCount === 0) {
+        emptyPluginChannels += 1;
+      }
+    }
+  }
+  return {
+    channels: pluginChannels + customChannels,
+    models,
+    pluginChannels,
+    customChannels,
+    emptyPluginChannels,
+  };
+}
+
+/**
+ * Preset models offered for one protocol, deduped by ID in JSON order.
+ *
+ * The map is passed in rather than imported so tests and callers can use the
+ * live `PRESET_MODELS` object without this module depending on app startup.
+ */
+export function collectPresetModelsForProtocol(
+  presetModelsByNpm: Record<string, PresetModel[]>,
+  protocol: CustomChannelProtocol,
+): PresetModel[] {
+  const npm = PROTOCOL_PRESET_NPM[protocol];
+  const seen = new Set<string>();
+  const presets: PresetModel[] = [];
+  for (const preset of presetModelsByNpm[npm] ?? []) {
+    const id = preset.id.trim();
+    const key = id.toLowerCase();
+    if (!id || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    presets.push(preset);
+  }
+  return presets;
+}
+
+// ---- plaintext API key management -----------------------------------------
+
+/** Default flags for a channel created before transform options existed. */
+export const DEFAULT_CUSTOM_TRANSFORM_OPTIONS: CustomTransformOptions = {
+  forceArrayInstructions: false,
+  forceArrayInputs: false,
+  forceArrayStop: false,
+  replaceDeveloperRoleWithSystem: false,
+  reasoningEffortMapping: [],
+};
+
+/** Reasoning-effort levels offered as suggestions in the mapping editor. */
+export const REASONING_EFFORT_VALUES: readonly string[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+/**
+ * Parse comma / Chinese-comma / semicolon / newline separated API keys.
+ *
+ * Blank tokens are dropped and exact duplicates keep their first position, so
+ * pasting a list twice never creates two identical rows.
+ */
+export function parseCustomChannelApiKeys(raw: string): string[] {
+  return parseCustomChannelModelIds(raw);
+}
+
+/** Append unseen keys in order; whitespace is trimmed before comparison. */
+export function appendCustomChannelApiKeys(
+  current: readonly string[],
+  additions: readonly string[],
+): string[] {
+  const seen = new Set(current);
+  const merged = [...current];
+  for (const addition of additions) {
+    const key = addition.trim();
+    if (!key || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    merged.push(key);
+  }
+  return merged;
+}
+
+/** Mask a plaintext key as `sk-12****abcd` for the table's default display. */
+export function maskCustomChannelApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (trimmed.length <= 9) {
+    return `${trimmed.slice(0, 2)}****`;
+  }
+  return `${trimmed.slice(0, 5)}****${trimmed.slice(-4)}`;
+}
+
+/** Number of keys that are still eligible for scheduling. */
+export function countEnabledCustomChannelApiKeys(
+  apiKeys: readonly string[],
+  disabledApiKeys: readonly string[],
+): number {
+  const disabled = new Set(disabledApiKeys);
+  return apiKeys.filter((key) => !disabled.has(key)).length;
+}
+
+/**
+ * Whether `key` may move to the disabled list.
+ *
+ * Disabling an already-disabled key is a harmless no-op; the guard only stops
+ * the last enabled key from being disabled.
+ */
+export function canDisableCustomChannelApiKey(
+  apiKeys: readonly string[],
+  disabledApiKeys: readonly string[],
+  key: string,
+): boolean {
+  const disabled = new Set(disabledApiKeys);
+  if (disabled.has(key)) {
+    return true;
+  }
+  return apiKeys.some((entry) => entry !== key && !disabled.has(entry));
+}
+
+/**
+ * Whether deleting the selected keys leaves at least one key and at least one
+ * enabled key. Deleting disabled keys only is allowed as long as one enabled
+ * key survives.
+ */
+export function canDeleteCustomChannelApiKeys(
+  apiKeys: readonly string[],
+  disabledApiKeys: readonly string[],
+  keysToDelete: readonly string[],
+): boolean {
+  const deleting = new Set(keysToDelete);
+  const remainingKeys = apiKeys.filter((key) => !deleting.has(key));
+  if (remainingKeys.length === 0) {
+    return false;
+  }
+  const remainingDisabled = new Set(
+    disabledApiKeys.filter((key) => !deleting.has(key)),
+  );
+  return remainingKeys.some((key) => !remainingDisabled.has(key));
+}
+
+// ---- header / body overrides ----------------------------------------------
+
+/** Trim every field of one header override rule. */
+export function trimHeaderOverride(
+  entry: CustomHeaderOverride,
+): CustomHeaderOverride {
+  return {
+    op: entry.op,
+    name: entry.name.trim(),
+    value: entry.value.trim(),
+    from: entry.from.trim(),
+    to: entry.to.trim(),
+  };
+}
+
+/** A header row is actionable only when its operation has all inputs. */
+export function isMeaningfulHeaderOverride(entry: CustomHeaderOverride): boolean {
+  switch (entry.op) {
+    case 'set':
+      return entry.name.trim() !== '' && entry.value.trim() !== '';
+    case 'delete':
+      return entry.name.trim() !== '';
+    case 'rename':
+    case 'copy':
+      return entry.from.trim() !== '' && entry.to.trim() !== '';
+    default:
+      return false;
+  }
+}
+
+/** Whether the user has not typed anything into a header row yet. */
+export function isBlankHeaderOverride(entry: CustomHeaderOverride): boolean {
+  return [entry.name, entry.value, entry.from, entry.to]
+    .every((value) => value.trim() === '');
+}
+
+/** Trim and drop blank or incomplete header rows before saving. */
+export function sanitizeHeaderOverrides(
+  entries: readonly CustomHeaderOverride[],
+): CustomHeaderOverride[] {
+  return entries
+    .map(trimHeaderOverride)
+    .filter(isMeaningfulHeaderOverride);
+}
+
+/** A body row is actionable only when its operation has all inputs. */
+export function isMeaningfulBodyOverride(entry: CustomBodyOverride): boolean {
+  const path = entry.path.trim();
+  switch (entry.op) {
+    case 'set':
+    case 'set_if_absent':
+    case 'delete':
+    case 'array_append':
+    case 'array_prepend':
+    case 'array_insert':
+      return path !== '';
+    case 'rename':
+    case 'copy':
+      return entry.from.trim() !== '' && entry.to.trim() !== '';
+    case 'array_remove':
+      return path !== '' && (entry.match?.path.trim() ?? '') !== '';
+    default:
+      return false;
+  }
+}
+
+/** Whether the user has not typed anything into a body row yet. */
+export function isBlankBodyOverride(entry: CustomBodyOverride): boolean {
+  const value = entry.value;
+  const valueEmpty = value === undefined || value === null || value === '';
+  return entry.path.trim() === ''
+    && entry.from.trim() === ''
+    && entry.to.trim() === ''
+    && valueEmpty
+    && !entry.match;
+}
+
+/**
+ * Parse a body override value typed as text.
+ *
+ * Valid JSON keeps its type (`0.7`, `true`, `null`, arrays, objects); anything
+ * else is stored as the trimmed plain string, so users never need to quote a
+ * simple value. An empty input stores an empty string.
+ */
+export interface ParsedBodyOverrideValue {
+  value: unknown;
+  /** True when the raw text was valid JSON and kept its parsed type. */
+  isJson: boolean;
+}
+
+export function parseBodyOverrideValue(raw: string): ParsedBodyOverrideValue {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { value: '', isJson: false };
+  }
+  try {
+    return { value: JSON.parse(trimmed), isJson: true };
+  } catch {
+    return { value: trimmed, isJson: false };
+  }
+}
+
+// ---- reasoning-effort mapping ---------------------------------------------
+
+export type ReasoningEffortMappingIssue =
+  | 'fromRequired'
+  | 'toRequired'
+  | 'duplicateFrom';
+
+/**
+ * Validate one new mapping row before it joins the list.
+ *
+ * `from` is compared case-insensitively so `High` and `high` cannot both exist.
+ */
+export function validateReasoningEffortMapping(
+  rules: readonly ReasoningEffortMappingRule[],
+  from: string,
+  to: string,
+): ReasoningEffortMappingIssue | null {
+  const trimmedFrom = from.trim();
+  const trimmedTo = to.trim();
+  if (!trimmedFrom) {
+    return 'fromRequired';
+  }
+  if (!trimmedTo) {
+    return 'toRequired';
+  }
+  const needle = trimmedFrom.toLowerCase();
+  return rules.some((rule) => rule.from.trim().toLowerCase() === needle)
+    ? 'duplicateFrom'
+    : null;
+}
+
+/** Trim mappings and drop empty or duplicate `from` entries (first wins). */
+export function normalizeReasoningEffortMapping(
+  rules: readonly ReasoningEffortMappingRule[],
+): ReasoningEffortMappingRule[] {
+  const seen = new Set<string>();
+  const normalized: ReasoningEffortMappingRule[] = [];
+  for (const rule of rules) {
+    const from = rule.from.trim();
+    const to = rule.to.trim();
+    const key = from.toLowerCase();
+    if (!from || !to || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    normalized.push({ from, to });
+  }
+  return normalized;
+}

@@ -38,6 +38,7 @@ use crate::db::SqliteDbState;
 
 use super::agent_rt::store::{self as agent_store, AgentModelRecord};
 use super::agent_rt::{self, AgentManifest, AgentSource};
+use super::custom_channels;
 use super::gateway_bridge::{
     self, npm_to_ai_protocol, PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
     PluginProviderRow,
@@ -120,6 +121,7 @@ fn is_unconfigured_route_card(card: &PluginModelRouteCard) -> bool {
         && !card.temperature
         && card.input_modalities.is_empty()
         && card.output_modalities.is_empty()
+        && card.reasoning_efforts.is_empty()
 }
 
 fn modality_list_has_image(modalities: &[String]) -> bool {
@@ -226,7 +228,10 @@ fn resolve_cli_model_profiles(
                     if !card.output_modalities.is_empty() {
                         profile.output_modalities = card.output_modalities.clone();
                     }
-                    profile.reasoning = Some(card.reasoning);
+                    // Declaring thinking levels implies the model supports
+                    // reasoning even when the boolean was left at its default.
+                    profile.reasoning =
+                        Some(card.reasoning || !card.reasoning_efforts.is_empty());
                     profile.tool_call = Some(card.tool_call);
                     profile.temperature = Some(card.temperature);
                     profile.image_capable = Some(
@@ -236,6 +241,28 @@ fn resolve_cli_model_profiles(
                                 .iter()
                                 .any(|modality| modality.eq_ignore_ascii_case("image")),
                     );
+                    // A selected effort list replaces the preset variants with
+                    // exactly those levels. Preset variants for a matching
+                    // level keep their richer options; new levels get the
+                    // generic `reasoningEffort` shape every CLI writer reads.
+                    if !card.reasoning_efforts.is_empty() {
+                        let mut variants = Map::new();
+                        for effort in &card.reasoning_efforts {
+                            let preset_variant =
+                                profile.variants.as_ref().and_then(|variants| {
+                                    variants
+                                        .iter()
+                                        .find(|(key, _)| key.eq_ignore_ascii_case(effort))
+                                        .map(|(_, variant)| variant.clone())
+                                });
+                            variants.insert(
+                                effort.clone(),
+                                preset_variant
+                                    .unwrap_or_else(|| json!({ "reasoningEffort": effort })),
+                            );
+                        }
+                        profile.variants = Some(variants);
+                    }
                 }
             }
             profile
@@ -1852,7 +1879,11 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     // appears in the host's provider listing; its virtual row is derived from
     // the enabled routes instead.
     let is_model_router = is_model_router_provider(&input.provider_id, Some(&input.plugin_spec));
-    let rows = if is_model_router {
+    // Custom channels are stored in SQLite too; they never need the Bun host,
+    // so skip the plugin listing entirely.
+    let is_custom =
+        custom_channels::is_custom_provider(&input.provider_id, Some(&input.plugin_spec));
+    let rows = if is_model_router || is_custom {
         Vec::new()
     } else {
         gateway_bridge::list_plugin_provider_rows(manager.inner(), false).await?
@@ -1860,6 +1891,9 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     let virtual_row;
     let row = if is_model_router {
         virtual_row = model_router::provider_row_from_enabled_routes(&db)?;
+        &virtual_row
+    } else if is_custom {
+        virtual_row = custom_channels::provider_row_for_cli(&db, &input.provider_id)?;
         &virtual_row
     } else {
         gateway_bridge::find_plugin_provider_row(
@@ -1869,7 +1903,7 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
         )?
     };
     let account_key = match input.account_strategy {
-        PluginAccountStrategy::Single if !is_model_router => {
+        PluginAccountStrategy::Single if !is_model_router && !is_custom => {
             single_account_key(manager.inner(), &row.id, input.account_key.clone())
         }
         _ => None,
@@ -2402,7 +2436,10 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
         return Err(ANTIGRAVITY_REASON.to_string());
     }
     let is_model_router = is_model_router_provider(&plugin_provider_id, None);
-    let rows = if is_model_router {
+    // Custom channels are stored in SQLite too; they never need the Bun host,
+    // so skip the plugin listing entirely.
+    let is_custom = custom_channels::is_custom_provider(&plugin_provider_id, None);
+    let rows = if is_model_router || is_custom {
         Vec::new()
     } else {
         gateway_bridge::list_plugin_provider_rows(manager.inner(), true).await?
@@ -2410,6 +2447,9 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
     let virtual_row;
     let row = if is_model_router {
         virtual_row = model_router::provider_row_from_enabled_routes(&db)?;
+        &virtual_row
+    } else if is_custom {
+        virtual_row = custom_channels::provider_row_for_cli(&db, &plugin_provider_id)?;
         &virtual_row
     } else {
         rows.iter()
@@ -2486,7 +2526,7 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
             .map(|reference| reference.account_strategy)
             .unwrap_or_default();
         let account_key = match strategy {
-            PluginAccountStrategy::Single if !is_model_router => single_account_key(
+            PluginAccountStrategy::Single if !is_model_router && !is_custom => single_account_key(
                 manager.inner(),
                 &row.id,
                 stored.and_then(|reference| reference.account_key),
@@ -2732,6 +2772,215 @@ mod tests {
                 .unwrap()
                 .len(),
             2,
+            "syncing must not accumulate stale or duplicate models"
+        );
+    }
+
+    fn custom_channel_with_model(db: &SqliteDbState, model_id: &str) -> String {
+        custom_channels::create_custom_channel(
+            db,
+            custom_channels::CustomChannelCreateInput {
+                name: "Custom Channel".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://api.custom.example".to_string(),
+                api_key: "sk-test-1234567890".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                models: vec![custom_channels::CustomChannelModel {
+                    id: model_id.to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id
+    }
+
+    fn custom_channel_add_input(cli_key: &str, provider_id: &str) -> AddPluginProviderToCliInput {
+        AddPluginProviderToCliInput {
+            cli_key: cli_key.to_string(),
+            plugin_spec: custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC.to_string(),
+            provider_id: provider_id.to_string(),
+            display_name: None,
+            account_strategy: PluginAccountStrategy::default(),
+            account_key: None,
+            model_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn custom_channel_takeover_add_and_sync_fill_preset_capabilities() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        let channel_id = custom_channel_with_model(&db, "deepseek-chat");
+
+        let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            custom_channel_add_input("codex", &channel_id),
+        ))
+        .expect("add custom channel to Codex");
+        assert_eq!(result.provider_id, channel_id);
+        assert_eq!(result.mode, "gateway_takeover");
+        assert_eq!(result.model_count, 1);
+        assert!(
+            result
+                .endpoint_url
+                .ends_with(&format!("/plugin/{channel_id}/v1")),
+            "{}",
+            result.endpoint_url
+        );
+
+        let rows = db
+            .with_conn(|conn| db_list(conn, DbTable::CliProvider(Cli::Codex), None))
+            .expect("list Codex providers");
+        assert_eq!(rows.len(), 1);
+        let record = &rows[0];
+        assert_eq!(
+            record["meta"]["pluginProvider"]["providerId"],
+            channel_id.as_str()
+        );
+        assert_eq!(
+            record["meta"]["pluginProvider"]["pluginSpec"],
+            custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC
+        );
+        let settings: Value =
+            serde_json::from_str(record["settings_config"].as_str().unwrap()).expect("settings");
+        assert_eq!(
+            settings["modelCatalog"]["models"][0]["model"],
+            "deepseek-chat"
+        );
+        assert_eq!(
+            settings["modelCatalog"]["models"][0]["contextWindow"], 128_000,
+            "the preset catalogue must fill capabilities for custom channels too"
+        );
+        assert_eq!(
+            settings["modelCatalog"]["models"][0]["displayName"],
+            "DeepSeek Chat"
+        );
+
+        for _ in 0..2 {
+            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+                app.handle().clone(),
+                app.state::<SqliteDbState>(),
+                app.state::<PluginManagerState>(),
+                app.state::<ProxyGatewayState>(),
+                "codex".to_string(),
+                format!("plugin-{channel_id}"),
+                channel_id.clone(),
+            ))
+            .expect("sync custom channel");
+            assert_eq!(result.model_count, 1);
+            assert_eq!(result.added, 0);
+        }
+        let rows = db
+            .with_conn(|conn| db_list(conn, DbTable::CliProvider(Cli::Codex), None))
+            .expect("list Codex providers");
+        assert_eq!(rows.len(), 1, "syncing must not duplicate the record");
+        let settings: Value =
+            serde_json::from_str(rows[0]["settings_config"].as_str().unwrap()).expect("settings");
+        assert_eq!(
+            settings["modelCatalog"]["models"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            settings["modelCatalog"]["models"][0]["contextWindow"],
+            128_000
+        );
+    }
+
+    #[test]
+    fn custom_channel_file_cli_add_and_sync_are_idempotent() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let config_path = dir.path().join("opencode.json");
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::CliConfig(Cli::OpenCode, CliConfigKind::Common),
+                "common",
+                &json!({ "config_path": config_path.to_string_lossy() }),
+            )
+        })
+        .expect("point OpenCode at the temp config");
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        let channel_id = custom_channel_with_model(&db, "deepseek-chat");
+
+        let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            custom_channel_add_input("opencode", &channel_id),
+        ))
+        .expect("add custom channel to OpenCode");
+        assert_eq!(result.mode, "direct_plugin_route");
+        assert_eq!(result.model_count, 1);
+        assert!(
+            result
+                .endpoint_url
+                .ends_with(&format!("/plugin/{channel_id}/v1")),
+            "{}",
+            result.endpoint_url
+        );
+
+        let read_config = |path: &std::path::Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).expect("config json")
+        };
+        let provider_id = format!("plugin-{channel_id}");
+        let config = read_config(&config_path);
+        let provider = &config["provider"][&provider_id];
+        assert!(provider["options"]["baseURL"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/plugin/{channel_id}/v1")));
+        assert_eq!(
+            provider["models"]["deepseek-chat"]["limit"],
+            json!({"context": 128_000, "output": 8_192}),
+            "preset limits must be projected into OpenCode's schema"
+        );
+
+        for _ in 0..2 {
+            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+                app.handle().clone(),
+                app.state::<SqliteDbState>(),
+                app.state::<PluginManagerState>(),
+                app.state::<ProxyGatewayState>(),
+                "opencode".to_string(),
+                provider_id.clone(),
+                channel_id.clone(),
+            ))
+            .expect("sync custom channel");
+            assert_eq!(result.model_count, 1);
+            assert_eq!(result.added, 0);
+        }
+        let config = read_config(&config_path);
+        assert_eq!(
+            config["provider"][&provider_id]["models"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1,
             "syncing must not accumulate stale or duplicate models"
         );
     }
@@ -3687,6 +3936,74 @@ mod tests {
         assert_eq!(profile.reasoning, Some(true));
         assert_eq!(profile.tool_call, Some(true));
         assert_eq!(profile.attachment, Some(true));
+    }
+
+    #[test]
+    fn route_card_reasoning_efforts_replace_preset_variants_for_every_cli() {
+        let route: PluginModelRouteRecord = serde_json::from_value(json!({
+            "id": "route-efforts",
+            "modelId": "gemini-4-neon",
+            "enabled": true,
+            "modelCard": {
+                "reasoningEfforts": ["low", "high", "max"]
+            }
+        }))
+        .expect("route record with reasoning efforts");
+        let profiles = resolve_cli_model_profiles(
+            &model_info("gemini-4-neon"),
+            Some(&[route]),
+            OPENAI_COMPATIBLE_PRESET_NPMS,
+        );
+        let profile = &profiles[0];
+
+        // Declaring levels implies reasoning support even when the card's
+        // boolean stays at its default.
+        assert_eq!(profile.reasoning, Some(true));
+        let variants = profile.variants.as_ref().expect("synthesized variants");
+        assert_eq!(variants.len(), 3, "only the selected levels survive");
+        assert_eq!(
+            variants["high"]["thinkingConfig"]["thinkingLevel"], "high",
+            "a preset variant with the same key is reused verbatim"
+        );
+        assert_eq!(variants["max"]["reasoningEffort"], "max");
+
+        // OpenCode: all levels, with thinkingConfig converted for the
+        // OpenAI-compatible plugin npm.
+        let opencode = opencode_model_map(&profiles);
+        let entry = &opencode["gemini-4-neon"];
+        let variants = entry["variants"].as_object().expect("opencode variants");
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants["high"]["reasoningEffort"], "high");
+        assert!(variants["high"].get("thinkingConfig").is_none());
+        assert_eq!(variants["max"]["reasoningEffort"], "max");
+
+        // Codex catalog: reasoningLevels / defaultReasoningLevel.
+        let codex = codex_catalog_entry(profile);
+        assert_eq!(codex["reasoningLevels"], json!(["low", "high", "max"]));
+        assert_eq!(codex["defaultReasoningLevel"], "high");
+
+        // Grok folds `max` onto `xhigh` and keeps the canonical order.
+        let grok = grok_catalog_entry(profile, None);
+        assert_eq!(grok["reasoningEfforts"], json!(["low", "high", "xhigh"]));
+        assert_eq!(grok["reasoningEffort"], "high");
+
+        // DSH/Pi: the level map carries exactly the selected levels.
+        let dsh = dsh_model_entries(&profiles);
+        assert_eq!(
+            dsh[0]["reasoningEfforts"],
+            json!({ "low": "low", "high": "high", "max": "max" })
+        );
+
+        // OMP: one `thinking` block with the supported efforts.
+        let omp = omp_model_entries(&profiles);
+        assert_eq!(
+            omp[0]["thinking"],
+            json!({
+                "mode": "effort",
+                "efforts": ["low", "high", "max"],
+                "defaultLevel": "high"
+            })
+        );
     }
 
     #[test]

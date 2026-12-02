@@ -23,9 +23,11 @@ import {
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
   MODEL_ROUTE_DEVELOPER_ORDER,
+  MODEL_ROUTE_REASONING_EFFORTS,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
   presetModelToRouteFields,
+  type ModelRouteReasoningEffort,
 } from '../utils/modelRouteHelpers';
 import PluginIcon from './PluginIcon';
 import modalStyles from './PluginModals.module.less';
@@ -225,6 +227,48 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     });
   };
 
+  const toggleReasoningEffort = (
+    level: ModelRouteReasoningEffort,
+    checked: boolean,
+  ) => {
+    setModelCard((current) => {
+      const selected = new Set(current.reasoningEfforts ?? []);
+      if (checked) {
+        selected.add(level);
+      } else {
+        selected.delete(level);
+      }
+      return {
+        ...current,
+        reasoningEfforts: MODEL_ROUTE_REASONING_EFFORTS.filter(
+          (candidate) => selected.has(candidate),
+        ),
+        // Picking a real thinking level implies the model reasons; clearing
+        // levels must not silently turn the capability back off.
+        reasoning: checked && level !== 'none' ? true : current.reasoning,
+      };
+    });
+  };
+
+  const reasoningEffortLabel = (level: ModelRouteReasoningEffort): string => {
+    switch (level) {
+      case 'none':
+        return t('plugins.routes.editor.reasoningEffort.none');
+      case 'minimal':
+        return t('plugins.routes.editor.reasoningEffort.minimal');
+      case 'low':
+        return t('plugins.routes.editor.reasoningEffort.low');
+      case 'medium':
+        return t('plugins.routes.editor.reasoningEffort.medium');
+      case 'high':
+        return t('plugins.routes.editor.reasoningEffort.high');
+      case 'xhigh':
+        return t('plugins.routes.editor.reasoningEffort.xhigh');
+      default:
+        return t('plugins.routes.editor.reasoningEffort.max');
+    }
+  };
+
   const modalityLabel = (modality: string): string => {
     switch (modality) {
       case 'image':
@@ -296,7 +340,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     const brand = isBuiltinModelRouteDeveloper(key) ? MODEL_DEVELOPER_BRAND[key] : key;
     return (
       <span className={styles.providerOption}>
-        <PluginIcon icon="" name={brand} size={18} />
+        <PluginIcon icon="" name={brand} size={18} monochrome />
         <span className={styles.providerOptionText}>
           <span className={styles.providerOptionName}>{option.label}</span>
         </span>
@@ -310,7 +354,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
       title={route
         ? t('plugins.routes.editor.editTitle')
         : t('plugins.routes.editor.createTitle')}
-      width={860}
+      width="min(1140px, 92vw)"
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
@@ -320,92 +364,84 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
         <div className={modalStyles.sectionCard}>
           <div className={styles.editorGrid}>
             <div className={styles.editorColumn}>
-              <div className={styles.formFieldRow}>
+              <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.developer')}
                 </span>
-                <div className={modalStyles.formControl}>
-                  <ImeSafeAutoComplete
-                    allowClear
-                    value={developer}
-                    options={developerOptions}
-                    placeholder={t('plugins.routes.editor.developerPlaceholder')}
-                    style={{ width: '100%' }}
-                    onChange={(value) => setDeveloper(value ?? '')}
-                    optionRender={renderDeveloperOption}
-                    filterOption={(inputValue, option) => {
-                      const label = String(option?.label ?? '').toLowerCase();
-                      const value = String(option?.value ?? '').toLowerCase();
-                      const needle = inputValue.toLowerCase();
-                      return label.includes(needle) || value.includes(needle);
-                    }}
-                  />
-                  <span className={modalStyles.sectionHint}>
-                    {t('plugins.routes.editor.developerHint')}
-                  </span>
-                </div>
+                <ImeSafeAutoComplete
+                  allowClear
+                  value={developer}
+                  options={developerOptions}
+                  placeholder={t('plugins.routes.editor.developerPlaceholder')}
+                  style={{ width: '100%' }}
+                  onChange={(value) => setDeveloper(value ?? '')}
+                  optionRender={renderDeveloperOption}
+                  filterOption={(inputValue, option) => {
+                    const label = String(option?.label ?? '').toLowerCase();
+                    const value = String(option?.value ?? '').toLowerCase();
+                    const needle = inputValue.toLowerCase();
+                    return label.includes(needle) || value.includes(needle);
+                  }}
+                />
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.routes.editor.developerHint')}
+                </span>
               </div>
 
-              <div className={styles.formFieldRow}>
+              <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.modelId')}
                 </span>
-                <div className={modalStyles.formControl}>
-                  <ImeSafeAutoComplete
-                    allowClear
-                    value={modelId}
-                    options={presetOptions}
-                    placeholder={t('plugins.routes.editor.modelIdPlaceholder')}
-                    style={{ width: '100%' }}
-                    onChange={(value) => setModelId(value ?? '')}
-                    onSelect={(value) => handleModelIdSelect(String(value))}
-                    optionRender={renderPresetOption}
-                    filterOption={(inputValue, option) => {
-                      const preset = presetById.get(String(option?.value ?? ''));
-                      const haystack = `${option?.value ?? ''} ${preset?.name ?? ''}`.toLowerCase();
-                      return haystack.includes(inputValue.toLowerCase());
-                    }}
-                  />
-                  <span className={modalStyles.sectionHint}>
-                    {t('plugins.routes.editor.presetHint')}
+                <ImeSafeAutoComplete
+                  allowClear
+                  value={modelId}
+                  options={presetOptions}
+                  placeholder={t('plugins.routes.editor.modelIdPlaceholder')}
+                  style={{ width: '100%' }}
+                  onChange={(value) => setModelId(value ?? '')}
+                  onSelect={(value) => handleModelIdSelect(String(value))}
+                  optionRender={renderPresetOption}
+                  filterOption={(inputValue, option) => {
+                    const preset = presetById.get(String(option?.value ?? ''));
+                    const haystack = `${option?.value ?? ''} ${preset?.name ?? ''}`.toLowerCase();
+                    return haystack.includes(inputValue.toLowerCase());
+                  }}
+                />
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.routes.editor.presetHint')}
+                </span>
+                {modelIdChanged ? (
+                  <span className={styles.fieldWarning}>
+                    {t('plugins.routes.editor.modelIdChangedHint')}
                   </span>
-                  {modelIdChanged ? (
-                    <span className={styles.fieldWarning}>
-                      {t('plugins.routes.editor.modelIdChangedHint')}
-                    </span>
-                  ) : null}
-                </div>
+                ) : null}
               </div>
 
-              <div className={styles.formFieldRow}>
+              <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.displayName')}
                 </span>
-                <div className={modalStyles.formControl}>
-                  <Input
-                    className={modalStyles.formControlInput}
-                    value={displayName}
-                    onChange={(event) => setDisplayName(event.target.value)}
-                    placeholder={t('plugins.routes.editor.displayNamePlaceholder')}
-                  />
-                </div>
+                <Input
+                  className={styles.fieldInput}
+                  value={displayName}
+                  onChange={(event) => setDisplayName(event.target.value)}
+                  placeholder={t('plugins.routes.editor.displayNamePlaceholder')}
+                />
               </div>
 
-              <div className={styles.formFieldRow}>
+              <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.modelType')}
                 </span>
-                <div className={modalStyles.formControl}>
-                  <Select<ModelRouteModelType>
-                    className={styles.selectFull}
-                    value={modelType}
-                    options={modelTypeOptions}
-                    onChange={setModelType}
-                  />
-                </div>
+                <Select<ModelRouteModelType>
+                  className={styles.selectFull}
+                  value={modelType}
+                  options={modelTypeOptions}
+                  onChange={setModelType}
+                />
               </div>
 
-              <div className={styles.formFieldRow}>
+              <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.enabled')}
                 </span>
@@ -422,18 +458,17 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                 </div>
               </div>
 
-              <div className={`${styles.formFieldRow} ${styles.formFieldRowTop}`}>
+              <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.remark')}
                 </span>
-                <div className={modalStyles.formControl}>
-                  <Input.TextArea
-                    rows={2}
-                    value={remark}
-                    onChange={(event) => setRemark(event.target.value)}
-                    placeholder={t('plugins.routes.editor.remarkPlaceholder')}
-                  />
-                </div>
+                <Input.TextArea
+                  className={styles.fieldInput}
+                  rows={3}
+                  value={remark}
+                  onChange={(event) => setRemark(event.target.value)}
+                  placeholder={t('plugins.routes.editor.remarkPlaceholder')}
+                />
               </div>
             </div>
 
@@ -494,6 +529,29 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                     {t('plugins.routes.editor.temperature')}
                   </Checkbox>
                 </div>
+              </div>
+
+              <div className={styles.editorGroup}>
+                <span className={styles.editorGroupTitle}>
+                  {t('plugins.routes.editor.reasoningEfforts')}
+                </span>
+                <div className={styles.effortGrid}>
+                  {MODEL_ROUTE_REASONING_EFFORTS.map((level) => (
+                    <Checkbox
+                      key={level}
+                      checked={(modelCard.reasoningEfforts ?? []).includes(level)}
+                      onChange={(event) => toggleReasoningEffort(
+                        level,
+                        event.target.checked,
+                      )}
+                    >
+                      {reasoningEffortLabel(level)}
+                    </Checkbox>
+                  ))}
+                </div>
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.routes.editor.reasoningEffortsHint')}
+                </span>
               </div>
 
               <div className={styles.editorGroup}>

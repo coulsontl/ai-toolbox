@@ -1,0 +1,518 @@
+/// <reference types="node" />
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import type { TFunction } from 'i18next';
+
+import type {
+  ChannelScheduleStrategy,
+  CustomBodyOverride,
+  CustomChannelView,
+  CustomHeaderOverride,
+  PluginProviderRow,
+  ReasoningEffortMappingRule,
+} from '../../../../../services/pluginsApi.ts';
+import {
+  appendCustomChannelApiKeys,
+  canDeleteCustomChannelApiKeys,
+  canDisableCustomChannelApiKey,
+  CHANNEL_SCHEDULE_STRATEGIES,
+  collectPresetModelsForProtocol,
+  computeChannelStats,
+  countEnabledCustomChannelApiKeys,
+  customChannelKeyStrategyLabel,
+  customChannelKeyStrategyShortLabel,
+  customChannelToProviderRow,
+  filterChannelRows,
+  formatCustomChannelKeyPreview,
+  getCustomChannelOrigin,
+  isBlankHeaderOverride,
+  isCustomChannelProvider,
+  isMeaningfulBodyOverride,
+  isMeaningfulHeaderOverride,
+  maskCustomChannelApiKey,
+  mergeCustomChannelModels,
+  normalizeCustomChannelModel,
+  normalizeReasoningEffortMapping,
+  parseBodyOverrideValue,
+  parseCustomChannelApiKeys,
+  parseCustomChannelModelIds,
+  pluginAccountStrategyLabel,
+  sanitizeHeaderOverrides,
+  validateReasoningEffortMapping,
+  type ChannelListRow,
+} from '../../../../../features/coding/plugins/utils/customChannelHelpers.ts';
+
+const channelFixture = (patch: Partial<CustomChannelView> = {}): CustomChannelView => ({
+  id: 'custom-deepseek',
+  name: 'DeepSeek 主渠道',
+  protocol: 'openai-chat',
+  baseUrl: 'https://api.deepseek.com/v1',
+  hasApiKey: true,
+  apiKeyPreview: 'sk-...a1b2',
+  keyCount: 1,
+  apiKeyPreviews: ['sk-...a1b2'],
+  apiKeys: ['sk-live-a1b2'],
+  disabledApiKeys: [],
+  headerOverrides: [],
+  bodyOverrides: [],
+  transformOptions: {
+    forceArrayInstructions: false,
+    forceArrayInputs: false,
+    forceArrayStop: false,
+    replaceDeveloperRoleWithSystem: false,
+    reasoningEffortMapping: [],
+  },
+  keyStrategy: 'round_robin',
+  models: [
+    { id: 'deepseek-chat', name: 'DeepSeek Chat', apiId: 'deepseek-chat' },
+    { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', apiId: 'deepseek-reasoner' },
+  ],
+  enabled: true,
+  remark: '低价通道',
+  referencedRouteCount: 0,
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+  ...patch,
+});
+
+const pluginRowFixture = (patch: Partial<PluginProviderRow> = {}): PluginProviderRow => ({
+  id: 'plugin-anthropic',
+  spec: 'magpie:anthropic',
+  name: 'Anthropic',
+  npm: '@ai-sdk/anthropic',
+  api: '',
+  methods: [],
+  single: false,
+  icon: '',
+  usage: true,
+  checkin: false,
+  calls: false,
+  renews: false,
+  renewLead: 0,
+  rotating: false,
+  options: [],
+  signedIn: true,
+  authType: 'oauth',
+  accountId: 'user@example.com',
+  fellBack: false,
+  listError: '',
+  accounts: [],
+  models: [],
+  ...patch,
+});
+
+test('customChannelToProviderRow projects a custom channel into plugin shape', () => {
+  const row = customChannelToProviderRow(channelFixture());
+
+  assert.equal(row.id, 'custom-deepseek');
+  assert.equal(row.kind, 'custom');
+  assert.equal(row.spec, 'builtin:custom-channel');
+  assert.equal(row.npm, '@ai-sdk/openai-compatible');
+  assert.equal(row.api, 'https://api.deepseek.com/v1');
+  assert.equal(row.signedIn, true);
+  assert.equal(row.name, 'DeepSeek 主渠道');
+  assert.equal(row.models.length, 2);
+  assert.equal(row.models[0].id, 'deepseek-chat');
+  assert.equal(row.models[0].apiId, 'deepseek-chat');
+  assert.equal(row.models[0].npm, '@ai-sdk/openai-compatible');
+  assert.deepEqual(row.models[0].outputs, ['text']);
+  assert.equal(row.models[0].outputsSaid, true);
+});
+
+test('customChannelToProviderRow falls back to the model id when apiId is empty', () => {
+  const row = customChannelToProviderRow(channelFixture({
+    models: [{ id: 'alias-model', name: '', apiId: '' }],
+  }));
+  assert.equal(row.models[0].name, 'alias-model');
+  assert.equal(row.models[0].apiId, 'alias-model');
+});
+
+test('customChannelToProviderRow maps every protocol to its AI SDK package', () => {
+  const expected = {
+    'openai-chat': '@ai-sdk/openai-compatible',
+    'openai-responses': '@ai-sdk/openai',
+    anthropic: '@ai-sdk/anthropic',
+    gemini: '@ai-sdk/google',
+  } as const;
+  for (const [protocol, npm] of Object.entries(expected)) {
+    const row = customChannelToProviderRow(
+      channelFixture({ protocol: protocol as CustomChannelView['protocol'] }),
+    );
+    assert.equal(row.npm, npm);
+    assert.equal(row.models[0].npm, npm);
+  }
+});
+
+test('isCustomChannelProvider detects projected, spec-based and prefixed rows', () => {
+  assert.equal(isCustomChannelProvider(null), false);
+  assert.equal(isCustomChannelProvider(pluginRowFixture()), false);
+  assert.equal(isCustomChannelProvider(pluginRowFixture({ kind: 'custom' })), true);
+  assert.equal(
+    isCustomChannelProvider(pluginRowFixture({ spec: 'builtin:custom-channel' })),
+    true,
+  );
+  assert.equal(isCustomChannelProvider(pluginRowFixture({ id: 'custom-abc' })), true);
+});
+
+test('getCustomChannelOrigin extracts the origin and tolerates invalid URLs', () => {
+  assert.equal(getCustomChannelOrigin('https://api.deepseek.com/v1'), 'https://api.deepseek.com');
+  assert.equal(getCustomChannelOrigin('http://127.0.0.1:8080/v1/chat'), 'http://127.0.0.1:8080');
+  assert.equal(getCustomChannelOrigin(' relay.example.com/v1 '), 'relay.example.com/v1');
+  assert.equal(getCustomChannelOrigin(''), '');
+});
+
+test('normalizeCustomChannelModel trims and fills optional fields', () => {
+  assert.deepEqual(
+    normalizeCustomChannelModel({ id: ' my-model ', apiId: ' upstream-model ' }),
+    { id: 'my-model', name: 'my-model', apiId: 'upstream-model' },
+  );
+  assert.deepEqual(
+    normalizeCustomChannelModel({ id: 'my-model', name: ' Display ', apiId: '' }),
+    { id: 'my-model', name: 'Display', apiId: 'my-model' },
+  );
+});
+
+test('parseCustomChannelModelIds accepts comma, Chinese comma, newlines and semicolons', () => {
+  assert.deepEqual(
+    parseCustomChannelModelIds(
+      'model-a, model-b，model-c\nmodel-d;model-e；model-f\n\n model-a ',
+    ),
+    ['model-a', 'model-b', 'model-c', 'model-d', 'model-e', 'model-f'],
+  );
+  assert.deepEqual(parseCustomChannelModelIds('   '), []);
+});
+
+test('mergeCustomChannelModels appends unseen ids without overwriting existing ones', () => {
+  const current = [{ id: 'model-a', name: 'A', apiId: 'model-a' }];
+  const merged = mergeCustomChannelModels(current, [
+    { id: 'model-a', name: 'A duplicate', apiId: 'other-a' },
+    { id: ' model-b ', name: '', apiId: 'upstream-b' },
+  ]);
+
+  assert.deepEqual(merged, [
+    { id: 'model-a', name: 'A', apiId: 'model-a' },
+    { id: 'model-b', name: 'model-b', apiId: 'upstream-b' },
+  ]);
+});
+
+const channelRow = (patch: {
+  channel?: CustomChannelView | null;
+  accountCount?: number;
+  provider?: Partial<PluginProviderRow>;
+}): ChannelListRow => {
+  const customChannel = patch.channel === undefined
+    ? null
+    : patch.channel;
+  return {
+    provider: customChannel
+      ? customChannelToProviderRow(customChannel)
+      : pluginRowFixture(patch.provider),
+    customChannel,
+    accountCount: patch.accountCount ?? 0,
+  };
+};
+
+test('filterChannelRows hides accountless plugin rows but keeps custom channels', () => {
+  const rows = [
+    channelRow({ provider: { id: 'p-empty', name: 'Empty plugin' }, accountCount: 0 }),
+    channelRow({ provider: { id: 'p-signed', name: 'Signed plugin' }, accountCount: 2 }),
+    channelRow({ channel: channelFixture() }),
+  ];
+
+  assert.deepEqual(
+    filterChannelRows(rows).map((row) => row.provider.id),
+    ['p-signed', 'custom-deepseek'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { showEmptyPlugins: true }).map((row) => row.provider.id),
+    ['p-empty', 'p-signed', 'custom-deepseek'],
+  );
+});
+
+test('filterChannelRows applies the source segment', () => {
+  const rows = [
+    channelRow({ provider: { id: 'p-signed', name: 'Signed plugin' }, accountCount: 2 }),
+    channelRow({ channel: channelFixture() }),
+  ];
+
+  assert.deepEqual(
+    filterChannelRows(rows, { source: 'plugin' }).map((row) => row.provider.id),
+    ['p-signed'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { source: 'custom' }).map((row) => row.provider.id),
+    ['custom-deepseek'],
+  );
+  assert.equal(filterChannelRows(rows, { source: 'all' }).length, 2);
+});
+
+test('filterChannelRows searches channel fields, protocol, remark and models', () => {
+  const rows = [
+    channelRow({
+      provider: { id: 'p-anthropic', name: 'Claude Main', spec: 'magpie:anthropic' },
+      accountCount: 1,
+    }),
+    channelRow({ channel: channelFixture() }),
+  ];
+  const search = (value: string) => filterChannelRows(rows, { search: value })
+    .map((row) => row.provider.id);
+
+  assert.deepEqual(search('claude'), ['p-anthropic']);
+  assert.deepEqual(search('magpie:anthropic'), ['p-anthropic']);
+  assert.deepEqual(search('openai-chat'), ['custom-deepseek']);
+  assert.deepEqual(search('低价通'), ['custom-deepseek']);
+  assert.deepEqual(search('sk-...a1b2'), ['custom-deepseek']);
+  assert.deepEqual(search('REASONER'), ['custom-deepseek']);
+  assert.deepEqual(search('deepseek.com'), ['custom-deepseek']);
+});
+
+test('computeChannelStats counts channels, empty plugins and models', () => {
+  const rows = [
+    channelRow({ provider: { id: 'p-empty' }, accountCount: 0 }),
+    channelRow({ provider: { id: 'p-signed' }, accountCount: 2 }),
+    channelRow({ channel: channelFixture() }),
+  ];
+
+  assert.deepEqual(computeChannelStats(rows), {
+    channels: 3,
+    models: 2,
+    pluginChannels: 2,
+    customChannels: 1,
+    emptyPluginChannels: 1,
+  });
+});
+
+test('collectPresetModelsForProtocol reads the protocol npm group and dedupes', () => {
+  const presetMap = {
+    '@ai-sdk/openai-compatible': [
+      { id: 'model-a', name: 'Model A' },
+      { id: 'MODEL-A', name: 'Duplicate' },
+      { id: 'model-b', name: 'Model B' },
+    ],
+    '@ai-sdk/anthropic': [{ id: 'claude-test', name: 'Claude Test' }],
+  };
+
+  assert.deepEqual(
+    collectPresetModelsForProtocol(presetMap, 'openai-chat').map((preset) => preset.id),
+    ['model-a', 'model-b'],
+  );
+  assert.deepEqual(
+    collectPresetModelsForProtocol(presetMap, 'anthropic').map((preset) => preset.id),
+    ['claude-test'],
+  );
+  assert.deepEqual(collectPresetModelsForProtocol(presetMap, 'gemini'), []);
+});
+
+test('formatCustomChannelKeyPreview appends the hidden-key count', () => {
+  const base = { hasApiKey: true, apiKeyPreview: 'sk-...a1b2' };
+
+  assert.equal(formatCustomChannelKeyPreview({ ...base, keyCount: 1 }), 'sk-...a1b2');
+  assert.equal(formatCustomChannelKeyPreview({ ...base, keyCount: 3 }), 'sk-...a1b2 (+2)');
+  assert.equal(
+    formatCustomChannelKeyPreview({ hasApiKey: false, apiKeyPreview: '', keyCount: 2 }),
+    '',
+  );
+  assert.equal(
+    formatCustomChannelKeyPreview({ hasApiKey: true, apiKeyPreview: '  ', keyCount: 2 }),
+    '',
+  );
+});
+
+test('schedule strategy labels map every strategy to its literal i18n key', () => {
+  const identityTranslation = ((key: string) => key) as unknown as TFunction;
+  const expectedKey: Record<ChannelScheduleStrategy, string> = {
+    sticky: 'plugins.accounts.strategy.key.sticky',
+    random: 'plugins.accounts.strategy.key.random',
+    round_robin: 'plugins.accounts.strategy.key.roundRobin',
+    round_robin_on_success: 'plugins.accounts.strategy.key.roundRobinOnSuccess',
+    priority: 'plugins.accounts.strategy.key.priority',
+    fixed: 'plugins.accounts.strategy.key.fixed',
+  };
+  const expectedShortKey: Record<ChannelScheduleStrategy, string> = {
+    sticky: 'plugins.accounts.strategy.short.sticky',
+    random: 'plugins.accounts.strategy.short.random',
+    round_robin: 'plugins.accounts.strategy.short.roundRobin',
+    round_robin_on_success: 'plugins.accounts.strategy.short.roundRobinOnSuccess',
+    priority: 'plugins.accounts.strategy.short.priority',
+    fixed: 'plugins.accounts.strategy.short.fixed',
+  };
+
+  assert.deepEqual(CHANNEL_SCHEDULE_STRATEGIES, [
+    'sticky',
+    'random',
+    'round_robin',
+    'round_robin_on_success',
+    'priority',
+    'fixed',
+  ]);
+  for (const strategy of CHANNEL_SCHEDULE_STRATEGIES) {
+    assert.equal(customChannelKeyStrategyLabel(identityTranslation, strategy), expectedKey[strategy]);
+    assert.equal(
+      pluginAccountStrategyLabel(identityTranslation, strategy),
+      expectedKey[strategy].replace('.key.', '.account.'),
+    );
+    assert.equal(
+      customChannelKeyStrategyShortLabel(identityTranslation, strategy),
+      expectedShortKey[strategy],
+    );
+  }
+});
+
+test('parseCustomChannelApiKeys splits separators and drops duplicates', () => {
+  assert.deepEqual(
+    parseCustomChannelApiKeys(
+      'sk-a, sk-b，sk-c\nsk-d;sk-e；sk-f\n\n sk-a ',
+    ),
+    ['sk-a', 'sk-b', 'sk-c', 'sk-d', 'sk-e', 'sk-f'],
+  );
+  assert.deepEqual(parseCustomChannelApiKeys('   '), []);
+});
+
+test('appendCustomChannelApiKeys keeps order and skips existing keys', () => {
+  assert.deepEqual(
+    appendCustomChannelApiKeys(['sk-a', 'sk-b'], [' sk-b ', 'sk-c', '', 'sk-d', 'sk-c']),
+    ['sk-a', 'sk-b', 'sk-c', 'sk-d'],
+  );
+});
+
+test('maskCustomChannelApiKey keeps a short prefix and suffix', () => {
+  assert.equal(maskCustomChannelApiKey('sk-1234567890abcd'), 'sk-12****abcd');
+  assert.equal(maskCustomChannelApiKey('short'), 'sh****');
+  assert.equal(maskCustomChannelApiKey('   '), '');
+});
+
+test('API key helpers keep at least one enabled key', () => {
+  const keys = ['sk-a', 'sk-b', 'sk-c'];
+
+  assert.equal(countEnabledCustomChannelApiKeys(keys, ['sk-b']), 2);
+  assert.equal(countEnabledCustomChannelApiKeys(keys, []), 3);
+  assert.equal(canDisableCustomChannelApiKey(keys, ['sk-b'], 'sk-a'), true);
+  assert.equal(canDisableCustomChannelApiKey(keys, ['sk-b', 'sk-c'], 'sk-a'), false);
+  // Disabling an already-disabled key is a harmless no-op.
+  assert.equal(canDisableCustomChannelApiKey(keys, ['sk-b'], 'sk-b'), true);
+
+  assert.equal(canDeleteCustomChannelApiKeys(keys, ['sk-b'], ['sk-a']), true);
+  // Only the disabled key would remain enabled-wise, so the guard blocks it.
+  assert.equal(canDeleteCustomChannelApiKeys(keys, ['sk-b'], ['sk-a', 'sk-c']), false);
+  assert.equal(canDeleteCustomChannelApiKeys(keys, ['sk-b'], keys), false);
+  assert.equal(
+    canDeleteCustomChannelApiKeys(keys, ['sk-b'], ['sk-b', 'sk-c']),
+    true,
+  );
+});
+
+test('parseBodyOverrideValue keeps JSON types and falls back to plain text', () => {
+  assert.deepEqual(parseBodyOverrideValue('0.7'), { value: 0.7, isJson: true });
+  assert.deepEqual(parseBodyOverrideValue('true'), { value: true, isJson: true });
+  assert.deepEqual(parseBodyOverrideValue('null'), { value: null, isJson: true });
+  assert.deepEqual(
+    parseBodyOverrideValue('{"thinking":{"budget_tokens":1024}}'),
+    { value: { thinking: { budget_tokens: 1024 } }, isJson: true },
+  );
+  assert.deepEqual(parseBodyOverrideValue('[1, 2]'), { value: [1, 2], isJson: true });
+  assert.deepEqual(parseBodyOverrideValue('"hello"'), { value: 'hello', isJson: true });
+  assert.deepEqual(parseBodyOverrideValue(' hello '), { value: 'hello', isJson: false });
+  assert.deepEqual(parseBodyOverrideValue(''), { value: '', isJson: false });
+});
+
+test('isMeaningfulBodyOverride requires the inputs each operation uses', () => {
+  const body = (patch: Partial<CustomBodyOverride>): CustomBodyOverride => ({
+    op: 'set',
+    path: '',
+    value: undefined,
+    from: '',
+    to: '',
+    ...patch,
+  });
+
+  assert.equal(isMeaningfulBodyOverride(body({ path: ' temperature ', value: 0.7 })), true);
+  assert.equal(isMeaningfulBodyOverride(body({ path: '', value: 0.7 })), false);
+  assert.equal(isMeaningfulBodyOverride(body({ op: 'delete', path: 'foo' })), true);
+  assert.equal(isMeaningfulBodyOverride(body({ op: 'delete' })), false);
+  assert.equal(isMeaningfulBodyOverride(body({ op: 'rename', from: 'a', to: 'b' })), true);
+  assert.equal(isMeaningfulBodyOverride(body({ op: 'rename', from: 'a' })), false);
+  assert.equal(
+    isMeaningfulBodyOverride(body({
+      op: 'array_insert',
+      path: 'arr',
+      index: 1,
+      value: 'x',
+    })),
+    true,
+  );
+  assert.equal(
+    isMeaningfulBodyOverride(body({
+      op: 'array_remove',
+      path: 'arr',
+      match: { path: 'type', eq: 'text' },
+    })),
+    true,
+  );
+  assert.equal(
+    isMeaningfulBodyOverride(body({
+      op: 'array_remove',
+      path: 'arr',
+      match: { path: '', eq: 'text' },
+    })),
+    false,
+  );
+});
+
+test('header override helpers trim, detect partial rows and sanitize', () => {
+  const header = (patch: Partial<CustomHeaderOverride>): CustomHeaderOverride => ({
+    op: 'set',
+    name: '',
+    value: '',
+    from: '',
+    to: '',
+    ...patch,
+  });
+
+  assert.equal(
+    isMeaningfulHeaderOverride(header({ name: 'Authorization', value: 'Bearer x' })),
+    true,
+  );
+  assert.equal(isMeaningfulHeaderOverride(header({ name: 'X-Test' })), false);
+  assert.equal(isMeaningfulHeaderOverride(header({ op: 'delete', name: 'X-Test' })), true);
+  assert.equal(isMeaningfulHeaderOverride(header({ op: 'rename', from: 'A', to: 'B' })), true);
+  assert.equal(isBlankHeaderOverride(header({})), true);
+  assert.equal(isBlankHeaderOverride(header({ name: ' ' })), true);
+  assert.equal(isBlankHeaderOverride(header({ name: 'X' })), false);
+
+  assert.deepEqual(
+    sanitizeHeaderOverrides([
+      header({ name: ' Authorization ', value: ' Bearer x ' }),
+      header({ op: 'delete' }),
+      header({ op: 'copy', from: ' a ', to: ' b ' }),
+    ]),
+    [
+      { op: 'set', name: 'Authorization', value: 'Bearer x', from: '', to: '' },
+      { op: 'copy', name: '', value: '', from: 'a', to: 'b' },
+    ],
+  );
+});
+
+test('reasoning mapping validation dedupes case-insensitively and trims', () => {
+  const rules: ReasoningEffortMappingRule[] = [{ from: 'high', to: 'medium' }];
+
+  assert.equal(validateReasoningEffortMapping(rules, '', 'low'), 'fromRequired');
+  assert.equal(validateReasoningEffortMapping(rules, 'low', ''), 'toRequired');
+  assert.equal(validateReasoningEffortMapping(rules, 'HIGH', 'low'), 'duplicateFrom');
+  assert.equal(validateReasoningEffortMapping(rules, 'low', 'medium'), null);
+
+  assert.deepEqual(
+    normalizeReasoningEffortMapping([
+      { from: ' high ', to: ' medium ' },
+      { from: 'HIGH', to: 'max' },
+      { from: '', to: 'x' },
+      { from: 'low', to: '' },
+      { from: 'low', to: 'high' },
+    ]),
+    [
+      { from: 'high', to: 'medium' },
+      { from: 'low', to: 'high' },
+    ],
+  );
+});

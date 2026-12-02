@@ -283,6 +283,9 @@ pub enum PluginEntityKind {
     AgentCli,
     /// One user-defined model route served by the built-in model router.
     ModelRoute,
+    /// One user-defined OpenAI / Anthropic / Gemini upstream endpoint that the
+    /// gateway talks to directly, without the Bun plugin host.
+    CustomChannel,
 }
 
 impl PluginEntityKind {
@@ -295,6 +298,7 @@ impl PluginEntityKind {
             Self::Settings => "settings",
             Self::AgentCli => "agent_cli",
             Self::ModelRoute => "model_route",
+            Self::CustomChannel => "custom_channel",
         }
     }
 }
@@ -904,6 +908,7 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::Settings),
                     DbTable::PluginEntity(PluginEntityKind::AgentCli),
                     DbTable::PluginEntity(PluginEntityKind::ModelRoute),
+                    DbTable::PluginEntity(PluginEntityKind::CustomChannel),
                 ],
             ),
         ];

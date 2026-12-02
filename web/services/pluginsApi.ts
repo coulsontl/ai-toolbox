@@ -14,6 +14,12 @@ export const MODEL_ROUTER_PROVIDER_ID = 'model-router';
 /** The built-in plugin spec backing the model router channel. */
 export const MODEL_ROUTER_PLUGIN_SPEC = 'builtin:model-router';
 
+/** The virtual plugin spec backing user-defined channels. */
+export const CUSTOM_CHANNEL_PLUGIN_SPEC = 'builtin:custom-channel';
+
+/** Custom channel ids always start with this prefix. */
+export const CUSTOM_CHANNEL_ID_PREFIX = 'custom-';
+
 export type PluginKind = 'provider' | 'middleware' | 'both' | 'page' | 'agent' | 'unknown';
 
 /** One custom page a plugin's package declares. */
@@ -230,6 +236,15 @@ export interface MiddlewareStateView {
   usageDropped: number;
 }
 
+/** Credential/account scheduling strategy shared by custom channels and plugin providers. */
+export type ChannelScheduleStrategy =
+  | 'sticky'
+  | 'random'
+  | 'round_robin'
+  | 'round_robin_on_success'
+  | 'priority'
+  | 'fixed';
+
 export interface PluginAccountSummary {
   /** Storage key: the provider id, or `id#<slot>`. */
   account: string;
@@ -346,6 +361,8 @@ export interface PluginProviderAccount {
 export interface PluginProviderRow {
   id: string;
   spec: string;
+  /** Where the row came from; custom channels are projected locally. */
+  kind?: 'plugin' | 'custom';
   name: string;
   npm: string;
   api: string;
@@ -367,6 +384,8 @@ export interface PluginProviderRow {
   optionValues?: Record<string, boolean>;
   /** Channel-level daily auto check-in switch resolved from the backend. */
   autoCheckin?: boolean;
+  /** How the gateway chooses among this provider's accounts. */
+  accountStrategy?: ChannelScheduleStrategy;
   signedIn: boolean;
   authType: string;
   accountId: string;
@@ -590,6 +609,8 @@ export interface PluginModelRouteCard {
   toolCall: boolean;
   vision: boolean;
   reasoning: boolean;
+  /** Thinking levels this route advertises; empty means unset. */
+  reasoningEfforts?: string[];
   temperature: boolean;
   inputModalities: string[];
   outputModalities: string[];
@@ -1064,6 +1085,28 @@ export const setPluginProviderAutoCheckin = (
 ): Promise<boolean> =>
   invoke<boolean>('plugins_set_provider_auto_checkin', { providerId, enabled });
 
+/** Persist a provider's account priority order; answers the reordered accounts. */
+export const reorderPluginAccounts = (
+  providerId: string,
+  pluginId: string,
+  accountKeys: string[],
+): Promise<PluginAccountSummary[]> =>
+  invoke<PluginAccountSummary[]>('plugins_reorder_accounts', {
+    providerId,
+    pluginId,
+    accountKeys,
+  });
+
+/** Persist how the gateway picks among a provider's accounts. */
+export const setPluginProviderAccountStrategy = (
+  providerId: string,
+  strategy: ChannelScheduleStrategy,
+): Promise<ChannelScheduleStrategy> =>
+  invoke<ChannelScheduleStrategy>('plugins_set_provider_account_strategy', {
+    providerId,
+    strategy,
+  });
+
 // ---- model router ----------------------------------------------------------
 
 export const listPluginModelRoutes = (): Promise<PluginModelRouteRecord[]> =>
@@ -1096,6 +1139,203 @@ export const savePluginModelRouterSettings = (
   input: PluginModelRouterSettingsInput,
 ): Promise<PluginModelRouterSettings> =>
   invoke<PluginModelRouterSettings>('plugins_model_router_save_settings', { input });
+
+// ---- custom channels -------------------------------------------------------
+
+/** Wire protocol a user-defined channel speaks upstream. */
+export type CustomChannelProtocol =
+  | 'openai-chat'
+  | 'openai-responses'
+  | 'anthropic'
+  | 'gemini';
+
+/** One model exposed by a custom channel. */
+export interface CustomChannelModel {
+  /** Model ID used by clients and the model router. */
+  id: string;
+  name: string;
+  /** Upstream model ID; falls back to `id` when empty. */
+  apiId: string;
+}
+
+/** One request-header override rule of a custom channel. */
+export interface CustomHeaderOverride {
+  op: 'set' | 'delete' | 'rename' | 'copy';
+  name: string;
+  value: string;
+  from: string;
+  to: string;
+}
+
+/** Request-body override operations supported by the gateway. */
+export type CustomBodyOverrideOp =
+  | 'set'
+  | 'set_if_absent'
+  | 'delete'
+  | 'rename'
+  | 'copy'
+  | 'array_append'
+  | 'array_prepend'
+  | 'array_insert'
+  | 'array_remove';
+
+/** Selector one `array_remove` rule matches before removing an entry. */
+export interface CustomBodyOverrideMatch {
+  path: string;
+  eq: string;
+}
+
+/** One request-body override rule of a custom channel. */
+export interface CustomBodyOverride {
+  op: CustomBodyOverrideOp;
+  path: string;
+  value?: unknown;
+  from: string;
+  to: string;
+  index?: number;
+  match?: CustomBodyOverrideMatch;
+}
+
+/** One reasoning-effort translation rule. */
+export interface ReasoningEffortMappingRule {
+  from: string;
+  to: string;
+}
+
+/** Protocol-normalization switches applied before a request reaches upstream. */
+export interface CustomTransformOptions {
+  forceArrayInstructions: boolean;
+  forceArrayInputs: boolean;
+  forceArrayStop: boolean;
+  replaceDeveloperRoleWithSystem: boolean;
+  reasoningEffortMapping: ReasoningEffortMappingRule[];
+}
+
+/** One custom channel as stored by the backend. */
+export interface CustomChannelView {
+  id: string;
+  name: string;
+  protocol: CustomChannelProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+  /** Number of API keys stored for this channel. */
+  keyCount: number;
+  /** Masked previews of every stored key, in scheduling order. */
+  apiKeyPreviews: string[];
+  /** Plaintext keys, returned only to the desktop UI for editing. */
+  apiKeys: string[];
+  /** Keys excluded from scheduling but kept for later re-enabling. */
+  disabledApiKeys: string[];
+  headerOverrides: CustomHeaderOverride[];
+  bodyOverrides: CustomBodyOverride[];
+  transformOptions: CustomTransformOptions;
+  /** How requests pick a key when several are stored. */
+  keyStrategy: ChannelScheduleStrategy;
+  models: CustomChannelModel[];
+  enabled: boolean;
+  remark: string;
+  referencedRouteCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomChannelCreateInput {
+  name: string;
+  protocol: CustomChannelProtocol;
+  baseUrl: string;
+  apiKey: string;
+  models?: CustomChannelModel[];
+  enabled?: boolean;
+  remark?: string;
+  keyStrategy?: ChannelScheduleStrategy;
+  headerOverrides?: CustomHeaderOverride[];
+  bodyOverrides?: CustomBodyOverride[];
+  transformOptions?: CustomTransformOptions;
+}
+
+export interface CustomChannelUpdateInput {
+  id: string;
+  name?: string;
+  protocol?: CustomChannelProtocol;
+  baseUrl?: string;
+  apiKey?: string;
+  apiKeys?: string[];
+  disabledApiKeys?: string[];
+  models?: CustomChannelModel[];
+  enabled?: boolean;
+  remark?: string;
+  keyStrategy?: ChannelScheduleStrategy;
+  headerOverrides?: CustomHeaderOverride[];
+  bodyOverrides?: CustomBodyOverride[];
+  transformOptions?: CustomTransformOptions;
+}
+
+export interface DeleteCustomChannelResult {
+  id: string;
+  referencedRouteCount: number;
+}
+
+export interface FetchCustomChannelModelsInput {
+  id?: string;
+  baseUrl?: string;
+  protocol?: CustomChannelProtocol;
+  apiKey?: string;
+}
+
+export interface TestCustomChannelModelInput {
+  id?: string;
+  baseUrl?: string;
+  protocol?: CustomChannelProtocol;
+  apiKey?: string;
+  modelId: string;
+  apiId?: string;
+}
+
+export interface CustomChannelModelTestResult {
+  modelId: string;
+  success: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface CustomChannelFetchedModel {
+  id: string;
+  name?: string | null;
+  ownedBy?: string | null;
+  created?: number | null;
+}
+
+export interface CustomChannelFetchModelsResponse {
+  models: CustomChannelFetchedModel[];
+  total: number;
+}
+
+export const listCustomChannels = (): Promise<CustomChannelView[]> =>
+  invoke<CustomChannelView[]>('plugins_list_custom_channels');
+
+export const createCustomChannel = (
+  input: CustomChannelCreateInput,
+): Promise<CustomChannelView> =>
+  invoke<CustomChannelView>('plugins_create_custom_channel', { input });
+
+export const updateCustomChannel = (
+  input: CustomChannelUpdateInput,
+): Promise<CustomChannelView> =>
+  invoke<CustomChannelView>('plugins_update_custom_channel', { input });
+
+export const deleteCustomChannel = (id: string): Promise<DeleteCustomChannelResult> =>
+  invoke<DeleteCustomChannelResult>('plugins_delete_custom_channel', { id });
+
+export const fetchCustomChannelModels = (
+  input: FetchCustomChannelModelsInput,
+): Promise<CustomChannelFetchModelsResponse> =>
+  invoke<CustomChannelFetchModelsResponse>('plugins_fetch_custom_channel_models', { input });
+
+export const testCustomChannelModel = (
+  input: TestCustomChannelModelInput,
+): Promise<CustomChannelModelTestResult> =>
+  invoke<CustomChannelModelTestResult>('plugins_test_custom_channel_model', { input });
 
 // ---- custom plugin pages ---------------------------------------------------
 
