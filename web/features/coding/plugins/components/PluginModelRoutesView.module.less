@@ -537,12 +537,10 @@
 .routeTableHeader,
 .routeRow {
   display: grid;
-  min-width: 1030px;
+  min-width: 880px;
   grid-template-columns:
     24px
     minmax(210px, 1.8fr)
-    minmax(88px, 0.7fr)
-    76px
     92px
     minmax(150px, 1.1fr)
     minmax(120px, 0.9fr)
@@ -581,7 +579,7 @@
 .familyRow {
   display: flex;
   width: 100%;
-  min-width: 1030px;
+  min-width: 880px;
   min-height: 34px;
   align-items: center;
   gap: 8px;
@@ -674,12 +672,6 @@
   gap: 8px;
 }
 
-.modelBrand {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-}
-
 .modelText {
   display: flex;
   min-width: 0;
@@ -703,48 +695,6 @@
   color: var(--pl-text-muted);
   font-size: 10.5px;
   line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.developerCell {
-  min-width: 0;
-}
-
-.developerPill {
-  display: inline-flex;
-  max-width: 100%;
-  align-items: center;
-  padding: 0 7px;
-  border: 1px solid var(--pl-border);
-  border-radius: 999px;
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-secondary);
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 20px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.typeCell {
-  min-width: 0;
-}
-
-.typePill {
-  display: inline-flex;
-  max-width: 100%;
-  align-items: center;
-  padding: 0 7px;
-  border: 1px solid var(--pl-border);
-  border-radius: var(--pl-radius-tag);
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-secondary);
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 20px;
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

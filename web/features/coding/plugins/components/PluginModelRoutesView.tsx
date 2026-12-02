@@ -55,7 +55,6 @@ import {
   MODEL_DEVELOPER_BRAND,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
-  resolveModelRouteDeveloper,
   type ModelRouteStatusFilter,
 } from '../utils/modelRouteHelpers';
 import AddPluginToCliModal from './AddPluginToCliModal';
@@ -303,19 +302,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const developerLabel = (developer: string): string =>
     modelRouteDeveloperLabel(developer, t);
-
-  const modelTypeLabel = (modelType: PluginModelRouteRecord['modelType']): string => {
-    switch (modelType) {
-      case 'embedding':
-        return t('plugins.routes.modelType.embedding');
-      case 'rerank':
-        return t('plugins.routes.modelType.rerank');
-      case 'image':
-        return t('plugins.routes.modelType.image');
-      default:
-        return t('plugins.routes.modelType.chat');
-    }
-  };
 
   const renderDeveloperIcon = (developer: string, size: number) => {
     if (!isBuiltinModelRouteDeveloper(developer)) {
@@ -695,7 +681,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   };
 
   const renderRouteRow = (route: PluginModelRouteRecord) => {
-    const developer = resolveModelRouteDeveloper(route);
     const { strategy: strategyText, sticky: stickyText } = formatRouteStrategy(route);
     const enabledTargetCount = route.targets.filter((target) => target.enabled).length;
     const availableChannelCount = availableChannelCountByRoute.get(route.id) ?? 0;
@@ -716,9 +701,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             />
           </div>
           <div className={styles.modelCell}>
-            <span className={styles.modelBrand}>
-              {renderDeveloperIcon(developer, 22)}
-            </span>
             <span className={styles.modelText}>
               <code className={styles.modelId} title={route.modelId}>{route.modelId}</code>
               {route.displayName ? (
@@ -727,14 +709,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                 </span>
               ) : null}
             </span>
-          </div>
-          <div className={styles.developerCell}>
-            <span className={styles.developerPill} title={developer}>
-              {developerLabel(developer)}
-            </span>
-          </div>
-          <div className={styles.typeCell}>
-            <span className={styles.typePill}>{modelTypeLabel(route.modelType)}</span>
           </div>
           <div className={styles.capabilityCell}>
             {renderCapabilities(route)}
@@ -1129,8 +1103,6 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                 />
               </span>
               <span>{t('plugins.routes.table.model')}</span>
-              <span>{t('plugins.routes.table.developer')}</span>
-              <span>{t('plugins.routes.table.type')}</span>
               <span>{t('plugins.routes.table.capabilities')}</span>
               <span>{t('plugins.routes.table.strategy')}</span>
               <span>{t('plugins.routes.table.associations')}</span>

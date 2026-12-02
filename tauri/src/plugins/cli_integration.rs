@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::coding::dsh::types::DshCredentialInput;
+use crate::coding::preset_models::{find_preset_model_for_id_with_npms, PresetModelCost};
 use crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{GatewayCliKey, ProxyGatewaySettings};
@@ -27,7 +28,10 @@ use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::coding::workbuddy_family::models_json::{
     build_model_entry, entry_id, normalize_channel_base_url, ModelEntryInput, ModelsDocument,
 };
-use crate::coding::zcode::types::ZcodeSettingsConfig;
+use crate::coding::zcode::types::{
+    ZcodeMaxOutputTokensSpec, ZcodeModelInputFormat, ZcodeModelOptionSpecs, ZcodeModelProperties,
+    ZcodeModelRow, ZcodeModelRuleKind, ZcodeSettingsConfig,
+};
 use crate::db::helpers::{db_get, db_list, db_put};
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
@@ -38,7 +42,9 @@ use super::gateway_bridge::{
     self, npm_to_ai_protocol, PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
     PluginProviderRow,
 };
-use super::model_router::{self, is_model_router_provider, PluginModelRouteRecord};
+use super::model_router::{
+    self, is_model_router_provider, PluginModelRouteCard, PluginModelRouteRecord,
+};
 use super::PluginManagerState;
 
 /// Placeholder credential written into every generated CLI config. The gateway
@@ -46,6 +52,211 @@ use super::PluginManagerState;
 /// value is never used upstream; it only has to be non-empty for CLIs that
 /// refuse to start without an API key.
 pub(crate) const PLUGIN_API_KEY: &str = "ai-toolbox-plugin";
+
+/// The AI SDK package every plugin provider is written as. It decides the
+/// default input modalities and how preset variants are normalised.
+const OPENCODE_PLUGIN_NPM: &str = "@ai-sdk/openai-compatible";
+
+/// Preset groups searched first for each CLI family, mirroring the preset
+/// strip / fetch flow that CLI uses when a user adds a model by hand. Unknown
+/// ids still fall back to every bundled group in file order.
+const OPENAI_COMPATIBLE_PRESET_NPMS: &[&str] = &["@ai-sdk/openai-compatible"];
+const ZCODE_PRESET_NPMS: &[&str] = &["@ai-sdk/openai", "@ai-sdk/openai-compatible"];
+const CODEX_PRESET_NPMS: &[&str] = &["@ai-sdk/openai"];
+const GROK_PRESET_NPMS: &[&str] = &["@ai-sdk/xai", "@ai-sdk/openai-compatible"];
+const AGENT_PRESET_NPMS: &[&str] = &["@ai-sdk/openai"];
+
+/// Kimi's CLI refuses to start a session without a positive context size.
+const KIMI_FALLBACK_CONTEXT_SIZE: u64 = 262_144;
+
+/// Pi / OMP / OMO Native / DSH thinking levels understood by the shared preset
+/// helpers (`piModelMetadata.ts` / `ompModelMetadata.ts`).
+const PI_THINKING_LEVEL_KEYS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const OMP_THINKING_EFFORT_KEYS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+const GROK_REASONING_EFFORT_KEYS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+const CODEX_REASONING_LEVELS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+const WORKBUDDY_REASONING_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Every capability a CLI write path may copy onto one model.
+///
+/// Built once per command from the plugin catalog + model-router cards; the
+/// per-CLI writers only project the fields their config schema understands.
+#[derive(Clone, Debug, Default)]
+struct ResolvedCliModelProfile {
+    id: String,
+    name: String,
+    context_limit: Option<u64>,
+    output_limit: Option<u64>,
+    input_modalities: Vec<String>,
+    output_modalities: Vec<String>,
+    reasoning: Option<bool>,
+    tool_call: Option<bool>,
+    temperature: Option<bool>,
+    attachment: Option<bool>,
+    /// Image-input capability as a boolean. A route card's `vision` flag is
+    /// authoritative here even when its modality list stays empty and falls
+    /// back to the preset's list.
+    image_capable: Option<bool>,
+    cost: Option<PresetModelCost>,
+    variants: Option<Map<String, Value>>,
+    options: Option<Map<String, Value>>,
+    /// Whether the preset catalogue matched. Unmatched models keep each CLI's
+    /// own fetch defaults instead of preset-derived values.
+    matched_preset: bool,
+}
+
+/// A route card whose capability fields were never edited after the channel
+/// import. Its `false` booleans only reflect struct defaults, so the preset must
+/// fill them instead of being masked by the card.
+fn is_unconfigured_route_card(card: &PluginModelRouteCard) -> bool {
+    card.context_limit.is_none()
+        && card.max_output_tokens.is_none()
+        && !card.tool_call
+        && !card.vision
+        && !card.reasoning
+        && !card.temperature
+        && card.input_modalities.is_empty()
+        && card.output_modalities.is_empty()
+}
+
+fn modality_list_has_image(modalities: &[String]) -> bool {
+    modalities
+        .iter()
+        .any(|modality| modality.eq_ignore_ascii_case("image"))
+}
+
+fn has_image_input(profile: &ResolvedCliModelProfile) -> bool {
+    modality_list_has_image(&profile.input_modalities)
+}
+
+/// The boolean image capability, falling back to the resolved modality list
+/// when no source declared an explicit flag.
+fn image_capable(profile: &ResolvedCliModelProfile) -> bool {
+    profile
+        .image_capable
+        .unwrap_or_else(|| has_image_input(profile))
+}
+
+/// Resolve every model once so all CLI writers share the same precedence:
+/// explicit model-router card > preset catalogue > the CLI's own defaults.
+///
+/// Preset matching never rewrites `profile.id`; the upstream id keeps the
+/// provider's casing.
+fn resolve_cli_model_profiles(
+    models: &[PluginModelInfo],
+    route_records: Option<&[PluginModelRouteRecord]>,
+    preferred_npms: &[&str],
+) -> Vec<ResolvedCliModelProfile> {
+    models
+        .iter()
+        .map(|model| {
+            let preset = find_preset_model_for_id_with_npms(&model.id, preferred_npms);
+            let route = route_records.and_then(|routes| {
+                routes
+                    .iter()
+                    .find(|route| route.model_id.trim() == model.id.as_str())
+            });
+
+            let route_name = route
+                .map(|route| route.display_name.trim())
+                .filter(|name| !name.is_empty());
+            let preset_name = preset
+                .as_ref()
+                .map(|preset| preset.name.trim())
+                .filter(|name| !name.is_empty());
+            let model_name = Some(model.name.trim()).filter(|name| !name.is_empty());
+            let name = route_name
+                .or(preset_name)
+                .or(model_name)
+                .map(str::to_string)
+                .unwrap_or_else(|| model.id.clone());
+
+            let mut profile = ResolvedCliModelProfile {
+                id: model.id.clone(),
+                name,
+                context_limit: preset.as_ref().and_then(|preset| preset.context_limit),
+                output_limit: preset.as_ref().and_then(|preset| preset.output_limit),
+                input_modalities: preset
+                    .as_ref()
+                    .and_then(|preset| preset.input_modalities.clone())
+                    .unwrap_or_default(),
+                output_modalities: preset
+                    .as_ref()
+                    .and_then(|preset| preset.output_modalities.clone())
+                    .unwrap_or_default(),
+                reasoning: preset.as_ref().and_then(|preset| preset.reasoning),
+                tool_call: preset.as_ref().and_then(|preset| preset.tool_call),
+                temperature: preset.as_ref().and_then(|preset| preset.temperature),
+                attachment: preset.as_ref().and_then(|preset| preset.attachment),
+                image_capable: preset.as_ref().and_then(|preset| {
+                    preset
+                        .input_modalities
+                        .as_ref()
+                        .map(|modalities| modality_list_has_image(modalities))
+                }),
+                cost: preset.as_ref().and_then(|preset| preset.cost.clone()),
+                variants: preset.as_ref().and_then(|preset| preset.variants.clone()),
+                options: preset.as_ref().and_then(|preset| preset.options.clone()),
+                matched_preset: preset.is_some(),
+            };
+
+            if let Some(route) = route {
+                let card = &route.model_card;
+                if !is_unconfigured_route_card(card) {
+                    profile.context_limit = card.context_limit.or(profile.context_limit);
+                    profile.output_limit = card.max_output_tokens.or(profile.output_limit);
+                    if !card.input_modalities.is_empty() {
+                        profile.input_modalities = card.input_modalities.clone();
+                    } else if !card.vision {
+                        profile
+                            .input_modalities
+                            .retain(|modality| !modality.eq_ignore_ascii_case("image"));
+                    }
+                    if card.vision
+                        && !profile
+                            .input_modalities
+                            .iter()
+                            .any(|modality| modality.eq_ignore_ascii_case("image"))
+                    {
+                        profile.input_modalities.push("image".to_string());
+                    }
+                    if !card.output_modalities.is_empty() {
+                        profile.output_modalities = card.output_modalities.clone();
+                    }
+                    profile.reasoning = Some(card.reasoning);
+                    profile.tool_call = Some(card.tool_call);
+                    profile.temperature = Some(card.temperature);
+                    profile.image_capable = Some(
+                        card.vision
+                            || card
+                                .input_modalities
+                                .iter()
+                                .any(|modality| modality.eq_ignore_ascii_case("image")),
+                    );
+                }
+            }
+            profile
+        })
+        .collect()
+}
+
+fn takeover_preset_npms(cli_key: &str) -> &'static [&'static str] {
+    match cli_key {
+        "codex" => CODEX_PRESET_NPMS,
+        "grok" => GROK_PRESET_NPMS,
+        _ => OPENAI_COMPATIBLE_PRESET_NPMS,
+    }
+}
+
+fn file_cli_preset_npms(cli: FileCli) -> &'static [&'static str] {
+    match cli {
+        FileCli::Zcode => ZCODE_PRESET_NPMS,
+        _ => OPENAI_COMPATIBLE_PRESET_NPMS,
+    }
+}
 
 /// One coding CLI tab as far as plugin integration is concerned.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -234,49 +445,18 @@ fn agent_models_from_plugin(
     models: &[PluginModelInfo],
     routes: Option<&[PluginModelRouteRecord]>,
 ) -> Vec<AgentModelRecord> {
-    models
-        .iter()
-        .map(|model| {
-            let mut record = AgentModelRecord {
-                id: model.id.clone(),
-                name: model_label(model),
-                max_context_tokens: crate::coding::preset_models::context_limit_for_model_id(
-                    &model.id,
-                ),
-                max_output_tokens: None,
-                supports_images: crate::coding::preset_models::input_modalities_for_model_id(
-                    &model.id,
-                )
-                .is_some_and(|modalities| modalities.iter().any(|kind| kind == "image")),
-                supports_thinking: false,
-            };
-            // Model-router sources carry a card with the capabilities the
-            // preset table cannot know; only an undeclared card falls back to
-            // the preset values computed above.
-            let route = routes.and_then(|routes| {
-                routes
-                    .iter()
-                    .find(|route| route.model_id.trim() == record.id.as_str())
-            });
-            if let Some(route) = route {
-                if let Some(limit) = route.model_card.context_limit {
-                    record.max_context_tokens = Some(limit);
-                }
-                record.max_output_tokens = route.model_card.max_output_tokens;
-                let declares_images = route.model_card.vision
-                    || route
-                        .model_card
-                        .input_modalities
-                        .iter()
-                        .any(|kind| kind.eq_ignore_ascii_case("image"));
-                if declares_images {
-                    record.supports_images = true;
-                } else if !route.model_card.input_modalities.is_empty() {
-                    record.supports_images = false;
-                }
-                record.supports_thinking = route.model_card.reasoning;
+    resolve_cli_model_profiles(models, routes, AGENT_PRESET_NPMS)
+        .into_iter()
+        .map(|profile| {
+            let supports_images = image_capable(&profile);
+            AgentModelRecord {
+                id: profile.id,
+                name: profile.name,
+                max_context_tokens: profile.context_limit,
+                max_output_tokens: profile.output_limit,
+                supports_images,
+                supports_thinking: profile.reasoning.unwrap_or(false),
             }
-            record
         })
         .collect()
 }
@@ -345,39 +525,705 @@ fn emit_file_cli_sync_events<R: tauri::Runtime>(app: &AppHandle<R>, cli: FileCli
     }
 }
 
-fn model_label(model: &PluginModelInfo) -> String {
-    let name = model.name.trim();
-    if name.is_empty() {
-        model.id.clone()
-    } else {
-        name.to_string()
+/// `{id: {...}}` — OpenCode keys models by id.
+fn opencode_model_map(profiles: &[ResolvedCliModelProfile]) -> Value {
+    let mut map = Map::new();
+    for profile in profiles {
+        map.insert(profile.id.clone(), opencode_model_entry(profile));
     }
+    Value::Object(map)
 }
 
-/// `[{id, name}]` — the shape OpenClaw, Pi, OMP, OMO Native and DSH store.
-fn model_entries(models: &[PluginModelInfo]) -> Vec<Value> {
-    models
+fn opencode_model_entry(profile: &ResolvedCliModelProfile) -> Value {
+    let mut entry = Map::new();
+    entry.insert("name".to_string(), json!(profile.name));
+    // OpenCode only accepts a complete pair; half a limit fails validation.
+    if let (Some(context), Some(output)) = (profile.context_limit, profile.output_limit) {
+        if context > 0 && output > 0 {
+            entry.insert(
+                "limit".to_string(),
+                json!({ "context": context, "output": output }),
+            );
+        }
+    }
+    if let Some(modalities) =
+        modalities_value(&profile.input_modalities, &profile.output_modalities)
+    {
+        entry.insert("modalities".to_string(), modalities);
+    } else if !profile.matched_preset {
+        // Fetched-model default for an unknown model on an OpenAI-compatible
+        // provider (OpenCode only writes plugin providers with that npm).
+        entry.insert(
+            "modalities".to_string(),
+            json!({ "input": ["text"], "output": ["text"] }),
+        );
+    }
+    if let Some(reasoning) = profile.reasoning {
+        entry.insert("reasoning".to_string(), json!(reasoning));
+    } else if !profile.matched_preset {
+        entry.insert("reasoning".to_string(), json!(true));
+    }
+    if let Some(attachment) = profile.attachment {
+        entry.insert("attachment".to_string(), json!(attachment));
+    }
+    if let Some(tool_call) = profile.tool_call {
+        entry.insert("tool_call".to_string(), json!(tool_call));
+    } else if !profile.matched_preset {
+        entry.insert("tool_call".to_string(), json!(true));
+    }
+    if let Some(temperature) = profile.temperature {
+        entry.insert("temperature".to_string(), json!(temperature));
+    }
+    if let Some(options) = &profile.options {
+        entry.insert("options".to_string(), Value::Object(options.clone()));
+    }
+    if let Some(variants) = &profile.variants {
+        let normalized = normalize_variants_for_provider_npm(variants, OPENCODE_PLUGIN_NPM);
+        if !normalized.is_empty() {
+            entry.insert("variants".to_string(), Value::Object(normalized));
+        }
+    }
+    Value::Object(entry)
+}
+
+fn modalities_value(input: &[String], output: &[String]) -> Option<Value> {
+    if input.is_empty() && output.is_empty() {
+        return None;
+    }
+    let mut modalities = Map::new();
+    if !input.is_empty() {
+        modalities.insert("input".to_string(), json!(input));
+    }
+    if !output.is_empty() {
+        modalities.insert("output".to_string(), json!(output));
+    }
+    Some(Value::Object(modalities))
+}
+
+/// `[{id, name, contextWindow, maxTokens, reasoning, input}]` — OpenClaw.
+fn openclaw_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
+    profiles
         .iter()
-        .map(|model| json!({ "id": model.id, "name": model_label(model) }))
+        .map(|profile| {
+            let mut entry = Map::new();
+            entry.insert("id".to_string(), json!(profile.id));
+            entry.insert("name".to_string(), json!(profile.name));
+            if let Some(context_window) = positive(profile.context_limit) {
+                entry.insert("contextWindow".to_string(), json!(context_window));
+            }
+            if let Some(max_tokens) = positive(profile.output_limit) {
+                entry.insert("maxTokens".to_string(), json!(max_tokens));
+            }
+            entry.insert(
+                "reasoning".to_string(),
+                json!(profile.reasoning.unwrap_or(!profile.matched_preset)),
+            );
+            if !profile.input_modalities.is_empty() {
+                entry.insert("input".to_string(), json!(profile.input_modalities));
+            } else if !profile.matched_preset {
+                entry.insert("input".to_string(), json!(["text"]));
+            }
+            Value::Object(entry)
+        })
         .collect()
 }
 
-/// `{id: {name}}` — OpenCode keys models by id.
-fn opencode_model_map(models: &[PluginModelInfo]) -> Value {
+/// Shared `id` / `name` / limits / cost block of Pi, OMP and OMO Native models.
+fn pi_like_model_entry(profile: &ResolvedCliModelProfile) -> Map<String, Value> {
+    let mut entry = Map::new();
+    entry.insert("id".to_string(), json!(profile.id));
+    entry.insert("name".to_string(), json!(profile.name));
+    if let Some(reasoning) = profile.reasoning {
+        entry.insert("reasoning".to_string(), json!(reasoning));
+    }
+    let input = profile
+        .input_modalities
+        .iter()
+        .filter(|modality| matches!(modality.as_str(), "text" | "image"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !input.is_empty() {
+        entry.insert("input".to_string(), json!(input));
+    }
+    if let Some(context_window) = positive(profile.context_limit) {
+        entry.insert("contextWindow".to_string(), json!(context_window));
+    }
+    if let Some(max_tokens) = positive(profile.output_limit) {
+        entry.insert("maxTokens".to_string(), json!(max_tokens));
+    }
+    if let Some(cost) = profile.cost.as_ref().and_then(pi_cost_value) {
+        entry.insert("cost".to_string(), cost);
+    }
+    entry
+}
+
+/// `[{id, name, reasoning, input, contextWindow, maxTokens, cost, thinkingLevelMap}]` — Pi / OMO Native.
+fn pi_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
+    profiles
+        .iter()
+        .map(|profile| {
+            let mut entry = pi_like_model_entry(profile);
+            let thinking_level_map = pi_thinking_level_map(profile.variants.as_ref());
+            if !thinking_level_map.is_empty() {
+                entry.insert(
+                    "thinkingLevelMap".to_string(),
+                    Value::Object(thinking_level_map),
+                );
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+/// `[{id, name, reasoning, input, contextWindow, maxTokens, cost, thinking}]` — OMP.
+fn omp_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
+    profiles
+        .iter()
+        .map(|profile| {
+            let mut entry = pi_like_model_entry(profile);
+            if let Some(thinking) = omp_thinking_from_variants(profile.variants.as_ref()) {
+                entry.insert("thinking".to_string(), thinking);
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+/// `[{id, name, contextWindow, maxTokens, reasoningEfforts}]` — DSH.
+///
+/// Strictly limited to `DSH_KNOWN_MODEL_FIELDS`; `reasoningEfforts` drops the
+/// `null` entries the shared preset helper uses for "unsupported level".
+fn dsh_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
+    profiles
+        .iter()
+        .map(|profile| {
+            let mut entry = Map::new();
+            entry.insert("id".to_string(), json!(profile.id));
+            entry.insert("name".to_string(), json!(profile.name));
+            if let Some(context_window) = positive(profile.context_limit) {
+                entry.insert("contextWindow".to_string(), json!(context_window));
+            }
+            if let Some(max_tokens) = positive(profile.output_limit) {
+                entry.insert("maxTokens".to_string(), json!(max_tokens));
+            }
+            let reasoning_efforts = pi_thinking_level_map(profile.variants.as_ref());
+            if !reasoning_efforts.is_empty() {
+                entry.insert(
+                    "reasoningEfforts".to_string(),
+                    Value::Object(reasoning_efforts),
+                );
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+fn positive(value: Option<u64>) -> Option<u64> {
+    value.filter(|value| *value > 0)
+}
+
+fn pi_cost_value(cost: &PresetModelCost) -> Option<Value> {
+    let mut value = Map::new();
+    if let Some(input) = cost.input {
+        value.insert("input".to_string(), json!(input));
+    }
+    if let Some(output) = cost.output {
+        value.insert("output".to_string(), json!(output));
+    }
+    if let Some(cache_read) = cost.cache_read {
+        value.insert("cacheRead".to_string(), json!(cache_read));
+    }
+    if let Some(cache_write) = cost.cache_write {
+        value.insert("cacheWrite".to_string(), json!(cache_write));
+    }
+    (!value.is_empty()).then_some(Value::Object(value))
+}
+
+/// Port of `buildPiThinkingLevelMapFromPreset` minus the `null` entries: they
+/// mean "unsupported level" in Pi but DSLs such as DSH treat them as harmful.
+fn pi_thinking_level_map(variants: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let mut result = Map::new();
+    let Some(variants) = variants else {
+        return result;
+    };
+    for (variant_name, variant) in variants {
+        let Some(level_key) = normalize_pi_thinking_level_key(variant_name) else {
+            continue;
+        };
+        let level_value = pi_variant_level_value(variant);
+        if let Some(level_value) = level_value.filter(|value| !value.trim().is_empty()) {
+            result.insert(level_key.to_string(), json!(level_value));
+        }
+    }
+    result
+}
+
+fn normalize_pi_thinking_level_key(key: &str) -> Option<&'static str> {
+    let normalized = if key == "none" { "off" } else { key };
+    PI_THINKING_LEVEL_KEYS
+        .iter()
+        .find(|level| **level == normalized)
+        .copied()
+}
+
+/// The level one preset variant maps to, or `None` when it carries no usable
+/// value (including `disabled: true`).
+fn pi_variant_level_value(variant: &Value) -> Option<String> {
+    if variant.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if let Some(value) = variant.get("reasoningEffort").and_then(Value::as_str) {
+        return Some(value.to_string());
+    }
+    if let Some(value) = variant.get("effort").and_then(Value::as_str) {
+        return Some(value.to_string());
+    }
+    if let Some(value) = variant
+        .pointer("/thinkingConfig/thinkingLevel")
+        .and_then(Value::as_str)
+    {
+        return Some(value.to_string());
+    }
+    variant
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Port of `buildOmpThinkingFromPreset`: canonical efforts plus the `high`
+/// variant as the default level. OMP rejects a `thinking` block without `mode`,
+/// and the plugin provider is always written as `openai-completions`.
+fn omp_thinking_from_variants(variants: Option<&Map<String, Value>>) -> Option<Value> {
+    let variants = variants?;
+    let mut efforts = Vec::new();
+    let mut default_level = None;
+    for (variant_name, variant) in variants {
+        if normalize_pi_thinking_level_key(variant_name).is_none() {
+            continue;
+        }
+        let Some(level_value) = pi_variant_level_value(variant) else {
+            continue;
+        };
+        if level_value == "none" || level_value == "off" {
+            continue;
+        }
+        if OMP_THINKING_EFFORT_KEYS.contains(&level_value.as_str())
+            && !efforts.contains(&level_value)
+        {
+            if variant_name == "high"
+                && variant.get("disabled").and_then(Value::as_bool) != Some(true)
+            {
+                default_level = Some(level_value.clone());
+            }
+            efforts.push(level_value);
+        }
+    }
+    if efforts.is_empty() {
+        return None;
+    }
+    efforts.sort_by_key(|effort| {
+        OMP_THINKING_EFFORT_KEYS
+            .iter()
+            .position(|key| key == effort)
+            .unwrap_or(usize::MAX)
+    });
+    let mut thinking = Map::new();
+    thinking.insert("mode".to_string(), json!("effort"));
+    thinking.insert("efforts".to_string(), json!(efforts));
+    if let Some(default_level) = default_level {
+        thinking.insert("defaultLevel".to_string(), json!(default_level));
+    }
+    Some(Value::Object(thinking))
+}
+
+/// Port of `normalizeVariantsForProviderNpm`: an OpenAI-compatible upstream
+/// cannot consume `thinkingConfig`, so derivable variants become
+/// `reasoningEffort`; underivable ones stay untouched rather than inventing an
+/// invalid effort.
+fn normalize_variants_for_provider_npm(
+    variants: &Map<String, Value>,
+    provider_npm: &str,
+) -> Map<String, Value> {
+    if provider_npm != OPENCODE_PLUGIN_NPM {
+        return variants.clone();
+    }
+    let mut changed = false;
+    let mut converted = Map::new();
+    for (variant_name, options) in variants {
+        if let Some(options_object) = options.as_object() {
+            if let Some(thinking) = options_object
+                .get("thinkingConfig")
+                .and_then(Value::as_object)
+            {
+                if let Some(level) = variant_reasoning_effort(variant_name, thinking) {
+                    let mut next = options_object.clone();
+                    next.remove("thinkingConfig");
+                    next.insert("reasoningEffort".to_string(), json!(level));
+                    converted.insert(variant_name.clone(), Value::Object(next));
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        converted.insert(variant_name.clone(), options.clone());
+    }
+    if changed {
+        converted
+    } else {
+        variants.clone()
+    }
+}
+
+fn canonical_reasoning_effort(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => Some("none"),
+        "minimal" | "min" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn reasoning_effort_from_thinking_budget(budget: i64) -> Option<&'static str> {
+    match budget {
+        0 => Some("none"),
+        budget if budget < 0 => None,
+        budget if budget <= 1024 => Some("minimal"),
+        budget if budget <= 4096 => Some("low"),
+        budget if budget <= 10240 => Some("medium"),
+        budget if budget <= 32768 => Some("high"),
+        _ => Some("xhigh"),
+    }
+}
+
+fn variant_reasoning_effort(
+    variant_name: &str,
+    thinking: &Map<String, Value>,
+) -> Option<&'static str> {
+    if let Some(level) = thinking.get("thinkingLevel").and_then(Value::as_str) {
+        if let Some(effort) = canonical_reasoning_effort(level) {
+            return Some(effort);
+        }
+    }
+    if let Some(effort) = canonical_reasoning_effort(variant_name) {
+        return Some(effort);
+    }
+    thinking
+        .get("thinkingBudget")
+        .and_then(Value::as_i64)
+        .and_then(reasoning_effort_from_thinking_budget)
+}
+
+/// `{id: {name, context_length?, max_tokens?, reasoning?}}` — Hermes keys
+/// models by id; per-model thinking lives in top-level `agent.reasoning_overrides`.
+fn hermes_model_map(profiles: &[ResolvedCliModelProfile]) -> Value {
     let mut map = Map::new();
-    for model in models {
-        map.insert(model.id.clone(), json!({ "name": model_label(model) }));
+    for profile in profiles {
+        let mut entry = Map::new();
+        entry.insert("name".to_string(), json!(profile.name));
+        if let Some(context_length) = positive(profile.context_limit) {
+            entry.insert("context_length".to_string(), json!(context_length));
+        }
+        if let Some(max_tokens) = positive(profile.output_limit) {
+            entry.insert("max_tokens".to_string(), json!(max_tokens));
+        }
+        if profile.reasoning == Some(true) {
+            entry.insert("reasoning".to_string(), json!(true));
+        }
+        map.insert(profile.id.clone(), Value::Object(entry));
     }
     Value::Object(map)
 }
 
-/// `{id: {}}` — Hermes keys models by id and derives display data elsewhere.
-fn hermes_model_map(models: &[PluginModelInfo]) -> Value {
-    let mut map = Map::new();
-    for model in models {
-        map.insert(model.id.clone(), json!({}));
+/// One Codex catalog row, aligned with `fillCodexCatalogModelFromPreset`.
+fn codex_catalog_entry(profile: &ResolvedCliModelProfile) -> Value {
+    let mut entry = Map::new();
+    entry.insert("model".to_string(), json!(profile.id));
+    entry.insert("displayName".to_string(), json!(profile.name));
+    if let Some(context_window) = positive(profile.context_limit) {
+        entry.insert("contextWindow".to_string(), json!(context_window));
     }
-    Value::Object(map)
+    let input = normalize_codex_modalities(&profile.input_modalities);
+    let output = normalize_codex_modalities(&profile.output_modalities);
+    if !input.is_empty() || !output.is_empty() {
+        let mut modalities = Map::new();
+        if !input.is_empty() {
+            modalities.insert("input".to_string(), json!(input));
+        }
+        if !output.is_empty() {
+            modalities.insert("output".to_string(), json!(output));
+        }
+        entry.insert("modalities".to_string(), Value::Object(modalities));
+    }
+    // `supportsImage` / `attachment` drive the gateway's predictive text-only
+    // replacement, so they are filled whenever the capability is known. The
+    // card's `vision` boolean wins over preset modalities for `supportsImage`;
+    // `attachment` itself is preset-only data.
+    let supports_image = profile
+        .image_capable
+        .or(profile.attachment)
+        .or_else(|| (!profile.input_modalities.is_empty()).then(|| has_image_input(profile)));
+    if let Some(supports_image) = supports_image {
+        entry.insert("supportsImage".to_string(), json!(supports_image));
+    }
+    if let Some(attachment) = profile.attachment {
+        entry.insert("attachment".to_string(), json!(attachment));
+    }
+    if let Some(levels) = codex_reasoning_levels(profile) {
+        entry.insert("reasoningLevels".to_string(), json!(levels));
+        let default_level = if levels.iter().any(|level| level == "high") {
+            "high".to_string()
+        } else {
+            levels[levels.len() - 1].clone()
+        };
+        entry.insert("defaultReasoningLevel".to_string(), json!(default_level));
+    }
+    Value::Object(entry)
+}
+
+fn normalize_codex_modalities(modalities: &[String]) -> Vec<String> {
+    modalities
+        .iter()
+        .filter(|modality| matches!(modality.as_str(), "text" | "image" | "audio"))
+        .cloned()
+        .collect()
+}
+
+/// Port of `fillCodexCatalogModelFromPreset`'s reasoning branch.
+fn codex_reasoning_levels(profile: &ResolvedCliModelProfile) -> Option<Vec<String>> {
+    if profile.reasoning == Some(false) {
+        return None;
+    }
+    let empty = Map::new();
+    let variants = profile.variants.as_ref().unwrap_or(&empty);
+    let declared = variants
+        .iter()
+        .filter(|(_, variant)| variant.get("disabled").and_then(Value::as_bool) != Some(true))
+        .map(|(variant_name, variant)| {
+            variant
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .or_else(|| variant.get("effort").and_then(Value::as_str))
+                .or_else(|| {
+                    variant
+                        .pointer("/thinkingConfig/thinkingLevel")
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or(variant_name)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .collect::<Vec<_>>();
+    let levels = CODEX_REASONING_LEVELS
+        .iter()
+        .filter(|level| declared.iter().any(|effort| effort == *level))
+        .map(|level| (*level).to_string())
+        .collect::<Vec<_>>();
+    if !levels.is_empty() {
+        return Some(levels);
+    }
+    // Older presets only declare `reasoning: true`; keep the manual form's
+    // defaults, but only when variants say nothing at all.
+    (profile.reasoning == Some(true) && variants.is_empty())
+        .then(|| vec!["low".to_string(), "high".to_string(), "max".to_string()])
+}
+
+/// One Grok catalog row, aligned with `buildFetchedGrokCatalogModel`.
+/// `maxCompletionTokens` is deliberately absent: the bundled xAI presets make
+/// the output limit equal to the context window, which would cap responses.
+fn grok_catalog_entry(profile: &ResolvedCliModelProfile, base_url: Option<&str>) -> Value {
+    let mut entry = Map::new();
+    entry.insert("key".to_string(), json!(profile.id));
+    entry.insert("model".to_string(), json!(profile.id));
+    entry.insert("displayName".to_string(), json!(profile.name));
+    if let Some(base_url) = base_url {
+        entry.insert("baseUrl".to_string(), json!(base_url));
+    }
+    if let Some(context_window) = positive(profile.context_limit) {
+        entry.insert("contextWindow".to_string(), json!(context_window));
+    }
+    if let Some(modalities) =
+        modalities_value(&profile.input_modalities, &profile.output_modalities)
+    {
+        entry.insert("modalities".to_string(), modalities);
+    }
+    if let Some(attachment) = profile.attachment {
+        entry.insert("attachment".to_string(), json!(attachment));
+    }
+    let supports_image = profile
+        .image_capable
+        .or(profile.attachment)
+        .or_else(|| (!profile.input_modalities.is_empty()).then(|| has_image_input(profile)));
+    if let Some(supports_image) = supports_image {
+        entry.insert("supportsImage".to_string(), json!(supports_image));
+    }
+    if profile.reasoning != Some(false) {
+        let efforts = grok_reasoning_efforts(profile.variants.as_ref());
+        if !efforts.is_empty() {
+            entry.insert("supportsReasoningEffort".to_string(), json!(true));
+            let default_effort = if efforts.iter().any(|effort| effort == "high") {
+                "high".to_string()
+            } else {
+                efforts[0].clone()
+            };
+            entry.insert("reasoningEfforts".to_string(), json!(efforts));
+            entry.insert("reasoningEffort".to_string(), json!(default_effort));
+        }
+    }
+    Value::Object(entry)
+}
+
+fn grok_reasoning_efforts(variants: Option<&Map<String, Value>>) -> Vec<String> {
+    let Some(variants) = variants else {
+        return Vec::new();
+    };
+    let mut collected = Vec::new();
+    let mut push_token = |raw: Option<&str>| {
+        let Some(raw) = raw else { return };
+        let normalized = raw.trim().to_ascii_lowercase();
+        let normalized = if normalized == "max" {
+            "xhigh"
+        } else {
+            &normalized
+        };
+        if GROK_REASONING_EFFORT_KEYS.contains(&normalized)
+            && !collected.iter().any(|effort| effort == normalized)
+        {
+            collected.push(normalized.to_string());
+        }
+    };
+    for (variant_name, variant) in variants {
+        if variant.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        push_token(Some(variant_name));
+        push_token(variant.get("reasoningEffort").and_then(Value::as_str));
+        push_token(variant.get("effort").and_then(Value::as_str));
+        push_token(variant.get("thinkingLevel").and_then(Value::as_str));
+        push_token(
+            variant
+                .pointer("/thinkingConfig/thinkingLevel")
+                .and_then(Value::as_str),
+        );
+    }
+    let mut ordered = GROK_REASONING_EFFORT_KEYS
+        .iter()
+        .filter(|level| collected.iter().any(|effort| effort == *level))
+        .map(|level| (*level).to_string())
+        .collect::<Vec<_>>();
+    for effort in collected {
+        if !ordered.contains(&effort) {
+            ordered.push(effort);
+        }
+    }
+    ordered
+}
+
+/// One Kimi catalog row. `maxContextSize` is mandatory for the CLI; the models
+/// API never reports one, so an unknown model falls back to the CLI default.
+fn kimi_catalog_entry(profile: &ResolvedCliModelProfile) -> Value {
+    let mut entry = Map::new();
+    entry.insert("key".to_string(), json!(profile.id));
+    entry.insert("model".to_string(), json!(profile.id));
+    entry.insert("provider".to_string(), json!("plugin"));
+    entry.insert("displayName".to_string(), json!(profile.name));
+    entry.insert(
+        "maxContextSize".to_string(),
+        json!(positive(profile.context_limit).unwrap_or(KIMI_FALLBACK_CONTEXT_SIZE)),
+    );
+    if let Some(max_output_size) = positive(profile.output_limit) {
+        entry.insert("maxOutputSize".to_string(), json!(max_output_size));
+    }
+    let mut capabilities: Vec<String> = Vec::new();
+    let mut push_capability = |capability: &str| {
+        if !capabilities.iter().any(|item| item == capability) {
+            capabilities.push(capability.to_string());
+        }
+    };
+    for modality in &profile.input_modalities {
+        match modality.to_ascii_lowercase().as_str() {
+            "image" => {
+                if image_capable(profile) {
+                    push_capability("image_in");
+                }
+            }
+            "video" => push_capability("video_in"),
+            "audio" => push_capability("audio_in"),
+            _ => {}
+        }
+    }
+    if profile.tool_call == Some(true) {
+        push_capability("tool_use");
+    }
+    if profile.reasoning == Some(true) {
+        push_capability("thinking");
+    }
+    if !capabilities.is_empty() {
+        entry.insert("capabilities".to_string(), json!(capabilities));
+    }
+    Value::Object(entry)
+}
+
+/// ZCode model rows, aligned with `buildZcodeModelRowFromPreset` (smart rules).
+/// `supportsToolCall` is a system property ZCode's own dialog owns, so it is
+/// deliberately never written here.
+fn zcode_model_rows(profiles: &[ResolvedCliModelProfile]) -> Vec<ZcodeModelRow> {
+    profiles
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| ZcodeModelRow {
+            model_id: profile.id.clone(),
+            display_name: (profile.name != profile.id).then(|| profile.name.clone()),
+            rule_kind: ZcodeModelRuleKind::Smart,
+            enabled: Some(true),
+            properties: zcode_model_properties(profile),
+            option_specs: zcode_model_option_specs(profile),
+            is_default: index == 0,
+        })
+        .collect()
+}
+
+fn zcode_model_properties(profile: &ResolvedCliModelProfile) -> Option<ZcodeModelProperties> {
+    let context_window = positive(profile.context_limit);
+    let input_format = zcode_input_format(&profile.input_modalities);
+    (context_window.is_some() || input_format.is_some()).then(|| ZcodeModelProperties {
+        context_window,
+        input_format,
+        ..ZcodeModelProperties::default()
+    })
+}
+
+fn zcode_input_format(modalities: &[String]) -> Option<ZcodeModelInputFormat> {
+    let mut input_format = ZcodeModelInputFormat::default();
+    for modality in modalities {
+        match modality.to_ascii_lowercase().as_str() {
+            "text" => input_format.supports_text = Some(true),
+            "image" => input_format.supports_image = Some(true),
+            "video" => input_format.supports_video = Some(true),
+            "audio" => input_format.supports_audio = Some(true),
+            "pdf" => input_format.supports_pdf = Some(true),
+            _ => {}
+        }
+    }
+    let has_any = input_format.supports_text.is_some()
+        || input_format.supports_image.is_some()
+        || input_format.supports_video.is_some()
+        || input_format.supports_audio.is_some()
+        || input_format.supports_pdf.is_some();
+    has_any.then_some(input_format)
+}
+
+fn zcode_model_option_specs(profile: &ResolvedCliModelProfile) -> Option<ZcodeModelOptionSpecs> {
+    positive(profile.output_limit).map(|max| ZcodeModelOptionSpecs {
+        max_output_tokens: Some(ZcodeMaxOutputTokensSpec {
+            max: Some(max),
+            map: None,
+        }),
+        reasoning_level: None,
+    })
 }
 
 /// Stable, filesystem/config-safe credential ref for DSH.
@@ -502,10 +1348,10 @@ fn takeover_settings(
     cli_key: &str,
     plugin_origin: &str,
     endpoint: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
     protocol: AiProtocol,
 ) -> Result<Value, String> {
-    let first_model = models.first().map(|model| model.id.clone());
+    let first_model = profiles.first().map(|profile| profile.id.clone());
     match cli_key {
         "claudecode" | "claudedesktop" => {
             let mut env = Map::new();
@@ -528,10 +1374,7 @@ fn takeover_settings(
             let config = format!(
                 "{model_line}model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"AI Toolbox Plugin\"\nbase_url = \"{endpoint}\"\nwire_api = \"{wire_api}\"\n"
             );
-            let catalog = models
-                .iter()
-                .map(|model| json!({ "model": model.id, "displayName": model_label(model) }))
-                .collect::<Vec<_>>();
+            let catalog = profiles.iter().map(codex_catalog_entry).collect::<Vec<_>>();
             Ok(json!({
                 "config": config,
                 "auth": { "OPENAI_API_KEY": PLUGIN_API_KEY },
@@ -539,16 +1382,9 @@ fn takeover_settings(
             }))
         }
         "grok" => {
-            let catalog = models
+            let catalog = profiles
                 .iter()
-                .map(|model| {
-                    json!({
-                        "key": model.id,
-                        "model": model.id,
-                        "displayName": model_label(model),
-                        "baseUrl": endpoint,
-                    })
-                })
+                .map(|profile| grok_catalog_entry(profile, Some(endpoint)))
                 .collect::<Vec<_>>();
             let mut value = json!({
                 "auth": { "API_KEY": PLUGIN_API_KEY },
@@ -561,18 +1397,7 @@ fn takeover_settings(
             Ok(value)
         }
         "kimi" => {
-            let catalog = models
-                .iter()
-                .map(|model| {
-                    json!({
-                        "key": model.id,
-                        "model": model.id,
-                        "provider": "plugin",
-                        "displayName": model_label(model),
-                        "maxContextSize": 262_144,
-                    })
-                })
-                .collect::<Vec<_>>();
+            let catalog = profiles.iter().map(kimi_catalog_entry).collect::<Vec<_>>();
             let mut value = json!({
                 "auth": { "API_KEY": PLUGIN_API_KEY },
                 "modelCatalog": { "models": catalog },
@@ -730,7 +1555,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
     provider_id: &str,
     display_name: &str,
     endpoint: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Result<(), String> {
     let provider_key = format!("plugin-{provider_id}");
     match cli {
@@ -739,9 +1564,9 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                 crate::coding::open_code::commands::get_opencode_config_path_from_db(db)?;
             let provider = json!({
                 "name": display_name,
-                "npm": "@ai-sdk/openai-compatible",
+                "npm": OPENCODE_PLUGIN_NPM,
                 "options": { "baseURL": endpoint, "apiKey": PLUGIN_API_KEY },
-                "models": opencode_model_map(models),
+                "models": opencode_model_map(profiles),
             });
             crate::coding::open_code::commands::upsert_opencode_plugin_provider(
                 db,
@@ -761,7 +1586,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                 "api": "openai-completions",
                 "baseUrl": endpoint,
                 "apiKey": PLUGIN_API_KEY,
-                "models": model_entries(models),
+                "models": openclaw_model_entries(profiles),
             });
             crate::coding::open_claw::commands::upsert_openclaw_provider_at(
                 Path::new(&config_path),
@@ -780,7 +1605,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "api": "openai-completions",
                     "baseUrl": endpoint,
                     "apiKey": PLUGIN_API_KEY,
-                    "models": model_entries(models),
+                    "models": pi_model_entries(profiles),
                 }),
             )
         }
@@ -794,7 +1619,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "api": "openai-completions",
                     "baseUrl": endpoint,
                     "apiKey": PLUGIN_API_KEY,
-                    "models": model_entries(models),
+                    "models": omp_model_entries(profiles),
                 }),
             )
         }
@@ -808,7 +1633,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "name": display_name,
                     "api": "openai-completions",
                     "baseUrl": endpoint,
-                    "models": model_entries(models),
+                    "models": pi_model_entries(profiles),
                 }),
                 Some(PLUGIN_API_KEY),
             )
@@ -825,7 +1650,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "api_mode": "openai",
                     "base_url": endpoint,
                     "api_key": PLUGIN_API_KEY,
-                    "models": hermes_model_map(models),
+                    "models": hermes_model_map(profiles),
                 }),
             )
         }
@@ -839,7 +1664,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "baseURL": endpoint,
                     "apiKeyEnv": credential_ref,
                     "displayName": display_name,
-                    "models": model_entries(models),
+                    "models": dsh_model_entries(profiles),
                 }),
                 Some(DshCredentialInput {
                     ref_name: credential_ref,
@@ -849,13 +1674,13 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
             .await
         }
         FileCli::Zcode => {
-            upsert_zcode_provider(db, provider_id, display_name, endpoint, models).await
+            upsert_zcode_provider(db, provider_id, display_name, endpoint, profiles).await
         }
         FileCli::Workbuddy => {
-            upsert_workbuddy_family_models(db, GatewayCliKey::Workbuddy, endpoint, models).await
+            upsert_workbuddy_family_models(db, GatewayCliKey::Workbuddy, endpoint, profiles).await
         }
         FileCli::Codebuddy => {
-            upsert_workbuddy_family_models(db, GatewayCliKey::Codebuddy, endpoint, models).await
+            upsert_workbuddy_family_models(db, GatewayCliKey::Codebuddy, endpoint, profiles).await
         }
     }
 }
@@ -864,24 +1689,8 @@ fn zcode_settings(
     provider_id: &str,
     display_name: &str,
     endpoint: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Value {
-    let rows = models
-        .iter()
-        .enumerate()
-        .map(|(index, model)| {
-            let mut row = json!({
-                "modelId": model.id,
-                "ruleKind": "smart",
-                "enabled": true,
-                "isDefault": index == 0,
-            });
-            if model.name.trim() != model.id {
-                row["displayName"] = json!(model_label(model));
-            }
-            row
-        })
-        .collect::<Vec<_>>();
     json!({
         "providerId": format!("custom:plugin-{provider_id}"),
         "providerName": display_name,
@@ -889,8 +1698,8 @@ fn zcode_settings(
             "access": { "type": "api-key", "apiKey": PLUGIN_API_KEY },
             "api": { "type": "openai-chat-completions", "baseUrl": endpoint },
         },
-        "models": rows,
-        "defaultModelId": models.first().map(|model| model.id.clone()),
+        "models": zcode_model_rows(profiles),
+        "defaultModelId": profiles.first().map(|profile| profile.id.clone()),
     })
 }
 
@@ -899,12 +1708,16 @@ async fn upsert_zcode_provider(
     provider_id: &str,
     display_name: &str,
     endpoint: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Result<(), String> {
     let path = crate::coding::zcode::commands::zcode_provider_config_path(db)?;
-    let mut settings: ZcodeSettingsConfig =
-        serde_json::from_value(zcode_settings(provider_id, display_name, endpoint, models))
-            .map_err(|error| format!("Invalid ZCode plugin provider config: {error}"))?;
+    let mut settings: ZcodeSettingsConfig = serde_json::from_value(zcode_settings(
+        provider_id,
+        display_name,
+        endpoint,
+        profiles,
+    ))
+    .map_err(|error| format!("Invalid ZCode plugin provider config: {error}"))?;
     crate::coding::zcode::commands::project_zcode_provider_at(&path, &mut settings).await?;
 
     let record = json!({
@@ -951,7 +1764,7 @@ async fn upsert_workbuddy_family_models(
     db: &SqliteDbState,
     cli_key: GatewayCliKey,
     endpoint: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Result<(), String> {
     crate::coding::workbuddy_family::ensure_models_file_direct(cli_key)?;
     let root = workbuddy_family_root(db, cli_key).await;
@@ -961,12 +1774,12 @@ async fn upsert_workbuddy_family_models(
     let channel_base_url = normalize_channel_base_url(endpoint);
     for entry in document.models_for_channel(&channel_base_url, PLUGIN_API_KEY) {
         if let Some(model_id) = entry_id(&entry) {
-            if !models.iter().any(|model| model.id == model_id) {
+            if !profiles.iter().any(|profile| profile.id == model_id) {
                 document.remove_model(&model_id);
             }
         }
     }
-    apply_workbuddy_models(&mut document, endpoint, models);
+    apply_workbuddy_models(&mut document, endpoint, profiles);
     document.save(&root)
 }
 
@@ -975,27 +1788,41 @@ async fn upsert_workbuddy_family_models(
 fn apply_workbuddy_models(
     document: &mut ModelsDocument,
     endpoint: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) {
-    for model in models {
-        let label = model_label(model);
+    for profile in profiles {
+        let supports_reasoning = profile.reasoning.unwrap_or(false);
+        let supported_efforts = profile
+            .variants
+            .as_ref()
+            .map(|variants| {
+                WORKBUDDY_REASONING_EFFORTS
+                    .iter()
+                    .filter(|effort| variants.contains_key(**effort))
+                    .map(|effort| (*effort).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let entry = build_model_entry(&ModelEntryInput {
-            id: &model.id,
-            name: Some(&label),
+            id: &profile.id,
+            name: Some(&profile.name),
             vendor: Some("AI Toolbox Plugin"),
             base_url: endpoint,
             api_key: Some(PLUGIN_API_KEY),
-            max_input_tokens: None,
-            max_output_tokens: None,
+            max_input_tokens: positive(profile.context_limit),
+            max_output_tokens: positive(profile.output_limit),
+            // The preset's `temperature` is a boolean capability flag, while
+            // `models.json` stores a numeric default; never copy it across.
             temperature: None,
-            supports_tool_call: true,
-            supports_images: false,
-            supports_reasoning: false,
+            supports_tool_call: profile.tool_call.unwrap_or(true),
+            supports_images: image_capable(profile),
+            supports_reasoning,
             only_reasoning: false,
             use_custom_protocol: false,
-            can_disable_thinking: false,
+            can_disable_thinking: true,
             default_effort: None,
-            supported_efforts: None,
+            supported_efforts: (!supported_efforts.is_empty())
+                .then_some(supported_efforts.as_slice()),
         });
         document.upsert_model_renaming(entry, None);
     }
@@ -1081,13 +1908,13 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     let (origin, gateway_running) = gateway_origin(&settings, Some(&gateway));
     let plugin_origin = plugin_root_url(&origin, &row.id);
     let endpoint = plugin_direct_base_url(&origin, &row.id);
+    let route_records = if is_model_router {
+        Some(model_router::list_enabled_routable_routes(&db)?)
+    } else {
+        None
+    };
 
     if let Some(agent) = &agent {
-        let route_records = if is_model_router {
-            Some(model_router::list_enabled_routable_routes(&db)?)
-        } else {
-            None
-        };
         let record = agent_store::upsert_plugin_provider(
             &db,
             &agent.id,
@@ -1110,15 +1937,25 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
 
     let mode = if let Some(cli) = takeover_cli(&cli_key) {
         let protocol = plugin_protocol(row);
+        let profiles = resolve_cli_model_profiles(
+            &models,
+            route_records.as_deref(),
+            takeover_preset_npms(&cli_key),
+        );
         let settings_config =
-            takeover_settings(&cli_key, &plugin_origin, &endpoint, &models, protocol)?;
+            takeover_settings(&cli_key, &plugin_origin, &endpoint, &profiles, protocol)?;
         let record = takeover_record(&display_name, &plugin_provider, protocol, settings_config);
         upsert_plugin_provider_record(&db, cli, &format!("plugin-{}", row.id), &row.id, record)?;
         "gateway_takeover"
     } else {
         let cli = file_cli(&cli_key)
             .ok_or_else(|| format!("'{cli_key}' has no plugin integration path"))?;
-        upsert_plugin_file_provider(&app, &db, cli, &row.id, &display_name, &endpoint, &models)
+        let profiles = resolve_cli_model_profiles(
+            &models,
+            route_records.as_deref(),
+            file_cli_preset_npms(cli),
+        );
+        upsert_plugin_file_provider(&app, &db, cli, &row.id, &display_name, &endpoint, &profiles)
             .await?;
         emit_file_cli_sync_events(&app, cli);
         "direct_plugin_route"
@@ -1156,16 +1993,17 @@ fn model_ids_from_value(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn patch_entry_models(cli: FileCli, entry: &mut Value, models: &[PluginModelInfo]) {
+fn patch_entry_models(cli: FileCli, entry: &mut Value, profiles: &[ResolvedCliModelProfile]) {
     let Some(object) = entry.as_object_mut() else {
         return;
     };
     let models_value = match cli {
-        FileCli::OpenCode => opencode_model_map(models),
-        FileCli::Hermes => hermes_model_map(models),
-        FileCli::OpenClaw | FileCli::Pi | FileCli::OhMyPi | FileCli::OmoNative | FileCli::Dsh => {
-            Value::Array(model_entries(models))
-        }
+        FileCli::OpenCode => opencode_model_map(profiles),
+        FileCli::Hermes => hermes_model_map(profiles),
+        FileCli::OpenClaw => Value::Array(openclaw_model_entries(profiles)),
+        FileCli::Pi | FileCli::OmoNative => Value::Array(pi_model_entries(profiles)),
+        FileCli::OhMyPi => Value::Array(omp_model_entries(profiles)),
+        FileCli::Dsh => Value::Array(dsh_model_entries(profiles)),
         FileCli::Zcode | FileCli::Workbuddy | FileCli::Codebuddy => return,
     };
     object.insert("models".to_string(), models_value);
@@ -1178,7 +2016,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
     cli_provider_id: &str,
     plugin_provider_id: &str,
     origin: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Result<Vec<String>, String> {
     let provider_key = if cli_provider_id.trim().is_empty() {
         format!("plugin-{plugin_provider_id}")
@@ -1197,7 +2035,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
             )?
             .ok_or_else(|| format!("OpenCode provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             crate::coding::open_code::commands::upsert_opencode_plugin_provider(
                 db,
                 &path,
@@ -1215,7 +2053,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
                 crate::coding::open_claw::commands::read_openclaw_provider_at(path, &provider_key)?
                     .ok_or_else(|| format!("OpenClaw provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             let backup_dir = crate::app_paths::resolved_data_dir()
                 .join("backups")
                 .join("openclaw");
@@ -1234,7 +2072,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
                 crate::coding::pi::commands::read_pi_models_provider_at(&path, &provider_key)?
                     .ok_or_else(|| format!("Pi provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             crate::coding::pi::commands::upsert_pi_models_provider_at(&path, &provider_key, entry)?;
             Ok(old)
         }
@@ -1246,7 +2084,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
             )?
             .ok_or_else(|| format!("OMP provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             crate::coding::oh_my_pi::commands::upsert_omp_models_provider_at(
                 &path,
                 &provider_key,
@@ -1263,7 +2101,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
             )?
             .ok_or_else(|| format!("OMO Native provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             crate::coding::omo_native::providers::upsert_omo_native_provider_at(
                 &agent_dir,
                 &provider_key,
@@ -1281,7 +2119,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
             )?
             .ok_or_else(|| format!("Hermes provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             crate::coding::hermes::commands::upsert_hermes_models_provider_at(
                 app,
                 &config_path,
@@ -1296,7 +2134,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
                     .await?
                     .ok_or_else(|| format!("DSH provider '{provider_key}' was not found"))?;
             let old = model_ids_from_value(entry.get("models").unwrap_or(&Value::Null));
-            patch_entry_models(cli, &mut entry, models);
+            patch_entry_models(cli, &mut entry, profiles);
             crate::coding::dsh::commands::upsert_dsh_models_provider_at(
                 db,
                 &provider_key,
@@ -1319,7 +2157,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
                 .iter()
                 .filter_map(entry_id)
                 .collect();
-            upsert_workbuddy_family_models(db, cli_key, &endpoint, models).await?;
+            upsert_workbuddy_family_models(db, cli_key, &endpoint, profiles).await?;
             Ok(old)
         }
         FileCli::Zcode => Ok(Vec::new()),
@@ -1331,7 +2169,7 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
 fn patch_takeover_settings(
     cli_key: &str,
     settings: &mut Value,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Vec<String> {
     let old = match cli_key {
         "claudecode" | "claudedesktop" => settings
@@ -1354,7 +2192,7 @@ fn patch_takeover_settings(
         _ => Vec::new(),
     };
 
-    let first_model = models.first().map(|model| model.id.clone());
+    let first_model = profiles.first().map(|profile| profile.id.clone());
     match cli_key {
         "claudecode" | "claudedesktop" => {
             if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
@@ -1369,22 +2207,15 @@ fn patch_takeover_settings(
             }
         }
         "codex" => {
-            let catalog = models
-                .iter()
-                .map(|model| json!({ "model": model.id, "displayName": model_label(model) }))
-                .collect::<Vec<_>>();
+            let catalog = profiles.iter().map(codex_catalog_entry).collect::<Vec<_>>();
             settings["modelCatalog"] = json!({ "models": catalog });
         }
         "grok" => {
-            let catalog = models
+            // The channel-level `baseUrl` stays on the provider; catalog rows
+            // only carry per-model metadata, exactly like the manual editor.
+            let catalog = profiles
                 .iter()
-                .map(|model| {
-                    json!({
-                        "key": model.id,
-                        "model": model.id,
-                        "displayName": model_label(model),
-                    })
-                })
+                .map(|profile| grok_catalog_entry(profile, None))
                 .collect::<Vec<_>>();
             settings["modelCatalog"] = json!({ "models": catalog });
             if let Some(first) = first_model {
@@ -1392,18 +2223,7 @@ fn patch_takeover_settings(
             }
         }
         "kimi" => {
-            let catalog = models
-                .iter()
-                .map(|model| {
-                    json!({
-                        "key": model.id,
-                        "model": model.id,
-                        "provider": "plugin",
-                        "displayName": model_label(model),
-                        "maxContextSize": 262_144,
-                    })
-                })
-                .collect::<Vec<_>>();
+            let catalog = profiles.iter().map(kimi_catalog_entry).collect::<Vec<_>>();
             settings["modelCatalog"] = json!({ "models": catalog });
             if let Some(first) = first_model {
                 settings["defaultModelKey"] = json!(first);
@@ -1430,7 +2250,7 @@ async fn sync_takeover_models(
     db: &SqliteDbState,
     cli: Cli,
     cli_provider_id: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Result<Vec<String>, String> {
     let row = db
         .with_conn(|conn| db_get(conn, DbTable::CliProvider(cli), cli_provider_id))?
@@ -1450,7 +2270,7 @@ async fn sync_takeover_models(
         Cli::Gemini => "geminicli",
         _ => return Err("Not a gateway-takeover CLI".to_string()),
     };
-    let old = patch_takeover_settings(cli_key, &mut settings, models);
+    let old = patch_takeover_settings(cli_key, &mut settings, profiles);
 
     let mut data = row.clone();
     let data_object = data
@@ -1471,7 +2291,7 @@ async fn sync_takeover_models(
 async fn sync_zcode_models(
     db: &SqliteDbState,
     cli_provider_id: &str,
-    models: &[PluginModelInfo],
+    profiles: &[ResolvedCliModelProfile],
 ) -> Result<Vec<String>, String> {
     let mut settings = read_zcode_settings(db, cli_provider_id)?;
     let old = settings
@@ -1479,22 +2299,8 @@ async fn sync_zcode_models(
         .iter()
         .map(|row| row.model_id.clone())
         .collect::<Vec<_>>();
-    settings.models = models
-        .iter()
-        .enumerate()
-        .map(
-            |(index, model)| crate::coding::zcode::types::ZcodeModelRow {
-                model_id: model.id.clone(),
-                display_name: (model.name.trim() != model.id).then(|| model_label(model)),
-                rule_kind: crate::coding::zcode::types::ZcodeModelRuleKind::Smart,
-                enabled: Some(true),
-                properties: None,
-                option_specs: None,
-                is_default: index == 0,
-            },
-        )
-        .collect();
-    settings.default_model_id = models.first().map(|model| model.id.clone());
+    settings.models = zcode_model_rows(profiles);
+    settings.default_model_id = profiles.first().map(|profile| profile.id.clone());
     let path = crate::coding::zcode::commands::zcode_provider_config_path(db)?;
     crate::coding::zcode::commands::project_zcode_provider_at(&path, &mut settings).await?;
 
@@ -1616,6 +2422,11 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
 
     let settings = load_settings_from_sqlite_state(&db)?;
     let (origin, _) = gateway_origin(&settings, Some(&gateway));
+    let route_records = if is_model_router {
+        Some(model_router::list_enabled_routable_routes(&db)?)
+    } else {
+        None
+    };
 
     if let Some(agent) = &agent {
         let models = gateway_bridge::models_for_cli(row, PluginAccountStrategy::AutoRotate, None);
@@ -1643,11 +2454,6 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
                 }
             });
         let endpoint = plugin_direct_base_url(&origin, &row.id);
-        let route_records = if is_model_router {
-            Some(model_router::list_enabled_routable_routes(&db)?)
-        } else {
-            None
-        };
         let record = agent_store::upsert_plugin_provider(
             &db,
             &agent.id,
@@ -1687,17 +2493,35 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
             _ => None,
         };
         let models = gateway_bridge::models_for_cli(row, strategy, account_key.as_deref());
-        let old = sync_takeover_models(&db, cli, &provider_id, &models).await?;
+        let profiles = resolve_cli_model_profiles(
+            &models,
+            route_records.as_deref(),
+            takeover_preset_npms(&cli_key),
+        );
+        let old = sync_takeover_models(&db, cli, &provider_id, &profiles).await?;
         (old, models)
     } else {
         let cli = file_cli(&cli_key)
             .ok_or_else(|| format!("'{cli_key}' has no plugin integration path"))?;
         let models = gateway_bridge::models_for_cli(row, PluginAccountStrategy::AutoRotate, None);
+        let profiles = resolve_cli_model_profiles(
+            &models,
+            route_records.as_deref(),
+            file_cli_preset_npms(cli),
+        );
         let old = if cli == FileCli::Zcode {
-            sync_zcode_models(&db, &cli_provider_id, &models).await?
+            sync_zcode_models(&db, &cli_provider_id, &profiles).await?
         } else {
-            sync_file_provider_models(&app, &db, cli, &cli_provider_id, &row.id, &origin, &models)
-                .await?
+            sync_file_provider_models(
+                &app,
+                &db,
+                cli,
+                &cli_provider_id,
+                &row.id,
+                &origin,
+                &profiles,
+            )
+            .await?
         };
         emit_file_cli_sync_events(&app, cli);
         (old, models)
@@ -2069,10 +2893,12 @@ mod tests {
         assert_eq!(result.model_count, 1);
 
         let stored_model = |db: &SqliteDbState| {
+            // The built-in Antigravity agents share one provider scope, so the
+            // row is stored under `agent:antigravity`, not `agent:<id>`.
             agent_store::list_agent_providers(db, "antigravity_app")
-                .expect("list agent providers")
-                .into_iter()
-                .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))
+            .expect("list agent providers")
+            .into_iter()
+            .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))
                 .and_then(|provider| {
                     provider
                         .models
@@ -2156,9 +2982,13 @@ mod tests {
         ]
     }
 
+    fn sample_profiles() -> Vec<ResolvedCliModelProfile> {
+        resolve_cli_model_profiles(&sample_models(), None, OPENAI_COMPATIBLE_PRESET_NPMS)
+    }
+
     #[test]
     fn takeover_settings_cover_every_gateway_cli() {
-        let models = sample_models();
+        let profiles = sample_profiles();
         for (cli_key, cli) in [
             ("claudecode", Cli::Claude),
             ("claudedesktop", Cli::ClaudeDesktop),
@@ -2172,7 +3002,7 @@ mod tests {
                 cli_key,
                 "http://127.0.0.1:37123/plugin/demo",
                 "http://127.0.0.1:37123/plugin/demo/v1",
-                &models,
+                &profiles,
                 AiProtocol::OpenAiChat,
             )
             .expect("takeover settings");
@@ -2223,12 +3053,12 @@ mod tests {
 
     #[test]
     fn patching_takeover_models_keeps_the_first_default() {
-        let models = sample_models();
+        let profiles = sample_profiles();
         let mut settings = json!({
             "modelCatalog": { "models": [{ "model": "alpha-model" }] },
             "defaultModelKey": "alpha-model",
         });
-        let old = patch_takeover_settings("kimi", &mut settings, &models);
+        let old = patch_takeover_settings("kimi", &mut settings, &profiles);
         assert_eq!(old, vec!["alpha-model".to_string()]);
         assert_eq!(settings["defaultModelKey"], "alpha-model");
         assert_eq!(
@@ -2283,7 +3113,7 @@ mod tests {
     fn takeover_records_load_as_plugin_providers() {
         use crate::coding::proxy_gateway::types::GatewayCliKey;
 
-        let models = sample_models();
+        let profiles = sample_profiles();
         for (cli_key, gateway_key) in [
             ("claudecode", GatewayCliKey::Claude),
             ("codex", GatewayCliKey::Codex),
@@ -2294,7 +3124,7 @@ mod tests {
                 cli_key,
                 "http://127.0.0.1:37123/plugin/demo",
                 "http://127.0.0.1:37123/plugin/demo/v1",
-                &models,
+                &profiles,
                 AiProtocol::OpenAiChat,
             )
             .expect("takeover settings");
@@ -2363,7 +3193,7 @@ mod tests {
                     "baseURL": "http://127.0.0.1:37123/plugin/demo/v1",
                     "apiKey": PLUGIN_API_KEY,
                 },
-                "models": opencode_model_map(&sample_models()),
+                "models": opencode_model_map(&sample_profiles()),
             }),
         )
         .expect("write OpenCode config");
@@ -2408,7 +3238,7 @@ mod tests {
                 "api": "openai-completions",
                 "baseUrl": "http://127.0.0.1:37123/plugin/demo/v1",
                 "apiKey": PLUGIN_API_KEY,
-                "models": model_entries(&sample_models()),
+                "models": pi_model_entries(&sample_profiles()),
             }),
         )
         .expect("write Pi models");
@@ -2449,7 +3279,7 @@ mod tests {
                 "api_mode": "openai",
                 "base_url": "http://127.0.0.1:37123/plugin/demo/v1",
                 "api_key": PLUGIN_API_KEY,
-                "models": hermes_model_map(&sample_models()),
+                "models": hermes_model_map(&sample_profiles()),
             }),
         )
         .expect("write Hermes config");
@@ -2490,7 +3320,7 @@ mod tests {
         apply_workbuddy_models(
             &mut document,
             "http://127.0.0.1:37123/plugin/demo/v1",
-            &sample_models(),
+            &sample_profiles(),
         );
         document.save(root).expect("save models.json");
 
@@ -2539,7 +3369,7 @@ mod tests {
                 .expect("provider entry");
         let old = model_ids_from_value(entry.get("models").unwrap());
         assert_eq!(old, vec!["old-model".to_string()]);
-        patch_entry_models(FileCli::Pi, &mut entry, &sample_models());
+        patch_entry_models(FileCli::Pi, &mut entry, &sample_profiles());
         crate::coding::pi::commands::upsert_pi_models_provider_at(&path, "plugin-demo", entry)
             .unwrap();
 
@@ -2550,5 +3380,574 @@ mod tests {
         assert_eq!(provider["models"].as_array().unwrap().len(), 2);
         let (added, updated) = count_model_changes(&old, &sample_models());
         assert_eq!((added, updated), (2, 0));
+    }
+
+    fn model_info(model_id: &str) -> Vec<PluginModelInfo> {
+        vec![PluginModelInfo {
+            id: model_id.to_string(),
+            name: String::new(),
+            ..PluginModelInfo::default()
+        }]
+    }
+
+    fn profiles_for(model_id: &str, npms: &[&str]) -> Vec<ResolvedCliModelProfile> {
+        resolve_cli_model_profiles(&model_info(model_id), None, npms)
+    }
+
+    #[test]
+    fn preset_attributes_fill_every_file_cli_model() {
+        let model_id = "claude-sonnet-5-5";
+        let profiles = profiles_for(model_id, OPENAI_COMPATIBLE_PRESET_NPMS);
+        assert!(
+            profiles[0].matched_preset,
+            "the bundled preset should match"
+        );
+
+        // OpenCode: full capability set + npm-normalised variants.
+        let opencode = opencode_model_map(&profiles);
+        let entry = &opencode[model_id];
+        assert_eq!(entry["name"], "Claude Sonnet 5.5");
+        assert_eq!(
+            entry["limit"],
+            json!({ "context": 1_000_000, "output": 128_000 })
+        );
+        assert_eq!(
+            entry["modalities"],
+            json!({ "input": ["text", "image", "pdf"], "output": ["text"] })
+        );
+        assert_eq!(entry["reasoning"], true);
+        assert_eq!(entry["tool_call"], true);
+        assert_eq!(entry["attachment"], true);
+        assert_eq!(entry["temperature"], false);
+        assert_eq!(entry["variants"]["high"]["effort"], "high");
+        assert!(
+            entry["variants"]["high"].get("thinkingConfig").is_none(),
+            "Anthropic variants carry `effort`, not `thinkingConfig`"
+        );
+
+        // OpenClaw keeps the full preset modality list.
+        let openclaw = openclaw_model_entries(&profiles);
+        assert_eq!(openclaw[0]["contextWindow"], 1_000_000);
+        assert_eq!(openclaw[0]["maxTokens"], 128_000);
+        assert_eq!(openclaw[0]["reasoning"], true);
+        assert_eq!(openclaw[0]["input"], json!(["text", "image", "pdf"]));
+
+        // Pi / OMO Native: input filtered to text/image and a thinking map.
+        let pi = pi_model_entries(&profiles);
+        assert_eq!(pi[0]["input"], json!(["text", "image"]));
+        assert_eq!(pi[0]["contextWindow"], 1_000_000);
+        assert_eq!(pi[0]["maxTokens"], 128_000);
+        assert_eq!(pi[0]["reasoning"], true);
+        assert_eq!(
+            pi[0]["thinkingLevelMap"],
+            json!({
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+            })
+        );
+
+        // OMP expresses thinking as `{ mode, efforts, defaultLevel }`.
+        let omp = omp_model_entries(&profiles);
+        assert_eq!(
+            omp[0]["thinking"],
+            json!({
+                "mode": "effort",
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "defaultLevel": "high",
+            })
+        );
+        assert!(omp[0].get("thinkingLevelMap").is_none());
+
+        // DSH keeps only its whitelisted fields and never writes `null` efforts.
+        let dsh = dsh_model_entries(&profiles);
+        assert_eq!(
+            dsh[0]["reasoningEfforts"],
+            json!({
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+            })
+        );
+        assert!(dsh[0].get("input").is_none());
+        assert!(dsh[0].get("cost").is_none());
+
+        // Hermes keys models by id and only adds reasoning when supported.
+        let hermes = hermes_model_map(&profiles);
+        assert_eq!(hermes[model_id]["name"], "Claude Sonnet 5.5");
+        assert_eq!(hermes[model_id]["context_length"], 1_000_000);
+        assert_eq!(hermes[model_id]["max_tokens"], 128_000);
+        assert_eq!(hermes[model_id]["reasoning"], true);
+
+        // Agent CLI records carry both limits and both capability flags.
+        let agent_records = agent_models_from_plugin(&model_info(model_id), None);
+        assert_eq!(agent_records[0].name, "Claude Sonnet 5.5");
+        assert_eq!(agent_records[0].max_context_tokens, Some(1_000_000));
+        assert_eq!(agent_records[0].max_output_tokens, Some(128_000));
+        assert!(agent_records[0].supports_images);
+        assert!(agent_records[0].supports_thinking);
+    }
+
+    #[test]
+    fn workbuddy_preset_fields_skip_number_and_boolean_mismatches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profiles = profiles_for("claude-sonnet-5-5", OPENAI_COMPATIBLE_PRESET_NPMS);
+        let mut document = ModelsDocument::load(dir.path()).expect("empty models document");
+        apply_workbuddy_models(
+            &mut document,
+            "http://127.0.0.1:37123/plugin/demo/v1",
+            &profiles,
+        );
+        document.save(dir.path()).expect("save models.json");
+
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("models.json")).unwrap())
+                .unwrap();
+        let entry = after["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "claude-sonnet-5-5")
+            .expect("plugin model entry");
+        assert_eq!(entry["maxInputTokens"], 1_000_000);
+        assert_eq!(entry["maxOutputTokens"], 128_000);
+        assert_eq!(entry["supportsToolCall"], true);
+        assert_eq!(entry["supportsImages"], true);
+        assert_eq!(entry["supportsReasoning"], true);
+        assert_eq!(
+            entry["reasoning"]["supportedEfforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert!(
+            entry.get("temperature").is_none(),
+            "models.json temperature is numeric; the preset boolean must not be copied"
+        );
+        assert!(entry.pointer("/reasoning/canDisableThinking").is_none());
+        assert!(entry.pointer("/reasoning/defaultEffort").is_none());
+    }
+
+    #[test]
+    fn codex_and_grok_preset_fields_respect_their_schemas() {
+        // Codex drops pdf/video modalities but keeps text/image/audio.
+        let codex_profiles = profiles_for("gemini-2.5-flash", CODEX_PRESET_NPMS);
+        let codex = codex_catalog_entry(&codex_profiles[0]);
+        assert_eq!(codex["model"], "gemini-2.5-flash");
+        assert_eq!(
+            codex["modalities"]["input"],
+            json!(["text", "image", "audio"])
+        );
+        assert_eq!(codex["modalities"]["output"], json!(["text"]));
+        assert_eq!(codex["supportsImage"], true);
+        assert_eq!(codex["attachment"], true);
+
+        let claude_codex =
+            codex_catalog_entry(&profiles_for("claude-sonnet-5-5", CODEX_PRESET_NPMS)[0]);
+        assert_eq!(
+            claude_codex["reasoningLevels"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(claude_codex["defaultReasoningLevel"], "high");
+
+        // Grok maps `max` efforts to `xhigh` and never writes an output cap.
+        let grok = grok_catalog_entry(
+            &profiles_for("deepseek-v4.1-flash", GROK_PRESET_NPMS)[0],
+            Some("http://127.0.0.1:37123/plugin/demo/v1"),
+        );
+        assert_eq!(grok["key"], "deepseek-v4.1-flash");
+        assert_eq!(grok["baseUrl"], "http://127.0.0.1:37123/plugin/demo/v1");
+        assert_eq!(grok["contextWindow"], 1_000_000);
+        assert_eq!(grok["attachment"], true);
+        assert_eq!(grok["supportsImage"], true);
+        assert_eq!(grok["supportsReasoningEffort"], true);
+        assert_eq!(grok["reasoningEfforts"], json!(["low", "high", "xhigh"]));
+        assert_eq!(grok["reasoningEffort"], "high");
+        assert!(
+            grok.get("maxCompletionTokens").is_none(),
+            "Grok must not cap responses from the preset output limit"
+        );
+
+        // ZCode writes context/max-output/modality flags but not tool support.
+        let zcode_rows = zcode_model_rows(&profiles_for("claude-sonnet-5-5", ZCODE_PRESET_NPMS));
+        let row = &zcode_rows[0];
+        assert_eq!(row.model_id, "claude-sonnet-5-5");
+        assert_eq!(row.display_name.as_deref(), Some("Claude Sonnet 5.5"));
+        let properties = row.properties.as_ref().expect("zcode properties");
+        assert_eq!(properties.context_window, Some(1_000_000));
+        let input_format = properties.input_format.as_ref().expect("input format");
+        assert_eq!(input_format.supports_text, Some(true));
+        assert_eq!(input_format.supports_image, Some(true));
+        assert_eq!(input_format.supports_pdf, Some(true));
+        assert_eq!(input_format.supports_video, None);
+        assert_eq!(input_format.supports_audio, None);
+        assert_eq!(properties.supports_tool_call, None);
+        let option_specs = row.option_specs.as_ref().expect("option specs");
+        assert_eq!(
+            option_specs
+                .max_output_tokens
+                .as_ref()
+                .and_then(|spec| spec.max),
+            Some(128_000)
+        );
+
+        // Kimi capabilities come from modalities + tool/reasoning flags.
+        let kimi = kimi_catalog_entry(
+            &profiles_for("claude-sonnet-5-5", OPENAI_COMPATIBLE_PRESET_NPMS)[0],
+        );
+        assert_eq!(kimi["key"], "claude-sonnet-5-5");
+        assert_eq!(kimi["model"], "claude-sonnet-5-5");
+        assert_eq!(kimi["provider"], "plugin");
+        assert_eq!(kimi["maxContextSize"], 1_000_000);
+        assert_eq!(kimi["maxOutputSize"], 128_000);
+        assert_eq!(
+            kimi["capabilities"],
+            json!(["image_in", "tool_use", "thinking"])
+        );
+    }
+
+    #[test]
+    fn model_router_card_overrides_preset_and_keeps_the_model_id_case() {
+        let route: PluginModelRouteRecord = serde_json::from_value(json!({
+            "id": "route-1",
+            "modelId": "Claude-Sonnet-5-5",
+            "displayName": "Team Claude",
+            "enabled": true,
+            "modelCard": {
+                "contextLimit": 200_000,
+                "maxOutputTokens": 8_192,
+                "toolCall": false,
+                "vision": true,
+                "reasoning": false,
+                "temperature": true,
+                "inputModalities": ["text"],
+                "outputModalities": []
+            }
+        }))
+        .expect("route record");
+        let profiles = resolve_cli_model_profiles(
+            &model_info("Claude-Sonnet-5-5"),
+            Some(&[route]),
+            OPENAI_COMPATIBLE_PRESET_NPMS,
+        );
+        let profile = &profiles[0];
+        assert_eq!(profile.id, "Claude-Sonnet-5-5", "id casing must survive");
+        assert_eq!(profile.name, "Team Claude", "route display name wins");
+        assert_eq!(profile.context_limit, Some(200_000));
+        assert_eq!(profile.output_limit, Some(8_192));
+        assert_eq!(
+            profile.input_modalities,
+            vec!["text".to_string(), "image".to_string()],
+            "card vision injects image input"
+        );
+        assert_eq!(profile.reasoning, Some(false));
+        assert_eq!(profile.tool_call, Some(false));
+        assert_eq!(profile.temperature, Some(true));
+        assert_eq!(
+            profile.attachment,
+            Some(true),
+            "attachment always comes from the preset"
+        );
+        assert!(profile.variants.is_some());
+
+        let entry = &opencode_model_map(&profiles)["Claude-Sonnet-5-5"];
+        assert_eq!(
+            entry["limit"],
+            json!({ "context": 200_000, "output": 8_192 })
+        );
+        assert_eq!(entry["reasoning"], false);
+        assert_eq!(entry["tool_call"], false);
+        assert_eq!(entry["temperature"], true);
+        assert_eq!(entry["modalities"]["input"], json!(["text", "image"]));
+        assert_eq!(entry["variants"]["high"]["effort"], "high");
+
+        // An untouched (default) card must fall back to the preset booleans.
+        let empty_route: PluginModelRouteRecord = serde_json::from_value(json!({
+            "id": "route-2",
+            "modelId": "Claude-Sonnet-5-5",
+            "displayName": "Friendly Alias",
+            "enabled": true
+        }))
+        .expect("empty-card route record");
+        let profiles = resolve_cli_model_profiles(
+            &model_info("Claude-Sonnet-5-5"),
+            Some(&[empty_route]),
+            OPENAI_COMPATIBLE_PRESET_NPMS,
+        );
+        let profile = &profiles[0];
+        assert_eq!(profile.name, "Friendly Alias");
+        assert_eq!(profile.context_limit, Some(1_000_000));
+        assert_eq!(profile.output_limit, Some(128_000));
+        assert_eq!(profile.reasoning, Some(true));
+        assert_eq!(profile.tool_call, Some(true));
+        assert_eq!(profile.attachment, Some(true));
+    }
+
+    #[test]
+    fn opencode_variants_follow_the_provider_npm_and_limits_stay_paired() {
+        let profiles = profiles_for("gemini-2.5-flash", OPENAI_COMPATIBLE_PRESET_NPMS);
+        let entry = &opencode_model_map(&profiles)["gemini-2.5-flash"];
+        let variants = entry["variants"].as_object().expect("variants");
+        assert_eq!(variants["no-thinking"]["reasoningEffort"], "none");
+        assert!(
+            variants["no-thinking"].get("thinkingConfig").is_none(),
+            "derivable thinking levels become reasoningEffort"
+        );
+        assert!(
+            variants["auto"].get("thinkingConfig").is_some(),
+            "dynamic thinking has no effort equivalent and stays untouched"
+        );
+        assert!(variants["auto"].get("reasoningEffort").is_none());
+        assert_eq!(
+            entry["limit"],
+            json!({ "context": 1_048_576, "output": 65_536 })
+        );
+
+        // A preset without limits never produces half a `limit` object, and an
+        // unmatched model keeps the OpenAI-compatible fetch defaults.
+        let nano = profiles_for("gpt-5.4-nano", OPENAI_COMPATIBLE_PRESET_NPMS);
+        let entry = &opencode_model_map(&nano)["gpt-5.4-nano"];
+        assert!(entry.get("limit").is_none());
+        assert!(entry.get("modalities").is_none());
+        assert_eq!(entry["reasoning"], true);
+        assert_eq!(entry["tool_call"], true);
+        assert_eq!(entry["options"]["store"], false);
+
+        let unknown = profiles_for("not-a-preset-model", OPENAI_COMPATIBLE_PRESET_NPMS);
+        let entry = &opencode_model_map(&unknown)["not-a-preset-model"];
+        assert_eq!(
+            entry["modalities"],
+            json!({ "input": ["text"], "output": ["text"] })
+        );
+        assert_eq!(entry["reasoning"], true);
+        assert_eq!(entry["tool_call"], true);
+    }
+
+    #[test]
+    fn syncing_an_opencode_provider_restores_preset_capabilities() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let config_path = dir.path().join("opencode.json");
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::CliConfig(Cli::OpenCode, CliConfigKind::Common),
+                "common",
+                &json!({ "config_path": config_path.to_string_lossy() }),
+            )
+        })
+        .expect("point OpenCode at the temp config");
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        install_model_router_route(&db, "Claude-Sonnet-5-5");
+
+        tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            model_router_add_input("opencode"),
+        ))
+        .expect("add model router provider");
+
+        let read_config = |path: &std::path::Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).expect("config json")
+        };
+        let config = read_config(&config_path);
+        let added = &config["provider"]["plugin-model-router"]["models"]["Claude-Sonnet-5-5"];
+        assert_eq!(added["limit"]["context"], 1_000_000);
+        assert_eq!(added["limit"]["output"], 128_000);
+
+        // Simulate an entry written before capabilities were filled.
+        let mut config = config;
+        config["provider"]["plugin-model-router"]["models"]["Claude-Sonnet-5-5"] =
+            json!({ "name": "Claude Sonnet 5.5" });
+        std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            "opencode".to_string(),
+            "plugin-model-router".to_string(),
+            "model-router".to_string(),
+        ))
+        .expect("sync model router provider");
+
+        let config = read_config(&config_path);
+        let models = config["provider"]["plugin-model-router"]["models"]
+            .as_object()
+            .expect("model map");
+        let synced = &models["Claude-Sonnet-5-5"];
+        assert_eq!(
+            synced["limit"],
+            json!({ "context": 1_000_000, "output": 128_000 }),
+            "sync backfills the limits"
+        );
+        assert_eq!(synced["reasoning"], true);
+        assert_eq!(synced["tool_call"], true);
+        assert_eq!(synced["attachment"], true);
+        assert_eq!(synced["temperature"], false);
+        assert_eq!(synced["variants"]["high"]["effort"], "high");
+    }
+
+    #[test]
+    fn syncing_a_codex_provider_restores_preset_catalog_capabilities() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        install_model_router_route(&db, "Claude-Sonnet-5-5");
+
+        tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            model_router_add_input("codex"),
+        ))
+        .expect("add model router provider");
+
+        let row = db
+            .with_conn(|conn| {
+                db_get(
+                    conn,
+                    DbTable::CliProvider(Cli::Codex),
+                    "plugin-model-router",
+                )
+            })
+            .expect("read codex provider")
+            .expect("codex provider row");
+        let mut settings: Value =
+            serde_json::from_str(row["settings_config"].as_str().unwrap()).unwrap();
+        let added = &settings["modelCatalog"]["models"][0];
+        assert_eq!(added["model"], "Claude-Sonnet-5-5");
+        assert_eq!(added["contextWindow"], 1_000_000);
+        assert_eq!(added["modalities"]["input"], json!(["text", "image"]));
+
+        // Simulate a catalog row that lost its capabilities.
+        settings["modelCatalog"] = json!({
+            "models": [{ "model": "Claude-Sonnet-5-5", "displayName": "Claude Sonnet 5.5" }]
+        });
+        let mut data = row.clone();
+        data["settings_config"] = json!(serde_json::to_string(&settings).unwrap());
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::CliProvider(Cli::Codex),
+                "plugin-model-router",
+                &data,
+            )
+        })
+        .expect("write stripped codex provider");
+
+        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            "codex".to_string(),
+            "plugin-model-router".to_string(),
+            "model-router".to_string(),
+        ))
+        .expect("sync codex provider");
+
+        let row = db
+            .with_conn(|conn| {
+                db_get(
+                    conn,
+                    DbTable::CliProvider(Cli::Codex),
+                    "plugin-model-router",
+                )
+            })
+            .expect("read codex provider")
+            .expect("codex provider row");
+        let settings: Value =
+            serde_json::from_str(row["settings_config"].as_str().unwrap()).unwrap();
+        let synced = &settings["modelCatalog"]["models"][0];
+        assert_eq!(synced["model"], "Claude-Sonnet-5-5");
+        assert_eq!(synced["contextWindow"], 1_000_000);
+        assert_eq!(synced["modalities"]["input"], json!(["text", "image"]));
+        assert_eq!(synced["supportsImage"], true);
+        assert_eq!(synced["attachment"], true);
+        assert_eq!(
+            synced["reasoningLevels"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(synced["defaultReasoningLevel"], "high");
+    }
+
+    #[test]
+    fn syncing_an_agent_cli_provider_backfills_preset_capabilities() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        agent_store::set_builtin_agent_installed(&db, "antigravity_app", true)
+            .expect("install built-in agent");
+        install_model_router_route(&db, "Claude-Sonnet-5-5");
+
+        tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            model_router_add_input("agent:antigravity_app"),
+        ))
+        .expect("add the router provider to an Agent CLI");
+
+        let stored_model = |db: &SqliteDbState| {
+            agent_store::list_agent_providers(db, "antigravity_app")
+            .expect("list agent providers")
+            .into_iter()
+            .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))
+            .and_then(|provider| {
+                provider
+                    .models
+                    .into_iter()
+                    .find(|model| model.id == "Claude-Sonnet-5-5")
+            })
+            .expect("stored preset model")
+        };
+        let model = stored_model(&db);
+        assert_eq!(model.max_context_tokens, Some(1_000_000));
+        assert_eq!(model.max_output_tokens, Some(128_000));
+        assert!(model.supports_images);
+        assert!(model.supports_thinking);
+
+        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            "agent:antigravity_app".to_string(),
+            String::new(),
+            "model-router".to_string(),
+        ))
+        .expect("sync the Agent CLI provider");
+
+        let model = stored_model(&db);
+        assert_eq!(model.max_context_tokens, Some(1_000_000));
+        assert_eq!(model.max_output_tokens, Some(128_000));
+        assert!(model.supports_images);
+        assert!(model.supports_thinking);
     }
 }

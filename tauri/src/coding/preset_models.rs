@@ -1,6 +1,6 @@
 use crate::db::SqliteDbState;
 use crate::http_client;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -43,6 +43,206 @@ fn get_bundled_preset_models() -> Option<Value> {
     } else {
         None
     }
+}
+
+// ============================================================================
+// Structured preset lookup
+// ============================================================================
+
+/// Token pricing a preset declares, in USD per million tokens.
+///
+/// The bundled `preset_models.json` currently carries no `cost` object (pricing
+/// lives in `model_pricing.json`), but remote preset refreshes do, and the CLI
+/// writers (Pi / OMP / OMO Native) copy it verbatim.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresetModelCost {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+}
+
+/// One preset model entry with every capability field the CLI writers need.
+///
+/// Booleans and modality lists stay optional so "the preset did not say" is
+/// distinguishable from an explicit `false` / empty list. The model id keeps the
+/// preset's own casing; callers must never copy it back onto the upstream id,
+/// which belongs to the provider.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresetModelSpec {
+    pub id: String,
+    pub name: String,
+    pub context_limit: Option<u64>,
+    pub output_limit: Option<u64>,
+    pub input_modalities: Option<Vec<String>>,
+    pub output_modalities: Option<Vec<String>>,
+    pub reasoning: Option<bool>,
+    pub tool_call: Option<bool>,
+    pub temperature: Option<bool>,
+    pub attachment: Option<bool>,
+    pub cost: Option<PresetModelCost>,
+    pub variants: Option<Map<String, Value>>,
+    pub options: Option<Map<String, Value>>,
+}
+
+/// Preset groups in bundled file order, each with parsed model specs.
+///
+/// Group order is the frontend's global fallback order (`PRESET_MODELS` keeps
+/// JSON insertion order), so backend matching agrees with `findPresetModelById`.
+static PRESET_MODEL_GROUPS: OnceLock<Vec<(String, Vec<PresetModelSpec>)>> = OnceLock::new();
+
+fn preset_model_groups() -> &'static [(String, Vec<PresetModelSpec>)] {
+    PRESET_MODEL_GROUPS.get_or_init(|| {
+        let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
+            return Vec::new();
+        };
+        let Some(groups) = presets.as_object() else {
+            return Vec::new();
+        };
+        groups
+            .iter()
+            .map(|(npm, models)| {
+                let specs = models
+                    .as_array()
+                    .map(|models| models.iter().filter_map(parse_preset_spec).collect())
+                    .unwrap_or_default();
+                (npm.clone(), specs)
+            })
+            .collect()
+    })
+}
+
+fn parse_preset_spec(model: &Value) -> Option<PresetModelSpec> {
+    let id = model
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let name = model
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    Some(PresetModelSpec {
+        id,
+        name,
+        context_limit: model
+            .get("contextLimit")
+            .and_then(Value::as_u64)
+            .filter(|limit| *limit > 0),
+        output_limit: model
+            .get("outputLimit")
+            .and_then(Value::as_u64)
+            .filter(|limit| *limit > 0),
+        input_modalities: parse_preset_modalities(model, "input"),
+        output_modalities: parse_preset_modalities(model, "output"),
+        reasoning: model.get("reasoning").and_then(Value::as_bool),
+        tool_call: model.get("tool_call").and_then(Value::as_bool),
+        temperature: model.get("temperature").and_then(Value::as_bool),
+        attachment: model.get("attachment").and_then(Value::as_bool),
+        cost: parse_preset_cost(model.get("cost")),
+        variants: non_empty_object(model.get("variants")),
+        options: non_empty_object(model.get("options")),
+    })
+}
+
+fn parse_preset_modalities(model: &Value, key: &str) -> Option<Vec<String>> {
+    let modalities = model
+        .get("modalities")
+        .and_then(|modalities| modalities.get(key))
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|modality| !modality.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    (!modalities.is_empty()).then_some(modalities)
+}
+
+fn parse_preset_cost(value: Option<&Value>) -> Option<PresetModelCost> {
+    let cost = value?.as_object()?;
+    let number = |key: &str| cost.get(key).and_then(Value::as_f64);
+    let parsed = PresetModelCost {
+        input: number("input"),
+        output: number("output"),
+        cache_read: number("cacheRead").or_else(|| number("cache_read")),
+        cache_write: number("cacheWrite").or_else(|| number("cache_write")),
+    };
+    (parsed.input.is_some()
+        || parsed.output.is_some()
+        || parsed.cache_read.is_some()
+        || parsed.cache_write.is_some())
+    .then_some(parsed)
+}
+
+fn non_empty_object(value: Option<&Value>) -> Option<Map<String, Value>> {
+    value
+        .and_then(Value::as_object)
+        .filter(|object| !object.is_empty())
+        .cloned()
+}
+
+/// Find one preset model by id, preferring a single npm group first.
+///
+/// Matching trims and lowercases the id; the preset's own casing is returned
+/// untouched in [`PresetModelSpec::id`].
+pub fn find_preset_model_for_id(
+    model_id: &str,
+    preferred_npm: Option<&str>,
+) -> Option<PresetModelSpec> {
+    let preferred = preferred_npm.into_iter().collect::<Vec<_>>();
+    find_preset_model_for_id_with_npms(model_id, &preferred)
+}
+
+/// Find one preset model by id, trying several npm groups in order first.
+///
+/// Mirrors `findPresetModelById`: every preferred group is searched in the given
+/// order, then the remaining bundled groups in file order. An unknown or blank
+/// id returns `None`.
+pub fn find_preset_model_for_id_with_npms(
+    model_id: &str,
+    preferred_npms: &[&str],
+) -> Option<PresetModelSpec> {
+    let normalized_id = model_id.trim().to_lowercase();
+    if normalized_id.is_empty() {
+        return None;
+    }
+    find_in_preset_groups(preset_model_groups(), &normalized_id, preferred_npms)
+}
+
+fn find_in_preset_groups(
+    groups: &[(String, Vec<PresetModelSpec>)],
+    normalized_id: &str,
+    preferred_npms: &[&str],
+) -> Option<PresetModelSpec> {
+    let find_in_group = |npm: &str| {
+        groups
+            .iter()
+            .find(|(group_npm, _)| group_npm == npm)
+            .and_then(|(_, models)| {
+                models
+                    .iter()
+                    .find(|model| model.id.trim().to_lowercase() == normalized_id)
+            })
+            .cloned()
+    };
+    for npm in preferred_npms {
+        if let Some(found) = find_in_group(npm) {
+            return Some(found);
+        }
+    }
+    groups
+        .iter()
+        .filter(|(npm, _)| !preferred_npms.contains(&npm.as_str()))
+        .find_map(|(_, models)| {
+            models
+                .iter()
+                .find(|model| model.id.trim().to_lowercase() == normalized_id)
+        })
+        .cloned()
 }
 
 // ============================================================================
@@ -447,8 +647,15 @@ pub async fn fetch_remote_preset_models(
 mod tests {
     use super::context_limit_for_model_id;
     use super::display_name_for_model_id;
+    use super::find_in_preset_groups;
+    use super::find_preset_model_for_id;
+    use super::find_preset_model_for_id_with_npms;
     use super::input_modalities_for_model_id;
+    use super::parse_preset_spec;
+    use super::PresetModelCost;
+    use super::PresetModelSpec;
     use super::DEFAULT_PRESET_MODELS_JSON;
+    use serde_json::json;
     use serde_json::Value;
 
     const ADAPTIVE_EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "max"];
@@ -1051,6 +1258,142 @@ mod tests {
         ] {
             assert_legacy_thinking_variants(&models, model_id);
         }
+    }
+
+    #[test]
+    fn structured_lookup_matches_ids_case_insensitively_and_trims_input() {
+        let preset = find_preset_model_for_id("CLAUDE-SONNET-5-5", None)
+            .expect("case-insensitive lookup should hit the bundled preset");
+        // The preset keeps its own id casing; callers must not copy it upstream.
+        assert_eq!(preset.id, "claude-sonnet-5-5");
+        assert_eq!(preset.name, "Claude Sonnet 5.5");
+
+        let trimmed = find_preset_model_for_id("  Gemini-2.5-Flash  ", None)
+            .expect("trimmed lookup should hit the bundled preset");
+        assert_eq!(trimmed.id, "gemini-2.5-flash");
+
+        assert_eq!(find_preset_model_for_id("no-such-model", None), None);
+        assert_eq!(find_preset_model_for_id("   ", None), None);
+    }
+
+    #[test]
+    fn structured_lookup_prefers_the_requested_group_then_falls_back() {
+        // The bundled groups have no duplicate ids today, so preference order is
+        // exercised on a synthetic table where the same id exists twice.
+        let groups = vec![
+            (
+                "@ai-sdk/openai".to_string(),
+                vec![PresetModelSpec {
+                    id: "shared-model".to_string(),
+                    name: "OpenAI Shared".to_string(),
+                    context_limit: Some(1),
+                    ..PresetModelSpec::default()
+                }],
+            ),
+            (
+                "@ai-sdk/anthropic".to_string(),
+                vec![PresetModelSpec {
+                    id: "shared-model".to_string(),
+                    name: "Anthropic Shared".to_string(),
+                    context_limit: Some(2),
+                    ..PresetModelSpec::default()
+                }],
+            ),
+        ];
+
+        let preferred = find_in_preset_groups(&groups, "shared-model", &["@ai-sdk/anthropic"])
+            .expect("preferred group should win");
+        assert_eq!(preferred.name, "Anthropic Shared");
+
+        let fallback = find_in_preset_groups(&groups, "shared-model", &["@ai-sdk/xai"])
+            .expect("unknown preferred group should fall back to file order");
+        assert_eq!(fallback.name, "OpenAI Shared");
+
+        // A known bundled id is still found when the preferred group misses.
+        let bundled = find_preset_model_for_id_with_npms(
+            "claude-sonnet-5-5",
+            &["@ai-sdk/openai", "@ai-sdk/openai-compatible"],
+        )
+        .expect("global fallback should reach the Anthropic group");
+        assert_eq!(bundled.name, "Claude Sonnet 5.5");
+    }
+
+    #[test]
+    fn structured_lookup_parses_every_capability_field() {
+        let preset =
+            find_preset_model_for_id("gemini-2.5-flash", None).expect("bundled Gemini preset");
+        assert_eq!(preset.context_limit, Some(1_048_576));
+        assert_eq!(preset.output_limit, Some(65_536));
+        assert_eq!(
+            preset.input_modalities,
+            Some(vec![
+                "text".to_string(),
+                "image".to_string(),
+                "audio".to_string(),
+                "video".to_string(),
+                "pdf".to_string(),
+            ])
+        );
+        assert_eq!(preset.output_modalities, Some(vec!["text".to_string()]));
+        assert_eq!(preset.reasoning, Some(true));
+        assert_eq!(preset.tool_call, Some(true));
+        assert_eq!(preset.temperature, Some(true));
+        assert_eq!(preset.attachment, Some(true));
+        assert_eq!(preset.cost, None, "the bundled file carries no pricing");
+
+        let variants = preset.variants.expect("variants object");
+        assert_eq!(
+            variants["no-thinking"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
+
+        // A preset without limits/modalities leaves those fields unset rather
+        // than materialising zeros or empty lists.
+        let sparse = find_preset_model_for_id("gpt-5.4-nano", None).expect("bundled preset");
+        assert_eq!(sparse.context_limit, None);
+        assert_eq!(sparse.output_limit, None);
+        assert_eq!(sparse.input_modalities, None);
+        assert_eq!(sparse.attachment, None);
+        assert!(sparse.options.is_some());
+    }
+
+    #[test]
+    fn structured_lookup_parses_snake_case_cache_costs() {
+        let preset = parse_preset_spec(&json!({
+            "id": "cost-model",
+            "name": "Cost Model",
+            "cost": {
+                "input": 1.5,
+                "output": 2,
+                "cache_read": 0.15,
+                "cache_write": 1.8
+            }
+        }))
+        .expect("cost preset parses");
+        assert_eq!(
+            preset.cost,
+            Some(PresetModelCost {
+                input: Some(1.5),
+                output: Some(2.0),
+                cache_read: Some(0.15),
+                cache_write: Some(1.8),
+            })
+        );
+
+        let camel = parse_preset_spec(&json!({
+            "id": "camel-cost-model",
+            "cost": { "cacheRead": 0.1, "cacheWrite": 0.2 }
+        }))
+        .expect("camelCost preset parses");
+        assert_eq!(
+            camel.cost,
+            Some(PresetModelCost {
+                input: None,
+                output: None,
+                cache_read: Some(0.1),
+                cache_write: Some(0.2),
+            })
+        );
     }
 
     #[test]
