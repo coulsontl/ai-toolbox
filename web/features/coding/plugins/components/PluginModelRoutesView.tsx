@@ -368,8 +368,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   }), [providerNameById, routes, search, statusFilter]);
 
   const groupedRoutes = React.useMemo(
-    () => groupModelRoutesByFamily(filteredRoutes),
-    [filteredRoutes],
+    () => groupModelRoutesByFamily(filteredRoutes, providerNameById),
+    [filteredRoutes, providerNameById],
   );
 
   const enabledRouteCount = routes.filter((route) => route.enabled).length;

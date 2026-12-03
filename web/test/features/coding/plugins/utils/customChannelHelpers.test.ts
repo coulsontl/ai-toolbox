@@ -23,8 +23,11 @@ import {
   countEnabledCustomChannelApiKeys,
   customChannelKeyStrategyLabel,
   customChannelKeyStrategyShortLabel,
+  customChannelModelAliasLabel,
   customChannelToProviderRow,
   filterChannelRows,
+  filterCustomChannelModels,
+  filterFetchedCustomChannelModels,
   formatCustomChannelKeyPreview,
   getCustomChannelOrigin,
   isBlankHeaderOverride,
@@ -65,6 +68,8 @@ const channelFixture = (patch: Partial<CustomChannelView> = {}): CustomChannelVi
     reasoningEffortMapping: [],
   },
   keyStrategy: 'round_robin',
+  autoSyncModels: false,
+  autoSyncModelPattern: '',
   models: [
     { id: 'deepseek-chat', name: 'DeepSeek Chat', apiId: 'deepseek-chat' },
     { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', apiId: 'deepseek-reasoner' },
@@ -195,6 +200,64 @@ test('mergeCustomChannelModels appends unseen ids without overwriting existing o
     { id: 'model-a', name: 'A', apiId: 'model-a' },
     { id: 'model-b', name: 'model-b', apiId: 'upstream-b' },
   ]);
+});
+
+test('customChannelModelAliasLabel shows the upstream arrow only when aliased', () => {
+  assert.equal(
+    customChannelModelAliasLabel({ id: 'model-a', apiId: 'model-a' }),
+    'model-a',
+  );
+  assert.equal(
+    customChannelModelAliasLabel({ id: 'model-a', apiId: '' }),
+    'model-a',
+  );
+  assert.equal(
+    customChannelModelAliasLabel({ id: 'model-a', apiId: 'upstream-a' }),
+    'model-a → upstream-a',
+  );
+});
+
+test('filterCustomChannelModels searches id, display name and upstream alias', () => {
+  const models = [
+    { id: 'alpha', name: 'Alpha Chat', apiId: 'upstream-alpha' },
+    { id: 'beta', name: 'Beta', apiId: 'beta' },
+  ];
+
+  assert.deepEqual(
+    filterCustomChannelModels(models, 'upstream').map((model) => model.id),
+    ['alpha'],
+  );
+  assert.deepEqual(
+    filterCustomChannelModels(models, 'BETA').map((model) => model.id),
+    ['beta'],
+  );
+  assert.equal(filterCustomChannelModels(models, '  ').length, 2);
+});
+
+test('filterFetchedCustomChannelModels applies search and the missing-only switch', () => {
+  const fetched = [
+    { id: 'model-a', name: 'Model A', ownedBy: 'vendor-a' },
+    { id: 'model-b', name: null, ownedBy: null },
+  ];
+  const existing = new Set(['model-a']);
+
+  assert.deepEqual(
+    filterFetchedCustomChannelModels(fetched, existing, { onlyMissing: true })
+      .map((model) => model.id),
+    ['model-b'],
+  );
+  assert.deepEqual(
+    filterFetchedCustomChannelModels(fetched, existing, { search: 'vendor' })
+      .map((model) => model.id),
+    ['model-a'],
+  );
+  assert.deepEqual(
+    filterFetchedCustomChannelModels(fetched, existing, {
+      search: 'MODEL-B',
+      onlyMissing: true,
+    }).map((model) => model.id),
+    ['model-b'],
+  );
 });
 
 const channelRow = (patch: {

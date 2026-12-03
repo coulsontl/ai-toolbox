@@ -9,7 +9,7 @@ use super::types::{
 use crate::db::SqliteDbState;
 use chrono::{Duration, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, ToSql};
-use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -2674,6 +2674,48 @@ fn row_decimal(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Decima
 fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
     let candidates = model_pricing_candidates(model_id);
     find_pricing_for_candidates(conn, &candidates)
+}
+
+/// Per-million token prices resolved for callers outside this module.
+///
+/// Plain `f64` keeps the internal `Decimal` type private. A value that cannot
+/// be represented as a finite non-negative `f64` becomes `NaN`, so the caller's
+/// shared card normalizer drops just that field.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedModelPricingPerMillion {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+/// Resolve the pricing table for one model id through the gateway's single
+/// matcher (`find_model_pricing`): exact id, then prefix, then aliases.
+pub(crate) fn find_model_pricing_for_model(
+    db: &SqliteDbState,
+    model_id: &str,
+) -> Result<Option<ResolvedModelPricingPerMillion>, String> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Ok(None);
+    }
+    db.with_conn(|conn| {
+        Ok(
+            find_model_pricing(conn, model_id).map(|pricing| ResolvedModelPricingPerMillion {
+                input: price_per_million(&pricing.input_cost_per_million),
+                output: price_per_million(&pricing.output_cost_per_million),
+                cache_read: price_per_million(&pricing.cache_read_cost_per_million),
+                cache_write: price_per_million(&pricing.cache_creation_cost_per_million),
+            }),
+        )
+    })
+}
+
+fn price_per_million(value: &Decimal) -> f64 {
+    value
+        .to_f64()
+        .filter(|price| price.is_finite() && *price >= 0.0)
+        .unwrap_or(f64::NAN)
 }
 
 pub(super) fn session_model_needs_legacy_fallback(conn: &Connection, model: &str) -> bool {

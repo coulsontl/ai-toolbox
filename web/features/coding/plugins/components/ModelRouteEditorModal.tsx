@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Input, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
+import { App, Checkbox, Input, InputNumber, Modal, Select, Tooltip } from 'antd';
 import { Save, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
@@ -11,9 +11,11 @@ import {
   type PresetModel,
 } from '@/constants/presetModels';
 import {
+  resolvePluginModelRouteCost,
   upsertPluginModelRoute,
   type ModelRouteModelType,
   type PluginModelRouteCard,
+  type PluginModelRouteCost,
   type PluginModelRouteRecord,
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
@@ -21,11 +23,13 @@ import {
   collectPresetModelsForDeveloper,
   DEFAULT_MODEL_ROUTE_CARD,
   isBuiltinModelRouteDeveloper,
+  mergeModelRouteCost,
   MODEL_DEVELOPER_BRAND,
   MODEL_ROUTE_DEVELOPER_ORDER,
   MODEL_ROUTE_REASONING_EFFORTS,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
+  normalizeModelRouteCost,
   presetModelToRouteFields,
   type ModelRouteReasoningEffort,
 } from '../utils/modelRouteHelpers';
@@ -43,8 +47,8 @@ interface ModelRouteEditorModalProps {
 
 const INPUT_MODALITIES = ['text', 'image', 'audio', 'video', 'pdf'] as const;
 const OUTPUT_MODALITIES = ['text', 'image', 'audio'] as const;
-const CONTEXT_QUICK_VALUES = [128_000, 200_000, 1_000_000];
-const OUTPUT_QUICK_VALUES = [8_000, 32_000, 64_000];
+const CONTEXT_QUICK_VALUES = [128_000, 200_000, 400_000, 1_000_000];
+const OUTPUT_QUICK_VALUES = [8_000, 32_000, 64_000, 128_000];
 
 /** Compact token count used inside the preset dropdown and quick presets. */
 const formatTokenCount = (value: number): string => {
@@ -60,6 +64,9 @@ const formatTokenCount = (value: number): string => {
 
 const MODEL_TYPE_OPTIONS: ModelRouteModelType[] = ['chat', 'embedding', 'rerank', 'image'];
 
+/** Editable pricing columns, matching {@link PluginModelRouteCost}. */
+type ModelRouteCostField = 'input' | 'output' | 'cacheRead' | 'cacheWrite';
+
 const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
   open,
   route,
@@ -70,12 +77,14 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
   const { message } = App.useApp();
 
   const lastInitRef = React.useRef<string | null>(null);
+  // Invalidates in-flight pricing lookups when the dialog closes or resets.
+  const pricingRequestSeqRef = React.useRef(0);
+  const openRef = React.useRef(open);
 
   const [developer, setDeveloper] = React.useState('');
   const [modelId, setModelId] = React.useState('');
   const [displayName, setDisplayName] = React.useState('');
   const [modelType, setModelType] = React.useState<ModelRouteModelType>('chat');
-  const [enabled, setEnabled] = React.useState(true);
   const [remark, setRemark] = React.useState('');
   const [modelCard, setModelCard] = React.useState<PluginModelRouteCard>(
     DEFAULT_MODEL_ROUTE_CARD,
@@ -90,8 +99,10 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
   );
 
   React.useEffect(() => {
+    openRef.current = open;
     if (!open) {
       lastInitRef.current = null;
+      pricingRequestSeqRef.current += 1;
       return;
     }
     const initKey = route?.id ?? 'new';
@@ -99,13 +110,13 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
       return;
     }
     lastInitRef.current = initKey;
+    pricingRequestSeqRef.current += 1;
 
     if (route) {
       setDeveloper(route.developer ?? '');
       setModelId(route.modelId);
       setDisplayName(route.displayName);
       setModelType(route.modelType ?? 'chat');
-      setEnabled(route.enabled);
       setRemark(route.remark ?? '');
       setModelCard(normalizeModelRouteCard(route.modelCard));
     } else {
@@ -113,7 +124,6 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
       setModelId('');
       setDisplayName('');
       setModelType('chat');
-      setEnabled(true);
       setRemark('');
       setModelCard({ ...DEFAULT_MODEL_ROUTE_CARD });
     }
@@ -162,6 +172,36 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
 
   const modelIdChanged = route !== null && modelId.trim() !== route.modelId;
 
+  /**
+   * Fill cost from the gateway's pricing table in the background.
+   *
+   * The preset-derived cost stays visible immediately; the response only
+   * refines it when it is still the latest lookup for this dialog.
+   */
+  const resolvePresetPricing = async (
+    targetModelId: string,
+    fallbackCost: PluginModelRouteCost | null | undefined,
+  ) => {
+    const requestSeq = pricingRequestSeqRef.current + 1;
+    pricingRequestSeqRef.current = requestSeq;
+    try {
+      const resolvedPricing = await resolvePluginModelRouteCost(targetModelId);
+      if (
+        !resolvedPricing
+        || pricingRequestSeqRef.current !== requestSeq
+        || !openRef.current
+      ) {
+        return;
+      }
+      setModelCard((current) => ({
+        ...current,
+        cost: mergeModelRouteCost(resolvedPricing, fallbackCost),
+      }));
+    } catch {
+      // Pricing is best-effort; a miss must not interrupt editing.
+    }
+  };
+
   const applyPresetFields = (preset: PresetModel) => {
     const fields = presetModelToRouteFields(preset, developer);
     setModelId(fields.modelId);
@@ -171,6 +211,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     }
     setModelType(fields.modelType);
     setModelCard(fields.modelCard);
+    void resolvePresetPricing(fields.modelId, fields.modelCard.cost);
   };
 
   const handleModelIdSelect = (value: string) => {
@@ -184,11 +225,21 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     if (!matchedPreset) {
       return;
     }
-    setModelCard(presetModelToRouteFields(matchedPreset, developer).modelCard);
+    const fields = presetModelToRouteFields(matchedPreset, developer);
+    setModelCard(fields.modelCard);
+    void resolvePresetPricing(fields.modelId, fields.modelCard.cost);
   };
 
   const patchCard = (patch: Partial<PluginModelRouteCard>) => {
     setModelCard((current) => ({ ...current, ...patch }));
+  };
+
+  const patchCost = (field: ModelRouteCostField, value: number | null) => {
+    pricingRequestSeqRef.current += 1;
+    setModelCard((current) => ({
+      ...current,
+      cost: normalizeModelRouteCost({ ...(current.cost ?? {}), [field]: value }),
+    }));
   };
 
   const toggleInputModality = (modality: string, checked: boolean) => {
@@ -250,25 +301,6 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     });
   };
 
-  const reasoningEffortLabel = (level: ModelRouteReasoningEffort): string => {
-    switch (level) {
-      case 'none':
-        return t('plugins.routes.editor.reasoningEffort.none');
-      case 'minimal':
-        return t('plugins.routes.editor.reasoningEffort.minimal');
-      case 'low':
-        return t('plugins.routes.editor.reasoningEffort.low');
-      case 'medium':
-        return t('plugins.routes.editor.reasoningEffort.medium');
-      case 'high':
-        return t('plugins.routes.editor.reasoningEffort.high');
-      case 'xhigh':
-        return t('plugins.routes.editor.reasoningEffort.xhigh');
-      default:
-        return t('plugins.routes.editor.reasoningEffort.max');
-    }
-  };
-
   const modalityLabel = (modality: string): string => {
     switch (modality) {
       case 'image':
@@ -302,7 +334,9 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
         modelType,
         remark: remark.trim(),
         modelCard,
-        enabled,
+        // Enablement is owned by the list row; a new route starts enabled and
+        // an existing route keeps whatever the row switch last persisted.
+        ...(route ? {} : { enabled: true }),
       });
       message.success(route
         ? t('plugins.routes.editor.saveSuccess')
@@ -443,23 +477,6 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
 
               <div className={styles.verticalField}>
                 <span className={modalStyles.formLabel}>
-                  {t('plugins.routes.editor.enabled')}
-                </span>
-                <div className={modalStyles.formControl}>
-                  <Switch
-                    size="small"
-                    checked={enabled}
-                    aria-label={t('plugins.routes.editor.enabled')}
-                    onChange={setEnabled}
-                  />
-                  <span className={modalStyles.sectionHint}>
-                    {t('plugins.routes.editor.enabledHint')}
-                  </span>
-                </div>
-              </div>
-
-              <div className={styles.verticalField}>
-                <span className={modalStyles.formLabel}>
                   {t('plugins.routes.editor.remark')}
                 </span>
                 <Input.TextArea
@@ -500,7 +517,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
               </div>
 
               <div className={styles.editorGroup}>
-                <span className={styles.editorGroupTitle}>
+                <span className={styles.cardFieldLabel}>
                   {t('plugins.routes.editor.capabilities')}
                 </span>
                 <div className={styles.capabilityGrid}>
@@ -532,7 +549,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
               </div>
 
               <div className={styles.editorGroup}>
-                <span className={styles.editorGroupTitle}>
+                <span className={styles.cardFieldLabel}>
                   {t('plugins.routes.editor.reasoningEfforts')}
                 </span>
                 <div className={styles.effortGrid}>
@@ -545,7 +562,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                         event.target.checked,
                       )}
                     >
-                      {reasoningEffortLabel(level)}
+                      {level}
                     </Checkbox>
                   ))}
                 </div>
@@ -555,12 +572,9 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
               </div>
 
               <div className={styles.editorGroup}>
-                <span className={styles.editorGroupTitle}>
-                  {t('plugins.routes.editor.modalities')}
-                </span>
                 <div className={styles.modalityGrid}>
                   <div className={styles.modalityColumn}>
-                    <span className={styles.modalityLabel}>
+                    <span className={styles.cardFieldLabel}>
                       {t('plugins.routes.editor.inputModalities')}
                     </span>
                     <div className={styles.modalityList}>
@@ -579,7 +593,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                     </div>
                   </div>
                   <div className={styles.modalityColumn}>
-                    <span className={styles.modalityLabel}>
+                    <span className={styles.cardFieldLabel}>
                       {t('plugins.routes.editor.outputModalities')}
                     </span>
                     <div className={styles.modalityList}>
@@ -601,12 +615,9 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
               </div>
 
               <div className={styles.editorGroup}>
-                <span className={styles.editorGroupTitle}>
-                  {t('plugins.routes.editor.limits')}
-                </span>
                 <div className={styles.limitGrid}>
                   <div className={styles.limitField}>
-                    <span className={styles.modalityLabel}>
+                    <span className={styles.cardFieldLabel}>
                       {t('plugins.routes.editor.contextLimit')}
                     </span>
                     <InputNumber
@@ -641,7 +652,7 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                     </div>
                   </div>
                   <div className={styles.limitField}>
-                    <span className={styles.modalityLabel}>
+                    <span className={styles.cardFieldLabel}>
                       {t('plugins.routes.editor.maxOutputTokens')}
                     </span>
                     <InputNumber
@@ -674,6 +685,79 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                         </span>
                       ) : null}
                     </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className={styles.editorGroup}>
+                <div className={styles.costGrid}>
+                  <div className={styles.costField}>
+                    <span className={styles.cardFieldLabel}>
+                      {t('plugins.routes.editor.costInput')}
+                    </span>
+                    <InputNumber
+                      className={styles.limitInput}
+                      min={0}
+                      step={0.01}
+                      value={modelCard.cost?.input ?? null}
+                      placeholder="0.00"
+                      aria-label={t('plugins.routes.editor.costInput')}
+                      onChange={(value) => patchCost(
+                        'input',
+                        typeof value === 'number' ? value : null,
+                      )}
+                    />
+                  </div>
+                  <div className={styles.costField}>
+                    <span className={styles.cardFieldLabel}>
+                      {t('plugins.routes.editor.costOutput')}
+                    </span>
+                    <InputNumber
+                      className={styles.limitInput}
+                      min={0}
+                      step={0.01}
+                      value={modelCard.cost?.output ?? null}
+                      placeholder="0.00"
+                      aria-label={t('plugins.routes.editor.costOutput')}
+                      onChange={(value) => patchCost(
+                        'output',
+                        typeof value === 'number' ? value : null,
+                      )}
+                    />
+                  </div>
+                  <div className={styles.costField}>
+                    <span className={styles.cardFieldLabel}>
+                      {t('plugins.routes.editor.costCacheRead')}
+                    </span>
+                    <InputNumber
+                      className={styles.limitInput}
+                      min={0}
+                      step={0.01}
+                      value={modelCard.cost?.cacheRead ?? null}
+                      placeholder="0.00"
+                      aria-label={t('plugins.routes.editor.costCacheRead')}
+                      onChange={(value) => patchCost(
+                        'cacheRead',
+                        typeof value === 'number' ? value : null,
+                      )}
+                    />
+                  </div>
+                  <div className={styles.costField}>
+                    <span className={styles.cardFieldLabel}>
+                      {t('plugins.routes.editor.costCacheWrite')}
+                    </span>
+                    <InputNumber
+                      className={styles.limitInput}
+                      min={0}
+                      step={0.01}
+                      value={modelCard.cost?.cacheWrite ?? null}
+                      placeholder="0.00"
+                      aria-label={t('plugins.routes.editor.costCacheWrite')}
+                      onChange={(value) => patchCost(
+                        'cacheWrite',
+                        typeof value === 'number' ? value : null,
+                      )}
+                    />
                   </div>
                 </div>
               </div>

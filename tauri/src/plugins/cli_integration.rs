@@ -122,6 +122,7 @@ fn is_unconfigured_route_card(card: &PluginModelRouteCard) -> bool {
         && card.input_modalities.is_empty()
         && card.output_modalities.is_empty()
         && card.reasoning_efforts.is_empty()
+        && card.cost.is_none()
 }
 
 fn modality_list_has_image(modalities: &[String]) -> bool {
@@ -262,6 +263,17 @@ fn resolve_cli_model_profiles(
                             );
                         }
                         profile.variants = Some(variants);
+                    }
+                    // Card prices override preset prices per field; fields the
+                    // card leaves empty keep the preset's value.
+                    if let Some(route_cost) = card.cost.as_ref() {
+                        let preset_cost = profile.cost.take().unwrap_or_default();
+                        profile.cost = Some(PresetModelCost {
+                            input: route_cost.input.or(preset_cost.input),
+                            output: route_cost.output.or(preset_cost.output),
+                            cache_read: route_cost.cache_read.or(preset_cost.cache_read),
+                            cache_write: route_cost.cache_write.or(preset_cost.cache_write),
+                        });
                     }
                 }
             }
@@ -639,6 +651,9 @@ fn openclaw_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
                 entry.insert("input".to_string(), json!(profile.input_modalities));
             } else if !profile.matched_preset {
                 entry.insert("input".to_string(), json!(["text"]));
+            }
+            if let Some(cost) = profile.cost.as_ref().and_then(pi_cost_value) {
+                entry.insert("cost".to_string(), cost);
             }
             Value::Object(entry)
         })
@@ -2776,6 +2791,8 @@ mod tests {
                     name: String::new(),
                     api_id: String::new(),
                 }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
             },
@@ -3910,6 +3927,61 @@ mod tests {
         assert_eq!(profile.reasoning, Some(true));
         assert_eq!(profile.tool_call, Some(true));
         assert_eq!(profile.attachment, Some(true));
+    }
+
+    #[test]
+    fn route_card_cost_flows_into_pi_omp_omo_native_and_openclaw() {
+        // Only the cost block is set: the card still counts as configured, so
+        // its default capability booleans replace the preset's.
+        let route: PluginModelRouteRecord = serde_json::from_value(json!({
+            "id": "route-cost",
+            "modelId": "claude-sonnet-5-5",
+            "enabled": true,
+            "modelCard": {
+                "cost": {
+                    "input": 1.5,
+                    "output": 6.0,
+                    "cacheRead": 0.15,
+                    "cacheWrite": 1.875
+                }
+            }
+        }))
+        .expect("route record with cost");
+        let profiles = resolve_cli_model_profiles(
+            &model_info("claude-sonnet-5-5"),
+            Some(&[route]),
+            OPENAI_COMPATIBLE_PRESET_NPMS,
+        );
+        let profile = &profiles[0];
+        assert!(profile.matched_preset, "the bundled preset still matches");
+        assert_eq!(
+            profile.cost,
+            Some(PresetModelCost {
+                input: Some(1.5),
+                output: Some(6.0),
+                cache_read: Some(0.15),
+                cache_write: Some(1.875),
+            })
+        );
+        assert_eq!(
+            profile.tool_call,
+            Some(false),
+            "a cost-only card counts as configured and overrides preset booleans"
+        );
+
+        let expected_cost = json!({
+            "input": 1.5,
+            "output": 6.0,
+            "cacheRead": 0.15,
+            "cacheWrite": 1.875,
+        });
+        for entries in [
+            pi_model_entries(&profiles),
+            omp_model_entries(&profiles),
+            openclaw_model_entries(&profiles),
+        ] {
+            assert_eq!(entries[0]["cost"], expected_cost);
+        }
     }
 
     #[test]

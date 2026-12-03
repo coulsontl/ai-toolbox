@@ -1,3 +1,4 @@
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::coding::config_value_host::{config_value_host_from_location, ConfigValueHost};
@@ -636,6 +637,21 @@ pub(crate) async fn fetch_provider_models_with_db(
     state: &SqliteDbState,
     request: FetchModelsRequest,
 ) -> Result<FetchModelsResponse, String> {
+    fetch_provider_models_with_db_and_header_transform(state, request, None).await
+}
+
+/// Same discovery path as [`fetch_provider_models_with_db`], with an optional
+/// hook that rewrites the request headers right before they are sent.
+///
+/// Custom channels use it to run every header override operation
+/// (`set`/`delete`/`rename`/`copy`) against the defaults plus the caller's
+/// headers, so discovery sees exactly what inference would see and never
+/// sends duplicate (case-variant) auth headers.
+pub(crate) async fn fetch_provider_models_with_db_and_header_transform(
+    state: &SqliteDbState,
+    request: FetchModelsRequest,
+    header_transform: Option<&(dyn Fn(&mut Vec<(String, String)>) + Sync)>,
+) -> Result<FetchModelsResponse, String> {
     // Pi / OMP credentials are resolved in that tool's own runtime, so they are
     // resolved before the provider fallback to keep another tool's stored
     // credential out of the config value syntax.
@@ -698,10 +714,9 @@ pub(crate) async fn fetch_provider_models_with_db(
         url
     };
 
-    // Build request
-    let mut req_builder = client.get(&url);
-
-    // Add authentication based on SDK type and API type
+    // Build the header list once so callers can rewrite it as a whole (custom
+    // channels run their ordered overrides here) before it reaches the client.
+    let mut header_pairs: Vec<(String, String)> = Vec::new();
     match request.sdk_type.as_deref() {
         Some("@ai-sdk/google") if is_google_native => {
             // Google Native: API key is in URL, no Authorization header
@@ -713,9 +728,8 @@ pub(crate) async fn fetch_provider_models_with_db(
             // the OpenAI model-list schema, both handled by parse_anthropic_models_response.
             if let Some(api_key) = &resolved_request.api_key {
                 if !api_key.is_empty() {
-                    req_builder =
-                        req_builder.header("Authorization", format!("Bearer {}", api_key));
-                    req_builder = req_builder.header("anthropic-version", "2023-06-01");
+                    header_pairs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+                    header_pairs.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
                 }
             }
         }
@@ -723,26 +737,32 @@ pub(crate) async fn fetch_provider_models_with_db(
             // OpenAI Compatible or others: use Bearer token
             if let Some(api_key) = &resolved_request.api_key {
                 if !api_key.is_empty() {
-                    req_builder =
-                        req_builder.header("Authorization", format!("Bearer {}", api_key));
+                    header_pairs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
                 }
             }
         }
     }
 
-    // Add custom headers
     if let Some(resolved_headers) = &headers {
         if let Some(obj) = resolved_headers.as_object() {
             for (key, value) in obj {
                 if let Some(v) = value.as_str() {
-                    req_builder = req_builder.header(key, v);
+                    header_pairs.push((key.clone(), v.to_string()));
                 }
             }
         }
     }
 
+    if let Some(transform) = header_transform {
+        transform(&mut header_pairs);
+    }
+
+    let header_map = header_map_from_pairs(&header_pairs);
+
     // Send request
-    let response = req_builder
+    let response = client
+        .get(&url)
+        .headers(header_map)
         .send()
         .await
         .map_err(|e| format!("Request failed: {}", e))?;
@@ -884,6 +904,21 @@ fn parse_generic_models_response(response_text: &str) -> Result<Vec<FetchedModel
 // ============================================================================
 // Connectivity Test Command
 // ============================================================================
+
+/// Build a `HeaderMap` from an ordered header list. Invalid names/values are
+/// skipped instead of panicking, matching the gateway's header injector.
+fn header_map_from_pairs(headers: &[(String, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            map.append(name, value);
+        }
+    }
+    map
+}
 
 fn headers_to_value(headers: &BTreeMap<String, String>) -> Value {
     let mut map = serde_json::Map::new();
@@ -1530,6 +1565,21 @@ pub(crate) async fn run_connectivity_test_for_model_with_body_transform(
     model_id: &str,
     body_transform: Option<&(dyn Fn(&mut Value) + Sync)>,
 ) -> ConnectivityTestResult {
+    run_connectivity_test_for_model_with_transforms(client, request, model_id, body_transform, None)
+        .await
+}
+
+/// Same probe as [`run_connectivity_test_for_model_with_body_transform`], with
+/// an optional hook that rewrites the request headers right before they are
+/// sent. Custom channels use it to run the full header override set
+/// (`set`/`delete`/`rename`/`copy`) exactly like inference does.
+pub(crate) async fn run_connectivity_test_for_model_with_transforms(
+    client: &reqwest::Client,
+    request: &ConnectivityTestRequest,
+    model_id: &str,
+    body_transform: Option<&(dyn Fn(&mut Value) + Sync)>,
+    header_transform: Option<&(dyn Fn(&mut Vec<(String, String)>) + Sync)>,
+) -> ConnectivityTestResult {
     let start_time = Instant::now();
     let stream_enabled = request.streaming();
     let npm = request.effective_npm();
@@ -1580,8 +1630,6 @@ pub(crate) async fn run_connectivity_test_for_model_with_body_transform(
     if let Some(transform) = body_transform {
         transform(&mut body);
     }
-
-    let mut req_builder = client.post(&url).json(&body);
 
     let is_google = npm == "@ai-sdk/google";
     let is_anthropic = npm == "@ai-sdk/anthropic";
@@ -1646,14 +1694,26 @@ pub(crate) async fn run_connectivity_test_for_model_with_body_transform(
         }
     }
 
-    for (key, value) in &request_headers {
-        req_builder = req_builder.header(key, value);
+    // Keep the exact-case replacement semantics above for ordinary callers,
+    // then hand the ordered list to the caller's transform (custom channels
+    // apply case-insensitive set/delete/rename/copy here).
+    let mut header_pairs: Vec<(String, String)> = request_headers.into_iter().collect();
+    if let Some(transform) = header_transform {
+        transform(&mut header_pairs);
     }
+    let header_map = header_map_from_pairs(&header_pairs);
 
-    let request_headers_value = headers_to_value(&request_headers);
+    let request_headers_map: BTreeMap<String, String> = header_pairs.iter().cloned().collect();
+    let request_headers_value = headers_to_value(&request_headers_map);
     let request_body_value = body.clone();
 
-    let response = match req_builder.send().await {
+    let response = match client
+        .post(&url)
+        .json(&body)
+        .headers(header_map)
+        .send()
+        .await
+    {
         Ok(resp) => resp,
         Err(err) => {
             let status = if err.is_timeout() { "timeout" } else { "error" };

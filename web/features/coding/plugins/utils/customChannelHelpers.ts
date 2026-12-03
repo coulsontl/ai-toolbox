@@ -15,6 +15,7 @@ import type { PresetModel } from '@/constants/presetModels';
 import type {
   ChannelScheduleStrategy,
   CustomBodyOverride,
+  CustomChannelFetchedModel,
   CustomChannelModel,
   CustomChannelProtocol,
   CustomChannelView,
@@ -24,6 +25,12 @@ import type {
   PluginProviderRow,
   ReasoningEffortMappingRule,
 } from '@/services';
+
+/** Patch the model editor emits for the persisted auto-sync settings. */
+export interface CustomChannelAutoSyncPatch {
+  autoSyncModels?: boolean;
+  autoSyncModelPattern?: string;
+}
 
 /** Scheduling strategies in display order, shared by channels and plugin accounts. */
 export const CHANNEL_SCHEDULE_STRATEGIES: readonly ChannelScheduleStrategy[] = [
@@ -255,6 +262,50 @@ export function mergeCustomChannelModels(
     merged.push(normalized);
   }
   return merged;
+}
+
+/**
+ * Compact capsule label: the model ID, or `id → upstream alias` when the two
+ * differ. The arrow form is only for display; `id` stays the routing key.
+ */
+export function customChannelModelAliasLabel(
+  model: Pick<CustomChannelModel, 'id' | 'apiId'>,
+): string {
+  const apiId = model.apiId?.trim() ?? '';
+  return apiId && apiId !== model.id ? `${model.id} → ${apiId}` : model.id;
+}
+
+/** Filter the supported-model list by ID, display name or upstream alias. */
+export function filterCustomChannelModels(
+  models: readonly CustomChannelModel[],
+  search: string,
+): CustomChannelModel[] {
+  const needle = search.trim().toLowerCase();
+  if (!needle) {
+    return [...models];
+  }
+  return models.filter((model) =>
+    `${model.id} ${model.name} ${model.apiId}`.toLowerCase().includes(needle));
+}
+
+/** Filter the upstream list by search text and the “missing only” switch. */
+export function filterFetchedCustomChannelModels(
+  fetchedModels: readonly CustomChannelFetchedModel[],
+  existingIds: ReadonlySet<string>,
+  options: { search?: string; onlyMissing?: boolean } = {},
+): CustomChannelFetchedModel[] {
+  const needle = options.search?.trim().toLowerCase() ?? '';
+  return fetchedModels.filter((model) => {
+    if (options.onlyMissing && existingIds.has(model.id)) {
+      return false;
+    }
+    if (!needle) {
+      return true;
+    }
+    return `${model.id} ${model.name ?? ''} ${model.ownedBy ?? ''}`
+      .toLowerCase()
+      .includes(needle);
+  });
 }
 
 /** Project one stored model into the plugin provider model shape. */

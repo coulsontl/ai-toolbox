@@ -46,10 +46,12 @@ export default defineConfig(() => ({
         "**/tauri/**",
         "**/AGENTS.md",
         "**/module-agents-template.md",
-        // Agent config/state directories are gitignored and some entries are
-        // junctions; chokidar fails to stat them on Windows and aborts dev.
+        // Agent config/state and scratch build directories are gitignored; on
+        // Windows junctions or locked cargo build-script binaries make chokidar
+        // fail with EBUSY/EPERM and abort dev.
         "**/.claude/**",
         "**/.agents/**",
+        "**/.tmp/**",
       ],
     },
   },
