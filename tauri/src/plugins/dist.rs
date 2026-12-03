@@ -400,10 +400,12 @@ fn unique_temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{file_name}.{}.tmp", unique_token()))
 }
 
-/// A redirect must not move either the index or a tarball to another host:
+/// A redirect must not move either the index or a tarball to another origin:
 /// the integrity value would otherwise come from the same redirected source.
 fn is_official_dist_url(url: &reqwest::Url) -> bool {
-    url.host_str() == Some(DIST_HOST)
+    url.scheme() == "https"
+        && url.host_str() == Some(DIST_HOST)
+        && url.port_or_known_default() == Some(443)
 }
 
 fn ensure_official_dist_response(response: &reqwest::Response) -> Result<(), String> {
@@ -615,8 +617,13 @@ mod tests {
         )
         .unwrap();
         assert!(is_official_dist_url(&allowed));
-        let redirected =
-            reqwest::Url::parse("https://evil.example/plugins/dist/index.json").unwrap();
-        assert!(!is_official_dist_url(&redirected));
+        for hostile in [
+            "https://evil.example/plugins/dist/index.json",
+            "http://raw.githubusercontent.com/magpie-community/plugins/dist/index.json",
+            "https://raw.githubusercontent.com:8443/magpie-community/plugins/dist/index.json",
+        ] {
+            let redirected = reqwest::Url::parse(hostile).unwrap();
+            assert!(!is_official_dist_url(&redirected), "{hostile}");
+        }
     }
 }
