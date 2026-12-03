@@ -280,12 +280,14 @@ pub async fn plugins_install(
 ) -> Result<InstalledPluginRecord, String> {
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
-    let client = manager.http_client().await?;
+    // The client is only needed for the npm dist fallback. A broken proxy
+    // setting must not block installing a local plugin.
+    let client = manager.http_client().await.ok();
     let record = installer::install_plugin(
         manager.db(),
         manager.paths(),
         manager.bun(),
-        Some(&client),
+        client.as_ref(),
         &spec,
         market_id,
     )
