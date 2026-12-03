@@ -353,10 +353,28 @@ fn build_proxy(url: &str) -> Result<Option<Proxy>, String> {
     let normalized_url = normalize_proxy_url(url);
 
     // Use Proxy::all() to apply proxy to all protocols (HTTP and HTTPS)
-    let proxy =
-        Proxy::all(&normalized_url).map_err(|e| format!("Invalid proxy URL '{}': {}", url, e))?;
+    let proxy = Proxy::all(&normalized_url).map_err(|error| {
+        format!(
+            "Invalid proxy URL '{}': {}",
+            redacted_proxy_url(url),
+            error.without_url()
+        )
+    })?;
 
     Ok(Some(proxy))
+}
+
+/// Proxy URLs may carry `user:password@`; never echo that userinfo in an
+/// error message that can reach logs or the UI.
+fn redacted_proxy_url(url: &str) -> String {
+    match reqwest::Url::parse(&normalize_proxy_url(url)) {
+        Ok(parsed) => format!(
+            "{}://{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("<invalid host>")
+        ),
+        Err(_) => "<invalid proxy URL>".to_string(),
+    }
 }
 
 /// Normalize proxy URL by ensuring it has a scheme.
@@ -403,6 +421,15 @@ mod tests {
             normalize_proxy_url("user:pass@proxy.example.com:8080"),
             "http://user:pass@proxy.example.com:8080"
         );
+    }
+
+    #[test]
+    fn proxy_errors_redact_userinfo() {
+        assert_eq!(
+            redacted_proxy_url("http://user:secret@proxy.example.com:8080"),
+            "http://proxy.example.com"
+        );
+        assert_eq!(redacted_proxy_url("not a url"), "<invalid proxy URL>");
     }
 
     #[test]
