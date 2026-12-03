@@ -281,8 +281,17 @@ pub async fn plugins_install(
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
     // The client is only needed for the npm dist fallback. A broken proxy
-    // setting must not block installing a local plugin.
-    let client = manager.http_client().await.ok();
+    // setting must not block installing a local plugin, but keep the reason
+    // visible in the log.
+    let client = match manager.http_client().await {
+        Ok(client) => Some(client),
+        Err(error) => {
+            log::warn!(
+                "Failed to create the plugin HTTP client; dist fallback is unavailable: {error}"
+            );
+            None
+        }
+    };
     let record = installer::install_plugin(
         manager.db(),
         manager.paths(),

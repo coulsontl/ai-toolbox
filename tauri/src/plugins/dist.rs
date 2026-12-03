@@ -32,8 +32,11 @@ pub const DIST_RAW_BASE: &str = "https://raw.githubusercontent.com/magpie-commun
 
 /// How long a cached index stays usable without a network refresh.
 pub const DIST_INDEX_TTL_SECS: i64 = 3600;
-pub const MAX_DIST_INDEX_BYTES: usize = 8 * 1024 * 1024;
+/// The published index already contains every version's manifest (and readme),
+/// so it grows quickly. Keep enough headroom for the next several months.
+pub const MAX_DIST_INDEX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DIST_TARBALL_BYTES: usize = 64 * 1024 * 1024;
+const DIST_HOST: &str = "raw.githubusercontent.com";
 
 const DIST_INDEX_TIMEOUT_SECS: u64 = 30;
 const DIST_TARBALL_TIMEOUT_SECS: u64 = 90;
@@ -125,16 +128,28 @@ pub fn resolve_version(
     Ok((version, entry.clone()))
 }
 
+#[derive(Clone, Debug)]
+pub struct LoadedDistIndex {
+    pub index: DistIndex,
+    /// True when the network refresh failed and this is a cached copy. A
+    /// stale index may not contain packages published since it was fetched,
+    /// so callers must not treat a miss as "not published".
+    pub stale: bool,
+}
+
 /// Load the dist index, preferring a fresh cache and falling back to a stale
 /// cache when the network fails. Only a failure with no cache at all is an
 /// error.
-pub async fn load_index(client: &Client, paths: &PluginPaths) -> Result<DistIndex, String> {
+pub async fn load_index(client: &Client, paths: &PluginPaths) -> Result<LoadedDistIndex, String> {
     let cache_path = paths.dist_index_cache_path();
     let cached = read_index_cache(&cache_path);
     let now = Utc::now().timestamp();
     if let Some(cache) = &cached {
         if now.saturating_sub(cache.fetched_at) < DIST_INDEX_TTL_SECS {
-            return Ok(cache.index.clone());
+            return Ok(LoadedDistIndex {
+                index: cache.index.clone(),
+                stale: false,
+            });
         }
     }
 
@@ -143,28 +158,24 @@ pub async fn load_index(client: &Client, paths: &PluginPaths) -> Result<DistInde
             if let Err(error) = write_index_cache(&cache_path, now, &index) {
                 log::warn!("Failed to cache the Magpie dist index: {error}");
             }
-            Ok(index)
+            Ok(LoadedDistIndex {
+                index,
+                stale: false,
+            })
         }
         Err(error) => match cached {
             Some(cache) => {
                 log::warn!(
                     "Failed to refresh the Magpie dist index ({error}); using the cached copy"
                 );
-                Ok(cache.index)
+                Ok(LoadedDistIndex {
+                    index: cache.index,
+                    stale: true,
+                })
             }
             None => Err(error),
         },
     }
-}
-
-/// Convenience for the updater: the newest published dist version, if any.
-pub async fn latest_version(
-    client: &Client,
-    paths: &PluginPaths,
-    package: &str,
-) -> Result<Option<String>, String> {
-    let index = load_index(client, paths).await?;
-    Ok(index.latest_version(package))
 }
 
 async fn fetch_index(client: &Client) -> Result<DistIndex, String> {
@@ -176,6 +187,7 @@ async fn fetch_index(client: &Client) -> Result<DistIndex, String> {
         .send()
         .await
         .map_err(|error| format!("Failed to fetch the Magpie dist index: {error}"))?;
+    ensure_official_dist_response(&response)?;
 
     if !response.status().is_success() {
         return Err(format!(
@@ -226,7 +238,7 @@ fn write_index_cache(path: &Path, fetched_at: i64, index: &DistIndex) -> Result<
         index: index.clone(),
     })
     .map_err(|error| format!("Failed to serialize the Magpie dist index cache: {error}"))?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = unique_temporary_path(path);
     fs::write(&temporary, &bytes)
         .map_err(|error| format!("Failed to write '{}': {error}", temporary.display()))?;
     fs::rename(&temporary, path)
@@ -271,6 +283,7 @@ pub async fn ensure_tarball(
         .send()
         .await
         .map_err(|error| format!("Failed to download {url}: {error}"))?;
+    ensure_official_dist_response(&response)?;
 
     if !response.status().is_success() {
         return Err(format!(
@@ -367,12 +380,41 @@ fn sanitize_name_part(raw: &str) -> String {
     }
 }
 
-fn temporary_tarball_name(file_name: &str) -> String {
+fn unique_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    format!(".{file_name}.{}.{nanos}.tmp", std::process::id())
+    format!("{}.{nanos}", std::process::id())
+}
+
+fn temporary_tarball_name(file_name: &str) -> String {
+    format!(".{file_name}.{}.tmp", unique_token())
+}
+
+fn unique_temporary_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("dist-index.json");
+    path.with_file_name(format!(".{file_name}.{}.tmp", unique_token()))
+}
+
+/// A redirect must not move either the index or a tarball to another host:
+/// the integrity value would otherwise come from the same redirected source.
+fn is_official_dist_url(url: &reqwest::Url) -> bool {
+    url.host_str() == Some(DIST_HOST)
+}
+
+fn ensure_official_dist_response(response: &reqwest::Response) -> Result<(), String> {
+    if is_official_dist_url(response.url()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Refusing a Magpie dist response from unexpected host '{}'",
+            response.url()
+        ))
+    }
 }
 
 /// Verify an npm-style `sha512-<base64>` integrity string.
@@ -564,5 +606,17 @@ mod tests {
 
         fs::write(&path, b"not json").unwrap();
         assert!(read_index_cache(&path).is_none());
+    }
+
+    #[test]
+    fn dist_responses_must_stay_on_the_official_host() {
+        let allowed = reqwest::Url::parse(
+            "https://raw.githubusercontent.com/magpie-community/plugins/dist/index.json",
+        )
+        .unwrap();
+        assert!(is_official_dist_url(&allowed));
+        let redirected =
+            reqwest::Url::parse("https://evil.example/plugins/dist/index.json").unwrap();
+        assert!(!is_official_dist_url(&redirected));
     }
 }
