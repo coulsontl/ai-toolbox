@@ -983,9 +983,14 @@ pub fn openai_usage_to_llm(usage: Option<&Value>) -> Usage {
         .or_else(|| usage.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Detail objects are the canonical shape, but some providers only emit a
+    // top-level counter: Moonshot/Kimi use `cached_tokens`, DeepSeek uses
+    // `prompt_cache_hit_tokens`.
     let cached = usage
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| usage.get("cached_tokens"))
+        .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     // Responses API (AxonHub 94704784) and some Chat providers surface cache writes
@@ -997,9 +1002,11 @@ pub fn openai_usage_to_llm(usage: Option<&Value>) -> Usage {
         .or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // SGLang exposes reasoning tokens as a top-level counter.
     let reasoning_tokens = usage
         .pointer("/completion_tokens_details/reasoning_tokens")
         .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
+        .or_else(|| usage.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Usage {

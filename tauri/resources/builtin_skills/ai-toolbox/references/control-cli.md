@@ -117,6 +117,8 @@ aitoolbox plugin hooks
 ```
 
 - `pluginSpec` 用 `aitoolbox plugin providers --json` 里该 Provider 对应的插件 spec/id，空字符串会被拒绝。
+- 内置模型路由：`providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。添加前先在 `aitoolbox route` 里至少启用一个带 target 的路由，否则会报错。
+- 自定义渠道：`providerId` 为渠道 id（`custom-...`）、`pluginSpec` 为 `builtin:custom-channel`。渠道必须已启用且至少配置一个模型，否则会报错；不需要安装任何插件包。
 - `modelIds` 为空表示插件 Provider 暴露的全部模型；`accountStrategy` 可选 `single` / `auto_rotate`，需要固定账号时再给 `accountKey`。
 - 不确定 Provider 元数据时先 `aitoolbox plugin providers --json` 查看 `models`、`defaultModel`，不要猜 id。
 
@@ -232,6 +234,51 @@ aitoolbox gateway restore --cli <cliKey>
 - `gateway stop` 在仍有 CLI 被接管时会被后端拒绝；先 `restore` 再停。
 - `engage` / `switch` / `restore` / `start` / `stop` 都是 L2 高风险操作，默认每次都要桌面确认。停止控制面或切到 `read_only` 时，所有等待中的授权会立即过期，CLI 得到退出码 4。
 
+### 2.8 模型路由（`route`）
+
+内置 `model-router` 把公开模型 id 映射到一组渠道 target（自定义渠道或插件渠道），支持优先级、权重、粘性会话、自适应/加权轮询/故障切换。路由记录存 SQLite，不需要安装插件包。
+
+```bash
+aitoolbox route list
+aitoolbox route get <id|modelId>
+aitoolbox route create --model-id <modelId> [--display-name <name>] [--developer <vendor>] [--model-type chat|embedding|rerank|image] [--remark <text>] [--strategy default|adaptive|weighted_round_robin|failover] [--sticky-mode default|disabled|prefer_previous_channel] [--enabled true|false] [--json-body <path|->]
+aitoolbox route update <id> [--model-id <modelId>] [--display-name <name>] [--developer <vendor>] [--model-type <type>] [--remark <text>] [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--enabled true|false] [--json-body <path|->]
+aitoolbox route enable <id>
+aitoolbox route disable <id>
+aitoolbox route delete <id>
+aitoolbox route import --json-body <path|-> [--merge-existing]
+aitoolbox route settings [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--sticky-ttl <SECS>] [--json-body <path|->]
+```
+
+- `route list` / `route get` 是 L0 只读。`get` 先按记录 id 查，未命中再按公开 `modelId` 查。
+- `route create`（L1）必须提供 `--model-id` 或 `--json-body` 里的 `modelId`；body 不接受 `id`（更新用 `route update`）。`--json-body` 里的 target 数组字段为 `targets`（`providerId` / `targetModel` / `priority` / `weight` / `enabled` / `pluginSpec`）。
+- `route update`（L1）是局部更新：省略的 `modelId`、targets、策略与开关都保留原值；body 里的 `id`（若给）必须与路径一致。
+- `route enable` / `route disable` 是 L1 可逆写；`route delete` 是 L2 高风险删除。
+- `route import`（L1）的 `--json-body` 可以是 JSON 数组（自动包成 `{ "items": [...], "mergeExisting": <flag> }`）或含 `items` 的对象；`--merge-existing` 只把对象里的 `mergeExisting` 强制设为 `true`。重复的 `modelId` 默认跳过，合并模式下只补新增的 `(providerId, targetModel)`。
+- `route settings` 不带任何参数时是 GET，返回 `loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs` / `endpointUrl` / `gatewayRunning`；带 `--strategy`、`--sticky-mode`、`--sticky-ttl` 或 `--json-body` 时是 PUT 局部更新（未提供的字段保留）。`stickyTtlSecs` 必须是正整数，后端会 clamp 到 60–86400。
+- 把模型路由接到 CLI：`aitoolbox plugin link-cli model-router --json-body <path|->`，其中 `providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。没有已启用且至少有一个启用 target 的路由时，`link-cli` 会报错。
+
+### 2.9 自定义渠道（`channel`）
+
+`custom-<uuid>` / `builtin:custom-channel` 是用户自建的 OpenAI Chat / OpenAI Responses / Anthropic / Gemini 上游，不依赖插件包或 Bun。
+
+```bash
+aitoolbox channel list
+aitoolbox channel get <id>
+aitoolbox channel create --name <name> --protocol openai-chat|openai-responses|anthropic|gemini --base-url <URL> (--api-key-env <ENV> | --api-key-stdin) [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--json-body <path|->]
+aitoolbox channel update <id> [--name <name>] [--protocol <PROTOCOL>] [--base-url <URL>] [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--api-key-env <ENV> | --api-key-stdin] [--json-body <path|->]
+aitoolbox channel delete <id>
+aitoolbox channel fetch-models <id>
+aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
+```
+
+- `channel list` / `channel get` 是 L0，返回的记录**不含**明文 `apiKeys` / `disabledApiKeys`，只有 `hasApiKey`、`apiKeyPreview`、`keyCount`、`apiKeyPreviews`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy` 和 `referencedRouteCount`。`headerOverrides` 中 `set` 了鉴权头（`Authorization`、`X-Api-Key`、`Cookie` 等）的 `value` 一律显示为 `***`。
+- **API Key 只走 `--api-key-env` 或 `--api-key-stdin`**，或放在 `--json-body` 里；不要写进 argv。创建时也可以在 JSON 里给 `apiKeys` 字符串数组，后端会 trim、去空后用换行拼成初始 Key 列表。`--name/--protocol/--base-url/...` 覆盖 `--json-body` 的同名字段。
+- `channel create` / `channel update` 是 L1。更新是局部合并，省略 `apiKey` / `apiKeys` 保留已存 Key；`disabledApiKeys` 只能是最终 Key 列表的子集，不能把全部 Key 停用。任何凭据字段或 `headerOverrides[].value` 含 `***` 都会在授权前 400 拒绝——要保持原 Key 就省略字段，不要回传掩码。
+- `channel delete` 是 L2；审批摘要与返回值都会带 `referencedRouteCount`，删除前先确认没有模型路由引用它。
+- `channel fetch-models` / `channel test` 是 L0，只使用**已存储**的 baseUrl 与 Key；请求体里传 `baseUrl` 或 `apiKey` 会 400，防止用本机凭据探测任意地址。`test` 的 `--api-id` 用于公开 id 与厂商 id 不同时指定上游模型。
+- 把自定义渠道接到 CLI：`aitoolbox plugin link-cli <custom-id> --json-body <path|->`，其中 `providerId` 就是渠道 id、`pluginSpec` 为 `builtin:custom-channel`。渠道必须启用且至少配置一个模型。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -286,8 +333,9 @@ aitoolbox gateway restore --cli <cliKey>
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server。
-- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道。
+- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道。
+- L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -338,12 +386,30 @@ POST   /v1/plugins/bun/ensure
 POST   /v1/plugins/bun/probe
 GET    /v1/plugins/host
 POST   /v1/plugins/host/restart
+GET    /v1/plugins/model-routes
+POST   /v1/plugins/model-routes
+POST   /v1/plugins/model-routes/import
+GET    /v1/plugins/model-routes/:id
+PUT    /v1/plugins/model-routes/:id
+DELETE /v1/plugins/model-routes/:id
+POST   /v1/plugins/model-routes/:id/enable|disable
+GET    /v1/plugins/model-router/settings
+PUT    /v1/plugins/model-router/settings
+GET    /v1/plugins/custom-channels
+POST   /v1/plugins/custom-channels
+GET    /v1/plugins/custom-channels/:id
+PATCH  /v1/plugins/custom-channels/:id
+DELETE /v1/plugins/custom-channels/:id
+POST   /v1/plugins/custom-channels/:id/fetch-models
+POST   /v1/plugins/custom-channels/:id/test
 DELETE /v1/plugins/:id?purgeData=true
 ```
 
 `POST /v1/plugins/update` 的 body 是 `{ "id": "<pluginId>", "checkOnly": true|false }`；`id` 可省略或为 `null`。`checkOnly=true` 为 L0 只读，否则为 L2。
 
 `PUT /v1/plugins/order` 的 body 是 `{ "pluginIds": ["id1", "id2", ...] }`，必须是非空字符串数组（空数组、非数组或非字符串条目返回 400）；L1 可逆写，成功后立即按新顺序重载中间件。
+
+`model-routes`、`model-router`、`custom-channels` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 

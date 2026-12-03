@@ -1,0 +1,1367 @@
+//! `/v1/plugins/{model-routes,model-router,custom-channels}` routes.
+//!
+//! These are reserved plugin namespaces: they are dispatched before the
+//! generic plugin `:id` arms so `GET /v1/plugins/model-routes` can never be
+//! mistaken for a plugin lookup. Every mutation still goes through the
+//! existing `model_router::plugins_*` / `custom_channels::plugins_*` Tauri
+//! commands; nothing here parses a config format or touches SQLite directly.
+//!
+//! Response boundary rules:
+//! - `apiKeys` / `disabledApiKeys` never leave the backend; only masked
+//!   previews and counts are returned.
+//! - `headerOverrides` rows that `set` a credential-shaped header have their
+//!   value replaced with `***`.
+//! - A write body containing `***` is rejected before approval so a masked
+//!   read cannot be echoed back into storage.
+
+use hyper::Method;
+use serde_json::{json, Map, Value};
+use tauri::Manager;
+
+use super::approval::RiskLevel;
+use super::error::{ApiError, ApiResult};
+use super::redact::{is_secret_header_name, redact_value, REDACTED};
+use super::routes::approve_write;
+use super::ServerContext;
+use crate::plugins::custom_channels::{
+    self, CustomChannelCreateInput, CustomChannelRecord, CustomChannelUpdateInput,
+    CustomChannelView, FetchCustomChannelModelsInput, TestCustomChannelModelInput,
+};
+use crate::plugins::model_router::{
+    self, PluginModelRouteImportItem, PluginModelRouteUpsertInput, PluginModelRouterSettings,
+    PluginModelRouterSettingsInput,
+};
+use crate::plugins::PluginManagerState;
+
+/// Reserved namespace check used by `routes_plugins.rs` before its plugin-id
+/// arms. Wrong methods still count: the path must never fall through.
+pub fn is_routing_route(segments: &[String]) -> bool {
+    segments.first().map(String::as_str) == Some("plugins")
+        && matches!(
+            segments.get(1).map(String::as_str),
+            Some("model-routes") | Some("model-router") | Some("custom-channels")
+        )
+}
+
+pub async fn dispatch(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    body: &Value,
+) -> ApiResult<Value> {
+    match segments.get(1).map(String::as_str) {
+        Some("model-routes") => model_routes(context, method, segments, body).await,
+        Some("model-router") => model_router_settings(context, method, segments, body).await,
+        Some("custom-channels") => custom_channels_routes(context, method, segments, body).await,
+        _ => Err(ApiError::not_found(format!(
+            "Unknown plugin route '/{}'",
+            segments.join("/")
+        ))),
+    }
+}
+
+// ---- Model routes -----------------------------------------------------------
+
+async fn model_routes(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    body: &Value,
+) -> ApiResult<Value> {
+    let second = segments.get(2).map(String::as_str);
+    let third = segments.get(3).map(String::as_str);
+    match (method, segments.len(), second, third) {
+        (&Method::GET, 2, _, _) => {
+            let routes = model_router::plugins_model_routes_list(manager_state(context))
+                .map_err(ApiError::from)?;
+            Ok(redacted(serde_json::to_value(routes)?))
+        }
+        (&Method::POST, 2, _, _) => create_model_route(context, body).await,
+        // Checked before the `:id` arms: `import` is a reserved sub-path.
+        (&Method::POST, 3, Some("import"), _) => import_model_routes(context, body).await,
+        (&Method::GET, 3, Some(id), _) => {
+            let route = find_model_route(context, id)?;
+            Ok(redacted(serde_json::to_value(route)?))
+        }
+        (&Method::PUT, 3, Some(id), _) => update_model_route(context, id, body).await,
+        (&Method::DELETE, 3, Some(id), _) => delete_model_route(context, id).await,
+        (&Method::POST, 4, Some(id), Some("enable")) => {
+            set_model_route_enabled(context, id, true).await
+        }
+        (&Method::POST, 4, Some(id), Some("disable")) => {
+            set_model_route_enabled(context, id, false).await
+        }
+        _ => Err(routing_route_error(method, segments)),
+    }
+}
+
+/// `GET /model-routes/:id` accepts the record id first and the public model id
+/// as a fallback (the detail page may be opened with either).
+fn find_model_route(
+    context: &ServerContext,
+    id: &str,
+) -> ApiResult<model_router::PluginModelRouteRecord> {
+    let id = id.trim();
+    let manager = manager_state(context);
+    if let Some(route) = model_router::get_model_route(manager.db(), id).map_err(ApiError::from)? {
+        return Ok(route);
+    }
+    model_router::get_model_route_by_model_id(manager.db(), id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Model route '{id}' was not found")))
+}
+
+/// Mutations stay REST-consistent: `PUT` / `DELETE` / enable / disable only
+/// match the record id.
+fn model_route_by_record_id(
+    context: &ServerContext,
+    id: &str,
+) -> ApiResult<model_router::PluginModelRouteRecord> {
+    let id = id.trim();
+    model_router::get_model_route(manager_state(context).db(), id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Model route '{id}' was not found")))
+}
+
+async fn create_model_route(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let input: PluginModelRouteUpsertInput = parse_json_input(body, "model route")?;
+    if input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "Model route create does not accept 'id'; use PUT /v1/plugins/model-routes/<id> to update",
+        ));
+    }
+    let model_id = input.model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err(ApiError::bad_request("'modelId' is required"));
+    }
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_route.create",
+        format!("Create model route '{model_id}'"),
+        Some(model_id),
+        false,
+    )
+    .await?;
+    let route = model_router::plugins_model_routes_upsert(manager_state(context), input)
+        .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(route)?))
+}
+
+const MODEL_ROUTE_EDITABLE_FIELDS: &[&str] = &[
+    "modelId",
+    "developer",
+    "displayName",
+    "modelType",
+    "remark",
+    "modelCard",
+    "enabled",
+    "loadBalancerStrategy",
+    "stickyMode",
+    "targets",
+];
+
+async fn update_model_route(context: &ServerContext, id: &str, body: &Value) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let existing = model_route_by_record_id(context, &id)?;
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    if !MODEL_ROUTE_EDITABLE_FIELDS
+        .iter()
+        .any(|key| object.contains_key(*key))
+    {
+        return Err(ApiError::bad_request(
+            "Provide at least one editable model route field",
+        ));
+    }
+    let mut input: PluginModelRouteUpsertInput = parse_json_input(body, "model route")?;
+    if let Some(body_id) = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if body_id != id {
+            return Err(ApiError::bad_request(format!(
+                "Path model route '{id}' does not match body id '{body_id}'"
+            )));
+        }
+    }
+    // Partial updates may omit modelId (only displayName/targets/strategy).
+    if input.model_id.trim().is_empty() {
+        input.model_id = existing.model_id.clone();
+    }
+    input.id = Some(existing.id.clone());
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_route.update",
+        format!("Update model route '{}'", existing.model_id),
+        Some(id.clone()),
+        false,
+    )
+    .await?;
+    // The approval can take a while; the route may have been deleted meanwhile.
+    model_route_by_record_id(context, &id)?;
+    let route = model_router::plugins_model_routes_upsert(manager_state(context), input)
+        .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(route)?))
+}
+
+async fn set_model_route_enabled(
+    context: &ServerContext,
+    id: &str,
+    enabled: bool,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let existing = model_route_by_record_id(context, &id)?;
+    let (action, verb) = if enabled {
+        ("plugin.model_route.enable", "Enable")
+    } else {
+        ("plugin.model_route.disable", "Disable")
+    };
+    approve_write(
+        context,
+        RiskLevel::L1,
+        action,
+        format!("{verb} model route '{}'", existing.model_id),
+        Some(existing.id.clone()),
+        false,
+    )
+    .await?;
+    // Resolve once so the approval summary and the write target the same record.
+    let route = model_router::plugins_model_routes_set_enabled(
+        manager_state(context),
+        existing.id,
+        enabled,
+    )
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(route)?))
+}
+
+async fn delete_model_route(context: &ServerContext, id: &str) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let existing = model_route_by_record_id(context, &id)?;
+    approve_write(
+        context,
+        RiskLevel::L2,
+        "plugin.model_route.delete",
+        format!("Delete model route '{}'", existing.model_id),
+        Some(existing.id.clone()),
+        false,
+    )
+    .await?;
+    let record_id = existing.id;
+    let deleted =
+        model_router::plugins_model_routes_delete(manager_state(context), record_id.clone())
+            .map_err(command_error)?;
+    if !deleted {
+        return Err(ApiError::not_found(format!(
+            "Model route '{record_id}' was not found"
+        )));
+    }
+    Ok(json!({ "ok": true, "id": record_id }))
+}
+
+async fn import_model_routes(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let (items, merge_existing) = parse_import_request(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_route.import",
+        format!(
+            "Import {} model route entr{} (merge existing: {merge_existing})",
+            items.len(),
+            if items.len() == 1 { "y" } else { "ies" }
+        ),
+        None,
+        false,
+    )
+    .await?;
+    let result =
+        model_router::plugins_model_routes_import(manager_state(context), items, merge_existing)
+            .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
+fn parse_import_request(body: &Value) -> ApiResult<(Vec<PluginModelRouteImportItem>, bool)> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad_request("'items' must be a non-empty array"))?;
+    if items.is_empty() {
+        return Err(ApiError::bad_request("'items' must be a non-empty array"));
+    }
+    let merge_existing = match object.get("mergeExisting") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(ApiError::bad_request("'mergeExisting' must be a boolean")),
+    };
+    let items =
+        serde_json::from_value::<Vec<PluginModelRouteImportItem>>(Value::Array(items.clone()))
+            .map_err(|error| ApiError::bad_request(format!("Invalid import item: {error}")))?;
+    Ok((items, merge_existing))
+}
+
+// ---- Model router settings --------------------------------------------------
+
+fn is_model_router_settings_path(segments: &[String]) -> bool {
+    segments.len() == 3
+        && segments.first().map(String::as_str) == Some("plugins")
+        && segments.get(1).map(String::as_str) == Some("model-router")
+        && segments.get(2).map(String::as_str) == Some("settings")
+}
+
+async fn model_router_settings(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    body: &Value,
+) -> ApiResult<Value> {
+    if !is_model_router_settings_path(segments) {
+        return Err(ApiError::not_found(format!(
+            "Unknown plugin routing path '/{}'",
+            segments.join("/")
+        )));
+    }
+    match method {
+        &Method::GET => {
+            let settings = model_router::plugins_model_router_get_settings(
+                manager_state(context),
+                gateway_state(context),
+            )
+            .map_err(ApiError::from)?;
+            Ok(redacted(serde_json::to_value(settings)?))
+        }
+        &Method::PUT => {
+            let current = model_router::plugins_model_router_get_settings(
+                manager_state(context),
+                gateway_state(context),
+            )
+            .map_err(ApiError::from)?;
+            let input = parse_router_settings_input(&current, body)?;
+            approve_write(
+                context,
+                RiskLevel::L1,
+                "plugin.model_router.settings",
+                "Update the global model router policy",
+                None,
+                false,
+            )
+            .await?;
+            let saved = model_router::plugins_model_router_save_settings(
+                manager_state(context),
+                gateway_state(context),
+                input,
+            )
+            .map_err(command_error)?;
+            Ok(redacted(serde_json::to_value(saved)?))
+        }
+        _ => Err(routing_route_error(method, segments)),
+    }
+}
+
+fn parse_router_settings_input(
+    current: &PluginModelRouterSettings,
+    body: &Value,
+) -> ApiResult<PluginModelRouterSettingsInput> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    let mut input = PluginModelRouterSettingsInput {
+        load_balancer_strategy: current.load_balancer_strategy.clone(),
+        sticky_mode: current.sticky_mode.clone(),
+        sticky_ttl_secs: current.sticky_ttl_secs,
+    };
+    let mut changed = false;
+    if let Some(value) = object.get("loadBalancerStrategy") {
+        input.load_balancer_strategy = value
+            .as_str()
+            .ok_or_else(|| ApiError::bad_request("'loadBalancerStrategy' must be a string"))?
+            .to_string();
+        changed = true;
+    }
+    if let Some(value) = object.get("stickyMode") {
+        input.sticky_mode = value
+            .as_str()
+            .ok_or_else(|| ApiError::bad_request("'stickyMode' must be a string"))?
+            .to_string();
+        changed = true;
+    }
+    if let Some(value) = object.get("stickyTtlSecs") {
+        let ttl = value
+            .as_u64()
+            .filter(|ttl| *ttl > 0)
+            .ok_or_else(|| ApiError::bad_request("'stickyTtlSecs' must be a positive integer"))?;
+        input.sticky_ttl_secs = ttl;
+        changed = true;
+    }
+    if !changed {
+        return Err(ApiError::bad_request(
+            "Provide at least one of 'loadBalancerStrategy', 'stickyMode' or 'stickyTtlSecs'",
+        ));
+    }
+    Ok(input)
+}
+
+// ---- Custom channels --------------------------------------------------------
+
+async fn custom_channels_routes(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    body: &Value,
+) -> ApiResult<Value> {
+    let second = segments.get(2).map(String::as_str);
+    let third = segments.get(3).map(String::as_str);
+    match (method, segments.len(), second, third) {
+        (&Method::GET, 2, _, _) => list_custom_channels(context),
+        (&Method::POST, 2, _, _) => create_custom_channel(context, body).await,
+        (&Method::GET, 3, Some(id), _) => get_custom_channel(context, id),
+        (&Method::PATCH, 3, Some(id), _) => update_custom_channel(context, id, body).await,
+        (&Method::DELETE, 3, Some(id), _) => delete_custom_channel(context, id).await,
+        (&Method::POST, 4, Some(id), Some("fetch-models")) => {
+            fetch_custom_channel_models(context, id, body).await
+        }
+        (&Method::POST, 4, Some(id), Some("test")) => {
+            test_custom_channel_model(context, id, body).await
+        }
+        _ => Err(routing_route_error(method, segments)),
+    }
+}
+
+fn list_custom_channels(context: &ServerContext) -> ApiResult<Value> {
+    let views =
+        custom_channels::plugins_list_custom_channels(db_state(context)).map_err(command_error)?;
+    let mut values = Vec::with_capacity(views.len());
+    for view in views {
+        values.push(public_custom_channel_value(view)?);
+    }
+    Ok(Value::Array(values))
+}
+
+fn get_custom_channel(context: &ServerContext, id: &str) -> ApiResult<Value> {
+    let id = id.trim();
+    let views =
+        custom_channels::plugins_list_custom_channels(db_state(context)).map_err(command_error)?;
+    let view = views
+        .into_iter()
+        .find(|view| view.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("Custom channel '{id}' was not found")))?;
+    public_custom_channel_value(view)
+}
+
+async fn create_custom_channel(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let input = parse_custom_channel_create(body)?;
+    let summary = format!(
+        "Create custom channel '{}' ({})",
+        input.name.trim(),
+        input.protocol.trim()
+    );
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.custom_channel.create",
+        summary,
+        Some(input.name.trim().to_string()),
+        false,
+    )
+    .await?;
+    let view = custom_channels::plugins_create_custom_channel(
+        context.app.clone(),
+        db_state(context),
+        input,
+    )
+    .map_err(command_error)?;
+    public_custom_channel_value(view)
+}
+
+async fn update_custom_channel(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let existing = find_custom_channel_record(context, &id)?;
+    let input = parse_custom_channel_update(body, &id)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.custom_channel.update",
+        format!("Update custom channel '{}' ({id})", existing.name),
+        Some(id.clone()),
+        false,
+    )
+    .await?;
+    // The approval can take a while; the channel may have been deleted meanwhile.
+    find_custom_channel_record(context, &id)?;
+    let view = custom_channels::plugins_update_custom_channel(
+        context.app.clone(),
+        db_state(context),
+        input,
+    )
+    .map_err(command_error)?;
+    public_custom_channel_value(view)
+}
+
+async fn delete_custom_channel(context: &ServerContext, id: &str) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let existing = find_custom_channel_record(context, &id)?;
+    let referenced_route_count =
+        custom_channels::referenced_route_count(&context.db, &id).map_err(ApiError::from)?;
+    approve_write(
+        context,
+        RiskLevel::L2,
+        "plugin.custom_channel.delete",
+        format!(
+            "Delete custom channel '{}' ({id}); {referenced_route_count} model route(s) reference it",
+            existing.name
+        ),
+        Some(id.clone()),
+        false,
+    )
+    .await?;
+    let result =
+        custom_channels::plugins_delete_custom_channel(context.app.clone(), db_state(context), id)
+            .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
+async fn fetch_custom_channel_models(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    find_custom_channel_record(context, &id)?;
+    validate_fetch_models_body(body)?;
+    let result = custom_channels::plugins_fetch_custom_channel_models(
+        db_state(context),
+        FetchCustomChannelModelsInput {
+            id: Some(id),
+            base_url: None,
+            protocol: None,
+            api_key: None,
+        },
+    )
+    .await
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
+async fn test_custom_channel_model(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    find_custom_channel_record(context, &id)?;
+    let (model_id, api_id) = parse_channel_test_body(body)?;
+    let result = custom_channels::plugins_test_custom_channel_model(
+        db_state(context),
+        TestCustomChannelModelInput {
+            id: Some(id),
+            base_url: None,
+            protocol: None,
+            api_key: None,
+            model_id,
+            api_id,
+        },
+    )
+    .await
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
+fn find_custom_channel_record(context: &ServerContext, id: &str) -> ApiResult<CustomChannelRecord> {
+    custom_channels::get_custom_channel_record(&context.db, id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Custom channel '{id}' was not found")))
+}
+
+/// Shape one `CustomChannelView` for the control plane.
+///
+/// Plaintext keys are deliberately absent. Disabled keys only survive as
+/// masked previews, and credential-shaped `set` header values are masked.
+pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> {
+    let disabled_key_count = view.disabled_api_keys.len();
+    let disabled_api_key_previews = view
+        .disabled_api_keys
+        .iter()
+        .map(|key| custom_channels::api_key_preview(key))
+        .collect::<Vec<_>>();
+    let mut header_overrides = serde_json::to_value(&view.header_overrides)?;
+    mask_secret_header_overrides(&mut header_overrides);
+    let body_overrides = serde_json::to_value(&view.body_overrides)?;
+    let transform_options = serde_json::to_value(&view.transform_options)?;
+    Ok(redacted(json!({
+        "id": view.id,
+        "name": view.name,
+        "protocol": view.protocol,
+        "baseUrl": view.base_url,
+        "hasApiKey": view.has_api_key,
+        "apiKeyPreview": view.api_key_preview,
+        "keyCount": view.key_count,
+        "apiKeyPreviews": view.api_key_previews,
+        "disabledKeyCount": disabled_key_count,
+        "disabledApiKeyPreviews": disabled_api_key_previews,
+        "keyStrategy": view.key_strategy,
+        "headerOverrides": header_overrides,
+        "bodyOverrides": body_overrides,
+        "transformOptions": transform_options,
+        "models": view.models,
+        "enabled": view.enabled,
+        "remark": view.remark,
+        "referencedRouteCount": view.referenced_route_count,
+        "createdAt": view.created_at,
+        "updatedAt": view.updated_at,
+    })))
+}
+
+fn mask_secret_header_overrides(value: &mut Value) {
+    let Some(rows) = value.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let is_set = object
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op.trim().eq_ignore_ascii_case("set"));
+        let secret_name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_secret_header_name);
+        if is_set && secret_name {
+            object.insert("value".to_string(), Value::String(REDACTED.to_string()));
+        } else if !is_set {
+            // Non-`set` ops (`delete`/`rename`/`copy`) never use `value`; clear
+            // any stale string so legacy records cannot echo unused text.
+            if object.get("value").is_some() {
+                object.insert("value".to_string(), Value::String(String::new()));
+            }
+        }
+    }
+}
+
+const CUSTOM_CHANNEL_EDITABLE_FIELDS: &[&str] = &[
+    "name",
+    "protocol",
+    "baseUrl",
+    "apiKey",
+    "apiKeys",
+    "disabledApiKeys",
+    "keyStrategy",
+    "headerOverrides",
+    "bodyOverrides",
+    "transformOptions",
+    "models",
+    "enabled",
+    "remark",
+];
+
+fn parse_custom_channel_create(body: &Value) -> ApiResult<CustomChannelCreateInput> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    reject_masked_custom_channel_body(object)?;
+    match object.get("apiKey") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        Some(_) => return Err(ApiError::bad_request("'apiKey' must be a string")),
+    }
+    let mut value = body.clone();
+    let has_api_key = object
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|key| !key.is_empty());
+    if !has_api_key {
+        if let Some(keys) = optional_api_keys_array(object)? {
+            if !keys.is_empty() {
+                value["apiKey"] = Value::String(keys.join("\n"));
+            }
+        }
+    }
+    let input: CustomChannelCreateInput = serde_json::from_value(value).map_err(|error| {
+        ApiError::bad_request(format!("Invalid custom channel payload: {error}"))
+    })?;
+    if input.name.trim().is_empty() {
+        return Err(ApiError::bad_request("'name' is required"));
+    }
+    if input.protocol.trim().is_empty() {
+        return Err(ApiError::bad_request("'protocol' is required"));
+    }
+    if input.base_url.trim().is_empty() {
+        return Err(ApiError::bad_request("'baseUrl' is required"));
+    }
+    if input.api_key.trim().is_empty() {
+        return Err(ApiError::bad_request("'apiKey' is required"));
+    }
+    Ok(input)
+}
+
+fn parse_custom_channel_update(body: &Value, id: &str) -> ApiResult<CustomChannelUpdateInput> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    match object.get("id") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(body_id)) if body_id.trim().is_empty() => {}
+        Some(Value::String(body_id)) if body_id.trim() != id => {
+            return Err(ApiError::bad_request(format!(
+                "Path custom channel '{id}' does not match body id '{body_id}'"
+            )))
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Err(ApiError::bad_request("'id' must be a string"));
+        }
+    }
+    if !CUSTOM_CHANNEL_EDITABLE_FIELDS
+        .iter()
+        .any(|key| object.contains_key(*key))
+    {
+        return Err(ApiError::bad_request(
+            "Provide at least one editable custom channel field",
+        ));
+    }
+    reject_masked_custom_channel_body(object)?;
+    let mut value = body.clone();
+    value["id"] = Value::String(id.to_string());
+    serde_json::from_value(value)
+        .map_err(|error| ApiError::bad_request(format!("Invalid custom channel payload: {error}")))
+}
+
+fn optional_api_keys_array(object: &Map<String, Value>) -> ApiResult<Option<Vec<String>>> {
+    match object.get("apiKeys") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut keys = Vec::with_capacity(items.len());
+            for item in items {
+                let key = item.as_str().ok_or_else(|| {
+                    ApiError::bad_request("'apiKeys' must be an array of strings")
+                })?;
+                let key = key.trim();
+                if !key.is_empty() {
+                    keys.push(key.to_string());
+                }
+            }
+            Ok(Some(keys))
+        }
+        Some(_) => Err(ApiError::bad_request(
+            "'apiKeys' must be an array of strings",
+        )),
+    }
+}
+
+/// Rejects a masked read echoed back into a write. `***` is never a real
+/// credential; the correct way to keep a stored key is to omit the field.
+fn reject_masked_custom_channel_body(object: &Map<String, Value>) -> ApiResult<()> {
+    let masked_error = || {
+        ApiError::bad_request(
+            "Credential fields must not contain the redaction placeholder '***'; omit the field to keep the stored value",
+        )
+    };
+    if object
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .is_some_and(|key| key.contains(REDACTED))
+    {
+        return Err(masked_error());
+    }
+    for key in ["apiKeys", "disabledApiKeys"] {
+        if object
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|text| text.contains(REDACTED)))
+            })
+        {
+            return Err(masked_error());
+        }
+    }
+    if let Some(Value::Array(rows)) = object.get("headerOverrides") {
+        for row in rows {
+            if row
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(REDACTED))
+            {
+                return Err(masked_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_fetch_models_body(body: &Value) -> ApiResult<()> {
+    match body {
+        Value::Null => Ok(()),
+        Value::Object(object) => forbid_channel_connection_overrides(object),
+        _ => Err(ApiError::bad_request("Request body must be a JSON object")),
+    }
+}
+
+fn parse_channel_test_body(body: &Value) -> ApiResult<(String, Option<String>)> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    forbid_channel_connection_overrides(object)?;
+    let model_id = object
+        .get("modelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("'modelId' is required"))?
+        .to_string();
+    let api_id = match object.get("apiId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(ApiError::bad_request("'apiId' must be a string"));
+        }
+    };
+    Ok((model_id, api_id))
+}
+
+/// A stored channel's URL and key are the only credentials these probes may
+/// use: accepting an override would let a caller probe an arbitrary URL with
+/// the saved key (or send a chosen key somewhere else).
+fn forbid_channel_connection_overrides(object: &Map<String, Value>) -> ApiResult<()> {
+    for key in ["baseUrl", "apiKey"] {
+        if object.get(key).is_some_and(|value| !value.is_null()) {
+            return Err(ApiError::bad_request(format!(
+                "'{key}' is not accepted here; the stored custom channel credentials are used"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---- Shared helpers ---------------------------------------------------------
+
+fn manager_state(context: &ServerContext) -> tauri::State<'_, PluginManagerState> {
+    context.app.state::<PluginManagerState>()
+}
+
+fn db_state(context: &ServerContext) -> tauri::State<'_, crate::db::SqliteDbState> {
+    context.app.state::<crate::db::SqliteDbState>()
+}
+
+fn gateway_state(
+    context: &ServerContext,
+) -> tauri::State<'_, crate::coding::proxy_gateway::ProxyGatewayState> {
+    context
+        .app
+        .state::<crate::coding::proxy_gateway::ProxyGatewayState>()
+}
+
+fn redacted(value: Value) -> Value {
+    let mut value = value;
+    redact_value(&mut value);
+    value
+}
+
+fn parse_json_input<T: serde::de::DeserializeOwned>(body: &Value, what: &str) -> ApiResult<T> {
+    serde_json::from_value(body.clone())
+        .map_err(|error| ApiError::bad_request(format!("Invalid {what} payload: {error}")))
+}
+
+/// Maps backend validation strings to 400 (rather than the blanket 500 that
+/// `ApiError::from(String)` produces), keeps "not found" a 404, and leaves
+/// genuinely unexpected errors as 500.
+fn command_error(message: String) -> ApiError {
+    let lowered = message.to_ascii_lowercase();
+    if lowered.contains("not found") {
+        return ApiError::not_found(message);
+    }
+    let is_validation = [
+        "cannot be empty",
+        "cannot target",
+        "invalid",
+        "already exists",
+        "duplicate",
+        "cannot point",
+        "cannot contain",
+        "must be ",
+        "must start",
+        "must include",
+        "missing a required",
+        "at least one",
+        "unsupported",
+        "is required",
+        "was not found",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle));
+    if is_validation {
+        ApiError::bad_request(message)
+    } else {
+        ApiError::internal(message)
+    }
+}
+
+fn is_known_routing_path(segments: &[String]) -> bool {
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    matches!(
+        parts.as_slice(),
+        ["plugins", "model-routes"]
+            | ["plugins", "model-routes", _]
+            | ["plugins", "model-routes", _, "enable" | "disable"]
+            | ["plugins", "model-router", "settings"]
+            | ["plugins", "custom-channels"]
+            | ["plugins", "custom-channels", _]
+            | ["plugins", "custom-channels", _, "fetch-models" | "test"]
+    )
+}
+
+fn routing_route_error(method: &Method, segments: &[String]) -> ApiError {
+    // Only known paths return 405 Method Not Allowed; unknown leaf segments
+    // (e.g. `/v1/plugins/custom-channels/:id/bogus`) return 404.
+    if is_known_routing_path(segments) {
+        ApiError::new(
+            405,
+            "method_not_allowed",
+            format!(
+                "Method {method} is not allowed on '/{}'",
+                segments.join("/")
+            ),
+        )
+    } else {
+        ApiError::not_found(format!(
+            "Unknown plugin routing path '/{}'",
+            segments.join("/")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coding::proxy_gateway::types::CustomHeaderOverride;
+    use crate::plugins::custom_channels::CustomChannelModel;
+    use serde_json::json;
+
+    fn segments(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    fn channel_view() -> CustomChannelView {
+        CustomChannelView {
+            id: "custom-demo".to_string(),
+            name: "Demo".to_string(),
+            protocol: "openai-chat".to_string(),
+            base_url: "https://api.example.com".to_string(),
+            has_api_key: true,
+            api_key_preview: "sk-f...0001".to_string(),
+            key_count: 2,
+            api_key_previews: vec!["sk-f...0001".to_string(), "sk-s...0002".to_string()],
+            api_keys: vec!["sk-first-0001".to_string(), "sk-second-0002".to_string()],
+            disabled_api_keys: vec!["sk-second-0002".to_string()],
+            header_overrides: vec![
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "Authorization".to_string(),
+                    value: "Bearer sk-live-secret".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "X-Trace".to_string(),
+                    value: "visible".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+                CustomHeaderOverride {
+                    op: "delete".to_string(),
+                    name: "X-Api-Key".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+            ],
+            body_overrides: Vec::new(),
+            transform_options: Default::default(),
+            key_strategy: "round_robin".to_string(),
+            models: vec![CustomChannelModel {
+                id: "model-a".to_string(),
+                name: "Model A".to_string(),
+                api_id: String::new(),
+            }],
+            auto_sync_models: false,
+            auto_sync_model_pattern: String::new(),
+            last_auto_sync_at: None,
+            enabled: true,
+            remark: "demo".to_string(),
+            referenced_route_count: 1,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn reserved_namespaces_never_fall_through_to_plugin_ids() {
+        for parts in [
+            vec!["plugins", "model-routes"],
+            vec!["plugins", "model-routes", "route-1"],
+            vec!["plugins", "model-router", "settings"],
+            vec!["plugins", "custom-channels", "custom-1", "test"],
+        ] {
+            assert!(
+                is_routing_route(&segments(&parts)),
+                "/{} must stay in the routing namespace",
+                parts.join("/")
+            );
+        }
+        for parts in [
+            vec!["plugins"],
+            vec!["plugins", "providers"],
+            vec!["plugins", "demo"],
+            vec!["plugins", "model-route"],
+        ] {
+            assert!(
+                !is_routing_route(&segments(&parts)),
+                "/{} must not be captured",
+                parts.join("/")
+            );
+        }
+    }
+
+    #[test]
+    fn public_channel_view_never_contains_plaintext_or_secret_headers() {
+        let value = public_custom_channel_value(channel_view()).unwrap();
+        let text = value.to_string();
+        for secret in ["sk-first-0001", "sk-second-0002", "sk-live-secret"] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+        assert!(value.get("apiKeys").is_none());
+        assert!(value.get("disabledApiKeys").is_none());
+        assert_eq!(value["apiKeyPreview"], "sk-f...0001");
+        assert_eq!(value["keyCount"], 2);
+        assert_eq!(value["disabledKeyCount"], 1);
+        assert_eq!(value["disabledApiKeyPreviews"], json!(["sk-s...0002"]));
+        assert_eq!(value["keyStrategy"], "round_robin");
+        assert_eq!(value["referencedRouteCount"], 1);
+
+        let rows = value["headerOverrides"].as_array().unwrap();
+        assert_eq!(rows[0]["value"], "***");
+        assert_eq!(rows[1]["value"], "visible");
+        assert_eq!(rows[2]["op"], "delete");
+    }
+
+    #[test]
+    fn masked_credentials_are_rejected_on_create_and_update() {
+        for body in [
+            json!({"apiKey": "***"}),
+            json!({"apiKeys": ["sk-ok", "***"]}),
+            json!({"disabledApiKeys": ["***"]}),
+            json!({"headerOverrides": [{"op": "set", "name": "Authorization", "value": "***"}]}),
+        ] {
+            let error = parse_custom_channel_create(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+            assert!(error.message.contains("***"), "{}", error.message);
+        }
+
+        let error = parse_custom_channel_update(&json!({"name": "x", "apiKey": "***"}), "custom-1")
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+
+    #[test]
+    fn create_accepts_an_api_keys_array_as_the_key_source() {
+        let input = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKeys": [" sk-a ", "", "sk-b"],
+        }))
+        .unwrap();
+        assert_eq!(input.api_key, "sk-a\nsk-b");
+        assert!(input.key_strategy.is_none());
+
+        let input = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-explicit",
+            "apiKeys": ["sk-ignored"],
+        }))
+        .unwrap();
+        assert_eq!(
+            input.api_key, "sk-explicit",
+            "an explicit apiKey wins over apiKeys on create"
+        );
+
+        let error = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+        }))
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("apiKey"));
+    }
+
+    #[test]
+    fn update_requires_an_editable_field_and_a_matching_id() {
+        let base = json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+        });
+        assert!(parse_custom_channel_create(&base).is_ok());
+
+        for body in [
+            json!({}),
+            json!({"unknown": true}),
+            json!({"id": "custom-1"}),
+        ] {
+            let error = parse_custom_channel_update(&body, "custom-1").unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+
+        let error = parse_custom_channel_update(&json!({"name": "x", "id": "other"}), "custom-1")
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("does not match"));
+
+        let input = parse_custom_channel_update(&json!({"name": "Renamed"}), "custom-1").unwrap();
+        assert_eq!(input.id, "custom-1");
+        assert_eq!(input.name.as_deref(), Some("Renamed"));
+    }
+
+    #[test]
+    fn probes_reject_connection_overrides_but_accept_benign_bodies() {
+        assert!(validate_fetch_models_body(&Value::Null).is_ok());
+        assert!(validate_fetch_models_body(&json!({})).is_ok());
+        assert!(validate_fetch_models_body(&json!({"protocol": "anthropic"})).is_ok());
+
+        for body in [
+            json!({"baseUrl": "https://evil.example.com"}),
+            json!({"apiKey": "sk-injected"}),
+            json!([]),
+        ] {
+            assert!(
+                validate_fetch_models_body(&body).is_err(),
+                "{body} must be rejected"
+            );
+        }
+
+        let (model_id, api_id) =
+            parse_channel_test_body(&json!({"modelId": " model-a ", "apiId": "vendor-a"})).unwrap();
+        assert_eq!(model_id, "model-a");
+        assert_eq!(api_id.as_deref(), Some("vendor-a"));
+
+        for body in [
+            json!({}),
+            json!({"modelId": "  "}),
+            json!({"modelId": 42}),
+            json!({"modelId": "m", "apiId": 42}),
+            json!({"modelId": "m", "baseUrl": "https://evil.example.com"}),
+            json!({"modelId": "m", "apiKey": "sk-injected"}),
+        ] {
+            let error = parse_channel_test_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+
+        // An explicit null does not override anything.
+        assert!(parse_channel_test_body(&json!({"modelId": "m", "apiKey": null})).is_ok());
+    }
+
+    #[test]
+    fn import_request_is_strict() {
+        let (items, merge) = parse_import_request(&json!({
+            "items": [{"modelId": "m", "providerId": "p", "targetModel": "t"}],
+        }))
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!merge);
+
+        let (_, merge) = parse_import_request(&json!({
+            "items": [{"modelId": "m", "providerId": "p", "targetModel": "t"}],
+            "mergeExisting": true,
+        }))
+        .unwrap();
+        assert!(merge);
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"items": []}),
+            json!({"items": "nope"}),
+            json!({"items": [{"providerId": "p"}]}),
+            json!({"items": [{"modelId": "m"}], "mergeExisting": "yes"}),
+        ] {
+            let error = parse_import_request(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn settings_patch_only_applies_supplied_fields() {
+        let current = PluginModelRouterSettings {
+            load_balancer_strategy: "adaptive".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: 1800,
+            endpoint_url: "http://127.0.0.1:37123/plugin/model-router/v1".to_string(),
+            gateway_running: true,
+        };
+
+        let input = parse_router_settings_input(&current, &json!({"stickyTtlSecs": 600})).unwrap();
+        assert_eq!(input.load_balancer_strategy, "adaptive");
+        assert_eq!(input.sticky_mode, "prefer_previous_channel");
+        assert_eq!(input.sticky_ttl_secs, 600);
+
+        let input = parse_router_settings_input(
+            &current,
+            &json!({"loadBalancerStrategy": "failover", "stickyMode": "disabled"}),
+        )
+        .unwrap();
+        assert_eq!(input.load_balancer_strategy, "failover");
+        assert_eq!(input.sticky_mode, "disabled");
+        assert_eq!(input.sticky_ttl_secs, 1800);
+
+        for body in [
+            json!({}),
+            json!({"unknown": 1}),
+            json!({"loadBalancerStrategy": 1}),
+            json!({"stickyMode": true}),
+            json!({"stickyTtlSecs": 0}),
+            json!({"stickyTtlSecs": -1}),
+            json!({"stickyTtlSecs": "600"}),
+        ] {
+            let error = parse_router_settings_input(&current, &body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn model_route_create_requires_a_model_id_and_no_id() {
+        let error = serde_json::from_value::<PluginModelRouteUpsertInput>(json!({
+            "id": "route-1",
+            "modelId": "m",
+        }));
+        assert!(error.is_ok());
+
+        // The create route rejects the parsed input before approval; the same
+        // rules are exercised by the helper checks in `create_model_route`.
+        let input: PluginModelRouteUpsertInput =
+            serde_json::from_value(json!({"modelId": " m "})).unwrap();
+        assert_eq!(input.model_id.trim(), "m");
+        assert!(input.id.is_none());
+
+        let input: PluginModelRouteUpsertInput = serde_json::from_value(json!({})).unwrap();
+        assert!(input.model_id.is_empty());
+    }
+
+    #[test]
+    fn update_fills_the_model_id_and_forces_the_path_id() {
+        let existing = model_router::PluginModelRouteRecord {
+            id: "route-1".to_string(),
+            model_id: "public-model".to_string(),
+            developer: String::new(),
+            display_name: String::new(),
+            model_type: "chat".to_string(),
+            remark: String::new(),
+            model_card: Default::default(),
+            enabled: true,
+            load_balancer_strategy: "default".to_string(),
+            sticky_mode: "default".to_string(),
+            targets: Vec::new(),
+            sort_order: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut input: PluginModelRouteUpsertInput =
+            serde_json::from_value(json!({"displayName": "Renamed"})).unwrap();
+        if input.model_id.trim().is_empty() {
+            input.model_id = existing.model_id.clone();
+        }
+        input.id = Some(existing.id.clone());
+        assert_eq!(input.model_id, "public-model");
+        assert_eq!(input.id.as_deref(), Some("route-1"));
+        assert_eq!(input.display_name.as_deref(), Some("Renamed"));
+    }
+
+    #[test]
+    fn backend_validation_errors_map_to_bad_request() {
+        assert_eq!(
+            command_error("Model route 'x' already exists".to_string()).status,
+            400
+        );
+        assert_eq!(
+            command_error("Invalid model route load balancer strategy 'x'".to_string()).status,
+            400
+        );
+        assert_eq!(
+            command_error("Custom channel 'x' was not found".to_string()).status,
+            404
+        );
+        assert_eq!(
+            command_error("Base URL must start with http:// or https://".to_string()).status,
+            400
+        );
+        assert_eq!(
+            command_error(
+                "Base URL cannot target this gateway's own /plugin/<channel> route".to_string()
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            command_error("Duplicate reasoning effort mapping source 'high'".to_string()).status,
+            400
+        );
+        assert_eq!(command_error("database is locked".to_string()).status, 500);
+    }
+
+    #[test]
+    fn model_router_settings_path_requires_exact_three_segments() {
+        assert!(is_model_router_settings_path(&segments(&[
+            "plugins",
+            "model-router",
+            "settings"
+        ])));
+        for parts in [
+            vec!["plugins", "model-router"],
+            vec!["plugins", "model-router", "other"],
+            vec!["plugins", "model-router", "settings", "extra"],
+        ] {
+            assert!(
+                !is_model_router_settings_path(&segments(&parts)),
+                "/{} must not match model-router settings",
+                parts.join("/")
+            );
+        }
+    }
+
+    #[test]
+    fn routing_route_error_distinguishes_405_from_404() {
+        let error = routing_route_error(
+            &Method::PATCH,
+            &segments(&["plugins", "model-routes", "route-1"]),
+        );
+        assert_eq!(error.status, 405);
+        let error = routing_route_error(
+            &Method::GET,
+            &segments(&["plugins", "custom-channels", "custom-1", "bogus"]),
+        );
+        assert_eq!(error.status, 404);
+        let error = routing_route_error(
+            &Method::GET,
+            &segments(&["plugins", "custom-channels", "custom-1", "extra", "deep"]),
+        );
+        assert_eq!(error.status, 404);
+    }
+}

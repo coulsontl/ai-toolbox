@@ -24,7 +24,138 @@ pub fn check_lossy_conversion(route: ConversionRoute, value: &Value) -> Vec<Loss
     if route.source == AiProtocol::GeminiNative {
         check_gemini_lossy_items(route.target, value, &mut issues);
     }
+    check_target_specific_lossy_items(route.source, route.target, value, &mut issues);
     issues
+}
+
+/// Issues that depend on the source request fields being unsupported by the
+/// target protocol (rather than on a source-only item/part).
+fn check_target_specific_lossy_items(
+    source: AiProtocol,
+    target: AiProtocol,
+    value: &Value,
+    issues: &mut Vec<LossyConversionIssue>,
+) {
+    if target == AiProtocol::OpenAiResponses {
+        if let Some((path, count)) = source_stop_sequence_path(source, value) {
+            issues.push(LossyConversionIssue {
+                path: path.to_string(),
+                message: format!(
+                    "OpenAI Responses does not support stop sequences; {count} value(s) will be dropped"
+                ),
+            });
+        }
+    }
+    if target == AiProtocol::AnthropicMessages {
+        if let Some(path) = source_response_format_path(source, value) {
+            issues.push(LossyConversionIssue {
+                path: path.to_string(),
+                message:
+                    "Anthropic Messages has no JSON response_format equivalent; the constraint will be dropped"
+                        .to_string(),
+            });
+        }
+    }
+    if target == AiProtocol::GeminiNative {
+        if let Some((path, count)) = source_stop_sequence_path(source, value) {
+            if count > GEMINI_MAX_STOP_SEQUENCES {
+                issues.push(LossyConversionIssue {
+                    path: path.to_string(),
+                    message: format!(
+                        "Gemini Native supports at most {GEMINI_MAX_STOP_SEQUENCES} stop sequences; {} value(s) will be dropped",
+                        count - GEMINI_MAX_STOP_SEQUENCES
+                    ),
+                });
+            }
+        }
+    }
+}
+
+const GEMINI_MAX_STOP_SEQUENCES: usize = 5;
+
+/// Returns the source field path and the number of non-empty stop sequences
+/// the request carries. A string `stop` counts as one value.
+fn source_stop_sequence_path(source: AiProtocol, value: &Value) -> Option<(&'static str, usize)> {
+    let (path, count) = match source {
+        AiProtocol::OpenAiChat | AiProtocol::OpenAiResponses => {
+            ("/stop", non_empty_stop_count(value.get("stop")))
+        }
+        AiProtocol::AnthropicMessages => (
+            "/stop_sequences",
+            value
+                .get("stop_sequences")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item.as_str().is_some_and(|text| !text.trim().is_empty()))
+                        .count()
+                })
+                .unwrap_or(0),
+        ),
+        AiProtocol::GeminiNative => (
+            "/generationConfig/stopSequences",
+            value
+                .pointer("/generationConfig/stopSequences")
+                .map(|stop| non_empty_stop_count(Some(stop)))
+                .unwrap_or(0),
+        ),
+    };
+    (count > 0).then_some((path, count))
+}
+
+fn non_empty_stop_count(stop: Option<&Value>) -> usize {
+    match stop {
+        Some(Value::String(text)) => usize::from(!text.trim().is_empty()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| item.as_str().is_some_and(|text| !text.trim().is_empty()))
+            .count(),
+        _ => 0,
+    }
+}
+
+fn is_non_text_response_format(format: &Value) -> bool {
+    if format.is_null() {
+        return false;
+    }
+    !format
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text"))
+}
+
+/// Source request fields that express a structured output constraint. Only
+/// protocols that can carry one are considered; plain `"text"` formats are the
+/// default no-op and not lossy.
+fn source_response_format_path(source: AiProtocol, value: &Value) -> Option<&'static str> {
+    match source {
+        AiProtocol::OpenAiChat => value
+            .get("response_format")
+            .filter(|format| is_non_text_response_format(format))
+            .map(|_| "/response_format"),
+        AiProtocol::OpenAiResponses => value
+            .pointer("/text/format")
+            .filter(|format| is_non_text_response_format(format))
+            .map(|_| "/text/format"),
+        AiProtocol::GeminiNative => {
+            let config = value.get("generationConfig")?;
+            if config.get("responseJsonSchema").is_some_and(|v| !v.is_null()) {
+                Some("/generationConfig/responseJsonSchema")
+            } else if config.get("responseSchema").is_some_and(|v| !v.is_null()) {
+                Some("/generationConfig/responseSchema")
+            } else if config
+                .get("responseMimeType")
+                .and_then(Value::as_str)
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+            {
+                Some("/generationConfig/responseMimeType")
+            } else {
+                None
+            }
+        }
+        AiProtocol::AnthropicMessages => None,
+    }
 }
 
 fn check_openai_chat_lossy_items(
@@ -728,6 +859,152 @@ mod tests {
                 "/contents/0/parts/1/inlineData"
             ]
         );
+    }
+
+    #[test]
+    fn stop_sequences_are_reported_lossy_for_responses_target() {
+        let routes_and_values = [
+            (
+                ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+                json!({
+                    "model": "gpt-5",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stop": "END"
+                }),
+            ),
+            (
+                ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+                json!({
+                    "model": "claude",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stop_sequences": ["END"]
+                }),
+            ),
+            (
+                ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiResponses),
+                json!({
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                    "generationConfig": {"stopSequences": ["END"]}
+                }),
+            ),
+        ];
+
+        for (route, value) in routes_and_values {
+            let issues = check_lossy_conversion(route, &value);
+            assert_eq!(issues.len(), 1, "route={route:?}");
+            assert!(issues[0]
+                .message
+                .contains("does not support stop sequences"));
+        }
+    }
+
+    #[test]
+    fn missing_empty_or_short_stop_sequences_are_not_lossy_for_responses() {
+        for value in [
+            json!({"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}], "stop": ""}),
+            json!({"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}], "stop": []}),
+        ] {
+            let issues = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+                &value,
+            );
+            assert!(issues.is_empty(), "value={value}");
+        }
+    }
+
+    #[test]
+    fn response_format_is_reported_lossy_for_anthropic_target() {
+        let chat = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+            &json!({
+                "model": "gpt-5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"}
+            }),
+        );
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].path, "/response_format");
+
+        let responses = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+            &json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "text": {"format": {"type": "json_schema", "name": "x", "schema": {}}}
+            }),
+        );
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].path, "/text/format");
+
+        for (key, value) in [
+            (
+                "responseSchema",
+                json!({"type": "OBJECT", "properties": {"ok": {"type": "STRING"}}}),
+            ),
+            (
+                "responseJsonSchema",
+                json!({"type": "object", "properties": {"ok": {"type": "string"}}}),
+            ),
+            ("responseMimeType", json!("application/json")),
+        ] {
+            let gemini = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::AnthropicMessages),
+                &json!({
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                    "generationConfig": {key: value}
+                }),
+            );
+            assert_eq!(gemini.len(), 1, "{key}");
+            assert_eq!(gemini[0].path, format!("/generationConfig/{key}"));
+        }
+
+        // Plain `{"type": "text"}` is the default no-op and must not trigger
+        // strict lossy rejection.
+        let text_chat = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+            &json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "text"}
+            }),
+        );
+        assert!(text_chat.is_empty());
+        let text_responses = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+            &json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "text": {"format": {"type": "text"}}
+            }),
+        );
+        assert!(text_responses.is_empty());
+    }
+
+    #[test]
+    fn more_than_five_stop_sequences_are_reported_lossy_for_gemini() {
+        let issues = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+            &json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": ["a", "b", "c", "d", "e", "f"]
+            }),
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].path, "/stop");
+        assert!(issues[0].message.contains("at most 5"));
+
+        let exactly_five = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+            &json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": ["a", "b", "c", "d", "e"]
+            }),
+        );
+        assert!(exactly_five.is_empty());
     }
 
     #[test]

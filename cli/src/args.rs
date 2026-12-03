@@ -66,6 +66,16 @@ pub enum Command {
         #[command(subcommand)]
         command: GatewayCommand,
     },
+    /// Manage model routes (the built-in model router)
+    Route {
+        #[command(subcommand)]
+        command: RouteCommand,
+    },
+    /// Manage custom channels
+    Channel {
+        #[command(subcommand)]
+        command: ChannelCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -500,6 +510,160 @@ pub enum GatewayCommand {
     },
 }
 
+/// Partial model-route fields. Every flag is optional; `--json-body` is the
+/// base object and any explicit flag overrides the same field in it.
+#[derive(Debug, Args, Clone)]
+pub struct RouteFields {
+    /// Public model id routed by this entry
+    #[arg(long)]
+    pub model_id: Option<String>,
+    /// Display name shown in the model catalog
+    #[arg(long)]
+    pub display_name: Option<String>,
+    /// Developer / vendor label
+    #[arg(long)]
+    pub developer: Option<String>,
+    /// Model type: chat, embedding, rerank or image
+    #[arg(long)]
+    pub model_type: Option<String>,
+    #[arg(long)]
+    pub remark: Option<String>,
+    /// Load-balancer strategy: default, adaptive, weighted_round_robin or failover
+    #[arg(long)]
+    pub strategy: Option<String>,
+    /// Sticky mode: default, disabled or prefer_previous_channel
+    #[arg(long)]
+    pub sticky_mode: Option<String>,
+    /// Whether the route is enabled
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub enabled: Option<bool>,
+    /// Full route JSON (file path or - for stdin)
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RouteCommand {
+    /// List model routes
+    List,
+    /// Show one model route by id or public model id
+    Get {
+        id: String,
+    },
+    /// Create a model route
+    Create {
+        #[command(flatten)]
+        fields: RouteFields,
+    },
+    /// Update a model route (omitted fields keep their stored value)
+    Update {
+        id: String,
+        #[command(flatten)]
+        fields: RouteFields,
+    },
+    Enable {
+        id: String,
+    },
+    Disable {
+        id: String,
+    },
+    /// Delete a model route
+    Delete {
+        id: String,
+    },
+    /// Bulk-import model routes from a JSON array or { items, mergeExisting }
+    Import {
+        /// JSON array or object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: String,
+        #[arg(long)]
+        merge_existing: bool,
+    },
+    /// Read the model router policy, or update it with flags / --json-body
+    Settings {
+        /// Load-balancer strategy: adaptive, weighted_round_robin or failover
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Sticky mode: disabled or prefer_previous_channel
+        #[arg(long)]
+        sticky_mode: Option<String>,
+        /// Sticky binding TTL in seconds
+        #[arg(long, value_name = "SECS")]
+        sticky_ttl: Option<u64>,
+        /// Full settings patch JSON (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+}
+
+/// Partial custom-channel fields. API keys only enter through an environment
+/// variable or stdin, never argv.
+#[derive(Debug, Args, Clone)]
+pub struct ChannelFields {
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Protocol: openai-chat, openai-responses, anthropic or gemini
+    #[arg(long)]
+    pub protocol: Option<String>,
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// Key scheduling strategy (round_robin by default)
+    #[arg(long)]
+    pub key_strategy: Option<String>,
+    #[arg(long)]
+    pub remark: Option<String>,
+    /// Whether the channel is enabled
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub enabled: Option<bool>,
+    /// Read the API key from this environment variable (never from argv)
+    #[arg(long, value_name = "ENV", conflicts_with = "api_key_stdin")]
+    pub api_key_env: Option<String>,
+    /// Read the API key from stdin
+    #[arg(long, conflicts_with = "api_key_env")]
+    pub api_key_stdin: bool,
+    /// Full custom-channel JSON (file path or - for stdin)
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ChannelCommand {
+    /// List custom channels (keys are masked)
+    List,
+    /// Show one custom channel (keys are masked)
+    Get {
+        id: String,
+    },
+    /// Create a custom channel
+    Create {
+        #[command(flatten)]
+        fields: ChannelFields,
+    },
+    /// Update a custom channel (omitted fields keep their stored value)
+    Update {
+        id: String,
+        #[command(flatten)]
+        fields: ChannelFields,
+    },
+    /// Delete a custom channel
+    Delete {
+        id: String,
+    },
+    /// Fetch the channel's upstream model list
+    FetchModels {
+        id: String,
+    },
+    /// Test one channel model through the stored credentials
+    Test {
+        id: String,
+        #[arg(long)]
+        model: String,
+        /// Vendor model id when it differs from the public id
+        #[arg(long)]
+        api_id: Option<String>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +959,199 @@ mod tests {
             "--api-key-stdin",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_route_commands() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "create",
+            "--model-id",
+            "smart-model",
+            "--display-name",
+            "Smart",
+            "--developer",
+            "Acme",
+            "--model-type",
+            "chat",
+            "--remark",
+            "note",
+            "--strategy",
+            "failover",
+            "--sticky-mode",
+            "disabled",
+            "--enabled",
+            "false",
+        ])
+        .unwrap();
+        let Command::Route {
+            command:
+                RouteCommand::Create {
+                    fields:
+                        RouteFields {
+                            model_id,
+                            display_name,
+                            developer,
+                            model_type,
+                            remark,
+                            strategy,
+                            sticky_mode,
+                            enabled,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `route create`");
+        };
+        assert_eq!(model_id.as_deref(), Some("smart-model"));
+        assert_eq!(display_name.as_deref(), Some("Smart"));
+        assert_eq!(developer.as_deref(), Some("Acme"));
+        assert_eq!(model_type.as_deref(), Some("chat"));
+        assert_eq!(remark.as_deref(), Some("note"));
+        assert_eq!(strategy.as_deref(), Some("failover"));
+        assert_eq!(sticky_mode.as_deref(), Some("disabled"));
+        assert_eq!(enabled, Some(false));
+        assert!(json_body.is_none());
+
+        // `--enabled` requires an explicit value.
+        assert!(Cli::try_parse_from(["aitoolbox", "route", "create", "--enabled"]).is_err());
+    }
+
+    #[test]
+    fn parses_route_import_and_settings() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "import",
+            "--json-body",
+            "-",
+            "--merge-existing",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Route {
+                command: RouteCommand::Import {
+                    merge_existing: true,
+                    ..
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "settings",
+            "--strategy",
+            "failover",
+            "--sticky-mode",
+            "disabled",
+            "--sticky-ttl",
+            "600",
+        ])
+        .unwrap();
+        let Command::Route {
+            command:
+                RouteCommand::Settings {
+                    strategy,
+                    sticky_mode,
+                    sticky_ttl,
+                    json_body,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `route settings`");
+        };
+        assert_eq!(strategy.as_deref(), Some("failover"));
+        assert_eq!(sticky_mode.as_deref(), Some("disabled"));
+        assert_eq!(sticky_ttl, Some(600));
+        assert!(json_body.is_none());
+    }
+
+    #[test]
+    fn parses_channel_commands_and_key_sources() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "create",
+            "--name",
+            "Demo",
+            "--protocol",
+            "openai-chat",
+            "--base-url",
+            "https://api.example.com",
+            "--key-strategy",
+            "priority",
+            "--remark",
+            "note",
+            "--enabled",
+            "true",
+            "--api-key-env",
+            "DEMO_KEY",
+        ])
+        .unwrap();
+        let Command::Channel {
+            command:
+                ChannelCommand::Create {
+                    fields:
+                        ChannelFields {
+                            name,
+                            protocol,
+                            base_url,
+                            key_strategy,
+                            remark,
+                            enabled,
+                            api_key_env,
+                            api_key_stdin,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `channel create`");
+        };
+        assert_eq!(name.as_deref(), Some("Demo"));
+        assert_eq!(protocol.as_deref(), Some("openai-chat"));
+        assert_eq!(base_url.as_deref(), Some("https://api.example.com"));
+        assert_eq!(key_strategy.as_deref(), Some("priority"));
+        assert_eq!(remark.as_deref(), Some("note"));
+        assert_eq!(enabled, Some(true));
+        assert_eq!(api_key_env.as_deref(), Some("DEMO_KEY"));
+        assert!(!api_key_stdin);
+        assert!(json_body.is_none());
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "create",
+            "--api-key-env",
+            "KEY",
+            "--api-key-stdin",
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "test",
+            "custom-1",
+            "--model",
+            "model-a",
+            "--api-id",
+            "vendor-a",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::Test {
+                    api_id: Some(ref api_id),
+                    ..
+                }
+            } if api_id == "vendor-a"
+        ));
+        assert!(Cli::try_parse_from(["aitoolbox", "channel", "test", "custom-1"]).is_err());
     }
 }

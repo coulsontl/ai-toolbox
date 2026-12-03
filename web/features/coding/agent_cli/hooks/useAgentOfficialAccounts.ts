@@ -212,7 +212,7 @@ export function useAgentOfficialAccounts({
     setOfficialPending({ accountId: virtualAccount.id, action: 'save' });
     try {
       await saveAgentOfficialLocalAccount(agentId);
-      message.success(t('antigravity.officialAccounts.saveLocalSuccess'));
+      message.success(t('agentCli.officialAccounts.saveLocalSuccess'));
       await loadManagedOfficialAccounts(agent);
     } catch (error) {
       message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
@@ -238,11 +238,11 @@ export function useAgentOfficialAccounts({
     // The applied account is the live login; deleting it would leave the
     // client signed out with no way back through this list.
     if (account.isApplied) {
-      message.warning(t('antigravity.provider.appliedCannotDelete'));
+      message.warning(t('agentCli.officialAccounts.appliedCannotDelete'));
       return;
     }
     modal.confirm({
-      title: t('antigravity.provider.officialAccountDeleteConfirm', {
+      title: t('agentCli.officialAccounts.deleteConfirm', {
         name: account.email || account.projectId || account.name,
       }),
       okText: t('common.delete'),
@@ -290,7 +290,7 @@ export function useAgentOfficialAccounts({
           return;
         }
       }
-      message.success(t('antigravity.officialAccounts.refreshSuccess'));
+      message.success(t('agentCli.officialAccounts.refreshSuccess'));
     } catch (error) {
       if (!isCurrent()) {
         return;

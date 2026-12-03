@@ -71,6 +71,32 @@
 | `plugin actions` / `plugin panels`（只读） | 记录启用插件的 `magpie.actions` / `magpie.panels` | 只返回启用插件；字段包含 `pluginId`/`menu` 或 `panelId`/`slot`；不返回 token | 输出与插件中心菜单/面板对比 | 无需 |
 | `plugin hooks`（只读） | 记录 Bun 宿主状态 | Bun 未运行时返回空表且不启动 Bun；运行中返回 `calls`/`failures`/`avgMillis`/`lastOutcome`/`lastBytes` | `--json`；`plugin host-status` 前后对比 | 无需 |
 
+## 3.1 模型路由域
+
+| 用例 / 操作 | 现状 | 预期 | 验证 | 回滚 |
+| --- | --- | --- | --- | --- |
+| `route list` / `route get <id\|modelId>`（L0） | 记录路由数 N、启用状态与 target 数 | 只读；`get` 先按记录 id、再按公开 `modelId`；返回无凭据 | `--json` 输出；`route list` 计数不变 | 无需 |
+| `route create`（L1） | 记录 N、可用 provider 与合法 modelId | 退出 0；新路由出现；targets/权重/优先级/策略按入参；重复 `modelId` 400 且无写入；body 带 `id` 400 | `route list --json`；`route get --json`；DB 快照 | `route delete <id>`；恢复 DB 备份 |
+| `route update`（L1，局部） | 记录原 `modelId` / targets / 策略 | 只改提交字段；省略 `modelId` 保留原值；body `id` 与路径不一致 400；空 targets 允许 | `route get --json` 对比 | 回写原字段；恢复 DB |
+| `route enable` / `route disable`（L1） | 记录 `enabled` 与 CLI 模型目录 | 状态翻转；禁用后该模型从 `model-router` 的 CLI 目录消失 | `route get`；`aitoolbox model list --cli <cli> --provider model-router` | 反向命令；恢复 DB |
+| `route delete`（L2） | 记录路由与引用它的 CLI provider | 路由删除；返回 `{ok,id}`；不级联删除渠道；再删 404 | `route list`；`channel list` 的 `referencedRouteCount` | 用原参数重建路由 |
+| `route import`（L1） | 记录现有路由 | 数组 body 自动包 `items`；对象 body 原样；`--merge-existing` 只补新 pair；非法条目计入 `skipped` | `--json` 的 `created/updated/skipped/routes`；`route list` | 删除导入产生的路由 |
+| `route settings`（GET，L0） | 记录当前策略 | 返回 `loadBalancerStrategy/stickyMode/stickyTtlSecs/endpointUrl/gatewayRunning` | 输出与插件设置页对比 | 无需 |
+| `route settings --strategy/--sticky-mode/--sticky-ttl`（L1） | 记录原策略 | 局部更新；未传字段保留；非法策略 400；ttl 正整数并 clamp 60–86400 | 读回；`route get` 的 `default` 策略继承结果 | 回写原策略；恢复 DB |
+| `route` 写操作拒绝授权 | 弹窗出现 | 退出 4；`approval_denied`；无路由写入 | 退出码/JSON；`route list` 快照 | 无需 |
+
+## 3.2 自定义渠道域
+
+| 用例 / 操作 | 现状 | 预期 | 验证 | 回滚 |
+| --- | --- | --- | --- | --- |
+| `channel list` / `channel get`（L0） | 记录渠道数与 Key 数 | 响应**不含** `apiKeys` / `disabledApiKeys`；只有 `hasApiKey`、`apiKeyPreview(s)`、`keyCount`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy`；`headerOverrides` 的敏感 `set` 值显示 `***` | `--json` 中 grep 真实 Key 不存在；字段完整性 | 无需 |
+| `channel create`（L1） | 记录渠道数 N | 新渠道出现；`apiKeys` 数组可拼接为初始 Key；baseUrl 指向本机网关 `/plugin/` 时 400；缺字段/含 `***` 400 且无写入 | `channel get`；`plugin providers` 出现渠道；DB 快照 | `channel delete <id>`；恢复 DB |
+| `channel update`（L1，局部） | 记录原 Key 指纹（勿打印）、模型与 header | 省略 Key 字段保留原 Key；`disabledApiKeys` 只能是最终 Key 子集；全部停用 400；`***` 400；id 不一致 400 | `channel get` 的 `keyCount`/`hasApiKey`；上游仍可用 | 回写原字段；恢复 DB |
+| `channel delete`（L2） | 记录渠道与 `referencedRouteCount` | 删除；返回值含引用路由数；审批摘要含渠道名与引用数；被路由引用时不静默级联删除路由 | `channel list`；`route list` 中 target 指向状态 | 用原配置重建渠道 |
+| `channel fetch-models`（L0） | 记录渠道与模型列表 | 使用已存 baseUrl/Key 拉取；不写 provider 模型；body 传 `baseUrl`/`apiKey` 400 | `--json`；`channel get` 模型未变；上游只收到已存地址 | 无需 |
+| `channel test --model`（L0） | 记录模型与 `apiId` | 成功/失败都返回结果对象（`success`、`latencyMs`、`error`）；body 传 `baseUrl`/`apiKey` 400 | `--json`；渠道记录未变 | 无需 |
+| `channel` 写操作拒绝授权 | 弹窗出现 | 退出 4；`approval_denied`；无渠道写入 | 退出码/JSON；`channel list` 快照 | 无需 |
+
 ## 4. Provider 域
 
 | 用例 / 操作 | 现状 | 预期 | 验证 | 回滚 |

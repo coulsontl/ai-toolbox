@@ -211,6 +211,7 @@ Gemini 的通用工具语义见架构文档 §8.5：同批结果归为一个 use
 - `imageCapableModels` 优先保留。
 - `textOnlyModels` -> 替换。
 - model catalog 里的 `supportsImage=false`、`vision=false`、`attachment=false`、`modalities.input` 不含 `image` 等会触发替换。
+- Agent provider（`/agent/<id>/...`，记录位于 `cli_provider` 的 `agent:<id>` scope）把模型能力放在 `models[]` 而不是 `settings_config.modelCatalog`。`runtime/providers.rs::load_agent_candidate_providers()` 只把显式 `supports_images == true` 的模型投影为 `settings_config.modelCatalog.models[].supportsImage = true` 后交给同一个 `provider_meta_from_record()`，进入 `image_capable_models`；默认 `false`（未知/旧记录）省略该字段，不强行加入 `text_only_models`，避免对未勾选视觉能力的模型静默剥离图片。回归 `agent_provider_models_reach_the_predictive_image_policy`。
 - `allowTextOnlyModelHeuristic=true` 才启用模型名启发式；默认不猜。
 - 启发式 exact tails 包含 `glm-5.1`、`glm-5.2`（以及 `GLM-5.2[1M]` / `vendor/GLM-5.2` 归一化后的 tail）；不能用 `glm-5.2` 前缀，避免误伤多模态 `glm-5.2v`。
 
@@ -223,7 +224,7 @@ Gemini 的通用工具语义见架构文档 §8.5：同批结果归为一个 use
 - 替换 OpenAI/Anthropic image/image_url、Responses `input_image`、Gemini image `inlineData/fileData` 为 `[Unsupported Image]`，并替换 user/assistant 中的非图片媒体 `file` / `input_file` / `input_audio` / `document` 为 `[Unsupported Media]`（预测式纯文本模型与反应式重试共用）。
 - 保留 `cache_control`。
 
-测试：`unsupported_media_rectifier_*`、`predictive_media_policy_*`、`known_text_only_model_matches_glm_5_2_exact_tail_not_multimodal_variant`、`predictive_media_policy_replaces_images_for_glm_5_2_when_heuristic_enabled`、`glm_chinese_text_only_error_and_non_image_media_stripping`。
+测试：`unsupported_media_rectifier_*`、`predictive_media_policy_*`、`agent_provider_models_reach_the_predictive_image_policy`、`known_text_only_model_matches_glm_5_2_exact_tail_not_multimodal_variant`、`predictive_media_policy_replaces_images_for_glm_5_2_when_heuristic_enabled`、`glm_chinese_text_only_error_and_non_image_media_stripping`。
 
 ### 2.5 middleware
 
@@ -495,7 +496,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧：
 
 - Codex official Responses body 强制 `stream=true`、`store=false`、`parallel_tool_calls=true`。
-- 移除 `max_tokens`、`max_completion_tokens`、`metadata`、`user`（Chat 侧客户端可能带顶层 `user`，ChatGPT Codex 后端对该字段返回 400；AxonHub `147e6791`）。
+- 移除 `max_tokens`、`max_completion_tokens`、`max_output_tokens`、`metadata`、`user`（Chat 侧客户端可能带顶层 `user`，ChatGPT Codex 后端对该字段返回 400；AxonHub `147e6791`）。`max_output_tokens` 同样不被 ChatGPT Codex 后端接受；跨协议转换（Chat/Anthropic → Responses）后再进入该 compat 也必须剥离，且 `build_provider_pipeline` 对 CodexOfficial 的 Responses 目标跳过 `EnsureMaxTokensMiddleware` 以免被重新加回。回归 `provider_body_compat_codex_official_responses_forces_required_fields`、`codex_official_compat_strips_max_output_tokens_from_converted_sources`。
 - 确保 `include` 包含 `reasoning.encrypted_content`。
 - 确保 `reasoning.summary="auto"`。
 - headers 补 `Accept: text/event-stream`。

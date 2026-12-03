@@ -43,6 +43,7 @@ import type {
   AgentProvider,
   AgentProviderMode,
 } from '@/services/pluginAgentsApi';
+import { resolveAgentCardStyle } from '../utils/agentCardStyle';
 import { agentProviderNeedsGatewayProxy } from '../utils/agentGatewayProxyNeed';
 
 const { Text } = Typography;
@@ -117,8 +118,9 @@ export interface AgentProviderCardProps {
  * style: `multi_catalog` has no per-provider apply (a provider is never
  * "applied"; one model is made default), so no apply/proxy buttons are passed
  * and its cells use the per-provider enable switch in the action slot. A CLI
- * that happens to use the `opencode` card style but declares `gateway_only` /
- * `single_active` still gets the apply action.
+ * that declares `ui.cardStyle: "opencode"` together with `gateway_only` /
+ * `single_active` is rendered with the Codex style fallback (see
+ * `resolveAgentCardStyle`), because that style owns the header apply action.
  *
  * For the two apply modes the card mirrors `CodexProviderCard`'s state machine
  * (see `utils/agentGatewayProxyNeed.ts` for the "must use the gateway?"
@@ -153,6 +155,10 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
   // `multi_catalog` writes every provider into one catalog and has no
   // per-provider apply action.
   const isMultiCatalog = providerMode === 'multi_catalog';
+  // `OpenCodeStyleCard` has no header apply/gateway actions by design, so an
+  // `opencode` declaration outside `multi_catalog` falls back to the Codex
+  // style, whose shape (catalog + one active provider) matches those modes.
+  const effectiveCardStyle = resolveAgentCardStyle(cardStyle, providerMode);
   /**
    * The exact question the Codex card asks: a `gateway_only` agent, a
    * plugin-backed row, or a protocol that differs from `gateway.protocol` can
@@ -664,10 +670,10 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
     nameTags: statusTags,
     metaEntries,
   };
-  if (cardStyle === 'claude') {
+  if (effectiveCardStyle === 'claude') {
     return <ClaudeStyleCard {...sharedProps} />;
   }
-  if (cardStyle === 'opencode') {
+  if (effectiveCardStyle === 'opencode') {
     return <OpenCodeStyleCard {...sharedProps} />;
   }
   return <CodexStyleCard {...sharedProps} />;

@@ -3,25 +3,12 @@ import { Button, Descriptions, Modal, Typography } from 'antd';
 import { CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { AgentOfficialAccount } from '@/services/pluginAgentsApi';
+import {
+  getAgentOfficialAccountDetailFields,
+  type AgentOfficialAccountDetailFieldKey,
+} from '../utils/agentOfficialAccountDetails';
 
 const { Text } = Typography;
-const EMPTY_VALUE = '-';
-
-/**
- * Reset/expiry fields arrive as strings: the generic DTO keeps epoch seconds
- * as strings so drivers can also supply RFC3339 values without changing type.
- */
-function formatTimestamp(value?: string | null): string {
-  if (!value) {
-    return EMPTY_VALUE;
-  }
-  const numeric = value.trim();
-  if (/^\d+$/.test(numeric)) {
-    return new Date(Number(numeric) * 1000).toLocaleString();
-  }
-  const date = new Date(numeric);
-  return Number.isNaN(date.getTime()) ? numeric : date.toLocaleString();
-}
 
 function renderTokenPreview(previewValue: string, onCopy: () => void): React.ReactNode {
   return (
@@ -61,8 +48,9 @@ export interface AgentOfficialAccountDetailsModalProps {
 /**
  * 插件版 agent 页的官方账号明细。
  *
- * 字段与格式与原生账号页的详情弹窗一致；账号行来自通用
- * `AgentOfficialAccount`，因此这里只负责展示后端给出的脱敏预览。
+ * 账号行来自通用 `AgentOfficialAccount`，因此这里只负责展示后端给出的脱敏预览。
+ * 驱动没有发布的元数据（套餐、配额、Token 过期时间）不渲染空占位行：文件快照
+ * 驱动的第三方 CLI 只有账号标识，而 Antigravity 账号会完整展示所有有效字段。
  */
 const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModalProps> = ({
   open,
@@ -72,55 +60,50 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
 }) => {
   const { t } = useTranslation();
 
+  const detailFieldLabels: Record<AgentOfficialAccountDetailFieldKey, string> = {
+    projectId: t('agentCli.officialAccounts.projectId'),
+    planType: t('agentCli.officialAccounts.planType'),
+    limit5h: t('agentCli.officialAccounts.limit5h'),
+    limit5hResetAt: t('agentCli.officialAccounts.limit5hResetAt'),
+    limitWeekly: t('agentCli.officialAccounts.limitWeekly'),
+    limitWeeklyResetAt: t('agentCli.officialAccounts.limitWeeklyResetAt'),
+    tokenExpiresAt: t('agentCli.officialAccounts.tokenExpiresAt'),
+  };
+  const detailFields = account ? getAgentOfficialAccountDetailFields(account) : [];
+
   return (
     <Modal
       open={open && account !== null}
-      title={t('antigravity.provider.officialAccountDetailsTitle')}
+      title={t('agentCli.officialAccounts.detailsTitle')}
       onCancel={onClose}
       footer={null}
       width={720}
     >
       {account && (
         <Descriptions column={1} size="small" bordered>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountLabel')}>
+          <Descriptions.Item label={t('agentCli.officialAccounts.accountLabel')}>
             {account.email
               || (account.isVirtual
-                ? t('antigravity.provider.officialAccountLocal')
+                ? t('agentCli.officialAccounts.local')
                 : account.projectId || account.name)}
           </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountProjectId')}>
-            {account.projectId || EMPTY_VALUE}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountPlanType')}>
-            {account.planType || EMPTY_VALUE}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccount5hLimit')}>
-            {account.limit5hText || EMPTY_VALUE}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccount5hResetAt')}>
-            {formatTimestamp(account.limit5hResetAt)}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountWeeklyLimit')}>
-            {account.limitWeeklyText || EMPTY_VALUE}
-          </Descriptions.Item>
-          <Descriptions.Item label={t('antigravity.provider.officialAccountWeeklyResetAt')}>
-            {formatTimestamp(account.limitWeeklyResetAt)}
-          </Descriptions.Item>
+          {detailFields.map((field) => (
+            <Descriptions.Item key={field.key} label={detailFieldLabels[field.key]}>
+              {field.value}
+            </Descriptions.Item>
+          ))}
           {account.lastError && (
-            <Descriptions.Item label={t('antigravity.provider.officialAccountLastError')}>
+            <Descriptions.Item label={t('agentCli.officialAccounts.lastError')}>
               <Text type="danger" style={{ fontSize: 12 }}>
                 {account.lastError}
               </Text>
             </Descriptions.Item>
           )}
-          <Descriptions.Item label={t('antigravity.provider.officialAccountTokenExpiresAt')}>
-            {formatTimestamp(account.tokenExpiresAt)}
-          </Descriptions.Item>
           {account.accessTokenPreview?.trim() ? (
             // Only render a copy action when the driver actually published a
             // preview: file-snapshot accounts carry no token metadata, and the
             // backend copy command would reject the request.
-            <Descriptions.Item label={t('antigravity.provider.officialAccountAccessToken')}>
+            <Descriptions.Item label={t('agentCli.officialAccounts.accessToken')}>
               {renderTokenPreview(
                 account.accessTokenPreview.trim(),
                 () => onCopyToken('access'),
@@ -128,7 +111,7 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
             </Descriptions.Item>
           ) : null}
           {account.refreshTokenPreview?.trim() ? (
-            <Descriptions.Item label={t('antigravity.provider.officialAccountRefreshToken')}>
+            <Descriptions.Item label={t('agentCli.officialAccounts.refreshToken')}>
               {renderTokenPreview(
                 account.refreshTokenPreview.trim(),
                 () => onCopyToken('refresh'),

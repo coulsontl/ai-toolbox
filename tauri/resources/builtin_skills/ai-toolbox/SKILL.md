@@ -38,6 +38,7 @@ aitoolbox cli list --json
 - 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）。
 - 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
+- 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 每次写操作后做一次只读核对，不要只相信退出码。
 
 ### 1.4 授权与失败处理
@@ -67,6 +68,8 @@ aitoolbox cli list --json
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
 | 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`，并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` |
+| 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
+| 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖与模型发现/测试 | 插件中心的自定义渠道，或 `aitoolbox channel` |
 | 本地控制 API | 让本机 Agent 通过 `127.0.0.1` + Bearer Token 调用同一套配置能力，写操作默认弹窗授权 | `Settings` → Agent 集成 |
 | 系统托盘 | 不打开主窗口即可切换常用供应商、模型、提示词、MCP 和 Skills | 托盘菜单 |
 | 深链接 | 通过 `aitoolbox://` 导入或分享供应商配置 | 浏览器 / 聊天应用 |
@@ -81,6 +84,17 @@ aitoolbox plugin panels          # magpie.panels 内嵌面板
 aitoolbox plugin hooks           # 异步 magpie.hooks 诊断（calls/failures/avgMillis）
 aitoolbox plugin reorder <id>... # 设置插件/中间件执行顺序（L1，#1 最先执行）
 ```
+
+模型路由与自定义渠道速览：
+
+```bash
+aitoolbox route list            # 公开模型 id → 渠道 target
+aitoolbox route settings        # 全局负载均衡/粘性策略（GET）
+aitoolbox channel list          # 自定义渠道（Key 只显示掩码与计数）
+aitoolbox channel fetch-models <id>  # 用已存凭据拉取上游模型（L0）
+```
+
+删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。
 
 安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力（`replaces` / `agent` / `privacyModels`）；这是明确提示，不是静默失效。开发细节见 `references/plugins.md`。
 

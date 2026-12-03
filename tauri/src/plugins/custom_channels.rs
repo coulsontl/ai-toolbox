@@ -993,7 +993,7 @@ pub fn effective_set_headers(
 }
 
 /// Masked key preview. Keys of eight characters or fewer reveal nothing.
-fn api_key_preview(api_key: &str) -> String {
+pub(crate) fn api_key_preview(api_key: &str) -> String {
     let key = api_key.trim();
     let length = key.chars().count();
     if key.is_empty() || length <= 8 {

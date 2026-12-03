@@ -65,18 +65,30 @@ fn redact_object(object: &mut Map<String, Value>) {
     }
 }
 
-/// Whether a JSON key/value pair must be fully masked.
-fn is_secret_key(key: &str, value: &Value) -> bool {
-    let normalized = key
-        .chars()
+/// Normalizes a JSON key or header name for credential matching.
+fn normalize_key(key: &str) -> String {
+    key.chars()
         .filter(|ch| !matches!(ch, '_' | '-' | ' ' | '.'))
         .collect::<String>()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
 
+/// Whether a JSON key/value pair must be fully masked.
+fn is_secret_key(key: &str, value: &Value) -> bool {
+    let normalized = normalize_key(key);
+
+    // Masked previews, counts and strategy names are metadata the desktop UI
+    // needs; `apiKeys` / `disabledApiKeys` themselves are the credentials.
     if normalized.is_empty()
         || normalized == "hasapikey"
         || normalized == "apikeyenv"
         || normalized.ends_with("apikeyenv")
+        || normalized == "apikeypreview"
+        || normalized == "apikeypreviews"
+        || normalized == "disabledapikeypreviews"
+        || normalized == "keycount"
+        || normalized == "disabledkeycount"
+        || normalized == "keystrategy"
     {
         return false;
     }
@@ -104,6 +116,7 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
     if matches!(
         normalized.as_str(),
         "apikey"
+            | "apikeys"
             | "authtoken"
             | "accesstoken"
             | "refreshtoken"
@@ -123,7 +136,10 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
         return true;
     }
 
-    if normalized.ends_with("apikey") || normalized.ends_with("secret") {
+    if normalized.ends_with("apikey")
+        || normalized.ends_with("apikeys")
+        || normalized.ends_with("secret")
+    {
         return true;
     }
 
@@ -141,6 +157,32 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
     }
 
     false
+}
+
+/// Whether an HTTP header name carries a credential.
+///
+/// Used when returning custom-channel `headerOverrides`: a `set` row may embed
+/// a token under any common auth spelling, not only `apiKey`-shaped keys.
+pub(crate) fn is_secret_header_name(name: &str) -> bool {
+    let normalized = normalize_key(name);
+    if normalized.is_empty() {
+        return false;
+    }
+    // Covers the regular credential suffixes plus headers `is_secret_key`
+    // does not recognize (`proxy-authorization`, `x-key`).
+    matches!(
+        normalized.as_str(),
+        "authorization"
+            | "proxyauthorization"
+            | "xapikey"
+            | "apikey"
+            | "xgoogapikey"
+            | "xauthtoken"
+            | "authtoken"
+            | "cookie"
+            | "setcookie"
+    ) || (normalized.ends_with("key") && normalized != "idempotencykey")
+        || is_secret_key(name, &Value::Null)
 }
 
 /// Redacts obvious secret assignments inside a textual config blob.
@@ -657,5 +699,66 @@ mod tests {
     #[test]
     fn config_patch_rejects_the_same_mask_marker() {
         assert_eq!(crate::coding::config_patch::MASK, REDACTED);
+    }
+
+    #[test]
+    fn api_key_arrays_are_masked_but_previews_and_counts_survive() {
+        let mut value = json!({
+            "id": "custom-1",
+            "apiKeys": ["sk-first-0001", "sk-second-0002"],
+            "disabledApiKeys": ["sk-second-0002"],
+            "apiKeyPreview": "sk-f...0001",
+            "apiKeyPreviews": ["sk-f...0001", "sk-s...0002"],
+            "disabledApiKeyPreviews": ["sk-s...0002"],
+            "keyCount": 2,
+            "disabledKeyCount": 1,
+            "keyStrategy": "round_robin",
+            "hasApiKey": true,
+            "apiKeyEnv": "DEMO_KEY_REF",
+        });
+
+        redact_value(&mut value);
+
+        assert_eq!(value["apiKeys"], REDACTED);
+        assert_eq!(value["disabledApiKeys"], REDACTED);
+        assert_eq!(value["apiKeyPreview"], "sk-f...0001");
+        assert_eq!(
+            value["apiKeyPreviews"],
+            json!(["sk-f...0001", "sk-s...0002"])
+        );
+        assert_eq!(value["disabledApiKeyPreviews"], json!(["sk-s...0002"]));
+        assert_eq!(value["keyCount"], 2);
+        assert_eq!(value["disabledKeyCount"], 1);
+        assert_eq!(value["keyStrategy"], "round_robin");
+        assert_eq!(value["hasApiKey"], true);
+        assert_eq!(value["apiKeyEnv"], "DEMO_KEY_REF");
+    }
+
+    #[test]
+    fn secret_header_names_cover_common_auth_spellings() {
+        for name in [
+            "Authorization",
+            "proxy-authorization",
+            "X-Api-Key",
+            "api-key",
+            "x-goog-api-key",
+            "Cookie",
+            "Set-Cookie",
+            "x-auth-token",
+            "X-Goog-Api-Key",
+            "X-Key",
+        ] {
+            assert!(is_secret_header_name(name), "{name} must be secret");
+        }
+        for name in [
+            "content-type",
+            "x-request-id",
+            "x-test",
+            "user-agent",
+            "idempotency-key",
+            "",
+        ] {
+            assert!(!is_secret_header_name(name), "{name} must stay visible");
+        }
     }
 }
