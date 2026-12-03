@@ -1,0 +1,390 @@
+//! Plugin provider model connectivity probes.
+//!
+//! The channels page can test a plugin provider without adding the channel to
+//! any CLI. The probe resolves the provider row from the Bun host listing,
+//! builds the same minimal non-streaming request shape the custom-channel
+//! probe uses, and sends it through `gateway_bridge::send_via_plugin_host` so
+//! the host injects the signed-in account's own credentials.
+//!
+//! The probe bypasses the proxy gateway on purpose: it does not run protocol
+//! conversion, middleware hooks, usage accounting or request logging. It is a
+//! single "can this model answer one tiny prompt" check against the same
+//! transport the gateway would use.
+
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::State;
+
+use crate::coding::open_code::models_api::{
+    build_connectivity_url, build_default_body, ConnectivityTestRequest,
+};
+use crate::coding::proxy_gateway::transformer::AiProtocol;
+use crate::plugins::gateway_bridge::{
+    self, model_supports_chat, PluginAccountStrategy, PluginProviderRef,
+};
+use crate::plugins::PluginManagerState;
+
+const DEFAULT_PROBE_PROMPT: &str = "Reply with OK.";
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Deep enough to carry an upstream error JSON; longer replies are drained
+/// and dropped because only the status code decides success.
+const RESPONSE_BODY_LIMIT: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestPluginProviderModelInput {
+    pub provider_id: String,
+    /// Disambiguates plugins that expose the same provider id.
+    #[serde(default)]
+    pub plugin_spec: Option<String>,
+    pub model_id: String,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProviderModelTestResult {
+    pub model_id: String,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Test one model of a plugin provider through its Bun host transport.
+///
+/// Invalid input (unknown provider/model, non-chat model) returns `Err`; a
+/// failed probe is a successful call with `success: false`, matching the
+/// custom-channel probe so batch tests can render each row independently.
+pub async fn test_plugin_provider_model(
+    manager: &PluginManagerState,
+    input: TestPluginProviderModelInput,
+) -> Result<PluginProviderModelTestResult, String> {
+    let model_id = input.model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err("Model id cannot be empty".to_string());
+    }
+    let provider_id = input.provider_id.trim().to_string();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let plugin_spec = input
+        .plugin_spec
+        .as_deref()
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty());
+
+    let rows = gateway_bridge::list_plugin_provider_rows(manager, false).await?;
+    let row = gateway_bridge::find_plugin_provider_row(&rows, plugin_spec, &provider_id)?;
+    let model = row
+        .models
+        .iter()
+        .find(|model| model.id == model_id)
+        .ok_or_else(|| {
+            format!("Plugin provider '{provider_id}' does not offer model '{model_id}'")
+        })?;
+    if !model_supports_chat(model) {
+        return Err(format!("Model '{model_id}' does not declare text output"));
+    }
+
+    let endpoint = gateway_bridge::resolve_plugin_provider_endpoint(
+        manager,
+        plugin_spec,
+        &provider_id,
+        &model_id,
+        AiProtocol::OpenAiChat,
+    )
+    .await?;
+    // The vendor's own id travels upstream; the public id is only a label.
+    let upstream_model_id = endpoint
+        .upstream_model_id
+        .clone()
+        .unwrap_or_else(|| model_id.clone());
+
+    let prompt = input
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(DEFAULT_PROBE_PROMPT)
+        .to_string();
+    let request = ConnectivityTestRequest {
+        npm: endpoint.npm.clone(),
+        api_format: None,
+        provider_id: Some(endpoint.provider_id.clone()),
+        base_url: endpoint.base_url.clone(),
+        // The host injects the account's credential; never build one here.
+        api_key: None,
+        reasoning_effort: None,
+        headers: None,
+        prompt,
+        temperature: None,
+        max_tokens: None,
+        max_output_tokens: None,
+        stream: Some(false),
+        body: None,
+        model_ids: vec![upstream_model_id.clone()],
+        timeout_secs: input.timeout_secs,
+        config_value_mode: None,
+        vision_probe: false,
+    };
+    let (url, body) = build_probe_request(&request, &upstream_model_id)?;
+    let body_bytes = serde_json::to_vec(&body)
+        .map_err(|error| format!("Failed to encode the probe body: {error}"))?;
+    let headers = probe_headers(endpoint.target_protocol);
+    let timeout = Duration::from_secs(input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
+
+    let reference = PluginProviderRef {
+        plugin_spec: endpoint.plugin_spec.clone(),
+        provider_id: endpoint.provider_id.clone(),
+        account_key: None,
+        account_strategy: PluginAccountStrategy::AutoRotate,
+    };
+    let account = gateway_bridge::select_plugin_account(manager, &reference);
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(timeout, async {
+        let reply = gateway_bridge::send_via_plugin_host(
+            manager,
+            &reference,
+            &endpoint.npm,
+            &upstream_model_id,
+            &url,
+            "POST",
+            &headers,
+            &body_bytes,
+            None,
+            &account,
+        )
+        .await?;
+        let status = reply.status;
+        let body = read_limited_body(reply.body, RESPONSE_BODY_LIMIT).await?;
+        Ok::<_, String>((status, body))
+    })
+    .await;
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let (status_code, error) = match outcome {
+        Ok(Ok((status, body))) => {
+            if (200..300).contains(&status) {
+                (Some(status), None)
+            } else {
+                (Some(status), Some(probe_error_message(status, &body)))
+            }
+        }
+        Ok(Err(message)) => (
+            None,
+            Some(format!("Plugin upstream request failed: {message}")),
+        ),
+        Err(_) => (
+            None,
+            Some(format!("The probe timed out after {}s", timeout.as_secs())),
+        ),
+    };
+
+    Ok(PluginProviderModelTestResult {
+        model_id,
+        success: error.is_none(),
+        status_code,
+        latency_ms: Some(latency_ms),
+        error,
+    })
+}
+
+/// Build the probe URL and body with the same helpers the custom-channel
+/// probe uses, so both paths exercise one request shape per wire protocol.
+fn build_probe_request(
+    request: &ConnectivityTestRequest,
+    model_id: &str,
+) -> Result<(String, Value), String> {
+    if request.npm.trim().is_empty() {
+        return Err("The plugin provider does not declare an npm package".to_string());
+    }
+    // No API key in the URL: plugin credentials live in the host.
+    let url = build_connectivity_url(&request.npm, &request.base_url, model_id, None, false);
+    let body = build_default_body(request, model_id, None);
+    Ok((url, body))
+}
+
+/// Minimal headers the plugin fetch needs. Credentials are added by the host;
+/// `gateway_bridge::header_map_to_json` drops any auth header anyway.
+fn probe_headers(protocol: AiProtocol) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    if protocol == AiProtocol::AnthropicMessages {
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
+    headers
+}
+
+/// Drain a plugin reply stream up to `limit` bytes.
+///
+/// Reading stops at the cap; dropping the stream aborts the host transfer,
+/// which is what the gateway does when it cancels a reply early.
+async fn read_limited_body(
+    mut stream: gateway_bridge::PluginGatewayBody,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while body.len() < limit {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let chunk = chunk?;
+        let remaining = limit - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    Ok(body)
+}
+
+fn probe_error_message(status: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    if text.is_empty() {
+        return format!("API error: {status}");
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+        if let Some(message) = extract_error_message(&value) {
+            return format!("API error: {status}: {message}");
+        }
+    }
+    let excerpt = text.chars().take(500).collect::<String>();
+    format!("API error: {status}: {excerpt}")
+}
+
+fn extract_error_message(value: &Value) -> Option<String> {
+    value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.pointer("/error").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
+}
+
+#[tauri::command]
+pub async fn plugins_test_provider_model(
+    manager: State<'_, PluginManagerState>,
+    input: TestPluginProviderModelInput,
+) -> Result<PluginProviderModelTestResult, String> {
+    let manager = manager.inner().clone();
+    test_plugin_provider_model(&manager, input).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe_request(npm: &str) -> ConnectivityTestRequest {
+        ConnectivityTestRequest {
+            npm: npm.to_string(),
+            api_format: None,
+            provider_id: Some("qoder".to_string()),
+            base_url: "https://example.test/v1".to_string(),
+            api_key: None,
+            reasoning_effort: None,
+            headers: None,
+            prompt: DEFAULT_PROBE_PROMPT.to_string(),
+            temperature: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            stream: Some(false),
+            body: None,
+            model_ids: vec!["qwen3-coder".to_string()],
+            timeout_secs: None,
+            config_value_mode: None,
+            vision_probe: false,
+        }
+    }
+
+    #[test]
+    fn builds_chat_probe_url_and_body() {
+        let (url, body) =
+            build_probe_request(&probe_request("@ai-sdk/openai-compatible"), "qwen3-coder")
+                .expect("probe request");
+        assert_eq!(url, "https://example.test/v1/chat/completions");
+        assert_eq!(body["model"], "qwen3-coder");
+        assert_eq!(body["messages"][0]["content"], DEFAULT_PROBE_PROMPT);
+        assert_eq!(body["stream"], false);
+        assert!(body.get("api_key").is_none());
+    }
+
+    #[test]
+    fn builds_responses_probe_url_and_body() {
+        let (url, body) =
+            build_probe_request(&probe_request("@ai-sdk/openai"), "gpt-5").expect("probe request");
+        assert_eq!(url, "https://example.test/v1/responses");
+        assert_eq!(body["model"], "gpt-5");
+        assert_eq!(body["stream"], false);
+    }
+
+    #[test]
+    fn builds_anthropic_probe_url_and_body() {
+        let (url, body) = build_probe_request(&probe_request("@ai-sdk/anthropic"), "claude-x")
+            .expect("probe request");
+        assert_eq!(url, "https://example.test/v1/messages");
+        assert_eq!(body["model"], "claude-x");
+        assert_eq!(body["stream"], false);
+        assert!(body["max_tokens"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn builds_gemini_probe_url_without_key() {
+        let (url, _) = build_probe_request(&probe_request("@ai-sdk/google"), "gemini-3-pro")
+            .expect("probe request");
+        assert_eq!(
+            url,
+            "https://example.test/v1/models/gemini-3-pro:generateContent"
+        );
+        assert!(!url.contains("key="));
+    }
+
+    #[test]
+    fn rejects_a_provider_without_an_npm_package() {
+        let error =
+            build_probe_request(&probe_request(""), "model-x").expect_err("npm is required");
+        assert!(error.contains("npm"));
+    }
+
+    #[test]
+    fn probe_headers_only_add_anthropic_version_for_anthropic() {
+        let anthropic = probe_headers(AiProtocol::AnthropicMessages);
+        assert_eq!(anthropic.get("anthropic-version").unwrap(), "2023-06-01");
+        let chat = probe_headers(AiProtocol::OpenAiChat);
+        assert!(chat.get("anthropic-version").is_none());
+        assert_eq!(chat.get(CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    #[test]
+    fn extracts_nested_error_messages() {
+        let body = br#"{"error":{"message":"quota exceeded","type":"rate_limit"}}"#;
+        assert_eq!(
+            probe_error_message(429, body),
+            "API error: 429: quota exceeded"
+        );
+        let flat = br#"{"message":"bad request"}"#;
+        assert_eq!(
+            probe_error_message(400, flat),
+            "API error: 400: bad request"
+        );
+        assert_eq!(probe_error_message(500, b""), "API error: 500");
+    }
+
+    #[test]
+    fn falls_back_to_a_plain_text_excerpt() {
+        let message = probe_error_message(502, b"<html>Bad Gateway</html>");
+        assert!(message.starts_with("API error: 502: "));
+        assert!(message.contains("Bad Gateway"));
+    }
+}

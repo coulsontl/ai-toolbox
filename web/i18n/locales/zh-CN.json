@@ -6960,9 +6960,6 @@
           "emptyHint": "先在「管理模型」中添加模型，再回来测试连通性。",
           "filteredEmpty": "没有匹配的模型",
           "columnModel": "模型",
-          "columnStatus": "状态",
-          "columnDetail": "延迟 / 错误",
-          "columnActions": "操作",
           "statusIdle": "未开始",
           "statusTesting": "测试中",
           "statusSuccess": "成功",
@@ -6970,7 +6967,6 @@
           "test": "测试",
           "selectAll": "全选当前可见模型",
           "selectModel": "选择模型 {{model}}",
-          "apiIdBadge": "上游 {{apiId}}",
           "removeFailedSuccess": "已移除 {{count}} 个失败模型",
           "removeFailedError": "移除失败模型失败：{{error}}"
         },
@@ -7092,6 +7088,27 @@
           "summary": "{{enabled}}/{{total}} 个 Key 可用",
           "empty": "该渠道还没有 API Key。"
         }
+      },
+      "modelTest": {
+        "action": "测试",
+        "title": "测试模型 · {{name}}",
+        "searchPlaceholder": "搜索模型 ID 或名称...",
+        "selected": "已选 {{count}} 个",
+        "runSelected": "测试已选（{{count}}）",
+        "selectAll": "选择全部可见模型",
+        "selectModel": "选择模型 {{model}}",
+        "columnModel": "模型",
+        "test": "测试模型",
+        "statusTesting": "测试中",
+        "statusSuccess": "成功",
+        "statusFailed": "失败",
+        "statusIdle": "未测试",
+        "testOk": "通过",
+        "testOkMs": "{{ms}} ms",
+        "empty": "该渠道没有可测试的对话模型",
+        "emptyHint": "仅声明非文本输出的模型会被跳过。",
+        "filteredEmpty": "没有匹配搜索条件的模型",
+        "noChatModels": "该渠道没有可测试的对话模型"
       }
     },
     "routes": {

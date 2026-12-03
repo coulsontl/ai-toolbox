@@ -48,7 +48,11 @@ import {
   type ChannelListRow,
   type ChannelSourceFilter,
 } from '../utils/customChannelHelpers';
-import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
+import {
+  formatPluginError,
+  getPluginPageTitle,
+  pluginModelSupportsChat,
+} from '../utils/pluginFormatters';
 import AddPluginToCliModal from './AddPluginToCliModal';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
@@ -58,6 +62,7 @@ import CustomChannelTestModal from './CustomChannelTestModal';
 import CustomChannelTransformModal from './CustomChannelTransformModal';
 import PluginIcon from './PluginIcon';
 import PluginProviderDetailDrawer from './PluginProviderDetailDrawer';
+import PluginProviderTestModal from './PluginProviderTestModal';
 import styles from './PluginAccountsView.module.less';
 
 interface PluginAccountsViewProps {
@@ -117,6 +122,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [editorChannel, setEditorChannel] = React.useState<CustomChannelView | null>(null);
   const [modelsChannel, setModelsChannel] = React.useState<CustomChannelView | null>(null);
   const [testChannel, setTestChannel] = React.useState<CustomChannelView | null>(null);
+  const [testProvider, setTestProvider] = React.useState<PluginProviderRow | null>(null);
   const [overrideChannel, setOverrideChannel] = React.useState<CustomChannelView | null>(null);
   const [transformChannel, setTransformChannel] = React.useState<CustomChannelView | null>(null);
   const [keysChannel, setKeysChannel] = React.useState<CustomChannelView | null>(null);
@@ -213,6 +219,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setEditorChannel(null);
     setModelsChannel(null);
     setTestChannel(null);
+    setTestProvider(null);
     setOverrideChannel(null);
     setTransformChannel(null);
     setKeysChannel(null);
@@ -631,6 +638,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     provider: PluginProviderRow,
     key: string,
   ) => {
+    if (key === 'test-models') {
+      setTestProvider(provider);
+      return;
+    }
     if (key === 'refresh-models') {
       void handleRefreshModels();
       return;
@@ -663,6 +674,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     accountCount: number,
   ): NonNullable<MenuProps['items']> => {
     const items: NonNullable<MenuProps['items']> = [
+      {
+        key: 'test-models',
+        icon: <Play size={14} aria-hidden="true" />,
+        label: t('plugins.accounts.modelTest.action'),
+        disabled: !(provider.models ?? []).some(pluginModelSupportsChat),
+        title: !(provider.models ?? []).some(pluginModelSupportsChat)
+          ? t('plugins.accounts.modelTest.noChatModels')
+          : undefined,
+      },
+      { type: 'divider' },
       {
         key: 'refresh-models',
         label: t('plugins.accounts.menu.refreshModels'),
@@ -1283,8 +1304,15 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             ...nextAccounts.filter((account) => account.provider === providerId),
           ]);
         }}
+        onOpenModelTest={(provider) => setTestProvider(provider)}
         onClose={() => setDetailProvider(null)}
         usageRefreshNonce={usageRefreshNonce}
+      />
+
+      <PluginProviderTestModal
+        open={active && Boolean(testProvider)}
+        provider={testProvider}
+        onClose={() => setTestProvider(null)}
       />
 
       <CustomChannelEditorModal

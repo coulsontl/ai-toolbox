@@ -6963,9 +6963,6 @@
           "emptyHint": "Add models in Manage models first, then come back to test connectivity.",
           "filteredEmpty": "No matching models",
           "columnModel": "Model",
-          "columnStatus": "Status",
-          "columnDetail": "Latency / error",
-          "columnActions": "Actions",
           "statusIdle": "Not started",
           "statusTesting": "Testing",
           "statusSuccess": "Success",
@@ -6973,7 +6970,6 @@
           "test": "Test",
           "selectAll": "Select all visible models",
           "selectModel": "Select model {{model}}",
-          "apiIdBadge": "Upstream {{apiId}}",
           "removeFailedSuccess": "Removed {{count}} failed models",
           "removeFailedError": "Failed to remove failed models: {{error}}"
         },
@@ -7095,6 +7091,27 @@
           "summary": "{{enabled}}/{{total}} keys active",
           "empty": "This channel has no API keys yet."
         }
+      },
+      "modelTest": {
+        "action": "Test",
+        "title": "Test models · {{name}}",
+        "searchPlaceholder": "Search model ID or name...",
+        "selected": "{{count}} selected",
+        "runSelected": "Test selected ({{count}})",
+        "selectAll": "Select all visible models",
+        "selectModel": "Select model {{model}}",
+        "columnModel": "Model",
+        "test": "Test model",
+        "statusTesting": "Testing",
+        "statusSuccess": "OK",
+        "statusFailed": "Failed",
+        "statusIdle": "Not tested",
+        "testOk": "OK",
+        "testOkMs": "{{ms}} ms",
+        "empty": "This channel has no chat-capable models",
+        "emptyHint": "Models that only declare non-text outputs are skipped.",
+        "filteredEmpty": "No models match the search",
+        "noChatModels": "This channel has no chat-capable models"
       }
     },
     "routes": {

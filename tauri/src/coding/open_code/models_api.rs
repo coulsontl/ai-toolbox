@@ -1003,7 +1003,7 @@ fn ensure_anthropic_metadata(body: &mut Value, user_id: &str) {
     }
 }
 
-fn build_connectivity_url(
+pub(crate) fn build_connectivity_url(
     npm: &str,
     base_url: &str,
     model_id: &str,
@@ -1052,7 +1052,7 @@ fn merge_json(base: &mut Value, overrides: &Value) {
     }
 }
 
-fn build_default_body(
+pub(crate) fn build_default_body(
     request: &ConnectivityTestRequest,
     model_id: &str,
     anthropic_user_id: Option<&str>,

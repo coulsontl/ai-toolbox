@@ -1249,70 +1249,6 @@
   justify-content: center;
 }
 
-.testModelCell {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 3px 8px;
-}
-
-.testModelId {
-  overflow: hidden;
-  max-width: 100%;
-  color: var(--pl-text-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.4;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.testModelName {
-  overflow: hidden;
-  max-width: 100%;
-  color: var(--pl-text-muted);
-  font-size: 10px;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.modelApiIdBadge {
-  display: inline-flex;
-  flex: 0 0 auto;
-  max-width: 100%;
-  align-items: center;
-  overflow: hidden;
-  padding: 0 5px;
-  border-radius: var(--pl-radius-tag);
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 9.5px;
-  line-height: 15px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.testDetailCell {
-  min-width: 0;
-  overflow: hidden;
-
-  > span {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-.testDetailIdle {
-  color: var(--pl-text-muted);
-  font-size: 11px;
-}
-
 .testRowActions {
   display: inline-flex;
   align-items: center;
@@ -1360,6 +1296,105 @@
 .testStatusDisabled {
   background: var(--pl-surface-raised);
   color: var(--pl-text-muted);
+}
+
+// ---- model test modal (custom channels and plugin providers) ---------------
+// One model column: "Name (id)" with the id in muted small type, then state.
+
+.modelTestHeader,
+.modelTestRow {
+  display: flex;
+  min-width: 480px;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+}
+
+.modelTestHeader {
+  border-bottom: 1px solid var(--pl-border);
+  background: var(--pl-surface-raised);
+
+  > span {
+    color: var(--pl-text-muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+}
+
+.modelTestRow {
+  border-bottom: 1px solid var(--pl-divider);
+  transition: background-color 150ms var(--pl-ease);
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background: var(--pl-surface-raised);
+  }
+}
+
+.modelTestNameHeader,
+.modelTestModelCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.modelTestModelCell {
+  flex: 1 1 auto;
+}
+
+.modelTestNameLine {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.modelTestName {
+  overflow: hidden;
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelTestIdInline {
+  overflow: hidden;
+  flex: 0 1 auto;
+  color: var(--pl-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelTestState {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+
+  .testStatusPill {
+    align-self: center;
+  }
+}
+
+.modelTestDetail {
+  display: inline-block;
+  overflow: hidden;
+  max-width: 160px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 
 // ---- keys modal -------------------------------------------------------------

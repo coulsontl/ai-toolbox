@@ -1,4 +1,10 @@
-import type { PluginKind, PluginProviderRow, PluginUsage, PluginUsageWindow } from '@/services/pluginsApi';
+import type {
+  PluginKind,
+  PluginProviderModel,
+  PluginProviderRow,
+  PluginUsage,
+  PluginUsageWindow,
+} from '@/services/pluginsApi';
 
 /** Turn an unknown rejection value into one readable line. */
 export const formatPluginError = (error: unknown): string => {
@@ -309,6 +315,15 @@ export const getProviderHealth = (provider: PluginProviderRow): PluginHealth => 
   }
   return provider.fellBack ? 'warning' : 'healthy';
 };
+
+/**
+ * Chat-capable models can be sent a minimal text request. A model that never
+ * declared outputs is treated as chat-capable for backward compatibility.
+ */
+export const pluginModelSupportsChat = (
+  model: Pick<PluginProviderModel, 'outputs' | 'outputsSaid'>,
+): boolean => !model.outputsSaid
+  || (model.outputs ?? []).some((output) => output.toLowerCase() === 'text');
 
 /** Empty market `kind` means Provider, mirroring the Rust mapping. */
 export const getPluginKindCategory = (kind: string | null | undefined): PluginKind => {
