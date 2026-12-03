@@ -120,6 +120,30 @@ pub(crate) fn build_launch_profile(
         });
     }
 
+    // Safe-profile providers talk to strict native Responses upstreams
+    // (Doubao/Ark). Codex goal mode would otherwise inject a call_id-less
+    // `function_call_output` and fail the whole request with
+    // `tool_call_id is not found` (openai/codex#62665); the base config may
+    // have the feature enabled, so the launch overlay must override it.
+    let feature_overrides =
+        super::commands::codex_feature_overrides_for_tool_profile(catalog_tool_profile);
+    if !feature_overrides.is_empty() {
+        match table
+            .entry("features".to_string())
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+        {
+            Some(features) => {
+                for (key, enabled) in feature_overrides {
+                    features.insert((*key).to_string(), toml::Value::Boolean(*enabled));
+                }
+            }
+            None => log::warn!(
+                "[Codex] launch profile [features] is not a table; managed feature overrides skipped"
+            ),
+        }
+    }
+
     let old_provider_id = table
         .get("model_provider")
         .and_then(toml::Value::as_str)
@@ -507,6 +531,49 @@ env_key = "OPENAI_API_KEY"
             Some("sk-test")
         );
         assert!(provider.get("env_key").is_none());
+    }
+
+    #[test]
+    fn safe_profile_launch_disables_untrusted_as_tool_output() {
+        let config = r#"
+model = "doubao-seed-2-1-pro"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "DouBao"
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+wire_api = "responses"
+"#;
+        let profile = build_launch_profile(
+            "p1",
+            "DouBao",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::NativeSafe,
+        )
+        .unwrap();
+        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
+        assert_eq!(
+            parsed["features"]["untrusted_as_tool_output"].as_bool(),
+            Some(false)
+        );
+
+        let full_profile = build_launch_profile(
+            "p1",
+            "DouBao",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+        )
+        .unwrap();
+        let full_parsed: toml::Value = toml::from_str(&full_profile.toml).unwrap();
+        assert!(full_parsed
+            .as_table()
+            .unwrap()
+            .get("features")
+            .and_then(toml::Value::as_table)
+            .and_then(|features| features.get("untrusted_as_tool_output"))
+            .is_none());
     }
 
     #[test]
