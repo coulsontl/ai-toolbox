@@ -3375,6 +3375,7 @@ fn build_written_codex_config_toml(
 fn build_managed_codex_config(
     provider_settings_config: &str,
     common_toml: Option<&str>,
+    feature_overrides: &[(&'static str, bool)],
 ) -> Result<String, String> {
     let provider_config = parse_codex_settings_config(provider_settings_config)?;
     let provider_toml = provider_config
@@ -3394,7 +3395,39 @@ fn build_managed_codex_config(
 
     let mut managed_document = parse_toml_document(&merged_toml, "managed config")?;
     strip_protected_top_level_toml_keys(&mut managed_document);
+    // Applied last so a compatibility override always wins over the provider
+    // and common config; Codex would otherwise reject the provider's requests.
+    apply_codex_feature_overrides(&mut managed_document, feature_overrides);
     Ok(managed_document.to_string())
+}
+
+/// Write managed `[features]` keys into the projected config.
+///
+/// `[features]` is not a protected section except for `features.plugins`
+/// (stripped earlier), so these keys stay part of the managed snapshot and are
+/// removed again by the `previous_managed` diff when the user switches
+/// providers.
+fn apply_codex_feature_overrides(
+    document: &mut toml_edit::DocumentMut,
+    feature_overrides: &[(&'static str, bool)],
+) {
+    if feature_overrides.is_empty() {
+        return;
+    }
+    let Some(features_table) = document
+        .as_table_mut()
+        .entry("features")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+    else {
+        log::warn!(
+            "[Codex] config.toml [features] is not a table; managed feature overrides skipped"
+        );
+        return;
+    };
+    for (key, enabled) in feature_overrides {
+        features_table.insert(*key, toml_edit::value(*enabled));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5014,6 +5047,25 @@ fn codex_catalog_tool_profile_for_provider(provider: &CodexProvider) -> CodexCat
         .unwrap_or(CodexCatalogToolProfile::Full)
 }
 
+/// Codex goal mode renders its injected objective as a standalone named
+/// `function_call_output` without a `call_id` (openai/codex#62665). Strict
+/// native Responses upstreams such as Volcengine Ark reject the request with
+/// `tool_call_id is not found`, and direct mode has no gateway history repair
+/// in front of it. Providers on the safe native Responses profile get Codex's
+/// official opt-out written into their managed config, so the objective travels
+/// as a normal message instead of a tool output.
+const CODEX_UNTRUSTED_AS_TOOL_OUTPUT_FEATURE: &str = "untrusted_as_tool_output";
+
+pub(crate) fn codex_feature_overrides_for_tool_profile(
+    tool_profile: CodexCatalogToolProfile,
+) -> &'static [(&'static str, bool)] {
+    if tool_profile == CodexCatalogToolProfile::NativeSafe {
+        &[(CODEX_UNTRUSTED_AS_TOOL_OUTPUT_FEATURE, false)]
+    } else {
+        &[]
+    }
+}
+
 /// Build the catalog JSON for one provider's model specs.
 ///
 /// DeepSeek publishes an OFFICIAL Codex models.json for its native
@@ -5115,10 +5167,14 @@ fn write_codex_catalog_file_atomic(catalog_path: &Path, catalog: &Value) -> Resu
 
 async fn get_managed_codex_config_for_provider(
     db: &crate::db::SqliteDbState,
-    provider_settings_config: &str,
+    provider: &CodexProvider,
 ) -> Result<String, String> {
     let common_toml = get_codex_common_toml(db).await?;
-    build_managed_codex_config(provider_settings_config, common_toml.as_deref())
+    build_managed_codex_config(
+        &provider.settings_config,
+        common_toml.as_deref(),
+        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(provider)),
+    )
 }
 
 async fn get_managed_codex_config_for_provider_cleanup(
@@ -5130,8 +5186,7 @@ async fn get_managed_codex_config_for_provider_cleanup(
         .get("auth")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    let managed_config =
-        get_managed_codex_config_for_provider(db, &provider.settings_config).await?;
+    let managed_config = get_managed_codex_config_for_provider(db, provider).await?;
     // Mirror the apply path's projection: the cleanup diff removes exactly the
     // fields that were written to disk, so previous_managed must be projected
     // with the same preserve flag (and the same requires_openai_auth rule) as
@@ -5167,8 +5222,7 @@ async fn get_managed_codex_config_for_provider_cleanup_with_unified_history(
         .get("auth")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    let managed_config =
-        get_managed_codex_config_for_provider(db, &provider.settings_config).await?;
+    let managed_config = get_managed_codex_config_for_provider(db, provider).await?;
     let preserve_official_auth =
         should_preserve_codex_official_auth(provider, load_codex_auth_preservation_enabled(db)?);
     let requires_openai_auth_mode = provider_config
@@ -5535,8 +5589,11 @@ async fn apply_config_to_file_with_previous_managed_config(
     let auth_preservation_enabled = load_codex_auth_preservation_enabled(db)?;
     let preserve_official_auth =
         should_preserve_codex_official_auth(&provider, auth_preservation_enabled);
-    let managed_config =
-        build_managed_codex_config(&provider.settings_config, common_toml.as_deref())?;
+    let managed_config = build_managed_codex_config(
+        &provider.settings_config,
+        common_toml.as_deref(),
+        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(&provider)),
+    )?;
     let requires_openai_auth_mode = provider_config
         .as_object()
         .map(resolve_codex_requires_openai_auth_mode)
@@ -6346,13 +6403,13 @@ pub async fn read_codex_settings(
 mod tests {
     use super::{
         aggregate_catalog_from_entries, aggregate_site_model_specs, append_toml_configs,
-        build_codex_launch_catalog, build_written_codex_config_toml,
+        build_codex_launch_catalog, build_managed_codex_config, build_written_codex_config_toml,
         capture_codex_pre_aggregate_catalog,
         codex_aggregate_catalog_entries, codex_aggregate_catalog_entries_with_failover,
         codex_aggregate_slug_table, codex_catalog_display_name,
         codex_catalog_effective_input_modalities, codex_catalog_model_specs,
-        codex_catalog_tool_profile_for_provider, codex_model_catalog_entry,
-        codex_tool_profile_from_preset_value,
+        codex_catalog_tool_profile_for_provider, codex_feature_overrides_for_tool_profile,
+        codex_model_catalog_entry, codex_tool_profile_from_preset_value,
         ensure_codex_model_catalog_pointer, extract_codex_common_config_from_settings_toml,
         extract_provider_settings_for_storage, fill_template_fields_from_static,
         heal_dangling_codex_model_provider, infer_codex_provider_category_from_settings,
@@ -6875,6 +6932,119 @@ wire_api = "responses"
             codex_catalog_tool_profile_for_provider(&full_provider),
             CodexCatalogToolProfile::Full
         );
+    }
+
+    #[test]
+    fn managed_config_writes_untrusted_as_tool_output_message_for_safe_profile() {
+        let ark_settings = settings_config_with_toml(ARK_RESPONSES_CONFIG);
+        let safe_provider = codex_provider_for_catalog_profile(
+            "custom",
+            &ark_settings,
+            Some(json!({ "codexResponsesToolProfile": "safe" })),
+        );
+        let safe_managed = build_managed_codex_config(
+            &safe_provider.settings_config,
+            None,
+            codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
+                &safe_provider,
+            )),
+        )
+        .unwrap();
+        let safe_document: DocumentMut = safe_managed.parse().unwrap();
+        assert_eq!(
+            safe_document["features"]["untrusted_as_tool_output"].as_bool(),
+            Some(false)
+        );
+
+        let full_provider = codex_provider_for_catalog_profile(
+            "custom",
+            &ark_settings,
+            Some(json!({ "codexResponsesToolProfile": "full" })),
+        );
+        let full_managed = build_managed_codex_config(
+            &full_provider.settings_config,
+            None,
+            codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
+                &full_provider,
+            )),
+        )
+        .unwrap();
+        let full_document: DocumentMut = full_managed.parse().unwrap();
+        assert!(full_document
+            .get("features")
+            .and_then(|features| features.get("untrusted_as_tool_output"))
+            .is_none());
+    }
+
+    #[test]
+    fn managed_config_safe_profile_overrides_common_goal_context_feature() {
+        let ark_settings = settings_config_with_toml(ARK_RESPONSES_CONFIG);
+        let safe_provider = codex_provider_for_catalog_profile(
+            "custom",
+            &ark_settings,
+            Some(json!({ "codexResponsesToolProfile": "safe" })),
+        );
+        let managed = build_managed_codex_config(
+            &safe_provider.settings_config,
+            Some("[features]\nuntrusted_as_tool_output = true\n"),
+            codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
+                &safe_provider,
+            )),
+        )
+        .unwrap();
+        let document: DocumentMut = managed.parse().unwrap();
+        assert_eq!(
+            document["features"]["untrusted_as_tool_output"].as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn written_config_keeps_safe_profile_feature_and_runtime_plugins() {
+        let ark_settings = settings_config_with_toml(ARK_RESPONSES_CONFIG);
+        let safe_provider = codex_provider_for_catalog_profile(
+            "custom",
+            &ark_settings,
+            Some(json!({ "codexResponsesToolProfile": "safe" })),
+        );
+        let managed = build_managed_codex_config(
+            &safe_provider.settings_config,
+            None,
+            codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
+                &safe_provider,
+            )),
+        )
+        .unwrap();
+
+        let written = build_written_codex_config_toml(
+            "model_provider = \"old\"\n\n[features]\nplugins = true\n",
+            None,
+            &managed,
+            false,
+        )
+        .unwrap();
+        let document: DocumentMut = written.parse().unwrap();
+        assert_eq!(
+            document["features"]["untrusted_as_tool_output"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(document["features"]["plugins"].as_bool(), Some(true));
+
+        // Switching away removes the managed key but leaves the runtime-owned
+        // feature switch alone.
+        let switched = build_written_codex_config_toml(
+            "[features]\nplugins = true\nuntrusted_as_tool_output = false\n",
+            Some(&managed),
+            "model_provider = \"next\"\n",
+            false,
+        )
+        .unwrap();
+        let switched_document: DocumentMut = switched.parse().unwrap();
+        assert!(switched_document
+            .get("features")
+            .and_then(|features| features.get("untrusted_as_tool_output"))
+            .is_none());
+        assert_eq!(switched_document["features"]["plugins"].as_bool(), Some(true));
     }
 
     #[test]
