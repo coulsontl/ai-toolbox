@@ -1328,7 +1328,9 @@ fn reference_anthropic_request_semantics_convert_exactly() {
     assert_eq!(responses["instructions"], "You are a helpful assistant.");
     assert_eq!(responses["input"][0]["content"][0]["type"], "input_text");
     assert_eq!(responses["input"][0]["content"][1]["type"], "input_image");
-    assert_eq!(responses["stop"], json!(["Human:", "Assistant:"]));
+    // The Responses API has no `stop` parameter; the value is dropped and
+    // reported by `check_lossy_conversion` instead.
+    assert!(responses.get("stop").is_none());
     assert_eq!(responses["tool_choice"], "required");
     assert_eq!(responses["tools"][0]["name"], "get_weather");
 
@@ -14014,4 +14016,365 @@ fn chat_zero_usage_only_then_eof_preserves_finish_reason_across_targets() {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn responses_target_never_writes_stop_for_any_source() {
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "gpt-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END", "STOP"]
+        }),
+    )
+    .unwrap();
+    assert!(chat.get("stop").is_none());
+
+    let anthropic = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop_sequences": ["END"]
+        }),
+    )
+    .unwrap();
+    assert!(anthropic.get("stop").is_none());
+
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "gemini-2.5-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"stopSequences": ["END"]}
+        }),
+    )
+    .unwrap();
+    assert!(gemini.get("stop").is_none());
+
+    for (source, value) in [
+        (
+            AiProtocol::OpenAiChat,
+            json!({"model": "gpt-5", "messages": [], "stop": "END"}),
+        ),
+        (
+            AiProtocol::AnthropicMessages,
+            json!({"model": "claude", "max_tokens": 8, "messages": [], "stop_sequences": ["END"]}),
+        ),
+        (
+            AiProtocol::GeminiNative,
+            json!({"contents": [], "generationConfig": {"stopSequences": ["END"]}}),
+        ),
+    ] {
+        let issues = crate::coding::proxy_gateway::transformer::check_lossy_conversion(
+            ConversionRoute::new(source, AiProtocol::OpenAiResponses),
+            &value,
+        );
+        assert_eq!(issues.len(), 1, "source={source:?}");
+        assert!(issues[0].message.contains("stop sequences"));
+    }
+}
+
+#[test]
+fn gemini_response_schema_is_normalized_for_chat_and_responses() {
+    let source = json!({
+        "model": "gemini-2.5-pro",
+        "contents": [{"role": "user", "parts": [{"text": "return json"}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "propertyOrdering": ["name", "note"],
+                "properties": {
+                    "name": {"type": "STRING"},
+                    "note": {"type": "STRING", "nullable": true},
+                    "nested": {
+                        "type": "OBJECT",
+                        "nullable": true,
+                        "properties": {"flag": {"type": "BOOLEAN"}}
+                    }
+                },
+                "required": ["name"]
+            }
+        }
+    });
+
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+        source.clone(),
+    )
+    .unwrap();
+    let format = &chat["response_format"];
+    assert_eq!(format["type"], "json_schema");
+    assert_eq!(format["json_schema"]["name"], "gemini_response");
+    let schema = &format["json_schema"]["schema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["properties"]["name"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["note"]["type"],
+        json!(["string", "null"])
+    );
+    assert_eq!(
+        schema["properties"]["nested"]["type"],
+        json!(["object", "null"])
+    );
+    assert_eq!(
+        schema["properties"]["nested"]["properties"]["flag"]["type"],
+        "boolean"
+    );
+    assert!(schema.get("propertyOrdering").is_none());
+    assert!(schema["properties"]["note"].get("nullable").is_none());
+
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiResponses),
+        source,
+    )
+    .unwrap();
+    let format = &responses["text"]["format"];
+    assert_eq!(format["type"], "json_schema");
+    assert_eq!(format["name"], "gemini_response");
+    assert_eq!(format["schema"]["type"], "object");
+    assert_eq!(
+        format["schema"]["properties"]["note"]["type"],
+        json!(["string", "null"])
+    );
+}
+
+#[test]
+fn gemini_response_json_schema_is_kept_as_standard_json_schema() {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"ok": {"type": "boolean"}}
+    });
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "gemini-2.5-pro",
+            "contents": [{"role": "user", "parts": [{"text": "return json"}]}],
+            "generationConfig": {"responseJsonSchema": schema.clone()}
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(responses["text"]["format"]["name"], "gemini_response");
+    assert_eq!(responses["text"]["format"]["schema"], schema);
+}
+
+#[test]
+fn gemini_stream_without_usage_delays_chat_finish_until_the_usage_tail() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::GeminiNative,
+        AiProtocol::OpenAiChat,
+    ));
+    let content = push_stream_chunk(
+        &mut kernel,
+        "data: {\"responseId\":\"g1\",\"modelVersion\":\"m\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    assert!(content.contains("\"content\":\"hello\""));
+    assert!(
+        !content.contains("\"finish_reason\":\"stop\""),
+        "a usage-less finish must be delayed: {content}"
+    );
+    assert!(!content.contains("data: [DONE]"));
+
+    let tail = push_stream_chunk(
+        &mut kernel,
+        "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}\n\n",
+    );
+    assert!(tail.ends_with("data: [DONE]\n\n"), "tail={tail}");
+    let values = sse_data_values(&tail);
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["choices"][0]["finish_reason"], "stop");
+    assert_eq!(values[0]["usage"]["prompt_tokens"], 10);
+    assert_eq!(values[0]["usage"]["completion_tokens"], 2);
+    assert!(
+        values.iter().all(|value| value["choices"]
+            .as_array()
+            .is_some_and(|choices| !choices.is_empty())),
+        "no empty choices frame is allowed: {tail}"
+    );
+    assert!(finish_stream(&mut kernel).is_empty());
+}
+
+#[test]
+fn gemini_stream_max_tokens_survives_the_usage_tail_on_chat_target() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::GeminiNative,
+        AiProtocol::OpenAiChat,
+    ));
+    let content = push_stream_chunk(
+        &mut kernel,
+        "data: {\"responseId\":\"g1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n",
+    );
+    assert!(
+        !content.contains("\"finish_reason\":\""),
+        "a usage-less finish must be delayed: {content}"
+    );
+
+    let tail = push_stream_chunk(
+        &mut kernel,
+        "data: {\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":1,\"totalTokenCount\":5}}\n\n",
+    );
+    let values = sse_data_values(&tail);
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["choices"][0]["finish_reason"], "length");
+    assert_eq!(values[0]["usage"]["prompt_tokens"], 4);
+    assert!(tail.ends_with("data: [DONE]\n\n"));
+}
+
+#[test]
+fn gemini_stream_finish_without_usage_still_completes_at_eof_on_chat_target() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::GeminiNative,
+        AiProtocol::OpenAiChat,
+    ));
+    let pending = push_stream_chunk(
+        &mut kernel,
+        "data: {\"responseId\":\"g1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    assert!(
+        !pending.contains("\"finish_reason\":\""),
+        "a usage-less finish must be delayed: {pending}"
+    );
+
+    let terminal = finish_stream(&mut kernel);
+    assert!(
+        terminal.ends_with("data: [DONE]\n\n"),
+        "terminal={terminal}"
+    );
+    let values = sse_data_values(&terminal);
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["choices"][0]["finish_reason"], "stop");
+    assert!(finish_stream(&mut kernel).is_empty());
+}
+
+#[test]
+fn chat_usage_reads_top_level_cache_and_reasoning_counters_for_anthropic() {
+    let response = |cached_key: &str, cached: u64| {
+        json!({
+            "id": "chat-usage",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "total_tokens": 14,
+                (cached_key): cached,
+                "reasoning_tokens": 2
+            }
+        })
+    };
+
+    let top_level_cached = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        response("cached_tokens", 3),
+    )
+    .unwrap();
+    assert_eq!(top_level_cached["usage"]["cache_read_input_tokens"], 3);
+    assert_eq!(top_level_cached["usage"]["input_tokens"], 7);
+    assert_eq!(
+        top_level_cached["usage"]["output_tokens_details"]["thinking_tokens"],
+        2
+    );
+
+    let deepseek = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        response("prompt_cache_hit_tokens", 9),
+    )
+    .unwrap();
+    assert_eq!(deepseek["usage"]["cache_read_input_tokens"], 9);
+    assert_eq!(deepseek["usage"]["input_tokens"], 1);
+    assert_eq!(
+        deepseek["usage"]["output_tokens_details"]["thinking_tokens"],
+        2
+    );
+
+    let gemini = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        response("prompt_cache_hit_tokens", 9),
+    )
+    .unwrap();
+    assert_eq!(gemini["usageMetadata"]["cachedContentTokenCount"], 9);
+    assert_eq!(gemini["usageMetadata"]["thoughtsTokenCount"], 2);
+}
+
+#[test]
+fn chat_stream_usage_reads_top_level_prompt_cache_hit_tokens() {
+    let mut anthropic = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::AnthropicMessages,
+    ));
+    let start = push_stream_chunk(
+        &mut anthropic,
+        "data: {\"id\":\"chat-usage\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
+    );
+    assert!(start.contains("message_start"));
+    let pending = push_stream_chunk(
+        &mut anthropic,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    assert!(!pending.contains("message_delta"));
+    let tail = push_stream_chunk(
+        &mut anthropic,
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_cache_hit_tokens\":9}}\n\n",
+    );
+    let values = sse_data_values(&tail);
+    assert_eq!(values[0]["type"], "message_delta");
+    assert_eq!(values[0]["usage"]["cache_read_input_tokens"], 9);
+    assert_eq!(values[0]["usage"]["input_tokens"], 1);
+
+    let mut gemini = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::GeminiNative,
+    ));
+    let _ = push_stream_chunk(
+        &mut gemini,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let tail = push_stream_chunk(
+        &mut gemini,
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_cache_hit_tokens\":9}}\n\n",
+    );
+    let values = sse_data_values(&tail);
+    assert_eq!(values[0]["usageMetadata"]["cachedContentTokenCount"], 9);
+}
+
+#[test]
+fn gemini_response_omits_empty_response_id_and_model_version() {
+    let empty = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }]
+        }),
+    )
+    .unwrap();
+    assert!(empty.get("responseId").is_none());
+    assert!(empty.get("modelVersion").is_none());
+
+    let populated = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        json!({
+            "id": "chat-1",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(populated["responseId"], "chat-1");
+    assert_eq!(populated["modelVersion"], "model-a");
 }

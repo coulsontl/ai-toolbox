@@ -4,7 +4,7 @@ use crate::coding::proxy_gateway::transformer::llm::{
 use crate::coding::proxy_gateway::transformer::shared::system_messages::is_instruction_role;
 use crate::coding::proxy_gateway::transformer::shared::{
     downgrade_instruction_message, instruction_hoist_plan, placement_for_api_format,
-    should_emit_openai_request_metadata, stop_from_value, stop_to_value, tool_choice_from_openai,
+    should_emit_openai_request_metadata, stop_from_value, tool_choice_from_openai,
     tool_choice_to_responses,
 };
 use serde_json::{json, Map, Value};
@@ -331,9 +331,10 @@ pub fn llm_request_to_responses(request: Request) -> Value {
     if let Some(stream) = request.stream {
         body["stream"] = json!(stream);
     }
-    if let Some(stop) = stop_to_value(request.stop) {
-        body["stop"] = stop;
-    }
+    // The OpenAI Responses API has no `stop` parameter; sending one makes the
+    // official upstream reject the request with a 400. The IR still carries
+    // `stop` so other targets can render it, and `check_lossy_conversion`
+    // reports the drop for Responses targets.
     let default_non_strict_for_anthropic = request.api_format == Some(ApiFormat::AnthropicMessages);
     let tools = request
         .tools

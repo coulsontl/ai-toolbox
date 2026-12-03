@@ -397,6 +397,46 @@ fn safe_unsent_argument_suffix(arguments: &str, emitted_len: usize) -> String {
     arguments.to_string()
 }
 
+/// Rank a finish reason so a generic `stop` never overwrites a more specific
+/// reason already staged before the upstream's usage tail arrives.
+fn chat_finish_reason_specificity(reason: Option<&str>) -> u8 {
+    match reason {
+        Some(
+            "tool_calls"
+            | "length"
+            | "max_tokens"
+            | "model_context_window_exceeded"
+            | "content_filter"
+            | "sensitive"
+            | "refusal"
+            | "cancelled"
+            | "canceled"
+            | "pause_turn"
+            | "stop_sequence"
+            | "tool_use"
+            | "function_call",
+        ) => 2,
+        Some("stop") | Some("end_turn") | None => 0,
+        Some(_) => 1,
+    }
+}
+
+fn merge_chat_finish_reason(pending: Option<String>, incoming: Option<String>) -> Option<String> {
+    match (pending, incoming) {
+        (Some(pending), Some(incoming)) => {
+            if chat_finish_reason_specificity(Some(&incoming))
+                > chat_finish_reason_specificity(Some(&pending))
+            {
+                Some(incoming)
+            } else {
+                Some(pending)
+            }
+        }
+        (Some(pending), None) => Some(pending),
+        (None, incoming) => incoming,
+    }
+}
+
 impl SourceStreamState {
     fn parse(
         &mut self,
@@ -1888,6 +1928,7 @@ fn unified_value_to_usage(usage: &Value) -> Usage {
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
         .or_else(|| usage.get("cached_tokens"))
+        .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cache_write_tokens = usage
@@ -2109,6 +2150,7 @@ fn chat_usage_has_positive_counter(usage: &Value) -> bool {
         "/cache_creation_input_tokens",
         "/prompt_cache_hit_tokens",
         "/prompt_cache_miss_tokens",
+        "/reasoning_tokens",
         "/cache_creation/ephemeral_5m_input_tokens",
         "/cache_creation/ephemeral_1h_input_tokens",
         "/prompt_tokens_details/audio_tokens",
@@ -2200,6 +2242,8 @@ fn chat_usage_to_responses(usage: Option<&Value>) -> Value {
     let cached_tokens = usage
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| usage.get("cached_tokens"))
+        .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cache_write_tokens = usage
@@ -2212,6 +2256,7 @@ fn chat_usage_to_responses(usage: Option<&Value>) -> Value {
     let reasoning_tokens = usage
         .pointer("/completion_tokens_details/reasoning_tokens")
         .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
+        .or_else(|| usage.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
@@ -2329,6 +2374,12 @@ struct TargetStreamState {
     open_anthropic_tools: HashMap<usize, TargetAnthropicToolState>,
     open_anthropic_current_tool_index: Option<usize>,
     pending_anthropic_stop_reason: Option<String>,
+    /// Chat targets delay a usage-less finish (mirroring Anthropic/Responses/
+    /// Gemini targets) so a later real usage tail can be carried on the single
+    /// terminal choice chunk. The more specific reason wins: `tool_calls` /
+    /// `length` must survive a later generic `stop`.
+    pending_chat_finish_reason: Option<String>,
+    pending_chat_service_tier: Option<String>,
     /// Tracks Chat target tool indices already opened (`value = name_emitted`)
     /// so subsequent argument deltas omit repeated `id`/`type`/`name`.
     emitted_chat_tools: HashMap<usize, bool>,
@@ -2444,6 +2495,10 @@ impl TargetStreamState {
         }
         if target == AiProtocol::GeminiNative {
             return self.finish_gemini_response(None, None, true);
+        }
+        if target == AiProtocol::OpenAiChat {
+            // EOF force-finalizes even when the upstream never sent usage.
+            return self.write_chat_finish(None, None, None, true);
         }
         self.write(
             target,
@@ -3589,49 +3644,69 @@ impl TargetStreamState {
                 reason,
                 usage,
                 service_tier,
-            } => {
-                if reason.as_deref() == Some("error") {
-                    return self.write_stream_error(
-                        AiProtocol::OpenAiChat,
-                        "response_error".to_string(),
-                        "Response failed".to_string(),
-                    );
-                }
-                if self.finished {
-                    return Vec::new();
-                }
-                let mut out = self.ensure_chat_start();
-                self.finished = true;
-                // Chat target contract: usage/service_tier are metadata on the
-                // terminal choice chunk, never a separate `choices: []` frame.
-                // The OpenAI include_usage spec allows that empty-choices tail,
-                // but strict clients (Antigravity's hub parser) reject the
-                // whole turn on it. Normalize source-protocol usage keys
-                // (input_tokens/output_tokens) into Chat shape; the tier echo
-                // stays top-level so the gateway's usage collector — which
-                // observes the converted stream — still bills it.
-                let finish_reason = match reason.as_deref() {
-                    Some("length") => "length",
-                    Some("tool_calls") => "tool_calls",
-                    Some("refusal") | Some("content_filter") | Some("sensitive") => {
-                        "content_filter"
-                    }
-                    Some("cancelled") | Some("canceled") => "cancelled",
-                    _ => "stop",
-                };
-                let mut finish_chunk = self.chat_chunk_value(json!({}), Some(finish_reason));
-                if let Some(usage) = usage.as_ref() {
-                    finish_chunk["usage"] =
-                        llm_usage_to_unified_value(&unified_value_to_usage(usage));
-                }
-                if let Some(service_tier) = service_tier.as_ref() {
-                    finish_chunk["service_tier"] = json!(service_tier);
-                }
-                out.push(sse_event(None, &finish_chunk));
-                out.push(sse_done());
-                out
-            }
+            } => self.write_chat_finish(reason, usage, service_tier, false),
         }
+    }
+
+    fn write_chat_finish(
+        &mut self,
+        reason: Option<String>,
+        usage: Option<Value>,
+        service_tier: Option<String>,
+        force: bool,
+    ) -> Vec<Vec<u8>> {
+        if reason.as_deref() == Some("error") {
+            return self.write_stream_error(
+                AiProtocol::OpenAiChat,
+                "response_error".to_string(),
+                "Response failed".to_string(),
+            );
+        }
+        if self.finished {
+            return Vec::new();
+        }
+        // A Chat provider may report finish_reason before its final usage
+        // chunk. Keep the reason staged (and emit nothing) until real usage
+        // arrives or EOF force-finalizes; otherwise the terminal choice would
+        // lose the upstream usage entirely.
+        if usage.is_none() && !force {
+            self.pending_chat_finish_reason =
+                merge_chat_finish_reason(self.pending_chat_finish_reason.take(), reason);
+            if let Some(service_tier) = service_tier {
+                self.pending_chat_service_tier = Some(service_tier);
+            }
+            return Vec::new();
+        }
+
+        let reason = merge_chat_finish_reason(self.pending_chat_finish_reason.take(), reason);
+        let service_tier = service_tier.or_else(|| self.pending_chat_service_tier.take());
+        let mut out = self.ensure_chat_start();
+        self.finished = true;
+        // Chat target contract: usage/service_tier are metadata on the
+        // terminal choice chunk, never a separate `choices: []` frame.
+        // The OpenAI include_usage spec allows that empty-choices tail,
+        // but strict clients (Antigravity's hub parser) reject the
+        // whole turn on it. Normalize source-protocol usage keys
+        // (input_tokens/output_tokens) into Chat shape; the tier echo
+        // stays top-level so the gateway's usage collector — which
+        // observes the converted stream — still bills it.
+        let finish_reason = match reason.as_deref() {
+            Some("length") | Some("max_tokens") | Some("model_context_window_exceeded") => "length",
+            Some("tool_calls") => "tool_calls",
+            Some("refusal") | Some("content_filter") | Some("sensitive") => "content_filter",
+            Some("cancelled") | Some("canceled") => "cancelled",
+            _ => "stop",
+        };
+        let mut finish_chunk = self.chat_chunk_value(json!({}), Some(finish_reason));
+        if let Some(usage) = usage.as_ref() {
+            finish_chunk["usage"] = llm_usage_to_unified_value(&unified_value_to_usage(usage));
+        }
+        if let Some(service_tier) = service_tier.as_ref() {
+            finish_chunk["service_tier"] = json!(service_tier);
+        }
+        out.push(sse_event(None, &finish_chunk));
+        out.push(sse_done());
+        out
     }
 
     fn chat_chunk(&self, delta: Value, finish_reason: Option<&str>) -> Vec<u8> {

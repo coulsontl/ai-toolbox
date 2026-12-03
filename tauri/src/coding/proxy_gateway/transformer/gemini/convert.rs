@@ -1151,22 +1151,127 @@ fn gemini_3_thinking_level(model: &str, reasoning_effort: &str, budget_tokens: i
     }
 }
 
+const GEMINI_RESPONSE_SCHEMA_NAME: &str = "gemini_response";
+
 fn gemini_response_format(config: &Value) -> Option<Value> {
-    if let Some(schema) = config
-        .get("responseJsonSchema")
-        .or_else(|| config.get("responseSchema"))
-        .cloned()
-    {
-        return Some(json!({
-            "type": "json_schema",
-            "json_schema": {
-                "schema": schema
-            }
-        }));
+    // `responseJsonSchema` is already standard JSON Schema; `responseSchema`
+    // is Gemini/OpenAPI 3.0 dialect and must be normalized before any OpenAI
+    // target consumes it. Both need a stable `name`, which OpenAI json_schema
+    // targets require (AxonHub inbound_convert.go 312-325).
+    if let Some(schema) = config.get("responseJsonSchema").cloned() {
+        return Some(gemini_json_schema_response_format(schema));
+    }
+    if let Some(schema) = config.get("responseSchema").cloned() {
+        return Some(gemini_json_schema_response_format(
+            normalize_gemini_response_schema(schema),
+        ));
     }
 
     let mime = config.get("responseMimeType").and_then(Value::as_str)?;
     (mime == "application/json").then(|| json!({ "type": "json_object" }))
+}
+
+fn gemini_json_schema_response_format(schema: Value) -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": GEMINI_RESPONSE_SCHEMA_NAME,
+            "schema": schema
+        }
+    })
+}
+
+/// Normalize a Gemini `responseSchema` (an OpenAPI 3.0 / Gemini Schema
+/// subset) into standard JSON Schema:
+///
+/// - schema `type` strings are lower-cased (`OBJECT` -> `object`);
+/// - `nullable: true` widens `type` with `"null"` and the keyword is removed;
+/// - Gemini-only `propertyOrdering` is removed.
+///
+/// Only schema-bearing keywords are recursed into, so literal values inside
+/// `default` / `example` / `enum` / `const` are never rewritten.
+fn normalize_gemini_response_schema(value: Value) -> Value {
+    match value {
+        Value::Object(mut object) => {
+            let nullable = object
+                .remove("nullable")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            object.remove("propertyOrdering");
+            let normalized_type = match object.remove("type") {
+                Some(Value::String(text)) => Some(json!(text.to_ascii_lowercase())),
+                Some(Value::Array(items)) => Some(Value::Array(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            Value::String(text) => json!(text.to_ascii_lowercase()),
+                            other => other,
+                        })
+                        .collect(),
+                )),
+                Some(other) => Some(other),
+                None => None,
+            };
+            if let Some(mut normalized_type) = normalized_type {
+                if nullable {
+                    normalized_type = match normalized_type {
+                        Value::Array(mut items) => {
+                            if !items.iter().any(|item| item.as_str() == Some("null")) {
+                                items.push(json!("null"));
+                            }
+                            Value::Array(items)
+                        }
+                        Value::String(text) => json!([text, "null"]),
+                        other => other,
+                    };
+                }
+                object.insert("type".to_string(), normalized_type);
+            }
+
+            for key in [
+                "properties",
+                "patternProperties",
+                "$defs",
+                "definitions",
+                "dependentSchemas",
+            ] {
+                if let Some(Value::Object(map)) = object.get_mut(key) {
+                    for node in map.values_mut() {
+                        *node = normalize_gemini_response_schema(std::mem::take(node));
+                    }
+                }
+            }
+            for key in [
+                "items",
+                "additionalProperties",
+                "not",
+                "if",
+                "then",
+                "else",
+                "contains",
+                "propertyNames",
+            ] {
+                if let Some(node) = object.get_mut(key) {
+                    *node = normalize_gemini_response_schema(std::mem::take(node));
+                }
+            }
+            for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+                if let Some(Value::Array(items)) = object.get_mut(key) {
+                    for node in items.iter_mut() {
+                        *node = normalize_gemini_response_schema(std::mem::take(node));
+                    }
+                }
+            }
+            Value::Object(object)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(normalize_gemini_response_schema)
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 fn response_format_schema_for_gemini(response_format: &Value) -> Option<Value> {
@@ -1695,9 +1800,7 @@ pub fn llm_response_to_gemini(response: Response) -> Value {
     } else {
         response.choices
     };
-    json!({
-        "responseId": response.id,
-        "modelVersion": response.model,
+    let mut body = json!({
         "candidates": choices
             .into_iter()
             .map(|choice| {
@@ -1708,7 +1811,16 @@ pub fn llm_response_to_gemini(response: Response) -> Value {
             })
             .collect::<Vec<_>>(),
         "usageMetadata": llm_usage_to_gemini(response.usage.as_ref())
-    })
+    });
+    // Omit empty identifiers instead of serializing `""`; Gemini clients treat
+    // an empty responseId as invalid.
+    if !response.id.trim().is_empty() {
+        body["responseId"] = json!(response.id);
+    }
+    if !response.model.trim().is_empty() {
+        body["modelVersion"] = json!(response.model);
+    }
+    body
 }
 
 fn gemini_u64_field(usage: &Value, field: &str) -> Option<u64> {

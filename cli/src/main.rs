@@ -5,9 +5,9 @@ mod http_client;
 use std::io::Read;
 
 use args::{
-    Cli, CliCommand, Command, ConfigCommand, ConfigMode, GatewayCommand, ModelCommand,
-    PluginCommand, PluginSettingsFields, PromptCommand, ProviderCommand, ProviderFields,
-    TakeoverMode,
+    ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
+    GatewayCommand, ModelCommand, PluginCommand, PluginSettingsFields, PromptCommand,
+    ProviderCommand, ProviderFields, RouteCommand, RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -104,6 +104,8 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Config { command } => run_config(cli, command),
         Command::Prompt { command } => run_prompt(cli, command),
         Command::Gateway { command } => run_gateway(cli, command),
+        Command::Route { command } => run_route(cli, command),
+        Command::Channel { command } => run_channel(cli, command),
     }
 }
 
@@ -837,6 +839,342 @@ fn run_gateway(cli: &Cli, command: &GatewayCommand) -> Result<Value, Failure> {
     }
 }
 
+fn run_route(cli: &Cli, command: &RouteCommand) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    match command {
+        RouteCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/model-routes", None)?
+            .body),
+        RouteCommand::Get { id } => Ok(client
+            .request(
+                Method::Get,
+                &format!("/v1/plugins/model-routes/{}", encode_segment(id)),
+                None,
+            )?
+            .body),
+        RouteCommand::Create { fields } => {
+            let body = route_body(fields)?;
+            if body
+                .get("modelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+            {
+                return Err(Failure::Usage(
+                    "route create needs --model-id or a 'modelId' in --json-body".to_string(),
+                ));
+            }
+            Ok(client
+                .request(Method::Post, "/v1/plugins/model-routes", Some(&body))?
+                .body)
+        }
+        RouteCommand::Update { id, fields } => {
+            let body = route_body(fields)?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!("/v1/plugins/model-routes/{}", encode_segment(id)),
+                    Some(&body),
+                )?
+                .body)
+        }
+        RouteCommand::Enable { id } => Ok(client
+            .request(
+                Method::Post,
+                &format!("/v1/plugins/model-routes/{}/enable", encode_segment(id)),
+                Some(&json!({})),
+            )?
+            .body),
+        RouteCommand::Disable { id } => Ok(client
+            .request(
+                Method::Post,
+                &format!("/v1/plugins/model-routes/{}/disable", encode_segment(id)),
+                Some(&json!({})),
+            )?
+            .body),
+        RouteCommand::Delete { id } => Ok(client
+            .request(
+                Method::Delete,
+                &format!("/v1/plugins/model-routes/{}", encode_segment(id)),
+                None,
+            )?
+            .body),
+        RouteCommand::Import {
+            json_body,
+            merge_existing,
+        } => {
+            let text = read_source(json_body)?;
+            let parsed: Value = serde_json::from_str(&text).map_err(|error| {
+                Failure::Usage(format!("--json-body is not valid JSON: {error}"))
+            })?;
+            let body = route_import_body(parsed, *merge_existing)?;
+            Ok(client
+                .request(Method::Post, "/v1/plugins/model-routes/import", Some(&body))?
+                .body)
+        }
+        RouteCommand::Settings {
+            strategy,
+            sticky_mode,
+            sticky_ttl,
+            json_body,
+        } => {
+            let patch =
+                route_settings_patch(strategy, sticky_mode, sticky_ttl, json_body)?;
+            // Only a bare `route settings` is a read. An explicit `--json-body`
+            // (even `{}`) is a write and lets the server report the empty patch.
+            let empty_without_body = json_body.is_none()
+                && patch.as_object().is_some_and(|object| object.is_empty());
+            if empty_without_body {
+                Ok(client
+                    .request(Method::Get, "/v1/plugins/model-router/settings", None)?
+                    .body)
+            } else {
+                Ok(client
+                    .request(
+                        Method::Put,
+                        "/v1/plugins/model-router/settings",
+                        Some(&patch),
+                    )?
+                    .body)
+            }
+        }
+    }
+}
+
+fn run_channel(cli: &Cli, command: &ChannelCommand) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    match command {
+        ChannelCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/custom-channels", None)?
+            .body),
+        ChannelCommand::Get { id } => Ok(client
+            .request(
+                Method::Get,
+                &format!("/v1/plugins/custom-channels/{}", encode_segment(id)),
+                None,
+            )?
+            .body),
+        ChannelCommand::Create { fields } => {
+            let body = channel_body(fields)?;
+            ensure_channel_create_fields(&body)?;
+            Ok(client
+                .request(Method::Post, "/v1/plugins/custom-channels", Some(&body))?
+                .body)
+        }
+        ChannelCommand::Update { id, fields } => {
+            let body = channel_body(fields)?;
+            Ok(client
+                .request(
+                    Method::Patch,
+                    &format!("/v1/plugins/custom-channels/{}", encode_segment(id)),
+                    Some(&body),
+                )?
+                .body)
+        }
+        ChannelCommand::Delete { id } => Ok(client
+            .request(
+                Method::Delete,
+                &format!("/v1/plugins/custom-channels/{}", encode_segment(id)),
+                None,
+            )?
+            .body),
+        ChannelCommand::FetchModels { id } => Ok(client
+            .request(
+                Method::Post,
+                &format!(
+                    "/v1/plugins/custom-channels/{}/fetch-models",
+                    encode_segment(id)
+                ),
+                Some(&json!({})),
+            )?
+            .body),
+        ChannelCommand::Test { id, model, api_id } => {
+            if model.trim().is_empty() {
+                return Err(Failure::Usage(
+                    "channel test needs a non-empty --model".to_string(),
+                ));
+            }
+            let body = json!({ "modelId": model, "apiId": api_id });
+            Ok(client
+                .request(
+                    Method::Post,
+                    &format!("/v1/plugins/custom-channels/{}/test", encode_segment(id)),
+                    Some(&body),
+                )?
+                .body)
+        }
+    }
+}
+
+fn route_body(fields: &RouteFields) -> Result<Value, Failure> {
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    if let Some(value) = &fields.model_id {
+        body["modelId"] = json!(value);
+    }
+    if let Some(value) = &fields.display_name {
+        body["displayName"] = json!(value);
+    }
+    if let Some(value) = &fields.developer {
+        body["developer"] = json!(value);
+    }
+    if let Some(value) = &fields.model_type {
+        body["modelType"] = json!(value);
+    }
+    if let Some(value) = &fields.remark {
+        body["remark"] = json!(value);
+    }
+    if let Some(value) = &fields.strategy {
+        body["loadBalancerStrategy"] = json!(value);
+    }
+    if let Some(value) = &fields.sticky_mode {
+        body["stickyMode"] = json!(value);
+    }
+    if let Some(value) = fields.enabled {
+        body["enabled"] = json!(value);
+    }
+    Ok(body)
+}
+
+fn route_import_body(parsed: Value, merge_existing: bool) -> Result<Value, Failure> {
+    match parsed {
+        Value::Array(items) => Ok(json!({
+            "items": items,
+            "mergeExisting": merge_existing,
+        })),
+        Value::Object(mut object) => {
+            if merge_existing {
+                object.insert("mergeExisting".to_string(), Value::Bool(true));
+            }
+            Ok(Value::Object(object))
+        }
+        _ => Err(Failure::Usage(
+            "--json-body must contain a JSON array or object".to_string(),
+        )),
+    }
+}
+
+fn route_settings_patch(
+    strategy: &Option<String>,
+    sticky_mode: &Option<String>,
+    sticky_ttl: &Option<u64>,
+    json_body: &Option<String>,
+) -> Result<Value, Failure> {
+    let mut patch = optional_json_object(json_body.as_deref())?;
+    if let Some(value) = strategy {
+        patch["loadBalancerStrategy"] = json!(value);
+    }
+    if let Some(value) = sticky_mode {
+        patch["stickyMode"] = json!(value);
+    }
+    if let Some(value) = sticky_ttl {
+        patch["stickyTtlSecs"] = json!(value);
+    }
+    Ok(patch)
+}
+
+fn channel_body(fields: &ChannelFields) -> Result<Value, Failure> {
+    if fields.api_key_stdin && fields.json_body.as_deref() == Some("-") {
+        return Err(Failure::Usage(
+            "--api-key-stdin cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    if let Some(value) = &fields.name {
+        body["name"] = json!(value);
+    }
+    if let Some(value) = &fields.protocol {
+        body["protocol"] = json!(value);
+    }
+    if let Some(value) = &fields.base_url {
+        body["baseUrl"] = json!(value);
+    }
+    if let Some(value) = &fields.key_strategy {
+        body["keyStrategy"] = json!(value);
+    }
+    if let Some(value) = &fields.remark {
+        body["remark"] = json!(value);
+    }
+    if let Some(value) = fields.enabled {
+        body["enabled"] = json!(value);
+    }
+    if let Some(api_key) = read_channel_api_key(fields)? {
+        body["apiKey"] = json!(api_key);
+    }
+    Ok(body)
+}
+
+fn read_channel_api_key(fields: &ChannelFields) -> Result<Option<String>, Failure> {
+    let value = if let Some(variable) = &fields.api_key_env {
+        let value = std::env::var(variable)
+            .map_err(|_| Failure::Usage(format!("Environment variable '{variable}' is not set")))?;
+        Some(value)
+    } else if fields.api_key_stdin {
+        Some(read_stdin()?)
+    } else {
+        None
+    };
+    Ok(value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
+}
+
+fn ensure_channel_create_fields(body: &Value) -> Result<(), Failure> {
+    let missing_message = || {
+        Failure::Usage(
+            "channel create requires 'name', 'protocol', 'baseUrl' and an API key \
+             (flags, --api-key-env/--api-key-stdin, or --json-body)"
+                .to_string(),
+        )
+    };
+    for key in ["name", "protocol", "baseUrl"] {
+        if body
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+        {
+            return Err(missing_message());
+        }
+    }
+    // The server accepts `apiKeys` as the initial key list on create.
+    let has_single_key = body
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let has_key_list = body.get("apiKeys").and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.as_str()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+        })
+    });
+    if !has_single_key && !has_key_list {
+        return Err(missing_message());
+    }
+    Ok(())
+}
+
+fn optional_json_object(source: Option<&str>) -> Result<Value, Failure> {
+    match source {
+        Some(source) => {
+            let text = read_source(source)?;
+            let parsed: Value = serde_json::from_str(&text).map_err(|error| {
+                Failure::Usage(format!("--json-body is not valid JSON: {error}"))
+            })?;
+            if !parsed.is_object() {
+                return Err(Failure::Usage(
+                    "--json-body must contain a JSON object".to_string(),
+                ));
+            }
+            Ok(parsed)
+        }
+        None => Ok(Value::Object(Map::new())),
+    }
+}
+
 fn with_scope(path: String, scope: Option<&str>) -> String {
     match scope {
         Some(scope) if !scope.is_empty() => format!("{path}?scope={}", encode_query(scope)),
@@ -1064,6 +1402,63 @@ fn print_human(value: &Value) {
             println!("discovery file: {}", text(object.get("discoveryFile")));
             return;
         }
+        if object.contains_key("loadBalancerStrategy")
+            && object.contains_key("stickyTtlSecs")
+        {
+            println!(
+                "strategy:       {}",
+                text(object.get("loadBalancerStrategy"))
+            );
+            println!("sticky mode:    {}", text(object.get("stickyMode")));
+            println!(
+                "sticky ttl:     {}s",
+                object
+                    .get("stickyTtlSecs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            );
+            println!("endpoint:       {}", text(object.get("endpointUrl")));
+            println!(
+                "gateway:        {}",
+                bool_text(object.get("gatewayRunning"))
+            );
+            return;
+        }
+        if object.contains_key("created")
+            && object.contains_key("skipped")
+            && object.contains_key("routes")
+        {
+            println!(
+                "created:        {}",
+                object
+                    .get("created")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            );
+            println!(
+                "updated:        {}",
+                object
+                    .get("updated")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            );
+            println!(
+                "skipped:        {}",
+                object
+                    .get("skipped")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            );
+            for route in object
+                .get("routes")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                println!("{}", summarize_item(route));
+            }
+            return;
+        }
         if object.contains_key("endpointUrl") && object.contains_key("tools") {
             println!("endpoint:       {}", text(object.get("endpointUrl")));
             println!("alias:          {}", text(object.get("aliasUrl")));
@@ -1099,6 +1494,14 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        // Single custom channel / model route / test result objects carry
+        // nested arrays (`models`, `targets`) and must be matched BEFORE the
+        // generic collection loop below; otherwise `channel get/create/update`
+        // would print `(none)` or a bare model list instead of the channel.
+        if let Some(line) = format_routing_object_human(value, object) {
+            println!("{line}");
+            return;
+        }
         for key in ["clis", "providers", "plugins", "prompts", "models", "items"] {
             if let Some(items) = object.get(key).and_then(Value::as_array) {
                 if items.is_empty() {
@@ -1128,11 +1531,42 @@ fn print_human(value: &Value) {
     );
 }
 
+fn format_routing_object_human(value: &Value, object: &Map<String, Value>) -> Option<String> {
+    if object.contains_key("referencedRouteCount") && !object.contains_key("name") {
+        // `channel delete` returns only `id` + `referencedRouteCount`.
+        return Some(format!(
+            "deleted:        {}  routes={}",
+            text(object.get("id")),
+            object
+                .get("referencedRouteCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ));
+    }
+    if object.contains_key("referencedRouteCount")
+        || (object.contains_key("targets") && object.contains_key("modelId"))
+        || (object.contains_key("success") && object.contains_key("modelId"))
+    {
+        return Some(summarize_item(value));
+    }
+    None
+}
+
 fn summarize_item(item: &Value) -> String {
     let object = match item.as_object() {
         Some(object) => object,
         None => return item.to_string(),
     };
+    // Model routing / custom channel shapes.
+    if object.contains_key("referencedRouteCount") {
+        return summarize_custom_channel(object);
+    }
+    if object.contains_key("success") && object.contains_key("modelId") {
+        return summarize_channel_test(object);
+    }
+    if object.contains_key("targets") && object.contains_key("modelId") {
+        return summarize_model_route(object);
+    }
     // Plugin diagnostics carry their own shapes; summarize them by their
     // stable human fields instead of the generic id/name fallback.
     if object.contains_key("lastOutcome") {
@@ -1251,6 +1685,95 @@ fn summarize_gateway_hook(object: &Map<String, Value>) -> String {
         text(object.get("pluginName")),
         text(object.get("lastOutcome"))
     )
+}
+
+/// `<modelId>  <displayName>  [enabled|disabled]  targets=N  strategy=...`
+fn summarize_model_route(object: &Map<String, Value>) -> String {
+    let model_id = text(object.get("modelId"));
+    let mut line = model_id.clone();
+    let display_name = object
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !display_name.is_empty() && display_name != model_id {
+        line.push_str(&format!("  {display_name}"));
+    }
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    let targets = object
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    line.push_str(&format!("  targets={targets}"));
+    let strategy = object
+        .get("loadBalancerStrategy")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    if strategy != "default" {
+        line.push_str(&format!("  strategy={strategy}"));
+    }
+    line
+}
+
+/// `<name>  <id>  <protocol>  keys=N  routes=N  [enabled|disabled]`
+fn summarize_custom_channel(object: &Map<String, Value>) -> String {
+    let id = text(object.get("id"));
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let mut line = if name.is_empty() || name == id {
+        id
+    } else {
+        format!("{name}  {id}")
+    };
+    line.push_str(&format!("  {}", text(object.get("protocol"))));
+    line.push_str(&format!(
+        "  keys={}",
+        object
+            .get("keyCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    line.push_str(&format!(
+        "  routes={}",
+        object
+            .get("referencedRouteCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    line
+}
+
+/// `<modelId>  [ok|failed]  <latency>ms  <error>`
+fn summarize_channel_test(object: &Map<String, Value>) -> String {
+    let mut line = text(object.get("modelId"));
+    line.push_str(if object.get("success").and_then(Value::as_bool) == Some(true) {
+        "  [ok]"
+    } else {
+        "  [failed]"
+    });
+    if let Some(latency) = object.get("latencyMs").and_then(Value::as_u64) {
+        line.push_str(&format!("  {latency}ms"));
+    }
+    if let Some(error) = object
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+    {
+        line.push_str(&format!("  {error}"));
+    }
+    line
 }
 
 fn text(value: Option<&Value>) -> String {
@@ -1510,6 +2033,241 @@ mod tests {
         assert!(check_cli_key("claude").is_ok());
         assert!(check_cli_key("oh-my-pi").is_ok());
         assert!(check_cli_key("nope").is_err());
+    }
+
+    fn route_fields() -> RouteFields {
+        RouteFields {
+            model_id: None,
+            display_name: None,
+            developer: None,
+            model_type: None,
+            remark: None,
+            strategy: None,
+            sticky_mode: None,
+            enabled: None,
+            json_body: None,
+        }
+    }
+
+    #[test]
+    fn route_body_maps_shortcut_flags_to_camel_case_fields() {
+        let fields = RouteFields {
+            model_id: Some("smart-model".to_string()),
+            display_name: Some("Smart".to_string()),
+            developer: Some("Acme".to_string()),
+            model_type: Some("chat".to_string()),
+            remark: Some("note".to_string()),
+            strategy: Some("failover".to_string()),
+            sticky_mode: Some("disabled".to_string()),
+            enabled: Some(false),
+            json_body: None,
+        };
+        assert_eq!(
+            route_body(&fields).unwrap(),
+            json!({
+                "modelId": "smart-model",
+                "displayName": "Smart",
+                "developer": "Acme",
+                "modelType": "chat",
+                "remark": "note",
+                "loadBalancerStrategy": "failover",
+                "stickyMode": "disabled",
+                "enabled": false,
+            })
+        );
+
+        // No flags and no body is an empty partial update payload.
+        assert_eq!(route_body(&route_fields()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn route_import_body_wraps_arrays_and_honours_merge_existing() {
+        let array = json!([
+            {"modelId": "m", "providerId": "p", "targetModel": "t"}
+        ]);
+        assert_eq!(
+            route_import_body(array.clone(), false).unwrap(),
+            json!({"items": array, "mergeExisting": false})
+        );
+
+        let object = json!({"items": [], "mergeExisting": false});
+        assert_eq!(
+            route_import_body(object.clone(), false).unwrap(),
+            object,
+            "without --merge-existing the object body stays untouched"
+        );
+        assert_eq!(
+            route_import_body(object, true).unwrap()["mergeExisting"],
+            true
+        );
+
+        assert!(route_import_body(json!("nope"), false).is_err());
+    }
+
+    #[test]
+    fn route_settings_patch_is_empty_or_carries_only_supplied_fields() {
+        assert_eq!(
+            route_settings_patch(&None, &None, &None, &None).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            route_settings_patch(
+                &Some("adaptive".to_string()),
+                &Some("prefer_previous_channel".to_string()),
+                &Some(600),
+                &None,
+            )
+            .unwrap(),
+            json!({
+                "loadBalancerStrategy": "adaptive",
+                "stickyMode": "prefer_previous_channel",
+                "stickyTtlSecs": 600,
+            })
+        );
+    }
+
+    #[test]
+    fn channel_body_reads_the_api_key_from_the_environment() {
+        std::env::set_var("AITOOLBOX_TEST_CHANNEL_KEY", "sk-channel-test");
+        let fields = ChannelFields {
+            name: Some("Demo".to_string()),
+            protocol: Some("openai-chat".to_string()),
+            base_url: Some("https://api.example.com".to_string()),
+            key_strategy: Some("priority".to_string()),
+            remark: Some("note".to_string()),
+            enabled: Some(true),
+            api_key_env: Some("AITOOLBOX_TEST_CHANNEL_KEY".to_string()),
+            api_key_stdin: false,
+            json_body: None,
+        };
+        let body = channel_body(&fields).unwrap();
+        assert_eq!(body["name"], "Demo");
+        assert_eq!(body["protocol"], "openai-chat");
+        assert_eq!(body["baseUrl"], "https://api.example.com");
+        assert_eq!(body["keyStrategy"], "priority");
+        assert_eq!(body["remark"], "note");
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["apiKey"], "sk-channel-test");
+        ensure_channel_create_fields(&body).unwrap();
+    }
+
+    #[test]
+    fn channel_create_requires_name_protocol_url_and_key() {
+        let error = ensure_channel_create_fields(&json!({"name": "Demo"})).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+
+        let complete = json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+        });
+        assert!(ensure_channel_create_fields(&complete).is_ok());
+
+        // `apiKeys` is the server-side alternative to a single apiKey.
+        let with_list = json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKeys": ["sk-a", "sk-b"],
+        });
+        assert!(ensure_channel_create_fields(&with_list).is_ok());
+
+        let empty_list = json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKeys": ["  "],
+        });
+        assert!(ensure_channel_create_fields(&empty_list).is_err());
+    }
+
+    #[test]
+    fn summarize_model_routes_channels_and_test_results() {
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "route-1",
+                "modelId": "smart-model",
+                "displayName": "Smart",
+                "enabled": true,
+                "loadBalancerStrategy": "failover",
+                "targets": [{"providerId": "a"}, {"providerId": "b"}],
+            })),
+            "smart-model  Smart  [enabled]  targets=2  strategy=failover"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "route-2",
+                "modelId": "draft-model",
+                "displayName": "",
+                "enabled": false,
+                "loadBalancerStrategy": "default",
+                "targets": [],
+            })),
+            "draft-model  [disabled]  targets=0"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "custom-demo",
+                "name": "Demo",
+                "protocol": "openai-chat",
+                "keyCount": 2,
+                "referencedRouteCount": 1,
+                "enabled": true,
+            })),
+            "Demo  custom-demo  openai-chat  keys=2  routes=1  [enabled]"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "modelId": "model-a",
+                "success": true,
+                "latencyMs": 123,
+            })),
+            "model-a  [ok]  123ms"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "modelId": "model-b",
+                "success": false,
+                "error": "unauthorized",
+            })),
+            "model-b  [failed]  unauthorized"
+        );
+
+        // Full channel responses always include `models: [...]`; human
+        // formatting must still summarize the channel instead of dumping the
+        // nested models array.
+        let full_channel = json!({
+            "id": "custom-demo",
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "keyCount": 2,
+            "referencedRouteCount": 1,
+            "enabled": true,
+            "models": [{"id": "gpt-4o", "name": "GPT-4o"}],
+        });
+        assert_eq!(
+            format_routing_object_human(&full_channel, full_channel.as_object().unwrap())
+                .as_deref(),
+            Some("Demo  custom-demo  openai-chat  keys=2  routes=1  [enabled]")
+        );
+        let empty_models_channel = json!({
+            "id": "custom-empty",
+            "name": "Empty",
+            "protocol": "anthropic",
+            "keyCount": 1,
+            "referencedRouteCount": 0,
+            "enabled": false,
+            "models": [],
+        });
+        assert_eq!(
+            format_routing_object_human(
+                &empty_models_channel,
+                empty_models_channel.as_object().unwrap()
+            )
+            .as_deref(),
+            Some("Empty  custom-empty  anthropic  keys=1  routes=0  [disabled]")
+        );
     }
 
     #[test]

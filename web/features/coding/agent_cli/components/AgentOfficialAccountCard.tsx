@@ -164,7 +164,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
       disabled={oauthPending}
       onClick={onLogin}
     >
-      {t('antigravity.officialAccounts.loginOauth')}
+      {t('agentCli.officialAccounts.loginOauth')}
     </Button>
   ) : undefined;
 
@@ -200,7 +200,7 @@ const AgentOfficialAccountCard: React.FC<AgentOfficialAccountCardProps> = ({
         : {})}
       hint={t('agentCli.officialManagedHint')}
       applyHint={t('agentCli.officialApplyHint')}
-      emptyText={t('antigravity.officialAccounts.empty')}
+      emptyText={t('agentCli.officialAccounts.empty')}
       accounts={displayRows}
       loginAction={loginAction}
       pending={pending}

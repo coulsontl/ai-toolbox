@@ -22,6 +22,12 @@ import type {
  *    `responses`, and `anthropic` / `gemini` map one-to-one, so the shared
  *    normalizer decides the comparison.
  *
+ * An unrecognized format on either side is treated as "needs the gateway": a
+ * direct projection cannot translate protocols, and the backend's
+ * `agent_provider_needs_gateway` makes the same conservative call (it also
+ * refuses a forced direct restore). Assuming direct there would let the UI
+ * offer a button the backend rejects.
+ *
  * With `single_active` and a matching protocol the provider can be applied
  * directly (`useGateway: false`). This is the same question the Codex card asks
  * `codexProviderNeedsGatewayProxy`; keeping it out of the card makes it
@@ -43,7 +49,7 @@ export function agentProviderNeedsGatewayProxy(
   }
   const targetFormat = normalizeGatewayApiFormat(provider.apiFormat);
   const nativeFormat = normalizeGatewayApiFormat(gatewayProtocol);
-  return Boolean(
-    targetFormat && nativeFormat && targetFormat !== nativeFormat,
-  );
+  // Unknown formats fail safe to the gateway: a direct projection cannot
+  // translate protocols, and the backend rejects forcing a direct restore.
+  return !targetFormat || !nativeFormat || targetFormat !== nativeFormat;
 }

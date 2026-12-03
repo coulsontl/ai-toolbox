@@ -43,10 +43,10 @@ export function buildAgentOfficialAccountRows(
       label:
         account.email
         || (account.isVirtual
-          ? t('antigravity.provider.officialAccountLocal')
+          ? t('agentCli.officialAccounts.local')
           : account.name),
       kindTag: account.isVirtual
-        ? t('antigravity.provider.officialAccountLocalTag')
+        ? t('agentCli.officialAccounts.localTag')
         : undefined,
       planTag: getPlanTag(account.planType),
       metaLines,

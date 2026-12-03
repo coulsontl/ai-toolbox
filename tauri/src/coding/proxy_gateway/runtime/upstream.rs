@@ -13383,11 +13383,19 @@ fn build_provider_pipeline(
         }),
         Arc::new(BillingHeaderCchMiddleware),
     ];
-    if let Some(default_max_tokens) = provider_meta
-        .and_then(|meta| meta.default_max_tokens)
-        .filter(|value| *value > 0)
-    {
-        middleware.push(Arc::new(EnsureMaxTokensMiddleware::new(default_max_tokens)));
+    // The ChatGPT Codex official Responses backend rejects `max_output_tokens`,
+    // so never re-inject a default cap after `OutboundAdapterCompatMiddleware`
+    // strips it.
+    let is_codex_official_responses = target_protocol == AiProtocol::OpenAiResponses
+        && ProviderBodyCompat::from_provider_meta(provider_meta, target_protocol)
+            == Some(ProviderBodyCompat::CodexOfficial);
+    if !is_codex_official_responses {
+        if let Some(default_max_tokens) = provider_meta
+            .and_then(|meta| meta.default_max_tokens)
+            .filter(|value| *value > 0)
+        {
+            middleware.push(Arc::new(EnsureMaxTokensMiddleware::new(default_max_tokens)));
+        }
     }
     Pipeline::new(middleware)
 }
@@ -14477,6 +14485,10 @@ fn apply_codex_official_responses_body_compat(object: &mut serde_json::Map<Strin
     object.insert("parallel_tool_calls".to_string(), Value::Bool(true));
     object.remove("max_tokens");
     object.remove("max_completion_tokens");
+    // Chat/Anthropic sources map their limit onto `max_output_tokens`; the
+    // ChatGPT Codex backend rejects it just like the other token aliases
+    // (cc-switch / AxonHub).
+    object.remove("max_output_tokens");
     object.remove("metadata");
     // The ChatGPT Codex backend rejects `user` with a 400 Bad Request
     // (AxonHub 147e6791); Chat-source clients may still set it.
@@ -24584,6 +24596,49 @@ data: {data}\r\n\r\n"
         );
         assert_eq!(value["reasoning"]["effort"], "high");
         assert_eq!(value["reasoning"]["summary"], "auto");
+    }
+
+    #[test]
+    fn codex_official_compat_strips_max_output_tokens_from_converted_sources() {
+        use crate::coding::proxy_gateway::transformer::convert_request_value;
+
+        for (route, source) in [
+            (
+                ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+                json!({
+                    "model": "gpt-5",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 512
+                }),
+            ),
+            (
+                ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+                json!({
+                    "model": "claude-sonnet-5",
+                    "max_tokens": 512,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+        ] {
+            let converted = convert_request_value(route, source).unwrap();
+            assert!(
+                converted.get("max_output_tokens").is_some(),
+                "conversion must produce max_output_tokens: {converted}"
+            );
+
+            let after = apply_outbound_adapter_compat_for_provider_type(
+                serde_json::to_vec(&converted).unwrap(),
+                None,
+                AiProtocol::OpenAiResponses,
+                "openai-codex",
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&after).unwrap();
+            assert!(
+                value.get("max_output_tokens").is_none(),
+                "Codex official must strip max_output_tokens: {value}"
+            );
+        }
     }
 
     #[test]

@@ -67,6 +67,12 @@ pub async fn dispatch(
     query: &HashMap<String, String>,
     body: Value,
 ) -> ApiResult<Value> {
+    // Reserved routing namespaces (`model-routes`, `model-router`,
+    // `custom-channels`) must be dispatched before every plugin `:id` arm;
+    // otherwise `GET /v1/plugins/model-routes` would be read as a plugin id.
+    if super::routes_plugins_routing::is_routing_route(segments) {
+        return super::routes_plugins_routing::dispatch(context, method, segments, &body).await;
+    }
     if let Some(route) = collection_route(method, segments) {
         return list_collection(context, route).await;
     }
@@ -1170,6 +1176,35 @@ mod tests {
                 parts.join("/")
             );
         }
+    }
+
+    #[test]
+    fn routing_namespaces_are_dispatched_before_plugin_ids() {
+        for parts in [
+            vec!["plugins", "model-routes"],
+            vec!["plugins", "model-routes", "route-1", "enable"],
+            vec!["plugins", "model-router", "settings"],
+            vec!["plugins", "custom-channels"],
+            vec!["plugins", "custom-channels", "custom-1", "test"],
+        ] {
+            let segments = segments(&parts);
+            assert!(
+                crate::control_api::routes_plugins_routing::is_routing_route(&segments),
+                "/{} must be a reserved routing path",
+                parts.join("/")
+            );
+            assert_eq!(
+                collection_route(&Method::GET, &segments),
+                None,
+                "/{} must not be a read-only collection route",
+                parts.join("/")
+            );
+        }
+
+        // An actual plugin id keeps flowing through the generic arms.
+        let plugin = segments(&["plugins", "demo"]);
+        assert!(!crate::control_api::routes_plugins_routing::is_routing_route(&plugin));
+        assert_eq!(collection_route(&Method::GET, &plugin), None);
     }
 
     #[test]

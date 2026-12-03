@@ -260,12 +260,15 @@ pub(crate) async fn load_agent_candidate_providers(
             .to_string();
         // Agent providers may carry the same gateway metadata as native CLI
         // providers (`customHeaders`, `modelRewrites`, `costMultiplier`, …).
-        // Reuse the one parser so both record shapes cannot drift.
-        let metadata = record
-            .meta
-            .as_ref()
-            .map(|meta| provider_meta_from_record(cli_key, &serde_json::json!({ "meta": meta }), settings))
-            .unwrap_or_default();
+        // Reuse the one parser so both record shapes cannot drift. The record's
+        // `models[]` is projected into the `settings_config.modelCatalog`
+        // shape so per-model image capability reaches `meta` exactly like a
+        // native provider (the parser reads that shape, not `models[]`).
+        let metadata = provider_meta_from_record(
+            cli_key,
+            &agent_provider_meta_record(record.meta.as_ref(), &record.models),
+            settings,
+        );
         providers.push(UpstreamProvider {
             cli_key,
             id: record.id,
@@ -293,6 +296,36 @@ pub(crate) async fn load_agent_candidate_providers(
         return Err(parse_errors.join("; "));
     }
     Ok(providers)
+}
+
+/// Build the `provider_meta_from_record` input for an agent provider record.
+///
+/// Agent records keep model capabilities in `models[]` instead of the native
+/// `settings_config.modelCatalog.models` array. `supports_images` is a two-state
+/// boolean that defaults to `false` for legacy and freshly-fetched models, so
+/// only explicit `true` entries are projected as `supportsImage: true`
+/// (`image_capable_models`); `false` is omitted so unknown/default models are
+/// not forced into `text_only_models` and keep default passthrough behavior.
+fn agent_provider_meta_record(
+    meta: Option<&Value>,
+    models: &[crate::plugins::agent_rt::store::AgentModelRecord],
+) -> Value {
+    let catalog_models = models
+        .iter()
+        .filter(|model| !model.id.trim().is_empty() && model.supports_images)
+        .map(|model| {
+            serde_json::json!({
+                "model": model.id.trim(),
+                "supportsImage": true,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut record = serde_json::json!({ "meta": meta.cloned().unwrap_or(Value::Null) });
+    if !catalog_models.is_empty() {
+        record["settings_config"] =
+            serde_json::json!({ "modelCatalog": { "models": catalog_models } });
+    }
+    record
 }
 
 pub(crate) async fn load_provider_by_id_for_connectivity_test(
@@ -3942,5 +3975,84 @@ base_url = "https://api.anthropic.com"
         assert_eq!(rewrites[0].from, "old-model");
         assert_eq!(rewrites[0].to, "new-model");
         assert_eq!(meta.cost_multiplier, "1.5");
+    }
+
+    /// Agent provider records declare positive vision capability on `models[]`.
+    /// `supports_images = true` must reach `image_capable_models`, while the
+    /// default `false` (unknown/unset) must NOT force a model into
+    /// `text_only_models` and break image passthrough.
+    #[tokio::test]
+    async fn agent_provider_models_reach_the_predictive_image_policy() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = AgentProviderInput {
+            name: "Agent vision".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: "k".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: "default-model".to_string(),
+            models: vec![
+                AgentModelDto {
+                    id: "glm-5.1".to_string(),
+                    supports_images: true,
+                    ..AgentModelDto::default()
+                },
+                AgentModelDto {
+                    id: "default-model".to_string(),
+                    ..AgentModelDto::default()
+                },
+            ],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "allowTextOnlyModelHeuristic": true
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input).unwrap();
+
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let meta = &candidates[0].meta;
+        assert!(meta
+            .image_capable_models
+            .contains(&"glm-5.1".to_string()));
+        assert!(!meta.text_only_models.contains(&"default-model".to_string()));
+        assert!(!meta.text_only_models.contains(&"glm-5.1".to_string()));
+        assert!(!meta
+            .image_capable_models
+            .contains(&"default-model".to_string()));
+
+        let body = |model: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "model": model,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                    ]
+                }]
+            }))
+            .unwrap()
+        };
+        // Explicit `supports_images: true` keeps images even when the text-only
+        // model heuristic would otherwise strip `glm-5.1`.
+        let vision =
+            crate::coding::proxy_gateway::runtime::upstream::apply_predictive_media_policy_for_test(
+                meta,
+                body("glm-5.1"),
+            );
+        assert_eq!(vision["messages"][0]["content"][0]["type"], "image_url");
+
+        // A default `supports_images: false` model is NOT forced into
+        // `text_only_models` and keeps images untouched under auto policy.
+        let unknown_auto =
+            crate::coding::proxy_gateway::runtime::upstream::apply_predictive_media_policy_for_test(
+                meta,
+                body("default-model"),
+            );
+        assert_eq!(unknown_auto["messages"][0]["content"][0]["type"], "image_url");
     }
 }

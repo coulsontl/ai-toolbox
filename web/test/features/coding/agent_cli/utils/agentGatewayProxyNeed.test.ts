@@ -100,15 +100,39 @@ test('an endpoint written by the gateway plugin bridge needs the gateway', () =>
   );
 });
 
-test('an unknown protocol does not force the gateway on its own', () => {
-  // The normalizer returns null for an unrecognized value, and the shared rule
-  // treats "nothing declared" as usable directly.
+test('an unknown provider API format fails safe to the gateway', () => {
+  // The backend's `agent_provider_needs_gateway` treats an unrecognized format
+  // as "cannot project directly" (and refuses a forced direct restore), so the
+  // card must not offer a direct action for it.
   assert.equal(
     agentProviderNeedsGatewayProxy(
       buildProvider({ apiFormat: 'not-a-protocol' as AgentProvider['apiFormat'] }),
       'single_active',
       'chat',
     ),
-    false,
+    true,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({ apiFormat: '' as AgentProvider['apiFormat'] }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+});
+
+test('an unknown gateway protocol fails safe to the gateway', () => {
+  assert.equal(
+    agentProviderNeedsGatewayProxy(buildProvider({ apiFormat: 'openai_chat' }), 'single_active', ''),
+    true,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({ apiFormat: 'openai_chat' }),
+      'single_active',
+      'not-a-protocol',
+    ),
+    true,
   );
 });
