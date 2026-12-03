@@ -216,6 +216,10 @@ pub(super) async fn check_and_update_plugins_locked(
     };
 
     let mut items = Vec::with_capacity(targets.len());
+    // Load the dist index at most once per check, and only if a package
+    // actually needs the fallback. A failed refresh then costs one timeout,
+    // not one per installed package.
+    let mut dist_index: Option<Result<dist::LoadedDistIndex, String>> = None;
     for record in targets {
         if record.source_type == "local" {
             items.push(skipped_item(record, SKIP_LOCAL));
@@ -254,19 +258,25 @@ pub(super) async fn check_and_update_plugins_locked(
                             items.push(failed_item(record, "", &npm_error));
                             continue;
                         }
-                        match dist::latest_version(client, manager.paths(), &record.package_name)
-                            .await
+                        if dist_index.is_none() {
+                            dist_index = Some(dist::load_index(client, manager.paths()).await);
+                        }
+                        match dist_index
+                            .as_ref()
+                            .expect("the dist index was loaded above")
                         {
-                            Ok(Some(latest)) => latest,
-                            Ok(None) => {
-                                let error = format!(
-                                    "{npm_error}; the official Magpie dist branch publishes no version for {}",
-                                    record.package_name
-                                );
-                                record_failure(manager, record, &error);
-                                items.push(failed_item(record, "", &error));
-                                continue;
-                            }
+                            Ok(loaded) => match loaded.index.latest_version(&record.package_name) {
+                                Some(latest) => latest,
+                                None => {
+                                    let error = format!(
+                                        "{npm_error}; the official Magpie dist branch publishes no version for {}",
+                                        record.package_name
+                                    );
+                                    record_failure(manager, record, &error);
+                                    items.push(failed_item(record, "", &error));
+                                    continue;
+                                }
+                            },
                             Err(dist_error) => {
                                 let error = format!(
                                     "{npm_error}; the official Magpie dist index also failed: {dist_error}"

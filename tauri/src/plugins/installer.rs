@@ -1187,8 +1187,8 @@ async fn install_package_from_dist(
     package: &str,
     requested: Option<&str>,
 ) -> Result<(), String> {
-    let index = dist::load_index(client, paths).await?;
-    let (version, entry) = dist::resolve_version(&index, package, requested)?;
+    let loaded = dist::load_index(client, paths).await?;
+    let (version, entry) = dist::resolve_version(&loaded.index, package, requested)?;
     let tarball = dist::ensure_tarball(client, paths, package, &version, &entry).await?;
     let spec = dist_install_spec(paths, &tarball)?;
     run_bun_add(runtime, paths, &spec).await

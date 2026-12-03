@@ -653,23 +653,46 @@ pub async fn enrich_listings_with_dist_info(
     paths: &PluginPaths,
     listings: &mut [MarketPluginListing],
 ) {
-    let has_candidates = listings
-        .iter()
-        .any(|listing| listing.npm_published == Some(false) && !listing.installed);
+    // Packages outside the official community scope cannot come from dist;
+    // mark them unavailable without downloading the index.
+    for listing in listings.iter_mut() {
+        if listing.npm_published == Some(false)
+            && !listing.installed
+            && !dist::is_dist_package(&listing.package)
+        {
+            listing.dist_published = Some(false);
+        }
+    }
+
+    let has_candidates = listings.iter().any(|listing| {
+        listing.npm_published == Some(false)
+            && !listing.installed
+            && dist::is_dist_package(&listing.package)
+    });
     if !has_candidates {
         return;
     }
 
-    let index = match dist::load_index(client, paths).await {
-        Ok(index) => index,
+    let loaded = match dist::load_index(client, paths).await {
+        Ok(loaded) => loaded,
         Err(error) => {
             log::warn!("Failed to load the Magpie dist index: {error}");
             return;
         }
     };
 
+    apply_dist_index(listings, &loaded.index, loaded.stale);
+}
+
+/// Apply a dist index to the npm-missing community listings. When `stale` is
+/// true a miss is inconclusive (the package may be newer than the cache), so
+/// `dist_published` stays `None` and the listing remains visible.
+fn apply_dist_index(listings: &mut [MarketPluginListing], index: &dist::DistIndex, stale: bool) {
     for listing in listings.iter_mut() {
-        if listing.npm_published != Some(false) || listing.installed {
+        if listing.npm_published != Some(false)
+            || listing.installed
+            || !dist::is_dist_package(&listing.package)
+        {
             continue;
         }
         if index.packages.contains_key(&listing.package) {
@@ -681,7 +704,7 @@ pub async fn enrich_listings_with_dist_info(
             if !has_version {
                 listing.latest_version = index.latest_version(&listing.package);
             }
-        } else {
+        } else if !stale {
             listing.dist_published = Some(false);
         }
     }
@@ -1314,6 +1337,55 @@ mod tests {
         assert_eq!(listings[1].dist_published, Some(false));
         assert_eq!(listings[2].dist_published, None);
         assert_eq!(listings[3].dist_published, None);
+    }
+
+    #[test]
+    fn stale_dist_index_does_not_hide_new_packages() {
+        let index: dist::DistIndex = serde_json::from_value(json!({
+            "packages": {
+                "@magpie-community/known": {
+                    "versions": {
+                        "1.0.0": { "file": "tgz/known-1.0.0.tgz", "integrity": "sha512-AAAA" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let mut listings = vec![
+            MarketPluginListing {
+                package: "@magpie-community/known".to_string(),
+                npm_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "@magpie-community/new".to_string(),
+                npm_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+        ];
+
+        apply_dist_index(&mut listings, &index, true);
+        assert_eq!(listings[0].dist_published, Some(true));
+        assert_eq!(listings[1].dist_published, None);
+
+        apply_dist_index(&mut listings, &index, false);
+        assert_eq!(listings[1].dist_published, Some(false));
+    }
+
+    #[tokio::test]
+    async fn third_party_missing_packages_are_marked_unavailable_without_the_index() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let client = Client::new();
+        let mut listings = vec![MarketPluginListing {
+            package: "third-party".to_string(),
+            npm_published: Some(false),
+            ..MarketPluginListing::default()
+        }];
+
+        enrich_listings_with_dist_info(&client, &paths, &mut listings).await;
+
+        assert_eq!(listings[0].dist_published, Some(false));
     }
 
     #[test]
