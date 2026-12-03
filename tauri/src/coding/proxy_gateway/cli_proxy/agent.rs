@@ -858,17 +858,26 @@ pub fn diagnose_agent(agent: &AgentManifest) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Run the optional `formatModels({ models, query })` export.
+/// Run the optional `formatModels({ models, query, defaultModel })` export.
 pub fn format_models_for_agent(
     agent: &AgentManifest,
     models: &[Value],
     query: Option<&str>,
+    default_model: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    // Empty means "no applied default"; an explicit null is friendlier to
+    // packages than a stale empty string.
+    let default_model = default_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
     let input = serde_json::json!({
         "models": models,
         "query": query
             .map(parse_query_string)
             .unwrap_or_else(|| Value::Object(Map::new())),
+        // Antigravity caps its menu at 32 entries and would otherwise drop the
+        // configured default model; packages without this field ignore it.
+        "defaultModel": default_model,
         "agent": { "id": agent.id, "name": agent.name },
     });
     sandbox::call_format_models(&agent.entry, &input)
@@ -1877,6 +1886,62 @@ export function connect({ gateway, model }) {
             "1.0.0".to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn format_models_for_agent_forwards_the_default_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("package");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("agent.js"),
+            r#"
+export const agent = {};
+export function formatModels({ models, query, defaultModel }) {
+  return { list: models, format: query.format, defaultModel };
+}
+"#,
+        )
+        .unwrap();
+        let value = json!({
+            "id": "demo",
+            "name": "Demo",
+            "config": "~/.demo/config.json",
+        });
+        let agent = manifest_from_agent_value(
+            &root,
+            &root.join("agent.js"),
+            &value,
+            &home,
+            crate::plugins::agent_rt::AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .unwrap();
+
+        let formatted = format_models_for_agent(
+            &agent,
+            &[json!({ "id": "m1" })],
+            Some("format=antigravity"),
+            Some("m1"),
+        )
+        .expect("formatModels runs")
+        .expect("formatModels returns a value");
+        assert_eq!(formatted["format"], "antigravity");
+        assert_eq!(formatted["defaultModel"], "m1");
+        assert_eq!(formatted["list"][0]["id"], "m1");
+
+        // No default model still sends an explicit null so packages can tell
+        // "unknown" from a stale value.
+        let formatted = format_models_for_agent(&agent, &[], Some("format=antigravity"), None)
+            .expect("formatModels runs without a default")
+            .expect("formatModels returns a value");
+        assert!(formatted["defaultModel"].is_null());
+
+        let formatted = format_models_for_agent(&agent, &[], Some("format=antigravity"), Some("  "))
+            .expect("formatModels runs with a blank default")
+            .expect("formatModels returns a value");
+        assert!(formatted["defaultModel"].is_null());
     }
 
     #[test]

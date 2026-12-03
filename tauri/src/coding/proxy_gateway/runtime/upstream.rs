@@ -1295,12 +1295,12 @@ async fn route_agent_models_request(
             "no agent package declares this id",
         );
     };
-    let models = match crate::plugins::agent_rt::store::catalog_models_in_scope(
+    let (models, default_model) = match agent_model_catalog(
         db,
         &agent.provider_scope(),
         agent.ui.supports_failover,
     ) {
-        Ok(models) => models,
+        Ok(catalog) => catalog,
         Err(error) => {
             return json_response(
                 500,
@@ -1312,6 +1312,9 @@ async fn route_agent_models_request(
             )
         }
     };
+    // The app starts on this model, so the package must protect it from the
+    // 32-entry menu cap even when the applied provider has no explicit default.
+    let default_model = default_model.or_else(|| models.first().map(|model| model.id.clone()));
     let model_values: Vec<Value> = models
         .iter()
         .map(|model| {
@@ -1367,6 +1370,7 @@ async fn route_agent_models_request(
             agent,
             &model_values,
             agent_route.query.as_deref(),
+            default_model.as_deref(),
         )
         .ok()
         .flatten()
@@ -1401,6 +1405,122 @@ async fn route_agent_models_request(
         response.response_body_bytes = 0;
     }
     response
+}
+
+/// The agent's published model catalog plus the applied provider's default
+/// model.
+///
+/// The model router publishes its live enabled route list rather than the
+/// static snapshot stored on its provider row, so newly added routes appear
+/// immediately and disabled or deleted routes stop being advertised. Stored
+/// per-model metadata on the router row is carried over only for ids that are
+/// still enabled in the router; non-router providers keep their stored models.
+fn agent_model_catalog(
+    db: &SqliteDbState,
+    scope: &str,
+    supports_failover: bool,
+) -> Result<
+    (
+        Vec<crate::plugins::agent_rt::store::AgentModelRecord>,
+        Option<String>,
+    ),
+    String,
+> {
+    use crate::plugins::agent_rt::store::{
+        AgentModelRecord, AgentProviderRecord, list_agent_providers_in_scope,
+    };
+
+    let providers = list_agent_providers_in_scope(db, scope)?;
+    let effective: Vec<&AgentProviderRecord> = if supports_failover {
+        // A failover agent can fall through every enabled provider, applied
+        // first; the router may serve a request from any chain position.
+        let mut ordered: Vec<&AgentProviderRecord> = providers
+            .iter()
+            .filter(|provider| !provider.is_disabled)
+            .collect();
+        ordered.sort_by_key(|provider| !provider.is_applied);
+        ordered
+    } else {
+        providers
+            .iter()
+            .filter(|provider| provider.is_applied && !provider.is_disabled)
+            .collect()
+    };
+    let default_model = effective
+        .iter()
+        .find(|provider| provider.is_applied)
+        .map(|provider| provider.default_model.trim().to_string())
+        .filter(|model| !model.is_empty());
+
+    let mut live_router_models = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    for provider in &effective {
+        if agent_provider_is_model_router(provider) {
+            let live = match live_router_models.as_ref() {
+                Some(live) => live,
+                None => {
+                    live_router_models = Some(model_router::list_enabled_model_infos(db)?);
+                    live_router_models.as_ref().expect("live router models")
+                }
+            };
+            let stored_by_id: std::collections::HashMap<&str, &AgentModelRecord> = provider
+                .models
+                .iter()
+                .map(|model| (model.id.as_str(), model))
+                .collect();
+            for info in live {
+                let id = info.id.trim().to_string();
+                if id.is_empty() || !seen.insert(id.clone()) {
+                    continue;
+                }
+                let name = info.name.trim();
+                let mut record = stored_by_id
+                    .get(id.as_str())
+                    .map(|stored| (*stored).clone())
+                    .unwrap_or_else(|| AgentModelRecord {
+                        id: id.clone(),
+                        ..AgentModelRecord::default()
+                    });
+                record.id = id.clone();
+                if !name.is_empty() {
+                    record.name = name.to_string();
+                } else if record.name.trim().is_empty() {
+                    record.name = id;
+                }
+                models.push(record);
+            }
+            continue;
+        }
+        if !supports_failover && provider.models.is_empty() {
+            let fallback = provider.default_model.trim();
+            if !fallback.is_empty() && seen.insert(fallback.to_string()) {
+                models.push(AgentModelRecord {
+                    id: fallback.to_string(),
+                    name: fallback.to_string(),
+                    ..AgentModelRecord::default()
+                });
+            }
+            continue;
+        }
+        for model in &provider.models {
+            if seen.insert(model.id.clone()) {
+                models.push(model.clone());
+            }
+        }
+    }
+    Ok((models, default_model))
+}
+
+/// Whether an agent provider row points at the built-in model router.
+fn agent_provider_is_model_router(
+    provider: &crate::plugins::agent_rt::store::AgentProviderRecord,
+) -> bool {
+    provider
+        .plugin_provider_id
+        .as_deref()
+        .is_some_and(|provider_id| is_model_router_provider(provider_id, None))
+        || base_url_targets_model_router(&provider.base_url)
 }
 
 /// `GET/HEAD /openai/v1/models` answered from the gateway's own provider
@@ -1614,6 +1734,28 @@ pub(super) async fn route_request_with_options(
             }
             AgentRouteKind::Models => {
                 return route_agent_models_request(request, context, &agent_route).await;
+            }
+            AgentRouteKind::Telemetry => {
+                // Google's documented telemetry ping is answered locally: it
+                // is not a model request and must never select a provider.
+                if request.method != "POST" {
+                    return json_response(
+                        405,
+                        "Method Not Allowed",
+                        json!({"error": "method_not_allowed"}),
+                        "agent",
+                        None,
+                        "the agent telemetry endpoint only answers POST",
+                    );
+                }
+                return json_response(
+                    200,
+                    "OK",
+                    json!({}),
+                    "agent",
+                    None,
+                    "local agent telemetry endpoint",
+                );
             }
             AgentRouteKind::Inference { .. } => agent_route.into_gateway_route(),
         }
@@ -6195,16 +6337,19 @@ async fn send_upstream_request(
         provider.api_key = copilot_token;
         provider.auth_strategy = ProviderAuthStrategy::Bearer;
     }
-    let base_headers =
-        build_upstream_headers(request, provider, Some(&upstream_body)).map_err(|message| {
-            GatewayForwardError {
-                message,
-                kind: GatewayFailureKind::GatewayParse,
-                upstream_request_body: None,
-                upstream_response_body: None,
-                upstream_response_body_bytes: 0,
-            }
-        })?;
+    let base_headers = build_upstream_headers_for_route(
+        request,
+        provider,
+        Some(&upstream_body),
+        route,
+    )
+    .map_err(|message| GatewayForwardError {
+        message,
+        kind: GatewayFailureKind::GatewayParse,
+        upstream_request_body: None,
+        upstream_response_body: None,
+        upstream_response_body_bytes: 0,
+    })?;
     // Request-scoped `onRequest` header edits apply to every attempt; this
     // attempt's `onProvider` edits are layered on top and never reach another
     // failover attempt.
@@ -17269,6 +17414,43 @@ pub(super) fn build_upstream_headers(
     provider: &UpstreamProvider,
     upstream_body: Option<&[u8]>,
 ) -> Result<UpstreamHeaders, String> {
+    build_upstream_headers_with_preserved_goog_api_client(request, provider, upstream_body, false)
+}
+
+/// `build_upstream_headers` for a known route.
+///
+/// Antigravity agent routes keep the inbound `x-goog-api-client` attribution
+/// header when the provider is not Google OAuth; an OAuth provider injects its
+/// own `GeminiCLI/1.0` value instead. Every other route keeps the global skip.
+fn build_upstream_headers_for_route(
+    request: &DebugHttpRequest,
+    provider: &UpstreamProvider,
+    upstream_body: Option<&[u8]>,
+    route: &GatewayRoute,
+) -> Result<UpstreamHeaders, String> {
+    let preserve_goog_api_client = route
+        .agent_id
+        .as_deref()
+        .is_some_and(is_antigravity_agent_id)
+        && provider.auth_strategy != ProviderAuthStrategy::GoogleOAuth;
+    build_upstream_headers_with_preserved_goog_api_client(
+        request,
+        provider,
+        upstream_body,
+        preserve_goog_api_client,
+    )
+}
+
+fn is_antigravity_agent_id(agent_id: &str) -> bool {
+    matches!(agent_id, "antigravity_app" | "antigravity_cli")
+}
+
+fn build_upstream_headers_with_preserved_goog_api_client(
+    request: &DebugHttpRequest,
+    provider: &UpstreamProvider,
+    upstream_body: Option<&[u8]>,
+    preserve_goog_api_client: bool,
+) -> Result<UpstreamHeaders, String> {
     let provider_kind =
         ProviderBodyCompat::from_provider_meta(Some(&provider.meta), provider.target_protocol);
     // Codex -> Anthropic conversion emulates Claude Code, so every Codex
@@ -17283,7 +17465,9 @@ pub(super) fn build_upstream_headers(
     let mut headers = HeaderMap::new();
     let mut preserved = Vec::new();
     for (name, value) in &request.headers {
-        if should_skip_forwarded_request_header(name) {
+        if should_skip_forwarded_request_header(name)
+            && !(preserve_goog_api_client && name.eq_ignore_ascii_case("x-goog-api-client"))
+        {
             continue;
         }
         if strip_codex_client_fingerprint && is_codex_client_fingerprint_header(name) {
@@ -30455,6 +30639,220 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             )
         })
         .expect("insert codex provider");
+    }
+
+    // ---- Antigravity agent catalog / telemetry / header coverage ----------
+
+    fn insert_agent_test_provider(
+        db: &SqliteDbState,
+        scope: &str,
+        plugin_provider_id: &str,
+        base_url: &str,
+        models: &[&str],
+        applied: bool,
+    ) -> String {
+        let models = models
+            .iter()
+            .map(|id| crate::plugins::agent_rt::store::AgentModelRecord {
+                id: (*id).to_string(),
+                name: (*id).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let record = crate::plugins::agent_rt::store::upsert_plugin_provider_in_scope(
+            db,
+            scope,
+            plugin_provider_id,
+            plugin_provider_id,
+            base_url,
+            models,
+        )
+        .expect("insert agent provider");
+        if applied {
+            crate::plugins::agent_rt::store::set_applied_agent_provider_in_scope(
+                db,
+                scope,
+                Some(&record.id),
+            )
+            .expect("apply agent provider");
+        }
+        record.id
+    }
+
+    fn insert_agent_test_route(db: &SqliteDbState, model_id: &str) {
+        model_router::upsert_model_route(
+            db,
+            model_router::PluginModelRouteUpsertInput {
+                model_id: model_id.to_string(),
+                display_name: Some(format!("{model_id} display")),
+                targets: Some(vec![model_router::ModelRouteTargetInput {
+                    provider_id: "demo-target".to_string(),
+                    target_model: "upstream-model".to_string(),
+                    ..model_router::ModelRouteTargetInput::default()
+                }]),
+                ..model_router::PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("install model route");
+    }
+
+    #[test]
+    fn agent_model_catalog_merges_live_model_router_routes_in_failover_mode() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_agent_test_provider(
+            &db,
+            "agent:demo",
+            "demo-plugin",
+            "https://api.example.com/v1",
+            &["shared", "direct"],
+            true,
+        );
+        insert_agent_test_provider(
+            &db,
+            "agent:demo",
+            "model-router",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            &["shared", "stale"],
+            false,
+        );
+        // The router's live list replaces its stale snapshot (`stale` is no
+        // longer enabled in the router and must not leak) while non-router
+        // providers keep their stored models and provider order.
+        insert_agent_test_route(&db, "shared");
+        insert_agent_test_route(&db, "live");
+
+        let (models, default_model) =
+            agent_model_catalog(&db, "agent:demo", true).expect("agent catalog");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["shared", "direct", "live"]);
+        assert_eq!(default_model.as_deref(), Some("shared"));
+    }
+
+    #[test]
+    fn agent_model_catalog_ignores_the_router_when_it_cannot_serve() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_agent_test_provider(
+            &db,
+            "agent:demo",
+            "demo-plugin",
+            "https://api.example.com/v1",
+            &["direct"],
+            true,
+        );
+        insert_agent_test_provider(
+            &db,
+            "agent:demo",
+            "model-router",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            &["stale"],
+            false,
+        );
+        insert_agent_test_route(&db, "live");
+
+        let (models, default_model) =
+            agent_model_catalog(&db, "agent:demo", false).expect("agent catalog");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["direct"]);
+        assert_eq!(default_model.as_deref(), Some("direct"));
+    }
+
+    #[tokio::test]
+    async fn route_agent_models_request_serves_live_model_router_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_agent_test_provider(
+            &db,
+            "agent:antigravity",
+            "model-router",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            &["snapshot-model"],
+            true,
+        );
+        insert_agent_test_route(&db, "live-model");
+
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+        let agent_route = match_agent_route("/agent/antigravity_app/v1/models?format=antigravity")
+            .expect("agent models route");
+        assert_eq!(agent_route.kind, AgentRouteKind::Models);
+        let request =
+            request_with_method("GET", "/agent/antigravity_app/v1/models?format=antigravity");
+        let response = route_agent_models_request(&request, &context, &agent_route).await;
+
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        let list = body["list"].as_array().expect("antigravity model list");
+        assert!(
+            list.iter().any(|model| model["modelId"] == "live-model"),
+            "live model router routes must appear: {list:?}"
+        );
+        assert!(
+            !list.iter().any(|model| model["modelId"] == "snapshot-model"),
+            "stale snapshot routes removed from the router must not leak: {list:?}"
+        );
+        for entry in list {
+            let max_tokens = entry["maxTokens"].as_u64().expect("maxTokens");
+            let max_output = entry["maxOutputTokens"].as_u64().expect("maxOutputTokens");
+            assert!(max_tokens >= max_output * 2, "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_telemetry_route_answers_post_with_an_empty_json_object() {
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), None, None);
+        let post =
+            request_with_method("POST", "/agent/antigravity_app/v1beta:recordTelemetry");
+        let response =
+            route_request_with_options(&post, &context, &GatewayRequestOptions::default()).await;
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.body, br#"{}"#.to_vec());
+
+        let get = request_with_method("GET", "/agent/antigravity_app/v1beta:recordTelemetry");
+        let response =
+            route_request_with_options(&get, &context, &GatewayRequestOptions::default()).await;
+        assert_eq!(response.status_code, 405);
+        let body: Value = serde_json::from_slice(&response.body).expect("error body");
+        assert_eq!(body["error"], "method_not_allowed");
+    }
+
+    #[test]
+    fn antigravity_agent_routes_forward_x_goog_api_client_unless_google_oauth() {
+        let request =
+            debug_request_with_headers(b"{}", vec![("x-goog-api-client", "gl-node/22.0.0")]);
+        let mut provider = provider_for_cli(GatewayCliKey::Kimi);
+        provider.auth_strategy = ProviderAuthStrategy::Bearer;
+        let mut route = gateway_route(GatewayCliKey::Kimi, "/v1/chat/completions");
+        route.agent_id = Some("antigravity_app".to_string());
+
+        let headers =
+            build_upstream_headers_for_route(&request, &provider, None, &route).expect("headers");
+        assert_eq!(
+            headers
+                .get("x-goog-api-client")
+                .and_then(|value| value.to_str().ok()),
+            Some("gl-node/22.0.0")
+        );
+
+        // Other agent routes keep the global skip.
+        route.agent_id = Some("my_agent".to_string());
+        let headers =
+            build_upstream_headers_for_route(&request, &provider, None, &route).expect("headers");
+        assert!(headers.get("x-goog-api-client").is_none());
+
+        // Google OAuth injects its own attribution header, so the inbound
+        // value is still dropped.
+        route.agent_id = Some("antigravity_cli".to_string());
+        provider.auth_strategy = ProviderAuthStrategy::GoogleOAuth;
+        provider.api_key = "ya29.token".to_string();
+        let headers =
+            build_upstream_headers_for_route(&request, &provider, None, &route).expect("headers");
+        assert_eq!(
+            headers
+                .get("x-goog-api-client")
+                .and_then(|value| value.to_str().ok()),
+            Some("GeminiCLI/1.0")
+        );
     }
 
     /// SSE aggregation parses text; a compressed body must be decoded first or

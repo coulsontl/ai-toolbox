@@ -29,6 +29,8 @@ use tauri::Emitter;
 
 use crate::coding::db_new_id;
 use crate::coding::local_bridge::LOCAL_CONFIG_ID;
+use crate::coding::proxy_gateway::ProxyGatewayState;
+use crate::coding::proxy_gateway::cli_proxy::agent as agent_proxy;
 use crate::db::helpers::{
     db_delete, db_get, db_list, db_patch_where_bool, db_put, db_transaction,
     db_update_applied_status,
@@ -38,9 +40,9 @@ use crate::db::schema::{
     TableScope,
 };
 use crate::db::SqliteDbState;
-use crate::plugins::agent_commands::find_agent;
+use crate::plugins::agent_commands::{find_agent, gateway_paths};
 use crate::plugins::agent_rt::sandbox;
-use crate::plugins::agent_rt::{self, AgentManifest};
+use crate::plugins::agent_rt::{self, AgentManifest, store};
 use crate::plugins::PluginManagerState;
 
 /// Frontend account row, independent of any one CLI.
@@ -647,6 +649,26 @@ fn emit_config_changed(app: &tauri::AppHandle) {
     let _ = app.emit("config-changed", "window");
 }
 
+/// Official accounts and the gateway are mutually exclusive for packages that
+/// declare `conflictWithGateway`. Switching back to an official account must
+/// undo the takeover and drop the applied provider; otherwise Antigravity keeps
+/// reading the gateway configuration despite the new login.
+fn clear_gateway_conflict_takeover(
+    manager: &PluginManagerState,
+    gateway_state: &ProxyGatewayState,
+    agent: &AgentManifest,
+) -> Result<(), String> {
+    if !agent.capabilities.official_accounts.conflict_with_gateway {
+        return Ok(());
+    }
+    // `restore_agent` is idempotent: without a manifest it reports
+    // `not_taken_over` and leaves the files alone.
+    agent_proxy::restore_agent(&gateway_paths(manager), agent)?;
+    store::set_applied_agent_provider_in_scope(manager.db(), &agent.provider_scope(), None)?;
+    let _ = gateway_state.clear_provider_cache();
+    Ok(())
+}
+
 // ---- Commands ---------------------------------------------------------------
 
 #[tauri::command]
@@ -692,6 +714,7 @@ pub async fn plugins_cli_official_accounts_save_local(
 pub async fn plugins_cli_official_accounts_apply(
     app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     account_id: String,
 ) -> Result<(), String> {
@@ -709,6 +732,7 @@ pub async fn plugins_cli_official_accounts_apply(
             .await?;
         }
     }
+    clear_gateway_conflict_takeover(&manager, &gateway_state, &agent)?;
     emit_config_changed(&app);
     Ok(())
 }
@@ -936,6 +960,108 @@ mod tests {
         assert!(get_snapshot_record(&db, &agent, &second.id)
             .unwrap()
             .is_none());
+    }
+
+    // `conflictWithGateway` packages must stop using the gateway as soon as
+    // the user switches back to an official account.
+    fn gateway_conflict_agent(home: &Path, conflict_with_gateway: bool) -> AgentManifest {
+        let package = home.join("gateway-package");
+        fs::create_dir_all(&package).unwrap();
+        let entry = package.join("agent.js");
+        fs::write(&entry, "export const agent = {}").unwrap();
+        let value = json!({
+            "id": "demo",
+            "name": "Demo",
+            "config": "~/.demo/config.json",
+            "capabilities": {
+                "officialAccounts": {
+                    "mode": "managed",
+                    "tool": "antigravity",
+                    "conflictWithGateway": conflict_with_gateway,
+                }
+            }
+        });
+        agent_rt::manifest_from_agent_value(
+            &package,
+            &entry,
+            &value,
+            home,
+            AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .expect("agent manifest")
+    }
+
+    fn applied_demo_provider(db: &SqliteDbState, agent: &AgentManifest) {
+        let provider = crate::plugins::agent_rt::store::upsert_plugin_provider_in_scope(
+            db,
+            &agent.provider_scope(),
+            "demo-plugin",
+            "Demo",
+            "https://api.example.com/v1",
+            vec![crate::plugins::agent_rt::store::AgentModelRecord {
+                id: "m1".to_string(),
+                name: "M1".to_string(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        crate::plugins::agent_rt::store::set_applied_agent_provider_in_scope(
+            db,
+            &agent.provider_scope(),
+            Some(&provider.id),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn switching_official_accounts_clears_the_gateway_conflict_takeover() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let agent = gateway_conflict_agent(&home, true);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), temp.path().join("app-data"));
+        let gateway_state = ProxyGatewayState::default();
+        applied_demo_provider(&db, &agent);
+
+        clear_gateway_conflict_takeover(&manager, &gateway_state, &agent)
+            .expect("clear gateway takeover");
+
+        assert!(
+            crate::plugins::agent_rt::store::applied_agent_provider_in_scope(
+                &db,
+                &agent.provider_scope()
+            )
+            .unwrap()
+            .is_none(),
+            "the applied provider must be cleared"
+        );
+    }
+
+    #[test]
+    fn non_conflicting_agents_keep_their_applied_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let agent = gateway_conflict_agent(&home, false);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), temp.path().join("app-data"));
+        let gateway_state = ProxyGatewayState::default();
+        applied_demo_provider(&db, &agent);
+
+        clear_gateway_conflict_takeover(&manager, &gateway_state, &agent)
+            .expect("non-conflicting agent");
+
+        assert!(
+            crate::plugins::agent_rt::store::applied_agent_provider_in_scope(
+                &db,
+                &agent.provider_scope()
+            )
+            .unwrap()
+            .is_some(),
+            "providers must survive for non-conflicting agents"
+        );
     }
 
     #[cfg(unix)]

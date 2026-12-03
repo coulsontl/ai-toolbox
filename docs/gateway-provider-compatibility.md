@@ -1217,6 +1217,7 @@ inferred provider：
   - Bearer -> `Authorization: Bearer ...`
   - Google API key -> `x-goog-api-key`
   - Google OAuth -> Bearer + `x-goog-api-client: GeminiCLI/1.0`
+- 例外（Antigravity agent 路由）：`/agent/antigravity_app|antigravity_cli/...` 且上游 `auth_strategy != GoogleOAuth` 时，入站 `x-goog-api-client` 原样转发（Google Enterprise Gateway 要求该归因头）；`GoogleOAuth` 仍跳过入站值并注入 `GeminiCLI/1.0`。其它路由与 provider 行为不变。
 - converted route query 过滤 `beta=...`。
 - Gemini source 转非 Gemini target 时过滤 `alt=sse` 和 `key=...`。
 - target Gemini + streaming 自动补 `alt=sse`。

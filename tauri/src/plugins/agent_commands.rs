@@ -61,7 +61,7 @@ fn discover(manager: &PluginManagerState) -> Result<(Vec<AgentManifest>, Vec<Age
     Ok((discovery.agents, discovery.errors))
 }
 
-fn gateway_paths(manager: &PluginManagerState) -> ProxyGatewayPaths {
+pub(crate) fn gateway_paths(manager: &PluginManagerState) -> ProxyGatewayPaths {
     ProxyGatewayPaths::new(manager.paths().app_data_dir().to_path_buf())
 }
 
