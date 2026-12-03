@@ -20,6 +20,7 @@ pub mod cli_integration;
 pub mod commands;
 pub mod credential_schedule;
 pub mod custom_channels;
+pub mod dist;
 pub mod gateway_bridge;
 pub mod installer;
 pub mod market;
@@ -33,6 +34,7 @@ pub mod store;
 pub mod tools_mcp;
 pub mod types;
 pub mod updater;
+mod version;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,16 +80,11 @@ impl PluginManager {
         // Bun host and diagnostics pane read, so plugin authors see it in one
         // place.
         let log_host = host.clone();
-        let log_sink: middleware_rt::MiddlewareLogSink = Arc::new(
-            move |source: &str, level: &str, message: &str| {
+        let log_sink: middleware_rt::MiddlewareLogSink =
+            Arc::new(move |source: &str, level: &str, message: &str| {
                 log_host.record_log(source, level, message);
-            },
-        );
-        let middleware = MiddlewareRuntime::new_shared(
-            db.clone(),
-            paths.clone(),
-            Some(log_sink),
-        );
+            });
+        let middleware = MiddlewareRuntime::new_shared(db.clone(), paths.clone(), Some(log_sink));
         Arc::new(Self {
             db,
             paths,

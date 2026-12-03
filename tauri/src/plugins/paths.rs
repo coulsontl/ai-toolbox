@@ -70,6 +70,18 @@ impl PluginPaths {
         self.root().join("cache").join("npm-meta.json")
     }
 
+    /// `<app_data>/plugins/cache/magpie-dist-index.json` — the cached index of
+    /// the official Magpie `dist` branch.
+    pub fn dist_index_cache_path(&self) -> PathBuf {
+        self.root().join("cache").join("magpie-dist-index.json")
+    }
+
+    /// `<app_data>/plugins/packages/.dist-tarballs` — sha512-verified tarballs
+    /// downloaded from the official Magpie `dist` branch.
+    pub fn dist_tarball_dir(&self) -> PathBuf {
+        self.packages_dir().join(".dist-tarballs")
+    }
+
     /// `<app_data>/plugins/runtime-host` — the Bun host bundle.
     pub fn runtime_host_dir(&self) -> PathBuf {
         self.root().join("runtime-host")
@@ -191,6 +203,14 @@ mod tests {
         assert_eq!(
             paths.npm_cache_path(),
             root.join("cache").join("npm-meta.json")
+        );
+        assert_eq!(
+            paths.dist_index_cache_path(),
+            root.join("cache").join("magpie-dist-index.json")
+        );
+        assert_eq!(
+            paths.dist_tarball_dir(),
+            root.join("packages").join(".dist-tarballs")
         );
         assert_eq!(paths.runtime_host_dir(), root.join("runtime-host"));
         assert_eq!(paths.bun_runtimes_dir(), root.join("runtimes").join("bun"));
