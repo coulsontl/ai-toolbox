@@ -17,6 +17,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::dist;
 use super::paths::PluginPaths;
 use super::types::{InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginKind};
 
@@ -257,12 +258,12 @@ pub fn local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListi
     let mut index: HashMap<String, MarketListing> = HashMap::new();
     for listings in batches {
         for listing in listings {
-            let entry = index.entry(listing.package.clone()).or_insert_with(|| {
-                MarketListing {
+            let entry = index
+                .entry(listing.package.clone())
+                .or_insert_with(|| MarketListing {
                     package: listing.package.clone(),
                     ..MarketListing::default()
-                }
-            });
+                });
             if entry.name.is_empty() {
                 entry.name = listing.name;
             }
@@ -543,10 +544,15 @@ fn apply_cached_npm_info(listing: &mut MarketPluginListing, cache: &NpmInfoCache
     }
 }
 
-/// Hide listings npm explicitly reported as missing. Installed packages and
-/// unknown/unchecked ones stay visible.
+/// Hide listings npm explicitly reported as missing *and* the official dist
+/// branch does not publish. Installed packages and unknown/unchecked ones stay
+/// visible, and so does a package whose dist lookup failed (`None`).
 pub fn hide_unpublished_listings(listings: &mut Vec<MarketPluginListing>) {
-    listings.retain(|listing| !(listing.npm_published == Some(false) && !listing.installed));
+    listings.retain(|listing| {
+        !(listing.npm_published == Some(false)
+            && listing.dist_published == Some(false)
+            && !listing.installed)
+    });
 }
 
 /// Fill version / description / repository / weekly downloads from npm.
@@ -631,6 +637,53 @@ pub async fn enrich_listings_with_npm_info(
 
     for listing in listings.iter_mut() {
         apply_cached_npm_info(listing, &cache);
+    }
+}
+
+/// Fill `dist_published` (and a missing `latest_version`) from the official
+/// Magpie dist index.
+///
+/// Only packages npm explicitly reported as missing are considered; an
+/// installed package is skipped because it is visible regardless. When no
+/// candidate exists this performs no work and no network request. A dist index
+/// failure is logged and leaves `dist_published = None`, so the listing stays
+/// visible rather than disappearing on a transient error.
+pub async fn enrich_listings_with_dist_info(
+    client: &Client,
+    paths: &PluginPaths,
+    listings: &mut [MarketPluginListing],
+) {
+    let has_candidates = listings
+        .iter()
+        .any(|listing| listing.npm_published == Some(false) && !listing.installed);
+    if !has_candidates {
+        return;
+    }
+
+    let index = match dist::load_index(client, paths).await {
+        Ok(index) => index,
+        Err(error) => {
+            log::warn!("Failed to load the Magpie dist index: {error}");
+            return;
+        }
+    };
+
+    for listing in listings.iter_mut() {
+        if listing.npm_published != Some(false) || listing.installed {
+            continue;
+        }
+        if index.packages.contains_key(&listing.package) {
+            listing.dist_published = Some(true);
+            let has_version = listing
+                .latest_version
+                .as_deref()
+                .is_some_and(|version| !version.is_empty());
+            if !has_version {
+                listing.latest_version = index.latest_version(&listing.package);
+            }
+        } else {
+            listing.dist_published = Some(false);
+        }
     }
 }
 
@@ -1144,17 +1197,31 @@ mod tests {
     }
 
     #[test]
-    fn hide_unpublished_listings_keeps_installed_and_unknown_rows() {
+    fn hide_unpublished_listings_keeps_installed_dist_and_unknown_rows() {
         let mut listings = vec![
             MarketPluginListing {
                 package: "missing".to_string(),
                 npm_published: Some(false),
+                dist_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "dist-only".to_string(),
+                npm_published: Some(false),
+                dist_published: Some(true),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "dist-unknown".to_string(),
+                npm_published: Some(false),
+                dist_published: None,
                 ..MarketPluginListing::default()
             },
             MarketPluginListing {
                 package: "missing-installed".to_string(),
                 installed: true,
                 npm_published: Some(false),
+                dist_published: Some(false),
                 ..MarketPluginListing::default()
             },
             MarketPluginListing {
@@ -1175,7 +1242,78 @@ mod tests {
             .iter()
             .map(|listing| listing.package.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(packages, vec!["missing-installed", "unknown", "published"]);
+        assert_eq!(
+            packages,
+            vec![
+                "dist-only",
+                "dist-unknown",
+                "missing-installed",
+                "unknown",
+                "published"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dist_enrichment_uses_the_cached_index_for_npm_missing_rows_only() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let cache_path = paths.dist_index_cache_path();
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cache_path,
+            json!({
+                "fetched_at": chrono::Utc::now().timestamp(),
+                "index": {
+                    "version": 1,
+                    "packages": {
+                        "@magpie-community/page-day-card": {
+                            "versions": {
+                                "0.3.5": {
+                                    "file": "tgz/magpie-community-page-day-card-0.3.5.tgz",
+                                    "integrity": "sha512-AAAA"
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let client = Client::new();
+        let mut listings = vec![
+            MarketPluginListing {
+                package: "@magpie-community/page-day-card".to_string(),
+                npm_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "@magpie-community/not-published".to_string(),
+                npm_published: Some(false),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "@magpie-community/npm-published".to_string(),
+                npm_published: Some(true),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "@magpie-community/installed-missing".to_string(),
+                npm_published: Some(false),
+                installed: true,
+                ..MarketPluginListing::default()
+            },
+        ];
+
+        enrich_listings_with_dist_info(&client, &paths, &mut listings).await;
+
+        assert_eq!(listings[0].dist_published, Some(true));
+        assert_eq!(listings[0].latest_version.as_deref(), Some("0.3.5"));
+        assert_eq!(listings[1].dist_published, Some(false));
+        assert_eq!(listings[2].dist_published, None);
+        assert_eq!(listings[3].dist_published, None);
     }
 
     #[test]

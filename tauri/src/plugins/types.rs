@@ -382,6 +382,10 @@ pub struct MarketPluginListing {
     /// "unknown" and must stay visible.
     #[serde(default)]
     pub npm_published: Option<bool>,
+    /// Whether the official community dist branch provides this package. Only
+    /// queried after npm explicitly answered 404.
+    #[serde(default)]
+    pub dist_published: Option<bool>,
     /// Set for host built-in agents; the UI installs them through the agent
     /// commands instead of npm.
     #[serde(default)]

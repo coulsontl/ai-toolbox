@@ -137,6 +137,8 @@ export interface MarketPluginListing {
   license?: string | null;
   /** `false` only when npm explicitly answered 404; `null` means unknown. */
   npmPublished?: boolean | null;
+  /** True when the official community dist branch provides a build npm lacks. */
+  distPublished?: boolean | null;
   /** Set for host built-in agents; install them through the agent commands. */
   builtinAgentId?: string | null;
 }

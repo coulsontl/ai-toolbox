@@ -280,10 +280,12 @@ pub async fn plugins_install(
 ) -> Result<InstalledPluginRecord, String> {
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
+    let client = manager.http_client().await?;
     let record = installer::install_plugin(
         manager.db(),
         manager.paths(),
         manager.bun(),
+        Some(&client),
         &spec,
         market_id,
     )
@@ -979,6 +981,7 @@ pub async fn plugins_market_listings(
         &mut listings,
     )
     .await;
+    market::enrich_listings_with_dist_info(&client, manager.paths(), &mut listings).await;
     market::hide_unpublished_listings(&mut listings);
 
     if include_npm_search.unwrap_or(false) {
@@ -1492,12 +1495,14 @@ fn reorder_plugin_accounts(
         .map(|meta| (meta.id.clone(), meta))
         .collect::<HashMap<_, _>>();
     for (index, account_key) in ordered.iter().enumerate() {
-        let mut meta = metas.remove(account_key).unwrap_or_else(|| PluginAccountMetaRecord {
-            id: account_key.clone(),
-            plugin_id: plugin_id.to_string(),
-            provider_id: provider_id.to_string(),
-            ..PluginAccountMetaRecord::default()
-        });
+        let mut meta = metas
+            .remove(account_key)
+            .unwrap_or_else(|| PluginAccountMetaRecord {
+                id: account_key.clone(),
+                plugin_id: plugin_id.to_string(),
+                provider_id: provider_id.to_string(),
+                ..PluginAccountMetaRecord::default()
+            });
         if meta.plugin_id.trim().is_empty() {
             meta.plugin_id = plugin_id.to_string();
         }
@@ -1829,12 +1834,8 @@ mod tests {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let root = tempfile::tempdir().unwrap();
         let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
-        crate::plugins::agent_rt::store::set_builtin_agent_installed(
-            &db,
-            "antigravity_app",
-            true,
-        )
-        .unwrap();
+        crate::plugins::agent_rt::store::set_builtin_agent_installed(&db, "antigravity_app", true)
+            .unwrap();
         crate::plugins::agent_rt::store::set_agent_enabled(&db, "antigravity_app", false).unwrap();
 
         let installed = vec![InstalledPluginRecord {
@@ -1924,12 +1925,8 @@ mod tests {
         assert!(listing.installed_version.is_none());
         assert_eq!(listing.latest_version.as_deref(), Some("1.0.0"));
 
-        crate::plugins::agent_rt::store::set_builtin_agent_installed(
-            &db,
-            "antigravity_app",
-            true,
-        )
-        .unwrap();
+        crate::plugins::agent_rt::store::set_builtin_agent_installed(&db, "antigravity_app", true)
+            .unwrap();
         let listings = builtin_agent_market_listings(&manager, None, None);
         let listing = listings
             .iter()

@@ -18,6 +18,7 @@ use crate::coding::cli_resolver::apply_create_no_window_tokio;
 use crate::db::SqliteDbState;
 
 use super::bun_runtime::BunRuntime;
+use super::dist;
 use super::market;
 use super::paths::PluginPaths;
 use super::store;
@@ -1105,14 +1106,10 @@ pub fn ensure_packages_dir(paths: &PluginPaths) -> Result<(), String> {
     Ok(())
 }
 
-/// Install an npm or GitHub package into the plugin workspace with `bun add`.
-/// The runtime is downloaded on first use, so a fresh installation does not
-/// need Bun on PATH.
-pub async fn install_package_with_bun(
-    runtime: &BunRuntime,
-    paths: &PluginPaths,
-    spec: &str,
-) -> Result<(), String> {
+/// Run `bun add --ignore-scripts <spec>` in the plugin workspace. The runtime
+/// is downloaded on first use, so a fresh installation does not need Bun on
+/// PATH.
+async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> Result<(), String> {
     let bun = runtime.ensure().await?;
     ensure_packages_dir(paths)?;
     let packages_dir = paths.packages_dir();
@@ -1149,6 +1146,65 @@ pub async fn install_package_with_bun(
         ));
     }
     Ok(())
+}
+
+/// Install an npm or GitHub package into the plugin workspace.
+///
+/// When `bun add` fails for a `@magpie-community/*` package and a client is
+/// supplied, retry with the official dist tarball. Both failures are reported:
+/// losing the npm reason would hide why the primary path did not work.
+pub async fn install_package_with_bun(
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    client: Option<&reqwest::Client>,
+    spec: &str,
+) -> Result<(), String> {
+    let npm_error = match run_bun_add(runtime, paths, spec).await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let Some(client) = client else {
+        return Err(npm_error);
+    };
+
+    let (package, requested) = split_npm_spec(spec.trim());
+    if !dist::is_dist_package(package) {
+        return Err(npm_error);
+    }
+
+    match install_package_from_dist(client, runtime, paths, package, requested).await {
+        Ok(()) => Ok(()),
+        Err(dist_error) => Err(format!(
+            "{npm_error}\nThe official Magpie dist fallback also failed: {dist_error}"
+        )),
+    }
+}
+
+async fn install_package_from_dist(
+    client: &reqwest::Client,
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    package: &str,
+    requested: Option<&str>,
+) -> Result<(), String> {
+    let index = dist::load_index(client, paths).await?;
+    let (version, entry) = dist::resolve_version(&index, package, requested)?;
+    let tarball = dist::ensure_tarball(client, paths, package, &version, &entry).await?;
+    let spec = dist_install_spec(paths, &tarball)?;
+    run_bun_add(runtime, paths, &spec).await
+}
+
+/// The tarball spec recorded by `bun add`: relative to the workspace with
+/// forward slashes and an explicit `./`, so the dependency entry is portable.
+fn dist_install_spec(paths: &PluginPaths, tarball: &Path) -> Result<String, String> {
+    let relative = tarball.strip_prefix(paths.packages_dir()).map_err(|_| {
+        format!(
+            "Dist tarball '{}' is outside the plugin packages directory",
+            tarball.display()
+        )
+    })?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    Ok(format!("./{relative}"))
 }
 
 fn summarize_command_output(stdout: &[u8], stderr: &[u8]) -> String {
@@ -1273,6 +1329,7 @@ pub async fn install_plugin(
     db: &SqliteDbState,
     paths: &PluginPaths,
     runtime: &BunRuntime,
+    client: Option<&reqwest::Client>,
     spec: &str,
     market_id: Option<String>,
 ) -> Result<InstalledPluginRecord, String> {
@@ -1294,7 +1351,7 @@ pub async fn install_plugin(
             )
         }
         PluginSource::Npm { .. } | PluginSource::Github { .. } => {
-            install_package_with_bun(runtime, paths, spec).await?;
+            install_package_with_bun(runtime, paths, client, spec).await?;
             let package_name = match &source {
                 PluginSource::Npm { package_name, .. } => package_name.clone(),
                 _ => installed_package_name_for_spec(&paths.packages_dir(), spec)?,
@@ -1367,8 +1424,7 @@ fn fill_missing_metadata(
     previous: Option<&InstalledPluginRecord>,
     market_listing: Option<&market::MarketListing>,
 ) {
-    if let Some(previous) =
-        previous.filter(|previous| previous.package_name == record.package_name)
+    if let Some(previous) = previous.filter(|previous| previous.package_name == record.package_name)
     {
         if record.providers.is_empty() {
             record.providers = previous.providers.clone();
@@ -2282,6 +2338,21 @@ mod tests {
             refreshed[0].summary.get("en").map(String::as_str),
             Some("Cached summary")
         );
+    }
+
+    #[test]
+    fn dist_install_specs_are_relative_to_the_packages_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let tarball = paths
+            .dist_tarball_dir()
+            .join("magpie-community-page-day-card-0.3.5.tgz");
+
+        assert_eq!(
+            dist_install_spec(&paths, &tarball).unwrap(),
+            "./.dist-tarballs/magpie-community-page-day-card-0.3.5.tgz"
+        );
+        assert!(dist_install_spec(&paths, &root.path().join("outside.tgz")).is_err());
     }
 
     #[test]

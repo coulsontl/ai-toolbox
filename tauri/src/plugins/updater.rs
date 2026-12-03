@@ -6,16 +6,16 @@
 //! the user-owned record fields. All package mutations are serialized by
 //! `PluginManager::update_lock`.
 
-use std::cmp::Ordering;
-
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::commands;
+use super::dist;
 use super::installer;
 use super::market;
 use super::store;
 use super::types::{InstalledPluginRecord, PluginSettings};
+use super::version::is_newer_version;
 use super::PluginManagerState;
 
 const STATUS_UP_TO_DATE: &str = "up_to_date";
@@ -27,8 +27,7 @@ const STATUS_FAILED: &str = "failed";
 const SKIP_LOCAL: &str = "Local plugins are not updated automatically";
 const SKIP_PINNED: &str = "The plugin version is pinned in its spec";
 const SKIP_NO_PACKAGE: &str = "The plugin has no npm package name";
-const SKIP_GITHUB: &str =
-    "GitHub plugins can only be refreshed with a single-plugin update";
+const SKIP_GITHUB: &str = "GitHub plugins can only be refreshed with a single-plugin update";
 const SKIP_UNSUPPORTED: &str = "Unsupported plugin source";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -70,121 +69,6 @@ fn is_pinned_npm_spec(spec: &str) -> bool {
         }
         None => false,
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ParsedVersion {
-    core: [u64; 3],
-    prerelease: Vec<PrereleasePart>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum PrereleasePart {
-    Numeric(u64),
-    Alpha(String),
-}
-
-/// Strict semver-ish parser: optional `v`, 1–3 numeric core segments, optional
-/// prerelease, ignored build metadata. Invalid input returns `None`; the
-/// caller treats "invalid" as "not newer" rather than guessing.
-fn parse_version(raw: &str) -> Option<ParsedVersion> {
-    let raw = raw.trim();
-    let raw = raw
-        .strip_prefix('v')
-        .or_else(|| raw.strip_prefix('V'))
-        .unwrap_or(raw);
-    // Build metadata never affects precedence.
-    let raw = raw.split('+').next().unwrap_or_default();
-    let (core_text, prerelease_text) = match raw.split_once('-') {
-        Some((core, prerelease)) => (core, Some(prerelease)),
-        None => (raw, None),
-    };
-
-    let parts: Vec<&str> = core_text.split('.').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    let mut core = [0u64; 3];
-    for (index, part) in parts.iter().enumerate() {
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        if part.len() > 1 && part.starts_with('0') {
-            return None;
-        }
-        core[index] = part.parse().ok()?;
-    }
-
-    let prerelease = match prerelease_text {
-        Some(text) => {
-            if text.is_empty() {
-                return None;
-            }
-            let mut identifiers = Vec::new();
-            for part in text.split('.') {
-                if part.is_empty() {
-                    return None;
-                }
-                if part.bytes().all(|byte| byte.is_ascii_digit()) {
-                    if part.len() > 1 && part.starts_with('0') {
-                        return None;
-                    }
-                    identifiers.push(PrereleasePart::Numeric(part.parse().ok()?));
-                } else {
-                    if !part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                    {
-                        return None;
-                    }
-                    identifiers.push(PrereleasePart::Alpha(part.to_string()));
-                }
-            }
-            identifiers
-        }
-        None => Vec::new(),
-    };
-
-    Some(ParsedVersion { core, prerelease })
-}
-
-fn compare_prerelease(left: &[PrereleasePart], right: &[PrereleasePart]) -> Ordering {
-    match (left.is_empty(), right.is_empty()) {
-        (true, true) => Ordering::Equal,
-        // A release outranks any prerelease of the same core version.
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            for (left_part, right_part) in left.iter().zip(right) {
-                let order = match (left_part, right_part) {
-                    (PrereleasePart::Numeric(left), PrereleasePart::Numeric(right)) => {
-                        left.cmp(right)
-                    }
-                    (PrereleasePart::Numeric(_), PrereleasePart::Alpha(_)) => Ordering::Less,
-                    (PrereleasePart::Alpha(_), PrereleasePart::Numeric(_)) => Ordering::Greater,
-                    (PrereleasePart::Alpha(left), PrereleasePart::Alpha(right)) => left.cmp(right),
-                };
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            left.len().cmp(&right.len())
-        }
-    }
-}
-
-fn is_newer_version(current: &str, latest: &str) -> bool {
-    let Some(current) = parse_version(current) else {
-        return false;
-    };
-    let Some(latest) = parse_version(latest) else {
-        return false;
-    };
-    current
-        .core
-        .cmp(&latest.core)
-        .then_with(|| compare_prerelease(&current.prerelease, &latest.prerelease))
-        == Ordering::Less
 }
 
 pub(super) fn auto_update_candidates(
@@ -356,21 +240,44 @@ pub(super) async fn check_and_update_plugins_locked(
                     ));
                     continue;
                 };
-                let latest =
-                    match market::fetch_npm_latest_version(
-                        client,
-                        &settings.npm_registry,
-                        &record.package_name,
-                    )
-                    .await
-                    {
-                        Ok(latest) => latest,
-                        Err(error) => {
-                            record_failure(manager, record, &error);
-                            items.push(failed_item(record, "", &error));
+                let latest = match market::fetch_npm_latest_version(
+                    client,
+                    &settings.npm_registry,
+                    &record.package_name,
+                )
+                .await
+                {
+                    Ok(latest) => latest,
+                    Err(npm_error) => {
+                        if !dist::is_dist_package(&record.package_name) {
+                            record_failure(manager, record, &npm_error);
+                            items.push(failed_item(record, "", &npm_error));
                             continue;
                         }
-                    };
+                        match dist::latest_version(client, manager.paths(), &record.package_name)
+                            .await
+                        {
+                            Ok(Some(latest)) => latest,
+                            Ok(None) => {
+                                let error = format!(
+                                    "{npm_error}; the official Magpie dist branch publishes no version for {}",
+                                    record.package_name
+                                );
+                                record_failure(manager, record, &error);
+                                items.push(failed_item(record, "", &error));
+                                continue;
+                            }
+                            Err(dist_error) => {
+                                let error = format!(
+                                    "{npm_error}; the official Magpie dist index also failed: {dist_error}"
+                                );
+                                record_failure(manager, record, &error);
+                                items.push(failed_item(record, "", &error));
+                                continue;
+                            }
+                        }
+                    }
+                };
 
                 if !is_newer_version(&record.version, &latest) {
                     items.push(PluginUpdateItem {
@@ -389,7 +296,7 @@ pub(super) async fn check_and_update_plugins_locked(
                     continue;
                 }
 
-                match apply_npm_update(manager, record).await {
+                match apply_npm_update(manager, record, Some(client)).await {
                     Ok(saved) => items.push(PluginUpdateItem {
                         latest_version: saved.version.clone(),
                         status: STATUS_UPDATED.to_string(),
@@ -460,11 +367,13 @@ pub(super) async fn check_and_update_plugins_locked(
 async fn apply_npm_update(
     manager: &PluginManagerState,
     original: &InstalledPluginRecord,
+    client: Option<&reqwest::Client>,
 ) -> Result<InstalledPluginRecord, String> {
     let installed = installer::install_plugin(
         manager.db(),
         manager.paths(),
         manager.bun(),
+        client,
         &format!("{}@latest", original.package_name),
         original.market_id.clone(),
     )
@@ -482,6 +391,7 @@ async fn apply_github_update(
         manager.db(),
         manager.paths(),
         manager.bun(),
+        None,
         &original.spec,
         original.market_id.clone(),
     )
@@ -491,11 +401,7 @@ async fn apply_github_update(
     store::upsert_installed_plugin(manager.db(), &restored)
 }
 
-fn record_failure(
-    manager: &PluginManagerState,
-    record: &InstalledPluginRecord,
-    error: &str,
-) {
+fn record_failure(manager: &PluginManagerState, record: &InstalledPluginRecord, error: &str) {
     log::warn!("plugin update failed for {}: {error}", record.id);
     manager
         .host()
@@ -542,30 +448,6 @@ mod tests {
         assert!(is_pinned_npm_spec("@scope/demo@^1.0.0"));
         assert!(is_pinned_npm_spec("demo@~0.2.0"));
         assert!(is_pinned_npm_spec("demo@beta"));
-    }
-
-    #[test]
-    fn semver_comparison_covers_prereleases_and_invalid_input() {
-        assert!(is_newer_version("1.2.3", "1.2.4"));
-        assert!(!is_newer_version("1.2.3", "1.2.3"));
-        assert!(!is_newer_version("1.2.4", "1.2.3"));
-
-        assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1"));
-        assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-beta"));
-        assert!(is_newer_version("1.0.0-beta", "1.0.0-rc"));
-        assert!(is_newer_version("1.0.0-rc.1", "1.0.0"));
-        assert!(!is_newer_version("1.0.0", "1.0.0-rc.1"));
-
-        assert!(!is_newer_version("1.0.0+build", "1.0.0"));
-        assert!(is_newer_version("1.0.0+build", "1.0.1+build"));
-        assert!(is_newer_version("v1.2.3", "1.2.4"));
-        assert!(is_newer_version("1.2", "1.2.1"));
-        assert!(is_newer_version("1", "1.0.1"));
-
-        assert!(!is_newer_version("", "1.0.0"));
-        assert!(!is_newer_version("latest", "1.0.0"));
-        assert!(!is_newer_version("1.0.0.0", "1.0.1"));
-        assert!(!is_newer_version("01.2.3", "1.2.4"));
     }
 
     #[test]
