@@ -1356,6 +1356,22 @@ export interface CustomChannelModelTestResult {
   error?: string;
 }
 
+export interface TestPluginProviderModelInput {
+  providerId: string;
+  pluginSpec?: string;
+  modelId: string;
+  prompt?: string;
+  timeoutSecs?: number;
+}
+
+export interface PluginProviderModelTestResult {
+  modelId: string;
+  success: boolean;
+  statusCode?: number;
+  latencyMs?: number;
+  error?: string;
+}
+
 export interface CustomChannelFetchedModel {
   id: string;
   name?: string | null;
@@ -1393,6 +1409,11 @@ export const testCustomChannelModel = (
   input: TestCustomChannelModelInput,
 ): Promise<CustomChannelModelTestResult> =>
   invoke<CustomChannelModelTestResult>('plugins_test_custom_channel_model', { input });
+
+export const testPluginProviderModel = (
+  input: TestPluginProviderModelInput,
+): Promise<PluginProviderModelTestResult> =>
+  invoke<PluginProviderModelTestResult>('plugins_test_provider_model', { input });
 
 export const syncCustomChannelModels = (
   input: SyncCustomChannelModelsInput,

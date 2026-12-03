@@ -220,13 +220,13 @@ const CustomChannelTestModal: React.FC<CustomChannelTestModalProps> = ({
     if (state?.status === 'error') {
       return (
         <Tooltip title={state.error}>
-          <span className={styles.testError}>
+          <span className={`${styles.testError} ${styles.modelTestDetail}`}>
             {state.error || t('plugins.accounts.custom.testModal.statusFailed')}
           </span>
         </Tooltip>
       );
     }
-    return <span className={styles.testDetailIdle}>—</span>;
+    return null;
   };
 
   return (
@@ -299,30 +299,25 @@ const CustomChannelTestModal: React.FC<CustomChannelTestModalProps> = ({
           </div>
         ) : (
           <div className={styles.testList}>
-            <div className={styles.testHeader}>
-              <span className={styles.checkboxCell}>
+            <div className={styles.modelTestHeader}>
+              <span className={styles.modelTestNameHeader}>
                 <Checkbox
                   checked={allVisibleSelected}
                   indeterminate={!allVisibleSelected && someVisibleSelected}
                   onChange={(event) => toggleAllVisible(event.target.checked)}
                   aria-label={t('plugins.accounts.custom.testModal.selectAll')}
                 />
-              </span>
-              <span>{t('plugins.accounts.custom.testModal.columnModel')}</span>
-              <span>{t('plugins.accounts.custom.testModal.columnStatus')}</span>
-              <span>{t('plugins.accounts.custom.testModal.columnDetail')}</span>
-              <span className={styles.testHeaderActions}>
-                {t('plugins.accounts.custom.testModal.columnActions')}
+                <span>{t('plugins.accounts.custom.testModal.columnModel')}</span>
               </span>
             </div>
             {filteredModels.map((model) => {
               const state = testStates[model.id];
-              const upstreamId = model.apiId && model.apiId !== model.id
-                ? model.apiId
-                : '';
+              const upstreamId = model.apiId?.trim() ?? '';
+              const alias = upstreamId && upstreamId !== model.id ? upstreamId : '';
+              const displayName = alias || model.id;
               return (
-                <div key={model.id} className={styles.testRow}>
-                  <span className={styles.checkboxCell}>
+                <div key={model.id} className={styles.modelTestRow}>
+                  <span className={styles.modelTestModelCell}>
                     <Checkbox
                       checked={selected.has(model.id)}
                       onChange={(event) => toggleModel(model.id, event.target.checked)}
@@ -330,28 +325,20 @@ const CustomChannelTestModal: React.FC<CustomChannelTestModalProps> = ({
                         model: model.id,
                       })}
                     />
-                  </span>
-                  <span className={styles.testModelCell}>
-                    <code className={styles.testModelId}>{model.id}</code>
-                    {model.name && model.name !== model.id ? (
-                      <span className={styles.testModelName}>{model.name}</span>
-                    ) : null}
-                    {upstreamId ? (
-                      <span
-                        className={styles.modelApiIdBadge}
-                        title={t('plugins.accounts.custom.testModal.apiIdBadge', {
-                          apiId: upstreamId,
-                        })}
-                      >
-                        {t('plugins.accounts.custom.testModal.apiIdBadge', {
-                          apiId: upstreamId,
-                        })}
+                    <span className={styles.modelTestNameLine}>
+                      <span className={styles.modelTestName} title={displayName}>
+                        {displayName}
                       </span>
-                    ) : null}
+                      {alias ? (
+                        <span className={styles.modelTestIdInline} title={model.id}>
+                          ({model.id})
+                        </span>
+                      ) : null}
+                    </span>
                   </span>
-                  <span>{renderStatus(state)}</span>
-                  <span className={styles.testDetailCell}>{renderDetail(state)}</span>
-                  <span className={styles.testRowActions}>
+                  <span className={styles.modelTestState}>
+                    {renderStatus(state)}
+                    {renderDetail(state)}
                     <Tooltip title={t('plugins.accounts.custom.testModal.test')}>
                       <button
                         type="button"

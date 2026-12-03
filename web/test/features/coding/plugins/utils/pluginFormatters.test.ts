@@ -9,6 +9,7 @@ import {
   getPluginPageTitle,
   isChinaMirrorRegistry,
   isMeaningfulExpiryDate,
+  pluginModelSupportsChat,
   redactPluginLog,
 } from '../../../../../features/coding/plugins/utils/pluginFormatters.ts';
 import type {
@@ -157,6 +158,13 @@ test('isMeaningfulExpiryDate drops sentinel, empty and unreadable expiries', () 
   assert.equal(isMeaningfulExpiryDate(''), false);
   assert.equal(isMeaningfulExpiryDate(null), false);
   assert.equal(isMeaningfulExpiryDate(undefined), false);
+});
+
+test('pluginModelSupportsChat keeps undeclared outputs chat-capable', () => {
+  assert.equal(pluginModelSupportsChat({ outputs: [], outputsSaid: false }), true);
+  assert.equal(pluginModelSupportsChat({ outputs: ['text'], outputsSaid: true }), true);
+  assert.equal(pluginModelSupportsChat({ outputs: ['image'], outputsSaid: true }), false);
+  assert.equal(pluginModelSupportsChat({ outputs: ['TEXT', 'image'], outputsSaid: true }), true);
 });
 
 test('getPluginKindCategory treats an empty market kind as provider', () => {

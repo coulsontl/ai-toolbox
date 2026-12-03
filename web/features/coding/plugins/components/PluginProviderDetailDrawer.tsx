@@ -13,6 +13,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  Play,
   PlugZap,
   Puzzle,
   RefreshCw,
@@ -75,6 +76,7 @@ import {
   getProtocolLabel,
   isMeaningfulExpiryDate,
   pickLocalizedText,
+  pluginModelSupportsChat,
   type PluginQuotaRow,
 } from '../utils/pluginFormatters';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
@@ -98,6 +100,8 @@ interface PluginProviderDetailDrawerProps {
   panels?: RegisteredPluginPanel[];
   onPanelOptionsChanged?: (pluginId: string, options: Record<string, unknown>) => void;
   onOpenInstall?: (packageName: string) => void;
+  /** Open the batch model-test dialog for this channel. */
+  onOpenModelTest?: (provider: PluginProviderRow) => void;
   onDataChanged: () => Promise<void>;
   /** Re-read accounts after a sign-out or an enable toggle. */
   onAccountsChanged: () => void | Promise<void>;
@@ -187,6 +191,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   panels,
   onPanelOptionsChanged,
   onOpenInstall,
+  onOpenModelTest,
   onDataChanged,
   onAccountsChanged,
   onProvidersChanged,
@@ -855,6 +860,22 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                 <Send size={15} aria-hidden="true" />
                 <span>{t('plugins.addToCli.button')}</span>
               </button>
+              {onOpenModelTest ? (
+                <button
+                  type="button"
+                  className={styles.actionButton}
+                  disabled={!(provider.models ?? []).some(pluginModelSupportsChat)}
+                  title={
+                    !(provider.models ?? []).some(pluginModelSupportsChat)
+                      ? t('plugins.accounts.modelTest.noChatModels')
+                      : undefined
+                  }
+                  onClick={() => onOpenModelTest(provider)}
+                >
+                  <Play size={15} aria-hidden="true" />
+                  <span>{t('plugins.accounts.modelTest.action')}</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className={styles.actionButton}

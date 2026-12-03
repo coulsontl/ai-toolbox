@@ -100,7 +100,7 @@ sequenceDiagram
 
 - 依赖 `db/`（`DbTable::PluginEntity`、schema `v38`）、`coding/cli_resolver.rs`（本机 Bun 探测与 `CREATE_NO_WINDOW`）、`http_client.rs`（应用代理透传）以及各 CLI 模块的规范写入 helper。
 - 被 `coding/proxy_gateway/`（`GatewayRuntimeContext` 通过 `AppHandle` 读取 `PluginManagerState`，接入 `gateway_bridge`、`middleware_rt` 与 `BunHost` 的异步 hooks；`runtime/upstream.rs` 直接调用 `tools_mcp::handle_mcp_http_request` 服务 `/mcp/plugins`）、`coding/auth_refresh/`（`OfficialAuthTool::Plugins` 调用 `background_tasks::run_plugin_background_pass`）和 `lib.rs`（托管 `PluginManagerState`；`plugins_*` 命令统一收口在 `plugins::invoke_handler`，当前 117 个）依赖。
-- 跨端契约（`plugins_*` 命令统一由 `plugins::invoke_handler` 注册，当前 117 个：61 个 `commands::*` + 3 个 `cli_integration::*` + 22 个 `agent_commands::*` + 7 个 `agent_official_accounts::*` + 9 个 `agent_prompt::*` + 8 个 `model_router::*` + 7 个 `custom_channels::*`；`cliKey` 采用 coding 子 Tab 拼写如 `claudecode`/`geminicli`/`workbuddy` 而非网关 `app_type`）由前端 `web/services/pluginsApi.ts` 消费，前端交互规范见 `web/features/coding/plugins/AGENTS.md`。新增 DTO：`PluginActionManifest` / `PluginPanelManifest`（随安装记录持久化）、`RegisteredPluginAction` / `RegisteredPluginPanel`（菜单与面板注册表）、`GatewayHookStateDto`（`magpie.hooks` 诊断）、`CustomChannelView`（桌面端自定义渠道视图：明文 `apiKeys` / `disabledApiKeys` + 脱敏 `keyCount` / `apiKeyPreviews` / `keyStrategy`，以及 `headerOverrides` / `bodyOverrides` / `transformOptions`；明文 Key 视图禁止写日志，Control API 不返回它）；渠道行新增 `accountStrategy`（默认 `round_robin`）。Control API 侧同样复用 `commands::update_plugins`，不重写安装链路。
+- 跨端契约（`plugins_*` 命令统一由 `plugins::invoke_handler` 注册，当前 118 个：61 个 `commands::*` + 3 个 `cli_integration::*` + 22 个 `agent_commands::*` + 7 个 `agent_official_accounts::*` + 9 个 `agent_prompt::*` + 8 个 `model_router::*` + 7 个 `custom_channels::*` + 1 个 `provider_test::*`；`cliKey` 采用 coding 子 Tab 拼写如 `claudecode`/`geminicli`/`workbuddy` 而非网关 `app_type`）由前端 `web/services/pluginsApi.ts` 消费，前端交互规范见 `web/features/coding/plugins/AGENTS.md`。新增 DTO：`PluginActionManifest` / `PluginPanelManifest`（随安装记录持久化）、`RegisteredPluginAction` / `RegisteredPluginPanel`（菜单与面板注册表）、`GatewayHookStateDto`（`magpie.hooks` 诊断）、`CustomChannelView`（桌面端自定义渠道视图：明文 `apiKeys` / `disabledApiKeys` + 脱敏 `keyCount` / `apiKeyPreviews` / `keyStrategy`，以及 `headerOverrides` / `bodyOverrides` / `transformOptions`；明文 Key 视图禁止写日志，Control API 不返回它）；渠道行新增 `accountStrategy`（默认 `round_robin`）。Control API 侧同样复用 `commands::update_plugins`，不重写安装链路。
 - 工具 MCP 命令复用 `coding/mcp` 的 `mcp_store` / `mcp_sync_all`，**不手写第二套 MCP DB 格式或同步逻辑**；端点 URL 从 `ProxyGatewayState` 的运行态（未运行时回退持久化设置）派生，因此网关端口变化后重新调用 `plugins_sync_tools_mcp_server` 即可刷新中央 server。
 - `gateway_bridge::header_map_to_json` 必须丢弃入站的 `authorization` / `x-api-key` / `x-goog-api-key`：真实凭据由 Bun 宿主按账号注入，网关占位 Key 绝不能覆盖它。`plugin_spec` 非空时 `find_plugin_provider_row` 只接受精确匹配，绝不回退到同名其他插件。
 
@@ -265,6 +265,14 @@ plugins_cli_prompt_local_save / plugins_cli_prompt_local_files
   3. 网关接管 `meta.pluginProvider`（`send_upstream_request`）：在插件 runtime 判空之前先查自定义渠道，覆写 provider 字段、清空 plugin_endpoint/plugin_account 与 `middleware_state` 账号上下文，然后走原生 `send_request_once`；`reference.providerId` 用于解析渠道记录的 `apiId`。
 - CLI 集成：`plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 在 `is_model_router` 之后识别 `is_custom`，跳过 `list_plugin_provider_rows`（不拉起 Bun），改用 `custom_channels::provider_row_for_cli`（渠道必须存在且启用、至少一个模型），`account_key = None`；虚拟 `PluginProviderRow` 的 `spec = builtin:custom-channel`、`npm = protocol_npm(protocol)`，模型带 `outputsSaid = true` / `outputs = ["text"]`，因此 `resolve_cli_model_profiles` 会自动补齐预设能力。
 - 回归测试：`plugins::custom_channels`（CRUD、校验、脱敏、引用统计、端点解析、provider row、模型拉取/连通性）、`plugins::cli_integration`（自定义渠道 takeover/file CLI 的 add/sync 与预设补齐）、`coding::proxy_gateway::runtime::upstream`（无 manager 的直连模型列表、模型路由 target 分流、接管原生 HTTP + 鉴权头）。
+
+## 插件渠道模型探测（`provider_test.rs`）
+
+- `plugins_test_provider_model` 供「渠道与账号」页对插件渠道做批量模型连通性测试，不要求渠道已添加到任何 CLI。输入 `{ providerId, pluginSpec?, modelId, prompt?, timeoutSecs? }`，返回 `{ modelId, success, statusCode?, latencyMs?, error? }`。
+- 探测解析走 `gateway_bridge::list_plugin_provider_rows` / `find_plugin_provider_row` / `resolve_plugin_provider_endpoint`，模型 `apiId` 优先作为上游模型 id；只接受可对话模型（`model_supports_chat`）。
+- 请求体与 URL 复用 `models_api::{build_connectivity_url, build_default_body}`（非流式、`Reply with OK.`、默认 30s 超时），经 `send_via_plugin_host` 发送；`select_plugin_account` 按渠道级账号策略与额度降权自动选号，宿主注入账号凭据，探测请求头不带 Authorization。
+- 探测有意绕过网关：不跑协议转换、中间件、用量统计与请求日志。2xx 视为成功；非 2xx 从 JSON `error.message` / `message` 提取摘要（最多 500 字符）；输入错误返回 `Err`，超时与发送失败返回 `success: false` 供弹窗逐行展示。
+- 回归：`plugins::provider_test`（URL/body 构造、Gemini 不带 key、Anthropic 版本头、错误摘要提取）。
 
 ## 内置模型路由（`model_router.rs`）
 

@@ -30,6 +30,7 @@ pub mod page_bridge;
 pub mod page_server;
 pub mod page_storage;
 pub mod paths;
+pub mod provider_test;
 pub mod store;
 pub mod tools_mcp;
 pub mod types;
@@ -282,6 +283,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         custom_channels::plugins_fetch_custom_channel_models,
         custom_channels::plugins_sync_custom_channel_models,
         custom_channels::plugins_test_custom_channel_model,
+        provider_test::plugins_test_provider_model,
         model_router::plugins_model_routes_upsert,
         model_router::plugins_model_routes_delete,
         model_router::plugins_model_routes_set_enabled,
