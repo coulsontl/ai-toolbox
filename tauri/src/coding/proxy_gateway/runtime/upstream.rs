@@ -2226,6 +2226,15 @@ fn custom_channel_provider(
 /// and transform options. Empty lists stay `None` so unrelated providers pay
 /// no per-request work.
 fn custom_channel_provider_meta(endpoint: &CustomChannelEndpoint) -> ProviderGatewayMeta {
+    // A reasoning-effort mapping can only run if the effort field survives the
+    // outbound Chat cleanup, which normally strips `reasoning_effort` for
+    // unrecognized providers. Opt in so `apply_custom_transform_options` gets
+    // to rewrite the value before the body is sent.
+    let preserve_reasoning_effort = (!endpoint
+        .transform_options
+        .reasoning_effort_mapping
+        .is_empty())
+    .then_some(true);
     ProviderGatewayMeta {
         custom_headers: (!endpoint.header_overrides.is_empty())
             .then(|| endpoint.header_overrides.clone()),
@@ -2233,6 +2242,7 @@ fn custom_channel_provider_meta(endpoint: &CustomChannelEndpoint) -> ProviderGat
             .then(|| endpoint.body_overrides.clone()),
         transform_options: (!endpoint.transform_options.is_empty())
             .then(|| endpoint.transform_options.clone()),
+        preserve_reasoning_effort,
         ..ProviderGatewayMeta::default()
     }
 }
@@ -2310,6 +2320,13 @@ fn apply_custom_channel_override(
         (!endpoint.body_overrides.is_empty()).then(|| endpoint.body_overrides.clone());
     provider.meta.transform_options =
         (!endpoint.transform_options.is_empty()).then(|| endpoint.transform_options.clone());
+    // Keep the reasoning-effort passthrough in sync with the channel's mapping;
+    // a stale opt-in on the takeover row must not survive a config change.
+    provider.meta.preserve_reasoning_effort = (!endpoint
+        .transform_options
+        .reasoning_effort_mapping
+        .is_empty())
+    .then_some(true);
     Ok(Some(CustomChannelOverride {
         upstream_model_id: endpoint.upstream_model_id.clone(),
         key_plan: CustomChannelKeyPlan::from_endpoint(&endpoint),
@@ -14022,6 +14039,20 @@ fn apply_outbound_adapter_compat_for_provider(
     })
 }
 
+/// Test-only entry point for the predictive media policy, used by provider
+/// loading tests that assert agent model capabilities reach the wire.
+#[cfg(test)]
+pub(super) fn apply_predictive_media_policy_for_test(
+    meta: &ProviderGatewayMeta,
+    body: Vec<u8>,
+) -> Value {
+    let mut value = serde_json::from_slice::<Value>(&body)
+        .expect("predictive media policy test body must be JSON");
+    apply_outbound_adapter_compat_value(&mut value, None, AiProtocol::OpenAiChat, Some(meta))
+        .expect("predictive media policy must serialize");
+    value
+}
+
 fn apply_outbound_adapter_compat_value(
     value: &mut Value,
     conversion_route: Option<ConversionRoute>,
@@ -18785,7 +18816,7 @@ mod tests {
     use super::*;
     use crate::coding::proxy_gateway::types::{
         CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions, ModelRewriteRule,
-        ModelServiceTierRule, ProxyGatewaySettings,
+        ModelServiceTierRule, ProxyGatewaySettings, ReasoningEffortMappingRule,
     };
 
     fn debug_request(body: &[u8]) -> DebugHttpRequest {
@@ -24568,6 +24599,7 @@ data: {data}\r\n\r\n"
             "parallel_tool_calls":false,
             "max_tokens":2048,
             "max_completion_tokens":4096,
+            "max_output_tokens":1024,
             "metadata":{"session_id":"session-a"},
             "user":"user-123",
             "include":["file_search_call.results"],
@@ -24587,6 +24619,7 @@ data: {data}\r\n\r\n"
         assert_eq!(value["parallel_tool_calls"], true);
         assert!(value.get("max_tokens").is_none());
         assert!(value.get("max_completion_tokens").is_none());
+        assert!(value.get("max_output_tokens").is_none());
         assert!(value.get("metadata").is_none());
         // The ChatGPT Codex backend rejects `user` with a 400 (AxonHub 147e6791).
         assert!(value.get("user").is_none());
@@ -30515,6 +30548,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     name: String::new(),
                     api_id: api_id.to_string(),
                 }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
             },
@@ -30973,6 +31008,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     name: String::new(),
                     api_id: String::new(),
                 }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
             },
@@ -30994,6 +31031,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 body_overrides: None,
                 transform_options: None,
                 models: None,
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
             },
@@ -31039,6 +31078,121 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             sent["metadata"]["tier"],
             json!("gold"),
             "bodyOverrides must rewrite the final body"
+        );
+    }
+
+    fn create_mapped_reasoning_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
+        custom_channels::create_custom_channel(
+            db,
+            custom_channels::CustomChannelCreateInput {
+                name: "Mapped Reasoning".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: base_url.to_string(),
+                api_key: "sk-test-1234567890".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: Some(CustomTransformOptions {
+                    reasoning_effort_mapping: vec![ReasoningEffortMappingRule {
+                        from: "high".to_string(),
+                        to: "medium".to_string(),
+                    }],
+                    ..CustomTransformOptions::default()
+                }),
+                models: vec![custom_channels::CustomChannelModel {
+                    id: "model-a".to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("create mapped custom channel")
+        .id
+    }
+
+    /// The mapping runs after `build_upstream_body_for_provider`, so the Chat
+    /// cleanup must keep `reasoning_effort` when the channel declares one;
+    /// otherwise the mapping has nothing left to rewrite.
+    #[test]
+    fn custom_channel_reasoning_effort_mapping_survives_the_chat_cleanup() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_mapped_reasoning_custom_channel(&db, "https://custom.example");
+        let endpoint =
+            custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a")
+                .expect("resolve custom endpoint");
+        let provider = custom_channel_provider(&gateway_route(GatewayCliKey::Kimi, "/v1"), &endpoint);
+
+        let request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/kimi/v1/chat/completions".to_string(),
+            headers: Vec::new(),
+            body:
+                br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#
+                    .to_vec(),
+        };
+        let prepared = build_upstream_body_for_provider(
+            &request,
+            "model-a",
+            "model-a",
+            false,
+            false,
+            GatewayCliKey::Kimi,
+            Some(AiProtocol::OpenAiChat),
+            AiProtocol::OpenAiChat,
+            None,
+            Some(&provider.meta),
+            None,
+            Some(&provider),
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .expect("build upstream body");
+        let mut body = prepared.body;
+        apply_custom_channel_body_overlays(&provider, &mut body).expect("apply custom overlays");
+
+        let sent: Value = serde_json::from_slice(&body).expect("upstream body json");
+        assert_eq!(
+            sent["reasoning_effort"], "medium",
+            "the mapping must run on the field the Chat cleanup preserved"
+        );
+    }
+
+    /// End-to-end through the native custom-channel route: the wire body must
+    /// carry the mapped effort.
+    #[test]
+    fn custom_channel_reasoning_effort_mapping_reaches_the_wire() {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_mapped_reasoning_custom_channel(&db, &base_url);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let request = captured.lock().unwrap().clone();
+        let sent: Value = serde_json::from_str(
+            request
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("request body"),
+        )
+        .expect("request body json");
+        assert_eq!(
+            sent["reasoning_effort"], "medium",
+            "reasoningEffortMapping must rewrite the actual upstream body: {request}"
         );
     }
 

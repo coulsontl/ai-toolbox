@@ -283,11 +283,13 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         custom_channels::plugins_update_custom_channel,
         custom_channels::plugins_delete_custom_channel,
         custom_channels::plugins_fetch_custom_channel_models,
+        custom_channels::plugins_sync_custom_channel_models,
         custom_channels::plugins_test_custom_channel_model,
         model_router::plugins_model_routes_upsert,
         model_router::plugins_model_routes_delete,
         model_router::plugins_model_routes_set_enabled,
         model_router::plugins_model_routes_import,
+        model_router::plugins_model_routes_resolve_cost,
         model_router::plugins_model_router_get_settings,
         model_router::plugins_model_router_save_settings,
         // Plugin providers -> coding CLI tabs

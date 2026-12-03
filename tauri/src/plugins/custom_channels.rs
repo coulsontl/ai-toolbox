@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -95,6 +96,9 @@ pub struct CustomChannelModel {
     pub api_id: String,
 }
 
+/// One upstream model returned by discovery, as consumed by the sync helpers.
+pub type CustomChannelFetchedModel = models_api::FetchedModel;
+
 /// The full stored record. The API key never leaves the backend through this
 /// shape: commands return [`CustomChannelView`] instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,6 +132,15 @@ pub struct CustomChannelRecord {
     pub transform_options: CustomTransformOptions,
     #[serde(default)]
     pub models: Vec<CustomChannelModel>,
+    /// Whether the background scheduler periodically fetches and merges upstream models.
+    #[serde(default)]
+    pub auto_sync_models: bool,
+    /// Optional regex applied during auto-sync / manual sync; empty matches all fetched models.
+    #[serde(default)]
+    pub auto_sync_model_pattern: String,
+    /// RFC3339 timestamp of the last completed auto-sync, managed by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_sync_at: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -201,6 +214,13 @@ pub struct CustomChannelView {
     /// Canonical scheduling strategy of the keys.
     pub key_strategy: String,
     pub models: Vec<CustomChannelModel>,
+    /// Whether the background scheduler periodically fetches and merges models.
+    pub auto_sync_models: bool,
+    /// Optional regex filter applied to fetched model ids; empty matches all.
+    pub auto_sync_model_pattern: String,
+    /// RFC3339 timestamp of the last completed auto-sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_auto_sync_at: Option<String>,
     pub enabled: bool,
     pub remark: String,
     pub referenced_route_count: usize,
@@ -227,6 +247,12 @@ pub struct CustomChannelCreateInput {
     pub transform_options: Option<CustomTransformOptions>,
     #[serde(default)]
     pub models: Vec<CustomChannelModel>,
+    /// Whether the background scheduler periodically refreshes this channel's models.
+    #[serde(default)]
+    pub auto_sync_models: Option<bool>,
+    /// Optional regex filter applied to fetched model ids.
+    #[serde(default)]
+    pub auto_sync_model_pattern: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -267,6 +293,12 @@ pub struct CustomChannelUpdateInput {
     pub transform_options: Option<CustomTransformOptions>,
     #[serde(default)]
     pub models: Option<Vec<CustomChannelModel>>,
+    /// Whether the background scheduler periodically refreshes this channel's models.
+    #[serde(default)]
+    pub auto_sync_models: Option<bool>,
+    /// Optional regex filter applied to fetched model ids.
+    #[serde(default)]
+    pub auto_sync_model_pattern: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -318,6 +350,38 @@ pub struct CustomChannelModelTestResult {
     pub latency_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Run one model sync against an upstream channel.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCustomChannelModelsInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub existing_models: Option<Vec<CustomChannelModel>>,
+    /// When true and `id` is provided, persist merged models and update `last_auto_sync_at`.
+    #[serde(default)]
+    pub persist: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomChannelSyncModelsResult {
+    pub fetched_count: usize,
+    pub matched_count: usize,
+    pub added_count: usize,
+    pub models: Vec<CustomChannelModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<CustomChannelView>,
 }
 
 /// The resolved direct-HTTP endpoint for one custom channel model request.
@@ -571,6 +635,75 @@ fn normalize_models(models: Vec<CustomChannelModel>) -> Result<Vec<CustomChannel
     Ok(normalized)
 }
 
+/// Validate an optional model-id filter regex.
+///
+/// Blank input is the "match everything" filter and normalizes to an empty
+/// string. Anything else must compile as a Rust regex; the trimmed source is
+/// returned so callers persist exactly what was validated.
+pub fn validate_model_filter_pattern(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    regex::Regex::new(trimmed).map_err(|error| format!("Invalid model filter regex: {error}"))?;
+    Ok(trimmed.to_string())
+}
+
+/// Keep only the fetched models whose id matches `pattern`.
+///
+/// An empty (or blank) pattern matches every fetched model. The regex is
+/// expected to have been validated already, but compilation failures are
+/// still reported instead of silently matching nothing.
+pub fn filter_fetched_models_by_pattern(
+    fetched: &[CustomChannelFetchedModel],
+    pattern: &str,
+) -> Result<Vec<CustomChannelFetchedModel>, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Ok(fetched.to_vec());
+    }
+    let regex = regex::Regex::new(trimmed)
+        .map_err(|error| format!("Invalid model filter regex: {error}"))?;
+    Ok(fetched
+        .iter()
+        .filter(|model| regex.is_match(&model.id))
+        .cloned()
+        .collect())
+}
+
+/// Merge freshly fetched models into the channel's stored model list.
+///
+/// Every existing entry is kept verbatim (including manually added models and
+/// their custom `apiId` / `name`). Fetched models are appended only when their
+/// id is not present yet; duplicates inside either list are dropped. Returns
+/// the merged list and how many entries were appended.
+pub fn merge_synced_channel_models(
+    existing: &[CustomChannelModel],
+    matched: &[CustomChannelFetchedModel],
+) -> (Vec<CustomChannelModel>, usize) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<CustomChannelModel> = Vec::with_capacity(existing.len() + matched.len());
+    for model in existing {
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        merged.push(model.clone());
+    }
+    let mut added_count = 0usize;
+    for model in matched {
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        merged.push(CustomChannelModel {
+            id: model.id.clone(),
+            name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+            api_id: String::new(),
+        });
+        added_count += 1;
+    }
+    (merged, added_count)
+}
+
 /// Trim, drop blank entries and de-duplicate a key list while keeping the
 /// first-seen order.
 fn normalize_api_key_list(keys: Vec<String>) -> Vec<String> {
@@ -655,9 +788,9 @@ fn normalize_body_overrides(
                 "rename" | "copy" => !from.is_empty() && !to.is_empty(),
                 "array_remove" => {
                     !path.is_empty()
-                        && matcher
-                            .as_ref()
-                            .is_some_and(|matcher| !matcher.path.is_empty())
+                        && matcher.as_ref().is_some_and(|matcher| {
+                            !matcher.path.is_empty() && !matcher.eq.trim().is_empty()
+                        })
                 }
                 _ => false,
             };
@@ -723,13 +856,12 @@ pub fn apply_custom_transform_options(
         return;
     }
     if options.force_array_instructions {
+        // Only Anthropic's `system` accepts a text-block array. OpenAI
+        // Responses requires `instructions` to stay a string; coercing it
+        // would make the upstream reject the request with a 400.
         if let Some(Value::String(text)) = body.get("system") {
             let text = text.clone();
             body["system"] = serde_json::json!([{ "type": "text", "text": text }]);
-        }
-        if let Some(Value::String(text)) = body.get("instructions") {
-            let text = text.clone();
-            body["instructions"] = serde_json::json!([{ "type": "input_text", "text": text }]);
         }
     }
     if options.force_array_inputs {
@@ -763,6 +895,12 @@ pub fn apply_custom_transform_options(
             if let Some(Value::String(text)) = body.get(field) {
                 let text = text.clone();
                 body[field] = serde_json::json!([text]);
+            }
+        }
+        if let Some(Value::String(text)) = body.pointer("/generationConfig/stopSequences") {
+            let text = text.clone();
+            if let Some(target) = body.pointer_mut("/generationConfig/stopSequences") {
+                *target = serde_json::json!([text]);
             }
         }
     }
@@ -802,86 +940,371 @@ pub fn apply_custom_transform_options(
     }
 }
 
-/// Split a dot-separated override path into non-empty segments.
-fn split_override_path(path: &str) -> Vec<&str> {
-    path.split('.')
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect()
+/// One parsed segment of an override path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OverridePathSegment {
+    /// Object member lookup.
+    Key(String),
+    /// Array index; negative values count from the end of the array.
+    Index(isize),
+    /// Every element of the array at this position (`tools[*].strict`).
+    Wildcard,
 }
 
-/// Borrow the object that owns the final path segment, creating missing
-/// intermediate objects. Returns `None` when an intermediate is not an object.
-fn parent_object_mut<'a>(
-    root: &'a mut Value,
-    segments: &[&str],
-) -> Option<&'a mut Map<String, Value>> {
-    let (_, parents) = segments.split_last()?;
-    let mut current = root;
-    for segment in parents {
-        if !current.is_object() {
-            return None;
+/// Parse a dot/bracket override path into segments.
+///
+/// Supported forms are dotted keys (`a.b`), dotted numeric indices
+/// (`messages.0.content`), bracket indices (`messages[0].content`,
+/// `messages[-1].content`) and the wildcard `[*]` (`tools[*].strict`). Empty
+/// segments are ignored, matching the previous dotted-path behavior.
+fn parse_override_path(path: &str) -> Vec<OverridePathSegment> {
+    let mut segments = Vec::new();
+    let mut key = String::new();
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '.' => push_override_key(&mut segments, &mut key),
+            '[' => {
+                push_override_key(&mut segments, &mut key);
+                let mut inner = String::new();
+                for ch in chars.by_ref() {
+                    if ch == ']' {
+                        break;
+                    }
+                    inner.push(ch);
+                }
+                let inner = inner.trim();
+                if inner == "*" {
+                    segments.push(OverridePathSegment::Wildcard);
+                } else if let Ok(index) = inner.parse::<isize>() {
+                    segments.push(OverridePathSegment::Index(index));
+                }
+            }
+            _ => key.push(ch),
         }
-        let object = current.as_object_mut()?;
-        current = object
-            .entry((*segment).to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
     }
-    current.as_object_mut()
+    push_override_key(&mut segments, &mut key);
+    segments
 }
 
-/// Read a value (including `null`) at a dot-separated object path.
-fn value_at_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    let segments = split_override_path(path);
-    let mut current = root;
-    for segment in segments {
-        current = current.get(segment)?;
+fn push_override_key(segments: &mut Vec<OverridePathSegment>, key: &mut String) {
+    let trimmed = key.trim();
+    if !trimmed.is_empty() {
+        if let Ok(index) = trimmed.parse::<isize>() {
+            segments.push(OverridePathSegment::Index(index));
+        } else {
+            segments.push(OverridePathSegment::Key(trimmed.to_string()));
+        }
     }
-    Some(current)
+    key.clear();
 }
 
-/// Borrow the value at a dot-separated object path.
-fn value_at_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
-    let segments = split_override_path(path);
-    let (leaf, parents) = segments.split_last()?;
-    let mut current = root;
-    for segment in parents {
-        current = current.get_mut(*segment)?;
-    }
-    current.get_mut(*leaf)
-}
-
-/// Borrow (or create) the array at a dot-separated object path. A path that
-/// already holds a non-array value is left untouched.
-fn array_at_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Vec<Value>> {
-    let segments = split_override_path(path);
-    if segments.is_empty() {
-        return None;
-    }
-    let parent = parent_object_mut(root, &segments)?;
-    let leaf = segments[segments.len() - 1];
-    parent
-        .entry(leaf.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-}
-
-/// Set a value at a dot-separated object path, creating missing parents.
-fn set_value_at_path(root: &mut Value, path: &str, value: Value) {
-    let segments = split_override_path(path);
-    let Some(&leaf) = segments.last() else {
-        return;
+/// Resolve an existing array index, counting negative values from the end.
+fn resolve_override_index(index: isize, len: usize) -> Option<usize> {
+    let resolved = if index < 0 {
+        (len as isize).checked_add(index)?
+    } else {
+        index
     };
-    let Some(parent) = parent_object_mut(root, &segments) else {
-        return;
-    };
-    parent.insert(leaf.to_string(), value);
+    (resolved >= 0 && (resolved as usize) < len).then_some(resolved as usize)
 }
 
-/// Whether an array element matches an `array_remove` condition: the string at
-/// `match_path` equals `expected` (numbers/booleans compare by their text).
-fn matches_remove_condition(element: &Value, match_path: &str, expected: &str) -> bool {
-    match value_at_path(element, match_path) {
+/// Build the container a missing intermediate path segment needs. Returns
+/// `None` when the next segment cannot be created safely (wildcard, negative
+/// index, or an unusable bracket), so the caller leaves the body untouched.
+fn make_override_container(rest: &[OverridePathSegment]) -> Option<Value> {
+    match rest.first() {
+        None => Some(Value::Null),
+        Some(OverridePathSegment::Key(_)) => Some(Value::Object(Map::new())),
+        Some(OverridePathSegment::Index(index)) if *index >= 0 => {
+            let inner = make_override_container(&rest[1..])?;
+            let mut elements = vec![Value::Null; *index as usize];
+            elements.push(inner);
+            Some(Value::Array(elements))
+        }
+        _ => None,
+    }
+}
+
+/// Walk `segments` and apply `apply` to the leaf value. Missing object parents
+/// are created when `create` is set; an existing non-object parent is never
+/// overwritten.
+fn mutate_at_path<F>(
+    value: &mut Value,
+    segments: &[OverridePathSegment],
+    create: bool,
+    apply: &mut F,
+) -> bool
+where
+    F: FnMut(&mut Value) -> bool,
+{
+    let Some((first, rest)) = segments.split_first() else {
+        return apply(value);
+    };
+    match first {
+        OverridePathSegment::Key(key) => {
+            let Value::Object(object) = value else {
+                return false;
+            };
+            mutate_object_member(object, key, rest, create, apply)
+        }
+        OverridePathSegment::Index(index) => match value {
+            Value::Array(array) => {
+                if let Some(position) = resolve_override_index(*index, array.len()) {
+                    return mutate_at_path(&mut array[position], rest, create, apply);
+                }
+                if !create || *index < 0 {
+                    return false;
+                }
+                let Some(container) = make_override_container(rest) else {
+                    return false;
+                };
+                let target = *index as usize;
+                while array.len() < target {
+                    array.push(Value::Null);
+                }
+                array.push(container);
+                let position = array.len() - 1;
+                mutate_at_path(&mut array[position], rest, create, apply)
+            }
+            // Numeric object keys keep working (`{"0": ...}`).
+            Value::Object(object) if *index >= 0 => {
+                mutate_object_member(object, &index.to_string(), rest, create, apply)
+            }
+            _ => false,
+        },
+        OverridePathSegment::Wildcard => {
+            let Value::Array(array) = value else {
+                return false;
+            };
+            let mut any = false;
+            for element in array.iter_mut() {
+                any |= mutate_at_path(element, rest, create, apply);
+            }
+            any
+        }
+    }
+}
+
+fn mutate_object_member<F>(
+    object: &mut Map<String, Value>,
+    key: &str,
+    rest: &[OverridePathSegment],
+    create: bool,
+    apply: &mut F,
+) -> bool
+where
+    F: FnMut(&mut Value) -> bool,
+{
+    if !object.contains_key(key) {
+        if !create {
+            return false;
+        }
+        let Some(container) = make_override_container(rest) else {
+            return false;
+        };
+        object.insert(key.to_string(), container);
+    }
+    mutate_at_path(object.get_mut(key).unwrap(), rest, create, apply)
+}
+
+/// Remove the value at `segments` without creating any parent. Returns whether
+/// anything was removed.
+fn delete_at_path(value: &mut Value, segments: &[OverridePathSegment]) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        return false;
+    };
+    match first {
+        OverridePathSegment::Key(key) => {
+            let Value::Object(object) = value else {
+                return false;
+            };
+            if rest.is_empty() {
+                return object.remove(key).is_some();
+            }
+            match object.get_mut(key) {
+                Some(child) => delete_at_path(child, rest),
+                None => false,
+            }
+        }
+        OverridePathSegment::Index(index) => match value {
+            Value::Array(array) => {
+                let Some(position) = resolve_override_index(*index, array.len()) else {
+                    return false;
+                };
+                if rest.is_empty() {
+                    array.remove(position);
+                    true
+                } else {
+                    delete_at_path(&mut array[position], rest)
+                }
+            }
+            Value::Object(object) if *index >= 0 => {
+                let key = index.to_string();
+                if rest.is_empty() {
+                    object.remove(&key).is_some()
+                } else {
+                    match object.get_mut(&key) {
+                        Some(child) => delete_at_path(child, rest),
+                        None => false,
+                    }
+                }
+            }
+            _ => false,
+        },
+        OverridePathSegment::Wildcard => {
+            let Value::Array(array) = value else {
+                return false;
+            };
+            if rest.is_empty() {
+                if array.is_empty() {
+                    return false;
+                }
+                array.clear();
+                return true;
+            }
+            let mut any = false;
+            for element in array.iter_mut() {
+                any |= delete_at_path(element, rest);
+            }
+            any
+        }
+    }
+}
+
+/// Read the first value matching `segments` (including `null`).
+fn first_value_at(value: &Value, segments: &[OverridePathSegment]) -> Option<Value> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Some(value.clone());
+    };
+    match first {
+        OverridePathSegment::Key(key) => {
+            value.get(key).and_then(|child| first_value_at(child, rest))
+        }
+        OverridePathSegment::Index(index) => match value {
+            Value::Array(array) => {
+                let position = resolve_override_index(*index, array.len())?;
+                first_value_at(&array[position], rest)
+            }
+            Value::Object(object) if *index >= 0 => object
+                .get(&index.to_string())
+                .and_then(|child| first_value_at(child, rest)),
+            _ => None,
+        },
+        OverridePathSegment::Wildcard => match value {
+            Value::Array(array) => array
+                .iter()
+                .find_map(|element| first_value_at(element, rest)),
+            _ => None,
+        },
+    }
+}
+
+/// Apply `apply` to every array matched by `segments`. Missing intermediate
+/// objects (and, when `create` is set, the final array) are created; existing
+/// non-array values are left untouched.
+fn visit_arrays_at_path<F>(
+    value: &mut Value,
+    segments: &[OverridePathSegment],
+    create: bool,
+    apply: &mut F,
+) -> bool
+where
+    F: FnMut(&mut Vec<Value>),
+{
+    let Some((first, rest)) = segments.split_first() else {
+        return match value {
+            Value::Array(array) => {
+                apply(array);
+                true
+            }
+            _ => false,
+        };
+    };
+    match first {
+        OverridePathSegment::Key(key) => {
+            let Value::Object(object) = value else {
+                return false;
+            };
+            if rest.is_empty() {
+                if create && !object.contains_key(key) {
+                    object.insert(key.clone(), Value::Array(Vec::new()));
+                }
+                return match object.get_mut(key) {
+                    Some(Value::Array(array)) => {
+                        apply(array);
+                        true
+                    }
+                    _ => false,
+                };
+            }
+            if !object.contains_key(key) {
+                if !create {
+                    return false;
+                }
+                object.insert(key.clone(), Value::Object(Map::new()));
+            }
+            visit_arrays_at_path(object.get_mut(key).unwrap(), rest, create, apply)
+        }
+        OverridePathSegment::Index(index) => match value {
+            Value::Array(array) => {
+                let Some(position) = resolve_override_index(*index, array.len()) else {
+                    return false;
+                };
+                visit_arrays_at_path(&mut array[position], rest, create, apply)
+            }
+            Value::Object(object) if *index >= 0 => {
+                let key = index.to_string();
+                if rest.is_empty() {
+                    if create && !object.contains_key(&key) {
+                        object.insert(key.clone(), Value::Array(Vec::new()));
+                    }
+                    return match object.get_mut(&key) {
+                        Some(Value::Array(array)) => {
+                            apply(array);
+                            true
+                        }
+                        _ => false,
+                    };
+                }
+                if !object.contains_key(&key) {
+                    if !create {
+                        return false;
+                    }
+                    object.insert(key.clone(), Value::Object(Map::new()));
+                }
+                visit_arrays_at_path(object.get_mut(&key).unwrap(), rest, create, apply)
+            }
+            _ => false,
+        },
+        OverridePathSegment::Wildcard => {
+            let Value::Array(array) = value else {
+                return false;
+            };
+            let mut any = false;
+            for element in array.iter_mut() {
+                any |= visit_arrays_at_path(element, rest, create, apply);
+            }
+            any
+        }
+    }
+}
+
+/// Whether a normalized path addresses the top-level `stream` field, which
+/// body overrides must never rewrite: toggling it would desynchronize the
+/// gateway's streaming/non-streaming response handling from the upstream.
+fn is_top_level_stream_path(segments: &[OverridePathSegment]) -> bool {
+    matches!(segments, [OverridePathSegment::Key(key)] if key == "stream")
+}
+
+/// Whether an array element matches an `array_remove` condition: the value at
+/// `match_segments` equals `expected` (numbers/booleans compare by their text).
+fn matches_remove_condition(
+    element: &Value,
+    match_segments: &[OverridePathSegment],
+    expected: &str,
+) -> bool {
+    match first_value_at(element, match_segments) {
         Some(Value::String(actual)) => actual == expected,
         Some(Value::Number(actual)) => actual.to_string() == expected,
         Some(Value::Bool(actual)) => actual.to_string() == expected,
@@ -891,79 +1314,202 @@ fn matches_remove_condition(element: &Value, match_path: &str, expected: &str) -
 
 /// Apply the channel's body overrides in order to an upstream JSON body.
 ///
-/// Paths are dot-separated object paths (`a.b.c`). Ops that cannot be applied
-/// (missing source, non-object parent, non-array target, malformed match) are
-/// silently skipped, mirroring the header-override injector.
+/// Paths support dotted keys, numeric/negative array indices and the `[*]`
+/// wildcard. Ops that cannot be applied (missing source, non-object parent,
+/// non-array target, malformed match) are silently skipped, mirroring the
+/// header-override injector. The top-level `stream` field is protected: set,
+/// set_if_absent, delete and array ops on `stream`, plus rename/copy targeting
+/// it, are skipped so the streaming decision can never be rewritten.
 pub fn apply_custom_body_overrides(overrides: &[CustomBodyOverride], body: &mut Value) {
+    if !body.is_object() {
+        return;
+    }
     for entry in overrides {
         let op = entry.op.trim().to_ascii_lowercase();
         match op.as_str() {
             "set" => {
-                set_value_at_path(
-                    body,
-                    entry.path.trim(),
-                    entry.value.clone().unwrap_or(Value::Null),
-                );
+                let segments = parse_override_path(entry.path.trim());
+                if segments.is_empty() || is_top_level_stream_path(&segments) {
+                    continue;
+                }
+                let value = entry.value.clone().unwrap_or(Value::Null);
+                let mut apply = |leaf: &mut Value| {
+                    *leaf = value.clone();
+                    true
+                };
+                mutate_at_path(body, &segments, true, &mut apply);
             }
             "set_if_absent" => {
-                let absent = match value_at_path(body, entry.path.trim()) {
-                    None | Some(Value::Null) => true,
-                    Some(_) => false,
-                };
-                if absent {
-                    set_value_at_path(
-                        body,
-                        entry.path.trim(),
-                        entry.value.clone().unwrap_or(Value::Null),
-                    );
+                let segments = parse_override_path(entry.path.trim());
+                if segments.is_empty() || is_top_level_stream_path(&segments) {
+                    continue;
                 }
+                let value = entry.value.clone().unwrap_or(Value::Null);
+                let mut apply = |leaf: &mut Value| {
+                    if leaf.is_null() {
+                        *leaf = value.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                mutate_at_path(body, &segments, true, &mut apply);
             }
             "delete" => {
-                let segments = split_override_path(entry.path.trim());
-                if let Some(parent) = parent_object_mut(body, &segments) {
-                    parent.remove(segments[segments.len() - 1]);
+                let segments = parse_override_path(entry.path.trim());
+                if segments.is_empty() || is_top_level_stream_path(&segments) {
+                    continue;
                 }
+                delete_at_path(body, &segments);
             }
             "rename" | "copy" => {
-                let Some(value) = value_at_path(body, entry.from.trim()).cloned() else {
+                let from_segments = parse_override_path(entry.from.trim());
+                let to_segments = parse_override_path(entry.to.trim());
+                if from_segments.is_empty() || to_segments.is_empty() {
+                    continue;
+                }
+                if is_top_level_stream_path(&to_segments)
+                    || (op == "rename" && is_top_level_stream_path(&from_segments))
+                {
+                    continue;
+                }
+                let Some(value) = first_value_at(body, &from_segments) else {
                     continue;
                 };
                 if op == "rename" {
-                    let from_segments = split_override_path(entry.from.trim());
-                    if let Some(parent) = parent_object_mut(body, &from_segments) {
-                        parent.remove(from_segments[from_segments.len() - 1]);
-                    }
+                    delete_at_path(body, &from_segments);
                 }
-                set_value_at_path(body, entry.to.trim(), value);
+                let mut apply = |leaf: &mut Value| {
+                    *leaf = value.clone();
+                    true
+                };
+                mutate_at_path(body, &to_segments, true, &mut apply);
             }
             "array_append" => {
-                if let Some(array) = array_at_path_mut(body, entry.path.trim()) {
-                    array.push(entry.value.clone().unwrap_or(Value::Null));
+                let segments = parse_override_path(entry.path.trim());
+                if segments.is_empty() || is_top_level_stream_path(&segments) {
+                    continue;
                 }
+                let value = entry.value.clone().unwrap_or(Value::Null);
+                visit_arrays_at_path(body, &segments, true, &mut |array| {
+                    array.push(value.clone())
+                });
             }
             "array_prepend" => {
-                if let Some(array) = array_at_path_mut(body, entry.path.trim()) {
-                    array.insert(0, entry.value.clone().unwrap_or(Value::Null));
+                let segments = parse_override_path(entry.path.trim());
+                if segments.is_empty() || is_top_level_stream_path(&segments) {
+                    continue;
                 }
+                let value = entry.value.clone().unwrap_or(Value::Null);
+                visit_arrays_at_path(body, &segments, true, &mut |array| {
+                    array.insert(0, value.clone());
+                });
             }
             "array_insert" => {
-                if let Some(array) = array_at_path_mut(body, entry.path.trim()) {
-                    let index = entry.index.unwrap_or(array.len()).min(array.len());
-                    array.insert(index, entry.value.clone().unwrap_or(Value::Null));
+                let segments = parse_override_path(entry.path.trim());
+                if segments.is_empty() || is_top_level_stream_path(&segments) {
+                    continue;
                 }
+                let value = entry.value.clone().unwrap_or(Value::Null);
+                visit_arrays_at_path(body, &segments, true, &mut |array| {
+                    // Negative indices count from the end; out-of-range values
+                    // clamp to `0..=len` (matching AxonHub / Python insert).
+                    let position = match entry.index {
+                        Some(index) => {
+                            let len = array.len() as i64;
+                            let resolved = if index < 0 {
+                                len.saturating_add(index)
+                            } else {
+                                index
+                            };
+                            resolved.clamp(0, len) as usize
+                        }
+                        None => array.len(),
+                    };
+                    array.insert(position, value.clone());
+                });
             }
             "array_remove" => {
                 let Some(matcher) = entry.r#match.as_ref() else {
                     continue;
                 };
-                let match_path = matcher.path.trim();
-                if match_path.is_empty() {
+                let segments = parse_override_path(entry.path.trim());
+                let match_segments = parse_override_path(matcher.path.trim());
+                let expected = matcher.eq.trim();
+                if segments.is_empty()
+                    || match_segments.is_empty()
+                    || expected.is_empty()
+                    || is_top_level_stream_path(&segments)
+                {
                     continue;
                 }
-                let Some(Value::Array(array)) = value_at_path_mut(body, entry.path.trim()) else {
+                visit_arrays_at_path(body, &segments, false, &mut |array| {
+                    array.retain(|element| {
+                        !matches_remove_condition(element, &match_segments, expected)
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Apply every header-override operation to an ordered header list.
+///
+/// Header names match case-insensitively, so `set authorization` replaces an
+/// existing `Authorization` header instead of appending a duplicate (the bug
+/// that produced two auth headers on discovery/probe requests).
+///
+/// - `set`: remove every same-name value, then append the single new value
+/// - `delete`: remove every same-name value
+/// - `rename`: move all source values to the destination, then remove the source
+/// - `copy`: replace the destination values with copies of the source values
+///
+/// Unknown ops and rows with blank required fields are skipped.
+pub(crate) fn apply_header_overrides_to_vec(
+    headers: &mut Vec<(String, String)>,
+    overrides: &[CustomHeaderOverride],
+) {
+    for row in overrides {
+        let op = row.op.trim().to_ascii_lowercase();
+        match op.as_str() {
+            "set" => {
+                let name = row.name.trim();
+                let value = row.value.trim();
+                if name.is_empty() || value.is_empty() {
                     continue;
-                };
-                array.retain(|element| !matches_remove_condition(element, match_path, &matcher.eq));
+                }
+                headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+                headers.push((name.to_string(), value.to_string()));
+            }
+            "delete" => {
+                let name = row.name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+            }
+            "rename" | "copy" => {
+                let from = row.from.trim();
+                let to = row.to.trim();
+                if from.is_empty() || to.is_empty() {
+                    continue;
+                }
+                let values: Vec<String> = headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(from))
+                    .map(|(_, value)| value.clone())
+                    .collect();
+                if values.is_empty() {
+                    continue;
+                }
+                if op == "rename" {
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case(from));
+                }
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case(to));
+                for value in values {
+                    headers.push((to.to_string(), value));
+                }
             }
             _ => {}
         }
@@ -1085,6 +1631,9 @@ fn view_from_record(
         )
         .to_string(),
         models: record.models.clone(),
+        auto_sync_models: record.auto_sync_models,
+        auto_sync_model_pattern: record.auto_sync_model_pattern.clone(),
+        last_auto_sync_at: record.last_auto_sync_at.clone(),
         enabled: record.enabled,
         remark: record.remark.clone(),
         referenced_route_count,
@@ -1129,6 +1678,11 @@ fn build_create_record(
             input.transform_options.unwrap_or_default(),
         )?,
         models: normalize_models(input.models)?,
+        auto_sync_models: input.auto_sync_models.unwrap_or(false),
+        auto_sync_model_pattern: validate_model_filter_pattern(
+            input.auto_sync_model_pattern.as_deref().unwrap_or_default(),
+        )?,
+        last_auto_sync_at: None,
         enabled: input.enabled.unwrap_or(true),
         remark: input.remark.unwrap_or_default().trim().to_string(),
         created_at: String::new(),
@@ -1209,6 +1763,12 @@ fn apply_update(
     }
     if let Some(models) = input.models {
         record.models = normalize_models(models)?;
+    }
+    if let Some(auto_sync_models) = input.auto_sync_models {
+        record.auto_sync_models = auto_sync_models;
+    }
+    if let Some(pattern) = input.auto_sync_model_pattern {
+        record.auto_sync_model_pattern = validate_model_filter_pattern(&pattern)?;
     }
     if let Some(enabled) = input.enabled {
         record.enabled = enabled;
@@ -1541,19 +2101,6 @@ struct ResolvedChannelInput {
     models: Vec<CustomChannelModel>,
 }
 
-/// Convert a flattened `set`-header map into the JSON object shape the shared
-/// model-discovery / connectivity requests accept.
-fn header_overrides_as_json(headers: Option<HashMap<String, String>>) -> Option<Value> {
-    headers.map(|headers| {
-        Value::Object(
-            headers
-                .into_iter()
-                .map(|(name, value)| (name, Value::String(value)))
-                .collect(),
-        )
-    })
-}
-
 /// Merge an optional stored record with the request's per-field overrides.
 fn resolve_channel_input(
     db: &SqliteDbState,
@@ -1626,20 +2173,124 @@ pub async fn fetch_custom_channel_models(
         input.api_key.as_deref(),
     )?;
     let (api_type, sdk_type) = channel_discovery_sdk(&channel.protocol);
-    models_api::fetch_provider_models_with_db(
+    // Discovery must see exactly the headers inference sees, including
+    // `delete`/`rename`/`copy`; applying them server-side also prevents a
+    // lowercase `set authorization` from producing two auth headers.
+    let header_overrides = channel.header_overrides.clone();
+    let header_transform = move |headers: &mut Vec<(String, String)>| {
+        apply_header_overrides_to_vec(headers, &header_overrides);
+    };
+    models_api::fetch_provider_models_with_db_and_header_transform(
         db,
         FetchModelsRequest {
             provider_id: None,
             base_url: channel_api_base_url(&channel.protocol, &channel.base_url),
             api_key: channel.api_key.clone(),
-            headers: header_overrides_as_json(effective_set_headers(&channel.header_overrides)),
+            headers: None,
             api_type,
             sdk_type: sdk_type.map(str::to_string),
             custom_url: None,
             config_value_mode: None,
         },
+        Some(&header_transform),
     )
     .await
+}
+
+/// Fetch the upstream model list, filter it, and merge it into the channel.
+///
+/// `_http_client` is accepted so callers that already hold the manager's
+/// proxy-aware client can share it; discovery itself reuses
+/// [`fetch_custom_channel_models`], which builds its own proxy-aware client.
+///
+/// The filter regex is validated **before** any network request. When
+/// `persist` is set and the channel exists, the merged model list and a fresh
+/// `last_auto_sync_at` are written back and the updated view is returned.
+pub async fn sync_custom_channel_models(
+    db: &SqliteDbState,
+    _http_client: &reqwest::Client,
+    input: SyncCustomChannelModelsInput,
+) -> Result<CustomChannelSyncModelsResult, String> {
+    let SyncCustomChannelModelsInput {
+        id,
+        protocol,
+        base_url,
+        api_key,
+        pattern,
+        existing_models,
+        persist,
+    } = input;
+    let channel_id = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let record = match channel_id.as_deref() {
+        Some(id) => Some(
+            get_custom_channel_record(db, id)?
+                .ok_or_else(|| format!("Custom channel '{id}' was not found"))?,
+        ),
+        None => None,
+    };
+    // An explicit pattern wins; otherwise the stored channel pattern applies.
+    // Validate before fetching so a broken regex never costs a request.
+    let pattern_source = match pattern.as_deref() {
+        Some(pattern) => pattern.to_string(),
+        None => record
+            .as_ref()
+            .map(|record| record.auto_sync_model_pattern.clone())
+            .unwrap_or_default(),
+    };
+    let effective_pattern = validate_model_filter_pattern(&pattern_source)?;
+
+    let fetched = fetch_custom_channel_models(
+        db,
+        FetchCustomChannelModelsInput {
+            id: channel_id,
+            base_url,
+            protocol,
+            api_key,
+        },
+    )
+    .await?;
+    let fetched_count = fetched.models.len();
+    let matched = filter_fetched_models_by_pattern(&fetched.models, &effective_pattern)?;
+    let matched_count = matched.len();
+    let baseline = existing_models.unwrap_or_else(|| {
+        record
+            .as_ref()
+            .map(|record| record.models.clone())
+            .unwrap_or_default()
+    });
+    let (models, added_count) = merge_synced_channel_models(&baseline, &matched);
+
+    let channel = if persist {
+        match record {
+            Some(mut updated) => {
+                updated.models = models.clone();
+                updated.last_auto_sync_at = Some(Utc::now().to_rfc3339());
+                write_custom_channel(db, &updated)?;
+                let stored = get_custom_channel_record(db, &updated.id)?.ok_or_else(|| {
+                    format!("Custom channel '{}' disappeared after write", updated.id)
+                })?;
+                Some(view_from_record(
+                    &stored,
+                    referenced_route_count(db, &stored.id)?,
+                ))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(CustomChannelSyncModelsResult {
+        fetched_count,
+        matched_count,
+        added_count,
+        models,
+        channel,
+    })
 }
 
 pub async fn test_custom_channel_model(
@@ -1688,7 +2339,7 @@ pub async fn test_custom_channel_model(
         base_url: channel_api_base_url(&channel.protocol, &channel.base_url),
         api_key: channel.api_key.filter(|key| !key.trim().is_empty()),
         reasoning_effort: None,
-        headers: header_overrides_as_json(effective_set_headers(&channel.header_overrides)),
+        headers: None,
         prompt: DEFAULT_CONNECTIVITY_PROMPT.to_string(),
         temperature: None,
         max_tokens: None,
@@ -1707,11 +2358,16 @@ pub async fn test_custom_channel_model(
         apply_custom_transform_options(&transform_options, target_protocol, body);
         apply_custom_body_overrides(&body_overrides, body);
     };
-    let result = models_api::run_connectivity_test_for_model_with_body_transform(
+    let header_overrides = channel.header_overrides.clone();
+    let header_transform = move |headers: &mut Vec<(String, String)>| {
+        apply_header_overrides_to_vec(headers, &header_overrides);
+    };
+    let result = models_api::run_connectivity_test_for_model_with_transforms(
         &client,
         &request,
         &test_model_id,
         Some(&body_transform),
+        Some(&header_transform),
     )
     .await;
     Ok(CustomChannelModelTestResult {
@@ -1773,6 +2429,20 @@ pub async fn plugins_fetch_custom_channel_models(
 }
 
 #[tauri::command]
+pub async fn plugins_sync_custom_channel_models<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, PluginManagerState>,
+    input: SyncCustomChannelModelsInput,
+) -> Result<CustomChannelSyncModelsResult, String> {
+    let http_client = manager.http_client().await?;
+    let result = sync_custom_channel_models(manager.db(), &http_client, input).await?;
+    if result.channel.is_some() {
+        let _ = app.emit("config-changed", "custom-channels");
+    }
+    Ok(result)
+}
+
+#[tauri::command]
 pub async fn plugins_test_custom_channel_model(
     db: State<'_, SqliteDbState>,
     input: TestCustomChannelModelInput,
@@ -1805,6 +2475,8 @@ mod tests {
             body_overrides: None,
             transform_options: None,
             models: None,
+            auto_sync_models: None,
+            auto_sync_model_pattern: None,
             enabled: None,
             remark: None,
         }
@@ -1821,6 +2493,8 @@ mod tests {
             body_overrides: None,
             transform_options: None,
             models: vec![],
+            auto_sync_models: None,
+            auto_sync_model_pattern: None,
             enabled: None,
             remark: None,
         }
@@ -2460,8 +3134,9 @@ mod tests {
         });
         apply_custom_transform_options(&options, AiProtocol::OpenAiResponses, &mut responses);
         assert_eq!(
-            responses["instructions"],
-            serde_json::json!([{ "type": "input_text", "text": "be nice" }])
+            responses["instructions"], "be nice",
+            "OpenAI Responses requires instructions to stay a string; coercing it \
+             to an array makes the upstream reject the request"
         );
         assert_eq!(
             responses["input"],
@@ -2490,13 +3165,21 @@ mod tests {
         assert_eq!(anthropic["messages"][0]["role"], "system");
 
         let mut gemini = serde_json::json!({
-            "generationConfig": {"thinkingConfig": {"thinkingLevel": "high"}},
+            "generationConfig": {
+                "thinkingConfig": {"thinkingLevel": "high"},
+                "stopSequences": "STOP"
+            },
             "systemInstruction": {"parts": [{"text": "sys"}]}
         });
         apply_custom_transform_options(&options, AiProtocol::GeminiNative, &mut gemini);
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "low"
+        );
+        assert_eq!(
+            gemini["generationConfig"]["stopSequences"],
+            serde_json::json!(["STOP"]),
+            "forceArrayStop must also wrap Gemini generationConfig.stopSequences"
         );
         assert_eq!(
             gemini["systemInstruction"],
@@ -2657,6 +3340,325 @@ mod tests {
     }
 
     #[test]
+    fn custom_body_overrides_support_array_index_paths() {
+        let overrides = vec![
+            CustomBodyOverride {
+                op: "set".to_string(),
+                path: "messages.0.content".to_string(),
+                value: Some(serde_json::json!("first")),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "set".to_string(),
+                path: "messages[1].content".to_string(),
+                value: Some(serde_json::json!("second")),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "set".to_string(),
+                path: "messages[-2].role".to_string(),
+                value: Some(serde_json::json!("system")),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "set_if_absent".to_string(),
+                path: "messages[0].cache".to_string(),
+                value: Some(serde_json::json!(true)),
+                ..Default::default()
+            },
+        ];
+        let mut body = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "user", "content": "b"},
+                {"role": "assistant", "content": "c"}
+            ]
+        });
+        apply_custom_body_overrides(&overrides, &mut body);
+        assert_eq!(body["messages"][0]["content"], "first");
+        assert_eq!(body["messages"][0]["cache"], true);
+        assert_eq!(
+            body["messages"][1]["role"], "system",
+            "messages[-2] counts from the end"
+        );
+        assert_eq!(body["messages"][1]["content"], "second");
+        assert_eq!(body["messages"][2]["content"], "c");
+    }
+
+    #[test]
+    fn custom_body_overrides_support_wildcard_paths() {
+        let overrides = vec![
+            CustomBodyOverride {
+                op: "set".to_string(),
+                path: "tools[*].strict".to_string(),
+                value: Some(serde_json::json!(true)),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "delete".to_string(),
+                path: "messages[*].cache_control".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut body = serde_json::json!({
+            "tools": [{"name": "a", "strict": false}, {"name": "b"}],
+            "messages": [
+                {"role": "user", "cache_control": {"type": "ephemeral"}},
+                {"role": "user"}
+            ]
+        });
+        apply_custom_body_overrides(&overrides, &mut body);
+        assert_eq!(body["tools"][0]["strict"], true);
+        assert_eq!(
+            body["tools"][1]["strict"], true,
+            "the wildcard creates a missing member on every element"
+        );
+        assert!(
+            body["messages"][0].get("cache_control").is_none(),
+            "wildcard delete removes the member from every element"
+        );
+        assert!(body["messages"][1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn custom_body_overrides_delete_never_creates_parents() {
+        let overrides = vec![
+            CustomBodyOverride {
+                op: "delete".to_string(),
+                path: "metadata.drop".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "delete".to_string(),
+                path: "existing.missing.deep".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "delete".to_string(),
+                path: "missing[0].x".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "delete".to_string(),
+                path: "missing[-1].x".to_string(),
+                ..Default::default()
+            },
+        ];
+        let original = serde_json::json!({"existing": {"kept": true}});
+        let mut body = original.clone();
+        apply_custom_body_overrides(&overrides, &mut body);
+        assert_eq!(
+            body, original,
+            "delete must never create empty parent objects or arrays"
+        );
+    }
+
+    #[test]
+    fn custom_body_overrides_array_insert_supports_negative_index() {
+        let overrides = vec![
+            CustomBodyOverride {
+                op: "array_insert".to_string(),
+                path: "tags".to_string(),
+                value: Some(serde_json::json!("before-last")),
+                index: Some(-1),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "array_insert".to_string(),
+                path: "tags".to_string(),
+                value: Some(serde_json::json!("clamped-start")),
+                index: Some(-10),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "array_insert".to_string(),
+                path: "tags".to_string(),
+                value: Some(serde_json::json!("clamped-end")),
+                index: Some(99),
+                ..Default::default()
+            },
+        ];
+        let mut body = serde_json::json!({"tags": ["a", "b", "c"]});
+        apply_custom_body_overrides(&overrides, &mut body);
+        assert_eq!(
+            body["tags"],
+            serde_json::json!(["clamped-start", "a", "b", "before-last", "c", "clamped-end"]),
+            "negative indices count from the end and clamp to 0..=len"
+        );
+    }
+
+    #[test]
+    fn custom_body_overrides_never_rewrite_the_stream_field() {
+        let overrides = vec![
+            CustomBodyOverride {
+                op: "set".to_string(),
+                path: "stream".to_string(),
+                value: Some(serde_json::json!(false)),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "set_if_absent".to_string(),
+                path: "stream".to_string(),
+                value: Some(serde_json::json!(false)),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "delete".to_string(),
+                path: "stream".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "rename".to_string(),
+                from: "stream".to_string(),
+                to: "stream_copy".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "rename".to_string(),
+                from: "keep".to_string(),
+                to: "stream".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "copy".to_string(),
+                from: "keep".to_string(),
+                to: "stream".to_string(),
+                ..Default::default()
+            },
+            CustomBodyOverride {
+                op: "array_append".to_string(),
+                path: "stream".to_string(),
+                value: Some(serde_json::json!("x")),
+                ..Default::default()
+            },
+        ];
+        let mut body = serde_json::json!({"stream": true, "keep": "value"});
+        apply_custom_body_overrides(&overrides, &mut body);
+        assert_eq!(
+            body,
+            serde_json::json!({"stream": true, "keep": "value"}),
+            "the streaming decision must never be rewritten by body overrides"
+        );
+
+        // An absent stream stays absent even for set_if_absent.
+        let mut absent = serde_json::json!({"keep": "value"});
+        apply_custom_body_overrides(&overrides, &mut absent);
+        assert_eq!(absent, serde_json::json!({"keep": "value"}));
+    }
+
+    #[test]
+    fn normalize_body_overrides_rejects_array_remove_without_a_match_value() {
+        let missing_eq = vec![CustomBodyOverride {
+            op: "array_remove".to_string(),
+            path: "items".to_string(),
+            r#match: Some(CustomBodyOverrideMatch {
+                path: "kind".to_string(),
+                eq: "   ".to_string(),
+            }),
+            ..Default::default()
+        }];
+        let error = normalize_body_overrides(missing_eq).unwrap_err();
+        assert!(error.contains("missing a required"), "{error}");
+
+        let missing_match = vec![CustomBodyOverride {
+            op: "array_remove".to_string(),
+            path: "items".to_string(),
+            ..Default::default()
+        }];
+        let error = normalize_body_overrides(missing_match).unwrap_err();
+        assert!(error.contains("missing a required"), "{error}");
+    }
+
+    #[test]
+    fn apply_header_overrides_to_vec_applies_all_four_operations() {
+        let overrides = vec![
+            CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "authorization".to_string(),
+                value: "Bearer custom".to_string(),
+                ..Default::default()
+            },
+            CustomHeaderOverride {
+                op: "copy".to_string(),
+                from: "Authorization".to_string(),
+                to: "X-Copied".to_string(),
+                ..Default::default()
+            },
+            CustomHeaderOverride {
+                op: "rename".to_string(),
+                from: "x-copied".to_string(),
+                to: "X-Renamed".to_string(),
+                ..Default::default()
+            },
+            CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "X-Delete-Me".to_string(),
+                value: "yes".to_string(),
+                ..Default::default()
+            },
+            CustomHeaderOverride {
+                op: "delete".to_string(),
+                name: "x-delete-me".to_string(),
+                ..Default::default()
+            },
+            CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "X-Empty".to_string(),
+                value: "  ".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut headers = vec![
+            ("Authorization".to_string(), "Bearer original".to_string()),
+            ("X-Keep".to_string(), "1".to_string()),
+        ];
+        apply_header_overrides_to_vec(&mut headers, &overrides);
+
+        let authorization: Vec<&String> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(
+            authorization,
+            vec![&"Bearer custom".to_string()],
+            "set must replace every same-name (case-variant) header exactly once"
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-renamed"))
+                .map(|(_, value)| value.as_str()),
+            Some("Bearer custom")
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-copied")),
+            "rename removes the source"
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-delete-me")),
+            "delete removes matching headers case-insensitively"
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-empty")),
+            "blank set values are ignored"
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "X-Keep")
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
+    }
+
+    #[test]
     fn is_custom_provider_honors_the_spec_then_the_prefix() {
         assert!(is_custom_provider(
             "custom-abc",
@@ -2780,11 +3782,69 @@ mod tests {
             .map(|index| index + 4)
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut header_end: Option<(usize, usize)> = None;
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(_) => break,
+            };
+            request.extend_from_slice(&buffer[..read]);
+            if header_end.is_none() {
+                if let Some(end) = header_end_index(&request) {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim() == "content-length" {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    header_end = Some((end, length));
+                }
+            }
+            if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
+                break;
+            }
+        }
+        request
+    }
+
+    fn mock_json_response(status_line: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Every value sent for `name` in the captured request head, in wire order.
+    fn header_values(request: &str, name: &str) -> Vec<String> {
+        let head = request.split("\r\n\r\n").next().unwrap_or(request);
+        head.lines()
+            .filter_map(|line| {
+                let (header_name, value) = line.split_once(':')?;
+                header_name
+                    .trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_string())
+            })
+            .collect()
+    }
+
     fn spawn_mock_json_server(
         status_line: &'static str,
         body: &'static str,
     ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
@@ -2795,46 +3855,38 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
-            let mut header_end: Option<(usize, usize)> = None;
-            loop {
-                let read = match stream.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => read,
-                    Err(_) => break,
-                };
-                request.extend_from_slice(&buffer[..read]);
-                if header_end.is_none() {
-                    if let Some(end) = header_end_index(&request) {
-                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                if name.trim() == "content-length" {
-                                    value.trim().parse::<usize>().ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0);
-                        header_end = Some((end, length));
-                    }
-                }
-                if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
-                    break;
-                }
-            }
+            let request = read_http_request(&mut stream);
             *sink.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
-            let response = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let response = mock_json_response(status_line, body);
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
         });
         (format!("http://{addr}"), captured)
+    }
+
+    /// Serve the same JSON response to `requests` sequential connections.
+    fn spawn_mock_json_server_repeated(
+        status_line: &'static str,
+        body: &'static str,
+        requests: usize,
+    ) -> String {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock address");
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = read_http_request(&mut stream);
+                let response = mock_json_response(status_line, body);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}")
     }
 
     #[tokio::test]
@@ -3035,6 +4087,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_models_applies_all_header_override_operations() {
+        let (base_url, captured) =
+            spawn_mock_json_server("200 OK", r#"{"object":"list","data":[{"id":"model-a"}]}"#);
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                header_overrides: Some(vec![
+                    CustomHeaderOverride {
+                        op: "set".to_string(),
+                        name: "authorization".to_string(),
+                        value: "Bearer override-key".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "copy".to_string(),
+                        from: "Authorization".to_string(),
+                        to: "X-Copied".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "rename".to_string(),
+                        from: "x-copied".to_string(),
+                        to: "X-Renamed".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "set".to_string(),
+                        name: "X-Delete-Me".to_string(),
+                        value: "on".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "delete".to_string(),
+                        name: "x-delete-me".to_string(),
+                        ..Default::default()
+                    },
+                ]),
+                ..create_input("Headers", "openai-chat", &base_url)
+            },
+        )
+        .unwrap();
+
+        fetch_custom_channel_models(
+            &db,
+            FetchCustomChannelModelsInput {
+                id: Some(view.id.clone()),
+                base_url: None,
+                protocol: None,
+                api_key: None,
+            },
+        )
+        .await
+        .expect("fetch models");
+
+        let request = captured.lock().unwrap().clone();
+        assert_eq!(
+            header_values(&request, "authorization"),
+            vec!["Bearer override-key".to_string()],
+            "a lowercase set must replace the default Authorization, not duplicate it: {request}"
+        );
+        assert_eq!(
+            header_values(&request, "x-renamed"),
+            vec!["Bearer override-key".to_string()],
+            "copy + rename must reach the wire: {request}"
+        );
+        assert!(header_values(&request, "x-copied").is_empty());
+        assert!(header_values(&request, "x-delete-me").is_empty());
+    }
+
+    #[tokio::test]
+    async fn connectivity_test_applies_all_header_override_operations() {
+        let (base_url, captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_test","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                header_overrides: Some(vec![
+                    CustomHeaderOverride {
+                        op: "set".to_string(),
+                        name: "authorization".to_string(),
+                        value: "Bearer probe-key".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "copy".to_string(),
+                        from: "Authorization".to_string(),
+                        to: "X-Copied".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "rename".to_string(),
+                        from: "x-copied".to_string(),
+                        to: "X-Renamed".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "set".to_string(),
+                        name: "X-Delete-Me".to_string(),
+                        value: "on".to_string(),
+                        ..Default::default()
+                    },
+                    CustomHeaderOverride {
+                        op: "delete".to_string(),
+                        name: "x-delete-me".to_string(),
+                        ..Default::default()
+                    },
+                ]),
+                ..create_input("Probe", "anthropic", &base_url)
+            },
+        )
+        .unwrap();
+
+        let result = test_custom_channel_model(
+            &db,
+            TestCustomChannelModelInput {
+                id: Some(view.id.clone()),
+                base_url: None,
+                protocol: None,
+                api_key: None,
+                model_id: "model-a".to_string(),
+                api_id: None,
+            },
+        )
+        .await
+        .expect("connectivity test");
+        assert!(result.success, "{:?}", result.error);
+
+        let request = captured.lock().unwrap().clone();
+        assert_eq!(
+            header_values(&request, "authorization"),
+            vec!["Bearer probe-key".to_string()],
+            "a lowercase set must replace the default Authorization, not duplicate it: {request}"
+        );
+        assert_eq!(
+            header_values(&request, "x-renamed"),
+            vec!["Bearer probe-key".to_string()],
+            "copy + rename must reach the probe: {request}"
+        );
+        assert!(header_values(&request, "x-copied").is_empty());
+        assert!(header_values(&request, "x-delete-me").is_empty());
+    }
+
+    #[tokio::test]
     async fn connectivity_test_uses_the_stored_vendor_model_id() {
         let (base_url, captured) = spawn_mock_json_server(
             "200 OK",
@@ -3081,5 +4280,306 @@ mod tests {
         let body = request.split("\r\n\r\n").nth(1).expect("request body");
         let sent: Value = serde_json::from_str(body).expect("request json");
         assert_eq!(sent["model"], "vendor-model");
+    }
+
+    // ---- auto-sync models --------------------------------------------------
+
+    #[test]
+    fn legacy_records_without_auto_sync_fields_default_them() {
+        let legacy = serde_json::json!({
+            "id": "custom-legacy",
+            "name": "Legacy",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-legacy-1234567890",
+            "models": [{"id": "model-a", "name": "Model A", "apiId": ""}],
+            "enabled": true,
+            "remark": "",
+            "createdAt": "",
+            "updatedAt": ""
+        });
+        let record: CustomChannelRecord =
+            serde_json::from_value(legacy).expect("legacy record decodes");
+        assert!(!record.auto_sync_models);
+        assert_eq!(record.auto_sync_model_pattern, "");
+        assert_eq!(record.last_auto_sync_at, None);
+        assert_eq!(record.models.len(), 1);
+    }
+
+    #[test]
+    fn model_filter_patterns_validate_and_trim() {
+        assert_eq!(validate_model_filter_pattern("  ").unwrap(), "");
+        assert_eq!(
+            validate_model_filter_pattern(" (?i)^gpt-4 ").unwrap(),
+            "(?i)^gpt-4"
+        );
+        let error = validate_model_filter_pattern("[").unwrap_err();
+        assert!(error.contains("Invalid model filter regex"), "{error}");
+    }
+
+    #[test]
+    fn fetched_models_are_filtered_by_pattern_case_insensitively() {
+        let fetched = vec![
+            CustomChannelFetchedModel {
+                id: "GPT-4o".to_string(),
+                name: Some("GPT-4o".to_string()),
+                owned_by: None,
+                created: None,
+            },
+            CustomChannelFetchedModel {
+                id: "claude-3-opus".to_string(),
+                name: Some("Claude 3 Opus".to_string()),
+                owned_by: None,
+                created: None,
+            },
+            CustomChannelFetchedModel {
+                id: "gemini-2.0".to_string(),
+                name: Some("Gemini 2.0".to_string()),
+                owned_by: None,
+                created: None,
+            },
+        ];
+
+        let all = filter_fetched_models_by_pattern(&fetched, "   ").expect("blank pattern");
+        assert_eq!(all.len(), 3);
+
+        let matched =
+            filter_fetched_models_by_pattern(&fetched, "(?i)^gpt-4|claude-3").expect("filter");
+        assert_eq!(
+            matched
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["GPT-4o", "claude-3-opus"]
+        );
+
+        assert!(filter_fetched_models_by_pattern(&fetched, "[").is_err());
+    }
+
+    #[test]
+    fn sync_merge_keeps_existing_models_and_custom_ids() {
+        let existing = vec![
+            CustomChannelModel {
+                id: "manual-model".to_string(),
+                name: "Manual".to_string(),
+                api_id: "vendor-manual".to_string(),
+            },
+            CustomChannelModel {
+                id: "shared-model".to_string(),
+                name: "My alias".to_string(),
+                api_id: String::new(),
+            },
+        ];
+        let matched = vec![
+            CustomChannelFetchedModel {
+                id: "shared-model".to_string(),
+                name: Some("Upstream shared".to_string()),
+                owned_by: None,
+                created: None,
+            },
+            CustomChannelFetchedModel {
+                id: "new-model".to_string(),
+                name: Some("New Model".to_string()),
+                owned_by: None,
+                created: None,
+            },
+            CustomChannelFetchedModel {
+                id: "new-model".to_string(),
+                name: Some("New Model duplicate".to_string()),
+                owned_by: None,
+                created: None,
+            },
+            CustomChannelFetchedModel {
+                id: "unnamed-model".to_string(),
+                name: None,
+                owned_by: None,
+                created: None,
+            },
+        ];
+
+        let (merged, added_count) = merge_synced_channel_models(&existing, &matched);
+        assert_eq!(added_count, 2);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["manual-model", "shared-model", "new-model", "unnamed-model"]
+        );
+        assert_eq!(merged[0].api_id, "vendor-manual");
+        assert_eq!(merged[0].name, "Manual");
+        assert_eq!(merged[1].name, "My alias", "existing aliases win");
+        assert_eq!(merged[2].name, "New Model");
+        assert_eq!(merged[2].api_id, "");
+        assert_eq!(
+            merged[3].name, "unnamed-model",
+            "missing names fall back to id"
+        );
+    }
+
+    #[test]
+    fn auto_sync_settings_persist_and_update_keeps_the_last_sync_timestamp() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                auto_sync_models: Some(true),
+                auto_sync_model_pattern: Some(" (?i)^gpt ".to_string()),
+                ..create_input("Auto", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap();
+        assert!(view.auto_sync_models);
+        assert_eq!(view.auto_sync_model_pattern, "(?i)^gpt");
+        assert_eq!(view.last_auto_sync_at, None);
+
+        let mut bad = create_input("Bad", "openai-chat", "https://api.example.com");
+        bad.auto_sync_model_pattern = Some("[".to_string());
+        assert!(create_custom_channel(&db, bad)
+            .unwrap_err()
+            .contains("Invalid model filter regex"));
+        assert!(update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                auto_sync_model_pattern: Some("(".to_string()),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap_err()
+        .contains("Invalid model filter regex"));
+
+        // The backend owns `lastAutoSyncAt`; a normal UI update must keep it.
+        let mut record = get_custom_channel_record(&db, &view.id).unwrap().unwrap();
+        record.last_auto_sync_at = Some("2026-12-03T00:00:00Z".to_string());
+        write_custom_channel(&db, &record).unwrap();
+
+        let updated = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                name: Some("Renamed".to_string()),
+                auto_sync_models: Some(false),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.name, "Renamed");
+        assert!(!updated.auto_sync_models);
+        assert_eq!(updated.auto_sync_model_pattern, "(?i)^gpt");
+        assert_eq!(
+            updated.last_auto_sync_at.as_deref(),
+            Some("2026-12-03T00:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_filters_merges_and_persists_models() {
+        let base_url = spawn_mock_json_server_repeated(
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"gpt-4o","name":"GPT-4o"},{"id":"claude-3-opus"}]}"#,
+            3,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                models: vec![CustomChannelModel {
+                    id: "manual-model".to_string(),
+                    name: "Manual".to_string(),
+                    api_id: "vendor-manual".to_string(),
+                }],
+                auto_sync_model_pattern: Some("(?i)^gpt-4|claude-3".to_string()),
+                ..create_input("Sync", "openai-chat", &base_url)
+            },
+        )
+        .unwrap();
+        let client = reqwest::Client::new();
+
+        // Without `persist` the result is informational only.
+        let preview = sync_custom_channel_models(
+            &db,
+            &client,
+            SyncCustomChannelModelsInput {
+                id: Some(view.id.clone()),
+                ..SyncCustomChannelModelsInput::default()
+            },
+        )
+        .await
+        .expect("preview sync");
+        assert_eq!(preview.fetched_count, 2);
+        assert_eq!(preview.matched_count, 2);
+        assert_eq!(preview.added_count, 2);
+        assert!(preview.channel.is_none());
+        assert_eq!(
+            preview
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["manual-model", "gpt-4o", "claude-3-opus"]
+        );
+        assert!(get_custom_channel_record(&db, &view.id)
+            .unwrap()
+            .unwrap()
+            .last_auto_sync_at
+            .is_none());
+
+        let persisted = sync_custom_channel_models(
+            &db,
+            &client,
+            SyncCustomChannelModelsInput {
+                id: Some(view.id.clone()),
+                persist: true,
+                ..SyncCustomChannelModelsInput::default()
+            },
+        )
+        .await
+        .expect("persisted sync");
+        assert_eq!(persisted.added_count, 2);
+        let channel = persisted.channel.expect("channel view");
+        assert!(channel.last_auto_sync_at.is_some());
+        assert_eq!(channel.models.len(), 3);
+        let stored = get_custom_channel_record(&db, &view.id).unwrap().unwrap();
+        assert_eq!(stored.models[0].api_id, "vendor-manual");
+        assert!(stored.last_auto_sync_at.is_some());
+
+        // A second sync sees the already stored ids and adds nothing.
+        let again = sync_custom_channel_models(
+            &db,
+            &client,
+            SyncCustomChannelModelsInput {
+                id: Some(view.id.clone()),
+                persist: true,
+                ..SyncCustomChannelModelsInput::default()
+            },
+        )
+        .await
+        .expect("repeat sync");
+        assert_eq!(again.added_count, 0);
+        assert_eq!(again.matched_count, 2);
+    }
+
+    #[tokio::test]
+    async fn sync_validates_the_pattern_before_any_network_request() {
+        let db = test_db();
+        // Port 9 is never listening here; reaching the network would yield a
+        // connection error instead of the regex error asserted below.
+        let view = create_custom_channel(
+            &db,
+            create_input("Offline", "openai-chat", "https://127.0.0.1:9"),
+        )
+        .unwrap();
+        let client = reqwest::Client::new();
+        let error = sync_custom_channel_models(
+            &db,
+            &client,
+            SyncCustomChannelModelsInput {
+                id: Some(view.id),
+                pattern: Some("[".to_string()),
+                ..SyncCustomChannelModelsInput::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Invalid model filter regex"), "{error}");
     }
 }

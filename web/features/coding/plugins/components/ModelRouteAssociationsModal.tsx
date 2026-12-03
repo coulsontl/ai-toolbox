@@ -1,6 +1,6 @@
 import React from 'react';
-import { App, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
-import { Plus, Save, Trash2, TriangleAlert } from 'lucide-react';
+import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
+import { Plus, Save, Search, Trash2, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import FieldHelp from '@/components/common/FieldHelp';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
@@ -14,6 +14,7 @@ import {
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   computePriorityWeightPreview,
+  filterModelRoutePreviewGroups,
   inferPluginProtocolLabel,
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
@@ -68,6 +69,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   const [strategy, setStrategy] = React.useState<ModelRouteLoadBalancerStrategy>('default');
   const [stickyMode, setStickyMode] = React.useState<ModelRouteStickyMode>('default');
   const [targets, setTargets] = React.useState<DraftTarget[]>([]);
+  const [previewFilter, setPreviewFilter] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
 
@@ -94,12 +96,18 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       weight: target.weight,
       enabled: target.enabled,
     })));
+    setPreviewFilter('');
     setSaving(false);
     setFormError(null);
   }, [open, route]);
 
   const providerById = React.useMemo(
     () => new Map(providers.map((provider) => [provider.id, provider])),
+    [providers],
+  );
+
+  const providerNameById = React.useMemo(
+    () => new Map(providers.map((provider) => [provider.id, provider.name || provider.id])),
     [providers],
   );
 
@@ -116,6 +124,11 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   const previewGroups = React.useMemo(
     () => computePriorityWeightPreview(targets),
     [targets],
+  );
+
+  const filteredPreviewGroups = React.useMemo(
+    () => filterModelRoutePreviewGroups(previewGroups, previewFilter, providerNameById),
+    [previewFilter, previewGroups, providerNameById],
   );
 
   const allRulesDisabled = targets.length > 0
@@ -222,7 +235,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     }
   };
 
-  const developer = route ? resolveModelRouteDeveloper(route) : 'other';
+  const developer = route ? resolveModelRouteDeveloper(route, providerNameById) : 'other';
   const brandName = isBuiltinModelRouteDeveloper(developer)
     ? MODEL_DEVELOPER_BRAND[developer]
     : developer;
@@ -233,14 +246,16 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       title={route
         ? t('plugins.routes.associations.title', { modelId: route.modelId })
         : ''}
-      width="min(1080px, 92vw)"
+      width="min(1180px, 94vw)"
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
-      rootClassName={styles.modalRoot}
+      rootClassName={`${styles.modalRoot} ${styles.associationsModalRoot}`}
     >
-      <div className={modalStyles.content}>
-        {route ? (
+      <div className={`${modalStyles.content} ${styles.associationsContent}`}>
+        <div className={styles.associationsLayout}>
+          <div className={styles.associationsMain}>
+            {route ? (
           <div className={styles.routeSummary}>
             <PluginIcon icon="" name={brandName} size={30} monochrome />
             <div className={styles.routeSummaryText}>
@@ -314,11 +329,12 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
               {t('plugins.routes.associations.noRules')}
             </div>
           ) : (
-            <>
-              <div className={styles.targetHeader}>
-                <span className={styles.targetLabel}>
-                  {t('plugins.routes.editor.targetChannel')}
-                </span>
+            <div className={styles.targetTableScroller}>
+              <div className={styles.targetTableInner}>
+                <div className={styles.targetHeader}>
+                  <span className={styles.targetLabel}>
+                    {t('plugins.routes.editor.targetChannel')}
+                  </span>
                 <span className={styles.targetLabel}>
                   {t('plugins.routes.editor.targetModel')}
                 </span>
@@ -473,7 +489,8 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                   </div>
                 );
               })}
-            </>
+              </div>
+            </div>
           )}
 
           <button
@@ -486,80 +503,102 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
           </button>
         </div>
 
-        <div className={modalStyles.sectionCard}>
-          <h3 className={modalStyles.sectionTitle}>
-            {t('plugins.routes.editor.previewTitle')}
-          </h3>
-          <p className={modalStyles.sectionHint}>
-            {t('plugins.routes.editor.previewHint')}
-          </p>
+          </div>
 
-          {previewGroups.length === 0 ? (
-            <div className={modalStyles.inlineEmpty}>
-              {t('plugins.routes.editor.previewEmpty')}
+          <aside className={styles.associationsPreviewPane}>
+            <div className={styles.previewPaneHeader}>
+              <h3 className={modalStyles.sectionTitle}>
+                {t('plugins.routes.editor.previewTitle')}
+              </h3>
+              <p className={modalStyles.sectionHint}>
+                {t('plugins.routes.editor.previewHint')}
+              </p>
             </div>
-          ) : (
-            <div className={styles.previewGroups}>
-              {previewGroups.map((group) => (
-                <div key={group.priority} className={styles.previewGroup}>
-                  <div className={styles.previewGroupHeader}>
-                    <span className={styles.previewPriority}>
-                      {t('plugins.routes.priorityShort', { priority: group.priority })}
-                    </span>
-                    <span className={styles.previewGroupMeta}>
-                      {t('plugins.routes.priorityMeta', { count: group.entries.length })}
-                    </span>
-                  </div>
-                  <div className={styles.previewRows}>
-                    {group.entries.map(({ target, percent }) => {
-                      const provider = providerById.get(target.providerId);
-                      const protocol = inferPluginProtocolLabel(provider, target.targetModel);
-                      return (
-                        <div
-                          key={target.key}
-                          className={`${styles.previewRow} ${
-                            target.enabled ? '' : styles.previewRowDisabled
-                          }`}
-                        >
-                          <span className={styles.previewChannel}>
-                            {provider ? (
-                              <PluginIcon
-                                icon={provider.icon}
-                                name={provider.name || provider.id}
-                                size={16}
-                                monochrome
-                              />
-                            ) : null}
-                            <span
-                              className={styles.previewChannelName}
-                              title={target.providerId || undefined}
-                            >
-                              {provider?.name || target.providerId || '—'}
-                            </span>
-                          </span>
-                          {protocol ? (
-                            <span className={styles.protocolBadge}>{protocol}</span>
-                          ) : null}
-                          <span className={styles.previewArrow} aria-hidden="true">→</span>
-                          <code
-                            className={styles.previewModel}
-                            title={target.targetModel || undefined}
+
+            <div className={styles.previewFilterRow}>
+              <Input
+                allowClear
+                size="small"
+                value={previewFilter}
+                onChange={(event) => setPreviewFilter(event.target.value)}
+                prefix={<Search size={13} aria-hidden="true" />}
+                placeholder={t('plugins.routes.associations.previewFilterPlaceholder')}
+              />
+            </div>
+
+            {previewGroups.length === 0 ? (
+              <div className={modalStyles.inlineEmpty}>
+                {t('plugins.routes.editor.previewEmpty')}
+              </div>
+            ) : filteredPreviewGroups.length === 0 ? (
+              <div className={modalStyles.inlineEmpty}>
+                {t('plugins.routes.associations.previewFilterEmpty')}
+              </div>
+            ) : (
+              <div className={styles.previewGroups}>
+                {filteredPreviewGroups.map((group) => (
+                  <div key={group.priority} className={styles.previewGroup}>
+                    <div className={styles.previewGroupHeader}>
+                      <span className={styles.previewPriority}>
+                        {t('plugins.routes.priorityShort', { priority: group.priority })}
+                      </span>
+                      <span className={styles.previewGroupMeta}>
+                        {t('plugins.routes.priorityMeta', { count: group.entries.length })}
+                      </span>
+                    </div>
+                    <div className={styles.previewRows}>
+                      {group.entries.map(({ target, percent }) => {
+                        const provider = providerById.get(target.providerId);
+                        const protocol = inferPluginProtocolLabel(provider, target.targetModel);
+                        return (
+                          <div
+                            key={target.key}
+                            className={`${styles.previewRow} ${
+                              target.enabled ? '' : styles.previewRowDisabled
+                            }`}
                           >
-                            {target.targetModel || '—'}
-                          </code>
-                          <span className={styles.previewWeight}>
-                            {target.enabled && percent != null
-                              ? `${percent}%`
-                              : t('plugins.routes.rule.disabled')}
-                          </span>
-                        </div>
-                      );
-                    })}
+                            <span className={styles.previewChannel}>
+                              {provider ? (
+                                <PluginIcon
+                                  icon={provider.icon}
+                                  name={provider.name || provider.id}
+                                  size={16}
+                                  monochrome
+                                />
+                              ) : null}
+                              <span
+                                className={styles.previewChannelName}
+                                title={target.providerId || undefined}
+                              >
+                                {provider?.name || target.providerId || '—'}
+                              </span>
+                            </span>
+                            <span className={styles.previewWeight}>
+                              {target.enabled && percent != null
+                                ? `${percent}%`
+                                : t('plugins.routes.rule.disabled')}
+                            </span>
+                            <span className={styles.previewRouteLine}>
+                              {protocol ? (
+                                <span className={styles.protocolBadge}>{protocol}</span>
+                              ) : null}
+                              <span className={styles.previewArrow} aria-hidden="true">→</span>
+                              <code
+                                className={styles.previewModel}
+                                title={target.targetModel || undefined}
+                              >
+                                {target.targetModel || '—'}
+                              </code>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
+          </aside>
         </div>
 
         {formError ? <div className={modalStyles.formError}>{formError}</div> : null}

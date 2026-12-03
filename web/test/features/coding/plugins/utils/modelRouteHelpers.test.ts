@@ -10,12 +10,16 @@ import {
   countAvailableRouteChannels,
   DEFAULT_MODEL_ROUTE_CARD,
   deriveModelRouterEndpoints,
+  filterModelRoutePreviewGroups,
   filterModelRoutes,
   groupModelRoutesByFamily,
+  inferImportedModelDeveloper,
   inferModelFamily,
   inferPluginProtocolLabel,
+  mergeModelRouteCost,
   MODEL_ROUTE_REASONING_EFFORTS,
   normalizeModelRouteCard,
+  normalizeModelRouteCost,
   presetModelToRouteFields,
   resolveModelRouteDeveloper,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
@@ -47,22 +51,95 @@ test('inferModelFamily classifies mainstream model IDs by vendor', () => {
   assert.equal(inferModelFamily(''), 'other');
 });
 
-test('resolveModelRouteDeveloper prefers an explicit developer over ID inference', () => {
+test('resolveModelRouteDeveloper prefers an explicit developer over ID, displayName and single channel', () => {
+  const providerNames = new Map([
+    ['qoder', 'Qoder'],
+    ['custom-1', 'My Custom'],
+  ]);
+
   assert.equal(
-    resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: 'deepseek' }),
+    resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: 'deepseek' }, providerNames),
     'deepseek',
   );
   assert.equal(
-    resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: 'DeepSeek' }),
+    resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: 'DeepSeek' }, providerNames),
     'deepseek',
   );
   assert.equal(
-    resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: 'my-gateway' }),
+    resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: 'my-gateway' }, providerNames),
     'my-gateway',
   );
   assert.equal(resolveModelRouteDeveloper({ modelId: 'claude-sonnet-4-6' }), 'anthropic');
+  assert.equal(
+    resolveModelRouteDeveloper(
+      { modelId: 'dfmodel', displayName: 'DeepSeek-Flash', targets: [{ providerId: 'qoder' }] },
+      providerNames,
+    ),
+    'deepseek',
+  );
+  assert.equal(
+    resolveModelRouteDeveloper(
+      { modelId: 'fast', displayName: 'Fast', targets: [{ providerId: 'qoder' }] },
+      providerNames,
+    ),
+    'Qoder',
+  );
+  assert.equal(
+    resolveModelRouteDeveloper(
+      {
+        modelId: 'fast',
+        displayName: 'Fast',
+        targets: [{ providerId: 'qoder' }, { providerId: 'custom-1' }],
+      },
+      providerNames,
+    ),
+    'other',
+  );
   assert.equal(resolveModelRouteDeveloper({ modelId: 'dfmodel' }), 'other');
   assert.equal(resolveModelRouteDeveloper({ modelId: 'dfmodel', developer: '   ' }), 'other');
+});
+
+test('inferImportedModelDeveloper falls back from modelId to displayName to providerName', () => {
+  assert.equal(
+    inferImportedModelDeveloper({
+      modelId: 'claude-sonnet-4-6',
+      displayName: 'Fast',
+      providerName: 'Qoder',
+    }),
+    'anthropic',
+  );
+  assert.equal(
+    inferImportedModelDeveloper({
+      modelId: 'dfmodel',
+      displayName: 'DeepSeek-Flash',
+      providerName: 'Qoder',
+    }),
+    'deepseek',
+  );
+  assert.equal(
+    inferImportedModelDeveloper({
+      modelId: 'ultimate',
+      displayName: 'Ultimate',
+      providerName: 'Qoder',
+    }),
+    'Qoder',
+  );
+  assert.equal(
+    inferImportedModelDeveloper({
+      modelId: 'fast',
+      displayName: 'Fast',
+      providerName: 'DeepSeek',
+    }),
+    'deepseek',
+  );
+  assert.equal(
+    inferImportedModelDeveloper({
+      modelId: 'fast',
+      displayName: 'Fast',
+      providerName: '   ',
+    }),
+    undefined,
+  );
 });
 
 test('groupModelRoutesByFamily keeps a stable developer order', () => {
@@ -282,6 +359,40 @@ test('computePriorityWeightPreview groups by priority and ignores disabled weigh
   assert.equal(groups[1].entries[0].percent, null);
 });
 
+test('filterModelRoutePreviewGroups filters by channel name, id and upstream model', () => {
+  const groups = computePriorityWeightPreview([
+    { key: 'a', providerId: 'custom-alpha', targetModel: 'gpt-4o', priority: 0, weight: 100, enabled: true },
+    { key: 'b', providerId: 'custom-beta', targetModel: 'claude-3', priority: 0, weight: 100, enabled: true },
+    { key: 'c', providerId: 'custom-alpha', targetModel: 'o3-mini', priority: 1, weight: 100, enabled: true },
+  ]);
+  const providerNames = new Map([
+    ['custom-alpha', 'Alpha Relay'],
+    ['custom-beta', 'Beta Relay'],
+  ]);
+
+  const byName = filterModelRoutePreviewGroups(groups, 'alpha', providerNames);
+  assert.deepEqual(byName.map((group) => group.priority), [0, 1]);
+  assert.deepEqual(
+    byName[0].entries.map((entry) => entry.target.key),
+    ['a'],
+  );
+  // Percentages stay relative to every enabled rule in the group.
+  assert.equal(byName[0].entries[0].percent, 50);
+
+  assert.deepEqual(
+    filterModelRoutePreviewGroups(groups, 'CLAUDE', providerNames)
+      .map((group) => group.entries.map((entry) => entry.target.key)),
+    [['b']],
+  );
+  assert.deepEqual(
+    filterModelRoutePreviewGroups(groups, 'custom-alpha', providerNames)
+      .map((group) => group.entries.length),
+    [1, 1],
+  );
+  assert.deepEqual(filterModelRoutePreviewGroups(groups, 'missing', providerNames), []);
+  assert.equal(filterModelRoutePreviewGroups(groups, '  ', providerNames).length, 2);
+});
+
 test('countAvailableRouteChannels deduplicates enabled, existing, signed-in channels', () => {
   const targets = [
     { providerId: 'p1', enabled: true },
@@ -342,6 +453,14 @@ const presetFixture = (patch: {
   temperature?: boolean;
   modalities?: { input: string[]; output: string[] };
   variants?: Record<string, { disabled?: boolean }>;
+  cost?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    cache_read?: number;
+    cache_write?: number;
+  };
 }) => ({
   id: patch.id,
   name: patch.name ?? patch.id,
@@ -353,6 +472,7 @@ const presetFixture = (patch: {
   temperature: patch.temperature,
   modalities: patch.modalities,
   variants: patch.variants,
+  cost: patch.cost,
 });
 
 test('collectPresetModelsForDeveloper flattens, filters and dedupes in JSON order', () => {
@@ -526,5 +646,71 @@ test('normalizeModelRouteCard filters, dedupes and orders reasoning efforts', ()
   assert.deepEqual(
     normalizeModelRouteCard({ reasoningEfforts: ['bogus'] }).reasoningEfforts,
     [],
+  );
+});
+
+test('normalizeModelRouteCost keeps non-negative finite prices and drops the rest', () => {
+  assert.equal(normalizeModelRouteCost(null), null);
+  assert.equal(normalizeModelRouteCost(undefined), null);
+  assert.equal(normalizeModelRouteCost({}), null);
+  assert.equal(
+    normalizeModelRouteCost({ input: -1, output: Number.NaN, cacheRead: Infinity }),
+    null,
+  );
+  assert.deepEqual(
+    normalizeModelRouteCost({ input: 1.25, output: 0, cacheRead: 0.1 }),
+    { input: 1.25, output: 0, cacheRead: 0.1 },
+  );
+  // `0` is a real price and must survive; `-0` normalizes to `0`.
+  assert.deepEqual(normalizeModelRouteCost({ input: 0 }), { input: 0 });
+  assert.deepEqual(normalizeModelRouteCost({ input: -0 }), { input: 0 });
+  // Snake_case cache spellings from gateway payloads are accepted.
+  assert.deepEqual(
+    normalizeModelRouteCost({ cache_read: 0.03, cache_write: 0.15 }),
+    { cacheRead: 0.03, cacheWrite: 0.15 },
+  );
+});
+
+test('mergeModelRouteCost lets a primary zero win and falls back per field', () => {
+  assert.deepEqual(
+    mergeModelRouteCost(
+      { input: 0, output: 2 },
+      { input: 5, output: 10, cacheRead: 0.5 },
+    ),
+    { input: 0, output: 2, cacheRead: 0.5 },
+  );
+  assert.deepEqual(
+    mergeModelRouteCost({ cache_read: 0.2 }, null),
+    { cacheRead: 0.2 },
+  );
+  assert.deepEqual(
+    mergeModelRouteCost(null, { cacheWrite: 0 }),
+    { cacheWrite: 0 },
+  );
+  assert.equal(mergeModelRouteCost(null, null), null);
+});
+
+test('presetModelToRouteFields maps preset cost and normalizeModelRouteCard preserves it', () => {
+  assert.equal(DEFAULT_MODEL_ROUTE_CARD.cost, null);
+
+  const fields = presetModelToRouteFields(presetFixture({
+    id: 'cost-test',
+    cost: { input: 1.5, output: 6, cache_read: 0.15, cacheWrite: 0.75 },
+  }));
+  assert.deepEqual(fields.modelCard.cost, {
+    input: 1.5,
+    output: 6,
+    cacheRead: 0.15,
+    cacheWrite: 0.75,
+  });
+
+  assert.equal(normalizeModelRouteCard(null).cost, null);
+  assert.deepEqual(
+    normalizeModelRouteCard({ cost: { input: 0, output: -1 } }).cost,
+    { input: 0 },
+  );
+  assert.deepEqual(
+    normalizeModelRouteCard({ cost: { cache_write: 0 } }).cost,
+    { cacheWrite: 0 },
   );
 });

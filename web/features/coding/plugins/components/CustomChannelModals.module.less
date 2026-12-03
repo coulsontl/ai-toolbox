@@ -14,11 +14,36 @@
   .pluginThemeDark();
 }
 
+/*
+ * Only the two split dialogs (channel editor and model manager) use this root.
+ * Their body must not scroll as a whole: the left form and the right fetched
+ * panel scroll independently below the fixed header and footer.
+ */
+.splitModalRoot {
+  :global(.ant-modal .ant-modal-body) {
+    display: flex;
+    min-height: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+}
+
 .content {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 16px;
+}
+
+/* Viewport-safe fixed height; the inner split layout owns all scrolling. */
+.splitContent {
+  display: flex;
+  height: min(640px, calc(100vh - 170px));
+  max-height: calc(100vh - 170px);
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
 }
 
 .sectionCard {
@@ -45,9 +70,13 @@
   line-height: 1.4;
 }
 
-/* A multi-line key editor should start level with its label, not centre on it. */
+/* Stacked controls (textarea/select + hint) align their label to the first row. */
 .apiKeyFieldRow {
   align-items: start;
+
+  .formLabel {
+    padding-top: 6px;
+  }
 }
 
 .formControl {
@@ -64,14 +93,35 @@
   }
 }
 
+/* Multi-line editors and selects keep their hint directly under the control. */
+.formControlStack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+/* The inline model row aligns its label with the top of a tall control stack. */
+.modelsFieldRow {
+  align-items: start;
+}
+
+.modelsControlStack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .selectWide {
   min-width: 260px;
   max-width: 100%;
 }
 
-/* Long fixed labels such as the sticky strategy must stay fully readable. */
+/* Sits in a stacked field, so it fills the control column under its label. */
 .selectStrategy {
-  min-width: 380px;
+  width: 100%;
   max-width: 100%;
 }
 
@@ -113,6 +163,7 @@
   bottom: 0;
   z-index: 2;
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
@@ -268,14 +319,6 @@
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.modelsToolbar {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .toolButton {
@@ -444,12 +487,10 @@
   }
 }
 
-.fetchToolbar {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+.smallButtonActive {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
 }
 
 .fetchSearch {
@@ -538,13 +579,6 @@
   white-space: nowrap;
 }
 
-.fetchRowOwner {
-  flex: 0 0 auto;
-  color: var(--pl-text-muted);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
 .addedBadge {
   display: inline-flex;
   flex: 0 0 auto;
@@ -575,18 +609,9 @@
   }
 }
 
-.addedModelsHeader {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .addedSearch {
-  width: 180px;
+  width: 100%;
   max-width: 100%;
-  margin-left: auto;
 }
 
 .addedModelsList {
@@ -647,12 +672,6 @@
   flex: 0 1 240px;
   align-items: center;
   gap: 6px;
-}
-
-.apiIdLabel {
-  color: var(--pl-text-muted);
-  font-size: 10px;
-  white-space: nowrap;
 }
 
 .modelTestSlot {
@@ -729,6 +748,361 @@
   }
 }
 
+// ---- supported models, auto sync and fetch drawer ---------------------------
+
+/*
+ * Split workspace shared by the channel editor and the model manager.
+ * The form column and the fetched-model column scroll independently; only the
+ * fetched list itself moves on the right, so its title/search/selection row and
+ * the confirm footer stay visible.
+ */
+.splitLayout {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.splitLayoutExpanded {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 16px;
+  overflow: hidden;
+}
+
+/* The only vertical scroller of the left half. */
+.splitMain {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding-right: 8px;
+}
+
+.supportedHeader {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px solid var(--pl-divider);
+}
+
+.supportedTitle {
+  min-width: 0;
+  flex: 1;
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.supportedActions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modelChips {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modelChip {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+}
+
+/* Read-only label: alias editing lives only in the model manager dialog. */
+.modelChipBody {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 0 3px 9px;
+  color: var(--pl-text-primary);
+  font: inherit;
+}
+
+.modelChipId,
+.modelChipAlias {
+  overflow: hidden;
+  max-width: 220px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelChipAlias {
+  max-width: 160px;
+  color: var(--pl-text-secondary);
+}
+
+.modelChipArrow {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+  font-size: 10px;
+}
+
+.modelChipRemove {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pl-text-muted);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--pl-error-bg);
+    color: var(--pl-error);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 1px;
+  }
+}
+
+.moreChipButton {
+  display: inline-flex;
+  min-height: 24px;
+  align-items: center;
+  padding: 0 9px;
+  border: 1px dashed var(--pl-border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pl-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+
+  &:hover {
+    border-color: var(--pl-accent-border);
+    color: var(--pl-accent-text);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
+/* Flat block: no card chrome, so it reads as one more row of the model form. */
+.autoSyncSection {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.autoSyncTopRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.helpIcon {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+}
+
+.autoSyncButton {
+  margin-left: auto;
+}
+
+.autoSyncPatternRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+
+  :global(.ant-input) {
+    min-width: 0;
+    flex: 1;
+  }
+}
+
+.fieldLabel {
+  flex: 0 0 auto;
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.spinningIcon {
+  animation: channel-model-spin 900ms linear infinite;
+}
+
+@keyframes channel-model-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.quickFetchRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px solid var(--pl-divider);
+}
+
+.quickFetchLabel {
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+}
+
+.quickFetchHost {
+  display: inline-flex;
+}
+
+// ---- fetched models drawer --------------------------------------------------
+
+.fetchedPanel {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  gap: 9px;
+  overflow: hidden;
+  padding: 18px;
+  border: 1px solid var(--pl-border);
+  border-radius: 16px;
+  background: var(--pl-surface);
+}
+
+/* Fixed header area: title, search and filters never scroll away. */
+.fetchedPanelTop {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.fetchedPanelBody {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.fetchedPanelHeader {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.fetchedPanelTitle {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+  color: var(--pl-text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.fetchedFilterRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Independent scroller: the left form never drags this list out of view. */
+.fetchedList {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow-y: auto;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+}
+
+.fetchedPanelError {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.fetchedPanelFooter {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px solid var(--pl-divider);
+
+  .fetchCount {
+    margin-right: auto;
+  }
+}
+
+/* Narrow viewport: stack the halves and let the combined column scroll. */
+@media (max-width: 920px) {
+  .splitLayoutExpanded {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .splitMain {
+    height: auto;
+    flex: 0 0 auto;
+    overflow: visible;
+    padding-right: 0;
+  }
+
+  .fetchedPanel {
+    height: min(420px, 50vh);
+    flex: 0 0 auto;
+  }
+}
+
 @media (max-width: 700px) {
   .formFieldRow {
     grid-template-columns: minmax(0, 1fr);
@@ -744,6 +1118,15 @@
 
   .modelTestSlot {
     min-width: 0;
+  }
+
+  .autoSyncButton {
+    margin-left: 0;
+  }
+
+  .autoSyncPatternRow {
+    align-items: flex-start;
+    flex-direction: column;
   }
 }
 

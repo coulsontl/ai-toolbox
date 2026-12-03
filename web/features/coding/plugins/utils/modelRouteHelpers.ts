@@ -12,6 +12,7 @@ import type {
   ModelRouteModelType,
   ModelRouteTarget,
   PluginModelRouteCard,
+  PluginModelRouteCost,
   PluginProviderModel,
 } from '@/services';
 
@@ -162,24 +163,79 @@ export function inferModelFamily(modelId: string): ModelRouteDeveloper {
   return 'other';
 }
 
+function normalizeDeveloperName(value: string): string {
+  const trimmed = value.trim();
+  const normalized = trimmed.toLowerCase();
+  return isBuiltinModelRouteDeveloper(normalized) ? normalized : trimmed;
+}
+
+/**
+ * Pick the developer stored when importing a model from a channel:
+ * model ID → display name → source channel name.
+ */
+export function inferImportedModelDeveloper(options: {
+  modelId: string;
+  displayName?: string | null;
+  providerName?: string | null;
+}): string | undefined {
+  const byId = inferModelFamily(options.modelId);
+  if (byId !== 'other') {
+    return byId;
+  }
+  const byName = options.displayName ? inferModelFamily(options.displayName) : 'other';
+  if (byName !== 'other') {
+    return byName;
+  }
+  const fallbackProvider = options.providerName?.trim();
+  if (!fallbackProvider) {
+    return undefined;
+  }
+  return normalizeDeveloperName(fallbackProvider);
+}
+
 /**
  * Resolve the developer a route belongs to.
  *
- * An explicit `developer` always wins over ID inference. Built-in names are
- * matched case-insensitively and normalized to their canonical key; any other
- * non-empty value is kept verbatim as a custom developer group. Only an empty
- * value falls back to {@link inferModelFamily}.
+ * Precedence: explicit `developer` → model ID inference → display name
+ * inference → single source channel display name → `other`. Built-in names are
+ * normalized to their canonical lowercase key; custom names pass through.
  */
-export function resolveModelRouteDeveloper(route: {
-  developer?: string | null;
-  modelId: string;
-}): string {
+export function resolveModelRouteDeveloper(
+  route: {
+    developer?: string | null;
+    modelId: string;
+    displayName?: string | null;
+    targets?: ReadonlyArray<{ providerId: string }>;
+  },
+  providerNameById?: ReadonlyMap<string, string>,
+): string {
   const explicit = route.developer?.trim();
   if (explicit) {
-    const normalized = explicit.toLowerCase();
-    return isBuiltinModelRouteDeveloper(normalized) ? normalized : explicit;
+    return normalizeDeveloperName(explicit);
   }
-  return inferModelFamily(route.modelId);
+  const byId = inferModelFamily(route.modelId);
+  if (byId !== 'other') {
+    return byId;
+  }
+  const byName = route.displayName ? inferModelFamily(route.displayName) : 'other';
+  if (byName !== 'other') {
+    return byName;
+  }
+  if (providerNameById && route.targets && route.targets.length > 0) {
+    const providerIds = new Set(
+      route.targets
+        .map((target) => target.providerId.trim())
+        .filter((providerId) => providerId.length > 0),
+    );
+    if (providerIds.size === 1) {
+      const [onlyProviderId] = providerIds;
+      const providerName = providerNameById.get(onlyProviderId)?.trim();
+      if (providerName) {
+        return normalizeDeveloperName(providerName);
+      }
+    }
+  }
+  return 'other';
 }
 
 /** One developer bucket in stable display order. */
@@ -196,12 +252,20 @@ export interface ModelRouteFamilyGroup<T> {
  * developers follow in case-insensitive alphabetical order; the catch-all
  * `other` bucket stays last. Route order inside each bucket is preserved.
  */
-export function groupModelRoutesByFamily<T extends { developer?: string | null; modelId: string }>(
+export function groupModelRoutesByFamily<
+  T extends {
+    developer?: string | null;
+    modelId: string;
+    displayName?: string | null;
+    targets?: ReadonlyArray<{ providerId: string }>;
+  },
+>(
   routes: readonly T[],
+  providerNameById?: ReadonlyMap<string, string>,
 ): Array<ModelRouteFamilyGroup<T>> {
   const groups = new Map<string, T[]>();
   for (const route of routes) {
-    const developer = resolveModelRouteDeveloper(route);
+    const developer = resolveModelRouteDeveloper(route, providerNameById);
     const bucket = groups.get(developer);
     if (bucket) {
       bucket.push(route);
@@ -373,7 +437,7 @@ export function filterModelRoutes<T extends SearchableModelRoute>(
     const parts: string[] = [
       route.modelId,
       route.displayName,
-      resolveModelRouteDeveloper(route),
+      resolveModelRouteDeveloper(route, options.providerNameById),
       route.modelType ?? '',
       route.remark ?? '',
     ];
@@ -448,6 +512,37 @@ export function computePriorityWeightPreview<T extends ModelRouteWeightedTarget>
 }
 
 /**
+ * Filter the live preview by channel name, channel ID or upstream model ID.
+ *
+ * Only entries are hidden; each group keeps its priority and the percentage
+ * computed from the full rule set, because filtering is a view concern and must
+ * not change the routing math. Empty groups are dropped.
+ */
+export function filterModelRoutePreviewGroups<T extends {
+  providerId: string;
+  targetModel: string;
+}>(
+  groups: ReadonlyArray<ModelRoutePriorityPreviewGroup<T>>,
+  query: string,
+  providerNameById: ReadonlyMap<string, string> = new Map(),
+): Array<ModelRoutePriorityPreviewGroup<T>> {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return [...groups];
+  }
+  return groups
+    .map((group) => ({
+      ...group,
+      entries: group.entries.filter(({ target }) => (
+        `${target.providerId} ${target.targetModel} ${providerNameById.get(target.providerId) ?? ''}`
+          .toLowerCase()
+          .includes(needle)
+      )),
+    }))
+    .filter((group) => group.entries.length > 0);
+}
+
+/**
  * Count distinct channels a route can currently reach: the rule is enabled,
  * the channel still exists, and at least one account is signed in — unless the
  * channel is accountless (a user-defined channel authenticates with its own
@@ -478,6 +573,85 @@ export function countAvailableRouteChannels(
 
 // ---- model card -------------------------------------------------------------
 
+/** Raw pricing shape accepted from presets, gateway lookups and stored cards. */
+export interface ModelRouteCostInput {
+  input?: number | null;
+  output?: number | null;
+  cacheRead?: number | null;
+  cacheWrite?: number | null;
+  /** Snake_case spelling some gateway payloads use. */
+  cache_read?: number | null;
+  cache_write?: number | null;
+}
+
+/** A non-negative finite token price; `0` stays `0`. */
+const normalizeCostAmount = (value: number | null | undefined): number | undefined => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Object.is(value, -0) ? 0 : value;
+};
+
+/**
+ * Normalize advertised token pricing.
+ *
+ * Negative, NaN, infinite and missing values are dropped; `0` is a real price
+ * (a free tier) and survives. When no field remains the whole cost is `null`,
+ * so clearing every input round-trips as "unset" instead of `{}`.
+ */
+export function normalizeModelRouteCost(
+  cost?: ModelRouteCostInput | null,
+): PluginModelRouteCost | null {
+  if (!cost) {
+    return null;
+  }
+  const normalized: PluginModelRouteCost = {};
+  const input = normalizeCostAmount(cost.input);
+  const output = normalizeCostAmount(cost.output);
+  const cacheRead = normalizeCostAmount(cost.cacheRead ?? cost.cache_read);
+  const cacheWrite = normalizeCostAmount(cost.cacheWrite ?? cost.cache_write);
+  if (input !== undefined) normalized.input = input;
+  if (output !== undefined) normalized.output = output;
+  if (cacheRead !== undefined) normalized.cacheRead = cacheRead;
+  if (cacheWrite !== undefined) normalized.cacheWrite = cacheWrite;
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
+
+/** Read one canonical field, accepting the snake_case cache spellings. */
+const readCostField = (
+  cost: ModelRouteCostInput | null | undefined,
+  field: keyof PluginModelRouteCost,
+): number | null | undefined => {
+  switch (field) {
+    case 'input':
+      return cost?.input;
+    case 'output':
+      return cost?.output;
+    case 'cacheRead':
+      return cost?.cacheRead ?? cost?.cache_read;
+    default:
+      return cost?.cacheWrite ?? cost?.cache_write;
+  }
+};
+
+/**
+ * Layer gateway-resolved pricing over preset-derived pricing field by field.
+ *
+ * The primary value wins whenever it is present; `0` is a present value, so a
+ * free gateway price overrides a non-zero preset fallback.
+ */
+export function mergeModelRouteCost(
+  primary?: ModelRouteCostInput | null,
+  fallback?: ModelRouteCostInput | null,
+): PluginModelRouteCost | null {
+  return normalizeModelRouteCost({
+    input: readCostField(primary, 'input') ?? readCostField(fallback, 'input'),
+    output: readCostField(primary, 'output') ?? readCostField(fallback, 'output'),
+    cacheRead: readCostField(primary, 'cacheRead') ?? readCostField(fallback, 'cacheRead'),
+    cacheWrite: readCostField(primary, 'cacheWrite') ?? readCostField(fallback, 'cacheWrite'),
+  });
+}
+
 /** Thinking levels the model router can advertise for a route. */
 export const MODEL_ROUTE_REASONING_EFFORTS = [
   'none',
@@ -504,6 +678,7 @@ export const DEFAULT_MODEL_ROUTE_CARD: PluginModelRouteCard = {
   temperature: true,
   inputModalities: ['text'],
   outputModalities: ['text'],
+  cost: null,
 };
 
 /** Keep only supported levels, de-duplicated and in canonical order. */
@@ -564,12 +739,17 @@ const uniqueNormalized = (values: readonly string[] | undefined): string[] => {
   return normalized;
 };
 
+/** Loose stored card shape; pricing may arrive with snake_case cache keys. */
+export interface ModelRouteCardInput extends Omit<Partial<PluginModelRouteCard>, 'cost'> {
+  cost?: ModelRouteCostInput | null;
+}
+
 /**
  * Fill in a stored card. Image input always implies vision; a stored vision
  * flag is otherwise preserved as-is so preset capability data round-trips.
  */
 export function normalizeModelRouteCard(
-  card?: Partial<PluginModelRouteCard> | null,
+  card?: ModelRouteCardInput | null,
 ): PluginModelRouteCard {
   const inputModalities = uniqueNormalized(card?.inputModalities);
   const outputModalities = uniqueNormalized(card?.outputModalities);
@@ -584,6 +764,7 @@ export function normalizeModelRouteCard(
     temperature: card?.temperature !== false,
     inputModalities: resolvedInputs,
     outputModalities: outputModalities.length > 0 ? outputModalities : ['text'],
+    cost: normalizeModelRouteCost(card?.cost),
   };
 }
 
@@ -687,6 +868,7 @@ export function presetModelToRouteFields(
       temperature: preset.temperature !== false,
       inputModalities,
       outputModalities,
+      cost: normalizeModelRouteCost(preset.cost),
     },
   };
 }

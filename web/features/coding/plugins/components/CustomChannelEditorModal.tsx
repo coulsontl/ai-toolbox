@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal, Select, Switch } from 'antd';
+import { Input, Modal, Select } from 'antd';
 import { Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -16,9 +16,10 @@ import {
   customChannelKeyStrategyLabel,
   normalizeCustomChannelModel,
   parseCustomChannelApiKeys,
+  type CustomChannelAutoSyncPatch,
 } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
-import ChannelModelsEditor from './ChannelModelsEditor';
+import CustomChannelModelsWorkspace from './CustomChannelModelsWorkspace';
 import styles from './CustomChannelModals.module.less';
 
 interface CustomChannelEditorModalProps {
@@ -43,15 +44,18 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
   const [baseUrl, setBaseUrl] = React.useState('');
   const [apiKey, setApiKey] = React.useState('');
   const [keyStrategy, setKeyStrategy] = React.useState<ChannelScheduleStrategy>('round_robin');
-  const [enabled, setEnabled] = React.useState(true);
   const [remark, setRemark] = React.useState('');
   const [models, setModels] = React.useState<CustomChannelModel[]>([]);
+  const [autoSyncModels, setAutoSyncModels] = React.useState(false);
+  const [autoSyncModelPattern, setAutoSyncModelPattern] = React.useState('');
+  const [fetchDrawerOpen, setFetchDrawerOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!open) {
       lastInitRef.current = null;
+      setFetchDrawerOpen(false);
       return;
     }
     const initKey = channel?.id ?? 'new-channel';
@@ -64,12 +68,23 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
     setBaseUrl(channel?.baseUrl ?? '');
     setApiKey((channel?.apiKeys ?? []).join('\n'));
     setKeyStrategy(channel?.keyStrategy ?? 'round_robin');
-    setEnabled(channel?.enabled ?? true);
     setRemark(channel?.remark ?? '');
     setModels(channel?.models ?? []);
+    setAutoSyncModels(channel?.autoSyncModels ?? false);
+    setAutoSyncModelPattern(channel?.autoSyncModelPattern ?? '');
+    setFetchDrawerOpen(false);
     setSaving(false);
     setFormError(null);
   }, [channel, open]);
+
+  const handleAutoSyncChange = (patch: CustomChannelAutoSyncPatch) => {
+    if (patch.autoSyncModels !== undefined) {
+      setAutoSyncModels(patch.autoSyncModels);
+    }
+    if (patch.autoSyncModelPattern !== undefined) {
+      setAutoSyncModelPattern(patch.autoSyncModelPattern);
+    }
+  };
 
   const protocolOptions = React.useMemo<Array<{
     value: CustomChannelProtocol;
@@ -136,10 +151,11 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           protocol,
           baseUrl: trimmedBaseUrl,
           models: cleanModels,
-          enabled,
           remark: remark.trim(),
           keyStrategy,
           apiKeys: parsedApiKeys,
+          autoSyncModels,
+          autoSyncModelPattern: autoSyncModelPattern.trim(),
         })
         : await createCustomChannel({
           name: trimmedName,
@@ -147,9 +163,11 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           baseUrl: trimmedBaseUrl,
           apiKey: parsedApiKeys.join('\n'),
           models: cleanModels,
-          enabled,
+          enabled: true,
           remark: remark.trim(),
           keyStrategy,
+          autoSyncModels,
+          autoSyncModelPattern: autoSyncModelPattern.trim(),
         });
       onSaved(saved);
     } catch (error) {
@@ -169,14 +187,42 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
       title={isEditing
         ? t('plugins.accounts.custom.editor.editTitle')
         : t('plugins.accounts.custom.editor.createTitle')}
-      width="min(1040px, 92vw)"
+      width={fetchDrawerOpen ? 'min(1160px, 94vw)' : 'min(780px, 92vw)'}
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
-      rootClassName={styles.modalRoot}
+      rootClassName={`${styles.modalRoot} ${styles.splitModalRoot}`}
     >
-      <div className={styles.content}>
-        <div className={styles.sectionCard}>
+      <div className={styles.splitContent}>
+        <CustomChannelModelsWorkspace
+          open={open}
+          drawerOpen={fetchDrawerOpen}
+          onDrawerOpenChange={setFetchDrawerOpen}
+          channelId={channel?.id}
+          protocol={protocol}
+          baseUrl={baseUrl}
+          apiKey={apiKey}
+          models={models}
+          onChange={setModels}
+          autoSyncModels={autoSyncModels}
+          autoSyncModelPattern={autoSyncModelPattern}
+          onAutoSyncChange={handleAutoSyncChange}
+          childrenAfter={(
+            <div className={styles.formFieldRow}>
+              <span className={styles.formLabel}>
+                {t('plugins.accounts.custom.editor.remark')}
+              </span>
+              <div className={styles.formControl}>
+                <Input
+                  value={remark}
+                  onChange={(event) => setRemark(event.target.value)}
+                  placeholder={t('plugins.accounts.custom.editor.remarkPlaceholder')}
+                  maxLength={200}
+                />
+              </div>
+            </div>
+          )}
+        >
           <div className={styles.presetSection}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.presetLabel')}
@@ -250,7 +296,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.apiKey')}
             </span>
-            <div className={styles.formControl}>
+            <div className={styles.formControlStack}>
               <Input.TextArea
                 className={styles.apiKeyTextarea}
                 autoSize={{ minRows: 2, maxRows: 5 }}
@@ -274,11 +320,11 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             </div>
           </div>
 
-          <div className={styles.formFieldRow}>
+          <div className={`${styles.formFieldRow} ${styles.apiKeyFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.keyStrategy')}
             </span>
-            <div className={styles.formControl}>
+            <div className={styles.formControlStack}>
               <Select<ChannelScheduleStrategy>
                 value={keyStrategy}
                 options={keyStrategyOptions}
@@ -290,49 +336,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
               </span>
             </div>
           </div>
-
-          <div className={styles.formFieldRow}>
-            <span className={styles.formLabel}>
-              {t('plugins.accounts.custom.editor.enabled')}
-            </span>
-            <div className={styles.formControl}>
-              <Switch
-                size="small"
-                checked={enabled}
-                aria-label={t('plugins.accounts.custom.editor.enabled')}
-                onChange={setEnabled}
-              />
-              <span className={styles.sectionHint}>
-                {t('plugins.accounts.custom.editor.enabledHint')}
-              </span>
-            </div>
-          </div>
-
-          <div className={styles.formFieldRow}>
-            <span className={styles.formLabel}>
-              {t('plugins.accounts.custom.editor.remark')}
-            </span>
-            <div className={styles.formControl}>
-              <Input
-                value={remark}
-                onChange={(event) => setRemark(event.target.value)}
-                placeholder={t('plugins.accounts.custom.editor.remarkPlaceholder')}
-                maxLength={200}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className={styles.sectionCard}>
-          <ChannelModelsEditor
-            channelId={channel?.id}
-            protocol={protocol}
-            baseUrl={baseUrl}
-            apiKey={apiKey}
-            models={models}
-            onChange={setModels}
-          />
-        </div>
+        </CustomChannelModelsWorkspace>
 
         {formError ? <div className={styles.formError}>{formError}</div> : null}
 

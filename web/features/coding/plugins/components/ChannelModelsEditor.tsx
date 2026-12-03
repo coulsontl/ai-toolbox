@@ -1,21 +1,23 @@
 import React from 'react';
-import { App, Checkbox, Input, Spin, Tooltip } from 'antd';
+import { App, Checkbox, Input, Tooltip } from 'antd';
 import {
   CheckCircle2,
   CircleAlert,
+  CircleHelp,
   CloudDownload,
   ListPlus,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
-  fetchCustomChannelModels,
+  syncCustomChannelModels,
   testCustomChannelModel,
-  type CustomChannelFetchedModel,
   type CustomChannelModel,
   type CustomChannelProtocol,
 } from '@/services';
@@ -26,13 +28,25 @@ import {
 } from '@/constants/presetModels';
 import {
   collectPresetModelsForProtocol,
+  customChannelModelAliasLabel,
+  filterCustomChannelModels,
   mergeCustomChannelModels,
+  normalizeCustomChannelModel,
   parseCustomChannelModelIds,
+  type CustomChannelAutoSyncPatch,
 } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import styles from './CustomChannelModals.module.less';
 
+/**
+ * `inline` embeds the model rows in the channel form: one flat row under the
+ * Key strategy field, with model IDs only. `detailed` is the standalone model
+ * manager: it also exposes the upstream alias editor and per-model test.
+ */
+type ChannelModelsEditorMode = 'inline' | 'detailed';
+
 interface ChannelModelsEditorProps {
+  mode?: ChannelModelsEditorMode;
   /** Existing channel id; lets fetch/test reuse the stored API key. */
   channelId?: string;
   protocol: CustomChannelProtocol;
@@ -41,6 +55,14 @@ interface ChannelModelsEditorProps {
   apiKey: string;
   models: CustomChannelModel[];
   onChange: (models: CustomChannelModel[]) => void;
+  /** Persisted auto-sync switch; the section hides without a change handler. */
+  autoSyncModels?: boolean;
+  autoSyncModelPattern?: string;
+  onAutoSyncChange?: (patch: CustomChannelAutoSyncPatch) => void;
+  /** Whether the right-hand fetched-model panel is currently expanded. */
+  fetchDrawerOpen: boolean;
+  /** Opens and fetches, or collapses when the panel is already open. */
+  onRequestFetch: () => void;
 }
 
 interface ModelTestState {
@@ -49,15 +71,24 @@ interface ModelTestState {
   error?: string;
 }
 
-type InlinePanel = 'fetch' | 'preset' | 'batch' | null;
+type InlinePanel = 'preset' | 'batch' | null;
+
+/** Compact capsule limit before the “more” toggle takes over. */
+const MODEL_CHIP_LIMIT = 8;
 
 const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
+  mode = 'inline',
   channelId,
   protocol,
   baseUrl,
   apiKey,
   models,
   onChange,
+  autoSyncModels,
+  autoSyncModelPattern,
+  onAutoSyncChange,
+  fetchDrawerOpen,
+  onRequestFetch,
 }) => {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
@@ -74,13 +105,8 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
   const [batchText, setBatchText] = React.useState('');
   const [modelSearch, setModelSearch] = React.useState('');
   const [manualError, setManualError] = React.useState<string | null>(null);
-
-  const [fetching, setFetching] = React.useState(false);
-  const [fetchError, setFetchError] = React.useState<string | null>(null);
-  const [fetchedModels, setFetchedModels] = React.useState<CustomChannelFetchedModel[]>([]);
-  const [fetchSelection, setFetchSelection] = React.useState<Set<string>>(() => new Set());
-  const [fetchSearch, setFetchSearch] = React.useState('');
-  const [fetchOnlyMissing, setFetchOnlyMissing] = React.useState(true);
+  const [showAllChips, setShowAllChips] = React.useState(false);
+  const [syncing, setSyncing] = React.useState(false);
 
   const [presetSearch, setPresetSearch] = React.useState('');
   const [presetSelection, setPresetSelection] = React.useState<Set<string>>(() => new Set());
@@ -108,29 +134,10 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
 
   const canUseUpstream = Boolean(baseUrl.trim()) && Boolean(channelId || apiKey.trim());
 
-  const filteredAddedModels = React.useMemo(() => {
-    const needle = modelSearch.trim().toLowerCase();
-    if (!needle) {
-      return models;
-    }
-    return models.filter((model) =>
-      `${model.id} ${model.name} ${model.apiId}`.toLowerCase().includes(needle));
-  }, [modelSearch, models]);
-
-  const filteredFetchedModels = React.useMemo(() => {
-    const needle = fetchSearch.trim().toLowerCase();
-    return fetchedModels.filter((model) => {
-      if (fetchOnlyMissing && existingIds.has(model.id)) {
-        return false;
-      }
-      if (!needle) {
-        return true;
-      }
-      return `${model.id} ${model.name ?? ''} ${model.ownedBy ?? ''}`
-        .toLowerCase()
-        .includes(needle);
-    });
-  }, [existingIds, fetchOnlyMissing, fetchSearch, fetchedModels]);
+  const filteredAddedModels = React.useMemo(
+    () => filterCustomChannelModels(models, modelSearch),
+    [modelSearch, models],
+  );
 
   const filteredPresets = React.useMemo(() => {
     const needle = presetSearch.trim().toLowerCase();
@@ -178,29 +185,10 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
     message.success(t('plugins.accounts.custom.modelsEditor.batchAdded', { count: addedCount }));
   };
 
-  const handleAddFetched = () => {
-    const additions = fetchedModels
-      .filter((model) => fetchSelection.has(model.id))
-      .map((model) => ({
-        id: model.id,
-        name: model.name?.trim() || model.id,
-        apiId: model.id,
-      }));
-    if (additions.length === 0) {
-      return;
-    }
-    applyModels(mergeCustomChannelModels(models, additions));
-    setFetchSelection(new Set());
-    setOpenPanel(null);
-    message.success(t('plugins.accounts.custom.modelsEditor.fetchAdded', {
-      count: additions.length,
-    }));
-  };
-
   const handleAddPresets = () => {
     const additions = presetModels
       .filter((preset) => presetSelection.has(preset.id))
-      .map((preset) => ({
+      .map((preset) => normalizeCustomChannelModel({
         id: preset.id,
         name: preset.name?.trim() || preset.id,
         apiId: preset.id,
@@ -216,20 +204,33 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
     }));
   };
 
-  const handleFetch = async () => {
-    setFetching(true);
-    setFetchError(null);
+  const handleSyncNow = async () => {
+    if (!canUseUpstream || syncing) {
+      return;
+    }
+    setSyncing(true);
     try {
-      const response = await fetchCustomChannelModels(credentials);
-      setFetchedModels(response.models);
-      setFetchSelection(new Set());
-      if (response.models.length === 0) {
-        message.info(t('plugins.accounts.custom.modelsEditor.fetchEmpty'));
-      }
+      const result = await syncCustomChannelModels({
+        id: channelId,
+        protocol,
+        baseUrl: baseUrl.trim() || undefined,
+        apiKey: apiKey.trim() || undefined,
+        pattern: autoSyncModelPattern?.trim() ?? '',
+        existingModels: models,
+        persist: false,
+      });
+      applyModels(result.models);
+      message.success(t('plugins.accounts.custom.modelsEditor.syncSuccess', {
+        fetched: result.fetchedCount,
+        matched: result.matchedCount,
+        added: result.addedCount,
+      }));
     } catch (error) {
-      setFetchError(formatPluginError(error));
+      message.error(t('plugins.accounts.custom.modelsEditor.syncFailed', {
+        error: formatPluginError(error),
+      }));
     } finally {
-      setFetching(false);
+      setSyncing(false);
     }
   };
 
@@ -292,18 +293,6 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
     )));
   };
 
-  const toggleFetchSelection = (modelId: string, checked: boolean) => {
-    setFetchSelection((current) => {
-      const next = new Set(current);
-      if (checked) {
-        next.add(modelId);
-      } else {
-        next.delete(modelId);
-      }
-      return next;
-    });
-  };
-
   const togglePresetSelection = (modelId: string, checked: boolean) => {
     setPresetSelection((current) => {
       const next = new Set(current);
@@ -311,28 +300,6 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
         next.add(modelId);
       } else {
         next.delete(modelId);
-      }
-      return next;
-    });
-  };
-
-  const selectableFetchedIds = filteredFetchedModels
-    .filter((model) => !existingIds.has(model.id))
-    .map((model) => model.id);
-  const allFetchedSelected = selectableFetchedIds.length > 0
-    && selectableFetchedIds.every((id) => fetchSelection.has(id));
-  const someFetchedSelected = selectableFetchedIds.some((id) => fetchSelection.has(id))
-    && !allFetchedSelected;
-
-  const toggleAllFetched = (checked: boolean) => {
-    setFetchSelection((current) => {
-      const next = new Set(current);
-      for (const id of selectableFetchedIds) {
-        if (checked) {
-          next.add(id);
-        } else {
-          next.delete(id);
-        }
       }
       return next;
     });
@@ -361,6 +328,490 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
   };
 
   const batchParsedCount = parseCustomChannelModelIds(batchText).length;
+  const visibleChipModels = showAllChips ? models : models.slice(0, MODEL_CHIP_LIMIT);
+  const hiddenChipCount = Math.max(0, models.length - MODEL_CHIP_LIMIT);
+
+  const renderModelDetailRow = (model: CustomChannelModel) => {
+    const testState = testStates[model.id];
+    return (
+      <div key={model.id} className={styles.addedModelRow}>
+        <span className={styles.addedModelIdentity}>
+          <code className={styles.addedModelId}>{model.id}</code>
+          {model.name && model.name !== model.id ? (
+            <span className={styles.addedModelName}>{model.name}</span>
+          ) : null}
+        </span>
+        <label className={styles.apiIdField}>
+          <Input
+            size="small"
+            value={model.apiId}
+            placeholder={t('plugins.accounts.custom.modelsEditor.manualApiId')}
+            aria-label={t('plugins.accounts.custom.modelsEditor.manualApiId')}
+            onChange={(event) => updateApiId(model.id, event.target.value)}
+          />
+        </label>
+        <span className={styles.modelTestSlot}>
+          {testState?.status === 'testing' ? (
+            <span className={styles.testPending}>{t('common.loading')}</span>
+          ) : testState?.status === 'success' ? (
+            <span className={styles.testSuccess}>
+              <CheckCircle2 size={12} aria-hidden="true" />
+              {typeof testState.latencyMs === 'number'
+                ? t('plugins.accounts.custom.modelsEditor.testOkMs', {
+                  ms: testState.latencyMs,
+                })
+                : t('plugins.accounts.custom.modelsEditor.testOk')}
+            </span>
+          ) : testState?.status === 'error' ? (
+            <Tooltip title={testState.error}>
+              <span className={styles.testError}>
+                <CircleAlert size={12} aria-hidden="true" />
+                {t('plugins.accounts.custom.modelsEditor.testFailed')}
+              </span>
+            </Tooltip>
+          ) : null}
+        </span>
+        <span className={styles.addedModelActions}>
+          <Tooltip title={t('plugins.accounts.custom.modelsEditor.testModel')}>
+            <button
+              type="button"
+              className={styles.rowIconButton}
+              aria-label={t('plugins.accounts.custom.modelsEditor.testModel')}
+              disabled={
+                testState?.status === 'testing' || !canUseUpstream
+              }
+              onClick={() => void handleTestModel(model)}
+            >
+              <Wand2 size={14} aria-hidden="true" />
+            </button>
+          </Tooltip>
+          <Tooltip title={t('plugins.accounts.custom.modelsEditor.removeModel')}>
+            <button
+              type="button"
+              className={`${styles.rowIconButton} ${styles.rowIconButtonDanger}`}
+              aria-label={t('plugins.accounts.custom.modelsEditor.removeModel')}
+              onClick={() => handleRemoveModel(model.id)}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+            </button>
+          </Tooltip>
+        </span>
+      </div>
+    );
+  };
+
+  const renderManualAddRow = () => (
+    <div className={styles.manualAddRow}>
+      <Input
+        value={manualModelId}
+        onChange={(event) => {
+          setManualModelId(event.target.value);
+          setManualError(null);
+        }}
+        onPressEnter={handleAddManual}
+        placeholder={t('plugins.accounts.custom.modelsEditor.manualId')}
+        aria-label={t('plugins.accounts.custom.modelsEditor.manualId')}
+      />
+      {mode === 'detailed' ? (
+        <Input
+          value={manualApiId}
+          onChange={(event) => setManualApiId(event.target.value)}
+          onPressEnter={handleAddManual}
+          placeholder={t('plugins.accounts.custom.modelsEditor.manualApiId')}
+          aria-label={t('plugins.accounts.custom.modelsEditor.manualApiId')}
+        />
+      ) : null}
+      <button
+        type="button"
+        className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
+        disabled={!manualModelId.trim()}
+        onClick={handleAddManual}
+      >
+        <Plus size={13} aria-hidden="true" />
+        <span>{t('common.add')}</span>
+      </button>
+      <button
+        type="button"
+        className={`${styles.smallButton} ${
+          openPanel === 'batch' ? styles.smallButtonActive : ''
+        }`}
+        aria-pressed={openPanel === 'batch'}
+        onClick={() => setOpenPanel(openPanel === 'batch' ? null : 'batch')}
+      >
+        <ListPlus size={13} aria-hidden="true" />
+        <span>{t('plugins.accounts.custom.modelsEditor.batchAction')}</span>
+      </button>
+      {mode === 'detailed' ? (
+        <button
+          type="button"
+          className={`${styles.smallButton} ${
+            openPanel === 'preset' ? styles.smallButtonActive : ''
+          }`}
+          aria-pressed={openPanel === 'preset'}
+          onClick={() => setOpenPanel(openPanel === 'preset' ? null : 'preset')}
+        >
+          <Sparkles size={13} aria-hidden="true" />
+          <span>{t('plugins.accounts.custom.modelsEditor.presetAction')}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+
+  const renderPresetPanel = () => (openPanel === 'preset' ? (
+    <div className={styles.inlinePanel}>
+      <div className={styles.inlinePanelHeader}>
+        <span className={styles.inlinePanelTitle}>
+          {t('plugins.accounts.custom.modelsEditor.presetTitle')}
+        </span>
+        <Input
+          allowClear
+          size="small"
+          value={presetSearch}
+          onChange={(event) => setPresetSearch(event.target.value)}
+          prefix={<Search size={13} aria-hidden="true" />}
+          placeholder={t('plugins.accounts.custom.modelsEditor.presetSearch')}
+          className={styles.fetchSearch}
+        />
+      </div>
+      <p className={styles.inlineHint}>
+        {t('plugins.accounts.custom.modelsEditor.presetHint')}
+      </p>
+
+      {presetModels.length === 0 ? (
+        <div className={styles.inlineEmpty}>
+          {t('plugins.accounts.custom.modelsEditor.presetEmpty')}
+        </div>
+      ) : (
+        <>
+          <div className={styles.fetchList}>
+            <div className={styles.fetchListHeader}>
+              <Checkbox
+                checked={allPresetsSelected}
+                indeterminate={somePresetsSelected}
+                onChange={(event) => toggleAllPresets(event.target.checked)}
+              >
+                {t('plugins.accounts.custom.modelsEditor.selectAll')}
+              </Checkbox>
+              <span className={styles.modelsHint}>
+                {t('plugins.accounts.custom.modelsEditor.selectedCount', {
+                  count: presetSelection.size,
+                })}
+              </span>
+            </div>
+            {filteredPresets.length === 0 ? (
+              <div className={styles.inlineEmpty}>
+                {t('plugins.accounts.custom.modelsEditor.fetchEmptyFiltered')}
+              </div>
+            ) : filteredPresets.map((preset) => {
+              const alreadyAdded = existingIds.has(preset.id);
+              return (
+                <label
+                  key={preset.id}
+                  className={`${styles.fetchRow} ${
+                    alreadyAdded ? styles.fetchRowDisabled : ''
+                  }`}
+                >
+                  <Checkbox
+                    checked={alreadyAdded || presetSelection.has(preset.id)}
+                    disabled={alreadyAdded}
+                    onChange={(event) =>
+                      togglePresetSelection(preset.id, event.target.checked)}
+                  />
+                  <span className={styles.fetchRowBody}>
+                    <code className={styles.fetchRowId}>{preset.id}</code>
+                    {preset.name && preset.name !== preset.id ? (
+                      <span className={styles.fetchRowName}>{preset.name}</span>
+                    ) : null}
+                  </span>
+                  {alreadyAdded ? (
+                    <span className={styles.addedBadge}>
+                      {t('plugins.accounts.custom.modelsEditor.alreadyAdded')}
+                    </span>
+                  ) : null}
+                </label>
+              );
+            })}
+          </div>
+          <div className={styles.inlinePanelFooter}>
+            <button
+              type="button"
+              className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
+              disabled={presetSelection.size === 0}
+              onClick={handleAddPresets}
+            >
+              <Plus size={13} aria-hidden="true" />
+              <span>
+                {t('plugins.accounts.custom.modelsEditor.addSelected', {
+                  count: presetSelection.size,
+                })}
+              </span>
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  ) : null);
+
+  const renderBatchPanel = () => (openPanel === 'batch' ? (
+    <div className={styles.inlinePanel}>
+      <div className={styles.inlinePanelHeader}>
+        <span className={styles.inlinePanelTitle}>
+          {t('plugins.accounts.custom.modelsEditor.batchTitle')}
+        </span>
+      </div>
+      <p className={styles.inlineHint}>
+        {t('plugins.accounts.custom.modelsEditor.batchHint')}
+      </p>
+      <TextArea
+        rows={3}
+        value={batchText}
+        onChange={(event) => setBatchText(event.target.value)}
+        placeholder={t('plugins.accounts.custom.modelsEditor.batchPlaceholder')}
+        className={styles.batchTextarea}
+      />
+      <div className={styles.inlinePanelFooter}>
+        <button
+          type="button"
+          className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
+          disabled={batchParsedCount === 0}
+          onClick={handleAddBatch}
+        >
+          <Plus size={13} aria-hidden="true" />
+          <span>
+            {t('plugins.accounts.custom.modelsEditor.batchSubmit', {
+              count: batchParsedCount,
+            })}
+          </span>
+        </button>
+      </div>
+    </div>
+  ) : null);
+
+  const renderInlineModels = () => (
+    <div className={styles.modelChips}>
+      {visibleChipModels.map((model) => {
+        const aliasLabel = customChannelModelAliasLabel(model);
+        const hasAlias = aliasLabel !== model.id;
+        return (
+          <span key={model.id} className={styles.modelChip}>
+            <Tooltip
+              title={hasAlias
+                ? t('plugins.accounts.custom.modelsEditor.aliasTooltip', {
+                  alias: model.apiId,
+                })
+                : undefined}
+            >
+              <span className={styles.modelChipBody}>
+                <code className={styles.modelChipId}>{model.id}</code>
+                {hasAlias ? (
+                  <>
+                    <span className={styles.modelChipArrow} aria-hidden="true">→</span>
+                    <code className={styles.modelChipAlias}>{model.apiId}</code>
+                  </>
+                ) : null}
+              </span>
+            </Tooltip>
+            <button
+              type="button"
+              className={styles.modelChipRemove}
+              aria-label={t('plugins.accounts.custom.modelsEditor.removeModel')}
+              onClick={() => handleRemoveModel(model.id)}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </span>
+        );
+      })}
+      {hiddenChipCount > 0 ? (
+        <button
+          type="button"
+          className={styles.moreChipButton}
+          onClick={() => setShowAllChips((current) => !current)}
+        >
+          {showAllChips
+            ? t('plugins.accounts.custom.modelsEditor.showLess')
+            : t('plugins.accounts.custom.modelsEditor.showMore', {
+              count: hiddenChipCount,
+            })}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className={styles.smallButton}
+        onClick={handleClearModels}
+      >
+        <Trash2 size={12} aria-hidden="true" />
+        <span>{t('plugins.accounts.custom.modelsEditor.clearAll')}</span>
+      </button>
+    </div>
+  );
+
+  const renderDetailedModels = () => (
+    <>
+      <div className={styles.supportedHeader}>
+        <span className={styles.supportedTitle}>
+          {t('plugins.accounts.custom.modelsEditor.supportedTitle')}
+        </span>
+        <div className={styles.supportedActions}>
+          <button
+            type="button"
+            className={styles.smallButton}
+            disabled={models.length === 0}
+            onClick={handleClearModels}
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>{t('plugins.accounts.custom.modelsEditor.clearAll')}</span>
+          </button>
+        </div>
+      </div>
+
+      {models.length === 0 ? (
+        <div className={styles.inlineEmpty}>
+          {t('plugins.accounts.custom.modelsEditor.empty')}
+        </div>
+      ) : (
+        <>
+          <Input
+            allowClear
+            size="small"
+            value={modelSearch}
+            onChange={(event) => setModelSearch(event.target.value)}
+            prefix={<Search size={13} aria-hidden="true" />}
+            placeholder={t('plugins.accounts.custom.modelsEditor.searchSupported')}
+            className={styles.addedSearch}
+          />
+          {filteredAddedModels.length === 0 ? (
+            <div className={styles.inlineEmpty}>
+              {t('plugins.accounts.custom.modelsEditor.filteredEmpty')}
+            </div>
+          ) : (
+            <div className={styles.addedModelsList}>
+              {filteredAddedModels.map(renderModelDetailRow)}
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+
+  const renderAutoSync = () => (onAutoSyncChange ? (
+    <div className={styles.autoSyncSection}>
+      <div className={styles.autoSyncTopRow}>
+        <Checkbox
+          checked={Boolean(autoSyncModels)}
+          onChange={(event) => onAutoSyncChange({
+            autoSyncModels: event.target.checked,
+          })}
+        >
+          {t('plugins.accounts.custom.modelsEditor.autoSyncLabel')}
+        </Checkbox>
+        <Tooltip title={t('plugins.accounts.custom.modelsEditor.autoSyncHelp')}>
+          <CircleHelp
+            size={13}
+            className={styles.helpIcon}
+            aria-label={t('plugins.accounts.custom.modelsEditor.autoSyncHelp')}
+          />
+        </Tooltip>
+        <button
+          type="button"
+          className={`${styles.smallButton} ${styles.autoSyncButton}`}
+          disabled={!canUseUpstream || syncing}
+          onClick={() => void handleSyncNow()}
+        >
+          <RefreshCw
+            size={13}
+            aria-hidden="true"
+            className={syncing ? styles.spinningIcon : undefined}
+          />
+          <span>
+            {syncing
+              ? t('plugins.accounts.custom.modelsEditor.syncing')
+              : t('plugins.accounts.custom.modelsEditor.syncNow')}
+          </span>
+        </button>
+      </div>
+      <div className={styles.autoSyncPatternRow}>
+        <span className={styles.fieldLabel}>
+          {t('plugins.accounts.custom.modelsEditor.autoSyncPatternLabel')}
+        </span>
+        <Input
+          size="small"
+          value={autoSyncModelPattern ?? ''}
+          onChange={(event) => onAutoSyncChange({
+            autoSyncModelPattern: event.target.value,
+          })}
+          placeholder={t('plugins.accounts.custom.modelsEditor.autoSyncPatternPlaceholder')}
+        />
+      </div>
+      <span className={styles.sectionHint}>
+        {t('plugins.accounts.custom.modelsEditor.autoSyncPatternHint')}
+      </span>
+    </div>
+  ) : null);
+
+  const renderQuickFetch = () => (
+    <div className={styles.quickFetchRow}>
+      <span className={styles.quickFetchLabel}>
+        {t('plugins.accounts.custom.modelsEditor.quickAddTitle')}
+      </span>
+      <Tooltip
+        title={!canUseUpstream
+          ? t('plugins.accounts.custom.modelsEditor.credentialHint')
+          : undefined}
+      >
+        <span className={styles.quickFetchHost}>
+          <button
+            type="button"
+            className={`${styles.toolButton} ${
+              fetchDrawerOpen ? styles.toolButtonActive : ''
+            }`}
+            aria-pressed={fetchDrawerOpen}
+            disabled={!canUseUpstream}
+            onClick={onRequestFetch}
+          >
+            <CloudDownload size={14} aria-hidden="true" />
+            <span>{t('plugins.accounts.custom.modelsEditor.fetchShort')}</span>
+          </button>
+        </span>
+      </Tooltip>
+      {mode === 'inline' ? (
+        <button
+          type="button"
+          className={`${styles.smallButton} ${
+            openPanel === 'preset' ? styles.smallButtonActive : ''
+          }`}
+          aria-pressed={openPanel === 'preset'}
+          onClick={() => setOpenPanel(openPanel === 'preset' ? null : 'preset')}
+        >
+          <Sparkles size={13} aria-hidden="true" />
+          <span>{t('plugins.accounts.custom.modelsEditor.presetAction')}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+
+  if (mode === 'inline') {
+    return (
+      <div className={`${styles.formFieldRow} ${styles.modelsFieldRow}`}>
+        <span className={styles.formLabel}>
+          {t('plugins.accounts.custom.modelsEditor.supportedTitle')}
+        </span>
+        <div className={styles.modelsControlStack}>
+          {renderManualAddRow()}
+          {manualError ? <div className={styles.formError}>{manualError}</div> : null}
+          {renderBatchPanel()}
+          {models.length === 0 ? (
+            <div className={styles.inlineEmpty}>
+              {t('plugins.accounts.custom.modelsEditor.empty')}
+            </div>
+          ) : renderInlineModels()}
+          {renderAutoSync()}
+          {renderQuickFetch()}
+          {renderPresetPanel()}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={styles.modelsEditor}>
@@ -378,454 +829,13 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
         </span>
       </div>
 
-      <div className={styles.modelsToolbar}>
-        <button
-          type="button"
-          className={`${styles.toolButton} ${
-            openPanel === 'fetch' ? styles.toolButtonActive : ''
-          }`}
-          aria-pressed={openPanel === 'fetch'}
-          disabled={!canUseUpstream}
-          title={!canUseUpstream
-            ? t('plugins.accounts.custom.modelsEditor.credentialHint')
-            : undefined}
-          onClick={() => setOpenPanel(openPanel === 'fetch' ? null : 'fetch')}
-        >
-          <CloudDownload size={14} aria-hidden="true" />
-          <span>{t('plugins.accounts.custom.modelsEditor.fetchAction')}</span>
-        </button>
-        <button
-          type="button"
-          className={`${styles.toolButton} ${
-            openPanel === 'preset' ? styles.toolButtonActive : ''
-          }`}
-          aria-pressed={openPanel === 'preset'}
-          onClick={() => setOpenPanel(openPanel === 'preset' ? null : 'preset')}
-        >
-          <Sparkles size={14} aria-hidden="true" />
-          <span>{t('plugins.accounts.custom.modelsEditor.presetAction')}</span>
-        </button>
-        <button
-          type="button"
-          className={`${styles.toolButton} ${
-            openPanel === 'batch' ? styles.toolButtonActive : ''
-          }`}
-          aria-pressed={openPanel === 'batch'}
-          onClick={() => setOpenPanel(openPanel === 'batch' ? null : 'batch')}
-        >
-          <ListPlus size={14} aria-hidden="true" />
-          <span>{t('plugins.accounts.custom.modelsEditor.batchAction')}</span>
-        </button>
-      </div>
-
-      {openPanel === 'fetch' ? (
-        <div className={styles.inlinePanel}>
-          <div className={styles.inlinePanelHeader}>
-            <span className={styles.inlinePanelTitle}>
-              {t('plugins.accounts.custom.modelsEditor.fetchTitle')}
-            </span>
-            <button
-              type="button"
-              className={styles.smallButton}
-              disabled={fetching}
-              onClick={() => void handleFetch()}
-            >
-              <CloudDownload size={13} aria-hidden="true" />
-              <span>
-                {fetching
-                  ? t('plugins.accounts.custom.modelsEditor.fetching')
-                  : fetchedModels.length > 0
-                    ? t('plugins.accounts.custom.modelsEditor.refetch')
-                    : t('plugins.accounts.custom.modelsEditor.fetch')}
-              </span>
-            </button>
-          </div>
-          <p className={styles.inlineHint}>
-            {t('plugins.accounts.custom.modelsEditor.fetchHint')}
-          </p>
-
-          {fetchError ? (
-            <div className={styles.inlineError}>
-              <CircleAlert size={13} aria-hidden="true" />
-              <span>{t('plugins.accounts.custom.modelsEditor.fetchFailed', { error: fetchError })}</span>
-            </div>
-          ) : null}
-
-          {fetchedModels.length > 0 ? (
-            <>
-              <div className={styles.fetchToolbar}>
-                <Input
-                  allowClear
-                  size="small"
-                  value={fetchSearch}
-                  onChange={(event) => setFetchSearch(event.target.value)}
-                  prefix={<Search size={13} aria-hidden="true" />}
-                  placeholder={t('plugins.accounts.custom.modelsEditor.fetchSearch')}
-                  className={styles.fetchSearch}
-                />
-                <Checkbox
-                  checked={fetchOnlyMissing}
-                  onChange={(event) => setFetchOnlyMissing(event.target.checked)}
-                >
-                  {t('plugins.accounts.custom.modelsEditor.onlyMissing')}
-                </Checkbox>
-                <span className={styles.fetchCount}>
-                  {t('plugins.accounts.custom.modelsEditor.selectedCount', {
-                    count: fetchSelection.size,
-                  })}
-                </span>
-                <button
-                  type="button"
-                  className={styles.smallButton}
-                  onClick={() => setFetchSelection(new Set())}
-                >
-                  {t('plugins.accounts.custom.modelsEditor.clearSelection')}
-                </button>
-              </div>
-              <div className={styles.fetchList}>
-                <div className={styles.fetchListHeader}>
-                  <Checkbox
-                    checked={allFetchedSelected}
-                    indeterminate={someFetchedSelected}
-                    onChange={(event) => toggleAllFetched(event.target.checked)}
-                  >
-                    {t('plugins.accounts.custom.modelsEditor.selectAll')}
-                  </Checkbox>
-                  <span className={styles.modelsHint}>
-                    {t('plugins.accounts.custom.modelsEditor.fetchTotal', {
-                      total: fetchedModels.length,
-                    })}
-                  </span>
-                </div>
-                {filteredFetchedModels.length === 0 ? (
-                  <div className={styles.inlineEmpty}>
-                    {t('plugins.accounts.custom.modelsEditor.fetchEmptyFiltered')}
-                  </div>
-                ) : filteredFetchedModels.map((model) => {
-                  const alreadyAdded = existingIds.has(model.id);
-                  return (
-                    <label
-                      key={model.id}
-                      className={`${styles.fetchRow} ${
-                        alreadyAdded ? styles.fetchRowDisabled : ''
-                      }`}
-                    >
-                      <Checkbox
-                        checked={alreadyAdded || fetchSelection.has(model.id)}
-                        disabled={alreadyAdded}
-                        onChange={(event) =>
-                          toggleFetchSelection(model.id, event.target.checked)}
-                      />
-                      <span className={styles.fetchRowBody}>
-                        <code className={styles.fetchRowId}>{model.id}</code>
-                        {model.name && model.name !== model.id ? (
-                          <span className={styles.fetchRowName}>{model.name}</span>
-                        ) : null}
-                      </span>
-                      {model.ownedBy ? (
-                        <span className={styles.fetchRowOwner}>{model.ownedBy}</span>
-                      ) : null}
-                      {alreadyAdded ? (
-                        <span className={styles.addedBadge}>
-                          {t('plugins.accounts.custom.modelsEditor.alreadyAdded')}
-                        </span>
-                      ) : null}
-                    </label>
-                  );
-                })}
-              </div>
-              <div className={styles.inlinePanelFooter}>
-                <button
-                  type="button"
-                  className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
-                  disabled={fetchSelection.size === 0}
-                  onClick={handleAddFetched}
-                >
-                  <Plus size={13} aria-hidden="true" />
-                  <span>
-                    {t('plugins.accounts.custom.modelsEditor.addSelected', {
-                      count: fetchSelection.size,
-                    })}
-                  </span>
-                </button>
-              </div>
-            </>
-          ) : fetching ? (
-            <div className={styles.inlineLoading}>
-              <Spin size="small" />
-              <span>{t('common.loading')}</span>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {openPanel === 'preset' ? (
-        <div className={styles.inlinePanel}>
-          <div className={styles.inlinePanelHeader}>
-            <span className={styles.inlinePanelTitle}>
-              {t('plugins.accounts.custom.modelsEditor.presetTitle')}
-            </span>
-            <Input
-              allowClear
-              size="small"
-              value={presetSearch}
-              onChange={(event) => setPresetSearch(event.target.value)}
-              prefix={<Search size={13} aria-hidden="true" />}
-              placeholder={t('plugins.accounts.custom.modelsEditor.presetSearch')}
-              className={styles.fetchSearch}
-            />
-          </div>
-          <p className={styles.inlineHint}>
-            {t('plugins.accounts.custom.modelsEditor.presetHint')}
-          </p>
-
-          {presetModels.length === 0 ? (
-            <div className={styles.inlineEmpty}>
-              {t('plugins.accounts.custom.modelsEditor.presetEmpty')}
-            </div>
-          ) : (
-            <>
-              <div className={styles.fetchList}>
-                <div className={styles.fetchListHeader}>
-                  <Checkbox
-                    checked={allPresetsSelected}
-                    indeterminate={somePresetsSelected}
-                    onChange={(event) => toggleAllPresets(event.target.checked)}
-                  >
-                    {t('plugins.accounts.custom.modelsEditor.selectAll')}
-                  </Checkbox>
-                  <span className={styles.modelsHint}>
-                    {t('plugins.accounts.custom.modelsEditor.selectedCount', {
-                      count: presetSelection.size,
-                    })}
-                  </span>
-                </div>
-                {filteredPresets.length === 0 ? (
-                  <div className={styles.inlineEmpty}>
-                    {t('plugins.accounts.custom.modelsEditor.fetchEmptyFiltered')}
-                  </div>
-                ) : filteredPresets.map((preset) => {
-                  const alreadyAdded = existingIds.has(preset.id);
-                  return (
-                    <label
-                      key={preset.id}
-                      className={`${styles.fetchRow} ${
-                        alreadyAdded ? styles.fetchRowDisabled : ''
-                      }`}
-                    >
-                      <Checkbox
-                        checked={alreadyAdded || presetSelection.has(preset.id)}
-                        disabled={alreadyAdded}
-                        onChange={(event) =>
-                          togglePresetSelection(preset.id, event.target.checked)}
-                      />
-                      <span className={styles.fetchRowBody}>
-                        <code className={styles.fetchRowId}>{preset.id}</code>
-                        {preset.name && preset.name !== preset.id ? (
-                          <span className={styles.fetchRowName}>{preset.name}</span>
-                        ) : null}
-                      </span>
-                      {alreadyAdded ? (
-                        <span className={styles.addedBadge}>
-                          {t('plugins.accounts.custom.modelsEditor.alreadyAdded')}
-                        </span>
-                      ) : null}
-                    </label>
-                  );
-                })}
-              </div>
-              <div className={styles.inlinePanelFooter}>
-                <button
-                  type="button"
-                  className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
-                  disabled={presetSelection.size === 0}
-                  onClick={handleAddPresets}
-                >
-                  <Plus size={13} aria-hidden="true" />
-                  <span>
-                    {t('plugins.accounts.custom.modelsEditor.addSelected', {
-                      count: presetSelection.size,
-                    })}
-                  </span>
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      ) : null}
-
-      {openPanel === 'batch' ? (
-        <div className={styles.inlinePanel}>
-          <div className={styles.inlinePanelHeader}>
-            <span className={styles.inlinePanelTitle}>
-              {t('plugins.accounts.custom.modelsEditor.batchTitle')}
-            </span>
-          </div>
-          <p className={styles.inlineHint}>
-            {t('plugins.accounts.custom.modelsEditor.batchHint')}
-          </p>
-          <TextArea
-            rows={3}
-            value={batchText}
-            onChange={(event) => setBatchText(event.target.value)}
-            placeholder={t('plugins.accounts.custom.modelsEditor.batchPlaceholder')}
-            className={styles.batchTextarea}
-          />
-          <div className={styles.inlinePanelFooter}>
-            <button
-              type="button"
-              className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
-              disabled={batchParsedCount === 0}
-              onClick={handleAddBatch}
-            >
-              <Plus size={13} aria-hidden="true" />
-              <span>
-                {t('plugins.accounts.custom.modelsEditor.batchSubmit', {
-                  count: batchParsedCount,
-                })}
-              </span>
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      <div className={styles.manualAddRow}>
-        <Input
-          value={manualModelId}
-          onChange={(event) => {
-            setManualModelId(event.target.value);
-            setManualError(null);
-          }}
-          onPressEnter={handleAddManual}
-          placeholder={t('plugins.accounts.custom.modelsEditor.manualId')}
-          aria-label={t('plugins.accounts.custom.modelsEditor.manualId')}
-        />
-        <Input
-          value={manualApiId}
-          onChange={(event) => setManualApiId(event.target.value)}
-          onPressEnter={handleAddManual}
-          placeholder={t('plugins.accounts.custom.modelsEditor.manualApiId')}
-          aria-label={t('plugins.accounts.custom.modelsEditor.manualApiId')}
-        />
-        <button
-          type="button"
-          className={`${styles.smallButton} ${styles.smallButtonPrimary}`}
-          disabled={!manualModelId.trim()}
-          onClick={handleAddManual}
-        >
-          <Plus size={13} aria-hidden="true" />
-          <span>{t('common.add')}</span>
-        </button>
-      </div>
+      {renderManualAddRow()}
       {manualError ? <div className={styles.formError}>{manualError}</div> : null}
-
-      <div className={styles.addedModelsHeader}>
-        <span className={styles.modelsHint}>
-          {t('plugins.accounts.custom.modelsEditor.addedHint')}
-        </span>
-        <Input
-          allowClear
-          size="small"
-          value={modelSearch}
-          onChange={(event) => setModelSearch(event.target.value)}
-          prefix={<Search size={13} aria-hidden="true" />}
-          placeholder={t('plugins.accounts.custom.modelsEditor.searchAdded')}
-          className={styles.addedSearch}
-        />
-        <button
-          type="button"
-          className={styles.smallButton}
-          disabled={models.length === 0}
-          onClick={handleClearModels}
-        >
-          <Trash2 size={13} aria-hidden="true" />
-          <span>{t('plugins.accounts.custom.modelsEditor.clearAll')}</span>
-        </button>
-      </div>
-
-      {models.length === 0 ? (
-        <div className={styles.inlineEmpty}>
-          {t('plugins.accounts.custom.modelsEditor.empty')}
-        </div>
-      ) : filteredAddedModels.length === 0 ? (
-        <div className={styles.inlineEmpty}>
-          {t('plugins.accounts.custom.modelsEditor.filteredEmpty')}
-        </div>
-      ) : (
-        <div className={styles.addedModelsList}>
-          {filteredAddedModels.map((model) => {
-            const testState = testStates[model.id];
-            return (
-              <div key={model.id} className={styles.addedModelRow}>
-                <span className={styles.addedModelIdentity}>
-                  <code className={styles.addedModelId}>{model.id}</code>
-                  {model.name && model.name !== model.id ? (
-                    <span className={styles.addedModelName}>{model.name}</span>
-                  ) : null}
-                </span>
-                <label className={styles.apiIdField}>
-                  <span className={styles.apiIdLabel}>
-                    {t('plugins.accounts.custom.modelsEditor.apiIdLabel')}
-                  </span>
-                  <Input
-                    size="small"
-                    value={model.apiId}
-                    placeholder={model.id}
-                    aria-label={t('plugins.accounts.custom.modelsEditor.apiIdLabel')}
-                    onChange={(event) => updateApiId(model.id, event.target.value)}
-                  />
-                </label>
-                <span className={styles.modelTestSlot}>
-                  {testState?.status === 'testing' ? (
-                    <span className={styles.testPending}>{t('common.loading')}</span>
-                  ) : testState?.status === 'success' ? (
-                    <span className={styles.testSuccess}>
-                      <CheckCircle2 size={12} aria-hidden="true" />
-                      {typeof testState.latencyMs === 'number'
-                        ? t('plugins.accounts.custom.modelsEditor.testOkMs', {
-                          ms: testState.latencyMs,
-                        })
-                        : t('plugins.accounts.custom.modelsEditor.testOk')}
-                    </span>
-                  ) : testState?.status === 'error' ? (
-                    <Tooltip title={testState.error}>
-                      <span className={styles.testError}>
-                        <CircleAlert size={12} aria-hidden="true" />
-                        {t('plugins.accounts.custom.modelsEditor.testFailed')}
-                      </span>
-                    </Tooltip>
-                  ) : null}
-                </span>
-                <span className={styles.addedModelActions}>
-                  <Tooltip title={t('plugins.accounts.custom.modelsEditor.testModel')}>
-                    <button
-                      type="button"
-                      className={styles.rowIconButton}
-                      aria-label={t('plugins.accounts.custom.modelsEditor.testModel')}
-                      disabled={
-                        testState?.status === 'testing' || !canUseUpstream
-                      }
-                      onClick={() => void handleTestModel(model)}
-                    >
-                      <Wand2 size={14} aria-hidden="true" />
-                    </button>
-                  </Tooltip>
-                  <Tooltip title={t('plugins.accounts.custom.modelsEditor.removeModel')}>
-                    <button
-                      type="button"
-                      className={`${styles.rowIconButton} ${styles.rowIconButtonDanger}`}
-                      aria-label={t('plugins.accounts.custom.modelsEditor.removeModel')}
-                      onClick={() => handleRemoveModel(model.id)}
-                    >
-                      <Trash2 size={14} aria-hidden="true" />
-                    </button>
-                  </Tooltip>
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      {renderBatchPanel()}
+      {renderPresetPanel()}
+      {renderDetailedModels()}
+      {renderAutoSync()}
+      {renderQuickFetch()}
     </div>
   );
 };

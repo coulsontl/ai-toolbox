@@ -14,6 +14,16 @@
   .pluginThemeDark();
 }
 
+/* Associations dialog only: the split halves own their scrolling. */
+.associationsModalRoot {
+  :global(.ant-modal .ant-modal-body) {
+    display: flex;
+    min-height: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+}
+
 .formFieldRow {
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr);
@@ -135,9 +145,10 @@
   gap: 8px;
 }
 
-.editorGroupTitle {
-  color: var(--pl-text-secondary);
-  font-size: 11px;
+/* One title style for every field label in the model-info right column. */
+.cardFieldLabel {
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 1.4;
 }
@@ -148,10 +159,11 @@
   gap: 8px 18px;
 }
 
+/* English effort names vary (`none` … `minimal`); wrapping keeps every box compact. */
 .effortGrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
-  gap: 6px 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
 }
 
 .modalityGrid {
@@ -165,13 +177,6 @@
   min-width: 0;
   flex-direction: column;
   gap: 6px;
-}
-
-.modalityLabel {
-  color: var(--pl-text-muted);
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1.4;
 }
 
 .modalityList {
@@ -215,6 +220,19 @@
   white-space: nowrap;
 }
 
+.costGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.costField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .presetOption {
   display: flex;
   min-width: 0;
@@ -249,6 +267,67 @@
 }
 
 // ---- associations dialog ----------------------------------------------------
+
+/* Viewport-safe fixed height; the halves scroll independently below it. */
+.associationsContent {
+  height: min(640px, calc(100vh - 170px));
+  max-height: calc(100vh - 170px);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.associationsLayout {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+  gap: 16px;
+  overflow: hidden;
+}
+
+/* The only vertical scroller of the left half (summary + policy + rules). */
+.associationsMain {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  padding-right: 8px;
+}
+
+.associationsPreviewPane {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  padding: 18px;
+  border: 1px solid var(--pl-border);
+  border-radius: 16px;
+  background: var(--pl-surface);
+}
+
+/* Fixed above the preview scroller. */
+.previewFilterRow {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+}
+
+.previewPaneHeader {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
 
 .routeSummary {
   display: flex;
@@ -326,19 +405,33 @@
   gap: 6px;
 }
 
+.targetTableScroller {
+  min-width: 0;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+/* The 7 columns fit inside the left column on standard desktop viewports. */
+.targetTableInner {
+  display: flex;
+  min-width: 582px;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .targetHeader,
 .targetRow {
   display: grid;
   grid-template-columns:
-    minmax(160px, 1.15fr)
-    minmax(180px, 1.35fr)
-    104px
-    66px
-    72px
-    48px
-    32px;
+    minmax(128px, 1.05fr)
+    minmax(144px, 1.25fr)
+    86px
+    56px
+    62px
+    42px
+    28px;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .targetHeader {
@@ -421,12 +514,15 @@
   line-height: 1.45;
 }
 
+/* Independent scroller; the preview header and filter stay fixed. */
 .previewGroups {
   display: flex;
-  max-height: 320px;
+  min-height: 0;
+  min-width: 0;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 8px;
-  overflow: auto;
+  overflow-y: auto;
   padding-right: 2px;
 }
 
@@ -471,12 +567,12 @@
 }
 
 .previewRow {
-  display: flex;
+  display: grid;
   min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  padding: 4px 6px;
+  gap: 3px 8px;
+  padding: 5px 6px;
   border-bottom: 1px solid var(--pl-divider);
   font-size: 11px;
 
@@ -498,12 +594,21 @@
 
 .previewChannelName {
   overflow: hidden;
-  max-width: 200px;
+  max-width: 100%;
   color: var(--pl-text-primary);
   font-size: 11.5px;
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.previewRouteLine {
+  display: flex;
+  min-width: 0;
+  grid-column: 1 / -1;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 5px;
 }
 
 .previewArrow {
@@ -514,7 +619,8 @@
 .previewModel {
   display: inline-block;
   overflow: hidden;
-  max-width: 220px;
+  max-width: 100%;
+  min-width: 0;
   color: var(--pl-text-secondary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10.5px;
@@ -523,13 +629,13 @@
 }
 
 .previewWeight {
-  margin-left: auto;
   padding: 1px 6px;
   border-radius: var(--pl-radius-tag);
   background: var(--pl-surface-raised);
   color: var(--pl-text-secondary);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
+  justify-self: end;
   line-height: 15px;
   white-space: nowrap;
 }
@@ -641,6 +747,32 @@
   white-space: nowrap;
 }
 
+@media (max-width: 960px) {
+  .associationsLayout {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .associationsMain {
+    height: auto;
+    flex: 0 0 auto;
+    overflow: visible;
+    padding-right: 0;
+  }
+
+  .associationsPreviewPane {
+    height: min(420px, 50vh);
+    flex: 0 0 auto;
+  }
+}
+
+@media (max-width: 820px) {
+  .costGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 760px) {
   .editorGrid {
     grid-template-columns: minmax(0, 1fr);
@@ -686,5 +818,9 @@
 
   .targetRow {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .targetTableInner {
+    min-width: 0;
   }
 }

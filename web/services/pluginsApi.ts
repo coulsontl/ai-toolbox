@@ -602,6 +602,14 @@ export interface ModelRouteTargetInput {
 /** Kind of model a route exposes; mirrors the Rust whitelist. */
 export type ModelRouteModelType = 'chat' | 'embedding' | 'rerank' | 'image';
 
+/** Token pricing a model route advertises, in USD per million tokens. */
+export interface PluginModelRouteCost {
+  input?: number | null;
+  output?: number | null;
+  cacheRead?: number | null;
+  cacheWrite?: number | null;
+}
+
 /** Capability metadata shown on the model-center card. */
 export interface PluginModelRouteCard {
   contextLimit?: number | null;
@@ -614,6 +622,8 @@ export interface PluginModelRouteCard {
   temperature: boolean;
   inputModalities: string[];
   outputModalities: string[];
+  /** Advertised token pricing; `null`/absent means unset. */
+  cost?: PluginModelRouteCost | null;
 }
 
 /** One routed model ID and its upstream rules. */
@@ -1126,6 +1136,17 @@ export const setPluginModelRouteEnabled = (
 ): Promise<PluginModelRouteRecord> =>
   invoke<PluginModelRouteRecord>('plugins_model_routes_set_enabled', { id, enabled });
 
+/**
+ * Look up the gateway pricing a routed model advertises, if any.
+ *
+ * Best-effort: a miss or transport error only means the editor keeps the
+ * preset-derived values, so callers must not surface failures as form errors.
+ */
+export const resolvePluginModelRouteCost = (
+  modelId: string,
+): Promise<PluginModelRouteCost | null> =>
+  invoke<PluginModelRouteCost | null>('plugins_model_routes_resolve_cost', { modelId });
+
 export const importPluginModelRoutes = (
   items: PluginModelRouteImportItem[],
   mergeExisting: boolean,
@@ -1233,6 +1254,12 @@ export interface CustomChannelView {
   /** How requests pick a key when several are stored. */
   keyStrategy: ChannelScheduleStrategy;
   models: CustomChannelModel[];
+  /** Whether the host refreshes the model list from upstream in the background. */
+  autoSyncModels: boolean;
+  /** Regex that filters upstream models during auto-sync; empty syncs all. */
+  autoSyncModelPattern: string;
+  /** When the last automatic sync ran, when the host records it. */
+  lastAutoSyncAt?: string | null;
   enabled: boolean;
   remark: string;
   referencedRouteCount: number;
@@ -1252,6 +1279,10 @@ export interface CustomChannelCreateInput {
   headerOverrides?: CustomHeaderOverride[];
   bodyOverrides?: CustomBodyOverride[];
   transformOptions?: CustomTransformOptions;
+  /** Persisted auto-sync switch. */
+  autoSyncModels?: boolean;
+  /** Persisted auto-sync regex filter. */
+  autoSyncModelPattern?: string;
 }
 
 export interface CustomChannelUpdateInput {
@@ -1269,6 +1300,8 @@ export interface CustomChannelUpdateInput {
   headerOverrides?: CustomHeaderOverride[];
   bodyOverrides?: CustomBodyOverride[];
   transformOptions?: CustomTransformOptions;
+  autoSyncModels?: boolean;
+  autoSyncModelPattern?: string;
 }
 
 export interface DeleteCustomChannelResult {
@@ -1281,6 +1314,28 @@ export interface FetchCustomChannelModelsInput {
   baseUrl?: string;
   protocol?: CustomChannelProtocol;
   apiKey?: string;
+}
+
+/** One merge of upstream models into a channel's supported list. */
+export interface SyncCustomChannelModelsInput {
+  id?: string;
+  protocol?: CustomChannelProtocol;
+  baseUrl?: string;
+  apiKey?: string;
+  /** Regex filter applied to the upstream list; empty accepts every model. */
+  pattern?: string;
+  /** Current draft models; manual entries are never removed. */
+  existingModels?: CustomChannelModel[];
+  /** `true` persists the result; the editors preview with `false`. */
+  persist?: boolean;
+}
+
+export interface CustomChannelSyncModelsResult {
+  fetchedCount: number;
+  matchedCount: number;
+  addedCount: number;
+  models: CustomChannelModel[];
+  channel?: CustomChannelView | null;
 }
 
 export interface TestCustomChannelModelInput {
@@ -1336,6 +1391,11 @@ export const testCustomChannelModel = (
   input: TestCustomChannelModelInput,
 ): Promise<CustomChannelModelTestResult> =>
   invoke<CustomChannelModelTestResult>('plugins_test_custom_channel_model', { input });
+
+export const syncCustomChannelModels = (
+  input: SyncCustomChannelModelsInput,
+): Promise<CustomChannelSyncModelsResult> =>
+  invoke<CustomChannelSyncModelsResult>('plugins_sync_custom_channel_models', { input });
 
 // ---- custom plugin pages ---------------------------------------------------
 

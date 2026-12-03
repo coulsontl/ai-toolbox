@@ -593,8 +593,10 @@ pub struct CustomBodyOverride {
     pub from: String,
     #[serde(default)]
     pub to: String,
+    /// Insert position for `array_insert`; negative values count from the end
+    /// (clamped to `0..=len`, matching AxonHub / Python `list.insert`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index: Option<usize>,
+    pub index: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#match: Option<CustomBodyOverrideMatch>,
 }

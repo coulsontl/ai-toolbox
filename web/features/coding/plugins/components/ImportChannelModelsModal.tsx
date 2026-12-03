@@ -9,7 +9,7 @@ import {
   type PluginProviderRow,
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
-import { inferModelFamily } from '../utils/modelRouteHelpers';
+import { inferImportedModelDeveloper } from '../utils/modelRouteHelpers';
 import PluginIcon from './PluginIcon';
 import modalStyles from './PluginModals.module.less';
 import styles from './ModelRouterModals.module.less';
@@ -161,11 +161,15 @@ const ImportChannelModelsModal: React.FC<ImportChannelModelsModalProps> = ({
       if (!provider || !model) {
         continue;
       }
-      const inferredDeveloper = inferModelFamily(model.id);
+      const developer = inferImportedModelDeveloper({
+        modelId: model.id,
+        displayName: model.name,
+        providerName: provider.name || provider.id,
+      });
       items.push({
         modelId: model.id,
         displayName: model.name && model.name !== model.id ? model.name : undefined,
-        developer: inferredDeveloper === 'other' ? undefined : inferredDeveloper,
+        developer,
         pluginSpec: provider.spec?.trim() || undefined,
         providerId: provider.id,
         targetModel: model.id,

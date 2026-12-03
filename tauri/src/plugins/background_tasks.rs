@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter};
 use crate::db::SqliteDbState;
 
 use super::bun_host::auth::{self, PluginAccountSummary};
+use super::custom_channels::{self, CustomChannelRecord, SyncCustomChannelModelsInput};
 use super::gateway_bridge::PluginProviderRow;
 use super::store;
 use super::types::{InstalledPluginRecord, PluginAccountMetaRecord};
@@ -28,6 +29,8 @@ pub const MIN_REFRESH_LEAD_MS: i64 = 60_000;
 pub const MAX_REFRESH_LEAD_MS: i64 = 86_400_000;
 /// A failed check-in is retried after this long, within the same Beijing day.
 pub const CHECKIN_RETRY_MINUTES: i64 = 30;
+/// How often a custom channel with `auto_sync_models` refreshes its models.
+pub const CUSTOM_CHANNEL_AUTO_SYNC_INTERVAL_MINUTES: i64 = 60;
 
 fn beijing_zone() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).expect("UTC+8 is a valid fixed offset")
@@ -99,6 +102,32 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
     }
 
     maybe_auto_update_plugins(manager, app).await;
+    maybe_auto_sync_custom_channel_models(manager, app).await;
+}
+
+/// Whether a custom channel's periodic model sync is due.
+///
+/// Disabled channels and channels without `auto_sync_models` are never due. A
+/// missing, blank or unparseable `last_auto_sync_at` means "never synced" and
+/// is due immediately.
+pub(super) fn custom_channel_auto_sync_due(
+    record: &CustomChannelRecord,
+    now: DateTime<Utc>,
+) -> bool {
+    if !(record.enabled && record.auto_sync_models) {
+        return false;
+    }
+    let Some(last_sync) = record
+        .last_auto_sync_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+    else {
+        return true;
+    };
+    now.signed_duration_since(last_sync.with_timezone(&Utc))
+        >= chrono::Duration::minutes(CUSTOM_CHANNEL_AUTO_SYNC_INTERVAL_MINUTES)
 }
 
 /// Run one due auto-update check. Disabled, not-due, or candidate-free passes
@@ -160,6 +189,62 @@ async fn maybe_auto_update_plugins(manager: &PluginManagerState, app: Option<&Ap
         Err(error) => {
             log::warn!("plugin auto-update pass failed: {error}");
             manager.host().record_log("updater", "error", &error);
+        }
+    }
+}
+
+/// Run one due model-sync pass for custom channels.
+///
+/// Only channels that are enabled and opted into `auto_sync_models` are
+/// considered; with no candidates this returns before any HTTP request. Each
+/// channel is synced independently, so one failure never stops the others.
+/// `config-changed` is only emitted when at least one channel gained models.
+async fn maybe_auto_sync_custom_channel_models(
+    manager: &PluginManagerState,
+    app: Option<&AppHandle>,
+) {
+    let records = match custom_channels::list_custom_channel_records(manager.db()) {
+        Ok(records) => records,
+        Err(error) => {
+            log::warn!("custom channel auto-sync could not read channels: {error}");
+            return;
+        }
+    };
+    let now = Utc::now();
+    let due: Vec<&CustomChannelRecord> = records
+        .iter()
+        .filter(|record| custom_channel_auto_sync_due(record, now))
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let http_client = match manager.http_client().await {
+        Ok(client) => client,
+        Err(error) => {
+            log::warn!("custom channel auto-sync could not build an HTTP client: {error}");
+            return;
+        }
+    };
+    let mut added_total = 0usize;
+    for record in due {
+        let input = SyncCustomChannelModelsInput {
+            id: Some(record.id.clone()),
+            persist: true,
+            ..SyncCustomChannelModelsInput::default()
+        };
+        match custom_channels::sync_custom_channel_models(manager.db(), &http_client, input).await {
+            Ok(result) => added_total += result.added_count,
+            Err(error) => {
+                log::warn!(
+                    "custom channel auto-sync failed for '{}': {error}",
+                    record.id
+                );
+            }
+        }
+    }
+    if added_total > 0 {
+        if let Some(app) = app {
+            let _ = app.emit("config-changed", "custom-channels");
         }
     }
 }
@@ -887,5 +972,68 @@ mod tests {
             &provider_plugins,
             &enabled
         ));
+    }
+
+    fn auto_sync_channel() -> CustomChannelRecord {
+        CustomChannelRecord {
+            id: "custom-auto-sync".to_string(),
+            name: "Auto Sync".to_string(),
+            protocol: "openai-chat".to_string(),
+            base_url: "https://api.example.com".to_string(),
+            api_key: "sk-test-1234567890".to_string(),
+            api_keys: vec![],
+            key_strategy: "round_robin".to_string(),
+            disabled_api_keys: vec![],
+            header_overrides: vec![],
+            body_overrides: vec![],
+            transform_options: Default::default(),
+            models: vec![],
+            auto_sync_models: true,
+            auto_sync_model_pattern: String::new(),
+            last_auto_sync_at: None,
+            enabled: true,
+            remark: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn custom_channel_auto_sync_due_respects_enablement_and_the_interval() {
+        let now = DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut record = auto_sync_channel();
+
+        assert!(
+            custom_channel_auto_sync_due(&record, now),
+            "a channel that never synced is due"
+        );
+
+        record.last_auto_sync_at = Some("   ".to_string());
+        assert!(
+            custom_channel_auto_sync_due(&record, now),
+            "a blank timestamp is treated as never synced"
+        );
+
+        record.last_auto_sync_at = Some("not-a-timestamp".to_string());
+        assert!(
+            custom_channel_auto_sync_due(&record, now),
+            "an unparseable timestamp is treated as never synced"
+        );
+
+        record.last_auto_sync_at = Some((now - chrono::Duration::minutes(59)).to_rfc3339());
+        assert!(!custom_channel_auto_sync_due(&record, now));
+
+        record.last_auto_sync_at = Some((now - chrono::Duration::minutes(60)).to_rfc3339());
+        assert!(custom_channel_auto_sync_due(&record, now));
+
+        record.last_auto_sync_at = Some((now - chrono::Duration::minutes(5)).to_rfc3339());
+        record.auto_sync_models = false;
+        assert!(!custom_channel_auto_sync_due(&record, now));
+
+        record.auto_sync_models = true;
+        record.enabled = false;
+        assert!(!custom_channel_auto_sync_due(&record, now));
     }
 }
