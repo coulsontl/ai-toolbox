@@ -124,10 +124,16 @@ export const agent = {
       id: "env_gateway",
       kind: "env",
       names: [
+        // The six variables Google documents for the Antigravity gateway,
+        // plus the two older spellings kept for compatibility.
         "AGY_LLM_GATEWAY_URL",
+        "AGY_LLM_GATEWAY_API_KEY",
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+        "AGY_LLM_GATEWAY_CA_CERT",
+        "AGY_LLM_GATEWAY_MODELS",
+        "AGY_LLM_GATEWAY_HEADERS",
         "AGY_LLM_GATEWAY_BASE_URL",
         "AGY_LLM_GATEWAY_KEY",
-        "AGY_LLM_GATEWAY_API_KEY",
       ],
     },
     {
@@ -214,19 +220,62 @@ function directGatewayUrl(baseUrl) {
   return url.replace(/\/+$/, "");
 }
 
+// Antigravity's language server (2.30-2.35+) keeps only the first 32 entries
+// of a remote catalog and silently drops the rest, including the model the app
+// is configured to start on ("exceeded the maximum placeholder limit (32)").
+const MAX_MENU_MODELS = 32;
+
+// Keep the configured default model inside the published window: when it is
+// past the cutoff, it replaces the last slot instead of being dropped.
+function fitAntigravityModels(entries, defaultModelId) {
+  if (entries.length <= MAX_MENU_MODELS) {
+    return entries;
+  }
+  const kept = entries.slice(0, MAX_MENU_MODELS);
+  const wanted = typeof defaultModelId === "string" ? defaultModelId.trim() : "";
+  if (wanted && !kept.some((entry) => entry.modelId === wanted)) {
+    const index = entries.findIndex((entry) => entry.modelId === wanted);
+    if (index >= MAX_MENU_MODELS) {
+      kept[MAX_MENU_MODELS - 1] = entries[index];
+    }
+  }
+  return kept;
+}
+
+// Antigravity rejects non-gemini/gpt/claude models without a positive
+// `maxTokens` and requires `maxTokens >= maxOutputTokens * 2`
+// ("maxMessageTokens must be positive"). Clamp every entry to that invariant.
+//
+// `supportsThinking` stays false on purpose: without effort-variant routing,
+// `true` makes Antigravity send `reasoning_effort: "low"` with no way to
+// change the level at runtime.
+function normalizeAntigravityModel(entry) {
+  const rawMaxTokens = entry.maxTokens ?? entry.maxContextTokens;
+  const maxTokens =
+    typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
+      ? Math.max(2, Math.floor(rawMaxTokens))
+      : 200000;
+  const rawOutput = entry.maxOutputTokens;
+  const requestedOutput =
+    typeof rawOutput === "number" && Number.isFinite(rawOutput) && rawOutput > 0
+      ? Math.floor(rawOutput)
+      : 32000;
+  return {
+    modelId: entry.id,
+    displayName: entry.name || entry.id,
+    maxTokens,
+    maxOutputTokens: Math.max(1, Math.min(requestedOutput, Math.floor(maxTokens / 2))),
+    supportsImages: Boolean(entry.supportsImages),
+    supportsThinking: false,
+  };
+}
+
 // Inline model catalog for the direct projection, same shape `formatModels`
 // produces. An empty catalog falls back to the selected model so the app always
 // has one entry to show.
 function inlineModelList(models, model) {
   const source = models && models.length ? models : [{ id: model, name: model }];
-  return source.map((entry) => ({
-    modelId: entry.id,
-    displayName: entry.name || entry.id,
-    maxTokens: entry.maxTokens ?? entry.maxContextTokens ?? 200000,
-    maxOutputTokens: entry.maxOutputTokens ?? 32000,
-    supportsImages: entry.supportsImages ?? false,
-    supportsThinking: entry.supportsThinking ?? false,
-  }));
+  return fitAntigravityModels(source.map(normalizeAntigravityModel), model);
 }
 
 // Direct mode: the app talks to the provider's own OpenAI-compatible endpoint,
@@ -254,18 +303,14 @@ export function projectDirect({ provider, model, models }) {
   };
 }
 
-export function formatModels({ models, query }) {
+export function formatModels({ models, query, defaultModel }) {
   if (!query || query.format !== "antigravity") {
     return undefined;
   }
-  const list = (models || []).map((model) => ({
-    modelId: model.id,
-    displayName: model.name || model.id,
-    maxTokens: model.maxTokens ?? 200000,
-    maxOutputTokens: model.maxOutputTokens ?? 32000,
-    supportsImages: model.supportsImages ?? false,
-    supportsThinking: model.supportsThinking ?? false,
-  }));
+  const list = fitAntigravityModels(
+    (models || []).map(normalizeAntigravityModel),
+    defaultModel,
+  );
   return { list };
 }
 

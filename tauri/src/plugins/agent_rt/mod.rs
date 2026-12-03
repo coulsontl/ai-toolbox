@@ -2914,6 +2914,133 @@ mod tests {
     }
 
     #[test]
+    fn builtin_antigravity_catalog_and_probes_enforce_the_documented_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path().join("app-data"));
+        let discovery = ensure_and_discover_builtin_agents(&paths, &temp.path().join("home"));
+        assert!(discovery.errors.is_empty(), "{:?}", discovery.errors);
+        let documented_env = [
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+            "AGY_LLM_GATEWAY_CA_CERT",
+            "AGY_LLM_GATEWAY_MODELS",
+            "AGY_LLM_GATEWAY_HEADERS",
+        ];
+        for agent_id in ["antigravity_app", "antigravity_cli"] {
+            let agent = discovery
+                .agents
+                .iter()
+                .find(|agent| agent.id == agent_id)
+                .unwrap_or_else(|| panic!("missing builtin {agent_id}"));
+            let env_probe = agent
+                .probes
+                .iter()
+                .find(|probe| probe.id == "env_gateway")
+                .expect("env gateway probe");
+            for name in documented_env {
+                assert!(
+                    env_probe.names.iter().any(|candidate| candidate == name),
+                    "{agent_id} is missing {name}"
+                );
+            }
+
+            // Antigravity requires maxTokens >= maxOutputTokens * 2 and ignores
+            // `supportsThinking` unless effort variants are routed.
+            let formatted = sandbox::call_format_models(
+                &agent.entry,
+                &json!({
+                    "models": [
+                        {
+                            "id": "vendor-model",
+                            "name": "Vendor",
+                            "maxTokens": 32768,
+                            "maxOutputTokens": 32000,
+                            "supportsThinking": true,
+                        },
+                        { "id": "empty-model" },
+                    ],
+                    "query": { "format": "antigravity" },
+                    "defaultModel": "vendor-model",
+                }),
+            )
+            .expect("formatModels runs")
+            .expect("formatModels returns a value");
+            let list = formatted["list"].as_array().expect("model list");
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0]["modelId"], "vendor-model");
+            assert_eq!(list[0]["maxTokens"], 32768);
+            assert_eq!(list[0]["maxOutputTokens"], 16384);
+            assert_eq!(list[0]["supportsThinking"], false);
+            assert_eq!(list[1]["maxTokens"], 200000);
+            assert_eq!(list[1]["maxOutputTokens"], 32000);
+            for entry in list {
+                let max_tokens = entry["maxTokens"].as_u64().expect("maxTokens");
+                let max_output = entry["maxOutputTokens"].as_u64().expect("maxOutputTokens");
+                assert!(max_tokens >= max_output * 2, "{agent_id}: {entry}");
+                assert!(max_output >= 1, "{agent_id}: {entry}");
+            }
+
+            let catalog = |count: usize| -> Vec<Value> {
+                (0..count)
+                    .map(|index| json!({"id": format!("m{index}"), "name": format!("M{index}")}))
+                    .collect()
+            };
+
+            // The 32-entry cap must never drop the configured default model.
+            let formatted = sandbox::call_format_models(
+                &agent.entry,
+                &json!({
+                    "models": catalog(40),
+                    "query": { "format": "antigravity" },
+                    "defaultModel": "m39",
+                }),
+            )
+            .expect("formatModels runs")
+            .expect("formatModels returns a value");
+            let list = formatted["list"].as_array().expect("model list");
+            assert_eq!(list.len(), 32);
+            assert_eq!(list[31]["modelId"], "m39");
+
+            // A default inside the window keeps the published order.
+            let formatted = sandbox::call_format_models(
+                &agent.entry,
+                &json!({
+                    "models": catalog(40),
+                    "query": { "format": "antigravity" },
+                    "defaultModel": "m5",
+                }),
+            )
+            .expect("formatModels runs")
+            .expect("formatModels returns a value");
+            let list = formatted["list"].as_array().expect("model list");
+            assert_eq!(list.len(), 32);
+            assert_eq!(list[5]["modelId"], "m5");
+            assert_eq!(list[31]["modelId"], "m31");
+
+            // The direct projection publishes the same trimmed catalog.
+            let direct = sandbox::call_project_direct(
+                &agent.entry,
+                &json!({
+                    "provider": { "baseUrl": "https://api.example.com", "apiKey": "" },
+                    "model": "m39",
+                    "models": catalog(40),
+                    "config": null,
+                    "base": { "files": {} },
+                    "agent": { "id": agent_id, "name": agent_id },
+                }),
+            )
+            .expect("projectDirect runs")
+            .expect("projectDirect returns patches");
+            let inline = direct["files"]["main"]["set"]["models.list"]
+                .as_array()
+                .expect("inline model list");
+            assert_eq!(inline.len(), 32);
+            assert!(inline.iter().any(|model| model["modelId"] == "m39"));
+        }
+    }
+
+    #[test]
     fn registry_caches_discovery_until_files_change_or_it_is_invalidated() {
         let temp = tempfile::tempdir().unwrap();
         let paths = PluginPaths::new(temp.path().join("app-data"));

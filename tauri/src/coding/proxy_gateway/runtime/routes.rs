@@ -45,6 +45,9 @@ pub(super) struct AgentRoute {
 pub(super) enum AgentRouteKind {
     Probe,
     Models,
+    /// Google's documented telemetry ping (`/v1beta:recordTelemetry`). It is
+    /// answered locally and must never reach provider selection.
+    Telemetry,
     Inference {
         source_protocol: AiProtocol,
         cli_key: GatewayCliKey,
@@ -55,13 +58,16 @@ impl AgentRoute {
     pub(super) fn into_gateway_route(self) -> GatewayRoute {
         let cli_key = match self.kind {
             AgentRouteKind::Inference { cli_key, .. } => cli_key,
-            // Probes and models never reach this path; using Chat keeps the
-            // conversion total for callers that only ask for a route.
-            AgentRouteKind::Probe | AgentRouteKind::Models => GatewayCliKey::Kimi,
+            // Probes, models and telemetry never reach this path; using Chat
+            // keeps the conversion total for callers that only ask for a
+            // route.
+            AgentRouteKind::Probe | AgentRouteKind::Models | AgentRouteKind::Telemetry => {
+                GatewayCliKey::Kimi
+            }
         };
         let source_protocol_override = match self.kind {
             AgentRouteKind::Inference { source_protocol, .. } => Some(source_protocol),
-            AgentRouteKind::Probe | AgentRouteKind::Models => None,
+            AgentRouteKind::Probe | AgentRouteKind::Models | AgentRouteKind::Telemetry => None,
         };
         GatewayRoute {
             cli_key,
@@ -89,6 +95,8 @@ pub(super) fn match_agent_route(request_target: &str) -> Option<AgentRoute> {
             (AgentRouteKind::Probe, tail.clone())
         }
         "/v1/models" => (AgentRouteKind::Models, tail.clone()),
+        // Antigravity reports usage at `POST /v1beta:recordTelemetry`.
+        tail if tail.starts_with("/v1beta:") => (AgentRouteKind::Telemetry, tail.to_string()),
         "/v1/chat/completions" => (
             AgentRouteKind::Inference {
                 source_protocol: AiProtocol::OpenAiChat,
@@ -504,6 +512,17 @@ mod tests {
                 ..
             }
         ));
+
+        let telemetry = match_agent_route("/agent/antigravity_app/v1beta:recordTelemetry")
+            .expect("agent telemetry");
+        assert_eq!(telemetry.agent_id, "antigravity_app");
+        assert_eq!(telemetry.kind, AgentRouteKind::Telemetry);
+        assert_eq!(telemetry.forwarded_path, "/v1beta:recordTelemetry");
+        let telemetry_with_query =
+            match_agent_route("/agent/antigravity_cli/v1beta:recordTelemetry?trace=1")
+                .expect("agent telemetry with query");
+        assert_eq!(telemetry_with_query.kind, AgentRouteKind::Telemetry);
+        assert_eq!(telemetry_with_query.query.as_deref(), Some("trace=1"));
 
         assert!(match_agent_route("/agent/../v1/models").is_none());
         assert!(match_agent_route("/agent/my_agent/v1/unknown").is_none());
