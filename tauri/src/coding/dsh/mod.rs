@@ -12,6 +12,7 @@ pub mod builtin_models;
 pub mod commands;
 pub mod constants;
 pub mod profile_patch;
+pub mod provider_catalog;
 pub mod session_artifact;
 pub mod tray_support;
 pub mod types;

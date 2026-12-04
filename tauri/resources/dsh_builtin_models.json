@@ -8,7 +8,10 @@
       "contextWindow": 1000000,
       "maxTokens": 384000,
       "reasoning": true,
-      "input": ["text", "image"],
+      "input": [
+        "text",
+        "image"
+      ],
       "reasoningEfforts": {
         "low": "low",
         "high": "high",
@@ -31,7 +34,9 @@
       "contextWindow": 1000000,
       "maxTokens": 384000,
       "reasoning": true,
-      "input": ["text"],
+      "input": [
+        "text"
+      ],
       "reasoningEfforts": {
         "high": "high",
         "max": "max"
@@ -44,6 +49,380 @@
         "thinkingFormat": "deepseek",
         "supportsStrictMode": true,
         "supportsMidConvoSystemMessages": true
+      }
+    }
+  ],
+  "google": [
+    {
+      "id": "deep-research-max-preview-04-2026",
+      "name": "Deep Research Max Preview (Apr-21-2026)",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 131072,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "deep-research-preview-04-2026",
+      "name": "Deep Research Preview (Apr-21-2026)",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 131072,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "gemini-2.5-computer-use-preview-10-2025",
+      "name": "Gemini 2.5 Computer Use Preview 10-2025",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 128000,
+      "maxTokens": 64000,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "gemini-2.5-flash",
+      "name": "Gemini 2.5 Flash",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "gemini-2.5-flash-lite",
+      "name": "Gemini 2.5 Flash-Lite",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "gemini-2.5-pro",
+      "name": "Gemini 2.5 Pro",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "gemini-3-flash-preview",
+      "name": "Gemini 3 Flash Preview",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.1-flash-lite",
+      "name": "Gemini 3.1 Flash Lite",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.1-flash-lite-image",
+      "name": "Nano Banana 2 Lite",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 65536,
+      "maxTokens": 4096,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.1-flash-lite-preview",
+      "name": "Gemini 3.1 Flash Lite Preview",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.1-flash-live-preview",
+      "name": "Gemini 3.1 Flash Live Preview",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 131072,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.1-pro-preview",
+      "name": "Gemini 3.1 Pro Preview",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.1-pro-preview-customtools",
+      "name": "Gemini 3.1 Pro Preview Custom Tools",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.5-flash",
+      "name": "Gemini 3.5 Flash",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "name": "Gemini 3.5 Flash Lite",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.6-flash",
+      "name": "Gemini 3.6 Flash",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.7-flash",
+      "name": "Gemini 3.7 Flash",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "name": "Gemini 3.8 Flash",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-flash-latest",
+      "name": "Gemini Flash Latest",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemini-flash-lite-latest",
+      "name": "Gemini Flash-Lite Latest",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      }
+    },
+    {
+      "id": "gemma-4-26b-a4b-it",
+      "name": "Gemma 4 26B A4B IT",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 262144,
+      "maxTokens": 32768,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "MINIMAL",
+        "high": "HIGH"
+      }
+    },
+    {
+      "id": "gemma-4-31b-it",
+      "name": "Gemma 4 31B IT",
+      "api": "google-generative-ai",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "contextWindow": 262144,
+      "maxTokens": 32768,
+      "reasoning": true,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoningEfforts": {
+        "minimal": "MINIMAL",
+        "high": "HIGH"
       }
     }
   ]

@@ -5889,7 +5889,7 @@
       "addSupplierTitle": "Add Provider",
       "editSupplierTitle": "Edit Provider {{name}}",
       "providerKey": "Provider Key",
-      "providerKeyPlaceholder": "e.g., deepseek",
+      "providerKeyPlaceholder": "Pick a built-in provider or enter a custom key",
       "providerKeyRequired": "Please enter a provider key",
       "displayName": "Display Name",
       "displayNamePlaceholder": "Provider display name",
@@ -5913,7 +5913,11 @@
       "deleteScopeModalContent": "This provider has both a provider config and an API credential. Deleting removes the provider config; API-key refs saved by this app are removed too, while credentials created by dsh sign-in are managed by dsh and will be kept. Delete provider {{providerKey}}?",
       "confirmDelete": "Confirm Delete",
       "builtinHint": "Built-in provider",
-      "credentialSharedKept": "This API key is shared with another provider and was kept."
+      "credentialSharedKept": "This API key is shared with another provider and was kept.",
+      "providerKeyHint": "Pick one of the built-in providers or enter a custom key.",
+      "baseUrlDefaultsTo": "Leave empty to use the vendor default: {{baseUrl}}",
+      "authOauthOnly": "This vendor only offers account login. An API key saved here is not used; sign in through dsh first.",
+      "authExtraEnv": "This vendor also needs project/region/account environment values; an API key alone may not be enough."
     },
     "model": {
       "modelSourceBuiltin": "Built-in · adapter default models",

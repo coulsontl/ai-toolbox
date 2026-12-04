@@ -23,7 +23,8 @@
 - 批量删除必须走 `buildDshProviderDeletionPlan`：一个 `apiKeyEnv` 可被多个渠道共享，plan 负责算出"删到哪个渠道才轮到删 ref"，并在**删除前**一次性快照全部凭据交给 `backupProvidersBeforeDelete`。禁止在循环里一边删除一边读下一条的凭据状态——前一次删除会改变后一次的 `credentialExists`。回归见 `web/test/features/coding/dsh/utils/providerDeletion.test.ts`。
 - 导入顺序固定为**先 provider 再 credential**。反过来（先写 Key）在 provider 落盘失败时会留下无人引用的孤立 credential，而 UI 上所有删除入口都挂在 provider 卡片上，用户无法清理它。
 - `buildDshCredentialRef` 的 base 取 `providerId`（ASCII slug）而非 `name`：CJK 显示名会被折叠成同一条下划线串，导致多个中文渠道共用同一个 ref 互相覆盖。回归见 `web/test/features/coding/dsh/utils/importMapping.test.ts`。
-- 内置渠道在编辑时**隐藏且不写** `displayName` / `api`：这两个值由适配器 catalog 决定，保存路径会主动 `delete` 它们。不要"顺手补上"，写进去会与 catalog 打架。
+- 内置渠道在编辑时**隐藏且不写** `displayName` / `api`：这两个值由适配器 catalog 决定，保存路径会主动 `delete` 它们。不要"顺手补上"，写进去会与 catalog 打架。**新增时同样适用**：`providerKey` 命中 `builtinProviders` 的 key 就走 catalog-owned 分支（`isCatalogOwnedSaveTarget`），否则新增表单默认的 `openai-completions` 会把 Google 等厂商的原生协议覆盖掉。
+- 内置 route 的 `api` / `baseURL` 可能只存在于 catalog（`catalogApi` / `catalogBaseUrl`）。卡片、拉取模型、连通性测试、模型编辑必须使用 `getDshEffectiveApi` / `getDshEffectiveBaseUrl`（override 优先、catalog 兜底）；只读 `provider.provider.api` 会让 Gemini 被当成 OpenAI 兼容渠道。复制内置 route 时，副本是新 key、必须自己声明 `api`：仅当 catalog 协议属于 `DSH_API_OPTIONS`（三种兼容协议）时才预填 `api`/`baseURL`，Google 等原生协议不能写成显式 `api`（上游会拒绝），副本需用户另选兼容协议与端点。
 - `authHeader` 是历史遗留键（dsh 没有这个概念），保存供应商时无条件删除。
 
 ## 关键流程
@@ -68,7 +69,8 @@ sequenceDiagram
 - 共享层：`shared/providerList`（搜索/排序/批量/收藏备份）、`shared/providerShare`、`shared/prompt`（`dshPromptApi`）、`shared/sessionManager`（`tool="dsh"`）、`shared/useRootDirectoryConfig` + `shared/RootDirectoryModal`。
 - **页面外壳与卡片全部走共享组件**（2026-10-22 迁移）：页头 `CodingPageHeader`（`configPathKind="directory"`——`rootPathInfo.path` 是配置**目录**，真正的写入层在里面；`extraActions` 放「同步模型」「打开 Web UI」与**配置 Profile 选择器**）、供应商区 `ProviderListSection`、卡片 `OpenCodeStyleCard`（薄映射层 `components/DshProviderCard.tsx`）、卡片视图 `ProviderCompactCard` + `ProviderModelSection`、编辑弹窗 `components/DshProviderFormModal.tsx`（横向布局，因此被 `verify-form-modal-layout` 覆盖）。dsh 有 per-provider 模型目录、没有 provider 级「应用」（默认指针在 `agent-default-model`），所以是 OpenCode 式。**卡片视图必须自己传 `detail.secondaryActions`**：格子只带「更多」菜单，编辑 / 复制 / 分享 / 删除只在详情侧栏里；没有用户层记录的目录型渠道只不传删除 handler（编辑 / 复制 / 分享始终传），删除按钮因此不渲染。
 - **catalog 路由的删除/拖拽看「用户层有没有记录」，不看 `isBuiltin`**：删除资格是 `!isDefault && (有凭据 || 有 providers.<route> 条目)`；拖拽与模型重排还要求 `providers.<route>` 条目（只有凭据、没有配置行时没有可写的位子）。`llm-pi-ai.providers.<route>` 或 `.credentials.yaml` 里的凭据属于用户层；完全没有用户层记录的目录型渠道不渲染删除与把手。默认指针仍按全仓规则置灰删除按钮（`deleteDisabledReason`）。**单删与批量删除都必须走 `buildDshProviderDeletionPlan`**：一个 `apiKeyEnv` 可被多个渠道共享，只有最后一个引用被删除时才删 ref；单删直接调 `deleteDshCredential` 会静默破坏其它渠道。编辑 / 复制 / 分享与模型区的添加 / 编辑 / 复制 / 删除**都保留**——在内置 route 上写一份显式 `models` 列表正是覆盖 catalog 的方式，整套只读会让这个能力没法用。**不要**按 `isBuiltin` 一刀切隐藏删除/拖拽：上游 dsh 的 `removable` 判据是「用户层有 `providers.<route>` 且 base 层没有」，catalog 里的 route id 不等于 base 层配置；截图中的 `deepseek` 就是这种「catalog route + 用户自定义 Base URL/Key」的组合。卡片用 `nameTags` 陈述「内置 · 适配器默认模型」与 `apiKeyEnv`，而不是把它们拼进 Base URL（那是伪造 URL，见 OpenClaw/Hermes 的先例）。
-- **「这个 route 是否由适配器目录托管」只问 `isCatalogOwnedRoute(provider, copy)`**（`utils/providerConfig.ts`）。弹窗用它决定是否隐藏「显示名称 / API 类型」，页面用它决定保存时是否 `delete` 这两个键——两处曾各写一份条件，只有弹窗那份漏了 `copy`，于是**复制一个内置渠道会得到一个既没有名字也没有协议的 route**。**复制出来的 route 是新 key，目录里没有它，所以它总是拥有这两个字段**。回归：`web/test/features/coding/dsh/utils/isCatalogOwnedRoute.test.ts`。
+- **「这个 route 是否由适配器目录托管」只问 `isCatalogOwnedRoute(provider, copy)`**（`utils/providerConfig.ts`）。弹窗用它决定是否隐藏「显示名称 / API 类型」，页面用它决定保存时是否 `delete` 这两个键——两处曾各写一份条件，只有弹窗那份漏了 `copy`，于是**复制一个内置渠道会得到一个既没有名字也没有协议的 route**。**复制出来的 route 是新 key，目录里没有它，所以它总是拥有这两个字段**。新增路径没有 `DshRuntimeProviderView`，所以由同一个 `isCatalogOwnedSaveTarget(provider, copy, providerKey, builtinProviders)` 统一判断：弹窗用它决定显示哪些字段，页面用它决定保存时是否 `delete` 这两个键。回归：`web/test/features/coding/dsh/utils/isCatalogOwnedRoute.test.ts`。
+- **新增供应商的 `providerKey` 是可搜索 AutoComplete**（必须用共享 `ImeSafeAutoComplete`，macOS WKWebView 下裸 antd AutoComplete 会打断中文 IME），选项来自后端 `builtinProviders`（带 `api` / `baseUrl` / `auth` / `hasBuiltinModels`）；只有「用户层有配置或凭据」的 route 才从建议里隐藏，仅作为默认指针存在的 route 仍应可选。选中内置厂商后：隐藏「显示名称 / API 类型」、Base URL 只作为可选覆盖（留空用 catalog 默认）、`auth` 为 `oauth-only` / `extra-env` 时显示警告。不要在前端硬编码厂商名单或 Base URL；都从后端元数据来。
 - **供应商拖拽是「把手 + 行为 + 存取」三件套**：顺序就是配置文件里 providers 字典的键序，拖动调后端 `reorder_dsh_providers`。`build_provider_views` 必须跟随该字典序（悬空的默认 provider 排最后），**不要用 `BTreeSet` 重建**；写盘按序列化文本比较变化。没有配置行的 route（`provider.provider === undefined`）不参与拖拽。
 - 事件：`config-changed`、`TRAY_CONFIG_REFRESH_EVENT`（托盘刷新回灌 `loadConfig(true)`）。
 - 收藏 provider 走 `favoriteProviders` 的 `dsh` source 前缀；payload 形如 `{ providerKey, credential?, modelsProvider }`，凭据与 route 一起存，重导入时两份都要重放。
@@ -76,6 +78,7 @@ sequenceDiagram
 ## 典型变更场景（按需）
 
 - 新增供应商字段：同时检查 `components/DshProviderFormModal.tsx` 的字段与回填、`handleSaveProviderModal` 的 `setOptionalStringField`/删除分支、内置渠道的"不写"名单、分享快照（`onShare` 的 `settingsConfig`）、收藏 payload 五处。
+- 新增内置厂商或改 catalog 元数据：同时检查 `web/types/dsh.ts`、`providerConfig.ts` 的有效值 helper、`getDshEffectiveApi` / `getDshEffectiveBaseUrl` 的所有读取点（卡片、`fetchModelsProviderInfo`、`connectivityInfo`、`handleFetchModelsSuccess`、模型弹窗 `npmType`），以及 `scripts/generate-dsh-provider-resources.mjs` 的 `PROVIDER_KEYS`。
 - 改凭据相关逻辑：同时检查 `credentialRefFromProviderKey`、`buildDshCredentialRef`、批量删除 plan、收藏备份、导入顺序（provider 先）四处一致性。
 - 改模型字段：先确认是否要进 `DSH_KNOWN_MODEL_FIELDS`，再检查 `ModelFormModal` 的 `show*` 开关与 `extractDshExtraParams` 的边界。
 
@@ -86,6 +89,7 @@ sequenceDiagram
 - 切换 `配置 Profile` 后：`configPath`、供应商列表、默认模型与预览内容都来自新 profile；选「自动检测」后 DB 固定值被清除。
 - 迁移过的配置目录：顶部出现迁移说明，`其他配置` 区域显示冻结说明而非 JSON 编辑器。
 - 编辑一个**内置**渠道后：`displayName` / `api` 未被写入该 route。
+- 新增一个内置厂商（如 `google`）并填 API Key：写入的 route 只有 `apiKeyEnv`（没有 `api` / `displayName`），`.credentials.yaml` 有对应 ref；卡片显示 Google 原生模型，默认模型下拉能选 Gemini 模型；拉取模型 / 连通性测试使用 `google-generative-ai` 与官方 Base URL。
 - 一个带用户层配置/凭据的内置 catalog 渠道（如 `deepseek`）：删除与拖拽可用；若它是默认渠道，删除按钮置灰并提示「该渠道已设为默认，不可删除」；完全没有用户层记录的目录型渠道不显示删除和把手。
 - 两个渠道共享同一 `apiKeyEnv` 时批量删除其一：ref 保留、凭据不丢；两个都删时只删一次 ref，且两份收藏都保留原密钥。
 - 删除默认供应商的当前默认模型：默认模型被清空，表单与托盘同步。

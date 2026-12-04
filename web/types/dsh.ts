@@ -53,8 +53,12 @@ export interface DshRuntimeProviderView {
   credentialExists: boolean;
   /** Resolved credential value from `.credentials.yaml` (empty when absent). */
   apiKey?: string;
-  /** Wire protocol for this route (`openai-completions` / `openai-responses` / `anthropic-messages`). */
+  /** Wire protocol override written on this route (`openai-completions` / `openai-responses` / `anthropic-messages`). */
   api?: string;
+  /** Catalog default protocol for a built-in route. The route's own `api` wins when both exist. */
+  catalogApi?: string;
+  /** Catalog default base URL for a built-in route, used when the route has no `baseURL`. */
+  catalogBaseUrl?: string;
   /** Raw provider dict entry from `llm-pi-ai.providers.<route>` (e.g. `displayName`, `api`, `baseURL`, `apiKeyEnv`, `models`, `modelOverrides`). */
   provider?: Record<string, unknown>;
   modelIds: string[];
@@ -72,9 +76,20 @@ export interface DshCredentialView {
   hasValue: boolean;
 }
 
+/** How a catalog route authenticates. */
+export type DshProviderAuthKind = 'api-key' | 'extra-env' | 'oauth-only';
+
 export interface DshBuiltinProvider {
   key: string;
   name: string;
+  /** Catalog default protocol (`google-generative-ai`, ...), when known. */
+  api?: string;
+  /** Catalog default base URL, when defined. */
+  baseUrl?: string;
+  /** Whether the stored API key is used, needs extra environment values, or is ignored. */
+  auth: DshProviderAuthKind;
+  /** Whether the bundled default model catalog covers this route. */
+  hasBuiltinModels: boolean;
 }
 
 export interface DshRuntimeConfig {

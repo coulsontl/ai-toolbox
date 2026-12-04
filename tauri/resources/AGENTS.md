@@ -11,7 +11,9 @@
 - `models.dev.json` 是 OpenCode 免费/官方模型默认数据的源码来源。`tauri/src/coding/open_code/free_models.rs` 同样通过 `include_str!` 在编译期嵌入它；运行时 app data 里的 `models.dev.json` 只是缓存，不是本仓编辑入口。
 - `model_pricing.json` 是 Gateway 官方模型定价默认数据的源码来源。`tauri/src/db/model_pricing_seed.rs` 通过 `include_str!` 编译期嵌入它，并在 SQLite migration 后用 `INSERT OR IGNORE` 增量补齐 `model_pricing` 表。
 - `gateway_provider_profiles.json` 是 Gateway 内置供应商 endpoint 默认数据的源码来源。`tauri/src/coding/proxy_gateway/provider_profiles.rs` 通过 `include_str!` 编译期嵌入它；运行时 app data 里的同名文件是远端刷新缓存，用于前端启动后动态更新供应商列表、API 格式和 Base URL。
-- `dsh_builtin_models.json` 是 dsh（DeepSeek Harness）内置渠道默认模型的源码来源。`tauri/src/coding/dsh/builtin_models.rs` 通过 `include_str!` 编译期嵌入它。它是**已安装 `@earendil-works/pi-ai` catalog 投影到 dsh `llm-pi-ai` route model profile schema** 的结果（键：`id`/`name`/`api`/`baseURL`/`contextWindow`/`maxTokens`/`reasoning`/`input`/`reasoningEfforts`/`compat`），用来在 dsh 运行时不在场时也能展示与编辑该渠道的默认模型。上游 `thinkingLevelMap` 中值为 `null` 的档位在本文件里**不写键**（缺失即表示不支持）。
+- `dsh_builtin_models.json` 是 dsh（DeepSeek Harness）内置渠道默认模型的源码来源。`tauri/src/coding/dsh/builtin_models.rs` 通过 `include_str!` 编译期嵌入它。它是**已安装 `@earendil-works/pi-ai` catalog 投影到 dsh `llm-pi-ai` route model profile schema** 的结果（键：`id`/`name`/`api`/`baseURL`/`contextWindow`/`maxTokens`/`reasoning`/`input`/`reasoningEfforts`/`compat`），用来在 dsh 运行时不在场时也能展示与编辑该渠道的默认模型。上游 `thinkingLevelMap` 中值为 `null` 的档位在本文件里**不写键**（缺失即表示不支持）。当前包含 `deepseek` 与 `google`（Gemini 官方渠道）两组；新增厂商时只从已安装 pi-ai 包实际提取，不要凭记忆补。
+- `dsh_provider_catalog.json` 是 dsh 全部内置 route 的默认协议、Base URL 与认证方式的事实源。`tauri/src/coding/dsh/provider_catalog.rs` 通过 `include_str!` 编译期嵌入它；新增供应商时前端用它识别内置厂商、预填厂商默认地址并提示 `api-key` / `extra-env` / `oauth-only` 认证差异。它与 `dsh_builtin_models.json` 都由 `scripts/generate-dsh-provider-resources.mjs` 从 `@earendil-works/pi-ai@1.1.0` 的 `dist/providers/data/*.json` 生成；升级 pi-ai 时重新运行脚本，不要手工编辑。
+- `scripts/generate-dsh-provider-resources.mjs` 只读取 pi-ai 包的 JSON 数据，不导入或执行包代码。它生成的 `dsh_provider_catalog.json` 必须覆盖 `tauri/src/coding/dsh/constants.rs` 的 41 个 route；改名单时同时改脚本里的 `PROVIDER_KEYS`，Rust 测试会校验两边一致。
 - 备份/恢复里读写的 `preset_models.json`、`models.dev.json`、`model_pricing.json`、`gateway_provider_profiles.json` 都是 app data 缓存文件；不要把这些缓存链路误认为仓库内 `tauri/resources/*.json` 会被运行时直接原地改写。
 
 ## 核心设计决策（Why）
@@ -68,6 +70,7 @@ sequenceDiagram
 - `tauri/src/coding/codex/commands.rs` 通过 `coding::preset_models::display_name_for_model_id` 用 bundled 预设的 `id -> name` 生成 Codex model catalog 的 `display_name` 回退（显式 `displayName` → 预设名称 → 原始 id）。该查询只读编译期 bundled 文件，不读 app data 缓存，保证 catalog 生成确定且离线可用；重复 id 按 JSON 分组顺序取先出现的 name。
 - `tauri/src/coding/open_code/free_models.rs` 依赖 `models.dev.json` 作为 OpenCode 默认模型数据。
 - `tauri/src/db/model_pricing_seed.rs` 依赖 `model_pricing.json` 作为 Gateway 官方模型定价默认数据；运行时远端同步只增量插入缺失行，不覆盖用户已有价格。
+- `tauri/src/coding/dsh/builtin_models.rs` 依赖 `dsh_builtin_models.json`，`tauri/src/coding/dsh/provider_catalog.rs` 依赖 `dsh_provider_catalog.json`。前端不直接读这两个文件，只消费 `read_dsh_runtime_config` 返回的 `builtinProviders` / `catalogApi` / `catalogBaseUrl` 与内置模型目录。
 - `web/app/providers.tsx` 在启动时先加载 preset models / Gateway provider profiles 本地缓存，再异步拉远端并更新前端内存态。
 - 备份恢复模块会单独备份和恢复 app data 下的 `preset_models.json`、`models.dev.json`、`model_pricing.json` 与 `gateway_provider_profiles.json` 缓存文件。
 
@@ -80,7 +83,8 @@ sequenceDiagram
 - 改 `models.dev.json` 时，至少检查：
   - 变更是否真的是 OpenCode 默认模型数据，而不是应该改运行时缓存或远端源。
   - `tauri/src/coding/open_code/free_models.rs` 的默认读取路径和筛选语义是否仍成立。
-- 改 `dsh_builtin_models.json` 时，任何增量都必须**从已安装的 `@earendil-works/pi-ai` 包实际提取**（`dist/providers/data/<provider>.json`），不能凭记忆补字段或模型：字段拼写（`baseURL`、`thinkingFormat`、`maxTokensField`）与档位集合会随 pi-ai 升级漂移，凭印象写出的内容不会被 dsh 接受，也不会被我们的展示层发现。
+- 改 `dsh_builtin_models.json` 时，任何增量都必须**从已安装的 `@earendil-works/pi-ai` 包实际提取**（`dist/providers/data/<provider>.json`），不能凭记忆补字段或模型：字段拼写（`baseURL`、`thinkingFormat`、`maxTokensField`）与档位集合会随 pi-ai 升级漂移，凭印象写出的内容不会被 dsh 接受，也不会被我们的展示层发现。优先运行 `node scripts/generate-dsh-provider-resources.mjs --pi-ai-dir=<package>`，它会同时刷新 `dsh_provider_catalog.json`。
+- 改 `dsh_provider_catalog.json` 时，不要手工修 API 名单：脚本生成的 `api`/`baseUrl` 来自 pi-ai 每个 provider 的首个 chat 模型；只有 `auth`（`api-key`/`extra-env`/`oauth-only`）是脚本里的人工事实，改认证行为时同时核对对应 provider 的 `dist/providers/<provider>.js` auth 定义。
 - 改 `model_pricing.json` 时，至少检查：
   - 是否仍是合法 JSON 数组。
   - 每个对象字段是否与 SQLite `model_pricing` 表一致，成本字段是否仍是非负数字字符串。

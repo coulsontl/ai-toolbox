@@ -22,7 +22,11 @@ import type {
 import type { DshRuntimeProviderView } from '@/types/dsh';
 import { dshApiToSdkName } from '../utils/dshFetchedModels';
 import { getDshModelRecords, getStringField } from '../utils/providerModels';
-import { isCatalogOwnedRoute } from '../utils/providerConfig';
+import {
+  getDshEffectiveApi,
+  getDshEffectiveBaseUrl,
+  isCatalogOwnedRoute,
+} from '../utils/providerConfig';
 
 /** The backend only reports whether a credential ref exists, not its value. */
 const MASKED_CREDENTIAL = '••••••••';
@@ -120,18 +124,19 @@ const DshProviderCard: React.FC<DshProviderCardProps> = ({
   fetchDisabledTooltip,
 }) => {
   const { t } = useTranslation();
-  const providerConfig = provider.provider ?? {};
-  const baseUrl = getStringField(providerConfig, 'baseURL');
+  // A catalog route has neither `baseURL` nor `api` in its own entry; the
+  // adapter supplies both, so the card must show the effective values.
+  const baseUrl = getDshEffectiveBaseUrl(provider);
   const pluginCardMeta = usePluginProviderCardMeta({
     baseUrl,
     providerId: provider.providerKey,
   });
-  const api = getStringField(providerConfig, 'api') || provider.api || '';
-  // A catalog-backed route gets its name and protocol from the adapter, so the
-  // second line says which env var holds the credential instead of pretending
-  // there is a channel config to describe. The predicate is shared with the
-  // editor modal and the page's save path — a card that keeps its own copy is
-  // how "copy this route" once produced a route with no name or protocol.
+  const api = getDshEffectiveApi(provider);
+  // The card shows the effective protocol even when only the adapter catalog
+  // declares it; the apiKeyEnv tag states where the credential lives. The
+  // predicate is shared with the editor modal and the page's save path — a card
+  // that keeps its own copy is how "copy this route" once produced a route with
+  // no name or protocol.
   const isBuiltInChannel = isCatalogOwnedRoute(provider, false);
   // Ownership is decided by the user layer, not by the catalog: `provider.provider`
   // is the `llm-pi-ai.providers.<route>` entry, which is also what gives a route
@@ -242,9 +247,10 @@ const DshProviderCard: React.FC<DshProviderCardProps> = ({
     : undefined;
 
   // The grid cell only carries "more"; the sidebar carries the rest so it can
-  // do everything the list row can. A catalog-backed route passes no edit /
-  // copy / share / delete handler at all, so those buttons are skipped rather
-  // than drawn dead.
+  // do everything the list row can. The page passes handlers for every action
+  // that is available for the route; a missing handler skips its button rather
+  // than drawing a dead control (a catalog route with no user-layer record has
+  // no delete action).
   const secondaryActions = (
     <Space size={4} wrap>
       {onEdit && (

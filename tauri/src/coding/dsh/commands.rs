@@ -14,6 +14,7 @@ use super::constants::{
     DSH_PROVIDERS_KEY, DSH_SETTINGS_FILE,
 };
 use super::profile_patch;
+use super::provider_catalog::{catalog_entry, DshProviderAuthKind};
 use super::types::*;
 use crate::coding::db_id::db_new_id;
 use crate::coding::open_code::shell_env;
@@ -780,6 +781,10 @@ fn build_provider_views(
         let api = raw
             .and_then(|(_, value)| value.get("api").and_then(Value::as_str))
             .map(str::to_string);
+        let catalog = catalog_entry(&provider_key);
+        let catalog_api = catalog.map(|entry| entry.api.clone());
+        let catalog_base_url =
+            catalog.and_then(|entry| (!entry.base_url.is_empty()).then(|| entry.base_url.clone()));
 
         // Models come from the route's explicit `models` list, or the bundled
         // adapter catalog when none is declared (matching the official
@@ -837,6 +842,8 @@ fn build_provider_views(
             credential_exists,
             api_key,
             api,
+            catalog_api,
+            catalog_base_url,
             provider: raw.map(|(_, value)| value.clone()),
             model_ids,
             model_source,
@@ -853,9 +860,19 @@ fn build_provider_views(
 fn builtin_providers() -> Vec<DshBuiltinProvider> {
     super::constants::DSH_BUILTIN_PROVIDERS
         .iter()
-        .map(|(key, name)| DshBuiltinProvider {
-            key: (*key).to_string(),
-            name: (*name).to_string(),
+        .map(|(key, name)| {
+            let catalog = catalog_entry(key);
+            DshBuiltinProvider {
+                key: (*key).to_string(),
+                name: (*name).to_string(),
+                api: catalog.map(|entry| entry.api.clone()),
+                base_url: catalog
+                    .and_then(|entry| (!entry.base_url.is_empty()).then(|| entry.base_url.clone())),
+                auth: catalog
+                    .map(|entry| entry.auth)
+                    .unwrap_or(DshProviderAuthKind::ApiKey),
+                has_builtin_models: has_builtin_models(key),
+            }
         })
         .collect()
 }
@@ -2126,6 +2143,55 @@ mod tests {
         assert!(view.model_ids.iter().any(|id| id == "deepseek-flash"));
         assert!(view.model_ids.iter().any(|id| id == "deepseek-v4-pro"));
         assert!(view.warnings.is_empty());
+    }
+
+    #[test]
+    fn build_provider_views_exposes_catalog_metadata_for_google() {
+        let config = json!({
+            "llm-pi-ai": {
+                "providers": {
+                    "google": { "apiKeyEnv": "GOOGLE_API_KEY" }
+                }
+            },
+            "agent-default-model": { "provider": "google", "model": "gemini-2.5-pro" }
+        });
+        let views = build_provider_views(&config, &credentials_document(json!({})));
+        assert_eq!(views.len(), 1);
+        let view = &views[0];
+        assert!(view.is_builtin);
+        assert_eq!(view.catalog_api.as_deref(), Some("google-generative-ai"));
+        assert_eq!(
+            view.catalog_base_url.as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta")
+        );
+        assert_eq!(view.model_source, DshModelSource::Builtin);
+        assert!(view.model_ids.iter().any(|id| id == "gemini-2.5-pro"));
+        assert!(view.warnings.is_empty());
+    }
+
+    #[test]
+    fn builtin_provider_list_exposes_catalog_defaults() {
+        let providers = builtin_providers();
+        assert_eq!(providers.len(), 41);
+
+        let google = providers
+            .iter()
+            .find(|provider| provider.key == "google")
+            .expect("google route");
+        assert_eq!(google.api.as_deref(), Some("google-generative-ai"));
+        assert_eq!(
+            google.base_url.as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta")
+        );
+        assert_eq!(google.auth, DshProviderAuthKind::ApiKey);
+        assert!(google.has_builtin_models);
+
+        let codex = providers
+            .iter()
+            .find(|provider| provider.key == "openai-codex")
+            .expect("codex route");
+        assert_eq!(codex.auth, DshProviderAuthKind::OauthOnly);
+        assert!(!codex.has_builtin_models);
     }
 
     #[test]
