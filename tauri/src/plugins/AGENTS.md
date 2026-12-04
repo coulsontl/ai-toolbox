@@ -286,3 +286,14 @@ plugins_cli_prompt_local_save / plugins_cli_prompt_local_files
 - `plugins_add_provider_to_cli` / `plugins_sync_cli_provider_models` 对 `model-router` 使用由已启用路由生成的虚拟 `PluginProviderRow`，不启动 Bun；没有已启用路由时报「请先在模型路由中至少启用一个模型」。
 - `PluginManager::model_router()` 持有进程内 sticky / attempt / 平滑加权轮询状态；路由记录本身仍以 SQLite 为准。
 - 网关直通/接管细节见 [`docs/gateway-protocol-conversion.md`](../../../../docs/gateway-protocol-conversion.md) §3.1，回归测试在 `coding/proxy_gateway/runtime/model_router_tests.rs`。
+
+## 内置人设引擎（`personas.rs`）
+
+`personas.rs` 是内置网关层人设（系统提示词）编排与推送模块，零 Bun 依赖，参考 `agent-purge` 设计。
+
+- **存储与起步模板**：人设与配置存 `plugin_entity` 的 `Persona`（`persona`）与 `PersonaSettings`（`persona_settings`，单例 `id = "settings"`），零 schema 迁移。空库自动初始化 `neutral` 与 `terse` 两条内置起步模板，但默认 `enabled = false` 绝不静默接管任何流量。保存人设正文前自动剥离 YAML frontmatter。
+- **网关热路径短路与身份键**：`PluginManager::personas()` 持有内存 `PersonaRuntime`（`AtomicBool` + `RwLock`），停用时仅一次原子读短路。启用后在 `proxy_gateway/runtime/upstream.rs::begin_request_middleware` 最前端（早于 `magpie.hooks`）按源协议（Anthropic Messages / OpenAI Chat / OpenAI Responses / Gemini Native）改写 system 段，支持 `replace` / `strict` / `append` / `off`、默认 `appendPosition = "prepend"`、`skipSubagents = false`，保留 Anthropic `cache_control` 块结构且绝不改动 `stream`/`model`/`tools`。目标身份走 `GatewayRoute::persona_target_key(request)`：`x-magpie-caller-agent` → `agent:<id>` → `plugin:<provider_id>` → `cli_key.as_str()`，确保 `/plugin/<id>` 直连路由不误判为借用管线的 `kimi`/`claude`。改写结果在三条响应路径合并 `REWRITE_BUILTIN_PERSONA = "persona_rewrite"` 观测。
+- **多源导入与 CLI 全局提示词推送**：支持 Markdown/文件、本地目录、本机 `~/.agent-purge/personas`（含 `AGENT_PURGE_HOME`）探测与一键导入、以及 GitHub 仓库拉取（空源默认 `ZiChuanLan/some-magic`，复用 `PluginManager::http_client()`，持久化 `githubMirror`，不向第三方镜像发送 GitHub Token）。`plugins_persona_push_to_clis` 一键推送直接调用 14 个内置 CLI 既有的 `*_prompt_config` 命令与动态 Agent 的 `agent_prompt`（幂等 upsert `Persona: <name>` 并 apply），绝不手写各 CLI 配置文件。
+- **生效方式（`applyTarget` / `syncPromptClis`）**：`PersonaSettings.apply_target` 默认 `gateway_only`，只改写经过网关的流量，**绝不**触碰任何 CLI 全局提示词文件；只有显式设为 `gateway_and_prompts` 且 `sync_prompt_clis` 非空时，`plugins_persona_save_settings`、托盘切人设（`set_active_persona`）以及更新当前激活人设（`plugins_persona_upsert`）才会额外调用 `push_persona_to_clis` 同步提示词方案。两个命令因此是 `async fn`；同步失败只 `log::warn!`，不阻断保存。旧存储记录缺这两个键时按 serde 默认值回落到安全默认。
+- **托盘与命令注册**：13 个 `plugins_persona_*` 命令全部收口在 `plugins::invoke_handler`（禁止进 `lib.rs`）。`PersonaSettings.show_in_tray`（默认 `true`）控制 `tray.rs` 是否渲染「人设管理」子菜单（英文 `Personas`），写操作统一刷新内存快照并 emit `config-changed` + `plugins-updated`。
+- **最小验证**：`cargo test --lib plugins::personas --jobs 2`、`cargo test --lib proxy_gateway::runtime:: --jobs 2`、`cargo test --lib tray --jobs 2`。

@@ -17,6 +17,7 @@ import {
   listPluginActions,
   listPluginMarkets,
   listPluginModelRoutes,
+  listPersonas,
   listPluginPages,
   listPluginPanels,
   openPluginPage,
@@ -40,6 +41,7 @@ import PluginInstallModal from '../components/PluginInstallModal';
 import PluginMarketView from '../components/PluginMarketView';
 import PluginModelRoutesView from '../components/PluginModelRoutesView';
 import PluginOptionsModal from '../components/PluginOptionsModal';
+import PluginPersonasView from '../components/PluginPersonasView';
 import PluginPageFrame, {
   type PluginPagePendingAction,
 } from '../components/PluginPageFrame';
@@ -99,6 +101,7 @@ const PluginsPage: React.FC = () => {
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>([]);
   const [enabledCustomChannelCount, setEnabledCustomChannelCount] = React.useState(0);
   const [modelRoutesCount, setModelRoutesCount] = React.useState(0);
+  const [personasCount, setPersonasCount] = React.useState(0);
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
   const [bunStatus, setBunStatus] = React.useState<BunRuntimeStatus | null>(null);
@@ -181,6 +184,7 @@ const PluginsPage: React.FC = () => {
         listPluginPanels(),
         listPluginModelRoutes(),
         listCustomChannels(),
+        listPersonas(),
       ]),
     ]);
     const [
@@ -235,6 +239,11 @@ const PluginsPage: React.FC = () => {
       slotResults[3].status === 'fulfilled'
         ? slotResults[3].value.filter((channel) => channel.enabled).length
         : 0,
+    );
+    // Personas also live behind a newer command; a missing backend only
+    // clears the sidebar badge.
+    setPersonasCount(
+      slotResults[4].status === 'fulfilled' ? slotResults[4].value.length : 0,
     );
 
     const firstFailure = results.find(
@@ -523,6 +532,7 @@ const PluginsPage: React.FC = () => {
       listPluginPanels(),
       listPluginModelRoutes(),
       listCustomChannels(),
+      listPersonas(),
     ]);
     const [
       installedResult,
@@ -532,6 +542,7 @@ const PluginsPage: React.FC = () => {
       panelsResult,
       modelRoutesResult,
       customChannelsResult,
+      personasResult,
     ] = results;
     if (installedResult.status === 'fulfilled') {
       setInstalledPlugins(installedResult.value);
@@ -557,12 +568,28 @@ const PluginsPage: React.FC = () => {
         customChannelsResult.value.filter((channel) => channel.enabled).length,
       );
     }
+    if (personasResult.status === 'fulfilled') {
+      setPersonasCount(personasResult.value.length);
+    }
   }, []);
 
   React.useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void listen<{ updatedIds?: string[] }>('plugins-updated', (event) => {
+    const stops: Array<() => void> = [];
+    const subscribe = (promise: Promise<() => void>) => {
+      void promise.then((stop) => {
+        if (disposed) {
+          stop();
+          return;
+        }
+        stops.push(stop);
+      }).catch(() => {
+        // Updates still refresh through the manual buttons when the event
+        // bridge is unavailable (for example in a browser preview).
+      });
+    };
+
+    subscribe(listen<{ updatedIds?: string[] }>('plugins-updated', (event) => {
       const updatedIds = event.payload?.updatedIds ?? [];
       if (updatedIds.length > 0) {
         setUpdateItems((current) => {
@@ -574,19 +601,19 @@ const PluginsPage: React.FC = () => {
         });
       }
       void refreshAfterPluginUpdate();
-    }).then((stop) => {
-      if (disposed) {
-        stop();
-        return;
+    }));
+    // Persona changes also land as `config-changed`; keep the sidebar badge and
+    // shared settings in sync without raising page-level errors.
+    subscribe(listen<string>('config-changed', (event) => {
+      if (event.payload === 'plugins') {
+        void refreshAfterPluginUpdate();
       }
-      unlisten = stop;
-    }).catch(() => {
-      // Updates still refresh through the manual buttons when the event bridge
-      // is unavailable (for example while the page runs in a browser).
-    });
+    }));
     return () => {
       disposed = true;
-      unlisten?.();
+      for (const stop of stops) {
+        stop();
+      }
     };
   }, [refreshAfterPluginUpdate]);
 
@@ -718,6 +745,7 @@ const PluginsPage: React.FC = () => {
     // channel table's "usable now" reading.
     accounts: accounts.length + enabledCustomChannelCount,
     routes: modelRoutesCount,
+    personas: personasCount,
     market: marketCount ?? markets.reduce((sum, market) => sum + market.pluginCount, 0),
     runtime: middlewareStates.length,
   };
@@ -880,6 +908,15 @@ const PluginsPage: React.FC = () => {
                 )}
                 accounts={accounts}
                 onModelRoutesCountChange={setModelRoutesCount}
+              />
+            </div>
+          ) : null}
+          {visitedTabs.has('personas') ? (
+            <div style={{ display: activeTab === 'personas' ? undefined : 'none' }}>
+              <PluginPersonasView
+                active={keepAliveActive && !isPageRoute && activeTab === 'personas'}
+                refreshKey={refreshKey}
+                onPersonasCountChange={setPersonasCount}
               />
             </div>
           ) : null}

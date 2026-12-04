@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 
-export type ImageProviderKind = 'openai_compatible' | 'gemini' | 'openai_responses' | 'minimax';
+export type ImageProviderKind = 'openai_compatible' | 'gemini' | 'openai_responses';
 
 export interface ImageChannelModel {
   id: string;

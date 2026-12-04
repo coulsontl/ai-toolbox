@@ -2407,6 +2407,7 @@ fn load_provider_names(conn: &Connection) -> Result<ProviderNameMap, String> {
         names.insert((app_type.to_string(), id), name);
     }
     load_opencode_provider_names(conn, &mut names)?;
+    load_custom_channel_provider_names(conn, &mut names)?;
     Ok(names)
 }
 
@@ -2496,6 +2497,46 @@ fn load_opencode_provider_names(
         {
             names.insert(("opencode".to_string(), provider_id), name);
         }
+    }
+    Ok(())
+}
+
+/// Index user-defined custom channels (`plugin_entity` / `custom_channel`) in
+/// the app-type-agnostic slot so requests routed through them from any CLI
+/// resolve their display name in lists, statistics, and name filters.
+fn load_custom_channel_provider_names(
+    conn: &Connection,
+    names: &mut ProviderNameMap,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, json_extract(data, '$.name')
+             FROM plugin_entity
+             WHERE kind = ?1",
+        )
+        .map_err(|error| format!("Failed to prepare custom channel name query: {error}"))?;
+    let rows = stmt
+        .query_map(
+            [crate::db::schema::PluginEntityKind::CustomChannel.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .map_err(|error| format!("Failed to query custom channel names: {error}"))?;
+    for row in rows {
+        let (channel_id, name) =
+            row.map_err(|error| format!("Failed to read custom channel name row: {error}"))?;
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            continue;
+        }
+        let Some(name) = name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        names
+            .entry((AGENT_ANY_APP_TYPE.to_string(), channel_id.to_string()))
+            .or_insert(name);
     }
     Ok(())
 }
@@ -4010,6 +4051,89 @@ mod tests {
         let logs = request_logs(&db, &filters, 0, 100, true).expect("filtered request logs");
         assert_eq!(logs.data.len(), 1);
         assert_eq!(logs.data[0].trace_id, "trace-filter-grouped-agent");
+    }
+
+    #[test]
+    fn custom_channel_provider_name_resolves_in_logs_stats_and_filter() {
+        let db = test_db();
+        let channel_id = "custom-channel-alpha";
+        let now = Utc::now().to_rfc3339();
+        db.with_conn(|conn| {
+            crate::db::helpers::db_put(
+                conn,
+                crate::db::schema::DbTable::PluginEntity(
+                    crate::db::schema::PluginEntityKind::CustomChannel,
+                ),
+                channel_id,
+                &serde_json::json!({
+                    "id": channel_id,
+                    "name": "Relay Alpha Channel",
+                    "protocol": "openai-chat",
+                    "baseUrl": "https://relay.example.test/v1",
+                    "apiKey": "sk-test-placeholder",
+                    "enabled": true,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }),
+            )
+        })
+        .expect("insert custom channel");
+
+        let detail = make_detail_for_cli(
+            GatewayCliKey::Claude,
+            "trace-custom-channel-429",
+            channel_id,
+            429,
+            0,
+            0,
+        );
+        record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record custom channel request");
+
+        let all_logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 100, true)
+            .expect("list request logs");
+        assert_eq!(all_logs.data.len(), 1);
+        assert_eq!(all_logs.data[0].provider_id, channel_id);
+        assert_eq!(
+            all_logs.data[0].provider_name.as_deref(),
+            Some("Relay Alpha Channel")
+        );
+
+        let provider_rows =
+            provider_stats(&db, None, None, None, true).expect("provider stats");
+        assert_eq!(provider_rows.len(), 1);
+        assert_eq!(provider_rows[0].provider_id, channel_id);
+        assert_eq!(
+            provider_rows[0].provider_name.as_deref(),
+            Some("Relay Alpha Channel")
+        );
+
+        let matched = request_logs(
+            &db,
+            &GatewayRequestLogFilters {
+                provider_name: Some("relay alpha".to_string()),
+                ..Default::default()
+            },
+            0,
+            100,
+            true,
+        )
+        .expect("filter by custom channel display name");
+        assert_eq!(matched.data.len(), 1);
+        assert_eq!(matched.data[0].trace_id, "trace-custom-channel-429");
+
+        let unmatched = request_logs(
+            &db,
+            &GatewayRequestLogFilters {
+                provider_name: Some("nonexistent-channel".to_string()),
+                ..Default::default()
+            },
+            0,
+            100,
+            true,
+        )
+        .expect("filter by non-matching name");
+        assert!(unmatched.data.is_empty());
     }
 
     #[test]

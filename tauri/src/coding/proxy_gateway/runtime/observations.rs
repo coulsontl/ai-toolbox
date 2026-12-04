@@ -43,6 +43,8 @@ pub(super) const REWRITE_PLUGIN_MIDDLEWARE_RESPONSE: &str = "plugin_middleware_r
 /// The plugin provider's host reported a wire request that differs from what
 /// the gateway itself built (URL, headers or body).
 pub(super) const REWRITE_PLUGIN_PROVIDER_FETCH: &str = "plugin_provider_fetch";
+/// The built-in prompt persona engine rewrote the request's system prompt.
+pub(super) const REWRITE_BUILTIN_PERSONA: &str = "persona_rewrite";
 
 /// Bounds that keep a malformed or hostile request from bloating the JSONL
 /// detail. Both lists are diagnostics, not a ledger.
@@ -134,6 +136,29 @@ impl RequestObservations {
         for warning in warnings {
             self.push_rewrite(REWRITE_LOSSY_CONVERSION, Some(warning.clone()));
         }
+    }
+
+    /// Records the prompt persona that rewrote this request, once per name.
+    ///
+    /// Called from every response path (success, early failure and middleware
+    /// reject), so the same persona may be merged twice for one request; the
+    /// duplicate check compares the truncated detail `push_rewrite` stores.
+    pub(super) fn merge_persona_rewrite(&mut self, label: Option<&str>) {
+        let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) else {
+            return;
+        };
+        let detail = truncate(label.to_string(), MAX_DETAIL_CHARS);
+        if self
+            .rewrites
+            .iter()
+            .any(|rewrite| {
+                rewrite.kind == REWRITE_BUILTIN_PERSONA
+                    && rewrite.detail.as_deref() == Some(&detail)
+            })
+        {
+            return;
+        }
+        self.push_rewrite(REWRITE_BUILTIN_PERSONA, Some(label.to_string()));
     }
 
     /// Adds a `native_tool_filtered` entry once per tool that was declared but
@@ -663,6 +688,34 @@ mod tests {
         // The stored detail is truncated, so the second (identical) merge must
         // recognize it instead of appending a duplicate.
         observations.merge_middleware_rewrites(&names, &[], &[]);
+
+        assert_eq!(observations.rewrites.len(), 1);
+        let detail = observations.rewrites[0].detail.as_deref().unwrap();
+        assert_eq!(detail.chars().count(), MAX_DETAIL_CHARS + 1);
+    }
+
+    #[test]
+    fn persona_rewrite_merge_is_deduplicated() {
+        let mut observations = RequestObservations::default();
+        observations.merge_persona_rewrite(Some("Test Persona"));
+        observations.merge_persona_rewrite(Some("  Test Persona  "));
+        observations.merge_persona_rewrite(Some("   "));
+        observations.merge_persona_rewrite(None);
+
+        assert_eq!(observations.rewrites.len(), 1);
+        assert_eq!(observations.rewrites[0].kind, REWRITE_BUILTIN_PERSONA);
+        assert_eq!(
+            observations.rewrites[0].detail.as_deref(),
+            Some("Test Persona")
+        );
+    }
+
+    #[test]
+    fn persona_rewrite_detail_is_truncated() {
+        let mut observations = RequestObservations::default();
+        let long_name = "x".repeat(MAX_DETAIL_CHARS + 50);
+        observations.merge_persona_rewrite(Some(&long_name));
+        observations.merge_persona_rewrite(Some(&long_name));
 
         assert_eq!(observations.rewrites.len(), 1);
         let detail = observations.rewrites[0].detail.as_deref().unwrap();

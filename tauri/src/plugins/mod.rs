@@ -30,6 +30,7 @@ pub mod page_bridge;
 pub mod page_server;
 pub mod page_storage;
 pub mod paths;
+pub mod personas;
 pub mod provider_test;
 pub mod store;
 pub mod tools_mcp;
@@ -50,6 +51,7 @@ use middleware_rt::MiddlewareRuntime;
 use model_router::ModelRouterRuntime;
 use page_server::PluginPageServer;
 use paths::PluginPaths;
+use personas::PersonaRuntime;
 use types::PluginSettings;
 
 /// Shared plugin state managed by Tauri as `Arc<PluginManager>`.
@@ -64,6 +66,8 @@ pub struct PluginManager {
     model_router: ModelRouterRuntime,
     /// Cached `magpie.agent` discovery, invalidated on plugin reloads.
     agents: agent_rt::AgentRegistry,
+    /// Prompt persona cache and the gateway rewrite hot-path gate.
+    personas: PersonaRuntime,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -86,6 +90,11 @@ impl PluginManager {
                 log_host.record_log(source, level, message);
             });
         let middleware = MiddlewareRuntime::new_shared(db.clone(), paths.clone(), Some(log_sink));
+        let personas = PersonaRuntime::new();
+        if let Err(error) = personas.refresh(&db) {
+            // A broken persona record must not stop the whole plugin manager.
+            log::warn!("Failed to initialize persona runtime: {error}");
+        }
         Arc::new(Self {
             db,
             paths,
@@ -95,6 +104,7 @@ impl PluginManager {
             gateway: PluginGatewayState::new(),
             model_router: ModelRouterRuntime::new(),
             agents: agent_rt::AgentRegistry::default(),
+            personas,
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
         })
@@ -133,6 +143,11 @@ impl PluginManager {
     /// Cached discovery of built-in and plugin-declared agent CLIs.
     pub fn agents(&self) -> &agent_rt::AgentRegistry {
         &self.agents
+    }
+
+    /// Prompt persona cache shared by gateway requests and the tray.
+    pub fn personas(&self) -> &PersonaRuntime {
+        &self.personas
     }
 
     /// The lazily started loopback server for plugin pages.
@@ -336,6 +351,20 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_prompt::plugins_cli_prompt_configs_reorder,
         agent_prompt::plugins_cli_prompt_local_save,
         agent_prompt::plugins_cli_prompt_local_files,
+        // Prompt personas: storage, gateway rewrite diagnostics and CLI push
+        personas::plugins_persona_list,
+        personas::plugins_persona_get,
+        personas::plugins_persona_upsert,
+        personas::plugins_persona_delete,
+        personas::plugins_persona_reorder,
+        personas::plugins_persona_get_settings,
+        personas::plugins_persona_save_settings,
+        personas::plugins_persona_preview,
+        personas::plugins_persona_detect_agent_purge,
+        personas::plugins_persona_import,
+        personas::plugins_persona_list_gateway_targets,
+        personas::plugins_persona_list_prompt_targets,
+        personas::plugins_persona_push_to_clis,
     ];
     handler(invoke)
 }

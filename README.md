@@ -344,3 +344,5 @@ Because this project is licensed under AGPL-3.0, **users who interact with the p
 - [skills-manager](https://github.com/xingkongliang/skills-manager) — MIT
 - [linux.do](https://linux.do)
 - [axonhub](https://github.com/looplj/axonhub) — Apache-2.0 (its `llm/` directory is LGPL-3.0, see [NOTICE](NOTICE))
+- [agent-purge](https://github.com/ZiChuanLan/agent-purge) — MIT
+- [Magpie](https://github.com/magpie-community)

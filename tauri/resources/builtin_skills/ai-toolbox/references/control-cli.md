@@ -279,6 +279,37 @@ aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
 - `channel fetch-models` / `channel test` 是 L0，只使用**已存储**的 baseUrl 与 Key；请求体里传 `baseUrl` 或 `apiKey` 会 400，防止用本机凭据探测任意地址。`test` 的 `--api-id` 用于公开 id 与厂商 id 不同时指定上游模型。
 - 把自定义渠道接到 CLI：`aitoolbox plugin link-cli <custom-id> --json-body <path|->`，其中 `providerId` 就是渠道 id、`pluginSpec` 为 `builtin:custom-channel`。渠道必须启用且至少配置一个模型。
 
+### 2.10 人设（`persona`）
+
+人设是可编辑的系统提示词。启用后人设引擎会在网关请求发往上游之前改写 system 提示词：`replace` 保留宿主提示词但去掉自我身份行，`strict` 只留人设，`append` 按 `appendPosition` 决定前后，`off` 不生效。人设记录与设置存 SQLite，不需要安装插件包。
+
+```bash
+aitoolbox persona list
+aitoolbox persona get <id>
+aitoolbox persona create --id <ID> --name <NAME> [--description <DESC>] [--harness <A,B>] [--model <A,B>] [--order <N>] (--body <TEXT> | --file <PATH>) [--json-body <path|->]
+aitoolbox persona update <id> [--name <NAME>] [--description <DESC>] [--harness <A,B>] [--model <A,B>] [--order <N>] [--body <TEXT> | --file <PATH>] [--json-body <path|->]
+aitoolbox persona delete <id>
+aitoolbox persona use <id> [--no-enable]
+aitoolbox persona mode replace|strict|append|off
+aitoolbox persona enable
+aitoolbox persona disable
+aitoolbox persona settings [--enabled true|false] [--active <ID>] [--apply-target gateway_only|gateway_and_prompts] [--sync-prompt-clis <A,B>] [--mode replace|strict|append|off] [--append-position prepend|append] [--scope-mode all|include|exclude] [--scope-targets <A,B>] [--skip-subagents true|false] [--show-in-tray true|false] [--github-mirror <URL>] [--json-body <path|->]
+aitoolbox persona import [--kind github|local_dir|agent_purge|markdown] [--source <REPO_OR_URL>] [--dir <PATH>] [--file <PATH>] [--id <ID>] [--name <NAME>] [--mirror <URL>] [--clear-mirror] [--overwrite true|false]
+aitoolbox persona push <id> --cli <CLI_KEY> [--cli <CLI_KEY>...]
+aitoolbox persona targets [--kind gateway|prompt]
+```
+
+- `persona list` / `persona get` / `persona targets` / `persona settings`（不带修改参数）都是 L0 只读。`persona get` 不存在时返回 404 `not_found`。
+- `persona create` / `persona update` 是 L1（`persona.upsert`）。`create` 的 `--body` 与 `--file` 二选一，`body` 也可以放在 `--json-body` 里；`update` 是局部更新，省略的字段保留原值，URL 里的 `<id>` 始终覆盖 body 里的 `id`。`--file -` 与 `--json-body -` 不能同时使用（都读 stdin）。`--harness` / `--model` 用逗号分隔 glob（支持 `*` 与 `?`），省略或空列表表示任意工具/模型；`--order` 设置排序值。
+- 人设正文不能为空；`create` 遇到已存在的 id 返回 409 `conflict`（不会静默覆盖），`update` 才允许覆盖。
+- `persona delete` 是 L2 高风险删除。至少保留一个人设，删除最后一个会报错；删除当前激活人设时后端会自动切回 `neutral`（或第一个剩余人设），清理指向它的 `overrides`，并在 `gateway_and_prompts` 模式下把回落后的人设同步到 CLI 提示词。
+- `persona use <id>` 把 `activePersonaId` 设为该人设并默认打开引擎；`--no-enable` 只切换不打开。`persona mode <mode>` 只改 `defaultMode`；`persona enable` / `persona disable` 只切换引擎开关。
+- `persona settings` 带任一修改参数或 `--json-body` 时是 PUT 局部更新，不带参数时是 GET。`--scope-targets` / `--sync-prompt-clis` 用逗号分隔；`scopeMode` 为 `include` / `exclude` 时只对列表内的网关 target 生效。`--github-mirror ""` 会清空已存镜像，`--sync-prompt-clis ""` 会清空同步列表。
+- 人设生效方式由 `applyTarget` 控制：默认 `gateway_only` 只改写网关流量，**绝不**写入任何 CLI 全局提示词文件；设为 `gateway_and_prompts` 且 `syncPromptClis` 非空后，切换人设或修改当前人设正文会自动把该人设同步写入这些 CLI 的提示词方案（固定名称 `Persona: <name>`）。同步失败只告警，不阻断设置保存。
+- `persona import` 是 L1（`persona.import`）：`--kind` 默认 `github`，从仓库拉取 Markdown（默认仓库 `ZiChuanLan/some-magic`，可用 `--source` / `--mirror` 覆盖）；`local_dir` 读 `--dir`；`agent_purge` 读 `~/.agent-purge/personas`（`AGENT_PURGE_HOME` 可覆盖）；`markdown` 读 `--file`。镜像优先级：非空 `--mirror` > `--source` URL 内嵌镜像 > 已保存的镜像；空字符串视作未指定。`--clear-mirror` 会先清空已保存镜像。默认 `overwrite=true`；返回 `imported` / `skipped` / `errors` / `total`，被跳过的条目不是命令失败。导入覆盖当前激活人设时，会按 `applyTarget` 同步 CLI 提示词。
+- `persona push <id> --cli <key>` 是 L1（`persona.push`）：把正文写入这些 CLI 的提示词方案（固定名称 `Persona: <name>`，已存在则更新并应用）。首次推送且目标 CLI 只有手写的本地提示词时，会先创建一个不应用的 `Original Local Backup` 方案保留原内容。Grok 目标超过 9,600 字符时按 UTF-8 字符边界截断，并在结果的 `message` 中注明。`--cli` 可重复或用逗号分隔；可用 `persona targets --kind prompt` 查看目标及其 `targetFile` / `layer` / `maxChars` / `note` 披露。`persona targets --kind gateway` 返回网关 target（CLI / Agent / 插件渠道 / 已缓存插件 Provider）及 `takenOver`，用于配置 `overrides` 或 `scopeTargets`。
+- `POST /v1/plugins/personas/preview` 是 L0 纯内存计算，桌面页面用它展示改写前后对比；`aitoolbox` 没有对应子命令，需要时按 §5 的端点直接调用。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -333,9 +364,9 @@ aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道。
-- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道。
-- L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置。
+- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设。
+- L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -402,6 +433,20 @@ PATCH  /v1/plugins/custom-channels/:id
 DELETE /v1/plugins/custom-channels/:id
 POST   /v1/plugins/custom-channels/:id/fetch-models
 POST   /v1/plugins/custom-channels/:id/test
+GET    /v1/plugins/personas
+POST   /v1/plugins/personas
+POST   /v1/plugins/personas/import
+POST   /v1/plugins/personas/preview
+PUT    /v1/plugins/personas/order
+GET    /v1/plugins/personas/detect-agent-purge
+GET    /v1/plugins/personas/targets/gateway
+GET    /v1/plugins/personas/targets/prompt
+GET    /v1/plugins/personas/:id
+PUT    /v1/plugins/personas/:id
+DELETE /v1/plugins/personas/:id
+POST   /v1/plugins/personas/:id/push
+GET    /v1/plugins/persona-settings
+PUT    /v1/plugins/persona-settings
 DELETE /v1/plugins/:id?purgeData=true
 ```
 
@@ -409,7 +454,9 @@ DELETE /v1/plugins/:id?purgeData=true
 
 `PUT /v1/plugins/order` 的 body 是 `{ "pluginIds": ["id1", "id2", ...] }`，必须是非空字符串数组（空数组、非数组或非字符串条目返回 400）；L1 可逆写，成功后立即按新顺序重载中间件。
 
-`model-routes`、`model-router`、`custom-channels` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
+`PUT /v1/plugins/personas/order` 的 body 是 `{ "ids": ["id1", "id2", ...] }`，同样要求非空字符串数组；`POST /v1/plugins/personas/:id/push` 的 body 是 `{ "cliKeys": ["codex", ...] }`，必须是非空字符串数组。`PUT /v1/plugins/personas/:id` 是局部更新：未出现的 `name` / `description` / `body` 保留原值，路径里的 id 优先于 body 里的 `id`；`PUT /v1/plugins/persona-settings` 的 body 必须是 JSON 对象，只更新出现的字段；`applyTarget` 只接受 `gateway_only` / `gateway_and_prompts`，`syncPromptClis` 必须是字符串数组（去空白、去重保序）。
+
+`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 

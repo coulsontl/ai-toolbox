@@ -1511,6 +1511,248 @@ export interface PluginPageFilesInput {
 export const invokePluginPageKv = (input: PluginPageKvInput): Promise<unknown> =>
   invoke<unknown>('plugins_page_bridge_kv', { ...input });
 
+// ---- prompt personas -------------------------------------------------------
+
+/** Built-in GitHub repository the persona importer falls back to. */
+export const DEFAULT_PERSONA_GITHUB_REPO = 'ZiChuanLan/some-magic';
+
+/** What a persona does with the host system prompt. */
+export type PersonaMode = 'replace' | 'strict' | 'append' | 'off';
+
+/** Where `append` puts the persona relative to the host prompt. */
+export type PersonaAppendPosition = 'prepend' | 'append';
+
+/** Which gateway targets a persona applies to. */
+export type PersonaScopeMode = 'all' | 'include' | 'exclude';
+
+/**
+ * Where the active persona takes effect.
+ *
+ * `gateway_only` rewrites proxied traffic at runtime and never touches CLI
+ * files; `gateway_and_prompts` additionally mirrors the persona into the
+ * selected CLIs' global prompt presets.
+ */
+export type PersonaApplyTarget = 'gateway_only' | 'gateway_and_prompts';
+
+/** One user-editable system prompt. */
+export interface PersonaRecord {
+  id: string;
+  name: string;
+  description: string;
+  body: string;
+  /** `manual` | `builtin` | `file` | `agent_purge` | `github:<owner>/<repo>`. */
+  source: string;
+  sortOrder?: number | null;
+  /**
+   * Tool globs this persona matches; empty or `['*']` means any tool.
+   *
+   * Only specific globs (not `*`) opt into match-based automatic activation;
+   * otherwise the active persona applies.
+   */
+  harness?: string[];
+  /** Model globs this persona matches; empty or `['*']` means any model. */
+  model?: string[];
+  /** Unknown frontmatter keys, stored verbatim and never dropped on save. */
+  extraMeta?: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Per-tool persona and mode overrides keyed by gateway target key. */
+export interface PersonaTargetOverride {
+  personaId?: string | null;
+  mode?: PersonaMode | null;
+}
+
+export interface PersonaSettings {
+  enabled: boolean;
+  activePersonaId?: string | null;
+  defaultMode: PersonaMode;
+  appendPosition: PersonaAppendPosition;
+  scopeMode: PersonaScopeMode;
+  scopeTargets: string[];
+  /** Skip Claude Code / Codex subagent requests. */
+  skipSubagents: boolean;
+  /** Show the persona quick switcher in the system tray menu. */
+  showInTray: boolean;
+  overrides: Record<string, PersonaTargetOverride>;
+  /** Runtime-only gateway rewrite, or also sync CLI global prompt presets. */
+  applyTarget: PersonaApplyTarget;
+  /** CLI keys whose global prompt presets follow the active persona. */
+  syncPromptClis: string[];
+  /** Optional `https://gh-proxy.com/...` style mirror; empty means direct. */
+  githubMirror: string;
+  updatedAt: string;
+}
+
+export type PersonaImportKind = 'markdown' | 'local_dir' | 'agent_purge' | 'github';
+
+/** One persona import request; fields unused by `kind` are ignored. */
+export interface PersonaImportInput {
+  kind: PersonaImportKind;
+  id?: string | null;
+  name?: string | null;
+  description?: string | null;
+  rawMarkdown?: string;
+  dirPath?: string;
+  source?: string;
+  overwrite?: boolean;
+  /** `''` explicitly clears the stored mirror; omit to keep it. */
+  mirror?: string | null;
+  /** `true` explicitly clears the stored mirror when no new mirror is sent. */
+  clearMirror?: boolean;
+}
+
+export interface PersonaImportEntry {
+  id: string;
+  name: string;
+  /** `created` | `updated`. */
+  action: string;
+}
+
+export interface PersonaImportSkip {
+  file?: string | null;
+  reason: string;
+  id?: string | null;
+  name?: string | null;
+}
+
+export interface PersonaImportError {
+  file?: string | null;
+  error: string;
+}
+
+export interface PersonaImportResult {
+  imported: PersonaImportEntry[];
+  skipped: PersonaImportSkip[];
+  errors: PersonaImportError[];
+  total: number;
+}
+
+/** Whether the local agent-purge persona directory exists. */
+export interface AgentPurgeDetection {
+  exists: boolean;
+  path: string;
+  count: number;
+}
+
+/** One CLI whose native prompt presets can receive a persona push. */
+export interface PersonaPromptTarget {
+  key: string;
+  displayName: string;
+  /** `builtin` | `agent`. */
+  kind: string;
+  /** Global prompt file the CLI actually reads, e.g. `~/.claude/CLAUDE.md`. */
+  targetFile?: string;
+  /** Prompt layer of the target file: `system` | `rules` | `user_context`. */
+  layer?: 'system' | 'rules' | 'user_context' | string;
+  /** Hard character cap of the target file; `null`/absent means unbounded. */
+  maxChars?: number | null;
+  /** Free-form note the backend attaches to the target. */
+  note?: string;
+}
+
+/** Emitted when the automatic CLI prompt sync fails for some targets. */
+export interface PersonaSyncWarningPayload {
+  failed: PersonaPushCliResult[];
+}
+
+export interface PersonaPushCliResult {
+  cliKey: string;
+  displayName: string;
+  success: boolean;
+  /** `created` | `updated` | `failed`. */
+  action: string;
+  message: string;
+}
+
+/** One gateway target the persona engine can scope or override. */
+export interface PersonaGatewayTarget {
+  key: string;
+  displayName: string;
+  /** `cli` | `agent` | `plugin`. */
+  kind: string;
+  takenOver: boolean;
+}
+
+export interface PersonaPreviewInput {
+  /** `anthropic` | `openai_chat` | `openai_responses` | `gemini`. */
+  protocol: string;
+  sampleBody: unknown;
+  personaId?: string | null;
+  body?: string | null;
+  mode?: PersonaMode | null;
+  appendPosition?: PersonaAppendPosition | null;
+}
+
+export interface PersonaPreviewResult {
+  beforeBody: unknown;
+  afterBody: unknown;
+  changed: boolean;
+  beforeChars: number;
+  afterChars: number;
+}
+
+export const listPersonas = (): Promise<PersonaRecord[]> =>
+  invoke<PersonaRecord[]>('plugins_persona_list');
+
+export const getPersona = (id: string): Promise<PersonaRecord | null> =>
+  invoke<PersonaRecord | null>('plugins_persona_get', { id });
+
+/**
+ * Create or update one persona.
+ *
+ * New personas must pass `allowOverwrite: false` so the backend rejects a
+ * duplicate id instead of silently replacing it; edits pass `true`.
+ */
+export const upsertPersona = (
+  input: PersonaRecord,
+  allowOverwrite = false,
+): Promise<PersonaRecord> =>
+  invoke<PersonaRecord>('plugins_persona_upsert', { input, allowOverwrite });
+
+export const deletePersona = (id: string): Promise<void> =>
+  invoke<void>('plugins_persona_delete', { id });
+
+export const reorderPersonas = (ids: string[]): Promise<PersonaRecord[]> =>
+  invoke<PersonaRecord[]>('plugins_persona_reorder', { ids });
+
+export const getPersonaSettings = (): Promise<PersonaSettings> =>
+  invoke<PersonaSettings>('plugins_persona_get_settings');
+
+/**
+ * Patch semantics: fields omitted from `settings` keep their stored value, so
+ * UI actions must send only the fields they change (avoids clobbering
+ * concurrent updates from the tray or another window).
+ */
+export const savePersonaSettings = (
+  settings: Partial<PersonaSettings>,
+): Promise<PersonaSettings> =>
+  invoke<PersonaSettings>('plugins_persona_save_settings', { settings });
+
+export const previewPersonaRewrite = (
+  input: PersonaPreviewInput,
+): Promise<PersonaPreviewResult> =>
+  invoke<PersonaPreviewResult>('plugins_persona_preview', { input });
+
+export const detectAgentPurgePersonas = (): Promise<AgentPurgeDetection> =>
+  invoke<AgentPurgeDetection>('plugins_persona_detect_agent_purge');
+
+export const importPersonas = (input: PersonaImportInput): Promise<PersonaImportResult> =>
+  invoke<PersonaImportResult>('plugins_persona_import', { input });
+
+export const listPersonaGatewayTargets = (): Promise<PersonaGatewayTarget[]> =>
+  invoke<PersonaGatewayTarget[]>('plugins_persona_list_gateway_targets');
+
+export const listPersonaPromptTargets = (): Promise<PersonaPromptTarget[]> =>
+  invoke<PersonaPromptTarget[]>('plugins_persona_list_prompt_targets');
+
+export const pushPersonaToClis = (
+  personaId: string,
+  cliKeys: string[],
+): Promise<PersonaPushCliResult[]> =>
+  invoke<PersonaPushCliResult[]>('plugins_persona_push_to_clis', { personaId, cliKeys });
+
 /** One sandboxed file call for a plugin page (permission checked in Rust). */
 export const invokePluginPageFiles = (input: PluginPageFilesInput): Promise<unknown> =>
   invoke<unknown>('plugins_page_bridge_files', { ...input });

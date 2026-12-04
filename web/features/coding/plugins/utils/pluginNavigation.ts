@@ -1,4 +1,10 @@
-export type PluginsPageTab = 'installed' | 'accounts' | 'routes' | 'market' | 'runtime';
+export type PluginsPageTab =
+  | 'installed'
+  | 'accounts'
+  | 'routes'
+  | 'personas'
+  | 'market'
+  | 'runtime';
 
 /** The management tab or one plugin page the `/plugins` workspace shows. */
 export type PluginsRoute =
@@ -26,6 +32,11 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
     key: 'routes',
     labelKey: 'plugins.page.tabs.routes',
     path: '/plugins/routes',
+  },
+  {
+    key: 'personas',
+    labelKey: 'plugins.page.tabs.personas',
+    path: '/plugins/personas',
   },
   {
     key: 'market',
@@ -74,6 +85,9 @@ export const getPluginsAccountsPath = (providerId?: string) => {
 
 /** Deep-link to the model routes tab. */
 export const getPluginsRoutesPath = () => getPluginsPathForTab('routes');
+
+/** Deep-link to the prompt personas tab. */
+export const getPluginsPersonasPath = () => getPluginsPathForTab('personas');
 
 const PLUGINS_PAGE_PREFIX = '/plugins/page/';
 

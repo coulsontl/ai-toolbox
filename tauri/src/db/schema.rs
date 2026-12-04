@@ -286,6 +286,10 @@ pub enum PluginEntityKind {
     /// One user-defined OpenAI / Anthropic / Gemini upstream endpoint that the
     /// gateway talks to directly, without the Bun plugin host.
     CustomChannel,
+    /// One prompt persona managed by the built-in persona engine.
+    Persona,
+    /// The singleton persona engine settings record.
+    PersonaSettings,
 }
 
 impl PluginEntityKind {
@@ -299,6 +303,8 @@ impl PluginEntityKind {
             Self::AgentCli => "agent_cli",
             Self::ModelRoute => "model_route",
             Self::CustomChannel => "custom_channel",
+            Self::Persona => "persona",
+            Self::PersonaSettings => "persona_settings",
         }
     }
 }
