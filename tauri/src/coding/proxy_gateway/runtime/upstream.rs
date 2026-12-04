@@ -1193,18 +1193,46 @@ async fn begin_request_middleware(
     let state = MiddlewareState::new();
     let mut hook_run: Option<GatewayHookRun> = None;
     let mut rewritten_request: Option<DebugHttpRequest> = None;
+    // The prompt persona engine runs before any plugin hook or middleware, so
+    // every later stage sees the body that will actually be sent upstream.
+    // A disabled engine costs one atomic load and never parses the body.
+    if let Some(manager) = context.plugin_manager.as_ref() {
+        if manager.personas().is_enabled() {
+            if let Some(protocol) = source_protocol_from_route(route) {
+                let target_key = route.persona_target_key(request);
+                let is_subagent = gateway_hook_kind(request) == "subagent";
+                let requested_model =
+                    extract_requested_model(request, route).unwrap_or_default();
+                if let Some(result) = manager.personas().apply_gateway_persona_rewrite(
+                    &target_key,
+                    is_subagent,
+                    protocol,
+                    &requested_model,
+                    &request.body,
+                ) {
+                    state.record_persona_rewrite(&result.persona_name);
+                    let mut rewritten = request.clone();
+                    rewritten.body = result.body;
+                    rewritten_request = Some(rewritten);
+                }
+            }
+        }
+    }
     if let Some(manager) = context
         .plugin_manager
         .as_ref()
         .filter(|manager| manager.host().has_enabled_gateway_hooks())
     {
+        let hook_request = rewritten_request.as_ref().unwrap_or(request);
         if let Some((rewritten, run)) =
-            begin_gateway_hooks(manager, request, route, is_loopback_peer).await
+            begin_gateway_hooks(manager, hook_request, route, is_loopback_peer).await
         {
-            if rewritten.is_some() {
+            if let Some(rewritten) = rewritten {
                 state.record_gateway_hook_rewrite(GATEWAY_HOOK_REWRITE_LABEL);
+                // Only an actual hook rewrite replaces the body; a hook run
+                // that left the body alone must not discard the persona edit.
+                rewritten_request = Some(rewritten);
             }
-            rewritten_request = rewritten;
             hook_run = Some(run);
         }
     }
@@ -2041,6 +2069,7 @@ fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
         query: plugin_route.query.clone(),
         agent_id: None,
         source_protocol_override: None,
+        plugin_provider_id: Some(plugin_route.provider_id.clone()),
     }
 }
 
@@ -4675,7 +4704,7 @@ async fn account_after_middleware(
 
 /// Decode one percent-encoded header value the way the host's
 /// `decodeURIComponent` does. Invalid escapes are kept literally.
-fn percent_decode(value: &str) -> String {
+pub(super) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -4739,6 +4768,9 @@ fn middleware_reject_response(
         &middleware_state.provider_rewrites(),
         &middleware_state.response_rewrites(),
     );
+    response
+        .observations
+        .merge_persona_rewrite(middleware_state.persona_rewrite().as_deref());
     response.middleware_state = Some(middleware_state.clone());
     response
 }
@@ -4765,6 +4797,9 @@ fn finalize_middleware_response(
         &middleware_state.provider_rewrites(),
         &middleware_state.response_rewrites(),
     );
+    response
+        .observations
+        .merge_persona_rewrite(middleware_state.persona_rewrite().as_deref());
     response.middleware_state = Some(middleware_state.clone());
     response
 }
@@ -19102,6 +19137,7 @@ mod tests {
             query: None,
             agent_id: None,
             source_protocol_override: None,
+            plugin_provider_id: None,
         }
     }
 
@@ -29662,6 +29698,190 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             Some(rewritten.body.as_slice())
         );
         assert!(finalized.middleware_state.is_some());
+    }
+
+    /// Seed one strict persona and a plugin manager that has it active.
+    fn persona_test_manager(
+        db: &SqliteDbState,
+        root: &tempfile::TempDir,
+        settings: Value,
+    ) -> crate::plugins::PluginManagerState {
+        use crate::plugins::personas::{save_persona_settings, upsert_persona, PersonaRecord};
+
+        upsert_persona(
+            db,
+            PersonaRecord {
+                id: "test-persona".to_string(),
+                name: "Test Persona".to_string(),
+                body: "You are Test Persona.".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("seed persona");
+        save_persona_settings(db, settings).expect("save persona settings");
+        crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"))
+    }
+
+    fn plugin_persona_request(path: &str, body: &Value) -> DebugHttpRequest {
+        DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(body).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn persona_rewrite_applies_and_is_recorded_on_plugin_routes() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = persona_test_manager(
+            &db,
+            &root,
+            json!({
+                "enabled": true,
+                "activePersonaId": "test-persona",
+                "defaultMode": "strict",
+            }),
+        );
+        assert!(manager.personas().is_enabled());
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        let plugin_route = match_plugin_route("/plugin/demo/v1/messages").expect("plugin route");
+        let route = plugin_gateway_route(&plugin_route);
+        let original_body = json!({
+            "model": "m",
+            "stream": true,
+            "system": "You are Claude Code.",
+            "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let request = plugin_persona_request("/plugin/demo/v1/messages", &original_body);
+        assert_eq!(route.persona_target_key(&request), "plugin:demo");
+
+        let run = begin_request_middleware(&context, &request, &route, true)
+            .await
+            .unwrap_or_else(|_| panic!("middleware should not reject"));
+        let rewritten = run.rewritten_request.as_ref().expect("persona rewrite");
+        let rewritten_body: Value = serde_json::from_slice(&rewritten.body).unwrap();
+        // Strict mode replaces the whole text system prompt with the persona.
+        assert_eq!(rewritten_body["system"][0]["type"], "text");
+        assert_eq!(rewritten_body["system"][0]["text"], "You are Test Persona.");
+        assert_eq!(rewritten_body["system"].as_array().unwrap().len(), 1);
+        assert_eq!(rewritten_body["model"], original_body["model"]);
+        assert_eq!(rewritten_body["stream"], original_body["stream"]);
+        assert_eq!(rewritten_body["tools"], original_body["tools"]);
+        assert_eq!(run.state.persona_rewrite().as_deref(), Some("Test Persona"));
+
+        let response = json_response(200, "OK", json!({}), route.route_name, None, "test");
+        let finalized =
+            finalize_middleware_response(response, run.rewritten_request.as_ref(), &run.state);
+        let persona_marker = finalized
+            .observations
+            .rewrites
+            .iter()
+            .find(|rewrite| {
+                rewrite.kind
+                    == crate::coding::proxy_gateway::runtime::observations::REWRITE_BUILTIN_PERSONA
+            })
+            .expect("persona rewrite marker");
+        assert_eq!(persona_marker.detail.as_deref(), Some("Test Persona"));
+    }
+
+    #[tokio::test]
+    async fn persona_rewrite_is_inert_when_disabled() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // The persona exists but the engine was never enabled: the hot-path
+        // gate must keep it out of every request.
+        let manager = persona_test_manager(&db, &root, json!({"enabled": false}));
+        assert!(!manager.personas().is_enabled());
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        let plugin_route = match_plugin_route("/plugin/demo/v1/messages").expect("plugin route");
+        let route = plugin_gateway_route(&plugin_route);
+        let request = plugin_persona_request(
+            "/plugin/demo/v1/messages",
+            &json!({
+                "model": "m",
+                "stream": true,
+                "system": "You are Claude Code.",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        );
+
+        let run = begin_request_middleware(&context, &request, &route, true)
+            .await
+            .unwrap_or_else(|_| panic!("middleware should not reject"));
+        assert!(run.rewritten_request.is_none());
+        assert!(run.state.persona_rewrite().is_none());
+        assert!(run.state.request_rewrites().is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugin_route_persona_target_is_provider_scoped_not_pipeline_cli() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = persona_test_manager(
+            &db,
+            &root,
+            json!({
+                "enabled": true,
+                "activePersonaId": "test-persona",
+                "defaultMode": "strict",
+                "scopeMode": "include",
+                "scopeTargets": ["kimi"],
+            }),
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager.clone());
+
+        let plugin_route =
+            match_plugin_route("/plugin/demo/v1/chat/completions").expect("plugin route");
+        let route = plugin_gateway_route(&plugin_route);
+        assert_eq!(route.cli_key, GatewayCliKey::Kimi);
+        let request = plugin_persona_request(
+            "/plugin/demo/v1/chat/completions",
+            &json!({
+                "model": "m",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        );
+        // The route borrows Kimi's chat pipeline, but its persona scope key is
+        // the plugin provider, so an `include: ["kimi"]` scope must not match.
+        assert_eq!(route.persona_target_key(&request), "plugin:demo");
+        let run = begin_request_middleware(&context, &request, &route, true)
+            .await
+            .unwrap_or_else(|_| panic!("middleware should not reject"));
+        assert!(
+            run.rewritten_request.is_none(),
+            "a kimi-only scope must not rewrite a /plugin/demo route"
+        );
+
+        // Widening the scope to the plugin provider id makes the same request
+        // eligible, proving the first miss was the scope key, not a broken body.
+        crate::plugins::personas::save_persona_settings(
+            manager.db(),
+            json!({"scopeTargets": ["plugin:demo"]}),
+        )
+        .expect("update scope");
+        manager
+            .personas()
+            .refresh(manager.db())
+            .expect("refresh persona runtime");
+        let run = begin_request_middleware(&context, &request, &route, true)
+            .await
+            .unwrap_or_else(|_| panic!("middleware should not reject"));
+        assert!(run.rewritten_request.is_some());
+
+        let agent_route = match_agent_route("/agent/my_agent/v1/messages")
+            .expect("agent route")
+            .into_gateway_route();
+        assert_eq!(agent_route.persona_target_key(&request), "agent:my_agent");
     }
 
     #[test]

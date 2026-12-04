@@ -10,6 +10,7 @@ import {
   Route,
   Store,
   Terminal,
+  UserCog,
   Users,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -23,6 +24,7 @@ const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
   installed: <PackageCheck size={15} aria-hidden="true" />,
   accounts: <Users size={15} aria-hidden="true" />,
   routes: <Route size={15} aria-hidden="true" />,
+  personas: <UserCog size={15} aria-hidden="true" />,
   market: <Store size={15} aria-hidden="true" />,
   runtime: <Terminal size={15} aria-hidden="true" />,
 };

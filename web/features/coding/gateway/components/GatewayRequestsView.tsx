@@ -99,6 +99,7 @@ const REWRITE_KIND_LABEL_KEYS: Record<string, string> = {
   plugin_middleware_provider: 'gateway.page.requests.rewriteKinds.pluginMiddlewareProvider',
   plugin_middleware_response: 'gateway.page.requests.rewriteKinds.pluginMiddlewareResponse',
   plugin_provider_fetch: 'gateway.page.requests.rewriteKinds.pluginProviderFetch',
+  persona_rewrite: 'gateway.page.requests.rewriteKinds.personaRewrite',
 };
 
 const EXPORT_NOTICE_DURATION_MS = 3000;

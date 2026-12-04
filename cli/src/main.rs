@@ -6,8 +6,10 @@ use std::io::Read;
 
 use args::{
     ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
-    GatewayCommand, ModelCommand, PluginCommand, PluginSettingsFields, PromptCommand,
-    ProviderCommand, ProviderFields, RouteCommand, RouteFields, TakeoverMode,
+    GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
+    PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
+    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PromptCommand, ProviderCommand,
+    ProviderFields, RouteCommand, RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -106,6 +108,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Gateway { command } => run_gateway(cli, command),
         Command::Route { command } => run_route(cli, command),
         Command::Channel { command } => run_channel(cli, command),
+        Command::Persona { command } => run_persona(cli, command),
     }
 }
 
@@ -1007,6 +1010,337 @@ fn run_channel(cli: &Cli, command: &ChannelCommand) -> Result<Value, Failure> {
     }
 }
 
+fn run_persona(cli: &Cli, command: &PersonaCommand) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    match command {
+        PersonaCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/personas", None)?
+            .body),
+        PersonaCommand::Get { id } => Ok(client
+            .request(
+                Method::Get,
+                &format!("/v1/plugins/personas/{}", encode_segment(id)),
+                None,
+            )?
+            .body),
+        PersonaCommand::Create { fields } => {
+            let body = persona_create_body(fields)?;
+            Ok(client
+                .request(Method::Post, "/v1/plugins/personas", Some(&body))?
+                .body)
+        }
+        PersonaCommand::Update { id, fields } => {
+            let body = persona_update_body(fields)?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!("/v1/plugins/personas/{}", encode_segment(id)),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PersonaCommand::Delete { id } => Ok(client
+            .request(
+                Method::Delete,
+                &format!("/v1/plugins/personas/{}", encode_segment(id)),
+                None,
+            )?
+            .body),
+        PersonaCommand::Use { id, no_enable } => {
+            let mut body = json!({ "activePersonaId": id });
+            if !no_enable {
+                body["enabled"] = json!(true);
+            }
+            Ok(client
+                .request(Method::Put, "/v1/plugins/persona-settings", Some(&body))?
+                .body)
+        }
+        PersonaCommand::Mode { mode } => {
+            let body = json!({ "defaultMode": persona_mode_value(*mode) });
+            Ok(client
+                .request(Method::Put, "/v1/plugins/persona-settings", Some(&body))?
+                .body)
+        }
+        PersonaCommand::Enable => Ok(client
+            .request(
+                Method::Put,
+                "/v1/plugins/persona-settings",
+                Some(&json!({ "enabled": true })),
+            )?
+            .body),
+        PersonaCommand::Disable => Ok(client
+            .request(
+                Method::Put,
+                "/v1/plugins/persona-settings",
+                Some(&json!({ "enabled": false })),
+            )?
+            .body),
+        PersonaCommand::Settings { fields } => {
+            let patch = persona_settings_patch(fields)?;
+            // Only a bare `persona settings` is a read. An explicit
+            // `--json-body` (even `{}`) is a write and lets the server report
+            // the empty patch.
+            let empty_without_body =
+                fields.json_body.is_none() && patch.as_object().is_some_and(|object| object.is_empty());
+            if empty_without_body {
+                Ok(client
+                    .request(Method::Get, "/v1/plugins/persona-settings", None)?
+                    .body)
+            } else {
+                Ok(client
+                    .request(Method::Put, "/v1/plugins/persona-settings", Some(&patch))?
+                    .body)
+            }
+        }
+        PersonaCommand::Import { fields } => {
+            let body = persona_import_body(fields)?;
+            Ok(client
+                .request(Method::Post, "/v1/plugins/personas/import", Some(&body))?
+                .body)
+        }
+        PersonaCommand::Push { id, cli_keys } => {
+            let cli_keys = cli_keys
+                .iter()
+                .map(|key| key.trim())
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            if cli_keys.is_empty() {
+                return Err(Failure::Usage(
+                    "persona push needs at least one non-empty --cli key".to_string(),
+                ));
+            }
+            let body = json!({ "cliKeys": cli_keys });
+            Ok(client
+                .request(
+                    Method::Post,
+                    &format!("/v1/plugins/personas/{}/push", encode_segment(id)),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PersonaCommand::Targets { kind } => {
+            let target = match kind {
+                PersonaTargetKind::Gateway => "gateway",
+                PersonaTargetKind::Prompt => "prompt",
+            };
+            Ok(client
+                .request(
+                    Method::Get,
+                    &format!("/v1/plugins/personas/targets/{target}"),
+                    None,
+                )?
+                .body)
+        }
+    }
+}
+
+fn persona_mode_value(mode: PersonaMode) -> &'static str {
+    match mode {
+        PersonaMode::Replace => "replace",
+        PersonaMode::Strict => "strict",
+        PersonaMode::Append => "append",
+        PersonaMode::Off => "off",
+    }
+}
+
+fn persona_append_position_value(position: PersonaAppendPosition) -> &'static str {
+    match position {
+        PersonaAppendPosition::Prepend => "prepend",
+        PersonaAppendPosition::Append => "append",
+    }
+}
+
+fn persona_scope_mode_value(mode: PersonaScopeMode) -> &'static str {
+    match mode {
+        PersonaScopeMode::All => "all",
+        PersonaScopeMode::Include => "include",
+        PersonaScopeMode::Exclude => "exclude",
+    }
+}
+
+fn reject_shared_stdin(file: Option<&str>, json_body: Option<&str>) -> Result<(), Failure> {
+    if file == Some("-") && json_body == Some("-") {
+        return Err(Failure::Usage(
+            "--file - cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn persona_create_body(fields: &PersonaCreateFields) -> Result<Value, Failure> {
+    reject_shared_stdin(fields.file.as_deref(), fields.json_body.as_deref())?;
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    body["id"] = json!(fields.id);
+    body["name"] = json!(fields.name);
+    if let Some(description) = &fields.description {
+        body["description"] = json!(description);
+    }
+    if let Some(harness) = &fields.harness {
+        body["harness"] = json!(split_csv_list(harness));
+    }
+    if let Some(model) = &fields.model {
+        body["model"] = json!(split_csv_list(model));
+    }
+    if let Some(order) = fields.order {
+        body["sortOrder"] = json!(order);
+    }
+    apply_persona_body(
+        &mut body,
+        fields.body.as_deref(),
+        fields.file.as_deref(),
+        fields.json_body.as_deref(),
+    )?;
+    if body
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none()
+    {
+        return Err(Failure::Usage(
+            "persona create requires --body, --file or a non-empty 'body' in --json-body"
+                .to_string(),
+        ));
+    }
+    Ok(body)
+}
+
+fn persona_update_body(fields: &PersonaUpdateFields) -> Result<Value, Failure> {
+    reject_shared_stdin(fields.file.as_deref(), fields.json_body.as_deref())?;
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    let mut changed = fields.json_body.is_some();
+    if let Some(name) = &fields.name {
+        body["name"] = json!(name);
+        changed = true;
+    }
+    if let Some(description) = &fields.description {
+        body["description"] = json!(description);
+        changed = true;
+    }
+    if let Some(harness) = &fields.harness {
+        body["harness"] = json!(split_csv_list(harness));
+        changed = true;
+    }
+    if let Some(model) = &fields.model {
+        body["model"] = json!(split_csv_list(model));
+        changed = true;
+    }
+    if let Some(order) = fields.order {
+        body["sortOrder"] = json!(order);
+        changed = true;
+    }
+    if fields.body.is_some() || fields.file.is_some() {
+        apply_persona_body(
+            &mut body,
+            fields.body.as_deref(),
+            fields.file.as_deref(),
+            fields.json_body.as_deref(),
+        )?;
+        changed = true;
+    }
+    if !changed {
+        return Err(Failure::Usage(
+            "persona update needs --name, --description, --body/--file or --json-body".to_string(),
+        ));
+    }
+    Ok(body)
+}
+
+fn apply_persona_body(
+    body: &mut Value,
+    text: Option<&str>,
+    file: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<(), Failure> {
+    if let Some(file) = file {
+        if file == "-" && json_body == Some("-") {
+            return Err(Failure::Usage(
+                "--file - cannot be combined with --json-body - (both read stdin)".to_string(),
+            ));
+        }
+        body["body"] = json!(read_source(file)?);
+    } else if let Some(text) = text {
+        body["body"] = json!(text);
+    }
+    Ok(())
+}
+
+fn persona_settings_patch(fields: &PersonaSettingsFields) -> Result<Value, Failure> {
+    let mut patch = optional_json_object(fields.json_body.as_deref())?;
+    if let Some(enabled) = fields.enabled {
+        patch["enabled"] = json!(enabled);
+    }
+    if let Some(active) = &fields.active {
+        patch["activePersonaId"] = json!(active);
+    }
+    if let Some(target) = fields.apply_target {
+        patch["applyTarget"] = json!(target.as_api_str());
+    }
+    if let Some(clis) = &fields.sync_prompt_clis {
+        patch["syncPromptClis"] = json!(split_csv_list(clis));
+    }
+    if let Some(mode) = fields.mode {
+        patch["defaultMode"] = json!(persona_mode_value(mode));
+    }
+    if let Some(position) = fields.append_position {
+        patch["appendPosition"] = json!(persona_append_position_value(position));
+    }
+    if let Some(scope) = fields.scope_mode {
+        patch["scopeMode"] = json!(persona_scope_mode_value(scope));
+    }
+    if let Some(targets) = &fields.scope_targets {
+        patch["scopeTargets"] = json!(split_csv_list(targets));
+    }
+    if let Some(skip) = fields.skip_subagents {
+        patch["skipSubagents"] = json!(skip);
+    }
+    if let Some(show) = fields.show_in_tray {
+        patch["showInTray"] = json!(show);
+    }
+    if let Some(mirror) = &fields.github_mirror {
+        patch["githubMirror"] = json!(mirror);
+    }
+    Ok(patch)
+}
+
+fn split_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn persona_import_body(fields: &PersonaImportFields) -> Result<Value, Failure> {
+    let mut body = json!({ "kind": fields.kind.as_api_str() });
+    if let Some(source) = &fields.source {
+        body["source"] = json!(source);
+    }
+    if let Some(dir) = &fields.dir {
+        body["dirPath"] = json!(dir);
+    }
+    if let Some(file) = &fields.file {
+        body["rawMarkdown"] = json!(read_source(file)?);
+    }
+    if let Some(id) = &fields.id {
+        body["id"] = json!(id);
+    }
+    if let Some(name) = &fields.name {
+        body["name"] = json!(name);
+    }
+    if let Some(mirror) = &fields.mirror {
+        body["mirror"] = json!(mirror);
+    }
+    if let Some(overwrite) = fields.overwrite {
+        body["overwrite"] = json!(overwrite);
+    }
+    if fields.clear_mirror {
+        body["clearMirror"] = json!(true);
+    }
+    Ok(body)
+}
+
 fn route_body(fields: &RouteFields) -> Result<Value, Failure> {
     let mut body = optional_json_object(fields.json_body.as_deref())?;
     if let Some(value) = &fields.model_id {
@@ -1795,6 +2129,7 @@ fn bool_text(value: Option<&Value>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::{PersonaApplyTarget, PersonaImportKind};
     use clap::Parser;
 
     fn settings_fields() -> PluginSettingsFields {
@@ -2267,6 +2602,207 @@ mod tests {
             )
             .as_deref(),
             Some("Empty  custom-empty  anthropic  keys=1  routes=0  [disabled]")
+        );
+    }
+
+    fn persona_settings_fields() -> PersonaSettingsFields {
+        PersonaSettingsFields {
+            enabled: None,
+            active: None,
+            apply_target: None,
+            sync_prompt_clis: None,
+            mode: None,
+            append_position: None,
+            scope_mode: None,
+            scope_targets: None,
+            skip_subagents: None,
+            show_in_tray: None,
+            github_mirror: None,
+            json_body: None,
+        }
+    }
+
+    fn persona_create_fields() -> PersonaCreateFields {
+        PersonaCreateFields {
+            id: "demo".to_string(),
+            name: "Demo".to_string(),
+            description: None,
+            body: None,
+            file: None,
+            harness: None,
+            model: None,
+            order: None,
+            json_body: None,
+        }
+    }
+
+    #[test]
+    fn persona_create_body_requires_a_body_and_flags_win() {
+        let fields = PersonaCreateFields {
+            body: Some("Body".to_string()),
+            ..persona_create_fields()
+        };
+        assert_eq!(
+            persona_create_body(&fields).unwrap(),
+            json!({"id": "demo", "name": "Demo", "body": "Body"})
+        );
+
+        let error = persona_create_body(&persona_create_fields()).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+
+        let fields = PersonaCreateFields {
+            description: Some("Desc".to_string()),
+            body: Some("Body".to_string()),
+            ..persona_create_fields()
+        };
+        assert_eq!(
+            persona_create_body(&fields).unwrap()["description"],
+            "Desc"
+        );
+
+        // A blank body is not a valid persona.
+        let fields = PersonaCreateFields {
+            body: Some("   ".to_string()),
+            ..persona_create_fields()
+        };
+        assert_eq!(persona_create_body(&fields).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn persona_update_body_rejects_an_empty_patch_and_splits_stdin_sources() {
+        let fields = PersonaUpdateFields {
+            name: None,
+            description: None,
+            body: None,
+            file: None,
+            harness: None,
+            model: None,
+            order: None,
+            json_body: None,
+        };
+        assert_eq!(persona_update_body(&fields).unwrap_err().exit_code(), 2);
+
+        let fields = PersonaUpdateFields {
+            name: Some("Renamed".to_string()),
+            description: None,
+            body: None,
+            file: None,
+            harness: None,
+            model: None,
+            order: None,
+            json_body: None,
+        };
+        assert_eq!(
+            persona_update_body(&fields).unwrap(),
+            json!({"name": "Renamed"})
+        );
+
+        let fields = PersonaUpdateFields {
+            name: None,
+            description: None,
+            body: None,
+            file: Some("-".to_string()),
+            harness: None,
+            model: None,
+            order: None,
+            json_body: Some("-".to_string()),
+        };
+        let err = persona_update_body(&fields).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(format!("{err:?}").contains("both read stdin"));
+    }
+
+    #[test]
+    fn persona_settings_patch_maps_every_flag() {
+        assert_eq!(
+            persona_settings_patch(&persona_settings_fields()).unwrap(),
+            json!({})
+        );
+
+        let fields = PersonaSettingsFields {
+            enabled: Some(true),
+            active: Some("terse".to_string()),
+            apply_target: Some(PersonaApplyTarget::GatewayAndPrompts),
+            sync_prompt_clis: Some("codex, kimi, codex".to_string()),
+            mode: Some(PersonaMode::Strict),
+            append_position: Some(PersonaAppendPosition::Append),
+            scope_mode: Some(PersonaScopeMode::Include),
+            scope_targets: Some("codex, claude".to_string()),
+            skip_subagents: Some(true),
+            show_in_tray: Some(false),
+            github_mirror: Some("https://gh-proxy.com".to_string()),
+            json_body: None,
+        };
+        assert_eq!(
+            persona_settings_patch(&fields).unwrap(),
+            json!({
+                "enabled": true,
+                "activePersonaId": "terse",
+                "applyTarget": "gateway_and_prompts",
+                "syncPromptClis": ["codex", "kimi", "codex"],
+                "defaultMode": "strict",
+                "appendPosition": "append",
+                "scopeMode": "include",
+                "scopeTargets": ["codex", "claude"],
+                "skipSubagents": true,
+                "showInTray": false,
+                "githubMirror": "https://gh-proxy.com",
+            })
+        );
+
+        // An explicit empty string clears the sync list.
+        let fields = PersonaSettingsFields {
+            apply_target: Some(PersonaApplyTarget::GatewayOnly),
+            sync_prompt_clis: Some(String::new()),
+            ..persona_settings_fields()
+        };
+        assert_eq!(
+            persona_settings_patch(&fields).unwrap(),
+            json!({
+                "applyTarget": "gateway_only",
+                "syncPromptClis": [],
+            })
+        );
+    }
+
+    #[test]
+    fn persona_import_body_uses_the_api_kind_names() {
+        let fields = PersonaImportFields {
+            kind: PersonaImportKind::LocalDir,
+            source: None,
+            dir: Some("./personas".to_string()),
+            file: None,
+            id: None,
+            name: None,
+            mirror: None,
+            overwrite: Some(false),
+            clear_mirror: false,
+        };
+        assert_eq!(
+            persona_import_body(&fields).unwrap(),
+            json!({"kind": "local_dir", "dirPath": "./personas", "overwrite": false})
+        );
+
+        let fields = PersonaImportFields {
+            kind: PersonaImportKind::Github,
+            source: Some("owner/repo".to_string()),
+            dir: None,
+            file: None,
+            id: Some("demo".to_string()),
+            name: Some("Demo".to_string()),
+            mirror: Some(String::new()),
+            overwrite: None,
+            clear_mirror: false,
+        };
+        assert_eq!(
+            persona_import_body(&fields).unwrap(),
+            json!({
+                "kind": "github",
+                "source": "owner/repo",
+                "id": "demo",
+                "name": "Demo",
+                "mirror": "",
+            })
         );
     }
 

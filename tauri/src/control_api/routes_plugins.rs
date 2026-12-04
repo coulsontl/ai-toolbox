@@ -67,9 +67,13 @@ pub async fn dispatch(
     query: &HashMap<String, String>,
     body: Value,
 ) -> ApiResult<Value> {
-    // Reserved routing namespaces (`model-routes`, `model-router`,
-    // `custom-channels`) must be dispatched before every plugin `:id` arm;
-    // otherwise `GET /v1/plugins/model-routes` would be read as a plugin id.
+    // Reserved namespaces (`personas`, `persona-settings`, `model-routes`,
+    // `model-router`, `custom-channels`) must be dispatched before every
+    // plugin `:id` arm; otherwise `GET /v1/plugins/personas` would be read as
+    // a plugin id.
+    if super::routes_plugins_personas::is_persona_route(segments) {
+        return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
+    }
     if super::routes_plugins_routing::is_routing_route(segments) {
         return super::routes_plugins_routing::dispatch(context, method, segments, &body).await;
     }

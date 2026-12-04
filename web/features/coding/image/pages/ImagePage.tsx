@@ -80,9 +80,7 @@ import {
 } from '../utils/modelProfile';
 import {
   getImageProviderProfile,
-  getImageReferenceLimit,
   IMAGE_PROVIDER_KIND_OPTIONS,
-  isImageReferenceMimeTypeAllowed,
 } from '../utils/providerProfile';
 import { normalizeImageSize } from '../utils/sizeUtils';
 import {
@@ -182,6 +180,8 @@ const MODERATION_OPTIONS = [
   { value: 'low', label: 'Low' },
   { value: 'auto', label: 'Auto' },
 ];
+
+const MAX_REFERENCE_COUNT = 16;
 
 const createDefaultFormState = (): FormState => ({
   prompt: '',
@@ -577,7 +577,6 @@ const ImagePage: React.FC = () => {
     [channels, selectedChannelOption?.id]
   );
   const selectedProviderKind = selectedChannel?.provider_kind ?? 'openai_compatible';
-  const maxReferenceCount = getImageReferenceLimit(selectedProviderKind);
 
   const editingChannel = React.useMemo(
     () => channels.find((channel) => channel.id === editingChannelId) ?? null,
@@ -615,14 +614,6 @@ const ImagePage: React.FC = () => {
       ),
     [formState.modelId, selectedModelOption?.label, selectedProviderKind]
   );
-
-  React.useEffect(() => {
-    setReferences((currentReferences) =>
-      currentReferences.length > maxReferenceCount
-        ? currentReferences.slice(-maxReferenceCount)
-        : currentReferences
-    );
-  }, [maxReferenceCount]);
 
   React.useEffect(() => {
     setFormState((currentFormState) => {
@@ -770,13 +761,7 @@ const ImagePage: React.FC = () => {
   }, [t]);
 
   const handleAddFiles = React.useCallback(async (files: File[]) => {
-    const imageFiles = files.filter((file) => file.type.startsWith('image/'));
-    const acceptedFiles = imageFiles.filter((file) =>
-      isImageReferenceMimeTypeAllowed(selectedProviderKind, file.type)
-    );
-    if (acceptedFiles.length < imageFiles.length) {
-      message.error(t('image.errors.referenceFormatUnsupported'));
-    }
+    const acceptedFiles = files.filter((file) => file.type.startsWith('image/'));
     const nextReferences = await Promise.all(
       acceptedFiles.map(async (file) => {
         const base64Data = await fileToBase64DataUrl(file);
@@ -790,9 +775,9 @@ const ImagePage: React.FC = () => {
       })
     );
     setReferences((currentReferences) => (
-      [...currentReferences, ...nextReferences].slice(0, maxReferenceCount)
+      [...currentReferences, ...nextReferences].slice(0, MAX_REFERENCE_COUNT)
     ));
-  }, [maxReferenceCount, message, selectedProviderKind, t]);
+  }, []);
 
   const handleGenerate = async () => {
     if (!formState.prompt.trim()) {
@@ -821,7 +806,7 @@ const ImagePage: React.FC = () => {
       channel_id: formState.channelId,
       model_id: formState.modelId,
       params: {
-        size: selectedParameterVisibility.size ? formState.size : 'auto',
+        size: formState.size,
         quality: formState.quality,
         output_format: formState.outputFormat,
         output_compression:
@@ -898,7 +883,7 @@ const ImagePage: React.FC = () => {
     try {
       const reference = await assetToLocalReferenceImage(outputAsset);
       setReferences((currentReferences) => (
-        [...currentReferences, reference].slice(-maxReferenceCount)
+        [...currentReferences, reference].slice(-MAX_REFERENCE_COUNT)
       ));
       setFormState((currentFormState) => ({
         ...currentFormState,
@@ -1185,18 +1170,16 @@ const ImagePage: React.FC = () => {
                   )}
                 </div>
 
-                {selectedParameterVisibility.size && (
-                  <div className={styles.paramField}>
-                    <span className={styles.paramLabel}>{t('image.fields.size')}</span>
-                    <button
-                      type="button"
-                      className={`${styles.sizeTrigger} ${styles.paramSizeButton}`}
-                      onClick={() => setSizePickerOpen(true)}
-                    >
-                      {normalizeImageSize(formState.size) || 'auto'}
-                    </button>
-                  </div>
-                )}
+                <div className={styles.paramField}>
+                  <span className={styles.paramLabel}>{t('image.fields.size')}</span>
+                  <button
+                    type="button"
+                    className={`${styles.sizeTrigger} ${styles.paramSizeButton}`}
+                    onClick={() => setSizePickerOpen(true)}
+                  >
+                    {normalizeImageSize(formState.size) || 'auto'}
+                  </button>
+                </div>
 
                 {selectedParameterVisibility.quality && (
                   <div className={styles.paramField}>
@@ -1332,7 +1315,7 @@ const ImagePage: React.FC = () => {
                 <Space direction="vertical" size={12} style={{ width: '100%' }}>
                   <div className={styles.referenceHeader}>
                     <span className={styles.referenceCount}>
-                      {t('image.referenceCount', { count: references.length, max: maxReferenceCount })}
+                      {t('image.referenceCount', { count: references.length, max: MAX_REFERENCE_COUNT })}
                     </span>
                   </div>
                   <Upload.Dragger
@@ -1468,7 +1451,7 @@ const ImagePage: React.FC = () => {
                           setReferences((currentReferences) => [
                             ...currentReferences,
                             reference,
-                          ].slice(-maxReferenceCount));
+                          ].slice(-MAX_REFERENCE_COUNT));
                           setFormState((currentFormState) => ({
                             ...currentFormState,
                             mode: 'image_to_image',

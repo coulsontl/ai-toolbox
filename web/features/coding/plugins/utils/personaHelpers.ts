@@ -1,0 +1,519 @@
+/**
+ * Pure helpers behind the prompt-persona workspace.
+ *
+ * The persona engine lives in Rust (`tauri/src/plugins/personas.rs`); this
+ * module only mirrors its markdown/frontmatter parsing, id validation and a
+ * few label/summary helpers so the UI can stay deterministic and testable
+ * without React or Tauri.
+ */
+
+import type { TFunction } from 'i18next';
+import type {
+  PersonaAppendPosition,
+  PersonaApplyTarget,
+  PersonaMode,
+  PersonaScopeMode,
+  PersonaSettings,
+} from '@/services';
+
+/** Parsed YAML frontmatter of a persona markdown document. */
+export interface PersonaFrontmatter {
+  /** The document started with a `---` block. */
+  hasFrontmatter: boolean;
+  /** Explicit id, empty when the block has none. */
+  id: string;
+  /** `name`, falling back to `title`. */
+  name: string;
+  /** `description`, falling back to `desc`. */
+  description: string;
+  /** Numeric sorting weight from `order`; `null` when absent or invalid. */
+  order: number | null;
+  /** Tool globs from `harness`; empty means any tool. */
+  harness: string[];
+  /** Model globs from `model`; empty means any model. */
+  model: string[];
+  /** Document body with the frontmatter block removed and trimmed. */
+  body: string;
+}
+
+const PERSONA_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+const RESERVED_PERSONA_IDS = new Set(['active', '.active', '..']);
+
+/** Frontmatter keys whose value is a tool/model glob list. */
+const GLOB_LIST_KEYS = new Set(['harness', 'model']);
+
+const EMPTY_FRONTMATTER: PersonaFrontmatter = {
+  hasFrontmatter: false,
+  id: '',
+  name: '',
+  description: '',
+  order: null,
+  harness: [],
+  model: [],
+  body: '',
+};
+
+const unquoteFrontmatterValue = (value: string): string =>
+  value.trim().replace(/^['"]|['"]$/g, '');
+
+/**
+ * Split a markdown document into its leading YAML frontmatter block and body.
+ *
+ * Mirrors `parse_persona_markdown` in the Rust importer: only a block that
+ * starts at byte zero and closes on a `---` line is treated as frontmatter.
+ */
+const splitFrontmatter = (raw: string): { head: string; body: string; found: boolean } => {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    return { head: '', body: normalized.trim(), found: false };
+  }
+  const rest = normalized.slice(4);
+  const end = rest.indexOf('\n---');
+  if (end === -1) {
+    return { head: '', body: normalized.trim(), found: false };
+  }
+  return {
+    head: rest.slice(0, end).trim(),
+    body: rest.slice(end + 4).trim(),
+    found: true,
+  };
+};
+
+/** Return the markdown body with a leading frontmatter block removed. */
+export const stripPersonaFrontmatter = (raw: string): string => splitFrontmatter(raw).body;
+
+/** Split an inline (`[a, b]`) or comma-separated frontmatter glob value. */
+const parseFrontmatterGlobValue = (value: string): string[] => {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const inner = trimmed.startsWith('[') && trimmed.endsWith(']')
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  return inner
+    .split(',')
+    .map((item) => unquoteFrontmatterValue(item))
+    .filter(Boolean);
+};
+
+const parseFrontmatterOrder = (value: string | undefined): number | null => {
+  if (!value) {
+    return null;
+  }
+  const parsed = Number(unquoteFrontmatterValue(value));
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+/**
+ * Parse persona metadata from a markdown document.
+ *
+ * Reads flat `key: value` lines plus `harness` / `model` glob lists written
+ * either inline (`[a, b]`, `a, b`) or as block sequences (`- item`). Nested
+ * objects are ignored because they cannot be persona metadata.
+ */
+export const parsePersonaFrontmatter = (raw: string): PersonaFrontmatter => {
+  const { head, body, found } = splitFrontmatter(raw);
+  if (!found) {
+    return { ...EMPTY_FRONTMATTER, body };
+  }
+
+  const metadata = new Map<string, string>();
+  const globLists = new Map<string, string[]>();
+  let currentGlobKey: string | null = null;
+  for (const line of head.split('\n')) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine) {
+      continue;
+    }
+    if (trimmedLine.startsWith('- ')) {
+      if (currentGlobKey) {
+        const item = unquoteFrontmatterValue(trimmedLine.slice(2));
+        if (item) {
+          globLists.get(currentGlobKey)!.push(item);
+        }
+      }
+      continue;
+    }
+    currentGlobKey = null;
+    const separator = line.indexOf(':');
+    if (separator <= 0) {
+      continue;
+    }
+    const key = line.slice(0, separator).trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(key)) {
+      continue;
+    }
+    const value = line.slice(separator + 1).trim();
+    if (GLOB_LIST_KEYS.has(key)) {
+      globLists.set(key, parseFrontmatterGlobValue(value));
+      currentGlobKey = key;
+      continue;
+    }
+    if (!value || value.startsWith('[') || value.startsWith('{')) {
+      continue;
+    }
+    metadata.set(key, unquoteFrontmatterValue(value));
+  }
+
+  return {
+    hasFrontmatter: true,
+    id: metadata.get('id') ?? '',
+    name: metadata.get('name') ?? metadata.get('title') ?? '',
+    description: metadata.get('description') ?? metadata.get('desc') ?? '',
+    order: parseFrontmatterOrder(metadata.get('order')),
+    harness: globLists.get('harness') ?? [],
+    model: globLists.get('model') ?? [],
+    body,
+  };
+};
+
+/** Case-insensitive search over name, id and description. */
+export const filterPersonas = <T extends Pick<PersonaRecordLike, 'id' | 'name' | 'description'>>(
+  list: T[],
+  query: string,
+): T[] => {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return list;
+  }
+  return list.filter((persona) => (
+    persona.id.toLowerCase().includes(needle)
+    || persona.name.toLowerCase().includes(needle)
+    || persona.description.toLowerCase().includes(needle)
+  ));
+};
+
+interface PersonaRecordLike {
+  id: string;
+  name: string;
+  description: string;
+}
+
+/** True when the id satisfies the Rust validator (`validate_persona_id`). */
+export const isValidPersonaId = (id: string): boolean => {
+  const trimmed = id.trim();
+  return PERSONA_ID_PATTERN.test(trimmed)
+    && !trimmed.includes('..')
+    && !RESERVED_PERSONA_IDS.has(trimmed);
+};
+
+/**
+ * Derive a safe id from a display name or file stem.
+ *
+ * Used only to prefill the import dialog; the Rust importer performs the same
+ * normalization again before storing.
+ */
+export const sanitizePersonaId = (value: string): string => {
+  const raw = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!raw || RESERVED_PERSONA_IDS.has(raw)) {
+    return '';
+  }
+  const withPrefix = /^[a-z0-9]/.test(raw) ? raw : `p-${raw}`;
+  return withPrefix.slice(0, 64).replace(/[^a-z0-9._-]+$/g, '');
+};
+
+/** Number of tools with a persona or mode override. */
+export const countPersonaOverrides = (
+  settings: Pick<PersonaSettings, 'overrides'>,
+): number => Object.values(settings.overrides ?? {}).filter((entry) => (
+  Boolean(entry?.personaId?.trim()) || Boolean(entry?.mode?.trim())
+)).length;
+
+/** Number of CLIs whose global prompt presets follow the active persona. */
+export const countPersonaPromptSyncTargets = (
+  settings: Pick<PersonaSettings, 'syncPromptClis'>,
+): number => (settings.syncPromptClis ?? []).length;
+
+/**
+ * Split a comma-separated glob input into a clean list.
+ *
+ * Accepts English and Chinese commas plus newlines; blanks and duplicates are
+ * dropped so `formatGlobListInput` can round-trip the result.
+ */
+export const parseGlobListInput = (raw: string): string[] => {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const part of raw.split(/[,，\n]/)) {
+    const item = part.trim();
+    if (!item || seen.has(item)) {
+      continue;
+    }
+    seen.add(item);
+    items.push(item);
+  }
+  return items;
+};
+
+/** Render a stored glob list back into the comma-separated input form. */
+export const formatGlobListInput = (list?: string[]): string =>
+  (list ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join(', ');
+
+/** Gateway target keys whose override points at this persona. */
+export const findPersonaOverrideReferrers = (
+  settings: Pick<PersonaSettings, 'overrides'>,
+  personaId: string,
+): string[] => Object.entries(settings.overrides ?? {})
+  .filter(([, entry]) => entry?.personaId?.trim() === personaId)
+  .map(([key]) => key);
+
+/**
+ * Scope/override keys that no longer match a known gateway target.
+ *
+ * Historical settings can keep keys for removed tools or currently invisible
+ * targets; the drawer offers a one-click cleanup for them.
+ */
+export const findStalePersonaTargetKeys = (
+  settings: Pick<PersonaSettings, 'scopeTargets' | 'overrides'>,
+  knownTargetKeys: string[],
+): string[] => {
+  const known = new Set(knownTargetKeys);
+  const stale: string[] = [];
+  const seen = new Set<string>();
+  const consider = (key: string) => {
+    if (known.has(key) || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    stale.push(key);
+  };
+  for (const key of settings.scopeTargets ?? []) {
+    consider(key);
+  }
+  for (const key of Object.keys(settings.overrides ?? {})) {
+    consider(key);
+  }
+  return stale;
+};
+
+/** Localized label for a CLI global prompt target's file layer. */
+export const personaPromptLayerLabel = (
+  layer: string | undefined,
+  t: TFunction,
+): string => {
+  if (layer === 'system') {
+    return t('plugins.personas.promptLayer.system');
+  }
+  if (layer === 'rules') {
+    return t('plugins.personas.promptLayer.rules');
+  }
+  if (layer === 'user_context') {
+    return t('plugins.personas.promptLayer.userContext');
+  }
+  return layer ?? '';
+};
+
+type PersonaScopeSummaryInput =
+  Pick<PersonaSettings, 'scopeMode' | 'scopeTargets' | 'overrides'>
+  & Partial<Pick<PersonaSettings, 'applyTarget' | 'syncPromptClis'>>;
+
+/** Localized one-line description of the current global scope. */
+export const formatPersonaScopeSummary = (
+  settings: PersonaScopeSummaryInput,
+  t: TFunction,
+): string => {
+  const overrideCount = countPersonaOverrides(settings);
+  let summary: string;
+  if (settings.scopeMode === 'include') {
+    summary = t('plugins.personas.scope.summaryInclude', {
+      count: settings.scopeTargets.length,
+      overrides: overrideCount,
+    });
+  } else if (settings.scopeMode === 'exclude') {
+    summary = t('plugins.personas.scope.summaryExclude', {
+      count: settings.scopeTargets.length,
+      overrides: overrideCount,
+    });
+  } else {
+    summary = overrideCount > 0
+      ? t('plugins.personas.scope.summaryAllOverrides', { count: overrideCount })
+      : t('plugins.personas.scope.summaryAll');
+  }
+
+  if (settings.applyTarget !== 'gateway_and_prompts') {
+    return summary;
+  }
+  return `${summary} · ${t('plugins.personas.scope.summaryPromptSync', {
+    count: countPersonaPromptSyncTargets({ syncPromptClis: settings.syncPromptClis ?? [] }),
+  })}`;
+};
+
+/** Label for the compact "how personas apply" segmented control. */
+export const personaApplyTargetLabel = (
+  target: PersonaApplyTarget,
+  t: TFunction,
+): string => (
+  target === 'gateway_and_prompts'
+    ? t('plugins.personas.applyTarget.gatewayAndPrompts')
+    : t('plugins.personas.applyTarget.gatewayOnly')
+);
+
+export const personaModeLabel = (mode: PersonaMode, t: TFunction): string => {
+  if (mode === 'strict') {
+    return t('plugins.personas.mode.strict');
+  }
+  if (mode === 'append') {
+    return t('plugins.personas.mode.append');
+  }
+  if (mode === 'off') {
+    return t('plugins.personas.mode.off');
+  }
+  return t('plugins.personas.mode.replace');
+};
+
+export const personaModeDescription = (mode: PersonaMode, t: TFunction): string => {
+  if (mode === 'strict') {
+    return t('plugins.personas.mode.strictHint');
+  }
+  if (mode === 'append') {
+    return t('plugins.personas.mode.appendHint');
+  }
+  if (mode === 'off') {
+    return t('plugins.personas.mode.offHint');
+  }
+  return t('plugins.personas.mode.replaceHint');
+};
+
+export const personaScopeModeLabel = (mode: PersonaScopeMode, t: TFunction): string => {
+  if (mode === 'include') {
+    return t('plugins.personas.scope.modeInclude');
+  }
+  if (mode === 'exclude') {
+    return t('plugins.personas.scope.modeExclude');
+  }
+  return t('plugins.personas.scope.modeAll');
+};
+
+export const personaAppendPositionLabel = (
+  position: PersonaAppendPosition,
+  t: TFunction,
+): string => (
+  position === 'append'
+    ? t('plugins.personas.scope.append')
+    : t('plugins.personas.scope.prepend')
+);
+
+/** The four wire protocols the preview dialog can exercise. */
+export type PersonaPreviewProtocol =
+  | 'anthropic'
+  | 'openai_chat'
+  | 'openai_responses'
+  | 'gemini';
+
+/**
+ * Ready-to-run sample requests for the effect preview.
+ *
+ * Each body resembles what the corresponding CLI sends, including the system
+ * prompt carriers the persona rewrite targets (`system` blocks with
+ * `cache_control`, `system`/`developer` chat messages, Responses
+ * `instructions` and Gemini `systemInstruction`).
+ */
+export const DEFAULT_PREVIEW_SAMPLES: Record<
+  PersonaPreviewProtocol,
+  Record<string, unknown>
+> = {
+  anthropic: {
+    model: 'claude-sonnet-4-5',
+    max_tokens: 4096,
+    stream: true,
+    system: [
+      {
+        type: 'text',
+        text: "You are Claude Code, Anthropic's official CLI tool for Claude. You help users with software engineering tasks.",
+        cache_control: { type: 'ephemeral' },
+      },
+    ],
+    messages: [
+      {
+        role: 'user',
+        content: '帮我审阅一下这个 PR 的改动，重点看错误处理。',
+      },
+    ],
+    tools: [
+      {
+        name: 'read_file',
+        description: 'Read a file from the workspace.',
+        input_schema: {
+          type: 'object',
+          properties: { path: { type: 'string' } },
+          required: ['path'],
+        },
+      },
+    ],
+  },
+  openai_chat: {
+    model: 'gpt-5.1',
+    stream: true,
+    messages: [
+      {
+        role: 'developer',
+        content: 'You are a helpful coding assistant. Follow the repository conventions.',
+      },
+      {
+        role: 'user',
+        content: '总结一下这次提交引入的回归风险。',
+      },
+    ],
+    temperature: 0.2,
+  },
+  openai_responses: {
+    model: 'gpt-5.1-codex',
+    stream: true,
+    instructions: "You are Codex, OpenAI's coding agent. You work in the user's terminal.",
+    input: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: '定位一下这个测试为什么会偶发失败。',
+          },
+        ],
+      },
+    ],
+    tools: [
+      {
+        type: 'function',
+        name: 'shell',
+        description: 'Run a shell command.',
+        parameters: {
+          type: 'object',
+          properties: { command: { type: 'string' } },
+          required: ['command'],
+        },
+      },
+    ],
+  },
+  gemini: {
+    model: 'gemini-2.5-pro',
+    systemInstruction: {
+      parts: [
+        {
+          text: 'You are Gemini CLI, an interactive CLI agent specializing in software engineering tasks.',
+        },
+      ],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: '解释一下这个函数的时间复杂度。' }],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.3,
+      maxOutputTokens: 4096,
+    },
+  },
+};
+
+/** The built-in sample body as pretty JSON ready for the editor. */
+export const personaPreviewSampleText = (protocol: PersonaPreviewProtocol): string =>
+  JSON.stringify(DEFAULT_PREVIEW_SAMPLES[protocol], null, 2);

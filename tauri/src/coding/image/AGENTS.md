@@ -90,8 +90,6 @@ sequenceDiagram
 
 - MiniMax H3 (`MiniMax-H3-Image` / `MiniMax-H3-Image-Highspeed`, matched case-insensitively) works through an OpenAI-compatible channel with the regional base URL (`https://api.minimax.io` or `https://api.minimax.cn`). Both `/v1/images/generations` and `/v1/images/edits` are non-idempotent: the server can finish and bill images after a client disconnect, and any retry starts and bills a new generation. Keep the client timeout above the 600-second server budget and disable both application and HTTP-level retries for H3. H3 does not accept `quality` or `moderation`; omit them from JSON and multipart request bodies (and their snapshots) instead of forwarding the UI defaults.
 
-- MiniMax image-01 / image-01-live channels use the regional base URL (`https://api.minimax.io` globally, or the China host such as `https://api.minimaxi.com`) and the native `/v1/image_generation` route. Reference images use the `character` subject type; the API currently accepts one JPEG/PNG data URL under 10 MB per request. Persist only redacted data URLs in the job snapshot, then download successful `data.image_urls` without authorization.
-
 ## 跨模块依赖
 
 - 依赖全局 `http_client` 读取代理设置并构建 HTTP client。

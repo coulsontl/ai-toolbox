@@ -1709,6 +1709,7 @@ mod tests {
             query: None,
             agent_id: None,
             source_protocol_override: None,
+            plugin_provider_id: None,
         }
     }
 

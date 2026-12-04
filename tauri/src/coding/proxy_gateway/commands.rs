@@ -24,7 +24,9 @@ use super::types::{
 };
 use super::usage_stats;
 use crate::db::helpers::db_list;
-use crate::db::schema::{Cli, CliConfigKind, DbTable, OrderDirection, OrderField, OrderSpec};
+use crate::db::schema::{
+    Cli, CliConfigKind, DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind,
+};
 use crate::db::{model_pricing_seed, SqliteDbState};
 use chrono::Utc;
 use serde_json::Value;
@@ -1674,10 +1676,11 @@ pub async fn proxy_gateway_model_health_entries(
         None => model_health::list_model_health_items(&paths.model_health_path(), settings)?,
     };
     match load_provider_name_map(&db_state.db()).await {
-        Ok(provider_names) => {
+        Ok((provider_names, custom_channel_names)) => {
             for item in &mut items {
                 item.provider_name = provider_names
                     .get(&(item.cli_key, item.provider_id.clone()))
+                    .or_else(|| custom_channel_names.get(&item.provider_id))
                     .cloned();
             }
         }
@@ -1778,8 +1781,9 @@ fn emit_gateway_cli_wsl_sync_request(app: &tauri::AppHandle, cli_key: GatewayCli
 
 async fn load_provider_name_map(
     db: &SqliteDbState,
-) -> Result<HashMap<(GatewayCliKey, String), String>, String> {
+) -> Result<(HashMap<(GatewayCliKey, String), String>, HashMap<String, String>), String> {
     let mut provider_names = HashMap::new();
+    let mut custom_channel_names = HashMap::new();
     for (cli_key, table) in [
         (GatewayCliKey::Claude, DbTable::CliProvider(Cli::Claude)),
         (GatewayCliKey::ClaudeDesktop, DbTable::CliProvider(Cli::ClaudeDesktop)),
@@ -1834,5 +1838,31 @@ async fn load_provider_name_map(
             provider_names.insert((GatewayCliKey::OpenCode, provider_id.to_string()), name);
         }
     }
-    Ok(provider_names)
+    let custom_records = db.with_conn(|conn| {
+        db_list(
+            conn,
+            DbTable::PluginEntity(PluginEntityKind::CustomChannel),
+            Some(&order),
+        )
+    })?;
+    for record in custom_records {
+        let Some(id) = record
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(name) = record
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        custom_channel_names.insert(id.to_string(), name.to_string());
+    }
+    Ok((provider_names, custom_channel_names))
 }

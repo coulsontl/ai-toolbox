@@ -342,3 +342,5 @@ cd tauri && cargo test
 - [skills-manager](https://github.com/xingkongliang/skills-manager) — MIT
 - [linux.do](https://linux.do)
 - [axonhub](https://github.com/looplj/axonhub) — Apache-2.0（其中 `llm/` 目录为 LGPL-3.0，详见 [NOTICE](NOTICE)）
+- [agent-purge](https://github.com/ZiChuanLan/agent-purge) — MIT
+- [Magpie](https://github.com/magpie-community)

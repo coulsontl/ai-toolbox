@@ -78,6 +78,10 @@ struct TrayTexts {
     no_config: &'static str,
     no_model: &'static str,
     no_tools: &'static str,
+    persona_submenu: &'static str,
+    persona_enabled: &'static str,
+    persona_open_page: &'static str,
+    persona_none: &'static str,
 }
 
 /// Collapse any locale tag to one of the two shipped tray languages.
@@ -173,6 +177,10 @@ fn tray_texts(language: &str) -> TrayTexts {
             no_config: "  No configs",
             no_model: "  No models",
             no_tools: "  No tools",
+            persona_submenu: "Personas",
+            persona_enabled: "Enable Persona Rewrite",
+            persona_open_page: "Manage Personas...",
+            persona_none: "  No personas",
         }
     } else {
         TrayTexts {
@@ -208,6 +216,10 @@ fn tray_texts(language: &str) -> TrayTexts {
             no_config: "  暂无配置",
             no_model: "  暂无模型",
             no_tools: "  暂无工具",
+            persona_submenu: "人设管理",
+            persona_enabled: "启用人设改写",
+            persona_open_page: "管理人设...",
+            persona_none: "  暂无人设",
         }
     }
 }
@@ -225,8 +237,12 @@ const TRAY_SHOW_MENU_ID: &str = "show";
 const TRAY_QUIT_MENU_ID: &str = "app_quit";
 const TRAY_LIGHTWEIGHT_MENU_ID: &str = "lightweight_mode";
 const TRAY_PLUGINS_ACCOUNTS_MENU_ID: &str = "plugins_accounts";
+const TRAY_PERSONA_TOGGLE_ENABLED_MENU_ID: &str = "persona_toggle_enabled";
+const TRAY_PERSONA_OPEN_PAGE_MENU_ID: &str = "persona_open_page";
+const TRAY_PERSONA_SELECT_PREFIX: &str = "persona_select_";
 const GATEWAY_STATISTICS_PATH: &str = "/gateway/statistics";
 const PLUGINS_ACCOUNTS_PATH: &str = "/plugins/accounts";
+const PLUGINS_PERSONAS_PATH: &str = "/plugins/personas";
 /// Emitted after the main window is up when a tray entry navigates to a page.
 /// The payload is the target route, e.g. `/plugins/accounts`.
 const TRAY_NAVIGATE_EVENT: &str = "tray-navigate";
@@ -398,6 +414,54 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 navigate_from_tray(app, GATEWAY_STATISTICS_PATH);
             } else if event_id == TRAY_PLUGINS_ACCOUNTS_MENU_ID {
                 navigate_from_tray(app, PLUGINS_ACCOUNTS_PATH);
+            } else if event_id == TRAY_PERSONA_TOGGLE_ENABLED_MENU_ID {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(manager) =
+                        app_handle.try_state::<crate::plugins::PluginManagerState>()
+                    else {
+                        eprintln!("PluginManagerState is not registered yet");
+                        return;
+                    };
+                    let manager = manager.inner().clone();
+                    let enabled = crate::plugins::personas::get_persona_settings(manager.db())
+                        .map(|settings| settings.enabled)
+                        .unwrap_or(false);
+                    if let Err(error) = crate::plugins::personas::set_persona_enabled(
+                        &app_handle,
+                        &manager,
+                        !enabled,
+                    )
+                    .await
+                    {
+                        eprintln!("Failed to toggle persona rewrite: {error}");
+                    }
+                    let _ = refresh_tray_menus(&app_handle).await;
+                });
+            } else if let Some(persona_id) = persona_id_from_menu_id(&event_id) {
+                let persona_id = persona_id.to_string();
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(manager) =
+                        app_handle.try_state::<crate::plugins::PluginManagerState>()
+                    else {
+                        eprintln!("PluginManagerState is not registered yet");
+                        return;
+                    };
+                    let manager = manager.inner().clone();
+                    if let Err(error) = crate::plugins::personas::set_active_persona(
+                        &app_handle,
+                        &manager,
+                        Some(persona_id),
+                    )
+                    .await
+                    {
+                        eprintln!("Failed to set active persona: {error}");
+                    }
+                    let _ = refresh_tray_menus(&app_handle).await;
+                });
+            } else if event_id == TRAY_PERSONA_OPEN_PAGE_MENU_ID {
+                navigate_from_tray(app, PLUGINS_PERSONAS_PATH);
             } else if event_id == TRAY_LIGHTWEIGHT_MENU_ID {
                 if crate::lightweight::is_lightweight_mode() {
                     if let Err(e) = crate::lightweight::exit_lightweight_mode(app) {
@@ -1611,6 +1675,28 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
         None
     };
 
+    // Persona submenu. Read after every await: menu handles are `!Send`, so
+    // none may stay alive across one. A failed read hides the submenu instead
+    // of failing the whole tray refresh.
+    let persona_menu_data = if is_tab_visible("plugins") {
+        app.try_state::<crate::plugins::PluginManagerState>()
+            .and_then(|manager| {
+                let settings =
+                    crate::plugins::personas::get_persona_settings(manager.db()).ok()?;
+                if !persona_submenu_visible(true, settings.show_in_tray) {
+                    return None;
+                }
+                let personas = crate::plugins::personas::list_personas(manager.db()).ok()?;
+                Some((settings, personas))
+            })
+    } else {
+        None
+    };
+    let persona_submenu = match persona_menu_data.as_ref() {
+        Some((settings, personas)) => Some(build_persona_submenu(app, &texts, settings, personas)?),
+        None => None,
+    };
+
     // OpenClaw model submenu (built early, before non-Send types)
     let openclaw_has_items = openclaw_enabled && !openclaw_model_data.items.is_empty();
     let openclaw_submenu = if openclaw_has_items {
@@ -2225,6 +2311,9 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
     // Plugins tab is enabled.
     if let Some(ref plugins_accounts_item) = plugins_accounts_item {
         menu.append(plugins_accounts_item).map_err(|e| e.to_string())?;
+        if let Some(ref persona_submenu) = persona_submenu {
+            menu.append(persona_submenu).map_err(|e| e.to_string())?;
+        }
         append_separator(&menu)?;
     }
 
@@ -3968,6 +4057,87 @@ impl NamedProviderTrayData for claude_desktop_tray::TrayProviderData {
     }
 }
 
+/// Whether the persona submenu belongs in the tray menu: only while the
+/// Plugins workspace is visible and the user left the tray entry enabled.
+fn persona_submenu_visible(is_plugins_tab_visible: bool, show_in_tray: bool) -> bool {
+    is_plugins_tab_visible && show_in_tray
+}
+
+fn persona_select_menu_id(persona_id: &str) -> String {
+    format!("{TRAY_PERSONA_SELECT_PREFIX}{persona_id}")
+}
+
+fn persona_id_from_menu_id(event_id: &str) -> Option<&str> {
+    event_id.strip_prefix(TRAY_PERSONA_SELECT_PREFIX)
+}
+
+/// Build the Persona submenu: an engine toggle, one checkmark per persona,
+/// and the entry that opens the management page.
+fn build_persona_submenu<R: Runtime>(
+    app: &AppHandle<R>,
+    texts: &TrayTexts,
+    settings: &crate::plugins::personas::PersonaSettings,
+    personas: &[crate::plugins::personas::PersonaRecord],
+) -> Result<Submenu<R>, String> {
+    let submenu = Submenu::with_id(app, "persona_submenu", texts.persona_submenu, true)
+        .map_err(|e| e.to_string())?;
+
+    let toggle_item = CheckMenuItem::with_id(
+        app,
+        TRAY_PERSONA_TOGGLE_ENABLED_MENU_ID,
+        texts.persona_enabled,
+        true,
+        settings.enabled,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    submenu.append(&toggle_item).map_err(|e| e.to_string())?;
+    submenu
+        .append(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    for persona in personas {
+        let menu_item = CheckMenuItem::with_id(
+            app,
+            persona_select_menu_id(&persona.id),
+            &persona.name,
+            true,
+            settings.active_persona_id.as_deref() == Some(persona.id.as_str()),
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        submenu.append(&menu_item).map_err(|e| e.to_string())?;
+    }
+
+    if personas.is_empty() {
+        let empty_item = MenuItem::with_id(
+            app,
+            "persona_none",
+            texts.persona_none,
+            false,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        submenu.append(&empty_item).map_err(|e| e.to_string())?;
+    }
+
+    submenu
+        .append(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    let open_page_item = MenuItem::with_id(
+        app,
+        TRAY_PERSONA_OPEN_PAGE_MENU_ID,
+        texts.persona_open_page,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    submenu.append(&open_page_item).map_err(|e| e.to_string())?;
+
+    Ok(submenu)
+}
+
 /// Append the single Skills entry to the root tray menu
 fn append_skills_submenu<R: Runtime>(
     menu: &Menu<R>,
@@ -4430,5 +4600,143 @@ mod tests {
         assert_eq!(items.len(), 1);
         // Empty-state item is a disabled normal MenuItem (not a check item).
         assert!(items[0].as_check_menuitem().is_none());
+    }
+
+    #[test]
+    fn persona_tray_texts_match_the_shipped_wording() {
+        let en = tray_texts("en-US");
+        assert_eq!(en.persona_submenu, "Personas");
+        assert_eq!(en.persona_enabled, "Enable Persona Rewrite");
+        assert_eq!(en.persona_open_page, "Manage Personas...");
+        assert_eq!(en.persona_none, "  No personas");
+
+        let zh = tray_texts("zh-CN");
+        assert_eq!(zh.persona_submenu, "人设管理");
+        assert_eq!(zh.persona_enabled, "启用人设改写");
+        assert_eq!(zh.persona_open_page, "管理人设...");
+        assert_eq!(zh.persona_none, "  暂无人设");
+    }
+
+    #[test]
+    fn persona_submenu_visible_requires_both_the_plugins_tab_and_the_setting() {
+        assert!(persona_submenu_visible(true, true));
+        assert!(!persona_submenu_visible(true, false));
+        assert!(!persona_submenu_visible(false, true));
+        assert!(!persona_submenu_visible(false, false));
+    }
+
+    #[test]
+    fn persona_menu_ids_round_trip() {
+        for id in ["neutral", "some.persona-v2"] {
+            let menu_id = persona_select_menu_id(id);
+            assert_eq!(menu_id, format!("persona_select_{id}"));
+            assert_eq!(persona_id_from_menu_id(&menu_id), Some(id));
+        }
+
+        // Only the persona-selection prefix may resolve to a persona id.
+        assert_eq!(persona_id_from_menu_id("persona_toggle_enabled"), None);
+        assert_eq!(persona_id_from_menu_id("persona_open_page"), None);
+        assert_eq!(persona_id_from_menu_id("plugins_accounts"), None);
+    }
+
+    fn test_persona(id: &str, name: &str) -> crate::plugins::personas::PersonaRecord {
+        crate::plugins::personas::PersonaRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn persona_submenu_lists_toggle_personas_and_manage_entry() {
+        let app = tauri::test::mock_app();
+        let texts = tray_texts("en-US");
+        let settings = crate::plugins::personas::PersonaSettings {
+            enabled: true,
+            active_persona_id: Some("some.persona-v2".to_string()),
+            ..Default::default()
+        };
+        let personas = vec![
+            test_persona("neutral", "Neutral"),
+            test_persona("some.persona-v2", "Some Persona V2"),
+        ];
+
+        let submenu = build_persona_submenu(app.handle(), &texts, &settings, &personas)
+            .expect("persona submenu");
+        assert_eq!(submenu.id().as_ref(), "persona_submenu");
+        assert_eq!(submenu.text().expect("submenu text"), texts.persona_submenu);
+
+        // toggle, separator, persona, persona, separator, open page
+        let items = submenu.items().expect("submenu items");
+        assert_eq!(items.len(), 6);
+
+        let toggle = items[0].as_check_menuitem().expect("toggle item");
+        assert_eq!(toggle.id().as_ref(), "persona_toggle_enabled");
+        assert_eq!(toggle.text().expect("toggle text"), texts.persona_enabled);
+        assert!(toggle.is_enabled().expect("toggle enabled"));
+        assert!(toggle.is_checked().expect("toggle checked"));
+
+        let neutral = items[2].as_check_menuitem().expect("neutral item");
+        assert_eq!(neutral.id().as_ref(), "persona_select_neutral");
+        assert_eq!(neutral.text().expect("neutral text"), "Neutral");
+        assert!(!neutral.is_checked().expect("neutral checked"));
+
+        let active = items[3].as_check_menuitem().expect("active item");
+        assert_eq!(active.id().as_ref(), "persona_select_some.persona-v2");
+        assert_eq!(active.text().expect("active text"), "Some Persona V2");
+        assert!(active.is_checked().expect("active checked"));
+
+        let open_page = items[5].as_menuitem().expect("open page item");
+        assert_eq!(open_page.id().as_ref(), "persona_open_page");
+        assert_eq!(
+            open_page.text().expect("open page text"),
+            texts.persona_open_page
+        );
+    }
+
+    #[test]
+    fn persona_submenu_shows_a_disabled_placeholder_when_empty() {
+        let app = tauri::test::mock_app();
+        let texts = tray_texts("zh-CN");
+        let settings = crate::plugins::personas::PersonaSettings::default();
+
+        let submenu = build_persona_submenu(app.handle(), &texts, &settings, &[])
+            .expect("persona submenu");
+        // toggle, separator, placeholder, separator, open page
+        let items = submenu.items().expect("submenu items");
+        assert_eq!(items.len(), 5);
+
+        let placeholder = items[2].as_menuitem().expect("placeholder item");
+        assert_eq!(placeholder.id().as_ref(), "persona_none");
+        assert_eq!(
+            placeholder.text().expect("placeholder text"),
+            texts.persona_none
+        );
+        assert!(!placeholder.is_enabled().expect("placeholder enabled"));
+
+        let open_page = items[4].as_menuitem().expect("open page item");
+        assert_eq!(open_page.id().as_ref(), "persona_open_page");
+    }
+
+    #[test]
+    fn persona_submenu_toggle_reflects_a_disabled_engine() {
+        let app = tauri::test::mock_app();
+        let texts = tray_texts("en-US");
+        let settings = crate::plugins::personas::PersonaSettings {
+            enabled: false,
+            active_persona_id: None,
+            ..Default::default()
+        };
+        let personas = vec![test_persona("neutral", "Neutral")];
+
+        let submenu = build_persona_submenu(app.handle(), &texts, &settings, &personas)
+            .expect("persona submenu");
+        let items = submenu.items().expect("submenu items");
+
+        let toggle = items[0].as_check_menuitem().expect("toggle item");
+        assert!(!toggle.is_checked().expect("toggle checked"));
+
+        let persona = items[2].as_check_menuitem().expect("persona item");
+        assert!(!persona.is_checked().expect("persona checked"));
     }
 }

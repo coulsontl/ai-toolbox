@@ -883,7 +883,7 @@ fn parse_json_input<T: serde::de::DeserializeOwned>(body: &Value, what: &str) ->
 /// Maps backend validation strings to 400 (rather than the blanket 500 that
 /// `ApiError::from(String)` produces), keeps "not found" a 404, and leaves
 /// genuinely unexpected errors as 500.
-fn command_error(message: String) -> ApiError {
+pub(crate) fn command_error(message: String) -> ApiError {
     let lowered = message.to_ascii_lowercase();
     if lowered.contains("not found") {
         return ApiError::not_found(message);
@@ -904,6 +904,7 @@ fn command_error(message: String) -> ApiError {
         "unsupported",
         "is required",
         "was not found",
+        "does not exist",
     ]
     .iter()
     .any(|needle| lowered.contains(needle));

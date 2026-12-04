@@ -1,3 +1,4 @@
+use super::http_io::DebugHttpRequest;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::GatewayCliKey;
 
@@ -15,6 +16,10 @@ pub(super) struct GatewayRoute {
     /// a native `cli_key` only to select the conversion pipeline; this field
     /// keeps the real source protocol independent of that borrowed identity.
     pub(super) source_protocol_override: Option<AiProtocol>,
+    /// Set for `/plugin/<provider_id>/...` routes. The persona engine scopes
+    /// by `plugin:<id>` rather than the borrowed `cli_key` of the conversion
+    /// pipeline.
+    pub(super) plugin_provider_id: Option<String>,
 }
 
 impl GatewayRoute {
@@ -29,6 +34,32 @@ impl GatewayRoute {
 
     pub(super) fn is_agent(&self) -> bool {
         self.agent_id.is_some()
+    }
+
+    /// The scope key the prompt persona engine matches against.
+    ///
+    /// An explicit `x-magpie-caller-agent` header wins so a caller can route
+    /// its own persona; otherwise the route's own identity decides. Plugin
+    /// routes must report `plugin:<provider_id>`, never the `cli_key` whose
+    /// conversion pipeline they borrow (e.g. `/plugin/demo/v1/chat/completions`
+    /// borrows Kimi but is not the Kimi CLI).
+    pub(super) fn persona_target_key(&self, request: &DebugHttpRequest) -> String {
+        if let Some(value) = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-magpie-caller-agent"))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            return super::upstream::percent_decode(value);
+        }
+        if let Some(agent_id) = self.agent_id.as_deref() {
+            return format!("agent:{agent_id}");
+        }
+        if let Some(provider_id) = self.plugin_provider_id.as_deref() {
+            return format!("plugin:{provider_id}");
+        }
+        self.cli_key.as_str().to_string()
     }
 }
 
@@ -76,6 +107,7 @@ impl AgentRoute {
             query: self.query,
             agent_id: Some(self.agent_id),
             source_protocol_override,
+            plugin_provider_id: None,
         }
     }
 }
@@ -149,6 +181,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
             query,
             agent_id: None,
             source_protocol_override: None,
+            plugin_provider_id: None,
         }),
         None => match strip_cli_prefix(&path, "/anthropic") {
             Some(forwarded_path) => Some(GatewayRoute {
@@ -158,6 +191,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                 query,
                 agent_id: None,
                 source_protocol_override: None,
+                plugin_provider_id: None,
             }),
             None => match strip_cli_prefix(&path, "/openai") {
                 Some(forwarded_path)
@@ -170,6 +204,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                         query,
                         agent_id: None,
                         source_protocol_override: None,
+                        plugin_provider_id: None,
                     })
                 }
                 _ => match strip_cli_prefix(&path, "/grok") {
@@ -183,6 +218,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                             query,
                             agent_id: None,
                             source_protocol_override: None,
+                            plugin_provider_id: None,
                         })
                     }
                     _ => match strip_cli_prefix(&path, "/kimi") {
@@ -199,6 +235,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                 query,
                                 agent_id: None,
                                 source_protocol_override: None,
+                                plugin_provider_id: None,
                             })
                         }
                         _ => match strip_cli_prefix(&path, "/gemini") {
@@ -210,6 +247,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                     query,
                                     agent_id: None,
                                     source_protocol_override: None,
+                                    plugin_provider_id: None,
                                 })
                             }
                             _ => match strip_cli_prefix(&path, "/antigravity") {
@@ -223,6 +261,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                         query,
                                         agent_id: None,
                                         source_protocol_override: None,
+                                        plugin_provider_id: None,
                                     })
                                 }
                                 _ => match_openai_chat_route(
@@ -270,6 +309,7 @@ fn match_openai_chat_route(
         query,
         agent_id: None,
         source_protocol_override: None,
+        plugin_provider_id: None,
     })
 }
 
@@ -466,6 +506,55 @@ mod tests {
 
         assert!(match_gateway_route("/kimi/v1/responses").is_none());
         assert!(match_gateway_route("/kimi/v1/messages").is_none());
+    }
+
+    #[test]
+    fn persona_target_key_prefers_header_then_route_identity() {
+        let plugin_route =
+            match_plugin_route("/plugin/demo/v1/chat/completions").expect("plugin route");
+        assert_eq!(
+            plugin_route.kind,
+            PluginRouteKind::Inference {
+                source_protocol: AiProtocol::OpenAiChat,
+                cli_key: GatewayCliKey::Kimi,
+            }
+        );
+        // `/plugin/<id>` routes borrow Kimi's chat pipeline, but the persona
+        // engine must scope them by provider, not by that borrowed CLI key.
+        let plugin_gateway = GatewayRoute {
+            cli_key: GatewayCliKey::Kimi,
+            route_name: "plugin",
+            forwarded_path: plugin_route.forwarded_path.clone(),
+            query: None,
+            agent_id: None,
+            source_protocol_override: None,
+            plugin_provider_id: Some(plugin_route.provider_id.clone()),
+        };
+        let request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/plugin/demo/v1/chat/completions".to_string(),
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        };
+        assert_eq!(plugin_gateway.persona_target_key(&request), "plugin:demo");
+
+        let with_header = DebugHttpRequest {
+            headers: vec![(
+                "X-Magpie-Caller-Agent".to_string(),
+                "agent%3Afoo".to_string(),
+            )],
+            ..request.clone()
+        };
+        assert_eq!(plugin_gateway.persona_target_key(&with_header), "agent:foo");
+
+        let native = match_gateway_route("/kimi/v1/chat/completions").expect("native route");
+        assert_eq!(native.persona_target_key(&request), "kimi");
+
+        let agent = match_agent_route("/agent/my_agent/v1/messages")
+            .expect("agent route")
+            .into_gateway_route();
+        assert_eq!(agent.persona_target_key(&request), "agent:my_agent");
     }
 
     #[test]

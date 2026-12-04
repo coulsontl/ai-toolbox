@@ -250,6 +250,10 @@ pub struct MiddlewareState {
     /// Headers `onRequest` asked to add, replace or drop for the outbound
     /// request. `onProvider` returns its own per-attempt patch separately.
     request_headers: Arc<StdMutex<HeaderMutations>>,
+    /// Display name of the prompt persona that rewrote this request, if any.
+    /// Recorded by the gateway before any hook runs so the detail survives
+    /// even when a later middleware rejects the request.
+    persona_rewrite: Arc<StdMutex<Option<String>>>,
 }
 
 impl MiddlewareState {
@@ -285,6 +289,27 @@ impl MiddlewareState {
     /// this engine, but their effect belongs in the same diagnostics list.
     pub fn record_gateway_hook_rewrite(&self, label: &str) {
         self.record_rewrite_label(MiddlewareRewriteStage::Request, label);
+    }
+
+    /// Record the prompt persona that rewrote the request body. Empty labels
+    /// are ignored; the last non-empty label wins.
+    pub fn record_persona_rewrite(&self, label: &str) {
+        let label = label.trim();
+        if label.is_empty() {
+            return;
+        }
+        *self
+            .persona_rewrite
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(label.to_string());
+    }
+
+    /// The prompt persona that rewrote this request, if any.
+    pub fn persona_rewrite(&self) -> Option<String> {
+        self.persona_rewrite
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn record_rewrite(&self, stage: MiddlewareRewriteStage, module: &LoadedMiddleware) {

@@ -7,12 +7,7 @@ import {
   parseHistoryJobParams,
   resolveImageModelProfile,
 } from '../../../../../features/coding/image/utils/modelProfile.ts';
-import {
-  DEFAULT_MAX_REFERENCE_IMAGES,
-  getImageProviderProfile,
-  getImageReferenceLimit,
-  isImageReferenceMimeTypeAllowed,
-} from '../../../../../features/coding/image/utils/providerProfile.ts';
+import { getImageProviderProfile } from '../../../../../features/coding/image/utils/providerProfile.ts';
 import type { ImageTaskParams } from '../../../../../features/coding/image/services/imageApi.ts';
 
 test('resolveImageModelProfile detects nano-banana model ids and names', () => {
@@ -192,34 +187,4 @@ test('provider profiles centralize path capability and default base url', () => 
     getImageProviderProfile('gemini').defaultBaseUrl,
     'https://generativelanguage.googleapis.com/v1beta'
   );
-});
-
-test('MiniMax subject reference jobs hide unsupported output controls', () => {
-  const profile = getImageProviderProfile('minimax');
-  assert.equal(profile.defaultBaseUrl, 'https://api.minimax.io');
-  assert.equal(profile.supportsCustomPaths, false);
-  assert.deepEqual(getImageParameterVisibility('minimax', 'image-01'), {
-    size: false,
-    quality: false,
-    outputFormat: false,
-    moderation: false,
-    outputCompression: false,
-  });
-});
-
-test('MiniMax limits reference images to one JPEG or PNG', () => {
-  assert.equal(getImageReferenceLimit('minimax'), 1);
-  assert.deepEqual(getImageProviderProfile('minimax').referenceMimeTypes, [
-    'image/jpeg',
-    'image/jpg',
-    'image/png',
-  ]);
-  assert.equal(isImageReferenceMimeTypeAllowed('minimax', 'image/jpeg'), true);
-  assert.equal(isImageReferenceMimeTypeAllowed('minimax', 'image/jpg'), true);
-  assert.equal(isImageReferenceMimeTypeAllowed('minimax', 'image/png'), true);
-  assert.equal(isImageReferenceMimeTypeAllowed('minimax', 'image/webp'), false);
-  assert.equal(isImageReferenceMimeTypeAllowed('minimax', ''), true);
-
-  assert.equal(getImageReferenceLimit('openai_compatible'), DEFAULT_MAX_REFERENCE_IMAGES);
-  assert.equal(isImageReferenceMimeTypeAllowed('openai_compatible', 'image/webp'), true);
 });

@@ -76,6 +76,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ChannelCommand,
     },
+    /// Manage prompt personas
+    Persona {
+        #[command(subcommand)]
+        command: PersonaCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -664,6 +669,268 @@ pub enum ChannelCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PersonaMode {
+    Replace,
+    Strict,
+    Append,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PersonaAppendPosition {
+    Prepend,
+    Append,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PersonaScopeMode {
+    All,
+    Include,
+    Exclude,
+}
+
+/// How the active persona takes effect. `gateway_only` is the safe default:
+/// only gateway traffic is rewritten and CLI prompt files stay untouched.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PersonaApplyTarget {
+    #[value(name = "gateway_only")]
+    GatewayOnly,
+    #[value(name = "gateway_and_prompts")]
+    GatewayAndPrompts,
+}
+
+impl PersonaApplyTarget {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            PersonaApplyTarget::GatewayOnly => "gateway_only",
+            PersonaApplyTarget::GatewayAndPrompts => "gateway_and_prompts",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PersonaImportKind {
+    Github,
+    #[value(name = "local_dir")]
+    LocalDir,
+    #[value(name = "agent_purge")]
+    AgentPurge,
+    Markdown,
+}
+
+impl PersonaImportKind {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            PersonaImportKind::Github => "github",
+            PersonaImportKind::LocalDir => "local_dir",
+            PersonaImportKind::AgentPurge => "agent_purge",
+            PersonaImportKind::Markdown => "markdown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PersonaTargetKind {
+    Gateway,
+    Prompt,
+}
+
+/// Create fields: `--body` and `--file` are alternative body sources; a
+/// `--json-body` record may also supply `body` (flags win).
+#[derive(Debug, Args, Clone)]
+pub struct PersonaCreateFields {
+    /// Persona id (letters, digits, '.', '_' or '-')
+    #[arg(long)]
+    pub id: String,
+    /// Display name
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Persona body text
+    #[arg(long, value_name = "TEXT", conflicts_with = "file")]
+    pub body: Option<String>,
+    /// Read the persona body from this file (or - for stdin)
+    #[arg(long, value_name = "PATH|-", conflicts_with = "body")]
+    pub file: Option<String>,
+    /// Comma-separated tool globs; empty or * means any tool
+    #[arg(long, value_name = "A,B")]
+    pub harness: Option<String>,
+    /// Comma-separated model globs; empty or * means any model
+    #[arg(long, value_name = "A,B")]
+    pub model: Option<String>,
+    /// Sort order used when listing and matching personas
+    #[arg(long, value_name = "N")]
+    pub order: Option<i64>,
+    /// Full persona record JSON (file path or - for stdin)
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+/// Update fields: omitted fields keep their stored value.
+#[derive(Debug, Args, Clone)]
+pub struct PersonaUpdateFields {
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Persona body text
+    #[arg(long, value_name = "TEXT", conflicts_with = "file")]
+    pub body: Option<String>,
+    /// Read the persona body from this file (or - for stdin)
+    #[arg(long, value_name = "PATH|-", conflicts_with = "body")]
+    pub file: Option<String>,
+    /// Comma-separated tool globs; empty or * means any tool
+    #[arg(long, value_name = "A,B")]
+    pub harness: Option<String>,
+    /// Comma-separated model globs; empty or * means any model
+    #[arg(long, value_name = "A,B")]
+    pub model: Option<String>,
+    /// Sort order used when listing and matching personas
+    #[arg(long, value_name = "N")]
+    pub order: Option<i64>,
+    /// Full persona patch JSON (file path or - for stdin)
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+/// Partial persona settings. No flag (and no `--json-body`) reads the current
+/// settings instead of writing.
+#[derive(Debug, Args, Clone)]
+pub struct PersonaSettingsFields {
+    /// Enable or disable the persona engine
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub enabled: Option<bool>,
+    /// Active persona id
+    #[arg(long, value_name = "ID")]
+    pub active: Option<String>,
+    /// How the active persona takes effect (default gateway_only)
+    #[arg(long, value_enum, value_name = "gateway_only|gateway_and_prompts")]
+    pub apply_target: Option<PersonaApplyTarget>,
+    /// Comma-separated CLI prompt targets kept in sync (an empty string clears the list)
+    #[arg(long, value_name = "A,B")]
+    pub sync_prompt_clis: Option<String>,
+    /// Default rewrite mode
+    #[arg(long, value_enum, value_name = "replace|strict|append|off")]
+    pub mode: Option<PersonaMode>,
+    /// Where an appended persona goes
+    #[arg(long, value_enum, value_name = "prepend|append")]
+    pub append_position: Option<PersonaAppendPosition>,
+    /// Gateway target scope mode
+    #[arg(long, value_enum, value_name = "all|include|exclude")]
+    pub scope_mode: Option<PersonaScopeMode>,
+    /// Comma-separated gateway target keys
+    #[arg(long, value_name = "A,B")]
+    pub scope_targets: Option<String>,
+    /// Skip subagent requests
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub skip_subagents: Option<bool>,
+    /// Show the persona switcher in the tray
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub show_in_tray: Option<bool>,
+    /// GitHub mirror base URL (an empty string clears the stored mirror)
+    #[arg(long, value_name = "URL")]
+    pub github_mirror: Option<String>,
+    /// Full settings patch JSON (file path or - for stdin)
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct PersonaImportFields {
+    /// Import source kind
+    #[arg(long, value_enum, default_value_t = PersonaImportKind::Github)]
+    pub kind: PersonaImportKind,
+    /// GitHub repository/URL or mirror-wrapped URL
+    #[arg(long)]
+    pub source: Option<String>,
+    /// Local persona directory (kind=local_dir)
+    #[arg(long)]
+    pub dir: Option<String>,
+    /// Markdown file, or - for stdin (kind=markdown)
+    #[arg(long, value_name = "PATH|-")]
+    pub file: Option<String>,
+    /// Explicit persona id override
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Explicit persona name override
+    #[arg(long)]
+    pub name: Option<String>,
+    /// GitHub mirror base URL (an empty string clears the stored mirror)
+    #[arg(long, value_name = "URL")]
+    pub mirror: Option<String>,
+    /// Overwrite existing personas with the same id
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub overwrite: Option<bool>,
+    /// Clear the stored GitHub mirror before importing
+    #[arg(long)]
+    pub clear_mirror: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PersonaCommand {
+    /// List saved personas
+    List,
+    /// Show one persona
+    Get {
+        id: String,
+    },
+    /// Create a persona
+    Create {
+        #[command(flatten)]
+        fields: PersonaCreateFields,
+    },
+    /// Update a persona (omitted fields keep their stored value)
+    Update {
+        id: String,
+        #[command(flatten)]
+        fields: PersonaUpdateFields,
+    },
+    /// Delete a persona
+    Delete {
+        id: String,
+    },
+    /// Switch the active persona (and enable the engine unless --no-enable)
+    Use {
+        id: String,
+        /// Only switch; do not turn the persona engine on
+        #[arg(long)]
+        no_enable: bool,
+    },
+    /// Set the default rewrite mode
+    Mode {
+        #[arg(value_enum)]
+        mode: PersonaMode,
+    },
+    /// Enable the persona engine
+    Enable,
+    /// Disable the persona engine
+    Disable,
+    /// Read the persona settings, or update them with flags / --json-body
+    Settings {
+        #[command(flatten)]
+        fields: PersonaSettingsFields,
+    },
+    /// Import personas from GitHub, a local directory, agent-purge or markdown
+    Import {
+        #[command(flatten)]
+        fields: PersonaImportFields,
+    },
+    /// Push one persona into CLI prompt presets
+    Push {
+        id: String,
+        /// CLI key; repeat --cli or separate values with commas
+        #[arg(long = "cli", required = true, value_delimiter = ',', num_args = 1..)]
+        cli_keys: Vec<String>,
+    },
+    /// List gateway or prompt targets a persona can be bound to
+    Targets {
+        #[arg(long, value_enum, default_value_t = PersonaTargetKind::Gateway)]
+        kind: PersonaTargetKind,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,5 +1420,348 @@ mod tests {
             } if api_id == "vendor-a"
         ));
         assert!(Cli::try_parse_from(["aitoolbox", "channel", "test", "custom-1"]).is_err());
+    }
+
+    #[test]
+    fn parses_persona_list_get_and_delete() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "persona", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::List
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "persona", "get", "reviewer"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Get { ref id }
+            } if id == "reviewer"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "persona", "delete", "reviewer"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Delete { ref id }
+            } if id == "reviewer"
+        ));
+    }
+
+    #[test]
+    fn parses_persona_create_and_update() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "create",
+            "--id",
+            "reviewer",
+            "--name",
+            "Reviewer",
+            "--description",
+            "Reviews code",
+            "--body",
+            "Be strict",
+        ])
+        .unwrap();
+        let Command::Persona {
+            command:
+                PersonaCommand::Create {
+                    fields:
+                        PersonaCreateFields {
+                            id,
+                            name,
+                            description,
+                            body,
+                            file,
+                            json_body,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `persona create`");
+        };
+        assert_eq!(id, "reviewer");
+        assert_eq!(name, "Reviewer");
+        assert_eq!(description.as_deref(), Some("Reviews code"));
+        assert_eq!(body.as_deref(), Some("Be strict"));
+        assert!(file.is_none());
+        assert!(json_body.is_none());
+
+        // `--body` and `--file` are alternative body sources.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "create",
+            "--id",
+            "x",
+            "--name",
+            "X",
+            "--body",
+            "text",
+            "--file",
+            "body.md",
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "update",
+            "reviewer",
+            "--name",
+            "Renamed",
+            "--json-body",
+            "-",
+        ])
+        .unwrap();
+        let Command::Persona {
+            command:
+                PersonaCommand::Update {
+                    id,
+                    fields:
+                        PersonaUpdateFields {
+                            name,
+                            body,
+                            json_body,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `persona update`");
+        };
+        assert_eq!(id, "reviewer");
+        assert_eq!(name.as_deref(), Some("Renamed"));
+        assert!(body.is_none());
+        assert_eq!(json_body.as_deref(), Some("-"));
+    }
+
+    #[test]
+    fn parses_persona_switch_and_settings() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "persona", "use", "terse", "--no-enable"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Use {
+                    ref id,
+                    no_enable: true,
+                }
+            } if id == "terse"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "persona", "mode", "append"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Mode {
+                    mode: PersonaMode::Append
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["aitoolbox", "persona", "mode", "middle"]).is_err());
+
+        for subcommand in ["enable", "disable"] {
+            let parsed =
+                Cli::try_parse_from(["aitoolbox", "persona", subcommand]).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Persona {
+                    command: PersonaCommand::Enable | PersonaCommand::Disable
+                }
+            ));
+        }
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "settings",
+            "--enabled",
+            "true",
+            "--active",
+            "terse",
+            "--apply-target",
+            "gateway_and_prompts",
+            "--sync-prompt-clis",
+            "codex,kimi",
+            "--mode",
+            "strict",
+            "--append-position",
+            "append",
+            "--scope-mode",
+            "include",
+            "--scope-targets",
+            "codex, claude",
+            "--skip-subagents",
+            "true",
+            "--show-in-tray",
+            "false",
+            "--github-mirror",
+            "https://gh-proxy.com",
+        ])
+        .unwrap();
+        let Command::Persona {
+            command:
+                PersonaCommand::Settings {
+                    fields:
+                        PersonaSettingsFields {
+                            enabled,
+                            active,
+                            apply_target,
+                            sync_prompt_clis,
+                            mode,
+                            append_position,
+                            scope_mode,
+                            scope_targets,
+                            skip_subagents,
+                            show_in_tray,
+                            github_mirror,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `persona settings`");
+        };
+        assert_eq!(enabled, Some(true));
+        assert_eq!(active.as_deref(), Some("terse"));
+        assert!(matches!(
+            apply_target,
+            Some(PersonaApplyTarget::GatewayAndPrompts)
+        ));
+        assert_eq!(sync_prompt_clis.as_deref(), Some("codex,kimi"));
+        assert!(matches!(mode, Some(PersonaMode::Strict)));
+        assert!(matches!(
+            append_position,
+            Some(PersonaAppendPosition::Append)
+        ));
+        assert!(matches!(scope_mode, Some(PersonaScopeMode::Include)));
+        assert_eq!(scope_targets.as_deref(), Some("codex, claude"));
+        assert_eq!(skip_subagents, Some(true));
+        assert_eq!(show_in_tray, Some(false));
+        assert_eq!(github_mirror.as_deref(), Some("https://gh-proxy.com"));
+        assert!(json_body.is_none());
+
+        // The clap value names are underscored, matching the API values.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "settings",
+            "--apply-target",
+            "gateway-and-prompts",
+        ])
+        .is_err());
+
+        // A bare `persona settings` is the read form.
+        let parsed = Cli::try_parse_from(["aitoolbox", "persona", "settings"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Settings { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_persona_import_push_and_targets() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "import",
+            "--kind",
+            "local_dir",
+            "--dir",
+            "./personas",
+            "--overwrite",
+            "false",
+        ])
+        .unwrap();
+        let Command::Persona {
+            command:
+                PersonaCommand::Import {
+                    fields:
+                        PersonaImportFields {
+                            kind,
+                            dir,
+                            overwrite,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `persona import`");
+        };
+        assert!(matches!(kind, PersonaImportKind::LocalDir));
+        assert_eq!(dir.as_deref(), Some("./personas"));
+        assert_eq!(overwrite, Some(false));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "push",
+            "reviewer",
+            "--cli",
+            "codex",
+            "--cli",
+            "kimi",
+        ])
+        .unwrap();
+        let Command::Persona {
+            command: PersonaCommand::Push { id, cli_keys },
+        } = parsed.command
+        else {
+            panic!("expected `persona push`");
+        };
+        assert_eq!(id, "reviewer");
+        assert_eq!(cli_keys, vec!["codex".to_string(), "kimi".to_string()]);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "push",
+            "reviewer",
+            "--cli",
+            "codex,kimi",
+        ])
+        .unwrap();
+        let Command::Persona {
+            command: PersonaCommand::Push { cli_keys, .. },
+        } = parsed.command
+        else {
+            panic!("expected `persona push`");
+        };
+        assert_eq!(cli_keys, vec!["codex".to_string(), "kimi".to_string()]);
+
+        assert!(Cli::try_parse_from(["aitoolbox", "persona", "push", "reviewer"]).is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "persona",
+            "targets",
+            "--kind",
+            "prompt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Targets {
+                    kind: PersonaTargetKind::Prompt
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "persona", "targets"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Persona {
+                command: PersonaCommand::Targets {
+                    kind: PersonaTargetKind::Gateway
+                }
+            }
+        ));
     }
 }
