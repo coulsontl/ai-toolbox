@@ -6848,7 +6848,7 @@
         "editor": {
           "createTitle": "Add custom channel",
           "editTitle": "Edit custom channel",
-          "presetLabel": "Quick presets",
+          "selectPreset": "Select preset",
           "presetHint": "Fills the protocol and base URL only; every field stays editable.",
           "name": "Name",
           "namePlaceholder": "e.g. DeepSeek primary",
@@ -7739,7 +7739,6 @@
       "title": "Personas",
       "subtitle": "Hot-swap system prompts at the gateway, or push one persona into each CLI global prompt presets.",
       "actions": {
-        "scope": "Tool rules",
         "import": "Import",
         "create": "New persona"
       },
@@ -7752,10 +7751,13 @@
       "tray": {
         "label": "Tray menu",
         "tooltip": "Show the persona switcher in the system tray menu",
+        "disabledTooltip": "Enable rewriting to show this in the tray menu",
         "toggleFailed": "Failed to update the tray setting: {{error}}"
       },
       "activationBar": {
         "activeLabel": "Active persona",
+        "selectedLabel": "Current selection",
+        "disabledHint": "Rewrite is disabled: no persona is applied to any traffic and no CLI prompt files are touched.",
         "selectPlaceholder": "Select a persona",
         "setActiveSuccess": "{{name}} is now the active persona",
         "setActiveFailed": "Failed to switch the active persona: {{error}}",

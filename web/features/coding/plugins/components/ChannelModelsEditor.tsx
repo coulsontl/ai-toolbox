@@ -792,7 +792,7 @@ const ChannelModelsEditor: React.FC<ChannelModelsEditorProps> = ({
 
   if (mode === 'inline') {
     return (
-      <div className={`${styles.formFieldRow} ${styles.modelsFieldRow}`}>
+      <div className={`${styles.formFieldRow} ${styles.editorFieldRow} ${styles.modelsFieldRow}`}>
         <span className={styles.formLabel}>
           {t('plugins.accounts.custom.modelsEditor.supportedTitle')}
         </span>

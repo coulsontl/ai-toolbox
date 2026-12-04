@@ -1683,7 +1683,7 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
             .and_then(|manager| {
                 let settings =
                     crate::plugins::personas::get_persona_settings(manager.db()).ok()?;
-                if !persona_submenu_visible(true, settings.show_in_tray) {
+                if !persona_submenu_visible(true, settings.show_in_tray, settings.enabled) {
                     return None;
                 }
                 let personas = crate::plugins::personas::list_personas(manager.db()).ok()?;
@@ -4058,9 +4058,14 @@ impl NamedProviderTrayData for claude_desktop_tray::TrayProviderData {
 }
 
 /// Whether the persona submenu belongs in the tray menu: only while the
-/// Plugins workspace is visible and the user left the tray entry enabled.
-fn persona_submenu_visible(is_plugins_tab_visible: bool, show_in_tray: bool) -> bool {
-    is_plugins_tab_visible && show_in_tray
+/// Plugins workspace is visible, the user left the tray entry enabled, and
+/// persona rewriting itself is enabled.
+fn persona_submenu_visible(
+    is_plugins_tab_visible: bool,
+    show_in_tray: bool,
+    enabled: bool,
+) -> bool {
+    is_plugins_tab_visible && show_in_tray && enabled
 }
 
 fn persona_select_menu_id(persona_id: &str) -> String {
@@ -4618,11 +4623,13 @@ mod tests {
     }
 
     #[test]
-    fn persona_submenu_visible_requires_both_the_plugins_tab_and_the_setting() {
-        assert!(persona_submenu_visible(true, true));
-        assert!(!persona_submenu_visible(true, false));
-        assert!(!persona_submenu_visible(false, true));
-        assert!(!persona_submenu_visible(false, false));
+    fn persona_submenu_visible_requires_the_plugins_tab_setting_and_engine() {
+        assert!(persona_submenu_visible(true, true, true));
+        assert!(!persona_submenu_visible(true, true, false));
+        assert!(!persona_submenu_visible(true, false, true));
+        assert!(!persona_submenu_visible(true, false, false));
+        assert!(!persona_submenu_visible(false, true, true));
+        assert!(!persona_submenu_visible(false, false, false));
     }
 
     #[test]
