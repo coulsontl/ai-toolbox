@@ -75,7 +75,7 @@ fn actions_default_to_mask_while_warn_records_without_replacing() {
     assert_eq!(hit.kind, "EMAIL");
     assert_eq!(hit.rule_id, "email");
     assert_eq!(hit.by, "rule");
-    assert_eq!(hit.preview, "user…om");
+    assert_eq!(hit.preview, "u…");
     assert_eq!(hit.original_len, "user@example.com".chars().count());
 }
 
@@ -188,63 +188,118 @@ fn words_honor_case_and_whole_word_options() {
     assert_eq!(redacted.matches(TOKEN_PREFIX).count(), 1, "{redacted}");
 }
 
-#[test]
-fn prefix_rules_match_only_at_the_start_and_normalize_value_kind() {
-    let mut settings = PrivacySettings {
-        enabled: true,
-        ..PrivacySettings::default()
-    };
-    settings.rules.builtins.clear();
-    settings.rules.custom.push(PrivacyCustomRule {
+fn prefix_rule(value_kind: &str) -> PrivacyCustomRule {
+    PrivacyCustomRule {
         id: "prefix-key".into(),
         name: "Prefix key".into(),
         enabled: true,
         kind: PrivacyRuleKind::Prefix,
         pattern: "sk-abc".into(),
         priority: 200,
-        value_kind: " my kind.v2-x ".into(),
-    });
+        value_kind: value_kind.into(),
+    }
+}
+
+#[test]
+fn prefix_rules_mask_the_whole_key_anywhere_and_normalize_value_kind() {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    settings.rules.builtins.clear();
+    settings.rules.custom.push(prefix_rule(" my kind.v2-x "));
     // The sanitized kind is the action key.
     settings
         .actions
         .insert("MY_KIND_V2_X".into(), PrivacyAction::Warn);
     let runtime = runtime_with(settings);
     let warned_request = request(&runtime, "prefix-rule");
-    let text = "sk-abc123 prefix-sk-abc";
+    // The rule is not anchored: the prefix plus at least eight key characters
+    // matches at the start and in the middle of the text, while three
+    // trailing characters are not enough.
+    let text = "sk-abc12345678 and prefix sk-abc87654321 then sk-abc123";
     let redacted = warned_request.redact_text(text, false).unwrap();
     assert_eq!(
         redacted, text,
-        "the warn action must leave the prefix alone"
+        "the warn action must leave the values alone"
     );
     let detail = warned_request.detail();
-    assert_eq!(detail.warned_values, 1);
-    let hit = &detail.hits[0];
-    assert_eq!(hit.kind, "MY_KIND_V2_X");
-    assert_eq!(hit.rule_id, "prefix-key");
-    assert_eq!(hit.by, "rule");
-    assert_eq!(hit.action, "warn");
+    assert_eq!(detail.warned_values, 2);
+    let hits = detail
+        .hits
+        .iter()
+        .map(|hit| {
+            (
+                hit.kind.as_str(),
+                hit.rule_id.as_str(),
+                hit.by.as_str(),
+                hit.action.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hits,
+        vec![
+            ("MY_KIND_V2_X", "prefix-key", "rule", "warn"),
+            ("MY_KIND_V2_X", "prefix-key", "rule", "warn"),
+        ]
+    );
 
-    // Without the warn action the anchored pattern still only matches at the start.
+    // Without the warn action both whole tokens are replaced, and the
+    // three-character tail stays untouched.
     let mut masked = PrivacySettings {
         enabled: true,
         ..PrivacySettings::default()
     };
     masked.rules.builtins.clear();
-    masked.rules.custom.push(PrivacyCustomRule {
-        id: "prefix-key".into(),
-        name: "Prefix key".into(),
-        enabled: true,
-        kind: PrivacyRuleKind::Prefix,
-        pattern: "sk-abc".into(),
-        priority: 200,
-        value_kind: String::new(),
-    });
+    masked.rules.custom.push(prefix_rule(""));
     let runtime = runtime_with(masked);
     let masked_request = request(&runtime, "prefix-mask");
     let redacted = masked_request.redact_text(text, false).unwrap();
     assert!(redacted.starts_with(TOKEN_PREFIX), "{redacted}");
-    assert!(redacted.ends_with("123 prefix-sk-abc"), "{redacted}");
-    assert_eq!(masked_request.detail().hits[0].kind, "CUSTOM");
+    assert!(redacted.ends_with("sk-abc123"), "{redacted}");
+    assert_eq!(
+        redacted.matches(TOKEN_PREFIX).count(),
+        2,
+        "both the leading and the mid-text key are masked: {redacted}"
+    );
+    assert!(!redacted.contains("sk-abc12345678"), "{redacted}");
+    assert!(!redacted.contains("sk-abc87654321"), "{redacted}");
+    let detail = masked_request.detail();
+    assert_eq!(detail.matched_values, 2);
+    assert!(detail.hits.iter().all(|hit| hit.kind == "CUSTOM"));
+
+    // Magpie's 3–64 character bound is enforced with an explicit error.
+    for pattern in ["a".to_string(), "ab".to_string(), "x".repeat(65)] {
+        let mut invalid = PrivacySettings {
+            enabled: true,
+            ..PrivacySettings::default()
+        };
+        invalid.rules.builtins.clear();
+        let mut rule = prefix_rule("");
+        rule.pattern = pattern.clone();
+        invalid.rules.custom.push(rule);
+        let error = CompiledPolicy::compile(&invalid).err().unwrap();
+        assert!(
+            error.starts_with("privacy_rule_prefix_invalid: prefix-key"),
+            "{pattern}: {error}"
+        );
+    }
+    // Boundary lengths pass, and the prefix is trimmed before compiling.
+    for pattern in ["abc".to_string(), "  abc  ".to_string(), "a".repeat(64)] {
+        let mut boundary = PrivacySettings {
+            enabled: true,
+            ..PrivacySettings::default()
+        };
+        boundary.rules.builtins.clear();
+        let mut rule = prefix_rule("");
+        rule.pattern = pattern.clone();
+        boundary.rules.custom.push(rule);
+        assert!(
+            CompiledPolicy::compile(&boundary).is_ok(),
+            "{pattern:?} must compile"
+        );
+    }
 }
 
 #[test]
@@ -277,6 +332,15 @@ fn credentials_split_api_key_and_token_kinds_and_apply_actions() {
     assert!(kinds.contains(&("TOKEN", "mask")), "{kinds:?}");
 }
 
+/// Characters of `original` that still appear in a preview; only the kept
+/// head may legitimately match.
+fn leaked_characters(preview: &str, original: &str) -> usize {
+    preview
+        .chars()
+        .filter(|character| original.contains(*character))
+        .count()
+}
+
 #[test]
 fn hits_are_capped_and_previews_never_reveal_the_whole_value() {
     let mut settings = PrivacySettings {
@@ -303,34 +367,80 @@ fn hits_are_capped_and_previews_never_reveal_the_whole_value() {
     let detail = request.detail();
     assert_eq!(detail.matched_values, 250);
     assert_eq!(detail.hits.len(), MAX_HITS);
+    // A short non-personal value is fully masked by character count.
     assert_eq!(detail.hits[0].preview, "*****");
     assert_eq!(detail.hits[0].original_len, 5);
 
-    // Long values keep first 4 and last 2 characters; short values and
-    // multibyte values are masked by character count.
+    // Personal kinds keep at most the first character and never the tail.
     let preview = preview_settings(email_settings(), "user@example.com".into()).unwrap();
     let hit = &preview.detail.hits[0];
-    assert_eq!(hit.preview, "user…om");
+    assert_eq!(hit.preview, "u…");
     assert_eq!(hit.original_len, 16);
+    assert_eq!(leaked_characters(&hit.preview, "user@example.com"), 1);
+    assert!(!hit.preview.contains("om"), "the tail must never be kept");
 
-    let mut multibyte = PrivacySettings {
-        enabled: true,
-        ..PrivacySettings::default()
+    // Secret kinds below 16 characters expose nothing at all.
+    for password in ["abc1234", "abc12345", "abc123456"] {
+        let preview =
+            preview_settings(PrivacySettings::default(), format!("password={password}")).unwrap();
+        let hit = &preview.detail.hits[0];
+        assert_eq!(hit.kind, "PASSWORD", "{password}");
+        assert_eq!(
+            hit.preview,
+            "*".repeat(password.chars().count()),
+            "{password}"
+        );
+        assert_eq!(leaked_characters(&hit.preview, password), 0, "{password}");
+        assert!(
+            !hit.preview.contains(&password[password.len() - 2..]),
+            "{password}: the tail must never be kept"
+        );
+    }
+
+    // A long API key keeps only the non-random head that names its kind.
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let preview = preview_settings(PrivacySettings::default(), api_key.into()).unwrap();
+    let hit = &preview.detail.hits[0];
+    assert_eq!(hit.kind, "API_KEY");
+    assert_eq!(hit.preview, "sk-…");
+    assert!(!hit.preview.contains("Wx"), "the tail must never be kept");
+    assert!(!hit.preview.contains("AbCdEfGh"));
+
+    let underscore_key = "hf_abcdefghijklmnopqrstuvwx";
+    let preview = preview_settings(PrivacySettings::default(), underscore_key.into()).unwrap();
+    assert_eq!(preview.detail.hits[0].preview, "hf_…");
+
+    // Multibyte values are measured and masked by character, not byte.
+    let multibyte_settings = |value_kind: &str| {
+        let mut settings = PrivacySettings {
+            enabled: true,
+            ..PrivacySettings::default()
+        };
+        settings.rules.builtins.clear();
+        settings.rules.custom.push(PrivacyCustomRule {
+            id: "secret".into(),
+            name: "Secret".into(),
+            enabled: true,
+            kind: PrivacyRuleKind::Literal,
+            pattern: "绝密口令".into(),
+            priority: 200,
+            value_kind: value_kind.into(),
+        });
+        settings
     };
-    multibyte.rules.builtins.clear();
-    multibyte.rules.custom.push(PrivacyCustomRule {
-        id: "secret".into(),
-        name: "Secret".into(),
-        enabled: true,
-        kind: PrivacyRuleKind::Literal,
-        pattern: "绝密口令".into(),
-        priority: 200,
-        value_kind: "CUSTOM".into(),
-    });
-    let preview = preview_settings(multibyte, "绝密口令".into()).unwrap();
+    let preview = preview_settings(multibyte_settings("CUSTOM"), "绝密口令".into()).unwrap();
     let hit = &preview.detail.hits[0];
     assert_eq!(hit.preview, "****");
     assert_eq!(hit.original_len, 4);
+
+    let preview = preview_settings(multibyte_settings("TERM"), "绝密口令".into()).unwrap();
+    let hit = &preview.detail.hits[0];
+    assert_eq!(hit.preview, "绝…");
+    assert_eq!(hit.original_len, 4);
+    assert!(
+        !hit.preview.contains("口令"),
+        "the multibyte tail stays hidden"
+    );
 }
 
 #[test]

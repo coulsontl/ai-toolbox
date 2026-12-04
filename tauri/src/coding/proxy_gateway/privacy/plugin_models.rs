@@ -46,8 +46,8 @@ const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// Text above this size is never written to the plugin; the request chain
-/// records `model_failed=truncated` and keeps the rule pass.
+/// Text above this size is never written to the plugin; request mode records
+/// `model_failed=truncated` and fails closed.
 const MAX_SCAN_TEXT_BYTES: usize = 512 * 1024;
 /// Upper bound for one response frame, before any allocation.
 const MAX_RESPONSE_SPANS: u32 = 10_000;
@@ -110,7 +110,8 @@ pub fn is_valid_model_id(id: &str) -> bool {
 ///
 /// `selected` is returned unchanged: it is the saved `model.name`, where
 /// `None` means the built-in model. Availability is not re-validated here;
-/// a stale selection is rejected by the frontend and degrades at request time.
+/// a stale selection is rejected by the frontend and fails closed at request
+/// time when the model is enabled.
 /// Plugin entries report `runtime_available` from the live `manager`; without
 /// one (gateway stopped) every plugin model reports `false` and starts on
 /// demand at request time.
@@ -1991,6 +1992,26 @@ mod tests {
                 score: 0.9,
             }]
         );
+    }
+
+    #[test]
+    fn span_mapping_accepts_magpie_canonical_plugin_labels() {
+        // A `pf-serve` plugin may emit Magpie's canonical labels; decode the
+        // wire frame and map it exactly as the request path does.
+        let text = "phone email account secret";
+        let frame = response_frame(&[
+            (0, 5, 0.9, b"private_phone"),
+            (6, 11, 0.9, b"private_email"),
+            (12, 19, 0.9, b"account_number"),
+            (20, 26, 0.9, b"secret"),
+        ]);
+        let spans = decode_scan_response(&mut Cursor::new(frame), text).unwrap();
+        let mapped = map_plugin_spans(spans, 0.5);
+        assert_eq!(
+            mapped.iter().map(|span| span.kind).collect::<Vec<_>>(),
+            vec!["PHONE", "EMAIL", "ACCOUNT", "SECRET"]
+        );
+        assert_eq!(&text[mapped[0].start..mapped[0].end], "phone");
     }
 
     #[test]

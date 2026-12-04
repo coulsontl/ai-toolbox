@@ -1305,3 +1305,93 @@ pub(crate) fn restore_sse_stream(inner: BodyStream, request: PrivacyRequest) -> 
         },
     ))
 }
+
+/// Read-only SSE observer for the unmasked (`skip_privacy` / `route_to`) path.
+/// It registers response IDs so the next turn's `previous_response_id` stays
+/// authorized for the same provider. Chunks are forwarded byte-for-byte; a
+/// parse failure, a missing ID or an oversized frame only stops observation,
+/// never the stream, and never marks the request as failed.
+pub(crate) fn observe_response_ids_stream(
+    inner: BodyStream,
+    request: PrivacyRequest,
+    provider: String,
+) -> BodyStream {
+    struct State {
+        inner: BodyStream,
+        request: PrivacyRequest,
+        provider: String,
+        buffer: Vec<u8>,
+        observing: bool,
+        done: bool,
+    }
+    let state = State {
+        inner,
+        request,
+        provider,
+        buffer: Vec::new(),
+        observing: true,
+        done: false,
+    };
+    Box::pin(futures_util::stream::try_unfold(
+        state,
+        |mut state| async move {
+            loop {
+                if state.done {
+                    return Ok(None);
+                }
+                match state.inner.next().await {
+                    Some(Ok(chunk)) => {
+                        if state.observing {
+                            state.buffer.extend_from_slice(&chunk);
+                            // Standard SSE delimiters win; flattened relay events
+                            // are only a fallback when no `\n\n` boundary exists.
+                            while let Some(length) = frame_len(&state.buffer)
+                                .or_else(|| flattened_frame_len(&state.buffer))
+                            {
+                                let frame = state.buffer.drain(..length).collect::<Vec<u8>>();
+                                observe_response_id_frame(
+                                    &state.request,
+                                    &state.provider,
+                                    &frame,
+                                );
+                            }
+                            if state.buffer.len() > MAX_BUFFER_BYTES {
+                                state.observing = false;
+                                state.buffer = Vec::new();
+                            }
+                        }
+                        return Ok(Some((chunk, state)));
+                    }
+                    Some(Err(error)) => return Err(error),
+                    None => {
+                        if state.observing && !state.buffer.is_empty() {
+                            let frame = std::mem::take(&mut state.buffer);
+                            observe_response_id_frame(&state.request, &state.provider, &frame);
+                        }
+                        state.done = true;
+                    }
+                }
+            }
+        },
+    ))
+}
+
+fn observe_response_id_frame(request: &PrivacyRequest, provider: &str, frame: &[u8]) {
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return;
+    };
+    let data = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .map(|data| data.strip_prefix(' ').unwrap_or(data))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if data.trim().is_empty() || data.trim() == "[DONE]" {
+        return;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(&data) {
+        request.remember_opaque_response(&value, provider);
+    }
+}

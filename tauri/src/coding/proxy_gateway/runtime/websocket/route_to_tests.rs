@@ -207,6 +207,86 @@ async fn route_to_masking_hit_sends_raw_text_to_a_safe_target_model() {
     assert!(!serde_json::to_string(detail).unwrap().contains("secret"));
 }
 
+/// An effective `route_to` turn registers the target response ID, so the next
+/// turn on the same provider may continue it even though `prepare` never ran.
+#[tokio::test]
+async fn route_to_registers_response_id_for_the_next_turn() {
+    let first = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let second = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let first_url = format!("http://{}/v1", first.local_addr().unwrap());
+    let second_url = format!("http://{}/v1", second.local_addr().unwrap());
+    let (_directory, context, primary_id) = test_context(&first_url, "openai_responses", true);
+    enable_privacy(&context, None, Some("target-model"));
+    configure_primary_provider(&context, &primary_id, &first_url, true);
+    add_codex_provider(&context, &second_url, true, 1);
+
+    let upstream = tokio::spawn(async move {
+        // First turn: `route_to` sends the raw text to the safe target model.
+        let (mut socket, _) = first.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["model"], "target-model");
+        assert!(sent["input"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("secret"));
+        write_response(&mut socket, &responses_body(SECRET)).await;
+
+        // Second turn: no masking hit, so the normal provider masks; the
+        // previous response ID must already be authorized.
+        let (mut socket, _) = first.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["model"], "test-model");
+        assert_eq!(sent["previous_response_id"], "resp_route_to");
+        write_response(&mut socket, &responses_body("hello world")).await;
+    });
+
+    let (address, gateway) = start_gateway(context.clone(), 2).await;
+    let first_response = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .header("session_id", "one")
+        .json(&json!({"model":"test-model","input":SECRET}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_response.status(), 200);
+    let first_body: Value = first_response.json().await.unwrap();
+    assert_eq!(first_body["id"], "resp_route_to");
+
+    // The second turn reaches the normal (previously skipping) provider.
+    configure_primary_provider(&context, &primary_id, &first_url, false);
+    context.clear_provider_cache().unwrap();
+    let second_response = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .header("session_id", "one")
+        .json(&json!({
+            "model":"test-model",
+            "input":"hello world",
+            "previous_response_id":"resp_route_to",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_response.status(), 200);
+    let second_body: Value = second_response.json().await.unwrap();
+    assert_eq!(second_body["output"][0]["content"][0]["text"], "hello world");
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), second.accept())
+            .await
+            .is_err(),
+        "the normal provider must serve the continuation"
+    );
+}
+
 #[tokio::test]
 async fn route_to_masking_hit_keeps_the_original_route_when_a_candidate_is_masked() {
     let first = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

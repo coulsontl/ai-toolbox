@@ -1,6 +1,6 @@
 //! M4b-2 end-to-end: a real HTTP request through the gateway uses the plugin
-//! detector process and restores its redaction, with failures degrading to
-//! rules and never leaking text into logs.
+//! detector process and restores its redaction; model failures block the
+//! request before it is sent and never leak text into logs.
 
 use super::*;
 use crate::coding::proxy_gateway::privacy::plugin_models::test_support;
@@ -182,7 +182,7 @@ async fn plugin_model_redacts_the_upstream_request_and_restores_the_response() {
 }
 
 #[tokio::test]
-async fn plugin_load_failure_keeps_the_request_and_rule_redaction() {
+async fn plugin_load_failure_blocks_the_request_before_upstream() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (_directory, context, _) = test_context(
         &format!("http://{}/v1", listener.local_addr().unwrap()),
@@ -192,27 +192,6 @@ async fn plugin_load_failure_keeps_the_request_and_rule_redaction() {
     insert_demo_plugin(&context, "loaderror");
     publish_plugin_privacy(&context, true);
 
-    let upstream = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&request.body).to_string();
-        assert!(text.contains("__AITB_PRIV_"), "outbound body: {text}");
-        assert!(!text.contains(EMAIL), "outbound body leaked: {text}");
-        let body = responses_body(&placeholder(&request.body));
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-    });
-
     let (address, gateway) = start_gateway(context.clone(), 1).await;
     let response = crate::http_client::create_client_no_proxy(10)
         .unwrap()
@@ -221,23 +200,19 @@ async fn plugin_load_failure_keeps_the_request_and_rule_redaction() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["output"][0]["content"][0]["text"], EMAIL);
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("privacy_model_failed: load"), "{body}");
+    assert!(!body.contains(EMAIL), "{body}");
     gateway.await.unwrap();
-    upstream.await.unwrap();
 
     let details = recorded_details(&context);
     assert_eq!(details.len(), 1);
     let detail = &details[0];
-    assert!(detail.summary.success);
+    assert!(!detail.summary.success);
     let privacy = detail.privacy.as_ref().expect("privacy detail");
     assert_eq!(privacy.model_used, None);
     assert_eq!(privacy.model_failed.as_deref(), Some("load"));
-    assert!(
-        privacy.hits.iter().any(|hit| hit.by == "rule"),
-        "rule hit expected: {:?}",
-        privacy.hits
-    );
+    assert!(privacy.failed);
     assert_logs_do_not_contain(&context, EMAIL);
 }

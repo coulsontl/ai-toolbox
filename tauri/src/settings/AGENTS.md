@@ -58,6 +58,7 @@ sequenceDiagram
 - **`save_settings` 是全量替换**：adapter 只序列化 `AppSettings` 的字段，任何「存在 app 记录里但不在 `AppSettings` 结构里」的键都会在下次前端保存时被静默删除。新增这类键必须同时加到 `types.rs` + `adapter.rs`，否则不要放进这条记录。
 - **前端必须提交完整对象**：`AppSettings` 没有 `#[serde(default)]`，缺字段的 payload 会让 `save_settings` 直接反序列化失败（不是静默丢数据）。前端所有 setter 的约定是 `getSettings()` → spread 改一个字段 → `saveSettings()`。
 - **读-改-写有并发窗口**：`set_manual_cli_path`、`save_provider_sort_mode`、`record_provider_last_used` 都是「先 load 再 save/patch」，且分两次取 DB 锁；两次之间插入的其它写入会被回退。新增此类命令时尽量把读写放进同一个 `with_conn` 闭包，或明确接受这个窗口。前端 `save_settings` 之间的并发由调用方串行化（如 `keepAwakeSettings` 的队列、language 保存前的 preference 重查）。
+- **控制面 `/v1/settings` 也是一个全量写入口**：`control_api/routes_settings.rs` 先在授权弹窗前用 `get_settings` 读取**原始**对象并合并局部 patch，只做校验（未知顶层字段、类型错误、空对象先返回 400）；`approve_write` 通过后**重新读取最新记录**，用同一 patch 再合并（`merge_patch_preserving_secrets`，`***`/null 保留密钥、空串清空），最后调用 `save_settings`。审批等待不持有旧快照；残余并发窗口只有审批后的读-合并-写（与 `set_manual_cli_path` 属同一类），不要假设中间没有别的写入。`merge_settings_patch` 只校验顶层字段名，嵌套对象的拼写错误按 serde 语义被忽略。它的 GET 响应是脱敏视图，绝不能拿去回写；新增设置字段时不需要改路由，但字段名一旦变化会同时影响 CLI 的 `--json-body` 契约。
 - **`sync_manual_cli_overrides` 是副作用，不是纯读取**：任何一次 load/save 都会用持久化值整体替换 `cli_resolver` 的进程内注册表——加载默认（空）设置会清空它。测试里依赖注册表的用例必须持 `coding::test_env::lock()`（`sync_manual_cli_overrides` 在 `cfg(test)` 下持同一把锁），详见 `coding/AGENTS.md`。
 - **语言空串不是 bug**：备份表单会以 `{}` 创建 app 记录并只 patch 自己拥有的字段，所以「记录存在但没有 language」是真实形态；读成具体语言会让前端把它当成显式选择。
 - **新增 tab 要同时改三处**：adapter 的 `CURRENT_DEFAULT_VISIBLE_TABS` + 一份「加入前的默认快照」常量、`default_sidebar_hidden_by_page()` 的 key 集合、前端 `settingsApi` 的 `SIDEBAR_PAGE_KEYS` / `defaultSettings`。`sidebar_hidden_by_page` 的读取**不按 allowlist 过滤**（曾因此把新页面丢掉、开关重启后复位），默认集合只是为了新库有完整键。
@@ -70,6 +71,7 @@ sequenceDiagram
 
 - 依赖 `db::helpers` + `SqliteDbState`；依赖 `tray`（保存后刷新）、`auto_launch`、`keep_awake`、`coding::cli_resolver`（注册表）、`http_client`（代理）。
 - 被几乎所有后端模块依赖：`runtime_location`（`opencode_use_legacy_oh_my_config` 决定 OMO 写入目标）、`session_manager`、`proxy_gateway`、`update`、各 coding 模块的启动初始化等，都通过 `settings::store` 读。
+- `control_api/routes_settings.rs` 通过 `settings::commands::{get_settings,save_settings}` 复用本模块（`/v1/settings`），不要在控制面新增第二套读写。
 - 对外契约：`AppSettings` 的字段名/类型就是 DB 键与前端接口（`web/services/settingsApi.ts` 手工镜像同一套类型）；`settings::store` 的 load/save 是唯一入口，不要绕过它直接写 `settings/app`（否则注册表不同步）。
 - 备份域依赖本模块：`backup/` 的生成、自动备份、恢复前决策都调用 `load_settings_from_sqlite_state`。
 

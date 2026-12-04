@@ -302,7 +302,7 @@ fn plugin_model_settings_save_and_survive_unrelated_updates() {
 }
 
 #[test]
-fn plugin_model_selection_degrades_to_rules_as_unavailable() {
+fn plugin_model_selection_without_a_manager_fails_closed() {
     let mut settings = model_settings();
     settings.model.name = Some("plugin:demo:v1".into());
     settings.rules.builtins.push("email".into());
@@ -310,12 +310,16 @@ fn plugin_model_selection_degrades_to_rules_as_unavailable() {
     let runtime = runtime_with_model(settings, fake.clone());
     let request = request(&runtime, "plugin-unavailable");
 
-    let (redacted, detail) = prepared_content(&request, "mail alice@example.com");
-    assert!(redacted.contains(TOKEN_PREFIX));
-    assert!(!redacted.contains("alice@example.com"));
+    let error = request
+        .prepare(&body_with_content("mail alice@example.com"), "p")
+        .err()
+        .expect("a missing plugin manager must block the request");
+    assert_eq!(error, "privacy_model_failed: unavailable");
+    assert!(!error.contains("alice@example.com"), "{error}");
+    let detail = request.detail();
     assert_eq!(detail.model_used, None);
     assert_eq!(detail.model_failed.as_deref(), Some("unavailable"));
-    // M4a must never call a detector for a plugin-selected model.
+    // A plugin-selected model is never scanned through the built-in detector.
     assert_eq!(fake.calls(), 0);
 }
 
@@ -532,19 +536,31 @@ fn allowlist_and_existing_placeholders_are_not_overridden_by_model_spans() {
 }
 
 #[test]
-fn model_failures_degrade_to_rules_without_blocking() {
+fn model_failures_block_the_request_before_sending() {
     for (error, expected) in [
         (models::PrivacyModelError::NotDownloaded, "unavailable"),
+        (
+            models::PrivacyModelError::Load("boom".into()),
+            "load",
+        ),
+        (
+            models::PrivacyModelError::Inference("boom".into()),
+            "inference",
+        ),
         (models::PrivacyModelError::Timeout, "timeout"),
     ] {
         let mut settings = model_settings();
         settings.rules.builtins.push("email".into());
         let fake = Arc::new(FakeDetector::new(Err(error)));
         let runtime = runtime_with_model(settings, fake.clone());
-        let request = request(&runtime, "degraded-model");
-        let (redacted, detail) = prepared_content(&request, "mail alice@example.com");
-        assert!(redacted.contains(TOKEN_PREFIX));
-        assert!(!redacted.contains("alice@example.com"));
+        let request = request(&runtime, "strict-model");
+        let error = request
+            .prepare(&body_with_content("mail alice@example.com"), "p")
+            .err()
+            .expect("model failure must block the request");
+        assert_eq!(error, format!("privacy_model_failed: {expected}"));
+        assert!(!error.contains("alice@example.com"), "{error}");
+        let detail = request.detail();
         assert_eq!(detail.model_used, None);
         assert_eq!(detail.model_failed.as_deref(), Some(expected));
         assert_eq!(fake.calls(), 1);
@@ -650,7 +666,7 @@ fn model_budget_disables_further_scans() {
 }
 
 #[test]
-fn truncated_scan_keeps_spans_and_records_the_flag() {
+fn truncated_model_scan_blocks_the_request() {
     let content = "contact alice@example.com";
     let start = content.find("alice@example.com").unwrap();
     let fake = Arc::new(FakeDetector::new(Ok(models::ModelScan {
@@ -661,11 +677,128 @@ fn truncated_scan_keeps_spans_and_records_the_flag() {
     let runtime = runtime_with_model(model_settings(), fake);
     let request = request(&runtime, "truncated-model");
 
-    let (redacted, detail) = prepared_content(&request, content);
-    assert!(redacted.contains(TOKEN_PREFIX));
-    assert!(!redacted.contains("alice@example.com"));
-    assert_eq!(detail.model_used.as_deref(), Some(models::MODEL_NAME));
+    let error = request
+        .prepare(&body_with_content(content), "p")
+        .err()
+        .expect("a truncated scan is incomplete and must block the request");
+    assert_eq!(error, "privacy_model_failed: truncated");
+    assert!(!error.contains("alice@example.com"), "{error}");
+    let detail = request.detail();
+    assert_eq!(detail.model_used, None);
     assert_eq!(detail.model_failed.as_deref(), Some("truncated"));
+}
+
+#[test]
+fn missing_detector_with_an_enabled_model_fails_closed() {
+    let runtime = PrivacyRuntime::new(None, None);
+    runtime.publish(CompiledPolicy::compile(&model_settings()).unwrap());
+    let request = request(&runtime, "missing-detector");
+
+    let error = request
+        .prepare(&body_with_content("hello alice@example.com"), "p")
+        .err()
+        .expect("an enabled model without a detector must block the request");
+    assert_eq!(error, "privacy_model_failed: unavailable");
+    assert_eq!(request.detail().model_failed.as_deref(), Some("unavailable"));
+}
+
+#[test]
+fn begin_with_block_actions_fails_closed_on_a_model_error() {
+    let mut settings = model_settings();
+    settings.actions.insert("EMAIL".into(), PrivacyAction::Block);
+    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Load(
+        "boom".into(),
+    ))));
+    let runtime = runtime_with_model(settings, fake);
+
+    let error = runtime
+        .begin(
+            "codex",
+            &[],
+            &body_with_content("mail alice@example.com"),
+            None,
+        )
+        .err()
+        .expect("begin pre-scans block actions, so the model failure must win");
+    assert_eq!(error, "privacy_model_failed: load");
+    assert!(!error.contains("alice@example.com"), "{error}");
+}
+
+#[test]
+fn begin_without_block_actions_defers_the_model_failure_to_prepare() {
+    let mut settings = model_settings();
+    settings.rules.builtins.push("email".into());
+    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Timeout)));
+    let runtime = runtime_with_model(settings, fake);
+    let body = body_with_content("mail alice@example.com");
+
+    let request = runtime
+        .begin("codex", &[], &body, None)
+        .unwrap()
+        .expect("no block action means begin does not need the model");
+    let error = request
+        .prepare(&body, "p")
+        .err()
+        .expect("prepare must scan and block the request");
+    assert_eq!(error, "privacy_model_failed: timeout");
+    assert_eq!(request.detail().model_failed.as_deref(), Some("timeout"));
+}
+
+#[test]
+fn disabled_privacy_never_builds_a_request_or_calls_the_model() {
+    let mut settings = model_settings();
+    settings.enabled = false;
+    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Load(
+        "boom".into(),
+    ))));
+    let runtime = runtime_with_model(settings, fake.clone());
+    let body = body_with_content("mail alice@example.com");
+
+    assert!(runtime.begin("codex", &[], &body, None).unwrap().is_none());
+    assert_eq!(fake.calls(), 0);
+}
+
+#[test]
+fn preview_and_log_copies_never_scan_a_failing_model() {
+    let mut settings = model_settings();
+    settings.rules.builtins.push("email".into());
+    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Load(
+        "boom".into(),
+    ))));
+    let runtime = runtime_with_model(settings, fake.clone());
+    let request = request(&runtime, "preview-log-strict");
+
+    let preview = request
+        .preview_redact_text("mail alice@example.com", false)
+        .unwrap();
+    assert!(preview.contains(TOKEN_PREFIX));
+    assert!(!preview.contains("alice@example.com"));
+    let log = request
+        .redact_log_text("mail alice@example.com", false)
+        .unwrap();
+    assert!(log.contains(TOKEN_PREFIX));
+    assert!(!log.contains("alice@example.com"));
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(request.detail().model_failed, None);
+}
+
+#[test]
+fn route_to_prescan_failure_never_routes_away_from_strict_redaction() {
+    let mut settings = model_settings();
+    settings.route_to = Some("plugin:demo:v1".into());
+    settings.rules.builtins.push("email".into());
+    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Inference(
+        "boom".into(),
+    ))));
+    let runtime = runtime_with_model(settings, fake);
+    let request = request(&runtime, "route-to-strict");
+    let body = body_with_content("mail alice@example.com");
+
+    // The pre-scan folds the model error into "would not mask", so no route
+    // is chosen; prepare must still reject the original request.
+    assert!(!request.route_to_would_mask(&body).unwrap());
+    let error = request.prepare(&body, "p").unwrap_err();
+    assert_eq!(error, "privacy_model_failed: inference");
 }
 
 #[test]

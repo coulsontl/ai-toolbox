@@ -1,6 +1,6 @@
 # Gateway 数据脱敏与 Magpie 对齐方案
 
-状态：M1（规则与策略层）与 M1.5（保留密钥格式）已实现并验收；M2（本地模型 AstrLink Guard）阶段 1（运行时）、阶段 2（设置与请求链路）、阶段 3（状态/下载命令与前端）均已完成；M3a（个人信息格式内置规则）与 M3b（请求详情命中列表与仅内存原值对照）已完成；M4a（插件模型目录与选择）、M4b（插件模型进程与 pf-serve 推理）、M4c（Provider 级不脱敏与 attempt 级隐私）与 M4d（route_to 预扫描与模型改写）均已完成并验收。方案与里程碑调整记录在 §6。
+状态：M1（规则与策略层）与 M1.5（保留密钥格式）已实现并验收；M2（本地模型 AstrLink Guard）阶段 1（运行时）、阶段 2（设置与请求链路）、阶段 3（状态/下载命令与前端）均已完成；M3a（个人信息格式内置规则）与 M3b（请求详情命中列表与仅内存原值对照）已完成；M4a（插件模型目录与选择）、M4b（插件模型进程与 pf-serve 推理）、M4c（Provider 级不脱敏与 attempt 级隐私）与 M4d（route_to 预扫描与模型改写）均已完成并验收。深度对比整改中，P0-1、P0-2、P1-1、P1-2（模型严格失败）、P1-3（skip/route_to 响应 ID 续接）与 Control CLI 的 P1/P2 均已完成；P1-2/P1-3 的实施细节与验收记录见 §9。方案与里程碑调整记录在 §6。
 
 ## 1. 目标
 
@@ -48,8 +48,8 @@
 ## 2. 非目标与安全边界
 
 - 不改变「只覆盖经过本机网关的请求」这一边界；不修改 CLI 原始文件。
-- 原值不落库、不落日志；warn/记录只保存类型、长度、首尾预览和占位符。
-- 本地模型不可用、下载失败、推理超时：降级为规则结果，不把原文发出去；规则本身仍按现有 fail-closed 语义工作。
+- 原值不落库、不落日志；warn/记录只保存类型、长度、kind-aware 前缀预览和占位符（个人信息保留首字符，密钥保留非随机 head，永不保留尾部）。
+- 本地模型未启用时只跑规则；模型显式启用后，模型不可用、加载失败、推理超时或结果截断都会在发上游前严格失败并阻断请求（预览/日志副本仍只跑规则）；任何路径都不把原文发出去，规则本身仍按现有 fail-closed 语义工作。
 - 插件模型只允许包清单声明 launcher + 插件 options 声明绝对权重路径；宿主不下载插件权重，不信任前端传入路径。
 - 保留密钥格式不能破坏确定性：同一原值仍生成同一 token；外层前缀只来自原值本身且经过白名单字符校验。
 
@@ -102,7 +102,7 @@ pub struct PrivacyHit {
     pub kind: String,
     pub rule_id: String,
     pub by: String,              // rule / word / model / known
-    pub preview: String,         // 首 4 + 尾 2，中间省略
+    pub preview: String,         // kind-aware：个人信息首字符 / 密钥非随机前缀，永不保留尾部
     pub original_len: usize,
 }
 ```
@@ -122,7 +122,7 @@ pub struct PrivacyHit {
 - `CompiledRule` 增加 `kind: String`。
 - `credentials` 拆成 `API_KEY`（各前缀）与 `TOKEN`（JWT、Authorization、Cookie）两组；`connection_strings` 记为 `SECRET`；`private_keys` 为 `PRIVATE_KEY`；`passwords` 为 `PASSWORD`。
 - `words` 编译为 literal 规则，`words_any_case` 决定 `(?i)`，`words_whole` 要求匹配区间前后不是 Unicode word character；空词、超长词拒绝。
-- `prefix` 自定义规则编译为 `regex::escape(prefix)` 前缀匹配（`\A`），优先于普通 literal。
+- `prefix` 自定义规则先 trim，长度限制 3–64 字符，编译为 `regex::escape(prefix) + [A-Za-z0-9_-]{8,}`（不锚定，任意位置整段命中）；优先于普通 literal。
 - 动作判定在 `matches()` 产出的 span 上按 kind 查询 `actions`；`block` 汇总后由 `begin()` 返回 `privacy_request_blocked`，按客户端协议输出错误；`warn` 从 selected spans 中移除并计数。
 - 模型 span 合并：规则 span 优先；模型 span 需通过阈值与后置过滤，按区间去重。
 
@@ -154,7 +154,7 @@ pub struct PrivacyHit {
 技术选型：
 
 - `ort`（ONNX Runtime Rust binding）+ `tokenizers`。本机已完成可行性验证：`ort = { default-features = false, features = ["std", "load-dynamic", "api-31"] }` 配合官方 ONNX Runtime 1.31.0 动态库可以加载模型并得到与 Python `onnxruntime` 完全一致的 span；默认的静态库在 MSVC 14.42 下会因 ONNX Runtime 预编译库使用更新 STL 符号而链接失败，因此必须走 `load-dynamic`，并且只能用 `ort::init_from(<我们提供的绝对路径>)`，不能调用 `ort::init()`（会命中系统 PATH 上版本不兼容的 `onnxruntime.dll`）。Windows DLL 约 17 MB，后续决定随包内嵌或首用下载；macOS/Linux 需各自平台库。
-- Windows x64 的官方 `onnxruntime.dll`（17,253,176 B，sha256 `0c42dc4e…1cf4c`）已放入 `tauri/resources/onnxruntime/`，由 `include_bytes!` 编译期嵌入并在首次加载时写到模型目录，避免打包资源路径和运行时下载两条失败路径；macOS/Linux 运行时库尚未随包，缺失时状态显示 runtime unavailable 并降级到规则脱敏。
+- Windows x64 的官方 `onnxruntime.dll`（17,253,176 B，sha256 `0c42dc4e…1cf4c`）已放入 `tauri/resources/onnxruntime/`，由 `include_bytes!` 编译期嵌入并在首次加载时写到模型目录，避免打包资源路径和运行时下载两条失败路径；macOS/Linux 运行时库尚未随包，缺失时状态显示 runtime unavailable；模型启用时实时请求严格失败（`privacy_model_failed: unavailable`），模型未启用时规则脱敏照常。
 - 只启用 CPU EP，首版不做 CoreML/NPU；模型 37 MB，进程内加载，空闲 10 分钟卸载。
 - 模型文件放 `<cache>/privacy-models/astrlink-guard/`（阶段 1 的 `PrivacyModelStore` 由调用方给根目录；版本化子目录待多模型时再加），可由 `model_dir` 覆盖；迁移命令先复制、校验 sha、再删旧目录。
 - 推理在 `spawn_blocking` 中执行，请求最多等待 `model_timeout_ms`（默认 2000），超时只用规则结果；模型失败计数并退避，不阻断请求。
@@ -166,7 +166,7 @@ pub struct PrivacyHit {
 - 输入：`input_ids`、`attention_mask`、`token_type_ids`，均为 int64 `[batch, sequence]`；输出 `logits` float32 `[batch, sequence, 21]`。
 - tokenizer：XLM-R Unigram，`<s>`=0、`</s>`=2；`tokenizers` crate 的 offsets 与 Magpie/Go 实现一致。窗口 510 token（`maxPos-2`），重叠 128，BIO 标签 21 个；span 分数取窗口内 token 概率最小值。
 - 本机 363 token 窗口推理约 12–15 ms（CPU）；样例文本可稳定识别手机号、邮箱、姓名、地址、生日、IP、URL、常见密钥。
-- 标签映射对齐 Magpie：`private_person → PRIVATE_PERSON`、`private_address → PRIVATE_ADDRESS`、`phone → PHONE`、`email → EMAIL`、`account/payment_card → ACCOUNT`、`common_secret → SECRET`；`url`、`ip_address`、`private_date` 不从模型输出（与 Magpie 一致，交给规则/个人信息类别处理）。
+- 标签映射对齐 Magpie：`private_person → PRIVATE_PERSON`、`private_address → PRIVATE_ADDRESS`、`phone → PHONE`、`email → EMAIL`、`account/payment_card → ACCOUNT`、`common_secret → SECRET`；插件输出的 Magpie canonical 标签 `private_phone`/`private_email`/`account_number`/`secret` 也映射到同样的 6 类。`url`、`ip_address`、`private_date` 不从模型输出（与 Magpie 一致，交给规则/个人信息类别处理）。
 
 模型 span 与规则 span 的合并只发生在业务文本节点；协议身份、schema 控制字段、媒体、签名块沿用现有遍历边界。
 
@@ -321,5 +321,356 @@ pub struct PrivacyHit {
 
 - 所有新增配置字段旧库可读、旧配置行为不变。
 - 任何路径都不能把原文写入 SQLite/JSONL/日志/通知。
-- 隐私启用且策略失败时保持 fail-closed；模型失败只降级到规则，不降级到原文。
+- 隐私启用且策略失败时保持 fail-closed；模型启用后失败必须阻断，不再降级到规则（P1-2 起；预览与日志副本仍只跑规则）。
 - 每个里程碑完成后更新 `docs/gateway-data-redaction.md`；涉及 provider wire 行为时同步 `docs/gateway-provider-compatibility.md` 与 `docs/gateway-protocol-conversion.md`。
+
+## 9. 深度对比整改：P1-2 / P1-3 实施记录（已完成）
+
+本节用于 Review 和后续维护对照。P1-2 与 P1-3 均已按本节方案实现；下面保留目标行为、时序、代码落点、影响面、关闭路径回归要求与实施记录。
+
+### 9.1 本轮整改范围与状态
+
+| 编号 | 问题 | 状态 | 主要落点 |
+|---|---|---|---|
+| P0-1 | `prefix` 规则只锚定前缀，未遮住整段 token | 已完成 | `privacy/mod.rs` 编译为 `prefix + [A-Za-z0-9_-]{8,}`（不锚定）；测试与文档已更新 |
+| P0-2 | 预览“前 4 + 后 2”在短值上泄漏原文 | 已完成 | `preview_of` 改为 kind-aware：个人信息最多 1 字符，密钥仅长度 ≥16 时保留非随机 head，永不保留尾部 |
+| P1-1 | 插件 canonical 标签被丢弃 | 已完成 | `privacy/models.rs` 接受 `private_phone` / `private_email` / `account_number` / `secret` 等 Magpie 标签 |
+| P1-2 | 显式启用本地模型但模型失败时静默降级到规则 | 已完成 | `privacy/mod.rs` 请求模式模型扫描改为 `Result`，失败阻断；Preview/Log 显式只跑规则 |
+| P1-3 | provider skip / route_to 未登记 response ID，下一轮 `previous_response_id` 报 `privacy_history_missing` | 已完成 | `privacy/mod.rs` + `privacy/stream.rs` + `runtime/upstream.rs` |
+| CLI P1/P2 | 审批窗口丢失并发写入、嵌套未知字段、URL 查询串 `@` 被误遮、`/v1/gateway/settings/extra` 返回 200 | 已完成 | `control_api/routes.rs`、`routes_settings.rs`、`routes_gateway.rs`、`redact.rs`、文档与 skill |
+
+### 9.2 全局不变量：关闭隐私时不得侵入现有链路
+
+这是本批改动的硬性验收条件，任何实现都不得改变以下事实。
+
+**关闭状态（`PrivacySettings.enabled = false`）的既有行为**
+
+1. `PrivacyRuntime::new` 仍会加载设置并编译出 `CompiledPolicy::disabled()`；但 `begin()` 在解析 body、读取 header、访问模型或读取 response store 之前直接返回 `Ok(None)`。
+2. `route_request_with_options` 得到 `privacy = None`：
+   - 不执行 `route_to` 预扫描，不改写 model；
+   - `forward_to_upstream` 的 `privacy` 参数为 `None`，`send_upstream_request` 不调用 `prepare`；
+   - 响应侧不创建 restorer、不调用 `restore`，`response.privacy` 保持 `None`；
+   - 不发送脱敏通知（`notify_privacy_masked` 先看 `response.privacy`）。
+3. Provider 的 `skip_privacy` 只是普通元数据：总开关关闭时没有 `privacy` 对象可供跳过，也不会产生 `PrivacySkip` / `privacy_skip`。
+4. 观测层 `privacy_unavailable = response.privacy.is_none() && response.privacy_skip.is_none() && context.privacy.enabled() && !request_skips_privacy(request)`。总开关关闭时 `enabled()` 为 false，不会被误判为 fail-closed，请求/响应详情仍按原有日志开关记录。
+5. WebSocket 路径 `privacy_enforced = context.privacy.enabled() && !provider_skips_privacy`；总开关关闭时为 false，不创建 restorer、不做未映射事件检查、不改变协议帧。
+6. **P1-3 新增的 response ID 登记只在 `privacy Some` 且实际发生 skip/route_to 时执行**；关闭时既不登记也不查询，`previous_response_id` 仍由上游原样处理。
+7. **P1-2 新增的严格失败只在 `policy.model = Some(...)` 时生效**，而 `policy.model` 只有在“隐私总开关开启且 `model.enabled = true`”时才会编译出来；关闭隐私或关闭模型时不会扫描模型，也不会因模型缺失而阻断。
+
+**实现约束**
+
+- 所有新分支必须位于 `privacy.is_some()` / `policy.enabled` / `policy.model.is_some()` 之内，不得在 `request_skips_privacy` 或 `begin` 的早退路径上增加副作用。
+- P1-3 的流观察器必须**逐字节透传**上游数据，解析失败、缓冲区溢出或 response ID 缺失都不能改变流内容、不能返回错误、不能取消流。
+- 不得因为新增 response ID 登记而让 `response.privacy_skip` 的观测语义发生变化；skip 请求仍不保存 body/headers。
+- 关闭路径必须有专门回归测试，不能只靠代码审阅。
+
+**开关矩阵**
+
+| 配置状态 | `begin` 结果 | 模型扫描 | `route_to` | provider skip | response ID 登记 | 对现有请求链路 |
+|---|---|---|---|---|---|---|
+| 隐私关闭 | `Ok(None)` | 不调用 | 不执行 | 不生效 | 不登记 | 完全不变 |
+| 隐私开启，模型关闭 | `Some(request)` | 不调用 | 可执行 | 生效 | 仅 skip/route_to 时登记 | 行为不变 |
+| 隐私开启，模型开启且就绪 | `Some(request)` | 请求模式扫描 | 可执行 | 生效 | 仅 skip/route_to 时登记 | 模型补充命中 |
+| 隐私开启，模型开启但失败 | `Err` 或 `prepare` 返回 `Err` | 失败关闭 | 不产生改路由 | skip 路径不运行模型（显式 unmasked）；block 仍生效 | 不产生成功响应 | 会脱敏的请求被阻断；显式 skip 的请求按原文转发（与 Magpie unmasked 路由一致） |
+
+### 9.3 P1-2：模型启用后失败必须严格阻断
+
+#### 现状
+
+`model_spans_for_text` 返回 `Vec<ModelSpan>`；`scan_text_with_cache` 遇到模型未下载、运行时缺失、加载失败、推理失败、2 秒预算超时或截断时，只设置 `ModelRequestCache.failed`，然后返回空 span。请求继续走规则结果，`PrivacyDetail.model_failed` 记录原因。因此“显式启用模型”并不是硬要求，用户可能以为 PII 一定被模型覆盖，实际却静默降级。
+
+#### 目标语义
+
+- `privacy.enabled = true` 且 `model.enabled = true` 时，模型是该请求的**必需组件**：
+  - 任何模型失败（`unavailable` / `load` / `inference` / `timeout` / `truncated`）都让请求在发往任何上游之前失败；
+  - 不允许“模型失败 → 只用规则 → 继续发送”；
+  - 不允许 failover、同 provider 重试或 `route_to` 绕过该失败；
+  - **例外：显式 `skip_privacy` 是 unmasked 路由**。它按 M4c 设计不调用 `prepare`，模型本来就不会运行，因此不会触发严格失败；这与 Magpie 先判定 unmasked 路由、再决定是否脱敏的顺序一致。`block` 仍在 `begin` 预扫描中优先执行，skip 不能绕过 block。
+- **只对实时请求模式生效**。`Preview`（设置页“试一试”）和 `Log`（日志副本）继续只跑规则，不调用模型、不因模型失败报错、不写 `model_failed`。
+- `model.enabled = false` 或 `privacy.enabled = false` 时行为完全不变。
+- 规则仍然先匹配、模型只补充未覆盖区间；严格失败只改变“失败时是否阻断”，不改变成功时的匹配/覆盖顺序。
+
+**升级影响**：`model.enabled` 默认是 `false`，旧配置不会自动进入严格模式。只有用户显式开启模型、但模型未下载/运行时缺失/加载失败时，升级后请求才会从“规则脱敏继续发送”变为 400 阻断；这是有意行为，不自动替用户关闭模型。设置页必须提前显示“未就绪会阻断请求”，避免用户在没有模型的情况下开启后误以为网关坏了。
+
+#### 请求时序
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Gateway as route_request_with_options
+    participant Privacy as PrivacyRequest
+    participant Model as 本地/插件模型
+    participant Upstream
+
+    Client->>Gateway: HTTP 请求
+    Gateway->>Privacy: begin(cli, headers, body)
+    alt 隐私关闭
+        Privacy-->>Gateway: Ok(None)
+        Gateway->>Upstream: 原样转发（现有链路）
+    else 隐私开启
+        Privacy->>Model: 可选：block 预扫描文本
+        alt 模型失败且 model.enabled
+            Model-->>Privacy: failed(code)
+            Privacy-->>Gateway: Err(privacy_model_failed: code)
+            Gateway-->>Client: 400 privacy_request_blocked
+        else 预扫描通过
+            Gateway->>Upstream: 选择 provider 并准备发送
+            Gateway->>Privacy: prepare(body, provider)
+            Privacy->>Model: 扫描业务文本
+            alt 模型失败
+                Model-->>Privacy: failed(code)
+                Privacy-->>Gateway: Err(privacy_model_failed: code)
+                Gateway-->>Client: 400（未发上游）
+            else 扫描成功
+                Privacy-->>Gateway: 已替换占位符的 body
+                Gateway->>Upstream: 发送
+            end
+        end
+    end
+```
+
+说明：
+
+- `begin` 只在存在 `block` 动作时做预扫描；没有 block 动作时，模型失败会在 `prepare` 暴露，仍然发生在发上游之前。
+- `route_to` 预扫描复用同一 `model_cache`；模型失败时预扫描不会产生“安全改路由”，随后正式 `prepare` 会返回同样的错误。实现上即使 `route_to_would_mask` 把错误折叠为 `false`，也不能因此发送原文；测试必须覆盖这一点。
+- WebSocket 的 `begin`/`prepare` 走同一套 `PrivacyRequest`，因此同样严格失败。
+
+#### 代码落点
+
+`tauri/src/coding/proxy_gateway/privacy/mod.rs`：
+
+1. `model_spans_for_text` 改为返回 `Result<Vec<models::ModelSpan>, String>`，并接收 `RedactMode`（或等价的 `strict` 参数）：
+   - `RedactMode::Request`：`policy.model = Some` 时，模型 manager/detector 缺失、扫描失败、缓存已失败都返回 `Err("privacy_model_failed: <code>")`；
+   - `RedactMode::Preview` / `RedactMode::Log`：直接返回 `Ok(Vec::new())`，不进入模型分支；
+   - `credential = true` 或文本过短仍返回 `Ok(Vec::new())`（这些文本本来就不参与模型扫描）。
+2. `scan_text_with_cache` 的失败仍写入 `cache.failed`；严格模式在调用后读取 `cache.failed` 并转成错误。`truncated` 也视为失败（模型结果不完整）。
+3. 所有请求模式调用点传播 `?`：
+   - `RouteScan::redact`；
+   - `BlockScan` → `first_blocked_text`；
+   - `RequestOps` → `redact_text` → `redact_text_inner`；
+   - `first_blocked_value` / `begin`。
+4. `redact_text_inner` 显式让 Preview/Log 跳过模型（不再依赖“预览 runtime 没有 detector”这一隐式事实），避免未来接线后预览意外调用模型。
+5. 失败信息只包含稳定 code，不包含请求文本、模型输出或插件 stderr。严格失败发生在 `redact_text_inner` 的 state 锁之前，因此实现时要在返回 Err 前把 code 写入 `state.detail.model_failed`（或提供等价的记录 helper），保证 `prepare` 阶段失败仍能在请求详情看到原因；`begin` 阶段失败没有可返回的 `PrivacyDetail`，以响应 message 为准。
+
+`tauri/src/coding/proxy_gateway/runtime/upstream.rs`：
+
+- `begin` 的错误已经映射为 400 + `privacy_request_blocked`；`prepare` 的错误已经是 `GatewayFailureKind::RequestSchema`，最终由 `local_request_schema_failure_response` 转为 400，且 `should_retry_failure` 明确不重试 `RequestSchema`。无需新增专门错误分支；只需用测试锁定“未发上游、状态 400、message 前缀正确”。
+
+`web/features/coding/gateway/components/GatewayPrivacyModelSection.tsx` 与 `web/i18n/locales/{zh-CN,en-US}.json`：
+
+- `gateway.privacy.model.notReady`：从“请求暂时只使用规则”改为“模型已启用但未就绪，请求会被阻断；请先下载/加载模型或关闭模型”。
+- `gateway.privacy.model.runtimeUnavailable`：说明模型启用时请求会被阻断；规则脱敏只在模型关闭时作为完整方案。
+- `gateway.privacy.model.pluginNotWired`：说明所选插件模型在加载完成前会让请求失败，而不是降级。
+- `selectedUnavailable` 保持“改选或关闭模型”的行为提示。
+
+`docs/gateway-data-redaction.md`：
+
+- 把“模型失败降级到规则”的旧描述改为“模型启用时严格失败；预览与日志副本仍只跑规则”。
+- 补充错误码与请求详情字段。
+
+#### 错误契约
+
+| 失败来源 | `model_failed` / 错误 code | 请求结果 |
+|---|---|---|
+| 模型未下载、平台缺少运行时、下载失败、插件 manager 缺失 | `unavailable` | 400 `privacy_request_blocked`，message `privacy_model_failed: unavailable`，不发上游 |
+| ONNX session / 插件进程加载失败 | `load` | 同上 |
+| 推理错误、插件崩溃 | `inference` | 同上 |
+| 单请求 2 秒模型预算耗尽 | `timeout` | 同上 |
+| 模型输出被截断 | `truncated` | 同上 |
+
+- 协议层错误 code 统一为 `privacy_request_blocked`（沿用现有隐私失败契约）；可读 message 以 `privacy_model_failed:` 开头，便于用户和日志区分。
+- `error_category` 为 `privacy_request_blocked`；不触发 failover，不触发同 provider 重试。
+- `begin` 阶段失败时还没有 `PrivacyRequest` 可挂 `PrivacyDetail`；响应仍是 400，请求详情按现有隐私失败路径记录。
+- `prepare` 阶段失败时 `privacy.fail()` 已调用，详情标记失败；上游请求未发出。
+
+#### 影响面
+
+| 范围 | 影响 |
+|---|---|
+| 普通 HTTP 请求 | 模型启用且失败时从“规则脱敏后发送”变为“400 阻断” |
+| `route_to` | 模型失败时不改路由；请求阻断，不会把原文发给目标 provider |
+| provider `skip_privacy` | 显式 unmasked 路由：不调用 `prepare`、不运行模型，因此模型失败不会阻断该请求；有 block 动作时 `begin` 仍先严格失败。与 Magpie 的 unmasked-route 顺序一致 |
+| WebSocket | 同样严格失败；关闭隐私或关闭模型时行为不变 |
+| 预览 / 日志副本 | 仍只跑规则，不调用模型，不受影响 |
+| 观测 / 日志 | 不新增原文泄漏面；错误信息只含 code；`model_failed` 保留 |
+| 旧配置 | `model.enabled` 默认 false，旧记录零迁移、行为不变 |
+
+#### 测试
+
+- 单元：`model_spans_for_text` 在 Request 模式下对 `unavailable/load/inference/timeout/truncated` 返回错误；Preview/Log 返回空且不写 `model_failed`。
+- 单元：`begin` 有 block 动作时模型失败直接 `Err`；无 block 动作时 `begin` 成功、`prepare` 返回 `Err`（显式 `skip_privacy` 不调用 `prepare`，属于 unmasked 例外）。
+- 单元：模型未启用 / 隐私关闭时，即使 detector 会失败也不产生错误（detector 不应被调用）。
+- HTTP 端到端：模型启用 + stub/真实模型加载失败 → 上游 0 次请求、客户端 400、错误 message 前缀正确、`error_category=privacy_request_blocked`。
+- HTTP 端到端：模型启用 + 模型就绪 → 正常遮罩/还原，行为与现状一致。
+- route_to：模型失败 + 安全目标 → 不改路由、不发上游、400；不能出现目标 provider 收到原文。
+- 更新现有“降级到规则”的测试断言（`model_tests.rs`、`plugin_runtime_tests.rs`），保留预览“不降级也不报错”的断言。
+- UI/i18n：`tsc`、`pnpm test`、`pnpm run i18n:check`。
+
+#### 实施记录（已完成，2026-12-05）
+
+- `privacy/mod.rs`：`model_spans_for_text(text, credential, mode)` 改为返回 `Result<Vec<ModelSpan>, String>`。Request 模式下插件 manager 或内置 detector 缺失返回 `unavailable`；`scan_text_with_cache` 之后统一检查 `ModelRequestCache.failed`（含 `truncated`，即使已经返回 span）并转为 `privacy_model_failed: <code>`。Preview/Log 在函数入口直接返回空，不读 detector、不启动插件进程。`RouteScan::redact`、`first_blocked_text`、`redact_text_inner` 均用 `?` 传播；`redact_text_inner` 在 state 锁之前把 code 写入 `detail.model_failed`，因此 `prepare` 阶段失败仍能在请求详情看到原因。`route_to_would_mask` 仍把预扫描错误折叠为 `false`，随后正式 `prepare` 必然失败，原文不会被发送。
+- `plugin_models.rs` 与 `runtime/websocket/plugin_model_tests.rs`：同步注释和端到端断言；插件加载失败由原来的 200 + 规则降级改为 400 `privacy_model_failed: load`，上游零请求。
+- i18n 中英文与 `docs/gateway-data-redaction.md`：改为“模型启用但未就绪时请求会被阻断；请下载/加载模型或关闭模型”的文案与文档说明。
+- 关闭路径不变：`privacy.enabled=false` 时 `begin` 仍在解析 body 前返回 `Ok(None)`；`model.enabled=false` 时 `policy.model` 为 `None`，不扫描模型，也没有新增早退副作用。
+- 边界：provider `skip_privacy` 按 M4c 设计不调用 `prepare`，模型本来就不会运行；无 block 动作时该请求按原文转发，与 Magpie 的 unmasked-route 顺序一致。有 block 动作时 `begin` 预扫描仍会先严格失败，skip 不能绕过 block。
+- 回归覆盖：unavailable/load/inference/timeout/truncated 五类 code；`begin` 有 block 动作时直接失败、无 block 动作时由 `prepare` 失败；预览/日志只跑规则且不写 `model_failed`；隐私关闭与模型关闭时 detector 零调用。另加 HTTP 回归 `privacy_http_provider_skip_does_not_require_a_ready_model`，锁定显式 skip 的 unmasked 路由不因模型未就绪而阻断。
+
+### 9.4 P1-3：provider skip / route_to 的 response ID 续接
+
+#### 现状
+
+- `PrivacyRequest::prepare(body, provider)` 在发送前设置 `state.provider = provider`，并用 `namespace:provider:previous_response_id` 校验 `previous_response_id`。
+- `remember_response(value)` 只有 `state.provider` 非空时才登记 `namespace:provider:id`。
+- provider `skip_privacy` 和生效的 `route_to` 都会以 `privacy = None` 转发，**不会调用 `prepare`**：
+  - 非流式响应直接返回，response ID 未登记；
+  - 流式响应没有 `restore_sse_stream`，也没有任何观察器读取 SSE 里的 `response.id`。
+- 结果：如果第一轮走了 skip/route_to，第二轮又走需要脱敏的 provider，并且携带 `previous_response_id`，`prepare` 查不到该 ID，报 `privacy_history_missing`。这不是上游行为，而是网关自己造成的续接断裂。
+
+#### 目标语义
+
+- 一次成功的 skip/route_to 响应，如果带有可解析的 response ID，就按 `namespace + 实际 provider + id` 登记，TTL/容量沿用现有 `ResponseStore`（30 分钟、2048 条）。
+- 下一轮请求携带 `previous_response_id` 且走同一 provider、同一 session 时，`prepare` 能正常授权，不再误报 `privacy_history_missing`。
+- 如果下一轮走了不同 provider，仍保留现有 `privacy_history_missing` 语义（说明该 ID 不属于当前 provider），不扩大授权范围。
+- 关闭隐私、没有 skip/route_to、没有 response ID、响应不是 JSON/SSE 时，完全不改变现有行为。
+- 不保存响应正文、不保存原文、不改变客户端收到的字节。
+
+#### 非流式时序
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Gateway
+    participant Upstream
+    participant Store as ResponseStore
+
+    Client->>Gateway: 第一轮（provider A，skip/route_to）
+    Gateway->>Upstream: 原文转发
+    Upstream-->>Gateway: JSON { id: "resp_1", ... }
+    Gateway->>Store: remember(namespace:A:resp_1, session)
+    Gateway-->>Client: 原样响应
+    Client->>Gateway: 第二轮 previous_response_id=resp_1（provider A，需要脱敏）
+    Gateway->>Store: authorize(namespace:A:resp_1, session)
+    Store-->>Gateway: OK
+    Gateway-->>Client: 正常脱敏/还原
+```
+
+#### SSE 时序
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Gateway
+    participant Upstream
+    participant Observer as SSE 观察器
+    participant Store as ResponseStore
+
+    Client->>Gateway: 第一轮（provider A，skip/route_to）
+    Gateway->>Upstream: 原文转发
+    Upstream-->>Gateway: SSE 分片
+    Gateway->>Observer: 包装 body_stream（逐字节透传）
+    loop 每个 SSE data 帧
+        Observer->>Observer: 解析 JSON，查找 response.id
+        Observer->>Store: remember(namespace:A:id, session)
+        Observer-->>Client: 原分片（不修改）
+    end
+    Client->>Gateway: 第二轮 previous_response_id=id（provider A，需要脱敏）
+    Gateway->>Store: authorize(...)
+    Store-->>Gateway: OK
+```
+
+#### 代码落点
+
+`tauri/src/coding/proxy_gateway/privacy/mod.rs`：
+
+1. 抽出 `remember_opaque_response(&self, value: &Value, provider: &str)`：
+   - 从 `value["response"]` 或顶层取 `id`；
+   - 长度上限 512，空 provider 直接返回；
+   - 调用 `responses.remember(format!("{}:{}:{id}", namespace, provider), session)`。
+2. 现有 `remember_response` 改为读取 `state.provider` 后调用该 helper，保持非 skip 路径行为不变。
+3. 新增一个只在 skip/route_to 分支使用的 `remember_skip_response`（或直接调用 helper），不设置 `state.provider`、不触发 `prepare`。
+
+`tauri/src/coding/proxy_gateway/runtime/upstream.rs`：
+
+- 在 `route_request_with_options` 的响应收尾处，把当前 `if response.privacy_skip.is_none() { ... }` 结构调整为：
+  - 非 skip：保持现有 `prepare`/restore/`response.privacy` 逻辑；
+  - skip：若 `privacy` 存在且 `response.provider_id` 存在：
+    - 有 `body_stream`：用 `privacy::stream::observe_response_ids_stream(stream, privacy.clone(), provider_id)` 包装；
+    - 无 `body_stream`：`serde_json::from_slice(&response.body)` 后调用 `remember_opaque_response`；解析失败静默跳过。
+- `provider_id` 必须取**最终成功 attempt**的 `response.provider_id`；为 `None` 时不做登记（失败于 provider 选择前，没有可信的 provider 归属）。
+- 不修改 `privacy_skip` 的设置时机、不修改观测层对 skip 的处理。
+
+`tauri/src/coding/proxy_gateway/privacy/stream.rs`：
+
+- 新增 `pub(crate) fn observe_response_ids_stream(inner: BodyStream, request: PrivacyRequest, provider: String) -> BodyStream`：
+  - 复用 `frame_len` / `flattened_frame_len` 的 SSE 分帧逻辑；
+  - 对每个 `data:` 帧解析 JSON，调用 `request.remember_opaque_response(&value, &provider)`；
+  - 原分片原样返回；解析失败、非 JSON、`[DONE]`、无 `id` 都静默忽略；
+  - 缓冲区设上限（沿用 `MAX_BUFFER_BYTES`）；超限后停止解析并继续透传，绝不返回 `Err`、绝不调用 `request.fail()`；
+  - 不能使用 `EventRestorer`，因为它会做占位符还原并可能在未知 token 上失败。
+
+#### 边界
+
+- 本轮只覆盖标准 HTTP（含 SSE）；WebSocket 的 skip/route_to response ID 续接暂不实现，文档明确为已知边界。`route_to` 本身首版也只支持标准 HTTP。
+- 只登记响应中真实存在的 `id`；错误响应通常没有 `id`，因此不会产生授权。
+- 非 JSON 的非流式响应（HTML 错误页、二进制）不尝试猜测 ID。
+- 不改变 response ID 的 TTL（30 分钟）、容量（2048）与 session 校验。
+- 不把 response ID 写进 JSONL/日志/数据库；它只存在于进程内 `ResponseStore`。
+
+#### 影响面
+
+| 范围 | 影响 |
+|---|---|
+| 非 skip 请求 | 无变化；仍由 `remember_response` 在 `prepare` 后登记 |
+| provider skip | 成功后登记 ID，下一轮同 provider 可续接；响应字节/日志边界不变 |
+| route_to | 成功后登记目标 provider 的 ID；下一轮若回到脱敏 provider 仍按现有“provider 不同”规则报错 |
+| 隐私关闭 | 不登记、不查询，`previous_response_id` 原样交给上游 |
+| SSE | 仅增加只读观察器；不修改分片、不改变错误语义 |
+| 观测/安全 | 不新增原文落盘；观察器只读 `id` 字符串 |
+
+#### 测试
+
+- 单元：`remember_opaque_response` 在 `value["response"]["id"]` 与顶层 `id` 两种形态下登记；空 provider、超长 ID、无 ID 不登记。
+- 单元：第一轮 skip 登记后，第二轮 `prepare` 携带 `previous_response_id` 能授权；不同 provider 仍报 `privacy_history_missing`；不同 session 仍报 scope mismatch。
+- 单元：SSE 观察器在任意字节边界分片下都能识别 `response.id`，输出字节与输入完全一致；坏 JSON/超长帧/无 `id` 不影响流。
+- HTTP 端到端：
+  - provider skip 第一轮非流式 → 第二轮 `previous_response_id` 走脱敏 provider 成功；
+  - provider skip 第一轮流式 → 第二轮成功；
+  - route_to 第一轮 → 第二轮回到正常 provider/目标 provider 的成功与失败分支；
+  - 隐私关闭 + 相同请求序列 → 行为与改动前一致，不产生 `privacy_skip`，不访问 response store。
+- 回归：现有 `deterministic_tokens_survive_sessions_retries_and_previous_responses`、failover 混用、WS skip 测试全部保持通过。
+
+#### 实施记录（已完成，2026-12-05）
+
+- `privacy/mod.rs`：新增 `remember_opaque_response(value, provider)`，从 `value["response"]` 或顶层读取 `id`；空 provider、空/缺失 id、id 超过 512 字节直接返回，只登记 `namespace:provider:id` 与 session，不保存响应正文。`remember_response` 改为读取 `state.provider` 后调用该 helper，非 skip 路径行为不变。
+- `privacy/stream.rs`：新增 `observe_response_ids_stream`，复用 `frame_len` / `flattened_frame_len` 分帧，提取每个 frame 的 `data:` 行（支持多行 data、`data: ` 前缀、跳过 `[DONE]`），解析 JSON 后只读取 `id` 登记；原始 chunk 逐字节透传，UTF-8/JSON 解析失败或无 id 都静默忽略；缓冲沿用 `MAX_BUFFER_BYTES`，超限后停止解析并继续透传，不返回错误、不调用 `request.fail()`、不取消流。
+- `runtime/upstream.rs`：`route_request_with_options` 响应收尾只新增 `privacy_skip.is_some()` 分支：`privacy` 为 `Some` 且 `response.provider_id` 为 `Some` 时，有 `body_stream` 则包装观察器，无流则解析 `response.body` 后登记；解析失败静默跳过。非 skip 分支的 restore/`response.privacy` 逻辑、skip 标记与日志语义均未改动，provider 归属取最终响应的 `response.provider_id`。
+- 边界：本轮只覆盖标准 HTTP（含 SSE）；WebSocket skip/route_to 的 response ID 续接仍未实现。隐私关闭时 `begin` 仍在解析 body 前返回 `Ok(None)`，新分支不可达，不登记、不查询 response store，`previous_response_id` 原样交给上游。
+- 测试：单元覆盖 `response.id`/顶层 `id`、空 provider/超长 id/无 id、同 provider+session 授权、不同 provider 的 `privacy_history_missing` 与不同 session 的 scope mismatch、SSE 任意分片字节一致、坏 JSON/`[DONE]`/超限缓冲；HTTP 端到端覆盖 provider skip 非流式与流式续接、生效 `route_to` 后续接；关闭路径回归沿用 `privacy_disabled_provider_skip_keeps_the_normal_log_detail`（无 `privacy_skip`、正常日志）。
+
+### 9.5 实施顺序与门禁
+
+1. **本文档 Review（已完成）**：确认错误契约、严格失败范围与 P1-3 边界。
+2. **P1-2（已完成）**：只改 `privacy/mod.rs`、前端模型提示、i18n、`docs/gateway-data-redaction.md` 和测试；不触碰 `runtime/upstream.rs`，可与当前其他未提交改动并行。
+3. **P1-3（已完成）**：修改 `privacy/mod.rs`、`privacy/stream.rs` 与 `runtime/upstream.rs` 的 skip 响应收尾区域。当时该文件有另一会话的未提交改动（远端压缩重试），已等其提交后再合并，未回退或覆盖；实现后已在最新文件上重跑测试。
+4. 每个阶段结束运行：
+   - `cd tauri && cargo test --lib privacy --jobs 2`
+   - `cargo test --lib coding::proxy_gateway:: --jobs 2`
+   - `cargo check`
+   - 根目录：`pnpm exec tsc --noEmit`、`pnpm test`、`pnpm run i18n:check`、`git diff --check`
+5. 关闭路径专项回归（必须单独列在验收记录里）：
+   - 隐私关闭 + 模型启用但未下载：请求成功，上游收到原文，无 `privacy`/`privacy_skip`；
+   - 隐私关闭 + provider `skip_privacy`：请求成功，响应无 `privacy_skip`，日志按原开关记录；
+   - 隐私关闭 + 配置了 `route_to`：不改写 model、不跳 provider、不登记 response ID；
+   - 隐私关闭 + `previous_response_id`：上游原样收到，网关不查询 response store；
+   - 隐私关闭 + WebSocket：帧内容和现有隐私关闭行为一致。
+
+### 9.6 Review 检查清单
+
+- [ ] `privacy.enabled = false` 时 `begin` 仍是无副作用早退；新增代码没有在早退前读 body、模型或 response store。
+- [ ] P1-2 只在 `policy.model.is_some()` 时生效；Preview/Log 显式跳过模型。
+- [ ] 模型失败信息只含稳定 code，不含请求文本、模型输出、插件 stderr。
+- [ ] 模型失败不会触发 failover/重试，也不会被 `route_to` 绕过；显式 `skip_privacy` 按 unmasked 路由不运行模型，但 `block` 仍优先。
+- [ ] P1-3 只登记真实 `id`，只绑定最终成功 provider；不同 provider/session 的既有错误语义不变。
+- [ ] SSE 观察器逐字节透传，任何解析/缓冲异常都不改变流、不返回错误。
+- [ ] skip/route_to 请求仍不保存 body/headers；response ID 不落盘、不进日志。
+- [ ] 关闭路径专项回归全部通过，且与改动前的请求/响应/日志行为一致。

@@ -160,6 +160,154 @@ fn deterministic_tokens_survive_sessions_retries_and_previous_responses() {
 }
 
 #[test]
+fn opaque_response_ids_register_nested_and_top_level_ids_only() {
+    let runtime = runtime();
+    let request = request(&runtime, "one");
+    let long_id = "x".repeat(513);
+    request.remember_opaque_response(&json!({"id":"resp_empty_provider"}), "");
+    request.remember_opaque_response(&json!({"id":""}), "p");
+    request.remember_opaque_response(&json!({"id":long_id}), "p");
+    request.remember_opaque_response(&json!({"object":"response"}), "p");
+    request.remember_opaque_response(&json!({"response":{"object":"response"}}), "p");
+    assert!(runtime.responses.lock().unwrap().responses.is_empty());
+
+    request.remember_opaque_response(&json!({"response":{"id":"resp_nested"}}), "p");
+    request.remember_opaque_response(&json!({"id":"resp_top"}), "p");
+    let keys = runtime
+        .responses
+        .lock()
+        .unwrap()
+        .responses
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().any(|key| key.ends_with(":p:resp_nested")));
+    assert!(keys.iter().any(|key| key.ends_with(":p:resp_top")));
+}
+
+#[test]
+fn opaque_skip_response_ids_authorize_the_same_provider_and_session_only() {
+    let runtime = runtime();
+    let first = request(&runtime, "one");
+    first.remember_opaque_response(&json!({"response":{"id":"resp_skip"}}), "p");
+
+    let same = runtime
+        .begin(
+            "codex",
+            &[("session_id".into(), "one".into())],
+            br#"{"previous_response_id":"resp_skip"}"#,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    same.prepare(br#"{"input":"hello"}"#, "p").unwrap();
+
+    let other_provider = runtime
+        .begin(
+            "codex",
+            &[("session_id".into(), "one".into())],
+            br#"{"previous_response_id":"resp_skip"}"#,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(other_provider
+        .prepare(b"{}", "q")
+        .unwrap_err()
+        .contains("privacy_history_missing"));
+
+    let other_session = runtime
+        .begin(
+            "codex",
+            &[("session_id".into(), "two".into())],
+            br#"{"previous_response_id":"resp_skip"}"#,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(other_session
+        .prepare(b"{}", "p")
+        .unwrap_err()
+        .contains("privacy_history_scope_mismatch"));
+}
+
+#[tokio::test]
+async fn sse_response_id_observer_passes_every_byte_and_tolerates_bad_frames() {
+    let runtime = runtime();
+    let request = request(&runtime, "one");
+    let wire = concat!(
+        "event: response.created\r\n",
+        "data: {\"type\":\"response.created\",\r\n",
+        "data: \"response\":{\"id\":\"resp_observed\"}}\r\n\r\n",
+        "data: not-json\r\n\r\n",
+        "data: {\"object\":\"response\"}\r\n\r\n",
+        "data: [DONE]\r\n\r\n",
+    );
+    for chunk_size in [1_usize, 2, 3, 5, 7, 13, wire.len()] {
+        let chunks = wire
+            .as_bytes()
+            .chunks(chunk_size)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect::<Vec<_>>();
+        let output = stream::observe_response_ids_stream(
+            Box::pin(futures_util::stream::iter(chunks)),
+            request.clone(),
+            "p".into(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let bytes = output
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .concat();
+        assert_eq!(bytes, wire.as_bytes(), "chunk size {chunk_size}");
+    }
+
+    let next = runtime
+        .begin(
+            "codex",
+            &[("session_id".into(), "one".into())],
+            br#"{"previous_response_id":"resp_observed"}"#,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    next.prepare(b"{}", "p").unwrap();
+}
+
+#[tokio::test]
+async fn sse_response_id_observer_stops_after_an_oversized_frame() {
+    let runtime = runtime();
+    let request = request(&runtime, "one");
+    let mut prefix = b"data: ".to_vec();
+    prefix.extend(std::iter::repeat(b'x').take(2 * 1024 * 1024));
+    let suffix = b"\n\ndata: {\"response\":{\"id\":\"resp_after_limit\"}}\n\n";
+    let mut chunks = prefix
+        .chunks(64 * 1024)
+        .map(|chunk| Ok(chunk.to_vec()))
+        .collect::<Vec<_>>();
+    chunks.push(Ok(suffix.to_vec()));
+    let output = stream::observe_response_ids_stream(
+        Box::pin(futures_util::stream::iter(chunks)),
+        request,
+        "p".into(),
+    )
+    .collect::<Vec<_>>()
+    .await;
+    let bytes = output
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .concat();
+    let mut expected = prefix;
+    expected.extend_from_slice(suffix);
+    assert_eq!(bytes, expected);
+    assert!(runtime.responses.lock().unwrap().responses.is_empty());
+}
+
+#[test]
 fn exact_allowlist_and_priority_choose_one_reversible_value() {
     let mut config = PrivacySettings::default();
     config.rules.builtins.push("email".into());

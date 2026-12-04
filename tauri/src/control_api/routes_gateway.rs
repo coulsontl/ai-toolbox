@@ -10,7 +10,10 @@ use tauri::Manager;
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
 use super::redact::redact_value;
-use super::routes::{approve_write, body_bool, body_optional_string, body_string};
+use super::routes::{
+    approve_write, body_bool, body_optional_string, body_string, merge_settings_patch,
+    merge_settings_patch_after_approval,
+};
 use super::ServerContext;
 use crate::coding::proxy_gateway::commands as gateway_commands;
 use crate::coding::proxy_gateway::types::{
@@ -28,6 +31,15 @@ pub async fn dispatch(
 ) -> ApiResult<Value> {
     let tail = segments.get(1).map(String::as_str).unwrap_or_default();
     match (method, tail) {
+        (&Method::GET, "settings") if is_exact_settings_path(segments) => {
+            let settings = gateway_commands::proxy_gateway_get_settings(sqlite_state(context))
+                .await
+                .map_err(ApiError::from)?;
+            Ok(redacted(serde_json::to_value(settings)?))
+        }
+        (&Method::PUT, "settings") if is_exact_settings_path(segments) => {
+            save_gateway_settings(context, &body).await
+        }
         (&Method::GET, "status") => {
             let status = gateway_commands::proxy_gateway_status(gateway_state(context))
                 .map_err(ApiError::from)?;
@@ -398,6 +410,67 @@ impl ParseGatewayCli for String {
     }
 }
 
+/// `ProxyGatewaySettings` is a full object on the Tauri command, so the partial
+/// JSON patch is merged into a raw read first. The body may only name real
+/// top-level fields the backend can save, and `***`/null keep stored values
+/// through the same credential-preserving merge the provider PATCH routes use.
+async fn save_gateway_settings(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    // Validate the patch before prompting so unknown top-level fields, wrong
+    // types and an empty object are a 400 without a desktop dialog.
+    let current = gateway_commands::proxy_gateway_get_settings(sqlite_state(context))
+        .await
+        .map_err(ApiError::from)?;
+    merge_settings_patch(&current, body, "gateway settings")?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "gateway.settings.update",
+        "Update the local proxy gateway settings",
+        None,
+        false,
+    )
+    .await?;
+    // Re-read after the approval wait and re-apply the same patch; the
+    // pre-approval snapshot must not be saved or concurrent writes during the
+    // dialog are silently rolled back.
+    let merged = merge_settings_patch_after_approval(
+        async {
+            gateway_commands::proxy_gateway_get_settings(sqlite_state(context))
+                .await
+                .map_err(ApiError::from)
+        },
+        body,
+        "gateway settings",
+    )
+    .await?;
+    let saved = gateway_commands::proxy_gateway_update_settings(
+        gateway_state(context),
+        sqlite_state(context),
+        context.app.clone(),
+        merged,
+    )
+    .await
+    .map_err(gateway_settings_error)?;
+    Ok(redacted(serde_json::to_value(saved)?))
+}
+
+/// `/v1/gateway/settings` is matched exactly: `/v1/gateway/settings/extra` is
+/// not a variant of the settings route and must 404. The other gateway routes
+/// keep their existing tail-based semantics.
+fn is_exact_settings_path(segments: &[String]) -> bool {
+    segments.len() == 2 && segments.get(1).map(String::as_str) == Some("settings")
+}
+
+/// `validate_settings` and the retry-expression parser report fixable input
+/// errors as plain strings; keep them a 400 instead of the blanket 500.
+fn gateway_settings_error(message: String) -> ApiError {
+    if message.starts_with("Gateway ") || message.starts_with("Retryable status code") {
+        ApiError::bad_request(message)
+    } else {
+        ApiError::from(message)
+    }
+}
+
 /// `gateway.stop` refuses while a CLI is still taken over. That is a normal
 /// precondition conflict, not an internal failure, so it gets its own code.
 fn gateway_stop_error(error: String) -> ApiError {
@@ -426,6 +499,83 @@ fn redacted(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding::proxy_gateway::types::ProxyGatewaySettings;
+    use serde_json::json;
+
+    #[test]
+    fn gateway_settings_patch_merges_known_fields_and_keeps_the_rest() {
+        let current = ProxyGatewaySettings::default();
+        let merged = merge_settings_patch(
+            &current,
+            &json!({
+                "listen_port": 38000,
+                "request_log_enabled": false,
+                "app_configs": {"codex": {"max_retry_count": 3}}
+            }),
+            "gateway settings",
+        )
+        .unwrap();
+        assert_eq!(merged.listen_port, 38000);
+        assert!(!merged.request_log_enabled);
+        assert_eq!(
+            merged.app_configs[&GatewayCliKey::Codex].max_retry_count,
+            Some(3)
+        );
+        // Omitted fields keep their stored values.
+        assert_eq!(
+            merged.streaming_idle_timeout_secs,
+            current.streaming_idle_timeout_secs
+        );
+        assert_eq!(merged.enabled_cli_keys, current.enabled_cli_keys);
+    }
+
+    #[test]
+    fn gateway_settings_patch_rejects_unknown_or_invalid_fields() {
+        let current = ProxyGatewaySettings::default();
+
+        let unknown = merge_settings_patch(
+            &current,
+            &json!({"unknown_setting": true}),
+            "gateway settings",
+        )
+        .unwrap_err();
+        assert_eq!(unknown.status, 400);
+        assert!(unknown.message.contains("Unknown gateway settings field"));
+
+        let wrong_type =
+            merge_settings_patch(&current, &json!({"listen_port": "8080"}), "gateway settings")
+                .unwrap_err();
+        assert_eq!(wrong_type.status, 400);
+
+        let empty = merge_settings_patch(&current, &json!({}), "gateway settings").unwrap_err();
+        assert_eq!(empty.status, 400);
+    }
+
+    #[test]
+    fn gateway_settings_route_requires_an_exact_path() {
+        let exact = vec!["gateway".to_string(), "settings".to_string()];
+        assert!(is_exact_settings_path(&exact));
+
+        let with_extra = vec![
+            "gateway".to_string(),
+            "settings".to_string(),
+            "extra".to_string(),
+        ];
+        assert!(!is_exact_settings_path(&with_extra));
+        assert!(!is_exact_settings_path(&["gateway".to_string()]));
+    }
+
+    #[test]
+    fn gateway_settings_validation_errors_are_bad_requests() {
+        let error = gateway_settings_error("Gateway listen port must be 1024 or higher".to_string());
+        assert_eq!(error.status, 400);
+        let error = gateway_settings_error(
+            "Retryable status code range is inverted: 599-500".to_string(),
+        );
+        assert_eq!(error.status, 400);
+        let error = gateway_settings_error("database is locked".to_string());
+        assert_eq!(error.status, 500);
+    }
 
     #[test]
     fn gateway_stop_precondition_is_a_conflict_not_an_internal_error() {
