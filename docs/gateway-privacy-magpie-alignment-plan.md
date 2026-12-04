@@ -175,7 +175,7 @@ pub struct PrivacyHit {
 - 安装解析：读取 `package.json` 的 `magpie.privacyModels { command, args }`，写入 `InstalledPluginRecord.contributions`；只允许字符串 command 与字符串数组 args。
 - 模型列表：插件 options 的 `models: [{ id, name, path, revision?, minScore? }]`，校验 id 格式、唯一性、绝对路径、阈值范围；非法项使该插件整组不注册并记录，不阻断整包。`minScore` 是插件声明的默认阈值（缺省/0 为 0.5），用户未保存 `model_scores` 时生效，保存的分数优先。
 - 运行时：插件启用时注册为 `plugin:<plugin_id>:<model_id>`；首次需要时启动 launcher（cwd 为插件目录，追加权重路径），首行必须是 `{device,gpu,ms,error}` JSON；随后按 pf-serve 协议收发。空闲退出、失败退避、进程崩溃不重启主进程。
-- 安全：只使用包清单声明的 launcher 与 options 声明的权重路径；不执行前端传入的命令；`contributions.unsupported_features` 移除 `privacyModels`，改为已接入。
+- 安全：只使用包清单声明的 launcher 与 options 声明的权重路径；不执行前端传入的命令；合法 `privacyModels` launcher 已接入并从 `contributions.unsupported_features` 移除，非空但无法解析成 launcher 的声明仍保留提示。
 
 ### 4.5 通知
 
