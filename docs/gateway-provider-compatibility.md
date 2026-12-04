@@ -1280,6 +1280,8 @@ single/failover 模式下，网关总开关与 provider 的原始 `supports_webs
 数据脱敏默认关闭，独立于 provider profile；没有渠道隐式默认启用。入口是网关设置页的“数据脱敏”，详细边界见 [`gateway-data-redaction.md`](gateway-data-redaction.md)。
 
 - Claude Code、Claude Desktop、Codex、Grok、Kimi、Gemini 六类当前受支持 CLI 共用 HTTP 保护入口；single/failover 的 Codex Responses WS 也按轮接入保护。聚合模式使用 HTTP/SSE。其他工具手动调用有效模型路由时同样执行。不依赖 User-Agent，也不能把 OpenCode 等 Session 统计支持误写成自动接管支持。
+- Provider 级 `skip_privacy`（前端 `meta.skipPrivacy`）按实际 attempt 生效：该 provider 接收未脱敏正文，响应不还原；`privacy.begin` 仍在选择 provider 前执行，`block` 始终优先。failover 混用 skip/masked provider 时只按最终 attempt 结算；跳过请求的详情不保存正文和请求头，只记录 `privacy.provider_skipped`，错误摘要走规则脱敏。
+- `route_to`（数据脱敏设置）在规则/模型确实会 mask 且目标模型所有可能候选 provider 都 `skip_privacy` 时改写请求模型并跳过脱敏；任一候选不安全、聚合解析失败或属于 model router 时保持原路由。它不改变协议转换、鉴权、健康计分或 failover 顺序，只影响本次请求选择的模型/provider；WS 与 agent 路由首版不适用。
 - 出站请求先做 provider 的 body/header/path/auth 兼容，再在消息、工具参数/结果和说明文本里替换敏感值；认证 Header、模型/工具身份、关联 ID、媒体和不透明密文不按普通业务文本改写。业务对象里的 `name`/`url` 不能按裸字段名豁免。
 - SSE、JSON 和 single/failover 同协议 Responses WS 在既有响应兼容/namespace 回转之后还原占位符。原始历史记录仍在还原之前，不将客户端还原副本写回 provider side store。
 - 各协议的 JSON 文本工具结果统一解码并扫描业务字段；Responses namespace 内嵌工具的描述/schema 也参与处理，名称、namespace、关联 ID 与 Ollama `tool_name` 不变。Gemini response schema 和 Ollama `format` 中的描述/示例参与扫描，`type/format/required` 等控制信息不改。流式工具参数支持多层 JSON 和 Unicode 转义。

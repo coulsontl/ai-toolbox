@@ -6,7 +6,100 @@
 
 启用后，用确定性占位符 `__AITB_PRIV_<16 位小写十六进制>__` 替换发往上游的敏感业务文本，并在返回客户端前还原响应文本及工具参数。占位符由持久化的 32 字节 HMAC-SHA256 密钥对原值计算，同一原值在后续轮次、重试、重启和匿名请求中得到同一 token，避免破坏 prompt cache；密钥保存在 `<gateway_root>/state/privacy-key`（Unix 权限 `0600`），不落库、不进日志。只覆盖经过本机网关的请求，不修改原始 CLI 文件或已在上游保存的历史。请求详情只展示实际命中、还原或失败的信息，不增加列表列或统计图表。
 
-内置默认启用凭据/访问令牌、PEM/OpenSSH 私钥、密码赋值和含密码的连接串；邮箱与 IPv4 按需启用。凭据覆盖 JWT、Google、AWS、Stripe、GitLab、Hugging Face、Groq、xAI、npm、PyPI、Cloudflare、SendGrid、Ark、GitHub、Slack、OpenAI 及 `Authorization`/`Cookie` 头；`sk-hynix-...` 这类普通词组（大小写拼写均含）不会误判。密码规则支持中英文赋值，并跳过类型名、模板、环境变量、绝对路径和纯标点；`*_KEY` 形式还排除 `CACHE_KEY`/`SORT_KEY`/`PUBLIC_KEY`/`PROMPT_CACHE_KEY`/`PRIMARY_KEY`/`FOREIGN_KEY` 等常见标识符，避免把 `cache_key`、`sort_key`、`public_key` 当作凭据。连接串只替换密码，跳过同名用户、测试凭据和模板。它是明确规则驱动的文本处理，不承诺识别所有自然语言个人信息。文本规则优先级越高越先匹配，重叠范围只替换一次；自定义正则替换完整匹配，命名捕获组不会缩小替换范围。启用密码规则时，结构化业务对象的凭据字段按整个值处理。白名单在 trim + ASCII 小写后比较命中值，不使用通配符，并在整段文本中保护命中的子串；正文脱敏时白名单优先于已知值映射，前一轮已生成 token 的值也不会被赎回。
+内置默认启用凭据/访问令牌、PEM/OpenSSH 私钥、密码赋值和含密码的连接串；邮箱、IPv4 与 12 类个人信息规则按需启用（个人信息规则默认关闭）。凭据覆盖 JWT、Google、AWS、Stripe、GitLab、Hugging Face、Groq、xAI、npm、PyPI、Cloudflare、SendGrid、Ark、GitHub、Slack、OpenAI 及 `Authorization`/`Cookie` 头；`sk-hynix-...` 这类普通词组（大小写拼写均含）不会误判。密码规则支持中英文赋值，并跳过类型名、模板、环境变量、绝对路径和纯标点；`*_KEY` 形式还排除 `CACHE_KEY`/`SORT_KEY`/`PUBLIC_KEY`/`PROMPT_CACHE_KEY`/`PRIMARY_KEY`/`FOREIGN_KEY` 等常见标识符，避免把 `cache_key`、`sort_key`、`public_key` 当作凭据。连接串只替换密码，跳过同名用户、测试凭据和模板。它是明确规则驱动的文本处理，不承诺识别所有自然语言个人信息。文本规则优先级越高越先匹配，重叠范围只替换一次；自定义正则替换完整匹配，命名捕获组不会缩小替换范围。启用密码规则时，结构化业务对象的凭据字段按整个值处理。白名单在 trim + ASCII 小写后比较命中值，不使用通配符，并在整段文本中保护命中的子串；正文脱敏时白名单优先于已知值映射，前一轮已生成 token 的值也不会被赎回。
+
+## 策略层（M1）
+
+`PrivacySettings` 新增 `actions`、`words`、`words_any_case`、`words_whole`、`notify_masked`，全部 `serde(default)`；旧记录不需要迁移。
+
+### 命中提醒（系统通知）
+
+`notify_masked=true` 时，每个完成的请求最多发送一条桌面通知（`runtime/privacy_notify.rs`），HTTP 与 Codex Responses WebSocket 轮次共用同一入口。发送条件：响应带有本次请求的隐私映射、`matched_values + warned_values > 0`，且请求开始时固定的策略快照开启了提醒；不按请求重新读数据库。通知正文固定为英文，只包含数量与 kind 汇总，例如 `Masked 3 values (EMAIL 2, API_KEY 1); 1 sent as written`，不含原值、preview 或 rule id。`mask` 与 `warn` 会触发通知，`block` 在转发前已拒绝请求、没有响应映射，因此不通知。预览命令和应用内连通性测试不发送通知。通知失败只写 `log::warn!`，不影响响应；没有通知系统的运行环境（如单元测试）直接跳过。
+
+Windows 开发版（未打包）通过 `tauri-plugin-notification` 发出的通知，通知来源显示为 PowerShell 而不是应用名，这是插件的已知限制；打包安装版不受影响。
+
+### 类别与动作
+
+每个命中都带一个稳定的 kind。内置规则映射：`credentials` 拆成 `API_KEY`（独立 API key 形态）与 `TOKEN`（JWT、`Authorization`、`Cookie`）；`private_keys` → `PRIVATE_KEY`，`passwords` → `PASSWORD`，`connection_strings` → `SECRET`，`email` → `EMAIL`，`ip` → `IP`；脱敏词 → `TERM`（priority 120，`by=word`）；自定义规则 → 其 `value_kind`（默认 `CUSTOM`，清洗规则见下）。两组 `credentials` 规则仍挂在 builtin id `credentials` 下，`PrivacyDetail.rules` 的 key 继续使用 builtin id 或自定义 rule id，不改成 kind。
+
+`actions: kind -> mask|warn|block`，缺省 `mask`。`block` 在 `PrivacyRuntime::begin` 扫描请求正文时失败，返回现有 `privacy_request_blocked` 错误，消息只包含 `kind` 与 `rule id`，不含原值；预览路径同时给出 `PrivacyDetail.blocked=true`。`warn` 保留原值发往上游，但照常记录命中并增加 `warned_values`；`mask` 保持原替换行为。同一请求中 `block` 优先于 `warn`/`mask`，`warn` 与 `mask` 可以按 kind 共存。白名单仍优先：被白名单保护的整值或子串不产生命中，也不触发任何动作。日志副本不遵循动作，始终 mask，避免 `warn` 把凭据写进 JSONL。
+
+### 脱敏词与自定义规则
+
+`words` 最多 500 项，每项 trim 后非空且 ≤200 字节；`words_any_case` 使用大小写不敏感构建，`words_whole` 要求匹配区间前后都不是 Unicode 单词字符（`is_alphanumeric` 或 `_`，CJK 同样按单词字符处理）。重复词按 trim 后精确去重。
+
+`PrivacyCustomRule` 的既有 `kind` 继续表示匹配方式，新增 `prefix`：编译为 `^` + `regex::escape(pattern)`，只匹配文本开头。新增 `value_kind` 表示命中类别：trim、ASCII 大写、空格/点/连字符转下划线、只保留 `A-Z0-9_`、去首尾下划线；为空回退 `CUSTOM`，超过 64 字节返回明确错误。
+
+### 命中记录
+
+`PrivacyDetail` 新增 `hits`、`warned_values`、`blocked`。`hits` 按首次命中顺序、同一原值只记一次，最多 200 条（超出只计数）；每条包含 `placeholder`（warn/block 为空串）、`kind`、`rule_id`、`by`（`rule`/`word`/`known`/`model`）、`action`、`preview` 和 `original_len`。`preview` 对 ≤6 字符的原值输出等长 `*`，更长的值输出前 4 字符 + `…` + 后 2 字符，绝不包含完整原值；`original_len` 按字符数而不是字节数。
+
+### 请求详情与仅内存原值对照（M3b）
+
+请求详情「请求记录」tab 展示 `PrivacyDetail.hits`（kind/action/by/preview/原值长度/占位符），默认只显示 preview。只有用户显式点击「显示原值」才调用 `proxy_gateway_reveal_privacy_values(trace_id)`；命令返回与 hits 索引对齐的 `(string | null)[]`，抛错时保留界面上已有的内容，返回 `null` 时显示「原值已过期或不可用」。切换请求时前端卸载组件并丢弃在途结果。warn-only 请求会显示提醒放行数量，命中列表因上限被截断时给出提示。
+
+原值只在进程内保存：`privacy/reveal.rs` 按最终 trace id 登记与 hits 索引对齐的原值，TTL 30 分钟、最多 256 个请求、总量 4 MiB、单值 64 KiB；同一 id 覆盖旧条目，超限从最旧淘汰，单值或剩余总预算放不下的位置以 `None` 返回。`PrivacyDetail`、JSONL、SQLite、应用日志与通知都不包含原值，`RevealStore` 不派生 `Debug`，也不打印原值。应用或网关重启后、超过 TTL 后，命令返回 `None`；原值不会因为日志保存、请求导出或数据库备份落盘。
+
+`proxy_gateway_preview_privacy` 的 `detail` 自动包含这些字段。内部 `preview_settings` 入口接受完整设置：warn 显示原值不变并记录命中，block 显示 `blocked=true` 且不判失败（预览不会发送任何内容）。该命令签名保持 `rules + text` 不变；新增的 `proxy_gateway_preview_privacy_settings(settings, text)` 接受完整 `PrivacySettings`（含 actions/words），因此前端可以直接预览所有策略字段。它始终按 `enabled=true` 编译，不发送文本、不调用模型、不触发系统通知。`PrivacySettingsUpdate` 支持部分更新这些新字段，未传字段保持原值。
+
+### 保留密钥格式（M1.5）
+
+`PrivacySettings.keep_key_shape` 默认 `false`，旧记录零迁移；单独更新该字段也会重新校验并发布运行态策略。开启后只对 `API_KEY` 生效：从原值开头识别安全前缀 head，输出 `<head>__AITB_PRIV_<16 位小写十六进制>__`。head 只允许 ASCII 字母、数字、`-`、`_`、`.`，且 head 后必须还有内容；识别不到 head（纯十六进制、无分隔符前缀等）时退回普通占位符。识别顺序为先匹配内置 key 形态对应的多段前缀（`sk-proj-`、`sk-svcacct-`、`sk-ant-`、`sk-or-v1-`、`sk_live_`、`rk_live_`、`github_pat_`、`glpat-`、`hf_`、`gsk_`、`xai-`、`npm_`、`pypi-`、`cf*_`、`SG.`、`ark-`、`xox*-`、`gh[pousr]_`、`AIza`、`ASIA`、`AKIA` 等），再退回最多 4 个 ASCII 字母后紧跟 `-` 或 `_` 的形态（如 `sk-`、`hf_`）。
+
+shaped token 的 hex 使用独立 HMAC 域（消息前缀 `shape\0`），因此同一原值的普通 token 与 shaped token 不会相同；确定性不变，同一原值在同一进程内始终得到同一形态。映射同时保留两类键：`by_original` 以完整原值为键指向实际发往上游的完整 token（head + marker），`by_token` 以 marker 为键保存去掉了 head 的尾部。`restore_text` 只把 `__AITB_PRIV_<hex>__` 还原为尾部，head 留在原文本中，所以普通/流式还原都不需要向前回看；完整原值仍在 known-values LRU 中，用于后续轮次重映射、日志副本和整流重建。`snapshot_pairs` 与 known-value 重映射都输出完整 emitted token。
+
+已经发出过的 token 形态在进程生命周期内保持不变：先普通后开 shape、或反过来，都不会改写旧 token；开关只影响之后首次出现的值，关闭后新值恢复普通占位符。日志副本（`log_body`/`log_text`/`redact_log_text`）强制 mask，并在最终输出处剥离紧邻 marker 的已知 head，因此 JSONL 只出现 `__AITB_PRIV_<hex>__`，不会因为 shaped token 而保留 head。结构化凭据字段中的「已知 head + 精确占位符」会被识别为已脱敏，不会再次按 PASSWORD 整体替换；warn/block/allowlist/预览和日志语义不变，block 仍在 `begin` 阶段 fail-closed，错误中不含原值。
+
+### 个人信息内置规则（M3a）
+
+新增 12 个 builtin id，全部默认关闭，`PrivacyRules::default` 保持不变，因此旧策略不会因为升级而改变行为。规则集中在 `privacy/personal.rs`，编译时按 `builtin_rules(id)` 展开为普通 `CompiledRule`，沿用统一的优先级排序、重叠选择、确定性命中与还原链路；过滤函数在 `rule_accepts` 中二次校验。
+
+| builtin | kind | 优先级 | 匹配与主要过滤 |
+|---|---|---|---|
+| `phone` | PHONE | 52 | 中国大陆 11 位手机号，支持 3-4-4 分隔和可选 `+86`/`86`；phone/mobile/tel/cell/contact/手机/电话/联系 字段词或非 ID 上下文的显式前缀接受；order/id/uid/编号/单号 等 ID 词（含 `order_id:`）、`#`、计数单位（`%`、bytes、ms、条、次 等）和 `/api/users/<数字>` 路径段拒绝。 |
+| `id_card` | ID_CARD | 66 | 18 位身份证号；校验出生日期（1900–2099、真实日历）与 GB 11643 加权校验码，全同字符拒绝。优先级高于 `bank_card`，避免 18 位身份证被银行卡规则抢先。 |
+| `bank_card` | BANK_CARD | 60 | 16–19 位数字，可按 4 位空格/连字符分组；Luhn 校验、首位非 0、全同字符拒绝。 |
+| `ssn` | SSN | 65 | `123-45-6789` 或 `SSN`/`social security number` 后的 9 位（可空格分组）；area 000/666/9xx、group 00、serial 0000、常见示例（123456789 等）和全同字符拒绝。 |
+| `passport` | PASSPORT | 62 | `passport`（可带 no./number/num/#）、`护照/護照/パスポート` 后的 6–9 位字母数字；至少 5 位数字、非全同字符；`passport office` 这类无数字值不匹配。 |
+| `iban` | IBAN | 64 | 两字母国家码 + 两位校验位 + 11–30 位字母数字，支持 4 位空格分组；按国家长度表和 mod 97 校验，未知国家/长度或校验失败拒绝。 |
+| `birthday` | BIRTHDAY | 55 | `birthday`/`DOB`/`date of birth`/`born`/`生日`/`出生日期`/`誕生日` 等标签后的日期（`YYYY-MM-DD`、`YYYY/MM/DD`、`YYYY.MM.DD`、`YYYY年M月D日`、`MM/DD/YYYY`、`DD.MM.YYYY`）；只接受真实日期、1900–2099 且早于当前日期一年以上，今天/未来日期拒绝。 |
+| `mac` | MAC | 54 | 6 组两位十六进制（`:` 或 `-` 分隔）；全零、广播和 `00:11:22:33:44:55` 等文档示例拒绝，并要求至少一个 a–f。 |
+| `serial` | SERIAL | 53 | `S/N`、`Serial`、`Serial No.`、`SN` + 分隔符，或 `序列号/序列號/シリアル番号/Seriennummer` 后的 5–40 位字母数字/连字符；长度至少 6、含数字、非全同字符；`serial port`、`Serial.println` 不匹配。 |
+| `username` | USERNAME | 45 | `/Users/<name>`、`/home/<name>`、`C:\Users\<name>`、`C:\Documents and Settings\<name>` 只捕获 name；`user:/username:/login:/用户名:` 行捕获 1–32 位用户名。排除 `$USER`、`%USERNAME%`、`<name>`、`{user}`、共享/服务账户和 `request.user` 等代码对象。 |
+| `hostname` | HOSTNAME | 44 | `hostname:/host name:/computer name:/主机名:` 行或 SSH config 缩进的 `HostName x`；排除 localhost、github.com 等公共主机、example 域名、`.test/.invalid/.localhost`、代码对象和纯 IP。 |
+| `bucket` | BUCKET | 43 | `s3://`、`s3a://`、`gs://`、`oss://`、`cos://`、`r2://`、`obs://`、`tos://` 等 scheme 后的桶名；`<bucket>.s3[.-…].amazonaws.com`、`<bucket>.storage.googleapis.com`、`<bucket>.oss-*.aliyuncs.com`、`<bucket>.cos.*.myqcloud.com`、`<bucket>.r2.cloudflarestorage.com` 等虚拟主机名；以及 `s3.amazonaws.com/<bucket>`、`storage.googleapis.com/<bucket>` 等路径式 URL。只捕获桶名，长度至少 3、非纯数字，排除示例桶名。 |
+
+所有格式规则都要求值两侧不是 ASCII 字母、数字或下划线（SSN 还排除紧邻连字符，MAC 排除十六进制/冒号/连字符），避免命中哈希或长标识符片段；IBAN 和 bucket 的边界放在捕获组外，因此紧邻中文文本也能识别。前端在内置规则列表的凭据/邮箱/IP 之后增加「个人信息」分组和 12 个开关；`KIND_SOURCES`、`privacyKindLabel` 与中英文 `gateway.privacy.kinds.*` 同步新增 12 个 kind，使类别动作区能配置 PHONE、ID_CARD 等动作。预览与真实请求共用同一编译路径，`warn`/`block` 沿用现有动作语义。回归位于 `privacy/personal_tests.rs`，覆盖每类至少两个正例与反例、默认关闭、身份证与银行卡重叠、手机号 warn/block。
+
+### 本地模型（M2 阶段 2）
+
+`PrivacySettings` 新增 `model: PrivacyModelSettings { enabled, name }` 与 `model_scores: BTreeMap<String, f64>`，全部 `serde(default)`；旧记录零迁移，默认关闭、`name=None`（即内置 `astrlink-guard`）、无自定义分数。`PrivacySettingsUpdate` 支持部分更新这两个字段，并像规则变更一样触发编译校验（隐私总开关关闭时也校验）。`name` 允许 `astrlink-guard`、合法 `plugin:<plugin_id>:<model_id>` 或空值；其他格式、或 `model_scores` 出现非法模型名时返回 `privacy_model_unknown`；分数必须在 `[0.5, 1.0]`，否则返回 `privacy_model_score_invalid`；模型禁用时同样拒绝非法值。启用但未配置分数时使用 `0.8`。
+
+请求路径中模型只做补充：先执行规则与脱敏词，再对未被规则、已有占位符和白名单覆盖的区间使用模型 span；任何重叠都以规则/占位符/白名单为准，不做裁剪。模型 span 的 `kind` 走同一 `actions` 表（`mask`/`warn`/`block`），命中记录 `by="model"`、`rule_id="model:astrlink-guard"`；`block` 在 `begin` 预扫描阶段 fail-closed，错误信息仍只含 kind 与 rule id。日志副本与 credential 字段（整个凭据值）不调用模型；请求阶段已遮罩的值仍通过 known-values 映射进入日志副本，因此日志中继续只出现占位符。
+
+运行时通过 `ModelDetector` 抽象接入 `PrivacyModelStore`；预览与单元测试构造的 runtime 没有 detector，模型设置启用时静默跳过，不记录失败。每个请求共享 2 秒模型预算，扫描结果按文本去重缓存（最多 128 条文本、单条不超过 512 KiB）；预算耗尽或 detector 失败后，本请求不再调用模型。模型缺失、运行时不可用、加载/推理失败、超时只记录 `detail.model_failed`（`unavailable`/`load`/`inference`/`timeout`），截断记录 `truncated` 但保留已返回 span；这些情况均降级到规则结果，不阻断请求，也不放行本该由规则遮罩的原文。`detail.model_used` 与 `detail.model_failed` 是新增观测字段，旧记录反序列化为 `None`。扫描绝不能在持有 `state`/`mappings` 锁时调用。预览本阶段仍只跑规则，不下载或调用模型。
+
+管理命令：`proxy_gateway_get_privacy_model_status` 返回 `model`/`revision`/`state`/`downloadedBytes`/`totalBytes`/`error`/`runtimeAvailable`；`proxy_gateway_download_privacy_model` 按固定 URL 下载三个文件并逐个校验大小与 sha256，失败只返回摘要，不含签名 URL 或原文。应用启动时在 `ProxyGatewayState` 持有一个管理用 store（根目录 `<app-data>/proxy-gateway/privacy-models/astrlink-guard`），因此网关停止时也能下载/查询；请求链路在首次扫描时懒加载同一目录的扫描 store，下载完成后下一次请求即可使用。
+
+前端在数据脱敏设置弹窗的「本地模型」分区管理内置 AstrLink Guard：启用开关与置信度阈值随策略草稿一起保存，模型状态和下载通过上述两个管理命令独立查询/触发，不随保存自动下载；下载期间每 500ms 轮询进度，组件卸载、下载结束或状态离开 `downloading` 时清理定时器。未下载、运行时不可用、启用但未就绪和下载失败分别提示；本地测试仍只跑规则，界面会说明模型只在实际网关请求中生效。
+
+### 插件模型目录与选择（M4a）
+
+- 安装期解析 `package.json` 的 `magpie.privacyModels`：只接受 object，`command` 必须是非空字符串，`args` 缺省为空数组且存在时必须全为字符串；非法形状不阻断整包，但不算合法 launcher。launcher 随安装记录入库，运行时只读记录。
+- 插件 `options.models` 由宿主校验：必须是数组；每项只允许 `id`/`name`/`path`/`revision`/`minScore`；`id` 匹配 `^[a-z0-9][a-z0-9_-]{0,63}$` 且插件内唯一，`name` 非空，`path` 必须绝对，`minScore` 缺省或 0 表示 0.5，否则必须在 `[0.5, 1)`。任一项非法则该插件整组不注册，其他插件继续。`minScore` 是插件声明的默认阈值：目录以 `minScore` 返回它，用户尚未为模型保存 `model_scores` 时请求链路使用该值；保存的分数始终优先。
+- `proxy_gateway_get_privacy_model_catalog` 返回内置 AstrLink Guard 与所有已启用插件的合法模型；完整 ID 是不透明字符串 `plugin:<plugin_id>:<model_id>`，宿主精确匹配、不解析。插件权重文件缺失记为 `error/weights_missing`；M4a 不启动推理，插件项 `runtimeAvailable=false`。
+- 设置 `model.name` / `model_scores` 的 key 允许内置或合法 plugin ID；已卸载插件的旧分数可以保留，可用性由目录与请求链路判断。M4a 选中插件模型时记录 `model_failed=unavailable`，规则、动作与 block 照常执行。
+- 前端模型分区改为目录选择器：内置模型保留下载/进度；插件模型不显示下载按钮，阈值按模型独立保存；选中已被禁用或卸载的模型时提示并允许改选。预览仍只跑规则。
+
+### 插件模型推理（M4b）
+
+- `PrivacyRuntime::new(Some(db), Some(paths))` 创建一个 `PluginModelManager`，其 `PluginPaths` 根为 `paths.app_data_dir()`（即插件目录 `<app-data>/plugins`，不是网关子目录）；manager 由 runtime 的 privacy context 以 `Arc` 持有，`begin` 为每个请求 clone 同一 Arc，因此同一网关运行实例内所有请求共享一个检测器进程。网关停止时 runtime 被丢弃，manager 的 `Drop` 终止子进程；日志副本与预览请求显式不持有 manager。
+- 选中插件模型且存在 manager 时，`model_spans_for_text` 通过 `PluginDetector` 调用 `manager.scan(model_id, text, min_score, 2s)`；`min_score` 优先取用户保存的 `model_scores`，否则取插件声明的 `minScore`（缺省/0 为 0.5）。模型 ID 完整匹配插件与权重，命中记录 `by="model"`、`rule_id="model:<完整 plugin ID>"`，进入与内置模型相同的 actions/block/命中列表链路。
+- 进程协议对齐 Magpie `pf-serve`：launcher 参数为 `args + [weights]`、cwd 为插件目录、不经 shell；stdout 首行 JSON hello（`device` 非空且无 `error` 才算加载成功）；随后所有整数按 little-endian 编解码：请求 `u32 count` + 每文本 `u32 len + bytes`，响应 `u32 status`（1 为错误 + 长度/消息，消息丢弃）、每文本 `u32 span_count`，每 span `i32 start/end`、`f32 score`、`u8 label_len + label`。宿主校验 span 数量、长度上限、UTF-8、边界与字符边界、score `[0,1]`；标签只映射内置模型的 6 类，`min_score` 再由宿主过滤。
+- 生命周期：单进程串行；加载超时 180 秒（请求预算不等待加载完成，超预算返回 `timeout` 但进程继续后台加载）；请求超时（2 秒）杀进程并进入 30 秒冷却；崩溃/协议错误同样冷却；空闲 10 分钟卸载；再次请求可重新拉起。stderr 只保留内存中的 8 KiB 尾部，绝不返回、记录或写盘；插件错误消息丢弃，只返回通用原因。
+- 文本超过 512 KiB 不发给插件，记录 `model_failed=truncated` 并保留规则结果。失败代码沿用内置模型：`NotDownloaded`/`RuntimeUnavailable`/`Download`/`DownloadBusy` → `unavailable`，加载失败 → `load`，推理/崩溃/坏帧 → `inference`，超时 → `timeout`；全部只禁用本请求后续模型扫描，不阻断请求。
+- 目录的 `runtimeAvailable` 对插件模型取 `manager.is_ready(model_id)`：只有同一模型的进程已就绪才为 true；加载中、冷却、空闲卸载或网关停止都为 false。请求仍会按需启动，前端提示「按需启动、加载期间先走规则」，不能把它当成禁用或错误。
+- 预览（`RedactMode::Preview`）与日志副本（`RedactMode::Log`）永不启动插件进程：预览在插件分支直接返回空、不记录 `model_failed`；日志在扫描前就跳过模型。
 
 ## CLI 覆盖范围
 
@@ -47,6 +140,24 @@ flowchart LR
 - Codex 同协议 Responses WebSocket 继续使用现有连接，**不会因为启用脱敏改成 426**。每个 `response.create` 单独固定策略和逻辑事件还原器。原有不兼容协议的握手回退保持有效。
 - 关闭路径只检查独立策略状态，不运行文本匹配、额外 JSON 解析/序列化，不创建映射或 SSE/WS 还原器。运行态读取只复制 `Arc`，普通 settings 不包含大规则列表。不声称绝对零耗时。
 
+### Provider 级不脱敏（M4c）
+
+- `ProviderGatewayMeta.skip_privacy`（前端写入 `meta.skipPrivacy`）只跳过 mask 与响应还原；`privacy.begin` 仍在 provider 选择前执行，`block` 规则始终优先，不能通过切换 provider 发送本应拦截的原文。
+- HTTP 按“实际尝试的 provider”决定：skip provider 收到未替换的正文，响应不还原，也不创建请求映射；masked provider 走原链路。failover 混用时可靠响应只反映最终 attempt，成功/失败标记不会串到其他 provider。
+- 有意跳过使用独立标记 `DebugHttpResponse.privacy_skip = Provider(provider_id)`，观测层不能把 `response.privacy=None` 误判为 fail-closed；`PrivacyDetail.provider_skipped` 记录实际 provider，`matched_values=0`、`log_redacted=true`。
+- 跳过请求的 JSONL/SQLite 详情不保存 request/upstream/response 的 body 与 headers；summary 与 provider attempt 的错误文本走 `context.privacy.redact_log_text` 规则脱敏。通知不会发送（没有 mask 命中）。
+- Codex Responses WS 按 pinned provider 固定整条连接：skip 时不调用 `prepare`、不创建事件还原器、不还原响应与工具参数；每轮 `begin` 仍执行以保留 block。辅助 HTTP 轮次与压缩合成同样不还原。
+- 未标记 `skip_privacy` 的 provider 行为不变；该能力不改变协议转换、鉴权、健康计分或 failover 顺序。
+
+### 路由例外 route_to（M4d）
+
+- `PrivacySettings.route_to` 是可选的目标模型名：`update_settings` 保存前 trim，空串转 `None`，含控制字符或超过 512 字节返回 `privacy_route_to_invalid`；旧记录默认 `None`，行为不变。隐私关闭时提交该字段也会校验。
+- 只有本次请求在正常脱敏流程中「确实会 mask 至少一个值」时才触发；warn-only 命中不触发，block 仍由 `begin` 在 provider 选择前失败，route_to 绝不能绕过拦截。预扫描复用 `payload::transform` 与 `select_matches`，规则、词表、模型、known-values、白名单、credential 字段与正式脱敏一致；它不生成占位符、不写映射、不记录 hits，并复用请求的模型缓存，后续正式脱敏不会重复推理。
+- 目标安全判定是保守的：只对标准 CLI HTTP 路由生效，agent/plugin 路由与连通性测试（`provider_override_id`）不生效；用与转发相同的候选加载和聚合解析逻辑，要求目标模型所有可能尝试的 provider 都 `skip_privacy=true`；任一候选不 skip、候选加载失败、聚合模型无法解析或存在 model router 时不改路由。
+- 改写方式：JSON body 存在 `model` 字段时改写为目标模型；Gemini/Antigravity 额外改写 `forwarded_path` 的 `models/<model>` 段；其他无法无歧义改写的形态（无 model、非法 JSON、无 model 段、复核不一致）一律保持原路由。改写后用 `extract_requested_model` 复核，失败即回退。
+- 生效的请求以 `privacy=None` 转发，请求和响应都不脱敏/还原；响应带 `privacy_skip=RouteTo(target)`，即使上游失败也保留该标记。观测层 `PrivacyDetail.route_to` 记录目标模型，`matched_values=0`、hits 为空、`log_redacted=true`，并像 provider skip 一样不保存 body/headers、错误摘要走规则脱敏。
+- 首版不支持 WS 与 agent 路由；设置页会提示这一点。目标供应商收到的是原文，启用前必须确认目标链路可信。
+
 ## 协议与流边界
 
 结构遍历区分 envelope、消息、content block、工具定义、JSON Schema 和业务对象。model、role、工具名称、关联 ID 等协议身份保持不变；工具业务对象里的 `name`、`url` 等普通字段仍参与扫描。工具结果以 JSON 文本返回时先解码业务对象，确保 Claude/Chat/Responses/Gemini 的密码字段采用相同规则；Responses namespace 内嵌工具也扫描描述与 schema 文本，保留命名空间和工具名称。
@@ -81,7 +192,7 @@ WebSocket 仍先记录上游 usage，再还原、发送、记录实际送达，�
 
 继续遵守现有 request log、headers/body、截断和保留设置。启用时日志保存独立脱敏副本，详情带 `privacy` 元数据（命中规则 ID、不同值数量、还原次数、失败与日志标记），不保存反向映射。流式日志可以合并同一逻辑通道的片段后保存为诊断 JSON；它不等同于原始 wire 重放。截断、不完整工具 JSON 或不能安全解析的正文以省略说明替代，不能回退保存原文。日志的已知值替换只读取生产映射的只读快照，规则命中的新 token 写入临时映射：日志中发现的新值不会进入生产 LRU，也不会影响后续请求的已知值替换。
 
-启用隐私后，所有本地提前返回（插件运行时缺失 503、provider 不可用 502、不支持的 `count_tokens` 501、请求解析/签名/还原失败等）都必须把 `privacy` 请求映射挂到响应上。观测层再做一次 fail-closed 兜底：若策略已启用但响应没有映射，则省略全部请求/上游/响应 body 与 headers，`privacy.failed=true`，错误消息和 provider attempt 文本走规则脱敏，绝不把原始错误或请求正文写进 JSONL/SQLite。无正文 GET/HEAD（如 `GET /openai/v1/models`）没有业务文本可映射，请求路径与观测层使用同一判定合法跳过，不算隐私失败。非 JSON 的上游 429/502/503 错误页（HTML/纯文本）按文本还原占位符并保留上游真实状态码；二进制错误页原样返回，不合成 502。
+启用隐私后，所有本地提前返回（插件运行时缺失 503、provider 不可用 502、不支持的 `count_tokens` 501、请求解析/签名/还原失败等）都必须把 `privacy` 请求映射挂到响应上。观测层再做一次 fail-closed 兜底：若策略已启用但响应既没有映射也没有 `privacy_skip` 标记，则省略全部请求/上游/响应 body 与 headers，`privacy.failed=true`，错误消息和 provider attempt 文本走规则脱敏，绝不把原始错误或请求正文写进 JSONL/SQLite。无正文 GET/HEAD（如 `GET /openai/v1/models`）没有业务文本可映射，请求路径与观测层使用同一判定合法跳过，不算隐私失败。非 JSON 的上游 429/502/503 错误页（HTML/纯文本）按文本还原占位符并保留上游真实状态码；二进制错误页原样返回，不合成 502。
 
 响应还原失败属于本地处理失败，不对 provider 健康计分。已经收到的真实 usage 与成功状态分开处理；SSE/WS 成功继续由实际送达的终态判定，HTTP 200 或解析到 usage 不能代替成功。
 
@@ -92,6 +203,8 @@ HTTP 本地隐私错误按客户端协议输出：OpenAI 使用 `error.message/t
 ## 验证与参考
 
 核心回归位于 `privacy/tests.rs` 与 `privacy/extra_tests.rs`；真实本机 HTTP/WS 往返位于 `runtime/websocket/privacy_tests.rs` 和 `privacy_matrix_tests.rs`；观测层 fail-closed、插件提前返回和压缩胶囊另有 `runtime/observability.rs`、`runtime/upstream.rs` 的单元测试。测试创建真实 SQLite provider 配置、本机网关与模拟上游，经网络检查实际出站正文、认证、客户端文本/工具参数、用量、日志和终态，不替代真实 CLI 二进制及第三方渠道联调。本轮针对评审问题补充的回归覆盖：TOML/Bash/Rust 容器前缀非 JSON 文本、嵌套 JSON 私钥还原、流式 UTF-16 代理对、流式对象键还原、普通容器前缀与真嵌套 JSON 的转义差异、Anthropic start→delta 尾巴、白名单对已知值的优先、日志不污染生产 LRU、无正文 GET 不标隐私失败、`cache_key` 类标识符与 `SK-hynix` 误报。现有 WebSocket、协议转换、SQLite 与全量测试仍是交付门禁。
+
+M1 策略层的回归位于 `privacy/extra_tests.rs`：actions 缺省 mask、warn 不替换但记录、block 在 begin 失败且错误不含原值、mask+warn 混合、词表大小写/整词（含 CJK 边界）、prefix 只匹配开头与 `value_kind` 清洗、`credentials` 的 `API_KEY`/`TOKEN` 拆分与动作、hits 上限 200、preview 掩码与 `original_len` 字符口径、warn/block 预览、白名单优先于动作、旧 JSON 默认值以及 `PrivacySettingsUpdate` 新字段往返。通知正文回归位于 `runtime/privacy_notify.rs`：0 命中返回 `None`、mask+warn 混合文案、kind 汇总、正文不含 preview/rule id/占位符；预览新命令复用 `preview_settings` 的既有回归，测试不伪造真实系统通知。验证命令：`cd tauri && cargo test --lib privacy --jobs 2`、`cargo test --lib coding::proxy_gateway:: --jobs 2`、`cargo check`。
 
 - 主矩阵：十种模型入口 × 四种目标协议 × 开启/关闭 × JSON/SSE/上游强制 SSE 聚合，共 240 个组合；入口集合必须与 `supported_mvp()` 相等。
 - 隐私错误：十种入口的非法 JSON、未知占位符，共 20 个错误场景，检查协议错误结构及 provider 健康不扣分；另有 Anthropic/Gemini 的真实签名历史成功场景，验证签名块原样转发、响应 thinking 正常还原。

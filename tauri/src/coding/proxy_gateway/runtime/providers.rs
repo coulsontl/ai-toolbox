@@ -1383,6 +1383,8 @@ fn provider_meta_from_record(
             .get("plugin_provider")
             .or_else(|| meta_value.get("pluginProvider"))
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        skip_privacy: json_bool_compat(meta_value, "skip_privacy", "skipPrivacy")
+            .unwrap_or(false),
     };
     apply_gateway_profile_reference(cli_key, &mut meta);
     if meta.provider_type.is_none() {
@@ -3443,6 +3445,50 @@ base_url = "https://api.example.com/v1"
             result.meta.image_capable_models,
             vec!["vision-model".to_string()]
         );
+    }
+
+    #[test]
+    fn provider_meta_reads_skip_privacy_snake_camel_and_defaults_false() {
+        let snake = provider_meta_from_record(
+            GatewayCliKey::Codex,
+            &serde_json::json!({
+                "category": "custom",
+                "meta": { "skip_privacy": true }
+            }),
+            None,
+        );
+        assert!(snake.skip_privacy);
+
+        let camel = provider_meta_from_record(
+            GatewayCliKey::Claude,
+            &serde_json::json!({
+                "category": "custom",
+                "meta": { "skipPrivacy": true }
+            }),
+            None,
+        );
+        assert!(camel.skip_privacy);
+
+        let missing = provider_meta_from_record(
+            GatewayCliKey::Gemini,
+            &serde_json::json!({ "category": "custom", "meta": {} }),
+            None,
+        );
+        assert!(!missing.skip_privacy);
+    }
+
+    #[test]
+    fn provider_meta_skip_privacy_serializes_snake_case_and_accepts_camel_alias() {
+        let camel: ProviderGatewayMeta =
+            serde_json::from_value(serde_json::json!({ "skipPrivacy": true })).unwrap();
+        assert!(camel.skip_privacy);
+        assert_eq!(
+            serde_json::to_value(camel).unwrap()["skip_privacy"],
+            serde_json::json!(true)
+        );
+
+        let defaulted: ProviderGatewayMeta = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!defaulted.skip_privacy);
     }
 
     #[test]

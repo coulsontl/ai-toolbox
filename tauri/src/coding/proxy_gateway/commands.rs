@@ -98,6 +98,71 @@ pub async fn proxy_gateway_preview_privacy(
     super::privacy::preview(rules, text)
 }
 
+/// Full-settings preview (actions and words included). The preview always runs
+/// with `enabled=true` and never sends text or a notification.
+#[tauri::command]
+pub async fn proxy_gateway_preview_privacy_settings(
+    settings: super::privacy::PrivacySettings,
+    text: String,
+) -> Result<super::privacy::PrivacyPreview, String> {
+    super::privacy::preview_settings(settings, text)
+}
+
+/// Opt-in read of the in-memory originals aligned with one recorded request's
+/// privacy hits. Returns `None` after the TTL expires or a process restart.
+#[tauri::command]
+pub async fn proxy_gateway_reveal_privacy_values(
+    trace_id: String,
+) -> Result<Option<Vec<Option<String>>>, String> {
+    Ok(super::privacy::reveal::values(&trace_id))
+}
+
+/// Status of the optional local model (files, download progress, runtime).
+#[tauri::command]
+pub async fn proxy_gateway_get_privacy_model_status(
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
+) -> Result<super::privacy::models::PrivacyModelStatus, String> {
+    Ok(gateway_state.privacy_models()?.status())
+}
+
+/// Model picker contents: the built-in model plus every enabled plugin's
+/// validated `options.models`. Available while the gateway is stopped.
+#[tauri::command]
+pub async fn proxy_gateway_get_privacy_model_catalog(
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    plugin_manager: tauri::State<'_, crate::plugins::PluginManagerState>,
+    sqlite_state: tauri::State<'_, SqliteDbState>,
+) -> Result<super::privacy::plugin_models::PrivacyModelCatalog, String> {
+    let builtin = gateway_state.privacy_models()?.status();
+    let settings = super::privacy::load_settings(&sqlite_state)?;
+    // Only a running gateway owns a live manager. Clone the Arc under the lock
+    // and release it before the catalog reads SQLite.
+    let plugin_models = {
+        let manager = gateway_state
+            .manager
+            .lock()
+            .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
+        manager.privacy_plugin_models()
+    };
+    super::privacy::plugin_models::load_catalog(
+        plugin_manager.db(),
+        plugin_manager.paths(),
+        settings.model.name.as_deref(),
+        &builtin,
+        plugin_models.as_deref(),
+    )
+}
+
+/// Download and verify the pinned model files. The frontend polls the status
+/// command while this future is pending.
+#[tauri::command]
+pub async fn proxy_gateway_download_privacy_model(
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
+) -> Result<(), String> {
+    let store = gateway_state.privacy_models()?;
+    store.download().await.map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn proxy_gateway_update_settings(
     gateway_state: tauri::State<'_, ProxyGatewayState>,
@@ -232,9 +297,7 @@ pub async fn proxy_gateway_stop(
 /// blocking runtime health/cache so network-switch recovery does not require
 /// disengaging CLIs first.
 #[tauri::command]
-pub async fn proxy_gateway_restart(
-    app: tauri::AppHandle,
-) -> Result<ProxyGatewayStatus, String> {
+pub async fn proxy_gateway_restart(app: tauri::AppHandle) -> Result<ProxyGatewayStatus, String> {
     let paths = proxy_gateway_paths(&app)?;
     let db = {
         use tauri::Manager;
@@ -1432,14 +1495,16 @@ mod tests {
         detail.summary.aux_task =
             Some(crate::coding::proxy_gateway::types::CodexAuxTaskKind::Title);
         detail.summary.aux_route_source = Some("explicit".to_string());
-        detail.auxiliary = Some(crate::coding::proxy_gateway::types::GatewayAuxiliaryMetadata {
-            configured_mode: Some("model".to_string()),
-            raw_kind: Some("thread_title".to_string()),
-            target_protocol: Some("openai_chat".to_string()),
-            shaped: true,
-            route_applied: true,
-            route_error: None,
-        });
+        detail.auxiliary = Some(
+            crate::coding::proxy_gateway::types::GatewayAuxiliaryMetadata {
+                configured_mode: Some("model".to_string()),
+                raw_kind: Some("thread_title".to_string()),
+                target_protocol: Some("openai_chat".to_string()),
+                shaped: true,
+                route_applied: true,
+                route_error: None,
+            },
+        );
 
         let exported = build_request_log_detail_export(&detail);
 
@@ -1781,17 +1846,29 @@ fn emit_gateway_cli_wsl_sync_request(app: &tauri::AppHandle, cli_key: GatewayCli
 
 async fn load_provider_name_map(
     db: &SqliteDbState,
-) -> Result<(HashMap<(GatewayCliKey, String), String>, HashMap<String, String>), String> {
+) -> Result<
+    (
+        HashMap<(GatewayCliKey, String), String>,
+        HashMap<String, String>,
+    ),
+    String,
+> {
     let mut provider_names = HashMap::new();
     let mut custom_channel_names = HashMap::new();
     for (cli_key, table) in [
         (GatewayCliKey::Claude, DbTable::CliProvider(Cli::Claude)),
-        (GatewayCliKey::ClaudeDesktop, DbTable::CliProvider(Cli::ClaudeDesktop)),
+        (
+            GatewayCliKey::ClaudeDesktop,
+            DbTable::CliProvider(Cli::ClaudeDesktop),
+        ),
         (GatewayCliKey::Codex, DbTable::CliProvider(Cli::Codex)),
         (GatewayCliKey::Grok, DbTable::CliProvider(Cli::Grok)),
         (GatewayCliKey::Kimi, DbTable::CliProvider(Cli::Kimi)),
         (GatewayCliKey::Gemini, DbTable::CliProvider(Cli::Gemini)),
-        (GatewayCliKey::Antigravity, DbTable::CliProvider(Cli::Antigravity)),
+        (
+            GatewayCliKey::Antigravity,
+            DbTable::CliProvider(Cli::Antigravity),
+        ),
     ] {
         let order = OrderSpec::single(OrderField::id(OrderDirection::Asc));
         let records = db.with_conn(|conn| db_list(conn, table, Some(&order)))?;
@@ -1815,14 +1892,13 @@ async fn load_provider_name_map(
         }
     }
     let order = OrderSpec::single(OrderField::id(OrderDirection::Asc));
-    let records =
-        db.with_conn(|conn| {
-            db_list(
-                conn,
-                DbTable::CliConfig(Cli::OpenCode, CliConfigKind::FavoriteProvider),
-                Some(&order),
-            )
-        })?;
+    let records = db.with_conn(|conn| {
+        db_list(
+            conn,
+            DbTable::CliConfig(Cli::OpenCode, CliConfigKind::FavoriteProvider),
+            Some(&order),
+        )
+    })?;
     for record in records {
         let Some(provider_id) = record.get("provider_id").and_then(Value::as_str) else {
             continue;

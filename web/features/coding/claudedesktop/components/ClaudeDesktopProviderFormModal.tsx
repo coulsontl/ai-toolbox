@@ -23,6 +23,8 @@ import {
   getModelRewritesFromMeta,
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
+import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
+import { getSkipPrivacyFromMeta } from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
 import { useAppStore } from '@/stores';
 import type {
   ClaudeDesktopFormValues,
@@ -132,6 +134,9 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
   );
   const [modelRewrites, setModelRewrites] = React.useState<ModelRewritesState>(() =>
     getModelRewritesFromMeta(provider?.meta),
+  );
+  const [skipPrivacy, setSkipPrivacy] = React.useState(() =>
+    getSkipPrivacyFromMeta(provider?.meta),
   );
   const gatewayProviderProfilesVersion = React.useSyncExternalStore(
     subscribeGatewayProviderProfiles,
@@ -302,6 +307,7 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
       setProviderCategory(nextProviderCategory);
       setCustomHeaders(getCustomHeadersFromMeta(provider.meta));
       setModelRewrites(getModelRewritesFromMeta(provider.meta));
+      setSkipPrivacy(getSkipPrivacyFromMeta(provider.meta));
 
       form.setFieldsValue({
         name: provider.name,
@@ -336,6 +342,7 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
       setProviderCategory('custom');
       setCustomHeaders(getCustomHeadersFromMeta(undefined));
       setModelRewrites(getModelRewritesFromMeta(undefined));
+      setSkipPrivacy(false);
       form.setFieldsValue({
         providerEndpointKey: CUSTOM_PROVIDER_ENDPOINT_KEY,
         providerProfileId: CUSTOM_PROVIDER_PROFILE_ID,
@@ -351,6 +358,7 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
       setFetchedModels([]);
       setCustomHeaders(getCustomHeadersFromMeta(undefined));
       setModelRewrites(getModelRewritesFromMeta(undefined));
+      setSkipPrivacy(false);
       form.setFieldsValue({
         baseUrl: undefined,
         apiKey: undefined,
@@ -563,6 +571,7 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
         modelRewrites: providerCategory === 'official'
           ? { enabled: false, rewrites: [] }
           : modelRewrites,
+        skipPrivacy: providerCategory === 'official' ? false : skipPrivacy,
       });
       form.resetFields();
       setFetchedModels([]);
@@ -891,6 +900,12 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
               value={modelRewrites}
               onChange={setModelRewrites}
             />
+          </Form.Item>
+        )}
+
+        {!isOfficialMode && gatewaySupportsThisCli && (
+          <Form.Item wrapperCol={sectionWrapperCol}>
+            <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
           </Form.Item>
         )}
 

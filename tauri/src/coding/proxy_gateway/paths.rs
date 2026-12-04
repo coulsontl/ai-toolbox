@@ -17,6 +17,12 @@ impl ProxyGatewayPaths {
         &self.root
     }
 
+    /// The app data directory this gateway root was derived from. Plugin
+    /// paths are rooted at app data, not at the gateway subdirectory.
+    pub fn app_data_dir(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
     pub fn cli_proxy_dir(&self, cli_key: GatewayCliKey) -> PathBuf {
         self.root.join("cli-proxy").join(cli_key.as_str())
     }
@@ -64,6 +70,11 @@ impl ProxyGatewayPaths {
         self.root.join("state").join("privacy-key")
     }
 
+    /// Downloaded local privacy model files and the extracted ONNX Runtime.
+    pub fn privacy_models_dir(&self) -> PathBuf {
+        self.root.join("privacy-models")
+    }
+
     pub fn request_log_root(&self) -> PathBuf {
         self.root.join("request-logs")
     }
@@ -100,6 +111,26 @@ mod tests {
                 .join("cli-proxy")
                 .join("gemini")
                 .join("manifest.json")
+        );
+    }
+
+    #[test]
+    fn app_data_dir_is_the_parent_of_the_gateway_root() {
+        let paths = ProxyGatewayPaths::new(PathBuf::from("app-data"));
+
+        assert_eq!(paths.app_data_dir(), Path::new("app-data"));
+        assert_eq!(paths.app_data_dir(), paths.root().parent().unwrap());
+    }
+
+    #[test]
+    fn privacy_models_dir_lives_under_the_gateway_root() {
+        let paths = ProxyGatewayPaths::new(PathBuf::from("app-data"));
+
+        assert_eq!(
+            paths.privacy_models_dir(),
+            PathBuf::from("app-data")
+                .join("proxy-gateway")
+                .join("privacy-models")
         );
     }
 

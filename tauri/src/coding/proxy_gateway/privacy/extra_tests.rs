@@ -32,6 +32,490 @@ fn enabled_runtime() -> PrivacyRuntime {
     runtime
 }
 
+fn runtime_with(settings: PrivacySettings) -> PrivacyRuntime {
+    let runtime = PrivacyRuntime::new(None, None);
+    runtime.publish(CompiledPolicy::compile(&settings).unwrap());
+    runtime
+}
+
+fn email_settings() -> PrivacySettings {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    settings.rules.builtins.push("email".into());
+    settings
+}
+
+#[test]
+fn actions_default_to_mask_while_warn_records_without_replacing() {
+    let settings = email_settings();
+    let runtime = runtime_with(settings.clone());
+    let mask_request = request(&runtime, "default-mask");
+    let redacted = mask_request.redact_text("user@example.com", false).unwrap();
+    assert!(redacted.starts_with(TOKEN_PREFIX));
+    assert_eq!(mask_request.detail().matched_values, 1);
+    assert_eq!(mask_request.detail().hits[0].action, "mask");
+
+    let mut warned = settings;
+    warned.actions.insert("EMAIL".into(), PrivacyAction::Warn);
+    let runtime = runtime_with(warned);
+    let warn_request = request(&runtime, "warn-action");
+    let text = "contact user@example.com now";
+    let redacted = warn_request.redact_text(text, false).unwrap();
+    assert_eq!(redacted, text, "warn must leave the value for upstream");
+    let detail = warn_request.detail();
+    assert_eq!(detail.matched_values, 0);
+    assert_eq!(detail.warned_values, 1);
+    assert_eq!(detail.rules.get("email"), Some(&1));
+    assert_eq!(detail.hits.len(), 1);
+    let hit = &detail.hits[0];
+    assert_eq!(hit.action, "warn");
+    assert_eq!(hit.placeholder, "");
+    assert_eq!(hit.kind, "EMAIL");
+    assert_eq!(hit.rule_id, "email");
+    assert_eq!(hit.by, "rule");
+    assert_eq!(hit.preview, "user…om");
+    assert_eq!(hit.original_len, "user@example.com".chars().count());
+}
+
+#[test]
+fn block_rejects_the_request_without_leaking_the_value() {
+    let mut settings = email_settings();
+    settings
+        .actions
+        .insert("EMAIL".into(), PrivacyAction::Block);
+    let runtime = runtime_with(settings);
+    let error = runtime
+        .begin("codex", &[], br#"{"input":"user@example.com"}"#, None)
+        .err()
+        .unwrap();
+    assert!(error.starts_with("privacy_request_blocked"), "{error}");
+    assert!(error.contains("kind=EMAIL"), "{error}");
+    assert!(error.contains("rule=email"), "{error}");
+    assert!(!error.contains("user@example.com"), "{error}");
+
+    // A request without a blocked hit still starts normally.
+    let request = runtime
+        .begin("codex", &[], br#"{"input":"hello"}"#, None)
+        .unwrap()
+        .unwrap();
+    // If a later rewrite introduces a blocked value, redaction fails closed
+    // instead of sending it.
+    let error = request
+        .prepare(br#"{"input":"user@example.com"}"#, "p")
+        .unwrap_err();
+    assert!(error.starts_with("privacy_request_blocked"), "{error}");
+    assert!(!error.contains("user@example.com"), "{error}");
+}
+
+#[test]
+fn mask_and_warn_actions_coexist_in_one_request() {
+    let mut settings = email_settings();
+    settings.rules.builtins.push("ip".into());
+    settings.actions.insert("EMAIL".into(), PrivacyAction::Warn);
+    settings.actions.insert("IP".into(), PrivacyAction::Mask);
+    let runtime = runtime_with(settings);
+    let request = request(&runtime, "mixed-actions");
+    let text = "user@example.com 192.168.1.20";
+    let redacted = request.redact_text(text, false).unwrap();
+    assert!(redacted.contains("user@example.com"), "{redacted}");
+    assert!(!redacted.contains("192.168.1.20"), "{redacted}");
+    let detail = request.detail();
+    assert_eq!(detail.matched_values, 1);
+    assert_eq!(detail.warned_values, 1);
+    assert_eq!(detail.rules.get("email"), Some(&1));
+    assert_eq!(detail.rules.get("ip"), Some(&1));
+    assert_eq!(detail.hits.len(), 2);
+    assert_eq!(detail.hits[0].kind, "EMAIL");
+    assert_eq!(detail.hits[0].action, "warn");
+    assert_eq!(detail.hits[1].kind, "IP");
+    assert_eq!(detail.hits[1].action, "mask");
+    assert!(detail.hits[1].placeholder.starts_with(TOKEN_PREFIX));
+}
+
+#[test]
+fn words_honor_case_and_whole_word_options() {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    settings.rules.builtins.clear();
+    settings.words.push("ProjectX".into());
+
+    let runtime = runtime_with(settings.clone());
+    let case_request = request(&runtime, "words-case");
+    let redacted = case_request
+        .redact_text("projectx ProjectX ProjectXYZ", false)
+        .unwrap();
+    assert!(redacted.starts_with("projectx "), "{redacted}");
+    assert_eq!(
+        redacted.matches(TOKEN_PREFIX).count(),
+        2,
+        "case-sensitive literal matches both ProjectX occurrences: {redacted}"
+    );
+    let hit = &case_request.detail().hits[0];
+    assert_eq!(hit.kind, "TERM");
+    assert_eq!(hit.rule_id, "words");
+    assert_eq!(hit.by, "word");
+
+    let mut any_case = settings.clone();
+    any_case.words_any_case = true;
+    let runtime = runtime_with(any_case);
+    let any_case_request = request(&runtime, "words-any-case");
+    let redacted = any_case_request
+        .redact_text("projectx ProjectX ProjectXYZ", false)
+        .unwrap();
+    assert_eq!(redacted.matches(TOKEN_PREFIX).count(), 3, "{redacted}");
+
+    let mut whole = settings;
+    whole.words_whole = true;
+    let runtime = runtime_with(whole.clone());
+    let whole_request = request(&runtime, "words-whole");
+    let redacted = whole_request
+        .redact_text("projectx ProjectX ProjectXYZ", false)
+        .unwrap();
+    assert_eq!(redacted.matches(TOKEN_PREFIX).count(), 1, "{redacted}");
+    assert!(redacted.contains("ProjectXYZ"), "{redacted}");
+
+    // Unicode word characters on either side also fail the whole-word check.
+    // A fresh runtime keeps the earlier turn's known value out of this check.
+    let runtime = runtime_with(whole);
+    let cjk_request = request(&runtime, "words-whole-cjk");
+    let redacted = cjk_request
+        .redact_text("前缀ProjectX后缀 ProjectX", false)
+        .unwrap();
+    assert_eq!(redacted.matches(TOKEN_PREFIX).count(), 1, "{redacted}");
+}
+
+#[test]
+fn prefix_rules_match_only_at_the_start_and_normalize_value_kind() {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    settings.rules.builtins.clear();
+    settings.rules.custom.push(PrivacyCustomRule {
+        id: "prefix-key".into(),
+        name: "Prefix key".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Prefix,
+        pattern: "sk-abc".into(),
+        priority: 200,
+        value_kind: " my kind.v2-x ".into(),
+    });
+    // The sanitized kind is the action key.
+    settings
+        .actions
+        .insert("MY_KIND_V2_X".into(), PrivacyAction::Warn);
+    let runtime = runtime_with(settings);
+    let warned_request = request(&runtime, "prefix-rule");
+    let text = "sk-abc123 prefix-sk-abc";
+    let redacted = warned_request.redact_text(text, false).unwrap();
+    assert_eq!(
+        redacted, text,
+        "the warn action must leave the prefix alone"
+    );
+    let detail = warned_request.detail();
+    assert_eq!(detail.warned_values, 1);
+    let hit = &detail.hits[0];
+    assert_eq!(hit.kind, "MY_KIND_V2_X");
+    assert_eq!(hit.rule_id, "prefix-key");
+    assert_eq!(hit.by, "rule");
+    assert_eq!(hit.action, "warn");
+
+    // Without the warn action the anchored pattern still only matches at the start.
+    let mut masked = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    masked.rules.builtins.clear();
+    masked.rules.custom.push(PrivacyCustomRule {
+        id: "prefix-key".into(),
+        name: "Prefix key".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Prefix,
+        pattern: "sk-abc".into(),
+        priority: 200,
+        value_kind: String::new(),
+    });
+    let runtime = runtime_with(masked);
+    let masked_request = request(&runtime, "prefix-mask");
+    let redacted = masked_request.redact_text(text, false).unwrap();
+    assert!(redacted.starts_with(TOKEN_PREFIX), "{redacted}");
+    assert!(redacted.ends_with("123 prefix-sk-abc"), "{redacted}");
+    assert_eq!(masked_request.detail().hits[0].kind, "CUSTOM");
+}
+
+#[test]
+fn credentials_split_api_key_and_token_kinds_and_apply_actions() {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    settings
+        .actions
+        .insert("API_KEY".into(), PrivacyAction::Warn);
+    settings.actions.insert("TOKEN".into(), PrivacyAction::Mask);
+    let runtime = runtime_with(settings);
+    let request = request(&runtime, "credentials-kinds");
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456";
+    let text = format!("key {api_key} jwt {jwt}");
+    let redacted = request.redact_text(&text, false).unwrap();
+    assert!(redacted.contains(api_key), "{redacted}");
+    assert!(!redacted.contains(jwt), "{redacted}");
+    let detail = request.detail();
+    assert_eq!(detail.warned_values, 1);
+    assert_eq!(detail.matched_values, 1);
+    let kinds = detail
+        .hits
+        .iter()
+        .map(|hit| (hit.kind.as_str(), hit.action.as_str()))
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&("API_KEY", "warn")), "{kinds:?}");
+    assert!(kinds.contains(&("TOKEN", "mask")), "{kinds:?}");
+}
+
+#[test]
+fn hits_are_capped_and_previews_never_reveal_the_whole_value() {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    settings.rules.builtins.clear();
+    settings.rules.custom.push(PrivacyCustomRule {
+        id: "ids".into(),
+        name: "IDs".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Regex,
+        pattern: r"ID[0-9]{3}".into(),
+        priority: 200,
+        value_kind: "CUSTOM".into(),
+    });
+    let runtime = runtime_with(settings);
+    let request = request(&runtime, "hit-cap");
+    let text = (0..250)
+        .map(|index| format!("ID{index:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    request.redact_text(&text, false).unwrap();
+    let detail = request.detail();
+    assert_eq!(detail.matched_values, 250);
+    assert_eq!(detail.hits.len(), MAX_HITS);
+    assert_eq!(detail.hits[0].preview, "*****");
+    assert_eq!(detail.hits[0].original_len, 5);
+
+    // Long values keep first 4 and last 2 characters; short values and
+    // multibyte values are masked by character count.
+    let preview = preview_settings(email_settings(), "user@example.com".into()).unwrap();
+    let hit = &preview.detail.hits[0];
+    assert_eq!(hit.preview, "user…om");
+    assert_eq!(hit.original_len, 16);
+
+    let mut multibyte = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    multibyte.rules.builtins.clear();
+    multibyte.rules.custom.push(PrivacyCustomRule {
+        id: "secret".into(),
+        name: "Secret".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Literal,
+        pattern: "绝密口令".into(),
+        priority: 200,
+        value_kind: "CUSTOM".into(),
+    });
+    let preview = preview_settings(multibyte, "绝密口令".into()).unwrap();
+    let hit = &preview.detail.hits[0];
+    assert_eq!(hit.preview, "****");
+    assert_eq!(hit.original_len, 4);
+}
+
+#[test]
+fn preview_reports_warn_and_block_actions_without_sending_anything() {
+    let mut block = email_settings();
+    block.actions.insert("EMAIL".into(), PrivacyAction::Block);
+    let preview = preview_settings(block, "user@example.com".into()).unwrap();
+    assert!(preview.detail.blocked);
+    assert_eq!(preview.redacted, "user@example.com");
+    assert_eq!(preview.detail.hits[0].action, "block");
+    assert_eq!(preview.detail.hits[0].placeholder, "");
+
+    let mut warn = email_settings();
+    warn.actions.insert("EMAIL".into(), PrivacyAction::Warn);
+    let preview = preview_settings(warn, "user@example.com".into()).unwrap();
+    assert!(!preview.detail.blocked);
+    assert_eq!(preview.detail.warned_values, 1);
+    assert_eq!(preview.redacted, "user@example.com");
+    assert_eq!(preview.detail.hits[0].action, "warn");
+}
+
+#[test]
+fn allowlist_wins_over_warn_and_block_actions() {
+    let mut settings = email_settings();
+    settings.rules.allowlist.push("allowed@example.com".into());
+    settings
+        .actions
+        .insert("EMAIL".into(), PrivacyAction::Block);
+    let runtime = runtime_with(settings);
+    let allowed_request = runtime
+        .begin("codex", &[], br#"{"input":"allowed@example.com"}"#, None)
+        .unwrap()
+        .unwrap();
+    let redacted = allowed_request
+        .prepare(br#"{"input":"allowed@example.com"}"#, "p")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&redacted).unwrap()["input"],
+        "allowed@example.com"
+    );
+    let detail = allowed_request.detail();
+    assert!(detail.hits.is_empty());
+    assert_eq!(detail.warned_values, 0);
+    assert!(!detail.blocked);
+
+    // A non-allowlisted value in the same request still blocks.
+    let error = runtime
+        .begin(
+            "codex",
+            &[],
+            br#"{"input":"allowed@example.com hidden@example.com"}"#,
+            None,
+        )
+        .err()
+        .unwrap();
+    assert!(error.contains("kind=EMAIL"), "{error}");
+    assert!(!error.contains("hidden@example.com"), "{error}");
+
+    // Warn is equally suppressed for the allowlisted value.
+    let mut warn = email_settings();
+    warn.rules.allowlist.push("allowed@example.com".into());
+    warn.actions.insert("EMAIL".into(), PrivacyAction::Warn);
+    let runtime = runtime_with(warn);
+    let warn_request = request(&runtime, "allowlist-warn");
+    assert_eq!(
+        warn_request
+            .redact_text("allowed@example.com", false)
+            .unwrap(),
+        "allowed@example.com"
+    );
+    assert_eq!(warn_request.detail().warned_values, 0);
+    assert!(warn_request.detail().hits.is_empty());
+}
+
+#[test]
+fn legacy_settings_json_defaults_policy_fields_and_rule_value_kind() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let legacy = json!({
+        "enabled": true,
+        "rules": {
+            "builtins": ["email"],
+            "custom": [{
+                "id": "old",
+                "name": "Old",
+                "enabled": true,
+                "kind": "literal",
+                "pattern": "legacy-secret",
+                "priority": 0
+            }],
+            "allowlist": []
+        }
+    });
+    db.with_conn(|connection| {
+        crate::db::helpers::db_put(
+            connection,
+            crate::db::schema::DbTable::ProxyGatewaySettings,
+            super::config::SETTINGS_ID,
+            &legacy,
+        )
+    })
+    .unwrap();
+    let settings = load_settings(&db).unwrap();
+    assert!(settings.actions.is_empty());
+    assert!(settings.words.is_empty());
+    assert!(!settings.words_any_case);
+    assert!(!settings.words_whole);
+    assert!(!settings.notify_masked);
+    assert_eq!(settings.rules.custom[0].value_kind, "CUSTOM");
+    // The legacy record must still compile and redact.
+    let policy = CompiledPolicy::compile(&settings).unwrap();
+    assert!(policy.action_for("EMAIL") == PrivacyAction::Mask);
+}
+
+#[test]
+fn policy_updates_persist_actions_words_and_flags() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let mut actions = BTreeMap::new();
+    actions.insert("EMAIL".to_string(), PrivacyAction::Warn);
+    let (saved, policy) = update_settings(
+        &db,
+        PrivacySettingsUpdate {
+            enabled: Some(true),
+            rules: Some(PrivacyRules::default()),
+            actions: Some(actions.clone()),
+            words: Some(vec!["ProjectX".to_string()]),
+            words_any_case: Some(true),
+            words_whole: Some(true),
+            keep_key_shape: Some(true),
+            notify_masked: Some(true),
+            route_to: None,
+            model: None,
+            model_scores: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.actions, actions);
+    assert_eq!(saved.words, vec!["ProjectX".to_string()]);
+    assert!(saved.words_any_case);
+    assert!(saved.words_whole);
+    assert!(saved.keep_key_shape);
+    assert!(saved.notify_masked);
+    assert!(policy.keep_key_shape);
+    assert!(policy.enabled);
+    let loaded = load_settings(&db).unwrap();
+    assert_eq!(loaded, saved);
+}
+
+#[test]
+fn invalid_words_and_value_kinds_return_explicit_errors() {
+    let mut settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    for (words, expected) in [
+        (vec!["  ".to_string()], "privacy_words_invalid"),
+        (
+            vec!["x".repeat(MAX_WORD_BYTES + 1)],
+            "privacy_words_invalid",
+        ),
+        (
+            vec!["word".to_string(); MAX_WORDS + 1],
+            "privacy_words_limit",
+        ),
+    ] {
+        settings.words = words;
+        let error = CompiledPolicy::compile(&settings).err().unwrap();
+        assert!(error.starts_with(expected), "{error}");
+    }
+    settings.words.clear();
+    settings.rules.custom.push(PrivacyCustomRule {
+        id: "too-long-kind".into(),
+        name: "Too long kind".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Literal,
+        pattern: "value".into(),
+        priority: 0,
+        value_kind: "K".repeat(MAX_VALUE_KIND_BYTES + 1),
+    });
+    let error = CompiledPolicy::compile(&settings).err().unwrap();
+    assert!(
+        error.starts_with("privacy_rule_value_kind_invalid"),
+        "{error}"
+    );
+}
+
 #[test]
 fn privacy_key_file_is_persisted_and_tokens_stay_stable_across_runtimes() {
     let directory = tempfile::tempdir().unwrap();
@@ -461,6 +945,311 @@ fn log_redaction_never_writes_the_production_known_value_map() {
     );
 }
 
+fn keep_key_shape_settings(keep_key_shape: bool) -> PrivacySettings {
+    PrivacySettings {
+        enabled: true,
+        keep_key_shape,
+        ..PrivacySettings::default()
+    }
+}
+
+fn shaped_marker<'a>(token: &'a str, head: &str) -> &'a str {
+    token
+        .strip_prefix(head)
+        .unwrap_or_else(|| panic!("expected the {head} head in {token}"))
+}
+
+#[test]
+fn keep_key_shape_defaults_off_and_keeps_the_existing_placeholder() {
+    let settings = PrivacySettings {
+        enabled: true,
+        ..PrivacySettings::default()
+    };
+    assert!(!settings.keep_key_shape);
+    let runtime = runtime_with(settings);
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let request = request(&runtime, "shape-default-off");
+    let redacted = request.redact_text(api_key, false).unwrap();
+    assert_eq!(
+        redacted.len(),
+        TOKEN_PREFIX.len() + TOKEN_HEX_LEN + 2,
+        "{redacted}"
+    );
+    assert!(redacted.starts_with(TOKEN_PREFIX), "{redacted}");
+    assert!(redacted.ends_with("__"), "{redacted}");
+    assert!(
+        !redacted.contains("sk-proj-"),
+        "the default must not keep any head: {redacted}"
+    );
+    assert_eq!(request.restore_text(&redacted, false).unwrap().0, api_key);
+}
+
+#[test]
+fn keep_key_shape_keeps_the_api_key_head_and_round_trips() {
+    let runtime = runtime_with(keep_key_shape_settings(true));
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let request = request(&runtime, "shape-round-trip");
+    let body = json!({ "input": api_key }).to_string();
+    let prepared = request.prepare(body.as_bytes(), "p").unwrap();
+    let masked: Value = serde_json::from_slice(&prepared).unwrap();
+    let token = masked["input"].as_str().unwrap().to_string();
+    let marker = shaped_marker(&token, "sk-proj-");
+    assert!(token.starts_with("sk-proj-"), "{token}");
+    assert_eq!(
+        marker.len(),
+        TOKEN_PREFIX.len() + TOKEN_HEX_LEN + 2,
+        "{token}"
+    );
+    assert!(marker.starts_with(TOKEN_PREFIX), "{token}");
+    assert!(marker.ends_with("__"), "{token}");
+    let hex = &marker[TOKEN_PREFIX.len()..TOKEN_PREFIX.len() + TOKEN_HEX_LEN];
+    assert!(
+        hex.chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character)),
+        "{token}"
+    );
+
+    // Restoring only replaces the marker, so the kept head stays in place.
+    assert_eq!(request.restore_text(&token, false).unwrap().0, api_key);
+    let restored: Value = serde_json::from_slice(&request.restore(&prepared).unwrap()).unwrap();
+    assert_eq!(restored, serde_json::from_str::<Value>(&body).unwrap());
+    assert_eq!(
+        restored["input"]
+            .as_str()
+            .unwrap()
+            .matches("sk-proj-")
+            .count(),
+        1,
+        "the head must appear exactly once after a round trip"
+    );
+}
+
+#[test]
+fn shaped_tokens_are_stable_and_a_policy_toggle_never_rewrites_them() {
+    let runtime = runtime_with(keep_key_shape_settings(true));
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let first = request(&runtime, "shape-stable");
+    let shaped = first.redact_text(api_key, false).unwrap();
+    let marker = shaped_marker(&shaped, "sk-proj-");
+    assert_eq!(marker.len(), TOKEN_PREFIX.len() + TOKEN_HEX_LEN + 2);
+
+    let second = request(&runtime, "shape-stable");
+    assert_eq!(second.redact_text(api_key, false).unwrap(), shaped);
+
+    // Turning the setting off leaves an already emitted token untouched.
+    runtime.publish(CompiledPolicy::compile(&keep_key_shape_settings(false)).unwrap());
+    let third = request(&runtime, "shape-stable");
+    assert_eq!(third.redact_text(api_key, false).unwrap(), shaped);
+
+    // A value first seen while off keeps the plain placeholder after enabling.
+    let other = "sk-proj-ZzYyXxWwVvUuTtSsRrQqPpOo";
+    let fourth = request(&runtime, "shape-stable");
+    let plain = fourth.redact_text(other, false).unwrap();
+    assert!(plain.starts_with(TOKEN_PREFIX), "{plain}");
+    runtime.publish(CompiledPolicy::compile(&keep_key_shape_settings(true)).unwrap());
+    let fifth = request(&runtime, "shape-stable");
+    assert_eq!(fifth.redact_text(other, false).unwrap(), plain);
+}
+
+#[test]
+fn shaped_and_plain_tokens_for_the_same_value_never_collide() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(directory.path());
+    let plain_runtime = PrivacyRuntime::new(None, Some(&paths));
+    plain_runtime.publish(CompiledPolicy::compile(&keep_key_shape_settings(false)).unwrap());
+    let shaped_runtime = PrivacyRuntime::new(None, Some(&paths));
+    shaped_runtime.publish(CompiledPolicy::compile(&keep_key_shape_settings(true)).unwrap());
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let plain = request(&plain_runtime, "shape-collision")
+        .redact_text(api_key, false)
+        .unwrap();
+    let shaped = request(&shaped_runtime, "shape-collision")
+        .redact_text(api_key, false)
+        .unwrap();
+    let shaped_marker_text = shaped_marker(&shaped, "sk-proj-");
+    assert_ne!(
+        plain, shaped_marker_text,
+        "the HMAC domains must stay separate"
+    );
+
+    // The generator itself is deterministic and domain-separated.
+    let key = [7u8; PRIVACY_KEY_BYTES];
+    assert_eq!(
+        placeholder_token(&key, api_key, 0, true),
+        placeholder_token(&key, api_key, 0, true)
+    );
+    assert_ne!(
+        placeholder_token(&key, api_key, 0, true),
+        placeholder_token(&key, api_key, 0, false)
+    );
+}
+
+#[test]
+fn values_without_a_recognized_head_keep_the_plain_placeholder() {
+    let mut settings = keep_key_shape_settings(true);
+    settings.rules.builtins.clear();
+    settings.rules.custom.push(PrivacyCustomRule {
+        id: "hex-api-key".into(),
+        name: "Hex API key".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Regex,
+        pattern: "[0-9a-f]{32}".into(),
+        priority: 200,
+        value_kind: "API_KEY".into(),
+    });
+    let runtime = runtime_with(settings);
+    let hex = "0123456789abcdef0123456789abcdef";
+    let request = request(&runtime, "shape-no-head");
+    let redacted = request.redact_text(hex, false).unwrap();
+    assert_eq!(
+        redacted.len(),
+        TOKEN_PREFIX.len() + TOKEN_HEX_LEN + 2,
+        "{redacted}"
+    );
+    assert!(redacted.starts_with(TOKEN_PREFIX), "{redacted}");
+    assert_eq!(request.restore_text(&redacted, false).unwrap().0, hex);
+
+    assert_eq!(key_head(hex), None);
+    assert_eq!(key_head("abc123"), None);
+    assert_eq!(key_head("abc-"), None, "a head needs content after it");
+    assert_eq!(key_head("sk-proj-AbCdEf"), Some("sk-proj-"));
+    assert_eq!(key_head("hf_abcdef"), Some("hf_"));
+    assert_eq!(key_head("gsk_abcdef"), Some("gsk_"));
+    assert_eq!(key_head("npmx-abcdef"), Some("npmx-"));
+    assert_eq!(key_head("ab_abcdef"), Some("ab_"));
+    assert_eq!(
+        key_head("abcdef-ghij"),
+        None,
+        "the fallback head is at most four letters"
+    );
+}
+
+#[test]
+fn shaped_tokens_in_credential_fields_are_not_redacted_again() {
+    let runtime = runtime_with(keep_key_shape_settings(true));
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let first = request(&runtime, "shape-credential");
+    let shaped = first.redact_text(api_key, false).unwrap();
+    assert!(shaped.starts_with("sk-proj-__AITB_PRIV_"), "{shaped}");
+
+    let body = json!({ "password": shaped, "api_key": shaped }).to_string();
+    let second = request(&runtime, "shape-credential");
+    let prepared_bytes = second.prepare(body.as_bytes(), "p").unwrap();
+    let prepared: Value = serde_json::from_slice(&prepared_bytes).unwrap();
+    assert_eq!(prepared["password"], shaped);
+    assert_eq!(prepared["api_key"], shaped);
+    assert!(
+        second.detail().hits.is_empty(),
+        "an exact shaped placeholder is already redacted"
+    );
+    assert_eq!(second.redact_text(&shaped, true).unwrap(), shaped);
+
+    // Restoring the credential fields still yields the full original.
+    let restored: Value =
+        serde_json::from_slice(&second.restore(&prepared_bytes).unwrap()).unwrap();
+    assert_eq!(restored["password"], api_key);
+    assert_eq!(restored["api_key"], api_key);
+
+    // The ordinary exact placeholder keeps its previous treatment.
+    let plain = format!("{TOKEN_PREFIX}0123456789abcdef__");
+    assert_eq!(second.redact_text(&plain, true).unwrap(), plain);
+}
+
+#[test]
+fn logs_never_contain_shaped_originals_and_force_the_plain_mask() {
+    let runtime = runtime_with(keep_key_shape_settings(true));
+    let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    let request = request(&runtime, "shape-log");
+    let body = json!({ "input": api_key }).to_string();
+    let prepared: Value =
+        serde_json::from_slice(&request.prepare(body.as_bytes(), "p").unwrap()).unwrap();
+    let shaped = prepared["input"].as_str().unwrap().to_string();
+    let marker = shaped_marker(&shaped, "sk-proj-").to_string();
+
+    let log = request.log_body(body.as_bytes(), body.len() as u64);
+    assert!(!log.contains(api_key), "{log}");
+    assert_eq!(
+        log.matches(TOKEN_PREFIX).count(),
+        1,
+        "the log copy keeps exactly the marker: {log}"
+    );
+    assert!(log.contains(&marker), "{log}");
+    assert!(
+        !log.contains("sk-proj-"),
+        "the log copy must drop the kept head: {log}"
+    );
+
+    let text = request.log_text(&format!("use {api_key} now"));
+    assert!(!text.contains(api_key), "{text}");
+    assert_eq!(text, format!("use {marker} now"));
+    assert!(!text.contains("sk-proj-"), "{text}");
+
+    // A value first seen in a log copy uses the plain placeholder: Log mode
+    // never keeps the head.
+    let fresh = request.log_text("sk-proj-ZzYyXxWwVvUuTtSsRrQqPpOo");
+    assert!(fresh.starts_with(TOKEN_PREFIX), "{fresh}");
+    assert!(!fresh.starts_with("sk-proj-"), "{fresh}");
+
+    // The generic `sk-` head is recognized as well as the longer forms.
+    let bare_key = "sk-AbCdEfGhIjKlMnOpQrStUvWx";
+    let bare_body = json!({ "input": bare_key }).to_string();
+    let bare_prepared: Value =
+        serde_json::from_slice(&request.prepare(bare_body.as_bytes(), "p").unwrap()).unwrap();
+    let bare_shaped = bare_prepared["input"].as_str().unwrap().to_string();
+    assert!(bare_shaped.starts_with("sk-__AITB_PRIV_"), "{bare_shaped}");
+    let bare_marker = shaped_marker(&bare_shaped, "sk-").to_string();
+    let bare_log = request.log_body(bare_body.as_bytes(), bare_body.len() as u64);
+    assert!(!bare_log.contains(bare_key), "{bare_log}");
+    assert!(!bare_log.contains("sk-"), "{bare_log}");
+    assert!(bare_log.contains(&bare_marker), "{bare_log}");
+    let bare_text = request.log_text(&format!("key {bare_key}"));
+    assert_eq!(bare_text, format!("key {bare_marker}"));
+    assert!(!bare_text.contains("sk-"), "{bare_text}");
+}
+
+#[test]
+fn keep_key_shape_defaults_false_for_legacy_json_and_partial_updates_publish_it() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let legacy = json!({
+        "enabled": true,
+        "rules": { "builtins": ["credentials"], "custom": [], "allowlist": [] }
+    });
+    db.with_conn(|connection| {
+        crate::db::helpers::db_put(
+            connection,
+            crate::db::schema::DbTable::ProxyGatewaySettings,
+            super::config::SETTINGS_ID,
+            &legacy,
+        )
+    })
+    .unwrap();
+    let settings = load_settings(&db).unwrap();
+    assert!(!settings.keep_key_shape);
+
+    let (saved, policy) = update_settings(
+        &db,
+        PrivacySettingsUpdate {
+            enabled: None,
+            rules: None,
+            actions: None,
+            words: None,
+            words_any_case: None,
+            words_whole: None,
+            keep_key_shape: Some(true),
+            notify_masked: None,
+            route_to: None,
+            model: None,
+            model_scores: None,
+        },
+    )
+    .unwrap();
+    assert!(saved.keep_key_shape);
+    assert!(policy.keep_key_shape);
+    assert!(policy.enabled);
+    assert!(load_settings(&db).unwrap().keep_key_shape);
+    assert_eq!(saved, load_settings(&db).unwrap());
+}
+
 #[test]
 fn known_values_scan_multibyte_text_without_panicking() {
     let runtime = runtime();
@@ -472,7 +1261,10 @@ fn known_values_scan_multibyte_text_without_panicking() {
     // Chinese characters or emoji must still be redacted without panicking.
     let adjacent = "前缀🎉user@example.com后缀😀，把MySecret99填进去";
     let redacted_adjacent = follow_up.redact_text(adjacent, false).unwrap();
-    assert!(redacted_adjacent.starts_with("前缀🎉"), "{redacted_adjacent}");
+    assert!(
+        redacted_adjacent.starts_with("前缀🎉"),
+        "{redacted_adjacent}"
+    );
     assert!(redacted_adjacent.ends_with("填进去"), "{redacted_adjacent}");
     assert!(!redacted_adjacent.contains("user@example.com"));
     assert!(!redacted_adjacent.contains("MySecret99"));

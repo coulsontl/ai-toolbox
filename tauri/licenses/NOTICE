@@ -42,6 +42,25 @@ provenance and license notes — see
 
 ---
 
+## ONNX Runtime
+
+- **Source**: [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) v1.31.0
+- **Local path**: `tauri/resources/onnxruntime/onnxruntime.dll`
+- **License**: MIT — full text: [`licenses/MIT-ONNX-Runtime.txt`](MIT-ONNX-Runtime.txt)
+- Used only by the optional local privacy model; loaded dynamically at runtime.
+  Provenance and SHA-256 are recorded in
+  [`resources/onnxruntime/README.md`](../resources/onnxruntime/README.md).
+
+---
+
+## AstrLink Guard privacy model
+
+- **Source**: [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard), revision `7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4` (v0.1.3)
+- **License**: Apache-2.0 — https://huggingface.co/QuantumNous/astrlink-guard/tree/7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4/licenses
+- The INT8 model files are **not** bundled with the application. They are downloaded at the user's request from the pinned Hugging Face revision, verified with the SHA-256 values recorded in `tauri/src/coding/proxy_gateway/privacy/models.rs`, and stored under the user's app data directory. Used only by the optional local privacy model.
+
+---
+
 ## Bundled dependencies
 
 Rust crates (`tauri/Cargo.toml`, `tauri/Cargo.lock`) and npm packages

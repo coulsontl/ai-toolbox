@@ -1,0 +1,129 @@
+.block {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.summary {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.block .summaryLine {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 560;
+  white-space: normal;
+}
+
+.subtitle {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.hitSection {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hitHeading {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 560;
+}
+
+.hitList {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hitRow {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-container);
+}
+
+.hitMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
+.hitKind {
+  color: var(--color-text-secondary);
+  font-weight: 560;
+}
+
+.hitLength {
+  color: var(--color-text-tertiary);
+}
+
+.block .hitPreview {
+  color: var(--color-text-primary);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.block .hitPlaceholder {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.originalRow {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.originalLabel {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
+.block .hitOriginal {
+  color: var(--color-text-primary);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.block .hitUnavailable {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  white-space: normal;
+}
+
+.revealRow {
+  display: flex;
+}
+
+.hint {
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}

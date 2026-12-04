@@ -24,6 +24,7 @@ tauri-plugin-updater = "2.9.0"
 tauri-plugin-window-state = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-deep-link = "2"
+tauri-plugin-notification = "2"
 
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
@@ -100,6 +101,13 @@ base64 = "0.22"
 # feature's dependency is gated to Unix (issue #384).
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Optional local privacy model (AstrLink Guard). `load-dynamic` matches the
+# bundled official ONNX Runtime DLL. Never use `ort::init()`: a system-wide
+# onnxruntime.dll of an incompatible version may be present on PATH.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+# XLM-R Unigram tokenizer. The pure-Rust regex backend avoids the onig C++
+# dependency; the pinned tokenizer JSON uses Precompiled + Metaspace pieces.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 
 [target.'cfg(windows)'.dependencies]
 junction = "1.1"

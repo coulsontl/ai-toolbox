@@ -39,6 +39,12 @@ export interface GatewayProviderMeta {
   customHeaders?: CustomHeaderEntry[];
   /** Provider-level exact model rewrite rules applied by the gateway (issue #321). */
   modelRewrites?: ModelRewriteEntry[];
+  /**
+   * Forward this provider's request text without privacy redaction. Only the
+   * provider that actually serves a request applies it; `block` rules still
+   * take precedence. Absent means "redact as usual".
+   */
+  skipPrivacy?: boolean;
 }
 
 export interface GrokAuthConfig extends Record<string, unknown> {

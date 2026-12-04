@@ -9,6 +9,7 @@ import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrite
 import type { ModelRewritesState } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
 import ServiceTierOverridesCollapse from '@/features/coding/shared/providerServiceTiers/ServiceTierOverridesCollapse';
 import type { ServiceTierOverridesState } from '@/features/coding/shared/providerServiceTiers/serviceTierOverridesUtils';
+import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
 import ProviderNotesCollapse from '@/features/coding/shared/providerConfig/ProviderNotesCollapse';
 
 /**
@@ -78,6 +79,16 @@ export interface ProviderFormSectionsProps {
   modelServiceTiers?: ServiceTierOverridesState;
   onModelServiceTiersChange?: (value: ServiceTierOverridesState) => void;
 
+  /**
+   * Provider-level privacy opt-out (`meta.skipPrivacy`). Gateway-only, same
+   * reasoning as the sections above, but **opt-in**: unlike billing/custom
+   * headers this defaults to `false`, so CLIs whose callsite was not updated
+   * do not grow a control that writes metadata nothing reads.
+   */
+  showSkipPrivacy?: boolean;
+  skipPrivacy?: boolean;
+  onSkipPrivacyChange?: (value: boolean) => void;
+
   notesRows?: number;
   notesResetKey: string;
   /**
@@ -102,6 +113,8 @@ export interface ProviderFormSectionsProps {
  *   [billing]
  *   [custom headers]
  *   [model rewrites]
+ *   [model service tiers]
+ *   [skip privacy]  ← opt-in, gateway-supported CLIs only
  *   [notes]
  *
  * The top field block stays in each form: its fields, validation and
@@ -125,6 +138,9 @@ const ProviderFormSections: React.FC<ProviderFormSectionsProps> = ({
   showModelServiceTiers = editable,
   modelServiceTiers,
   onModelServiceTiersChange,
+  showSkipPrivacy = false,
+  skipPrivacy = false,
+  onSkipPrivacyChange,
   notesRows = 3,
   notesResetKey,
   showNotes = true,
@@ -168,6 +184,12 @@ const ProviderFormSections: React.FC<ProviderFormSectionsProps> = ({
             value={modelServiceTiers}
             onChange={onModelServiceTiersChange}
           />
+        </Form.Item>
+      )}
+
+      {editable && showSkipPrivacy && onSkipPrivacyChange && (
+        <Form.Item wrapperCol={PROVIDER_SECTION_WRAPPER_COL}>
+          <SkipPrivacySection checked={skipPrivacy} onChange={onSkipPrivacyChange} />
         </Form.Item>
       )}
 

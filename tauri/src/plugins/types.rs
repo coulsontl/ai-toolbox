@@ -202,6 +202,17 @@ pub struct PluginPageSession {
     pub keep_alive: bool,
 }
 
+/// Launcher declared by `magpie.privacyModels` for a plugin-local detector.
+///
+/// M4a stores the declaration; the host does not start the process yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPrivacyModelsLauncher {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// What a plugin package declares beyond its provider entry.
 ///
 /// The installer resolves these from the package manifest. `unsupported`
@@ -222,8 +233,12 @@ pub struct PluginContributions {
     pub has_replaces: bool,
     #[serde(default)]
     pub has_agent: bool,
+    /// Whether the package declared a valid `privacyModels` launcher. The
+    /// launcher itself is kept even while inference is not implemented yet.
     #[serde(default)]
     pub has_privacy_models: bool,
+    #[serde(default)]
+    pub privacy_models: Option<PluginPrivacyModelsLauncher>,
     #[serde(default)]
     pub unsupported_features: Vec<String>,
 }
@@ -666,6 +681,10 @@ mod tests {
             has_replaces: true,
             has_agent: false,
             has_privacy_models: true,
+            privacy_models: Some(PluginPrivacyModelsLauncher {
+                command: "node".to_string(),
+                args: vec!["serve".to_string()],
+            }),
             unsupported_features: vec![
                 "replaces".to_string(),
                 "agent".to_string(),
@@ -680,8 +699,34 @@ mod tests {
         assert_eq!(value["hasReplaces"], true);
         assert_eq!(value["hasAgent"], false);
         assert_eq!(value["hasPrivacyModels"], true);
+        assert_eq!(value["privacyModels"]["command"], "node");
+        assert_eq!(value["privacyModels"]["args"][0], "serve");
         assert_eq!(value["unsupportedFeatures"][2], "privacyModels");
         assert!(value.get("has_hooks").is_none());
+    }
+
+    #[test]
+    fn privacy_launcher_args_default_and_old_contributions_stay_compatible() {
+        let contributions: PluginContributions = serde_json::from_value(json!({
+            "hasPrivacyModels": true,
+            "privacyModels": { "command": "node" }
+        }))
+        .unwrap();
+        assert_eq!(
+            contributions.privacy_models,
+            Some(PluginPrivacyModelsLauncher {
+                command: "node".to_string(),
+                args: Vec::new(),
+            })
+        );
+
+        let legacy: PluginContributions = serde_json::from_value(json!({
+            "hasHooks": true,
+            "hooksEntry": "index.hooks.ts"
+        }))
+        .unwrap();
+        assert!(legacy.privacy_models.is_none());
+        assert!(!legacy.has_privacy_models);
     }
 
     #[test]

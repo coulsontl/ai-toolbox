@@ -15,6 +15,7 @@ pub(super) fn enable_privacy(context: &GatewayRuntimeContext) {
         kind: PrivacyRuleKind::Literal,
         pattern: SECRET.into(),
         priority: 200,
+        value_kind: "CUSTOM".into(),
     });
     context
         .privacy

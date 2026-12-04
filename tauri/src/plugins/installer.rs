@@ -24,7 +24,7 @@ use super::paths::PluginPaths;
 use super::store;
 use super::types::{
     empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
-    PluginKind, PluginPageManifest, PluginPanelManifest,
+    PluginKind, PluginPageManifest, PluginPanelManifest, PluginPrivacyModelsLauncher,
 };
 
 /// Single-file middleware entries Magpie accepts, in match order.
@@ -486,22 +486,20 @@ fn package_contributions(magpie: &Value, dir: &Path) -> PluginContributions {
     let has_actions = non_empty_array(magpie.get("actions"));
     let has_replaces = page_replaces_declared(magpie);
     let has_agent = agent_declared(magpie.get("agent"));
-    let has_privacy_models = matches!(
-        magpie.get("privacyModels"),
-        Some(Value::Array(models)) if !models.is_empty()
-    ) || matches!(
-        magpie.get("privacyModels"),
-        Some(Value::Object(models)) if !models.is_empty()
-    );
+    let privacy_models = privacy_models_launcher(magpie.get("privacyModels"));
+    let has_privacy_models = privacy_models.is_some();
+    let privacy_models_declared = privacy_models_is_declared(magpie.get("privacyModels"));
 
-    // `hooks`, `panels` and `actions` are consumed by this build. Only the
-    // capabilities still not wired into the host stay in this list, in a
-    // fixed order the frontend can render without sorting.
+    // `hooks`, `panels`, `actions` and a legal `privacyModels` launcher are
+    // consumed by this build. Only capabilities still not wired into the
+    // host, or a `privacyModels` declaration that did not parse into a
+    // launcher, stay in this list in a fixed order the frontend can render
+    // without sorting.
     let mut unsupported_features = Vec::new();
     if has_replaces {
         unsupported_features.push("replaces".to_string());
     }
-    if has_privacy_models {
+    if privacy_models_declared && !has_privacy_models {
         unsupported_features.push("privacyModels".to_string());
     }
 
@@ -513,8 +511,45 @@ fn package_contributions(magpie: &Value, dir: &Path) -> PluginContributions {
         has_replaces,
         has_agent,
         has_privacy_models,
+        privacy_models,
         unsupported_features,
     }
+}
+
+/// A declaration as opposed to a usable launcher: non-empty arrays are the
+/// legacy shape and non-empty objects are the current shape. A declaration
+/// that does not parse into a launcher keeps the `privacyModels` unsupported
+/// hint so the package is not silently ignored.
+fn privacy_models_is_declared(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(object)) => !object.is_empty(),
+        _ => false,
+    }
+}
+
+/// Only `{ "command": <non-empty string>, "args"?: [<string>...] }` is a
+/// launcher. Any other shape is ignored without rejecting the whole package.
+fn privacy_models_launcher(value: Option<&Value>) -> Option<PluginPrivacyModelsLauncher> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    let command = object.get("command")?.as_str()?.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let args = match object.get("args") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?,
+        Some(_) => return None,
+    };
+    Some(PluginPrivacyModelsLauncher {
+        command: command.to_string(),
+        args,
+    })
 }
 
 fn non_empty_array(value: Option<&Value>) -> bool {
@@ -1642,7 +1677,7 @@ mod tests {
                     "actions": [{ "id": "action" }],
                     "page": { "file": "page/index.html", "replaces": "settings" },
                     "agent": { "name": "demo" },
-                    "privacyModels": ["private-model"]
+                    "privacyModels": { "command": "node", "args": ["serve"] }
                 }
             }"##,
         );
@@ -1658,11 +1693,124 @@ mod tests {
         assert!(contributions.has_replaces);
         assert!(contributions.has_agent);
         assert!(contributions.has_privacy_models);
-        // Hooks, panels, actions and agents are wired now; only the rest is reported.
         assert_eq!(
-            contributions.unsupported_features,
-            vec!["replaces", "privacyModels"]
+            contributions.privacy_models,
+            Some(PluginPrivacyModelsLauncher {
+                command: "node".to_string(),
+                args: vec!["serve".to_string()],
+            })
         );
+        // Hooks, panels, actions and a legal privacyModels launcher are wired.
+        assert_eq!(contributions.unsupported_features, vec!["replaces"]);
+    }
+
+    #[test]
+    fn privacy_models_accepts_only_a_command_object() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("privacy-models");
+        write_package(
+            &dir,
+            r#"{
+                "name": "privacy-models",
+                "main": "index.js",
+                "magpie": {
+                    "privacyModels": {
+                        "command": " node ",
+                        "args": ["serve", "--stdio"],
+                        "unknownLauncherField": true
+                    }
+                }
+            }"#,
+        );
+        fs::write(dir.join("index.js"), "export default {}").unwrap();
+
+        let contributions = inspect_installed_package(&dir).unwrap().contributions;
+        assert!(contributions.has_privacy_models);
+        assert_eq!(
+            contributions.privacy_models,
+            Some(PluginPrivacyModelsLauncher {
+                command: "node".to_string(),
+                args: vec!["serve".to_string(), "--stdio".to_string()],
+            })
+        );
+        assert!(contributions.unsupported_features.is_empty());
+    }
+
+    #[test]
+    fn privacy_models_launcher_args_default_to_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("privacy-no-args");
+        write_package(
+            &dir,
+            r#"{
+                "name": "privacy-no-args",
+                "main": "index.js",
+                "magpie": { "privacyModels": { "command": "node" } }
+            }"#,
+        );
+        fs::write(dir.join("index.js"), "export default {}").unwrap();
+
+        let contributions = inspect_installed_package(&dir).unwrap().contributions;
+        assert!(contributions.has_privacy_models);
+        assert_eq!(
+            contributions.privacy_models,
+            Some(PluginPrivacyModelsLauncher {
+                command: "node".to_string(),
+                args: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_privacy_models_shapes_are_declared_but_never_launchers() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, privacy_models) in [
+            ("privacy-array", r#"["private-model"]"#),
+            ("privacy-empty-object", "{}"),
+            ("privacy-missing-command", r#"{"args":["serve"]}"#),
+            ("privacy-empty-command", r#"{"command":"   "}"#),
+            ("privacy-non-string-command", r#"{"command":7}"#),
+            (
+                "privacy-non-string-args",
+                r#"{"command":"node","args":["ok",7]}"#,
+            ),
+            ("privacy-null-args", r#"{"command":"node","args":null}"#),
+        ] {
+            let dir = root.path().join(name);
+            write_package(
+                &dir,
+                &format!(
+                    r#"{{
+                        "name": "{name}",
+                        "main": "index.js",
+                        "magpie": {{ "privacyModels": {privacy_models} }}
+                    }}"#
+                ),
+            );
+            fs::write(dir.join("index.js"), "export default {}").unwrap();
+
+            let contributions = inspect_installed_package(&dir).unwrap().contributions;
+            assert!(
+                !contributions.has_privacy_models,
+                "{name} must not count as a launcher"
+            );
+            assert!(
+                contributions.privacy_models.is_none(),
+                "{name} must not store a launcher"
+            );
+            if privacy_models == "{}" {
+                assert!(
+                    contributions.unsupported_features.is_empty(),
+                    "{name} is an empty object, not a declaration"
+                );
+            } else {
+                assert_eq!(
+                    contributions.unsupported_features,
+                    vec!["privacyModels"],
+                    "{name} must keep the unsupported hint"
+                );
+            }
+        }
     }
 
     #[test]

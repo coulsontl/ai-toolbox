@@ -13,6 +13,7 @@ fn runtime() -> PrivacyRuntime {
         kind: PrivacyRuleKind::Literal,
         pattern: "secret\"line\nvalue".into(),
         priority: 200,
+        value_kind: "CUSTOM".into(),
     });
     settings.rules.builtins.push("email".into());
     runtime.publish(CompiledPolicy::compile(&settings).unwrap());
@@ -261,6 +262,15 @@ fn independent_config_round_trip_and_invalid_save_leave_old_policy() {
     let update = PrivacySettingsUpdate {
         enabled: Some(true),
         rules: None,
+        actions: None,
+        words: None,
+        words_any_case: None,
+        words_whole: None,
+        keep_key_shape: None,
+        notify_masked: None,
+        route_to: None,
+        model: None,
+        model_scores: None,
     };
     let (saved, _) = update_settings(&db, update).unwrap();
     assert!(load_settings(&db).unwrap().enabled);
@@ -276,12 +286,22 @@ fn independent_config_round_trip_and_invalid_save_leave_old_policy() {
         kind: PrivacyRuleKind::Regex,
         pattern: "(".into(),
         priority: 0,
+        value_kind: "CUSTOM".into(),
     });
     assert!(update_settings(
         &db,
         PrivacySettingsUpdate {
             enabled: None,
-            rules: Some(invalid)
+            rules: Some(invalid),
+            actions: None,
+            words: None,
+            words_any_case: None,
+            words_whole: None,
+            keep_key_shape: None,
+            notify_masked: None,
+            route_to: None,
+            model: None,
+            model_scores: None,
         }
     )
     .is_err());
@@ -296,6 +316,15 @@ fn rule_updates_preserve_enabled_and_failed_writes_keep_saved_settings() {
         PrivacySettingsUpdate {
             enabled: Some(true),
             rules: None,
+            actions: None,
+            words: None,
+            words_any_case: None,
+            words_whole: None,
+            keep_key_shape: None,
+            notify_masked: None,
+            route_to: None,
+            model: None,
+            model_scores: None,
         },
     )
     .unwrap();
@@ -306,6 +335,15 @@ fn rule_updates_preserve_enabled_and_failed_writes_keep_saved_settings() {
         PrivacySettingsUpdate {
             enabled: None,
             rules: Some(rules.clone()),
+            actions: None,
+            words: None,
+            words_any_case: None,
+            words_whole: None,
+            keep_key_shape: None,
+            notify_masked: None,
+            route_to: None,
+            model: None,
+            model_scores: None,
         },
     )
     .unwrap();
@@ -322,7 +360,16 @@ fn rule_updates_preserve_enabled_and_failed_writes_keep_saved_settings() {
         &db,
         PrivacySettingsUpdate {
             enabled: Some(false),
-            rules: None
+            rules: None,
+            actions: None,
+            words: None,
+            words_any_case: None,
+            words_whole: None,
+            keep_key_shape: None,
+            notify_masked: None,
+            route_to: None,
+            model: None,
+            model_scores: None,
         }
     )
     .is_err());
@@ -894,6 +941,7 @@ fn custom_regex_replaces_the_full_match_and_respects_overlap_priority() {
             kind: PrivacyRuleKind::Regex,
             pattern: pattern.into(),
             priority,
+            value_kind: "CUSTOM".into(),
         });
     }
     let result = preview(rules, "ABC-DEF-extra".into()).unwrap();
@@ -1225,6 +1273,7 @@ fn gemini_function_response_media_bytes_are_not_business_values() {
         kind: PrivacyRuleKind::Literal,
         pattern: "YWJj".into(),
         priority: 200,
+        value_kind: "CUSTOM".into(),
     });
     runtime.publish(CompiledPolicy::compile(&settings).unwrap());
     let request = request(&runtime, "gemini-media");
@@ -1258,6 +1307,7 @@ fn schema_locations_scan_descriptions_without_rewriting_type_format_or_required_
             kind: PrivacyRuleKind::Literal,
             pattern: pattern.into(),
             priority: 200,
+            value_kind: "CUSTOM".into(),
         });
     }
     runtime.publish(CompiledPolicy::compile(&settings).unwrap());
@@ -1309,6 +1359,7 @@ fn responses_history_keeps_namespace_identity() {
         kind: PrivacyRuleKind::Literal,
         pattern: "workspace".into(),
         priority: 200,
+        value_kind: "CUSTOM".into(),
     });
     runtime.publish(CompiledPolicy::compile(&settings).unwrap());
     let request = request(&runtime, "namespace-identity");
@@ -1341,6 +1392,7 @@ fn ollama_tool_name_is_identity_while_tool_result_fields_are_business_text() {
         kind: PrivacyRuleKind::Literal,
         pattern: "write_file".into(),
         priority: 200,
+        value_kind: "CUSTOM".into(),
     });
     runtime.publish(CompiledPolicy::compile(&settings).unwrap());
     let request = request(&runtime, "ollama-tool-identity");
@@ -1464,4 +1516,47 @@ fn gemini_thought_and_public_text_at_the_same_part_index_use_separate_channels()
         })
         .collect::<String>();
     assert_eq!(text, "user@example.com");
+}
+
+#[test]
+fn hit_originals_stay_aligned_with_hits_and_never_serialize() {
+    let runtime = runtime();
+    let request = request(&runtime, "hit-originals");
+    let api_key = "sk-proj-A1b2C3d4E5f6G7h8";
+    let email = "user@example.com";
+    let body = format!(r#"{{"input":"{api_key} {email}"}}"#);
+    request.prepare(body.as_bytes(), "p").unwrap();
+
+    let detail = request.detail();
+    let originals = request.hit_originals();
+    assert_eq!(originals, vec![api_key.to_string(), email.to_string()]);
+    assert_eq!(detail.hits.len(), originals.len());
+    for (hit, original) in detail.hits.iter().zip(&originals) {
+        assert_eq!(hit.original_len, original.chars().count());
+    }
+
+    let serialized = serde_json::to_string(&detail).unwrap();
+    assert!(!serialized.contains(api_key));
+    assert!(!serialized.contains(email));
+}
+
+#[test]
+fn privacy_detail_without_provider_skipped_deserializes_to_none() {
+    // Records written before M4c carry no `provider_skipped` key; the container
+    // `#[serde(default)]` must keep them readable.
+    let detail: PrivacyDetail = serde_json::from_value(json!({
+        "matched_values": 1,
+        "restored_values": 1,
+        "rules": {"test": 1},
+        "log_redacted": true,
+        "failed": false,
+        "model_used": null,
+        "model_failed": null,
+        "hits": [],
+        "warned_values": 0,
+        "blocked": false
+    }))
+    .unwrap();
+    assert_eq!(detail.provider_skipped, None);
+    assert_eq!(detail.matched_values, 1);
 }

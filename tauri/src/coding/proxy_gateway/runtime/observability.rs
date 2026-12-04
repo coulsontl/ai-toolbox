@@ -153,8 +153,10 @@ pub(super) fn record_gateway_observability_with_transport(
     // Any path that reaches observability after `privacy.begin` must attach the
     // request mapping. If a local early return forgot it, fail closed: omit
     // every body/header and never log an unredacted error string.
-    let privacy_unavailable =
-        response.privacy.is_none() && context.privacy.enabled() && !request_skips_privacy(request);
+    let privacy_unavailable = response.privacy.is_none()
+        && response.privacy_skip.is_none()
+        && context.privacy.enabled()
+        && !request_skips_privacy(request);
     let privacy_usage = response.privacy.as_ref().map(|privacy| {
         let mut usage = response.token_usage.clone();
         usage.merge_max(privacy.usage());
@@ -305,7 +307,9 @@ pub(super) fn record_gateway_observability_with_transport(
                 error_message: (!success).then(|| {
                     if let Some(privacy) = response.privacy.as_ref() {
                         privacy.log_text(&response.note)
-                    } else if privacy_unavailable {
+                    } else if privacy_unavailable || response.privacy_skip.is_some() {
+                        // An intentional skip has no mapping to restore, so the
+                        // raw note must go through stateless rule redaction.
                         context.privacy.redact_log_text(&response.note)
                     } else {
                         response.note.clone()
@@ -417,10 +421,15 @@ fn maybe_write_request_detail(
         .error_category
         .as_deref()
         .is_some_and(|category| category.starts_with("privacy_"));
-    let privacy_unavailable =
-        response.privacy.is_none() && context.privacy.enabled() && !request_skips_privacy(request);
+    let privacy_skipped = response.privacy_skip.is_some();
+    let privacy_unavailable = response.privacy.is_none()
+        && !privacy_skipped
+        && context.privacy.enabled()
+        && !request_skips_privacy(request);
     let store_body = |body: &[u8], original_len: u64, enabled: bool, capture_truncated: bool| {
-        if !enabled {
+        // An intentional skip has no mapping to redact with; persist no body at
+        // all rather than the raw payload.
+        if !enabled || privacy_skipped {
             return None;
         }
         if let Some(privacy) = &response.privacy {
@@ -444,22 +453,33 @@ fn maybe_write_request_detail(
             capture_truncated,
         )
     };
-    detail.privacy = response
-        .privacy
-        .as_ref()
-        .map(|privacy| {
-            let mut detail = privacy.detail();
-            detail.log_redacted = settings.store_request_body || settings.store_response_body;
-            detail
+    detail.privacy = if let Some(skip) = &response.privacy_skip {
+        Some(super::super::privacy::PrivacyDetail {
+            provider_skipped: skip.provider_skipped_id().map(str::to_string),
+            route_to: skip.route_to_model().map(str::to_string),
+            log_redacted: true,
+            ..Default::default()
         })
-        .or_else(|| {
-            (privacy_blocked || privacy_unavailable).then(|| super::super::privacy::PrivacyDetail {
-                failed: true,
-                log_redacted: true,
-                ..Default::default()
+    } else {
+        response
+            .privacy
+            .as_ref()
+            .map(|privacy| {
+                let mut detail = privacy.detail();
+                detail.log_redacted = settings.store_request_body || settings.store_response_body;
+                detail
             })
-        });
-    detail.request_headers = (settings.store_headers && !privacy_unavailable)
+            .or_else(|| {
+                (privacy_blocked || privacy_unavailable).then(|| {
+                    super::super::privacy::PrivacyDetail {
+                        failed: true,
+                        log_redacted: true,
+                        ..Default::default()
+                    }
+                })
+            })
+    };
+    detail.request_headers = (settings.store_headers && !privacy_unavailable && !privacy_skipped)
         .then(|| request_log::redact_headers(&request.headers));
     detail.request_body = store_body(
         &request.body,
@@ -474,7 +494,7 @@ fn maybe_write_request_detail(
     // Headers actually sent upstream are *always* redacted: the values are
     // raw at this point, unlike `request_headers` which came from the client.
     detail.upstream_request_headers =
-        if settings.store_headers && !privacy_blocked && !privacy_unavailable {
+        if settings.store_headers && !privacy_blocked && !privacy_unavailable && !privacy_skipped {
             response
                 .upstream_request_headers
                 .as_ref()
@@ -499,7 +519,7 @@ fn maybe_write_request_detail(
     if detail.plugin_request_body.as_ref() == effective_upstream_body {
         detail.plugin_request_body = None;
     }
-    detail.response_headers = (settings.store_headers && !privacy_unavailable)
+    detail.response_headers = (settings.store_headers && !privacy_unavailable && !privacy_skipped)
         .then(|| request_log::redact_headers(&response.headers));
     detail.upstream_response_body =
         upstream_response_body_snapshot.and_then(|(body, original_len)| {
@@ -529,16 +549,22 @@ fn maybe_write_request_detail(
                 *message = privacy.log_text(message);
             }
         }
-    } else if privacy_blocked || privacy_unavailable {
+    } else if privacy_blocked || privacy_unavailable || privacy_skipped {
         detail.request_headers = None;
         detail.response_headers = None;
-        if privacy_unavailable {
+        if privacy_unavailable || privacy_skipped {
             for attempt in &mut detail.provider_attempts {
                 if let Some(message) = &mut attempt.error_message {
                     *message = context.privacy.redact_log_text(message);
                 }
             }
         }
+    }
+
+    // Originals never enter the record; they are only reachable through the
+    // explicit reveal command while this process keeps them in memory.
+    if let Some(privacy) = &response.privacy {
+        super::super::privacy::reveal::remember(&detail.summary.trace_id, &privacy.hit_originals());
     }
 
     let record = request_log::new_request_log_record(detail.clone());
@@ -1280,6 +1306,87 @@ mod tests {
             .contains("user@example.com"));
     }
 
+    #[test]
+    fn recorded_privacy_hits_keep_aligned_in_memory_originals_for_reveal() {
+        use crate::coding::proxy_gateway::privacy::reveal;
+        use crate::coding::proxy_gateway::privacy::{CompiledPolicy, PrivacySettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            store_request_body: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths.clone()));
+        let mut privacy_settings = PrivacySettings {
+            enabled: true,
+            ..Default::default()
+        };
+        privacy_settings.rules.builtins.push("email".into());
+        context
+            .privacy
+            .publish(CompiledPolicy::compile(&privacy_settings).unwrap());
+        let started_at = Utc::now();
+
+        let api_key = "sk-proj-A1b2C3d4E5f6G7h8";
+        let email = "user@example.com";
+        let body = format!(r#"{{"input":"{api_key} {email}"}}"#).into_bytes();
+        // A unique request id keeps this trace separate from every other test's
+        // entry in the process-wide reveal store.
+        let mut request = request_with_id(9942);
+        request.body = body.clone();
+        let privacy_request = context
+            .privacy
+            .begin("codex", &[], &body, None)
+            .unwrap()
+            .expect("privacy request");
+        privacy_request.prepare(&body, "openai").unwrap();
+
+        let mut response = response_with_upstream_body(json!({"ok": true}));
+        response.provider_id = Some("provider-reveal".to_string());
+        response.privacy = Some(privacy_request);
+
+        record_gateway_observability(
+            &request,
+            &response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(50),
+        );
+
+        let logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.provider_id == "provider-reveal")
+            .expect("privacy request was recorded");
+        let detail = request_log::get_request_log_detail(&paths, &item.trace_id)
+            .unwrap()
+            .expect("JSONL detail");
+        let hits = &detail.privacy.as_ref().expect("privacy detail").hits;
+
+        let revealed = reveal::values(&item.trace_id).expect("in-memory originals");
+        assert_eq!(revealed.len(), hits.len());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(revealed[0].as_deref(), Some(api_key));
+        assert_eq!(revealed[1].as_deref(), Some(email));
+        for (hit, original) in hits.iter().zip(&revealed) {
+            assert_eq!(
+                hit.original_len,
+                original.as_deref().unwrap().chars().count()
+            );
+        }
+
+        // The recorded detail still never contains an original value.
+        let serialized = serde_json::to_string(&detail).unwrap();
+        assert!(!serialized.contains(api_key));
+        assert!(!serialized.contains(email));
+    }
+
     /// The upstream's own confirmation wins, and an echo that carries no premium
     /// tier falls back to the requested one instead of billing full price.
     #[test]
@@ -1829,8 +1936,14 @@ mod tests {
         // The built-ins materialise on the first discovery; the shared-scope
         // manifest is what observability reads for `usageGroup`.
         let discovery = crate::plugins::agent_rt::discovery_for_manager(&manager).unwrap();
-        assert!(discovery.agents.iter().any(|agent| agent.id == "antigravity_app"));
-        assert!(discovery.agents.iter().any(|agent| agent.id == "antigravity_cli"));
+        assert!(discovery
+            .agents
+            .iter()
+            .any(|agent| agent.id == "antigravity_app"));
+        assert!(discovery
+            .agents
+            .iter()
+            .any(|agent| agent.id == "antigravity_cli"));
 
         let manifest = crate::coding::proxy_gateway::cli_proxy::agent::AgentProxyManifest {
             schema_version: 1,

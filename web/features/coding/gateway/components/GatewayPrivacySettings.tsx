@@ -58,7 +58,11 @@ const GatewayPrivacySettings: React.FC<Props> = ({ running }) => {
     }
   };
 
-  const count = settings ? settings.rules.builtins.length + settings.rules.custom.filter((rule) => rule.enabled).length : 0;
+  const count = settings
+    ? settings.rules.builtins.length
+      + settings.rules.custom.filter((rule) => rule.enabled).length
+      + settings.words.length
+    : 0;
   return (
     <div className={styles.settings}>
       <div className={styles.settingHeader}>
@@ -88,7 +92,7 @@ const GatewayPrivacySettings: React.FC<Props> = ({ running }) => {
         {t('gateway.privacy.operationFailed', { error })}
         {!settings && <Button className={styles.actionButton} onClick={() => { void load(); }}>{t('gateway.privacy.retry')}</Button>}
       </div>}
-      {settings && editing && <GatewayPrivacyRulesModal rules={settings.rules} onClose={() => setEditing(false)}
+      {settings && editing && <GatewayPrivacyRulesModal settings={settings} onClose={() => setEditing(false)}
         onSaved={(saved) => { revision.current += 1; setSettings(saved); setError(null); setEditing(false); }} />}
     </div>
   );

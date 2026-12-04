@@ -39,6 +39,12 @@ import {
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
 import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrites/ModelRewritesCollapse';
+import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
+import {
+  getSkipPrivacyFromMeta,
+  mergeSkipPrivacyIntoMeta,
+} from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
+import { useGatewaySupportedCliKeys } from '@/features/coding/shared/gateway/useGatewaySupportedCliKeys';
 import {
   parseKimiSettingsConfig,
   buildKimiSettingsConfig,
@@ -112,6 +118,12 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
   const [billingConfig, setBillingConfig] = useState(() => getBillingConfigFromMeta(provider?.meta));
   const [customHeaders, setCustomHeaders] = useState(() => getCustomHeadersFromMeta(provider?.meta));
   const [modelRewrites, setModelRewrites] = useState<ModelRewritesState>(() => getModelRewritesFromMeta(provider?.meta));
+  const [skipPrivacy, setSkipPrivacy] = useState(() => getSkipPrivacyFromMeta(provider?.meta));
+
+  // The gateway can take Kimi over, so provider-level gateway metadata has a
+  // reader. `undefined` while the support list loads: leave the control shown.
+  const { isGatewaySupported } = useGatewaySupportedCliKeys();
+  const gatewaySupportsThisCli = isGatewaySupported('kimi') !== false;
 
   // Advanced JSON section expand state (shared self-drawn collapse)
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
@@ -148,6 +160,7 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       setBillingConfig(getBillingConfigFromMeta(provider.meta));
       setCustomHeaders(getCustomHeadersFromMeta(provider.meta));
       setModelRewrites(getModelRewritesFromMeta(provider.meta));
+      setSkipPrivacy(getSkipPrivacyFromMeta(provider.meta));
 
       form.setFieldsValue({
         name: provider.name || '',
@@ -167,6 +180,7 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       setBillingConfig(getBillingConfigFromMeta(undefined));
       setCustomHeaders(getCustomHeadersFromMeta(undefined));
       setModelRewrites(getModelRewritesFromMeta(undefined));
+      setSkipPrivacy(false);
 
       form.setFieldsValue({
         name: '',
@@ -373,18 +387,21 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       // Official providers always go through the real Kimi channel, so the
       // gateway billing/header overrides are meaningless for them.
       const isOfficialCategory = selectedCategory === 'official';
-      const meta = mergeModelRewritesIntoMeta(
-        mergeCustomHeadersIntoMeta(
-          mergeBillingConfigIntoMeta(provider?.meta, isOfficialCategory
-            ? { enabled: false, pricingModelSource: 'inherit' }
-            : billingConfig),
+      const meta = mergeSkipPrivacyIntoMeta(
+        mergeModelRewritesIntoMeta(
+          mergeCustomHeadersIntoMeta(
+            mergeBillingConfigIntoMeta(provider?.meta, isOfficialCategory
+              ? { enabled: false, pricingModelSource: 'inherit' }
+              : billingConfig),
+            isOfficialCategory
+              ? { enabled: false, headers: [] }
+              : customHeaders,
+          ),
           isOfficialCategory
-            ? { enabled: false, headers: [] }
-            : customHeaders,
+            ? { enabled: false, rewrites: [] }
+            : modelRewrites,
         ),
-        isOfficialCategory
-          ? { enabled: false, rewrites: [] }
-          : modelRewrites,
+        !isOfficialCategory && skipPrivacy,
       );
 
       await onSubmit({
@@ -437,7 +454,12 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
           label={t('kimi.providerForm.category')}
         >
           <Select
-            onChange={(val: KimiProviderCategory) => setCategory(val)}
+            onChange={(val: KimiProviderCategory) => {
+              setCategory(val);
+              if (val === 'official') {
+                setSkipPrivacy(false);
+              }
+            }}
             options={[
               { label: t('kimi.providerForm.categoryCustom'), value: 'custom' },
               { label: t('kimi.providerForm.categoryOfficial'), value: 'official' },
@@ -585,6 +607,12 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
                 onChange={setModelRewrites}
               />
             </Form.Item>
+
+            {gatewaySupportsThisCli && (
+              <Form.Item wrapperCol={sectionWrapperCol}>
+                <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
+              </Form.Item>
+            )}
           </>
         )}
 

@@ -9,6 +9,7 @@ mod middleware;
 mod observability;
 mod observations;
 mod pipeline;
+mod privacy_notify;
 mod providers;
 pub(crate) use providers::codex_base_url_from_config;
 #[cfg(test)]
@@ -109,9 +110,32 @@ fn bind_gateway_listener_with_retry(
 pub struct ProxyGatewayState {
     pub manager: Mutex<ProxyGatewayManager>,
     pub provider_switch_lock: tokio::sync::Mutex<()>,
+    /// Management handle for the optional local privacy model. The gateway
+    /// runtime opens the same directory through its own lazy store; keeping the
+    /// command store here lets download/status work while the gateway is
+    /// stopped. `None` in tests and plugin-only contexts.
+    pub(crate) privacy_models: Option<Arc<super::privacy::models::PrivacyModelStore>>,
 }
 
 impl ProxyGatewayState {
+    pub(crate) fn with_model_store(root: PathBuf) -> Self {
+        Self {
+            manager: Mutex::new(ProxyGatewayManager::default()),
+            provider_switch_lock: tokio::sync::Mutex::new(()),
+            privacy_models: Some(Arc::new(super::privacy::models::PrivacyModelStore::new(
+                root,
+            ))),
+        }
+    }
+
+    pub(crate) fn privacy_models(
+        &self,
+    ) -> Result<Arc<super::privacy::models::PrivacyModelStore>, String> {
+        self.privacy_models
+            .clone()
+            .ok_or_else(|| "privacy_model_store_unavailable".to_string())
+    }
+
     pub fn clear_provider_cache(&self) -> Result<(), String> {
         let manager = self
             .manager
@@ -345,6 +369,19 @@ impl ProxyGatewayManager {
         }
     }
 
+    /// Live plugin detector manager, or `None` while the gateway is stopped.
+    /// The manager itself is owned by the runtime's privacy context.
+    // The manager type stays crate-private; the method is public so sibling
+    // commands can reach it through the public manager handle.
+    #[allow(private_interfaces)]
+    pub fn privacy_plugin_models(
+        &self,
+    ) -> Option<Arc<super::privacy::plugin_models::PluginModelManager>> {
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| runtime.privacy_plugin_models())
+    }
+
     pub fn clear_provider_cache(&self) -> Result<(), String> {
         if let Some(runtime) = self.runtime.as_ref() {
             runtime.clear_provider_cache()?;
@@ -513,6 +550,12 @@ impl ProxyGatewayRuntime {
         self.context.clear_provider_cache()
     }
 
+    pub(crate) fn privacy_plugin_models(
+        &self,
+    ) -> Option<Arc<super::privacy::plugin_models::PluginModelManager>> {
+        self.context.privacy.plugin_models()
+    }
+
     fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.context.websocket_shutdown.send_replace(true);
@@ -658,6 +701,23 @@ impl GatewayRuntimeContext {
         self.plugin_manager
             .as_ref()
             .map(|manager| manager.middleware())
+    }
+
+    /// Show at most one desktop notification for a finished request, and only
+    /// when the policy snapshot attached to it asked for one. Tests build a
+    /// context without an app handle, and in-app connectivity tests carry a
+    /// provider override, so neither can pop a system notification.
+    fn notify_privacy_masked(&self, response: &self::http_io::DebugHttpResponse) {
+        let Some(app) = self.app_handle.as_ref() else {
+            return;
+        };
+        let Some(privacy) = response.privacy.as_ref() else {
+            return;
+        };
+        if !privacy.notify_masked() {
+            return;
+        }
+        self::privacy_notify::notify_privacy_masked(app, &privacy.detail());
     }
 
     fn record_request_arrival(&self, cli_key: GatewayCliKey) {
@@ -1576,6 +1636,32 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
         assert!(!status.running);
         assert_eq!(status.base_url, None);
         assert_eq!(status.requests_per_minute, 0);
+    }
+
+    #[test]
+    fn privacy_plugin_manager_lives_only_while_the_gateway_runs() {
+        let port = next_available_port();
+        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let app_dir = tempfile::tempdir().expect("temp app dir");
+        let paths = ProxyGatewayPaths::new(app_dir.path());
+        let mut manager = ProxyGatewayManager::default();
+
+        assert!(manager.privacy_plugin_models().is_none());
+
+        manager
+            .start_with_context(
+                ProxyGatewaySettings {
+                    listen_port: port,
+                    ..ProxyGatewaySettings::default()
+                },
+                db,
+                paths,
+            )
+            .expect("start gateway");
+        assert!(manager.privacy_plugin_models().is_some());
+
+        manager.stop().expect("stop gateway");
+        assert!(manager.privacy_plugin_models().is_none());
     }
 
     #[test]
@@ -3538,6 +3624,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     ) -> self::http_io::DebugHttpResponse {
         self::http_io::DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: 200,
             status_text: "OK".to_string(),
             headers: Vec::new(),
@@ -4399,6 +4486,21 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         assert_eq!(
             missing.error_category.as_deref(),
             Some("plugin_runtime_missing")
+        );
+    }
+
+    #[test]
+    fn privacy_model_store_is_optional_and_shared_when_configured() {
+        assert!(ProxyGatewayState::default().privacy_models().is_err());
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = ProxyGatewayState::with_model_store(directory.path().join("model"));
+        let first = state.privacy_models().expect("model store");
+        let second = state.privacy_models().expect("model store");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            first.status().state,
+            crate::coding::proxy_gateway::privacy::models::PrivacyModelState::Absent
         );
     }
 }
