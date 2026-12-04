@@ -5775,7 +5775,10 @@ async fn forward_to_upstream(
                     if is_unreadable_agent_task_response(&response) {
                         // A local compatibility verdict: the client must see
                         // it, but it is not the provider's fault and no retry
-                        // or failover can change the answer.
+                        // or failover can change the answer. Earlier providers'
+                        // health changes still need the same persistence as
+                        // every other terminal return.
+                        save_health_registry_if_needed(context, health_changed);
                         provider_attempts.push(provider_attempt_log(&response));
                         response.provider_attempts = provider_attempts;
                         return response;
@@ -6994,12 +6997,52 @@ async fn send_upstream_request(
             error.upstream_request_body = Some(retried_body.clone());
             error
         })?;
+        // The trigger attempt may be refused with a bare 400; some upstreams
+        // then reject the summary turn's `tool_choice: "none"` the same way.
+        // Drop only that field and ask once more (cc-switch
+        // `compaction_retry_without_tool_choice`).
+        let mut final_body = retried_body;
+        let mut final_response = response;
+        let mut final_captured_attempt = captured_attempt;
+        if should_attempt_compaction_tool_choice_rectifier(
+            RemoteCompactionCompat::Fallback,
+            provider,
+            final_response.status().as_u16(),
+        ) {
+            if let Some(rectified_body) = build_compaction_tool_choice_retry_body(&final_body)? {
+                let (retry_response, retry_captured_attempt) = send_retry_attempt(
+                    context,
+                    provider,
+                    plugin_endpoint.as_ref(),
+                    plugin_account.as_deref(),
+                    plugin_session_key.as_deref(),
+                    &plugin_account_guard,
+                    &client,
+                    &method,
+                    upstream_model_id,
+                    &upstream_url,
+                    &retried_headers,
+                    &rectified_body,
+                    non_streaming_timeout_secs,
+                    streaming_idle_timeout_secs,
+                    &header_preserving_proxy,
+                )
+                .await
+                .map_err(|mut error| {
+                    error.upstream_request_body = Some(rectified_body.clone());
+                    error
+                })?;
+                final_body = rectified_body;
+                final_response = retry_response;
+                final_captured_attempt = retry_captured_attempt;
+            }
+        }
         let response = build_gateway_response(
             request,
             route,
             provider,
-            response,
-            retried_body,
+            final_response,
+            final_body,
             upstream_url.to_string(),
             conversion_route,
             Some(retried.conversion_context),
@@ -7016,7 +7059,7 @@ async fn send_upstream_request(
             RemoteCompactionCompat::Fallback,
             xai_namespace_restore_map.clone(),
             retried.observations,
-            captured_attempt,
+            final_captured_attempt,
             privacy,
         )
         .await?;
@@ -7054,10 +7097,17 @@ async fn send_upstream_request(
     );
     let should_attempt_unsupported_media_rectifier =
         should_attempt_unsupported_media_rectifier(status.as_u16());
+    let should_attempt_compaction_tool_choice_rectifier =
+        should_attempt_compaction_tool_choice_rectifier(
+            remote_compaction,
+            provider,
+            status.as_u16(),
+        );
     if should_attempt_thinking_signature_rectifier
         || should_attempt_responses_encrypted_content_rectifier
         || should_attempt_thinking_budget_rectifier
         || should_attempt_unsupported_media_rectifier
+        || should_attempt_compaction_tool_choice_rectifier
     {
         let status_code = status.as_u16();
         let status_text = status.canonical_reason().unwrap_or("Unknown").to_string();
@@ -7416,6 +7466,66 @@ async fn send_upstream_request(
         {
             if let Some(rectified_body) =
                 build_unsupported_media_rectified_body(&upstream_body_snapshot)?
+            {
+                let (response, captured_attempt) = send_retry_attempt(
+                    context,
+                    provider,
+                    plugin_endpoint.as_ref(),
+                    plugin_account.as_deref(),
+                    plugin_session_key.as_deref(),
+                    &plugin_account_guard,
+                    &client,
+                    &method,
+                    upstream_model_id,
+                    &upstream_url,
+                    &request_scoped_headers,
+                    &rectified_body,
+                    non_streaming_timeout_secs,
+                    streaming_idle_timeout_secs,
+                    &header_preserving_proxy,
+                )
+                .await
+                .map_err(|mut error| {
+                    error.upstream_request_body = Some(rectified_body.clone());
+                    error
+                })?;
+                let response = build_gateway_response(
+                    request,
+                    route,
+                    provider,
+                    response,
+                    rectified_body,
+                    upstream_url.to_string(),
+                    conversion_route,
+                    Some(conversion_context.clone()),
+                    lossy_warnings.clone(),
+                    pipeline.clone(),
+                    pipeline_context.clone(),
+                    upstream_response_snapshot_limit,
+                    non_streaming_timeout_secs.max(1),
+                    Some(context),
+                    compact_compat,
+                    remote_compaction,
+                    xai_namespace_restore_map.clone(),
+                    observations.clone(),
+                    captured_attempt,
+                    privacy,
+                )
+                .await?;
+                return Ok(with_plugin_account(
+                    response,
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ));
+            }
+        }
+
+        if should_attempt_compaction_tool_choice_rectifier {
+            // The summary turn itself is the request being rejected here; a
+            // 400 that names nothing else cannot be repaired. Drop only the
+            // `tool_choice` field and ask the same provider once more, the
+            // same way cc-switch does (Kimi For Coding measured).
+            if let Some(rectified_body) =
+                build_compaction_tool_choice_retry_body(&upstream_body_snapshot)?
             {
                 let (response, captured_attempt) = send_retry_attempt(
                     context,
@@ -11835,6 +11945,50 @@ fn should_attempt_responses_encrypted_content_rectifier(
         && ((400..500).contains(&status_code) || status_code == 502)
 }
 
+/// Some third-party Responses gateways reject a summarization turn's
+/// `tool_choice: "none"` with a bare HTTP 400 ("Invalid request"). Dropping the
+/// field and retrying once is what cc-switch does
+/// (`compaction_retry_without_tool_choice`, measured against Kimi For Coding);
+/// the tool inventory itself must stay for the replayed call history.
+fn should_attempt_compaction_tool_choice_rectifier(
+    remote_compaction: RemoteCompactionCompat,
+    provider: &UpstreamProvider,
+    status_code: u16,
+) -> bool {
+    remote_compaction.is_summarize()
+        && provider.target_protocol == AiProtocol::OpenAiResponses
+        && ProviderBodyCompat::from_provider_meta(Some(&provider.meta), provider.target_protocol)
+            != Some(ProviderBodyCompat::CodexOfficial)
+        && status_code == 400
+}
+
+/// The retry body for a summary turn whose `tool_choice: "none"` was rejected.
+/// Only that field is removed: the tool inventory stays, and the summary
+/// instructions are already in place.
+fn build_compaction_tool_choice_retry_body(
+    body: &[u8],
+) -> Result<Option<Vec<u8>>, GatewayForwardError> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Ok(None);
+    };
+    if object.get("tool_choice").and_then(Value::as_str) != Some("none") {
+        return Ok(None);
+    }
+    object.remove("tool_choice");
+    serde_json::to_vec(&value)
+        .map(Some)
+        .map_err(|error| GatewayForwardError {
+            message: format!("Failed to serialize compaction tool_choice retry body: {error}"),
+            kind: GatewayFailureKind::GatewayParse,
+            upstream_request_body: None,
+            upstream_response_body: None,
+            upstream_response_body_bytes: 0,
+        })
+}
+
 /// Renders a sealed compaction item as the SSE lifecycle a streaming client waits on.
 ///
 /// The summary has to be complete before anything can be emitted, so the item is
@@ -12077,6 +12231,29 @@ fn detect_responses_opaque_state_error_body_inner(
             requires_plaintext_reasoning: false,
             replace_compaction: false,
         });
+    }
+    if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid-argument")) {
+        // xAI Responses reports unreadable state as
+        // {"code":"invalid-argument","error":"Could not decode the compaction
+        // blob ..."} or "...provided encrypted_content...". A generic
+        // invalid-argument is not evidence that the replayed state was
+        // rejected, so the pinned wording is required (cc-switch
+        // `is_coded_rejection`).
+        let reported_unreadable = message.as_deref().is_some_and(|message| {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("could not decode the compaction blob")
+                || lower.contains("could not decrypt the provided encrypted_content")
+        });
+        if reported_unreadable {
+            return Some(ResponsesEncryptedContentError {
+                message,
+                strip_reasoning: true,
+                strip_item_ids: false,
+                should_cache_cipher: false,
+                requires_plaintext_reasoning: false,
+                replace_compaction: false,
+            });
+        }
     }
     if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_id_prefix")) {
         // A prefix rejection names malformed ids, not resource ownership:
@@ -14131,7 +14308,7 @@ fn build_upstream_body_for_provider(
         // understands, and its base instructions would otherwise make the model
         // resume the coding task instead of summarizing it.
         if let Some(summary_request) =
-            codex_remote_compaction::build_compaction_summary_request(&value)
+            codex_remote_compaction::build_compaction_summary_request(&value, target_protocol)
         {
             value = summary_request;
             observations.push_rewrite(super::observations::REWRITE_COMPACTION_SUMMARIZED, None);
@@ -28519,6 +28696,33 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
     }
 
     #[test]
+    fn compaction_tool_choice_retry_drops_only_the_field() {
+        let body = br#"{
+            "stream": false,
+            "tools": [{"type": "function", "name": "shell"}],
+            "tool_choice": "none",
+            "input": []
+        }"#;
+        let retried = build_compaction_tool_choice_retry_body(body)
+            .unwrap()
+            .expect("tool_choice none should be dropped");
+        let value = serde_json::from_slice::<Value>(&retried).unwrap();
+        assert!(value.get("tool_choice").is_none());
+        assert_eq!(value["tools"][0]["name"], "shell");
+        assert_eq!(value["stream"], json!(false));
+
+        assert!(
+            build_compaction_tool_choice_retry_body(br#"{"tool_choice":"auto"}"#)
+                .unwrap()
+                .is_none(),
+            "only the forced none choice is the summarizer shape"
+        );
+        assert!(build_compaction_tool_choice_retry_body(b"not-json")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn unreadable_agent_task_marker_is_recognized_by_code() {
         assert!(body_declares_unreadable_agent_task(
             br#"{"error":{"type":"invalid_request_error","code":"unreadable_encrypted_agent_task","message":"x"}}"#
@@ -28616,6 +28820,33 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let mut without_gate = detected.clone();
         without_gate.requires_plaintext_reasoning = false;
         assert!(opaque_state_retry_allows_request(&without_gate, None));
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_recognizes_xai_invalid_argument() {
+        let compaction_blob = br#"{"code":"invalid-argument","error":"Could not decode the compaction blob: gAAAA"}"#;
+        let detected = detect_responses_encrypted_content_error(400, compaction_blob)
+            .expect("xAI compaction blob rejection");
+        assert!(detected.strip_reasoning);
+        assert!(!detected.strip_item_ids);
+        assert!(!detected.should_cache_cipher);
+        assert!(
+            detected.replace_compaction,
+            "a rejection that names compaction must replace the item"
+        );
+
+        let encrypted_content = br#"{"code":"invalid-argument","error":"Could not decrypt the provided encrypted_content for item rs_1"}"#;
+        let detected = detect_responses_encrypted_content_error(400, encrypted_content)
+            .expect("xAI encrypted_content rejection");
+        assert!(detected.strip_reasoning);
+        assert!(!detected.replace_compaction);
+
+        // A bare invalid-argument says nothing about replayed state.
+        assert!(detect_responses_encrypted_content_error(
+            400,
+            br#"{"code":"invalid-argument","error":"Invalid value for temperature"}"#
+        )
+        .is_none());
     }
 
     #[test]
