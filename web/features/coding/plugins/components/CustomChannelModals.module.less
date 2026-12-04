@@ -224,11 +224,46 @@
 
 // ---- quick presets ----------------------------------------------------------
 
-.presetSection {
+/* Channel editor fields: labels hug their controls instead of leaving the
+   112px column mostly empty; right alignment keeps the gap uniform. */
+.editorFieldRow {
+  grid-template-columns: 104px minmax(0, 1fr);
+
+  .formLabel {
+    text-align: right;
+  }
+}
+
+/* Inline "Select preset" toggle beside the name input, mirroring the model
+   dialog's preset link. */
+.presetToggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--pl-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+
+  &:hover {
+    color: var(--pl-text-primary);
+  }
+}
+
+/* Expanded chips sit under the name field, aligned with the control column
+   (label width + row gap). */
+.presetExpand {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 6px;
+  margin-left: 116px;
 }
 
 .presetBar {

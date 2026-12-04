@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Select, Spin, Switch, Tooltip } from 'antd';
+import { App, Drawer, Input, InputNumber, Select, Spin, Switch, Tooltip } from 'antd';
 import { listen } from '@tauri-apps/api/event';
 import {
   Check,
@@ -11,12 +11,10 @@ import {
   Save,
   Search,
   Send,
-  Settings2,
   SlidersHorizontal,
   Trash2,
   TriangleAlert,
   Upload,
-  UserCog,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import MarkdownEditor from '@/components/common/MarkdownEditor';
@@ -34,7 +32,6 @@ import {
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
-  countPersonaOverrides,
   countPersonaPromptSyncTargets,
   filterPersonas,
   findPersonaOverrideReferrers,
@@ -149,6 +146,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [draft, setDraft] = React.useState<PersonaDraft>(EMPTY_DRAFT);
   const [isNew, setIsNew] = React.useState(false);
+  const [editorOpen, setEditorOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [busySettingKey, setBusySettingKey] = React.useState<string | null>(null);
@@ -348,6 +346,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     if (active) {
       return;
     }
+    setEditorOpen(false);
     setScopeOpen(false);
     setImportOpen(false);
     setPushOpen(false);
@@ -381,10 +380,6 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   );
 
   const activeMode = settings?.defaultMode ?? 'replace';
-  const scopeRuleCount = settings
-    ? (settings.scopeMode === 'all' ? 0 : settings.scopeTargets.length)
-      + countPersonaOverrides(settings)
-    : 0;
 
   const confirmDiscard = (onConfirm: () => void) => {
     if (!dirty) {
@@ -401,7 +396,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   };
 
   const handleSelectPersona = (record: PersonaRecord) => {
-    if (!isNew && record.id === selectedId) {
+    if (editorOpen && !isNew && record.id === selectedId) {
       return;
     }
     confirmDiscard(() => {
@@ -410,6 +405,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       setDraft(draftFromRecord(record));
       setFrontmatterHint(null);
       setFormError(null);
+      setEditorOpen(true);
     });
   };
 
@@ -438,6 +434,21 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   const handleCreate = () => {
     confirmDiscard(() => {
       setIsNew(true);
+      setSelectedId(null);
+      setDraft(EMPTY_DRAFT);
+      setFrontmatterHint(null);
+      setFormError(null);
+      setEditorOpen(true);
+    });
+  };
+
+  const handleEditorClose = () => {
+    if (saving || deleting) {
+      return;
+    }
+    confirmDiscard(() => {
+      setEditorOpen(false);
+      setIsNew(false);
       setSelectedId(null);
       setDraft(EMPTY_DRAFT);
       setFrontmatterHint(null);
@@ -644,6 +655,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setSelectedId(saved.id);
     setDraft(draftFromRecord(saved));
     setFrontmatterHint(null);
+    setEditorOpen(false);
     const listResult = await listPersonas().catch(() => null);
     if (listResult) {
       setPersonas(listResult);
@@ -738,6 +750,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
           setIsNew(false);
           setDraft(EMPTY_DRAFT);
           setFrontmatterHint(null);
+          setEditorOpen(false);
           message.success(t('plugins.personas.editor.deleteSuccess'));
         } catch (error) {
           message.error(
@@ -796,7 +809,6 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setPushOpen(true);
   };
 
-  const editorVisible = isNew || Boolean(selectedRecord);
   const advancedConfiguredCount =
     (draft.sortOrder !== null ? 1 : 0)
     + (draft.harnessText.trim() ? 1 : 0)
@@ -806,11 +818,13 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     : t('plugins.personas.scope.summaryAll');
   const activeApplyTarget: PersonaApplyTarget = settings?.applyTarget ?? 'gateway_only';
   const promptSyncCount = settings ? countPersonaPromptSyncTargets(settings) : 0;
-  const applyTargetHint = activeApplyTarget === 'gateway_and_prompts'
-    ? (promptSyncCount > 0
-      ? t('plugins.personas.applyTarget.gatewayAndPromptsHint', { count: promptSyncCount })
-      : t('plugins.personas.applyTarget.gatewayAndPromptsNoTargets'))
-    : t('plugins.personas.applyTarget.gatewayOnlyHint');
+  const applyTargetHint = !settings?.enabled
+    ? t('plugins.personas.activationBar.disabledHint')
+    : activeApplyTarget === 'gateway_and_prompts'
+      ? (promptSyncCount > 0
+        ? t('plugins.personas.applyTarget.gatewayAndPromptsHint', { count: promptSyncCount })
+        : t('plugins.personas.applyTarget.gatewayAndPromptsNoTargets'))
+      : t('plugins.personas.applyTarget.gatewayOnlyHint');
 
   return (
     <div className={styles.view}>
@@ -833,29 +847,23 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
           </div>
           <div className={styles.headerSwitch}>
             <span className={styles.switchLabel}>{t('plugins.personas.tray.label')}</span>
-            <Tooltip title={t('plugins.personas.tray.tooltip')}>
-              <Switch
-                size="small"
-                checked={settings?.showInTray ?? true}
-                loading={busySettingKey === 'tray'}
-                disabled={!settings || Boolean(busySettingKey)}
-                aria-label={t('plugins.personas.tray.label')}
-                onChange={(checked) => void handleToggleTray(checked)}
-              />
+            <Tooltip
+              title={settings && !settings.enabled
+                ? t('plugins.personas.tray.disabledTooltip')
+                : t('plugins.personas.tray.tooltip')}
+            >
+              <span className={styles.switchWrap}>
+                <Switch
+                  size="small"
+                  checked={settings?.showInTray ?? true}
+                  loading={busySettingKey === 'tray'}
+                  disabled={!settings || !settings.enabled || Boolean(busySettingKey)}
+                  aria-label={t('plugins.personas.tray.label')}
+                  onChange={(checked) => void handleToggleTray(checked)}
+                />
+              </span>
             </Tooltip>
           </div>
-          <button
-            type="button"
-            className={styles.actionButton}
-            disabled={!settings}
-            onClick={() => setScopeOpen(true)}
-          >
-            <Settings2 size={15} aria-hidden="true" />
-            <span>{t('plugins.personas.actions.scope')}</span>
-            {scopeRuleCount > 0 ? (
-              <span className={styles.badge}>{scopeRuleCount}</span>
-            ) : null}
-          </button>
           <button
             type="button"
             className={styles.actionButton}
@@ -893,7 +901,9 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       <div className={styles.activationBar}>
         <div className={styles.activationField}>
           <span className={styles.activationLabel}>
-            {t('plugins.personas.activationBar.activeLabel')}
+            {settings?.enabled
+              ? t('plugins.personas.activationBar.activeLabel')
+              : t('plugins.personas.activationBar.selectedLabel')}
           </span>
           <Select
             className={styles.activeSelect}
@@ -970,7 +980,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       </div>
       <p className={styles.modeHint}>
         <span>{applyTargetHint}</span>
-        <span>{personaModeDescription(activeMode, t)}</span>
+        {settings?.enabled ? <span>{personaModeDescription(activeMode, t)}</span> : null}
       </p>
 
       {loadError ? (
@@ -1027,11 +1037,6 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
                     className={`${styles.personaItem} ${
                       isSelected ? styles.personaItemSelected : ''
                     } ${isActivePersona ? styles.personaItemActive : ''}`}
-                    onDoubleClick={() => {
-                      if (!isActivePersona) {
-                        void handleSetActive(persona);
-                      }
-                    }}
                   >
                     <button
                       type="button"
@@ -1071,7 +1076,6 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
                           event.stopPropagation();
                           void handleSetActive(persona);
                         }}
-                        onDoubleClick={(event) => event.stopPropagation()}
                       >
                         <Check size={12} aria-hidden="true" />
                         <span>{t('plugins.personas.list.setActive')}</span>
@@ -1083,30 +1087,96 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
             </div>
           </div>
 
-          <div className={styles.editorPanel}>
-            {editorVisible ? (
-              <>
-                <div className={styles.editorHeader}>
-                  <div className={styles.editorHeading}>
-                    <h3 className={styles.editorTitle}>
-                      {isNew
-                        ? t('plugins.personas.editor.createTitle')
-                        : t('plugins.personas.editor.editTitle')}
-                    </h3>
-                    <span
-                      className={dirty || isNew ? styles.dirtyBadge : styles.savedBadge}
-                    >
-                      {dirty || isNew
-                        ? t('plugins.personas.editor.dirty')
-                        : t('plugins.personas.editor.saved')}
-                    </span>
-                  </div>
-                  <span className={styles.editorCharCount}>
-                    {t('plugins.personas.editor.charCount', { count: draft.body.length })}
+          <Drawer
+            open={editorOpen}
+            size={820}
+            onClose={handleEditorClose}
+            rootClassName={styles.drawerRoot}
+            styles={{ body: { padding: 16 } }}
+            title={(
+              <div className={styles.editorHeader}>
+                <div className={styles.editorHeading}>
+                  <h3 className={styles.editorTitle}>
+                    {isNew
+                      ? t('plugins.personas.editor.createTitle')
+                      : t('plugins.personas.editor.editTitle')}
+                  </h3>
+                  <span
+                    className={dirty || isNew ? styles.dirtyBadge : styles.savedBadge}
+                  >
+                    {dirty || isNew
+                      ? t('plugins.personas.editor.dirty')
+                      : t('plugins.personas.editor.saved')}
                   </span>
                 </div>
-
-                <div className={styles.formRow}>
+                <span className={styles.editorCharCount}>
+                  {t('plugins.personas.editor.charCount', { count: draft.body.length })}
+                </span>
+              </div>
+            )}
+            footer={(
+              <div className={styles.editorFooter}>
+                <div className={styles.footerDanger}>
+                  <Tooltip
+                    title={personas.length <= 1
+                      ? t('plugins.personas.editor.deleteLastGuard')
+                      : undefined}
+                  >
+                    <span className={styles.deleteGuardWrap}>
+                      <button
+                        type="button"
+                        className={styles.dangerButton}
+                        disabled={isNew || saving || deleting || personas.length <= 1}
+                        onClick={handleDelete}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>{t('plugins.personas.editor.delete')}</span>
+                      </button>
+                    </span>
+                  </Tooltip>
+                </div>
+                <div className={styles.footerActions}>
+                  <button
+                    type="button"
+                    className={styles.actionButton}
+                    disabled={isNew || !selectedRecord || saving}
+                    onClick={handlePush}
+                  >
+                    <Send size={14} aria-hidden="true" />
+                    <span>{t('plugins.personas.editor.push')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.actionButton}
+                    disabled={!draft.body.trim() || saving}
+                    onClick={handlePreview}
+                  >
+                    <Eye size={14} aria-hidden="true" />
+                    <span>{t('plugins.personas.editor.preview')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.actionButton}
+                    disabled={saving}
+                    onClick={() => void saveDraft(false)}
+                  >
+                    <Save size={14} aria-hidden="true" />
+                    <span>{t('plugins.personas.editor.save')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
+                    disabled={saving}
+                    onClick={() => void saveDraft(true)}
+                  >
+                    <Check size={14} aria-hidden="true" />
+                    <span>{t('plugins.personas.editor.saveAndActivate')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          >
+            <div className={styles.formRow}>
                   <label className={styles.fieldGroup}>
                     <span className={styles.fieldLabel}>
                       {t('plugins.personas.editor.idLabel')}
@@ -1289,89 +1359,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
                 </div>
 
                 {formError ? <div className={styles.formError}>{formError}</div> : null}
-
-                <div className={styles.editorFooter}>
-                  <div className={styles.footerDanger}>
-                    <Tooltip
-                      title={personas.length <= 1
-                        ? t('plugins.personas.editor.deleteLastGuard')
-                        : undefined}
-                    >
-                      <span className={styles.deleteGuardWrap}>
-                        <button
-                          type="button"
-                          className={styles.dangerButton}
-                          disabled={isNew || saving || deleting || personas.length <= 1}
-                          onClick={handleDelete}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                          <span>{t('plugins.personas.editor.delete')}</span>
-                        </button>
-                      </span>
-                    </Tooltip>
-                  </div>
-                  <div className={styles.footerActions}>
-                    <button
-                      type="button"
-                      className={styles.actionButton}
-                      disabled={isNew || !selectedRecord || saving}
-                      onClick={handlePush}
-                    >
-                      <Send size={14} aria-hidden="true" />
-                      <span>{t('plugins.personas.editor.push')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={styles.actionButton}
-                      disabled={!draft.body.trim() || saving}
-                      onClick={handlePreview}
-                    >
-                      <Eye size={14} aria-hidden="true" />
-                      <span>{t('plugins.personas.editor.preview')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={styles.actionButton}
-                      disabled={saving}
-                      onClick={() => void saveDraft(false)}
-                    >
-                      <Save size={14} aria-hidden="true" />
-                      <span>{t('plugins.personas.editor.save')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-                      disabled={saving}
-                      onClick={() => void saveDraft(true)}
-                    >
-                      <Check size={14} aria-hidden="true" />
-                      <span>{t('plugins.personas.editor.saveAndActivate')}</span>
-                    </button>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className={styles.editorEmpty}>
-                <span className={styles.editorEmptyIcon}>
-                  <UserCog size={22} aria-hidden="true" />
-                </span>
-                <div className={styles.editorEmptyTitle}>
-                  {t('plugins.personas.editor.emptyTitle')}
-                </div>
-                <p className={styles.editorEmptyDesc}>
-                  {t('plugins.personas.editor.emptyDesc')}
-                </p>
-                <button
-                  type="button"
-                  className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-                  onClick={handleCreate}
-                >
-                  <UserCog size={15} aria-hidden="true" />
-                  <span>{t('plugins.personas.actions.create')}</span>
-                </button>
-              </div>
-            )}
-          </div>
+          </Drawer>
         </div>
       )}
 

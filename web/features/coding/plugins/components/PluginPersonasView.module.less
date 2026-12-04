@@ -1,3 +1,27 @@
+@import '../styles/pluginTheme.less';
+
+// The editor drawer portals to `document.body`, outside the PluginsPage
+// subtree, so it mounts the same `--pl-*` token pair on its own root.
+.drawerRoot {
+  .pluginThemeLight();
+
+  :global(svg.lucide) {
+    stroke-width: 1.75;
+  }
+
+  // `size={820}` is a fixed width; on narrow viewports the drawer must not
+  // overflow the screen.
+  @media (max-width: 900px) {
+    :global(.ant-drawer-content-wrapper) {
+      max-width: 100vw;
+    }
+  }
+}
+
+:global([data-theme='dark']) .drawerRoot {
+  .pluginThemeDark();
+}
+
 .view {
   display: flex;
   min-width: 0;
@@ -56,26 +80,17 @@
   padding: 0 4px;
 }
 
+// Lets the tooltip fire while the switch is disabled (disabled controls
+// swallow pointer events, but their wrapper still receives them).
+.switchWrap {
+  display: inline-flex;
+  align-items: center;
+}
+
 .switchLabel {
   color: var(--pl-text-secondary);
   font-size: 12px;
   white-space: nowrap;
-}
-
-.badge {
-  display: inline-flex;
-  min-width: 18px;
-  height: 18px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--pl-accent-bg);
-  color: var(--pl-accent-text);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-  line-height: 1;
 }
 
 .iconButton {
@@ -366,12 +381,12 @@
   font-size: 12px;
 }
 
-// ---- master / detail workspace --------------------------------------------
+// ---- full-width persona list ----------------------------------------------
 
 .workspace {
   display: grid;
   min-width: 0;
-  grid-template-columns: minmax(260px, 300px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: stretch;
   gap: 12px;
 }
@@ -394,16 +409,18 @@
 }
 
 .listScroll {
-  display: flex;
+  display: grid;
   max-height: min(640px, calc(100vh - 340px));
   min-height: 0;
-  flex-direction: column;
-  gap: 6px;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  align-content: start;
+  gap: 8px;
   overflow-y: auto;
   padding-right: 2px;
 }
 
 .listEmpty {
+  grid-column: 1 / -1;
   padding: 16px 8px;
   color: var(--pl-text-muted);
   font-size: 11px;
@@ -414,12 +431,13 @@
 .personaItem {
   position: relative;
   display: flex;
+  height: 100%;
   min-width: 0;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 4px;
-  border: 1px solid transparent;
+  border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-control);
-  background: transparent;
+  background: var(--pl-surface);
   transition:
     background-color 150ms var(--pl-ease),
     border-color 150ms var(--pl-ease);
@@ -580,23 +598,11 @@
   }
 }
 
-// ---- editor ----------------------------------------------------------------
-
-.editorPanel {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--pl-border);
-  border-radius: var(--pl-radius-card);
-  background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
-}
+// ---- editor drawer ---------------------------------------------------------
 
 .editorHeader {
   display: flex;
+  width: 100%;
   min-width: 0;
   align-items: center;
   flex-wrap: wrap;
@@ -813,12 +819,12 @@
 
 .editorFooter {
   display: flex;
+  width: 100%;
   min-width: 0;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding-top: 4px;
-  border-top: 1px solid var(--pl-divider);
 }
 
 .footerDanger {
@@ -888,48 +894,7 @@
   }
 }
 
-.editorEmpty {
-  display: flex;
-  min-height: 320px;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 24px;
-  text-align: center;
-}
-
-.editorEmptyIcon {
-  display: inline-flex;
-  width: 40px;
-  height: 40px;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--pl-radius-card);
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-muted);
-}
-
-.editorEmptyTitle {
-  color: var(--pl-text-primary);
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.editorEmptyDesc {
-  margin: 0 0 8px;
-  max-width: 320px;
-  color: var(--pl-text-muted);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
 @media (max-width: 900px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .listScroll {
     max-height: 280px;
   }

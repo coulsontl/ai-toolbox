@@ -6845,7 +6845,7 @@
         "editor": {
           "createTitle": "添加自定义渠道",
           "editTitle": "编辑自定义渠道",
-          "presetLabel": "快捷预设",
+          "selectPreset": "选择预设",
           "presetHint": "仅填入协议与 Base URL，所有字段仍可自由修改。",
           "name": "名称",
           "namePlaceholder": "例如：DeepSeek 主渠道",
@@ -7736,7 +7736,6 @@
       "title": "人设管理",
       "subtitle": "在网关侧热切换系统提示词，并可一键推送到各 CLI 的全局提示词预设。",
       "actions": {
-        "scope": "工具规则",
         "import": "导入",
         "create": "新建人设"
       },
@@ -7749,10 +7748,13 @@
       "tray": {
         "label": "托盘菜单",
         "tooltip": "在系统托盘快捷菜单中显示人设切换项",
+        "disabledTooltip": "启用改写后才会显示到托盘菜单",
         "toggleFailed": "更新托盘设置失败：{{error}}"
       },
       "activationBar": {
         "activeLabel": "当前生效",
+        "selectedLabel": "当前选择",
+        "disabledHint": "改写已停用：人设不会作用于任何流量，也不会修改 CLI 全局提示词文件。",
         "selectPlaceholder": "选择人设",
         "setActiveSuccess": "已将「{{name}}」设为当前人设",
         "setActiveFailed": "切换当前人设失败：{{error}}",

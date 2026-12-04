@@ -51,6 +51,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
   const [fetchDrawerOpen, setFetchDrawerOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
+  const [presetsExpanded, setPresetsExpanded] = React.useState(false);
 
   React.useEffect(() => {
     if (!open) {
@@ -75,6 +76,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
     setFetchDrawerOpen(false);
     setSaving(false);
     setFormError(null);
+    setPresetsExpanded(false);
   }, [channel, open]);
 
   const handleAutoSyncChange = (patch: CustomChannelAutoSyncPatch) => {
@@ -208,7 +210,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           autoSyncModelPattern={autoSyncModelPattern}
           onAutoSyncChange={handleAutoSyncChange}
           childrenAfter={(
-            <div className={styles.formFieldRow}>
+            <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
               <span className={styles.formLabel}>
                 {t('plugins.accounts.custom.editor.remark')}
               </span>
@@ -223,35 +225,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             </div>
           )}
         >
-          <div className={styles.presetSection}>
-            <span className={styles.formLabel}>
-              {t('plugins.accounts.custom.editor.presetLabel')}
-            </span>
-            <div className={styles.presetBar}>
-              {CUSTOM_CHANNEL_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`${styles.presetChip} ${
-                    preset.baseUrl && baseUrl.trim() === preset.baseUrl
-                      && protocol === preset.protocol
-                      ? styles.presetChipActive
-                      : ''
-                  }`}
-                  onClick={() => applyPreset(preset.id)}
-                >
-                  {preset.id === 'blank'
-                    ? t('plugins.accounts.custom.preset.blank')
-                    : preset.label}
-                </button>
-              ))}
-            </div>
-            <span className={styles.sectionHint}>
-              {t('plugins.accounts.custom.editor.presetHint')}
-            </span>
-          </div>
-
-          <div className={styles.formFieldRow}>
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.name')}
             </span>
@@ -262,10 +236,45 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
                 placeholder={t('plugins.accounts.custom.editor.namePlaceholder')}
                 maxLength={80}
               />
+              <button
+                type="button"
+                className={styles.presetToggle}
+                aria-expanded={presetsExpanded}
+                onClick={() => setPresetsExpanded((current) => !current)}
+              >
+                {t('plugins.accounts.custom.editor.selectPreset')}
+                <span aria-hidden="true">{presetsExpanded ? '▴' : '▾'}</span>
+              </button>
             </div>
           </div>
+          {presetsExpanded ? (
+            <div className={styles.presetExpand}>
+              <div className={styles.presetBar}>
+                {CUSTOM_CHANNEL_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`${styles.presetChip} ${
+                      preset.baseUrl && baseUrl.trim() === preset.baseUrl
+                        && protocol === preset.protocol
+                        ? styles.presetChipActive
+                        : ''
+                    }`}
+                    onClick={() => applyPreset(preset.id)}
+                  >
+                    {preset.id === 'blank'
+                      ? t('plugins.accounts.custom.preset.blank')
+                      : preset.label}
+                  </button>
+                ))}
+              </div>
+              <span className={styles.sectionHint}>
+                {t('plugins.accounts.custom.editor.presetHint')}
+              </span>
+            </div>
+          ) : null}
 
-          <div className={styles.formFieldRow}>
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.protocol')}
             </span>
@@ -279,7 +288,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             </div>
           </div>
 
-          <div className={styles.formFieldRow}>
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.baseUrl')}
             </span>
@@ -292,7 +301,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             </div>
           </div>
 
-          <div className={`${styles.formFieldRow} ${styles.apiKeyFieldRow}`}>
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow} ${styles.apiKeyFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.apiKey')}
             </span>
@@ -320,7 +329,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             </div>
           </div>
 
-          <div className={`${styles.formFieldRow} ${styles.apiKeyFieldRow}`}>
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow} ${styles.apiKeyFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.keyStrategy')}
             </span>
