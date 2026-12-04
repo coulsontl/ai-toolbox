@@ -7,5 +7,6 @@ mod native_tools_http;
 mod parallel_tools;
 mod parallel_tools_http;
 mod parallel_tools_matrix;
+mod rectifier_http;
 mod support;
 mod usage_http;

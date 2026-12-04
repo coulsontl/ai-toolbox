@@ -532,13 +532,25 @@ async fn websocket_compaction_turn_is_summarized_and_replaced() {
         let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
         let request = refuse_native_compaction_attempt(&mut socket).await;
         // The retry is a plain summarization turn: the private control item is
-        // gone, and so is the tool inventory that is irrelevant to summarizing.
+        // gone, and tools stay defined but unusable so replayed call history
+        // remains valid for upstreams that reject calls without definitions.
         let input = request["input"].as_array().cloned().unwrap_or_default();
         assert!(
             !input.iter().any(|item| item["type"] == "compaction_trigger"),
             "the compaction trigger leaked upstream: {request}"
         );
-        assert!(request.get("tools").is_none(), "tools leaked upstream");
+        assert!(
+            request
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must be kept: {request}"
+        );
+        assert_eq!(
+            request.get("tool_choice"),
+            Some(&json!("none")),
+            "the summarizer must not call tools: {request}"
+        );
         assert!(
             request["instructions"]
                 .as_str()

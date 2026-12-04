@@ -136,7 +136,7 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 5. 只在存在 conversion route 时执行有损检测；默认放过并写 `X-Transformer-Lossy`，用户开启 `lossy_rejection_enabled` 后才拒绝，且 `X-Allow-Lossy: true` 可绕过。
 6. 写入或改写最终上游 `model`：先查 provider 精确模型改写规则（2.6），未命中再走各 CLI family/default 映射，最终剥离 `[1M]` / `[1m]`。
 7. Gemini source 转非 Gemini target 且 route streaming 时写 `stream=true`。
-8. thinking rectifier 重试路径才执行 `strip_thinking_blocks`；该 rectifier 按**入站 CLI=Claude** 门控，不是按 target protocol 判断；正常请求不会预先删除 thinking。
+8. thinking rectifier 重试路径才清理推理回放状态。Claude 入站仍执行 `strip_thinking_blocks`；新增覆盖 `target_protocol=AnthropicMessages` 且 `source_protocol=OpenAiResponses` 的路径（Codex→Anthropic 桥接，含 agent 路由），转换前整条删除 `input[].type=reasoning`，并在 target 为 Anthropic 时删除顶层 `reasoning` 配置（否则不可关闭 thinking 的模型会在重试重建时本地转换失败）。识别上，Claude 路径保留原有 `invalid request` 宽兜底；Responses→Anthropic 路径只接受 encrypted-state 与标准 thinking/signature 固定措辞。正常请求不会预先删除 thinking/reasoning。
 9. `/responses/compact` 走 compact 专项 compat；Codex remote compaction v2 的 `compaction_trigger` 轮次按原生开关/协议/拒绝记忆决定原样探测或改写摘要（见 §1.6.1），不走 compact facade；普通跨协议请求调用 `convert_request_body_with_context()`；同协议请求直通当前 body。
 10. target Gemini 时可由 `GeminiShadowStore` 回放上一轮带 `thoughtSignature` 的 model functionCall。
 11. target OpenAI Responses 时执行 `prompt_cache_key` fallback。
@@ -448,8 +448,8 @@ Responses 非流 response output 中的多个 `reasoning` item 由 transformer �
 
 | 设置 | 默认 | 行为 |
 |---|---:|---|
-| `thinking_rectifier_enabled` | `true` | Claude/Anthropic target 非流 4xx thinking/signature 兼容错误后，清理 thinking/signature 并同 provider 重试一次 |
-| `responses_encrypted_content_rectifier_enabled` | `true` | OpenAI Responses target（含 Codex 与 Claude→Responses）非 compact 路径在 4xx 或 HTTP 200 SSE 首包前收到不透明状态拒绝（`encrypted_content` / 加密函数输出无法验证解密、Azure 跨资源、`array_above_max_length`、`Expected an ID that begins with`）时，清理加密项/外源非 `item_reference` 顶层 `id`（保留 `call_id`）并同 provider 重试一次且不扣健康 |
+| `thinking_rectifier_enabled` | `true` | Claude 入站 4xx，或 `target_protocol=AnthropicMessages` 且 `source_protocol=OpenAiResponses`（Codex→Anthropic 桥接）4xx thinking/signature/加密推理状态兼容错误后，清理 thinking/signature；Responses 源在转换前整条删除 `input[].type=reasoning`，同 provider 重试一次且不扣健康 |
+| `responses_encrypted_content_rectifier_enabled` | `true` | OpenAI Responses target（含 Codex 与 Claude→Responses）非 compact 路径在 4xx、固定原话的 502 加密函数输出、HTTP 200 SSE 首包前、或 2xx 非流式 JSON 失败信封（`status:failed/cancelled` / `error`）中收到不透明状态拒绝（`encrypted_content` / 加密函数输出无法验证解密、Azure 跨资源、`array_above_max_length`、`Expected an ID that begins with`）时，整条删除所有 `input[].type=reasoning`、清理外源非 `item_reference` 顶层 `id`（保留 `call_id`）并同 provider 重试一次且不扣健康；`array_above_max_length` 仅当请求确实带非空 `reasoning.content` 时触发。压缩条目在错误点名 compaction 或 target 非官方时替换为可读文本（自家 capsule 解出摘要、别家密文换占位、无载荷删除），第三方 400/422 且请求含无法识别的 compaction 时只替换压缩条目并保留推理链。函数输出和历史 `agent_message` 中的加密片段换占位；末尾当前 `agent_message`（子 agent 任务）保留，若是唯一不可读状态则返回本地终态 400 `unreadable_encrypted_agent_task`（不扣健康、不重试、不 failover；2xx 信封与 4xx 路径一致）。`invalid_id_prefix` 只删前缀不匹配 id、保留 `previous_response_id`，Azure 跨资源才清空全部 id。compaction-only 兜底只替换压缩条目。官方 Codex target 发送前主动清理无密文 / `ai-toolbox.sig.*` reasoning 和前缀不匹配 id |
 | `thinking_budget_rectifier_enabled` | `true` | Anthropic target 非流 4xx 遇到 `budget_tokens < 1024` 预算约束，或上游拒绝 `thinking.type="disabled"`（如 MiniMax-M3.1-Flash 报 `requires adaptive thinking` / `not allowed`）时，修正预算或移除 disabled `thinking` 并同 provider 重试一次 |
 | `cache_injection_enabled` | `false` | target Anthropic 时才注入 cache_control |
 | `lossy_rejection_enabled` | `false` | 有损转换默认放过并写 warning；显式开启后才硬拒绝 |
