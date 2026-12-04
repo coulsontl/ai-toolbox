@@ -425,7 +425,9 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
         max={1}
         step={0.05}
         value={score}
-        disabled={disabled}
+        // A plugin model's declared default arrives with the catalog; do not
+        // let a fast drag persist the built-in 0.8 fallback before then.
+        disabled={disabled || (catalogLoading && catalog === null)}
         aria-label={t('gateway.privacy.model.threshold')}
         onChange={(value) => onScoreChange(selectedId, value)}
       />

@@ -50,7 +50,7 @@ M4c 与 M4a/M4b 互不依赖，可并行；M4d 必须建立在 M4c 的 `skip_pri
 - `forward_to_upstream` 按 provider 候选循环，每次调用 `send_upstream_request`；`send_upstream_request` 内部在协议转换、middleware 之后调用 `privacy.prepare`（当前无论哪个 provider 都传同一个 `privacy`）。
 - 观测层用 `privacy_unavailable = response.privacy.is_none() && context.privacy.enabled() && !request_skips_privacy(request)` 做 fail-closed 兜底；任何“有意跳过隐私”的请求如果没有新标记，都会被误判为失败并省略全部 body/header。
 - WebSocket 路径在 `runtime/websocket.rs` 单独调用 `privacy.begin`/`privacy.prepare`，需要单独处理 `skip_privacy`。
-- `route_to` 和 `skip_privacy` 目前在代码里都不存在，只在方案文档中出现过。
+- `route_to` 和 `skip_privacy` 在 M4 调研时都不存在，只在方案文档中出现过；M4c/M4d 已完成，见下方完成记录。
 
 ### 1.4 Magpie 参考事实
 
