@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Alert,
   Button,
   Form,
   Input,
@@ -9,17 +10,24 @@ import {
 } from 'antd';
 import { DownOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import JsonEditor from '@/components/common/JsonEditor';
-import type { DshRuntimeProviderView } from '@/types/dsh';
+import type { DshBuiltinProvider, DshRuntimeProviderView } from '@/types/dsh';
 import { DSH_API_OPTIONS } from '../utils/apiOptions';
 import { asRecord, getStringField } from '../utils/providerModels';
 import {
   createDefaultProviderConfig,
-  isCatalogOwnedRoute,
+  isCatalogOwnedSaveTarget,
   isRecordEmpty,
 } from '../utils/providerConfig';
 
 const { Text } = Typography;
+
+/** Search aliases for catalog routes whose common vendor product name differs. */
+const BUILTIN_PROVIDER_SEARCH_ALIASES: Record<string, string> = {
+  google: 'Gemini',
+  'google-vertex': 'Gemini Vertex',
+};
 
 /** The form's own fields; the JSON blocks live outside `Form`. */
 export interface DshProviderFormValues {
@@ -41,6 +49,10 @@ interface DshProviderFormModalProps {
   provider?: DshRuntimeProviderView;
   /** Pre-fills from the source provider, saves as a new key. */
   copy?: boolean;
+  /** Adapter catalog routes offered by the add form. */
+  builtinProviders?: DshBuiltinProvider[];
+  /** Routes that already have user-layer config or a credential, hidden from add suggestions. */
+  configuredProviderKeys?: string[];
   saving?: boolean;
   onCancel: () => void;
   onSubmit: (draft: DshProviderDraft) => void;
@@ -66,6 +78,8 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
   open,
   provider,
   copy = false,
+  builtinProviders,
+  configuredProviderKeys,
   saving = false,
   onCancel,
   onSubmit,
@@ -75,10 +89,47 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
   const [modelOverridesJson, setModelOverridesJson] = React.useState<Record<string, unknown>>({});
   const [modelOverridesValid, setModelOverridesValid] = React.useState(true);
   const [advancedExpanded, setAdvancedExpanded] = React.useState(false);
+  const providerKey = Form.useWatch('providerKey', form);
 
+  const builtinProviderMap = React.useMemo(
+    () => new Map((builtinProviders ?? []).map((item) => [item.key, item])),
+    [builtinProviders],
+  );
+  // A new route whose key matches the catalog is catalog-owned even before it
+  // has a provider view; without this, the add form would write the default
+  // `openai-completions` over the provider's native protocol.
+  const activeBuiltin = provider
+    ? (copy ? undefined : builtinProviderMap.get(provider.providerKey))
+    : providerKey
+      ? builtinProviderMap.get(providerKey.trim())
+      : undefined;
   // Catalog-backed routes get their name/protocol from the adapter catalog, so
-  // editing them must not offer fields that would be dropped on save.
-  const isBuiltInChannel = isCatalogOwnedRoute(provider, copy);
+  // editing them must not offer fields that would be dropped on save. The page
+  // asks the same helper before writing, so the two cannot drift.
+  const isBuiltInChannel = isCatalogOwnedSaveTarget(
+    provider,
+    copy,
+    providerKey?.trim() ?? '',
+    builtinProviders,
+  );
+  const builtinOptions = React.useMemo(
+    () => (builtinProviders ?? [])
+      .filter((item) => !configuredProviderKeys?.includes(item.key))
+      .map((item) => ({
+        value: item.key,
+        label: `${item.name} (${item.key})`,
+      })),
+    [builtinProviders, configuredProviderKeys],
+  );
+  const authNotice = activeBuiltin?.auth === 'oauth-only'
+    ? t('dsh.provider.authOauthOnly', {
+      defaultValue: '该厂商只提供账号登录，本页保存的 API Key 不会被使用；请先在 dsh 中完成登录。',
+    })
+    : activeBuiltin?.auth === 'extra-env'
+      ? t('dsh.provider.authExtraEnv', {
+        defaultValue: '该厂商除 API Key 外还需要项目/区域/账号等环境配置；仅填写 Key 可能无法调用。',
+      })
+      : '';
 
   React.useEffect(() => {
     if (!open) {
@@ -91,15 +142,28 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
       : isExistingProviderEdit
         ? {}
         : createDefaultProviderConfig();
+    // A copy becomes a custom route, so it can only name one of the protocols
+    // this build accepts as an explicit `api`. Native catalog protocols
+    // (Google Generative AI, Bedrock, ...) cannot be written explicitly; the
+    // user must pick a compatible protocol and endpoint for the copy.
+    const copyableApi = isCopy
+      && provider?.catalogApi
+      && DSH_API_OPTIONS.some((option) => option.value === provider.catalogApi)
+      ? provider.catalogApi
+      : undefined;
 
     setModelOverridesJson(asRecord(providerConfig.modelOverrides));
     setModelOverridesValid(true);
     setAdvancedExpanded(false);
     form.setFieldsValue({
       providerKey: isCopy && provider ? `${provider.providerKey}_copy` : provider?.providerKey,
-      displayName: getStringField(providerConfig, 'displayName'),
-      api: getStringField(providerConfig, 'api') || undefined,
-      baseUrl: getStringField(providerConfig, 'baseURL'),
+      // A copied catalog route becomes a custom route (its key is new), so the
+      // copy must own the name and protocol the source got from the catalog.
+      displayName: getStringField(providerConfig, 'displayName')
+        || (isCopy ? provider?.displayName : ''),
+      api: getStringField(providerConfig, 'api') || copyableApi || undefined,
+      baseUrl: getStringField(providerConfig, 'baseURL')
+        || (copyableApi && provider?.catalogBaseUrl ? provider.catalogBaseUrl : ''),
       providerApiKey: provider?.apiKey || '',
     });
   }, [open, provider, copy, form]);
@@ -146,12 +210,34 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
             required: true,
             message: t('dsh.provider.providerKeyRequired', { defaultValue: '请输入供应商 Key' }),
           }]}
+          extra={!provider ? (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {t('dsh.provider.providerKeyHint', {
+                defaultValue: '可从内置厂商中选择，也可直接输入自定义 Key。',
+              })}
+            </Text>
+          ) : undefined}
         >
-          <Input
+          <ImeSafeAutoComplete
             disabled={Boolean(provider) && !copy}
-            placeholder={t('dsh.provider.providerKeyPlaceholder', { defaultValue: '如 deepseek' })}
+            options={provider ? [] : builtinOptions}
+            filterOption={(inputValue, option) => {
+              const keyword = inputValue.trim().toLowerCase();
+              const alias = BUILTIN_PROVIDER_SEARCH_ALIASES[option?.value ?? ''] ?? '';
+              return `${option?.label ?? ''} ${option?.value ?? ''} ${alias}`
+                .toLowerCase()
+                .includes(keyword);
+            }}
+            placeholder={t('dsh.provider.providerKeyPlaceholder', {
+              defaultValue: '选择内置厂商或输入自定义 Key',
+            })}
           />
         </Form.Item>
+        {authNotice && (
+          <Form.Item label=" " colon={false}>
+            <Alert type="warning" showIcon title={authNotice} />
+          </Form.Item>
+        )}
         {!isBuiltInChannel && (
           <Form.Item
             label={t('dsh.provider.displayName', { defaultValue: '显示名称' })}
@@ -180,8 +266,19 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
             />
           </Form.Item>
         )}
-        <Form.Item label={t('dsh.provider.baseUrl', { defaultValue: 'Base URL' })} name="baseUrl">
-          <Input placeholder="https://api.deepseek.com/v1" />
+        <Form.Item
+          label={t('dsh.provider.baseUrl', { defaultValue: 'Base URL' })}
+          name="baseUrl"
+          extra={activeBuiltin?.baseUrl ? (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {t('dsh.provider.baseUrlDefaultsTo', {
+                defaultValue: '留空使用厂商默认地址：{{baseUrl}}',
+                baseUrl: activeBuiltin.baseUrl,
+              })}
+            </Text>
+          ) : undefined}
+        >
+          <Input placeholder={activeBuiltin ? activeBuiltin.baseUrl : 'https://api.deepseek.com/v1'} />
         </Form.Item>
         <Form.Item
           label={t('dsh.provider.providerApiKey', { defaultValue: 'API Key' })}

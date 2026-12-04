@@ -134,8 +134,10 @@ import {
 } from '../utils/providerModels';
 import {
   createDefaultProviderConfig,
+  getDshEffectiveApi,
+  getDshEffectiveBaseUrl,
   hasProviderConfigContent,
-  isCatalogOwnedRoute,
+  isCatalogOwnedSaveTarget,
   isRecordEmpty,
   setOptionalStringField,
 } from '../utils/providerConfig';
@@ -286,11 +288,16 @@ const buildDshOpenCodeProvider = (
     ]),
   );
   const headers = asStringRecord(providerConfig.headers);
+  // A catalog-owned route has no `api` / `baseURL` of its own: the adapter
+  // supplies both. Probe and share against the effective values, or the
+  // connectivity test would speak OpenAI-compatible to a Google route.
+  const effectiveApi = getDshEffectiveApi(provider);
+  const effectiveBaseUrl = getDshEffectiveBaseUrl(provider);
   return {
-    npm: dshApiToSdkName(getStringField(providerConfig, 'api')),
+    npm: dshApiToSdkName(effectiveApi),
     name: provider.displayName,
     options: {
-      baseURL: getStringField(providerConfig, 'baseURL'),
+      baseURL: effectiveBaseUrl,
       ...(provider.apiKey || apiKeyValue ? { apiKey: provider.apiKey || apiKeyValue } : {}),
       ...(isRecordEmpty(headers) ? {} : { headers }),
     },
@@ -628,10 +635,10 @@ const DshPage: React.FC = () => {
     return {
       providerId: provider.providerKey,
       name: provider.displayName,
-      baseUrl: getStringField(providerConfig, 'baseURL'),
+      baseUrl: getDshEffectiveBaseUrl(provider),
       apiKey: provider.apiKey || '',
       headers: asStringRecord(providerConfig.headers),
-      sdkName: dshApiToSdkName(getStringField(providerConfig, 'api')),
+      sdkName: dshApiToSdkName(getDshEffectiveApi(provider)),
       existingModelIds: getDshModelRecords(provider).map((entry) => entry.id),
     };
   }, [fetchModelsProviderId, dshProviders]);
@@ -769,7 +776,16 @@ const DshPage: React.FC = () => {
         : createDefaultProviderConfig();
       // Built-in/catalog channels keep display name and wire protocol from the
       // catalog (official llm-pi-ai behavior); only custom routes own them.
-      const editingBuiltIn = isCatalogOwnedRoute(providerModal.provider, providerModal.copy === true);
+      // The add form has no provider view yet, so a key named after a catalog
+      // route must also take the catalog-owned branch; otherwise its default
+      // `openai-completions` would override the provider's native protocol.
+      // The modal asks the same helper before deciding which fields to show.
+      const editingBuiltIn = isCatalogOwnedSaveTarget(
+        providerModal.provider,
+        providerModal.copy === true,
+        providerKey,
+        runtimeConfig?.builtinProviders,
+      );
       if (editingBuiltIn) {
         delete nextProviderConfigJson.displayName;
         delete nextProviderConfigJson.api;
@@ -1174,7 +1190,7 @@ const DshPage: React.FC = () => {
       .filter((entry) => !removedModelIdSet.has(entry.id))
       .map((entry) => entry.model);
     const currentModelIds = new Set(currentModels.map((model) => getStringField(model, 'id')));
-    const providerApi = getStringField(providerRawConfig(provider) ?? {}, 'api');
+    const providerApi = getDshEffectiveApi(provider);
     selectedModels.forEach((model) => {
       if (!currentModelIds.has(model.id)) {
         const matchedPresetModel = findPresetModelById(model.id, dshApiToSdkName(providerApi));
@@ -1754,7 +1770,7 @@ const DshPage: React.FC = () => {
     const providerConfig = providerRawConfig(provider);
     const isBatchDeleteMode = batchDeleteProviderId === provider.providerKey;
     const selectedModelIds = selectedModelIdsByProvider[provider.providerKey] ?? [];
-    const providerBaseUrl = getStringField(providerConfig, 'baseURL');
+    const providerBaseUrl = getDshEffectiveBaseUrl(provider);
     const hasModelIds = getDshModelRecords(provider).length > 0;
     // Removability is about the user layer, not about the route id being in the
     // adapter catalog: a catalog route with a `providers.<route>` entry (or a
@@ -2212,6 +2228,10 @@ const DshPage: React.FC = () => {
           open={!!providerModal}
           provider={providerModal?.provider}
           copy={providerModal?.copy}
+          builtinProviders={runtimeConfig?.builtinProviders}
+          configuredProviderKeys={runtimeConfig?.providers
+            .filter((provider) => provider.provider !== undefined || provider.credentialExists)
+            .map((provider) => provider.providerKey)}
           saving={saving}
           onCancel={() => setProviderModal(null)}
           onSubmit={(draft) => void handleSaveProviderModal(draft)}
@@ -2282,7 +2302,7 @@ const DshPage: React.FC = () => {
             ? getDshModelRecords(dshModelModal.provider).map((entry) => entry.id)
             : []}
           npmType={dshModelModal
-            ? dshApiToSdkName(getStringField(providerRawConfig(dshModelModal.provider), 'api'))
+            ? dshApiToSdkName(getDshEffectiveApi(dshModelModal.provider))
             : undefined}
           showOptions={false}
           showVariants={false}

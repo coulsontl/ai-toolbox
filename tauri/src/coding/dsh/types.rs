@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::provider_catalog::DshProviderAuthKind;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DshPathInfo {
@@ -95,6 +97,18 @@ pub struct DshPromptConfigInput {
 pub struct DshBuiltinProvider {
     pub key: String,
     pub name: String,
+    /// Catalog default wire protocol (`google-generative-ai`, ...). Absent for
+    /// a catalog route whose data ships no chat model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// Catalog default base URL. The form pre-fills it so model discovery has
+    /// an endpoint without hardcoding provider knowledge in the frontend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// How this route authenticates.
+    pub auth: DshProviderAuthKind,
+    /// Whether `dsh_builtin_models.json` carries default models for this route.
+    pub has_builtin_models: bool,
 }
 
 /// A single credential entry from `.credentials.yaml` (`REF: secret`).
@@ -141,6 +155,15 @@ pub struct DshRuntimeProviderView {
     pub api_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
+    /// Catalog default wire protocol for a built-in route. The route's own
+    /// `api` override wins when both are present; this fills the display,
+    /// model-discovery and connectivity paths for catalog-owned routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_api: Option<String>,
+    /// Catalog default base URL for a built-in route, used when the route
+    /// itself has no `baseURL` override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_base_url: Option<String>,
     /// Raw provider JSON from `llm-pi-ai.providers.<route>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<Value>,

@@ -1,0 +1,207 @@
+{
+  "amazon-bedrock": {
+    "api": "bedrock-converse-stream",
+    "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+    "auth": "extra-env"
+  },
+  "ant-ling": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.ant-ling.com/v1",
+    "auth": "api-key"
+  },
+  "anthropic": {
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.anthropic.com",
+    "auth": "api-key"
+  },
+  "azure": {
+    "api": "openai-completions",
+    "baseUrl": "",
+    "auth": "api-key"
+  },
+  "baseten": {
+    "api": "openai-completions",
+    "baseUrl": "https://inference.baseten.co/v1",
+    "auth": "api-key"
+  },
+  "cerebras": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.cerebras.ai/v1",
+    "auth": "api-key"
+  },
+  "cloudflare-ai-gateway": {
+    "api": "openai-completions",
+    "baseUrl": "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat",
+    "auth": "extra-env"
+  },
+  "cloudflare-workers-ai": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+    "auth": "extra-env"
+  },
+  "deepseek": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.deepseek.com",
+    "auth": "api-key"
+  },
+  "fireworks": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "auth": "api-key"
+  },
+  "github-copilot": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.individual.githubcopilot.com",
+    "auth": "api-key"
+  },
+  "google": {
+    "api": "google-generative-ai",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "auth": "api-key"
+  },
+  "google-vertex": {
+    "api": "google-vertex",
+    "baseUrl": "https://{location}-aiplatform.googleapis.com",
+    "auth": "extra-env"
+  },
+  "groq": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.groq.com/openai/v1",
+    "auth": "api-key"
+  },
+  "huggingface": {
+    "api": "openai-completions",
+    "baseUrl": "https://router.huggingface.co/v1",
+    "auth": "api-key"
+  },
+  "kimi-coding": {
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.kimi.com/coding",
+    "auth": "api-key"
+  },
+  "meta": {
+    "api": "openai-responses",
+    "baseUrl": "https://api.meta.ai/v1",
+    "auth": "api-key"
+  },
+  "minimax": {
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.minimax.io/anthropic",
+    "auth": "api-key"
+  },
+  "minimax-cn": {
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.minimaxi.com/anthropic",
+    "auth": "api-key"
+  },
+  "mistral": {
+    "api": "mistral-conversations",
+    "baseUrl": "https://api.mistral.ai",
+    "auth": "api-key"
+  },
+  "moonshotai": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.moonshot.ai/v1",
+    "auth": "api-key"
+  },
+  "moonshotai-cn": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.moonshot.cn/v1",
+    "auth": "api-key"
+  },
+  "nvidia": {
+    "api": "openai-completions",
+    "baseUrl": "https://integrate.api.nvidia.com/v1",
+    "auth": "api-key"
+  },
+  "openai": {
+    "api": "openai-responses",
+    "baseUrl": "https://api.openai.com/v1",
+    "auth": "api-key"
+  },
+  "openai-codex": {
+    "api": "openai-codex-responses",
+    "baseUrl": "https://chatgpt.com/backend-api",
+    "auth": "oauth-only"
+  },
+  "opencode": {
+    "api": "openai-completions",
+    "baseUrl": "https://opencode.ai/zen/v1",
+    "auth": "api-key"
+  },
+  "opencode-go": {
+    "api": "openai-completions",
+    "baseUrl": "https://opencode.ai/zen/go/v1",
+    "auth": "api-key"
+  },
+  "openrouter": {
+    "api": "openai-completions",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "auth": "api-key"
+  },
+  "qwen-token-plan": {
+    "api": "openai-completions",
+    "baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+    "auth": "api-key"
+  },
+  "qwen-token-plan-cn": {
+    "api": "openai-completions",
+    "baseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "auth": "api-key"
+  },
+  "qwen-token-plan-individual": {
+    "api": "openai-completions",
+    "baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+    "auth": "api-key"
+  },
+  "radius": {
+    "api": "pi-messages",
+    "baseUrl": "https://radius.pi.dev/v1",
+    "auth": "api-key"
+  },
+  "together": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.together.ai/v1",
+    "auth": "api-key"
+  },
+  "vercel-ai-gateway": {
+    "api": "anthropic-messages",
+    "baseUrl": "https://ai-gateway.vercel.sh",
+    "auth": "api-key"
+  },
+  "xai": {
+    "api": "openai-responses",
+    "baseUrl": "https://api.x.ai/v1",
+    "auth": "api-key"
+  },
+  "xiaomi": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.xiaomimimo.com/v1",
+    "auth": "api-key"
+  },
+  "xiaomi-token-plan-ams": {
+    "api": "openai-completions",
+    "baseUrl": "https://token-plan-ams.xiaomimimo.com/v1",
+    "auth": "api-key"
+  },
+  "xiaomi-token-plan-cn": {
+    "api": "openai-completions",
+    "baseUrl": "https://token-plan-cn.xiaomimimo.com/v1",
+    "auth": "api-key"
+  },
+  "xiaomi-token-plan-sgp": {
+    "api": "openai-completions",
+    "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1",
+    "auth": "api-key"
+  },
+  "zai": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.z.ai/api/coding/paas/v4",
+    "auth": "api-key"
+  },
+  "zai-coding-cn": {
+    "api": "openai-completions",
+    "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+    "auth": "api-key"
+  }
+}

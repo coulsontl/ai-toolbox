@@ -4,7 +4,7 @@
  * Shared by the page (which writes them) and `DshProviderFormModal` (which
  * builds them), so "empty means delete the key" is decided in one place.
  */
-import type { DshRuntimeProviderView } from '@/types/dsh';
+import type { DshBuiltinProvider, DshRuntimeProviderView } from '@/types/dsh';
 
 /**
  * Whether this route takes its display name and wire protocol from the adapter
@@ -25,9 +25,55 @@ export const isCatalogOwnedRoute = (
 ): boolean => Boolean(provider && !copy
   && (provider.isBuiltin || provider.modelSource === 'builtin'));
 
+/**
+ * Whether a route id is one of the adapter catalog's built-in providers.
+ *
+ * The add form has no `DshRuntimeProviderView` yet, so it cannot use
+ * `isCatalogOwnedRoute`; this is the key-only counterpart. It decides whether
+ * a newly added route keeps the catalog protocol instead of writing an
+ * OpenAI-compatible default over it.
+ */
+export const isBuiltinProviderKey = (
+  providerKey: string,
+  builtinProviders: readonly DshBuiltinProvider[] | undefined,
+): boolean => Boolean(
+  providerKey
+  && builtinProviders?.some((provider) => provider.key === providerKey),
+);
+
+/**
+ * Whether saving this form must keep the catalog-owned shape: hide/delete
+ * `displayName` + `api` and let the adapter supply the protocol.
+ *
+ * The modal (which fields to show) and the page (which keys to write) must ask
+ * this one question. The add path has no provider view yet, so it matches by
+ * key; copy is never catalog-owned because the new key is not in the catalog.
+ */
+export const isCatalogOwnedSaveTarget = (
+  provider: DshRuntimeProviderView | undefined,
+  copy: boolean,
+  providerKey: string,
+  builtinProviders: readonly DshBuiltinProvider[] | undefined,
+): boolean => isCatalogOwnedRoute(provider, copy)
+  || Boolean(!provider && isBuiltinProviderKey(providerKey, builtinProviders));
+
 export const isRecordEmpty = (value: Record<string, unknown>): boolean => (
   Object.keys(value).length === 0
 );
+
+/** The protocol the route actually speaks: its own override, else the catalog default. */
+export const getDshEffectiveApi = (provider: DshRuntimeProviderView): string => (
+  provider.api || provider.catalogApi || ''
+);
+
+/** The endpoint the route actually talks to: its own baseURL, else the catalog default. */
+export const getDshEffectiveBaseUrl = (provider: DshRuntimeProviderView): string => {
+  const configured = provider.provider?.baseURL;
+  if (typeof configured === 'string' && configured.trim()) {
+    return configured.trim();
+  }
+  return provider.catalogBaseUrl ?? '';
+};
 
 /**
  * Write a string field, or remove it when the value is blank.

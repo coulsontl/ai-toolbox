@@ -74,6 +74,29 @@ mod tests {
         assert_eq!(ids, vec!["deepseek-flash", "deepseek-v4-pro"]);
     }
 
+    /// Google is the first non-DeepSeek route with a bundled catalog; its
+    /// native protocol and endpoint are what make the catalog-owned add path
+    /// usable without writing an `api` override.
+    #[test]
+    fn bundled_catalog_serves_google_native_models() {
+        assert!(has_builtin_models("google"));
+        let models = builtin_models_for("google").expect("google catalog");
+        assert_eq!(models.len(), 22);
+        let pro = models
+            .iter()
+            .find(|model| model.get("id").and_then(Value::as_str) == Some("gemini-2.5-pro"))
+            .expect("gemini-2.5-pro");
+        assert_eq!(pro["api"], "google-generative-ai");
+        assert_eq!(
+            pro["baseURL"],
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(pro["contextWindow"], 1048576);
+        assert!(models
+            .iter()
+            .all(|model| model.get("api").and_then(Value::as_str) == Some("google-generative-ai")));
+    }
+
     /// The catalog mirrors the installed pi-ai adapter, so the facts most
     /// likely to drift silently are pinned here: the reasoning levels a route
     /// offers, the output-cap field spelling, and multimodal routes.
