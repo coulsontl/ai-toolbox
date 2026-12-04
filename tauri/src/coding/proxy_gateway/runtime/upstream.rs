@@ -5434,7 +5434,7 @@ async fn forward_to_upstream(
 
         attempted_provider_count = attempted_provider_count.saturating_add(1);
         let mut provider_retry_count = 0_u32;
-        let mut force_strip_responses_opaque_state: Option<bool> = None;
+        let mut force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError> = None;
         let mut is_opaque_state_rectifier_retry = false;
         loop {
             if !is_opaque_state_rectifier_retry
@@ -5473,7 +5473,7 @@ async fn forward_to_upstream(
                 settings.thinking_budget_rectifier_enabled,
                 settings.cache_injection_enabled,
                 settings.codex_compaction_native_passthrough_enabled,
-                force_strip_responses_opaque_state,
+                force_strip_responses_opaque_state.clone(),
                 app_config.non_streaming_timeout_secs,
                 app_config.streaming_idle_timeout_secs,
                 upstream_response_snapshot_limit,
@@ -5534,6 +5534,22 @@ async fn forward_to_upstream(
                                         .upstream_response_body
                                         .as_deref()
                                         .and_then(detect_responses_opaque_state_error_in_sse)
+                                        .filter(|opaque_err| {
+                                            opaque_state_retry_allows_request(
+                                                opaque_err,
+                                                response.upstream_request_body.as_deref(),
+                                            )
+                                        })
+                                        .map(|mut opaque_err| {
+                                            if ProviderBodyCompat::from_provider_meta(
+                                                Some(&provider.meta),
+                                                provider.target_protocol,
+                                            ) != Some(ProviderBodyCompat::CodexOfficial)
+                                            {
+                                                opaque_err.replace_compaction = true;
+                                            }
+                                            opaque_err
+                                        })
                                     {
                                         if let Some(sent_body) =
                                             response.upstream_request_body.as_deref()
@@ -5552,14 +5568,14 @@ async fn forward_to_upstream(
                                             }
                                             if build_responses_encrypted_content_rectified_body(
                                                 sent_body,
-                                                opaque_err.strip_item_ids,
+                                                &opaque_err,
                                             )
                                             .ok()
                                             .flatten()
                                             .is_some()
                                             {
                                                 force_strip_responses_opaque_state =
-                                                    Some(opaque_err.strip_item_ids);
+                                                    Some(opaque_err.clone());
                                                 is_opaque_state_rectifier_retry = true;
                                                 continue;
                                             }
@@ -5598,6 +5614,15 @@ async fn forward_to_upstream(
                                 continue 'providers;
                             }
                         }
+                    }
+
+                    if is_unreadable_agent_task_response(&response) {
+                        // A local compatibility verdict: the client must see
+                        // it, but it is not the provider's fault and no retry
+                        // or failover can change the answer.
+                        provider_attempts.push(provider_attempt_log(&response));
+                        response.provider_attempts = provider_attempts;
+                        return response;
                     }
 
                     if let Some(failure_kind) = classify_success_protocol_error(&response)
@@ -6034,7 +6059,7 @@ async fn send_upstream_request(
     thinking_budget_rectifier_enabled: bool,
     cache_injection_enabled: bool,
     codex_compaction_native_passthrough_enabled: bool,
-    force_strip_responses_opaque_state: Option<bool>,
+    force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError>,
     non_streaming_timeout_secs: u64,
     streaming_idle_timeout_secs: u64,
     upstream_response_snapshot_limit: Option<usize>,
@@ -6247,9 +6272,9 @@ async fn send_upstream_request(
     ) {
         strip_known_invalid_responses_ciphers(context, provider, &mut upstream_body)?;
     }
-    if let Some(strip_item_ids) = force_strip_responses_opaque_state {
+    if let Some(rejection) = &force_strip_responses_opaque_state {
         if let Some(rectified) =
-            build_responses_encrypted_content_rectified_body(&upstream_body, strip_item_ids)?
+            build_responses_encrypted_content_rectified_body(&upstream_body, rejection)?
         {
             upstream_body = rectified;
         }
@@ -6845,6 +6870,8 @@ async fn send_upstream_request(
 
     let should_attempt_thinking_signature_rectifier = should_attempt_thinking_signature_rectifier(
         thinking_rectifier_enabled,
+        provider.target_protocol,
+        source_protocol,
         request,
         route,
         response.headers(),
@@ -6906,9 +6933,15 @@ async fn send_upstream_request(
             }
         };
 
-        if should_attempt_thinking_signature_rectifier
-            && should_rectify_thinking_signature(status_code, &body)
-        {
+        let thinking_signature_rejection = if route.cli_key == GatewayCliKey::Claude {
+            should_rectify_thinking_signature(status_code, &body)
+        } else {
+            // Codex/other CLI replaying Responses history into an Anthropic
+            // target: require the self-evident encrypted-state wording instead
+            // of the broad `invalid request` fallback.
+            should_rectify_encrypted_reasoning_state(status_code, &body)
+        };
+        if should_attempt_thinking_signature_rectifier && thinking_signature_rejection {
             if let Some(rectified) = build_retry_upstream_body(
                 request,
                 requested_model,
@@ -7029,8 +7062,51 @@ async fn send_upstream_request(
         }
 
         if should_attempt_responses_encrypted_content_rectifier {
+            // `array_above_max_length` is a generic param-shaped error: only
+            // treat it as a reasoning rejection when the sent body actually
+            // carries plaintext reasoning (cc-switch `carries_plaintext_reasoning`).
+            let codex_third_party = ProviderBodyCompat::from_provider_meta(
+                Some(&provider.meta),
+                provider.target_protocol,
+            ) != Some(ProviderBodyCompat::CodexOfficial);
             let encrypted_content_error =
-                detect_responses_encrypted_content_error(status_code, &body);
+                detect_responses_encrypted_content_error(status_code, &body)
+                    .filter(|error| {
+                        opaque_state_retry_allows_request(
+                            error,
+                            Some(upstream_body_snapshot.as_slice()),
+                        )
+                    })
+                    .map(|mut rejection| {
+                        // Third-party Responses upstreams may reject an
+                        // official compaction item without naming it in the
+                        // error. Once the request is rejected, any compaction
+                        // envelope we cannot decode is suspect.
+                        if codex_third_party {
+                            rejection.replace_compaction = true;
+                        }
+                        rejection
+                    })
+                    // The reverse case: a third-party provider rejected the
+                    // request for a reason it cannot describe (400/422) and
+                    // the history carries a compaction item it cannot read.
+                    // Retry once with only that item rewritten, keeping this
+                    // provider's own reasoning chain intact (cc-switch does
+                    // the same; guessing at reasoning would make the retry
+                    // lose continuity that was never the problem).
+                    .or_else(|| {
+                        (codex_third_party
+                            && matches!(status_code, 400 | 422)
+                            && request_has_unrecognized_compaction(&upstream_body_snapshot))
+                        .then_some(ResponsesEncryptedContentError {
+                            message: None,
+                            strip_reasoning: false,
+                            strip_item_ids: false,
+                            should_cache_cipher: false,
+                            requires_plaintext_reasoning: false,
+                            replace_compaction: true,
+                        })
+                    });
             if let Some(encrypted_content_error) = encrypted_content_error {
                 if encrypted_content_error.should_cache_cipher {
                     context.side_stores.remember_rejected_responses_ciphers(
@@ -7044,7 +7120,7 @@ async fn send_upstream_request(
                 }
                 if let Some(rectified_body) = build_responses_encrypted_content_rectified_body(
                     &upstream_body_snapshot,
-                    encrypted_content_error.strip_item_ids,
+                    &encrypted_content_error,
                 )? {
                     let (response, captured_attempt) = send_retry_attempt(
                         context,
@@ -7093,6 +7169,22 @@ async fn send_upstream_request(
                     .await?;
                     return Ok(with_plugin_account(
                         response,
+                        plugin_account_guard.selected(plugin_account.as_ref()),
+                    ));
+                } else if current_input_is_encrypted_agent_task(&upstream_body_snapshot) {
+                    // The only opaque state left is the task itself. Codex
+                    // must see why the sub-agent cannot run; a 400 with an
+                    // explicit code is not retried, matching cc-switch.
+                    return Ok(with_plugin_account(
+                        unreadable_agent_task_response(
+                            provider,
+                            route,
+                            &upstream_body_snapshot,
+                            Some(body.clone()),
+                            upstream_url.to_string(),
+                            observations.clone(),
+                            captured_request.clone(),
+                        ),
                         plugin_account_guard.selected(plugin_account.as_ref()),
                     ));
                 }
@@ -7248,6 +7340,132 @@ async fn send_upstream_request(
             ),
             plugin_account_guard.selected(plugin_account.as_ref()),
         ));
+    }
+
+    let mut response = response;
+    // Some Responses gateways answer HTTP 2xx with a failure envelope instead
+    // of failing the request. Such a turn can no longer reach the 4xx
+    // rectifier, so inspect the buffered JSON here and retry once with the
+    // same repair. Only a complete, non-streamed JSON body is safe to buffer;
+    // SSE and NDJSON stay in the streaming path below.
+    if responses_encrypted_content_rectifier_enabled
+        && provider.target_protocol == AiProtocol::OpenAiResponses
+        && !route_is_openai_responses_compact(route)
+        && status.is_success()
+        // A complete JSON body is safe to buffer whenever the client is not
+        // receiving a stream, even if the relay omitted `Content-Type`. An
+        // SSE or undeclared streaming reply must stay on the streaming path.
+        && !should_stream_response(request, route, response.headers(), status.as_u16())
+        && !response_is_ndjson(response.headers())
+    {
+        let buffered_status = response.status();
+        let buffered_headers = response.headers().clone();
+        let buffered_body = response
+            .bytes_with_timeout(Some(Duration::from_secs(
+                non_streaming_timeout_secs.max(1),
+            )))
+            .await
+            .map_err(|mut error| {
+                error.upstream_request_body = Some(upstream_body_snapshot.clone());
+                error
+            })?;
+        let mut rejection = detect_success_envelope_opaque_error(&buffered_body);
+        if let Some(rejection) = rejection.as_mut() {
+            if ProviderBodyCompat::from_provider_meta(
+                Some(&provider.meta),
+                provider.target_protocol,
+            ) != Some(ProviderBodyCompat::CodexOfficial)
+            {
+                rejection.replace_compaction = true;
+            }
+        }
+        if let Some(rejection) = rejection.filter(|rejection| {
+            opaque_state_retry_allows_request(rejection, Some(upstream_body_snapshot.as_slice()))
+        }) {
+            if rejection.should_cache_cipher {
+                context.side_stores.remember_rejected_responses_ciphers(
+                    provider_config_identity(provider),
+                    &upstream_body_snapshot,
+                    rejection.message.as_deref().unwrap_or_default(),
+                );
+            }
+            if let Some(rectified_body) = build_responses_encrypted_content_rectified_body(
+                &upstream_body_snapshot,
+                &rejection,
+            )? {
+                let (response, captured_attempt) = send_retry_attempt(
+                    context,
+                    provider,
+                    plugin_endpoint.as_ref(),
+                    plugin_account.as_deref(),
+                    plugin_session_key.as_deref(),
+                    &plugin_account_guard,
+                    &client,
+                    &method,
+                    upstream_model_id,
+                    &upstream_url,
+                    &request_scoped_headers,
+                    &rectified_body,
+                    non_streaming_timeout_secs,
+                    streaming_idle_timeout_secs,
+                    &header_preserving_proxy,
+                )
+                .await
+                .map_err(|mut error| {
+                    error.upstream_request_body = Some(rectified_body.clone());
+                    error
+                })?;
+                let response = build_gateway_response(
+                    request,
+                    route,
+                    provider,
+                    response,
+                    rectified_body,
+                    upstream_url.to_string(),
+                    conversion_route,
+                    Some(conversion_context.clone()),
+                    lossy_warnings.clone(),
+                    pipeline.clone(),
+                    pipeline_context.clone(),
+                    upstream_response_snapshot_limit,
+                    non_streaming_timeout_secs.max(1),
+                    Some(context),
+                    compact_compat,
+                    remote_compaction,
+                    xai_namespace_restore_map.clone(),
+                    observations.clone(),
+                    captured_attempt,
+                    privacy,
+                )
+                .await?;
+                return Ok(with_plugin_account(
+                    response,
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ));
+            } else if current_input_is_encrypted_agent_task(&upstream_body_snapshot) {
+                // Same terminal answer as the 4xx path: a 2xx failure envelope
+                // whose only unreadable state is the sub-agent task itself.
+                return Ok(with_plugin_account(
+                    unreadable_agent_task_response(
+                        provider,
+                        route,
+                        &upstream_body_snapshot,
+                        Some(buffered_body.clone()),
+                        upstream_url.to_string(),
+                        observations.clone(),
+                        captured_request.clone(),
+                    ),
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ));
+            }
+        }
+        // Not an opaque-state envelope (or nothing could be repaired): hand
+        // the already-buffered body to the normal response builder.
+        response = UpstreamResponse::Buffered {
+            status: buffered_status,
+            headers: buffered_headers,
+            body: buffered_body,
+        };
     }
 
     let response = build_gateway_response(
@@ -11087,6 +11305,64 @@ fn buffered_gateway_response(
     }
 }
 
+/// The explicit 400 returned when this turn's only unreadable state is the
+/// sub-agent task itself. The original upstream rejection is kept for the
+/// request log so the provider's own wording is still diagnosable.
+fn unreadable_agent_task_response(
+    provider: &UpstreamProvider,
+    route: &GatewayRoute,
+    upstream_body_snapshot: &[u8],
+    upstream_response_body: Option<Vec<u8>>,
+    upstream_url: String,
+    observations: super::observations::RequestObservations,
+    captured_request: CapturedUpstreamRequest,
+) -> DebugHttpResponse {
+    buffered_gateway_response(
+        400,
+        "Bad Request".to_string(),
+        vec![("content-type".to_string(), "application/json".to_string())],
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": UNREADABLE_AGENT_TASK_CODE,
+                "message": UNREADABLE_AGENT_TASK_MESSAGE,
+            }
+        })
+        .to_string()
+        .into_bytes(),
+        provider,
+        route,
+        upstream_body_snapshot.to_vec(),
+        upstream_response_body,
+        upstream_url,
+        None,
+        observations,
+        captured_request,
+    )
+}
+
+/// Whether this response is the Gateway's own terminal `unreadable`
+/// `agent_message` answer rather than an upstream failure. It is a local
+/// compatibility verdict: retrying or failing over cannot change it, and it
+/// must not cool the provider.
+fn is_unreadable_agent_task_response(response: &DebugHttpResponse) -> bool {
+    response.status_code == 400
+        && response.body_stream.is_none()
+        && body_declares_unreadable_agent_task(&response.body)
+}
+
+fn body_declares_unreadable_agent_task(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .is_some_and(|code| code == UNREADABLE_AGENT_TASK_CODE)
+}
+
 fn streaming_first_chunk_failure_response(
     route: &GatewayRoute,
     provider: &UpstreamProvider,
@@ -11390,7 +11666,7 @@ fn should_attempt_responses_encrypted_content_rectifier(
         && target_protocol == AiProtocol::OpenAiResponses
         && !route_is_openai_responses_compact(route)
         && !should_stream_response(request, route, headers, status_code)
-        && (400..500).contains(&status_code)
+        && ((400..500).contains(&status_code) || status_code == 502)
 }
 
 /// Renders a sealed compaction item as the SSE lifecycle a streaming client waits on.
@@ -11536,19 +11812,63 @@ fn should_filter_known_invalid_responses_ciphers(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResponsesEncryptedContentError {
     message: Option<String>,
-    /// True when the upstream rejected foreign item IDs (Azure resource mismatch,
-    /// MiniMax/OpenAI `invalid_id_prefix`, or input-scoped `array_above_max_length`)
-    /// so the retry should also strip non-`item_reference` top-level `id` fields.
+    /// True when replayed reasoning items should be removed. Self-identified
+    /// rejections always remove them; the third-party compaction-only fallback
+    /// keeps this provider's own reasoning chain (cc-switch `reasoning: false`).
+    strip_reasoning: bool,
+    /// True when the upstream rejected every item id because it belongs to a
+    /// different Azure resource, so the retry must strip all non-`item_reference`
+    /// top-level `id` fields and `previous_response_id`. Prefix-only rejections
+    /// (`invalid_id_prefix`, `Expected an ID that begins with`) keep the
+    /// conversation reference and drop only the mismatched ids.
     strip_item_ids: bool,
     /// True only when the error indicates rejected encrypted reasoning/cipher
     /// state that should be cached in `InvalidResponsesCipherStore`.
     should_cache_cipher: bool,
+    /// True for `array_above_max_length` on reasoning content. The detector runs
+    /// on the error body alone, so callers must also confirm that the request
+    /// actually carries plaintext reasoning before treating it as a rejection
+    /// (same request-side gate as cc-switch `carries_plaintext_reasoning`).
+    requires_plaintext_reasoning: bool,
+    /// True when opaque compaction items must be replaced with readable text
+    /// (or dropped when they carry no payload). Set for self-identified
+    /// rejections that name compaction, and always for third-party Responses
+    /// targets, whose upstreams may reject an item type they do not implement.
+    replace_compaction: bool,
 }
+
+/// Fixed wording the ChatGPT backend uses when a function output carries an
+/// encrypted fragment it cannot decode (HTTP 502). No other 502 is evidence
+/// that the request's opaque state is at fault.
+const ENCRYPTED_FUNCTION_OUTPUT_REJECTION: &str =
+    "encrypted function output content could not be decrypted or decoded";
+
+/// Error returned when the turn's own sub-agent task is encrypted by another
+/// provider. Dropping it would leave the sub-agent with no task, so the retry
+/// is refused explicitly instead of silently sending an empty conversation.
+const UNREADABLE_AGENT_TASK_CODE: &str = "unreadable_encrypted_agent_task";
+const UNREADABLE_AGENT_TASK_MESSAGE: &str = "The sub-agent task was encrypted by the main agent's provider and this provider cannot read it. Use a provider shared by the main and sub agents.";
 
 fn detect_responses_encrypted_content_error(
     status_code: u16,
     body: &[u8],
 ) -> Option<ResponsesEncryptedContentError> {
+    if status_code == 502 {
+        // A generic 502 says the upstream failed, not that the replayed state
+        // was rejected; only the pinned wording licenses a rectifier retry.
+        let message = extract_error_message_from_body(body)?;
+        return message
+            .to_ascii_lowercase()
+            .contains(ENCRYPTED_FUNCTION_OUTPUT_REJECTION)
+            .then_some(ResponsesEncryptedContentError {
+                message: Some(message),
+                strip_reasoning: true,
+                strip_item_ids: false,
+                should_cache_cipher: false,
+                requires_plaintext_reasoning: false,
+                replace_compaction: false,
+            });
+    }
     if !(400..500).contains(&status_code) {
         return None;
     }
@@ -11556,6 +11876,21 @@ fn detect_responses_encrypted_content_error(
 }
 
 fn detect_responses_opaque_state_error_body(body: &[u8]) -> Option<ResponsesEncryptedContentError> {
+    let mut rejection = detect_responses_opaque_state_error_body_inner(body)?;
+    // A rejection that names compaction means the opaque item itself is the
+    // problem; replace it even on the official target. Third-party targets get
+    // this set by their caller regardless (their upstream may not implement
+    // the item type at all, without naming it).
+    rejection.replace_compaction = rejection
+        .message
+        .as_deref()
+        .is_some_and(|message| message.to_ascii_lowercase().contains("compaction"));
+    Some(rejection)
+}
+
+fn detect_responses_opaque_state_error_body_inner(
+    body: &[u8],
+) -> Option<ResponsesEncryptedContentError> {
     let parsed_body = serde_json::from_slice::<Value>(body).ok();
     let message = parsed_body
         .as_ref()
@@ -11570,15 +11905,24 @@ fn detect_responses_opaque_state_error_body(body: &[u8]) -> Option<ResponsesEncr
     if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_encrypted_content")) {
         return Some(ResponsesEncryptedContentError {
             message,
+            strip_reasoning: true,
             strip_item_ids: false,
             should_cache_cipher: true,
+            requires_plaintext_reasoning: false,
+            replace_compaction: false,
         });
     }
     if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_id_prefix")) {
+        // A prefix rejection names malformed ids, not resource ownership:
+        // keep `previous_response_id` and drop only the ids whose prefix does
+        // not match their item type.
         return Some(ResponsesEncryptedContentError {
             message,
-            strip_item_ids: true,
+            strip_reasoning: true,
+            strip_item_ids: false,
             should_cache_cipher: false,
+            requires_plaintext_reasoning: false,
+            replace_compaction: false,
         });
     }
     if error_code.is_some_and(|code| code.eq_ignore_ascii_case("array_above_max_length")) {
@@ -11591,49 +11935,134 @@ fn detect_responses_opaque_state_error_body(body: &[u8]) -> Option<ResponsesEncr
         if targets_input {
             return Some(ResponsesEncryptedContentError {
                 message,
-                strip_item_ids: true,
+                // The rejection is about reasoning.content, not about foreign
+                // item ids: keep ids and `previous_response_id` so the retry
+                // does not silently drop server-side conversation state.
+                strip_reasoning: true,
+                strip_item_ids: false,
                 should_cache_cipher: false,
+                requires_plaintext_reasoning: true,
+                replace_compaction: false,
             });
         }
     }
     if error_param.is_some_and(|param| param.eq_ignore_ascii_case("encrypted_content")) {
         return Some(ResponsesEncryptedContentError {
             message,
+            strip_reasoning: true,
             strip_item_ids: false,
             should_cache_cipher: true,
+            requires_plaintext_reasoning: false,
+            replace_compaction: false,
         });
     }
 
     let message = message?;
     let lower = message.to_ascii_lowercase();
-    if lower.contains("different azure openai resource") {
+    // Some relays echo the structured code in the message but omit the `code`
+    // field (or send a generic `invalid_request_error`). Match the same shape
+    // cc-switch uses so the original array rejection still triggers.
+    if lower.contains("invalid 'input[")
+        && lower.contains(".content': array too long")
+        && lower.contains("maximum length 0")
+    {
         return Some(ResponsesEncryptedContentError {
             message: Some(message),
+            strip_reasoning: true,
+            strip_item_ids: false,
+            should_cache_cipher: false,
+            requires_plaintext_reasoning: true,
+            replace_compaction: false,
+        });
+    }
+    if lower.contains("different azure openai resource")
+        || (lower.contains("created under a different") && lower.contains("resource"))
+    {
+        return Some(ResponsesEncryptedContentError {
+            message: Some(message),
+            strip_reasoning: true,
             strip_item_ids: true,
             should_cache_cipher: true,
+            requires_plaintext_reasoning: false,
+            replace_compaction: false,
         });
     }
     if lower.contains("expected an id that begins with") {
         return Some(ResponsesEncryptedContentError {
             message: Some(message),
-            strip_item_ids: true,
+            strip_reasoning: true,
+            strip_item_ids: false,
             should_cache_cipher: false,
+            requires_plaintext_reasoning: false,
+            replace_compaction: false,
         });
     }
+    message_reports_unreadable_encrypted_state(&lower).then_some(ResponsesEncryptedContentError {
+        message: Some(message),
+        strip_reasoning: true,
+        strip_item_ids: false,
+        should_cache_cipher: true,
+        requires_plaintext_reasoning: false,
+        replace_compaction: false,
+    })
+}
+
+/// Self-evident wording that the upstream could not read the encrypted
+/// reasoning/compaction state carried by the request. Shared by the Responses
+/// cipher detector and the Anthropic thinking-signature rectifier, because a
+/// Responses->Anthropic bridge reports the same failure in Anthropic terms.
+fn message_reports_unreadable_encrypted_state(lower: &str) -> bool {
     let mentions_encrypted_content = lower.contains("encrypted content")
         || lower.contains("encrypted_content")
+        || lower.contains("encrypted reasoning")
         || lower.contains("encrypted function output content");
     let verification_failed = lower.contains("could not be verified");
-    let decryption_failed = lower.contains("could not be decrypted")
-        || lower.contains("could not be decrypted or parsed");
+    let decryption_failed = lower.contains("could not be decrypted");
+    (mentions_encrypted_content && (verification_failed || decryption_failed))
+        // OpenAI rejects state signed for another caller. The wording names
+        // `encrypted_content`/`reasoning` but not a verification failure.
+        || (lower.contains("was not issued to this caller")
+            && (lower.contains("encrypted_content") || lower.contains("reasoning")))
+        // `store:false` item lookup: the reasoning item was never persisted.
+        || (lower.contains("not found")
+            && lower.contains("items are not persisted when"))
+}
 
-    (mentions_encrypted_content && (verification_failed || decryption_failed)).then_some(
-        ResponsesEncryptedContentError {
-            message: Some(message),
-            strip_item_ids: false,
-            should_cache_cipher: true,
-        },
-    )
+/// Whether the final upstream body carries a `reasoning` item with a non-empty
+/// `content` array. `array_above_max_length` on `input[N].content` is only
+/// evidence that the upstream rejects plaintext reasoning when such an item is
+/// actually present; the same generic error string can come from an unrelated
+/// input field (cc-switch `carries_plaintext_reasoning`, same gate).
+fn body_carries_plaintext_reasoning(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    value
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| !content.is_empty())
+            })
+        })
+}
+
+/// Whether a detected opaque-state rejection may be repaired for this request.
+///
+/// `array_above_max_length` is a generic param-shaped error; only a request
+/// that actually replays plaintext reasoning is evidence that the upstream is
+/// rejecting that state. A missing request snapshot cannot satisfy the request
+/// side of the check, so the retry is skipped rather than guessing.
+fn opaque_state_retry_allows_request(
+    rejection: &ResponsesEncryptedContentError,
+    request_body: Option<&[u8]>,
+) -> bool {
+    !rejection.requires_plaintext_reasoning
+        || request_body.is_some_and(body_carries_plaintext_reasoning)
 }
 
 fn detect_responses_opaque_state_error_in_sse(
@@ -11698,6 +12127,28 @@ fn detect_responses_opaque_state_error_in_sse(
     None
 }
 
+/// A 2xx Responses body that is really a failure envelope.
+///
+/// `status: failed` (or `cancelled`) and an `error` object are the shapes
+/// ChatGPT-compatible gateways use when they answered with 200 but could not
+/// run the turn. Only the opaque-state subset is a rectifier candidate; other
+/// envelopes keep their existing handling.
+fn detect_success_envelope_opaque_error(body: &[u8]) -> Option<ResponsesEncryptedContentError> {
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    let response = value.get("response").unwrap_or(&value);
+    let status = response.get("status").and_then(Value::as_str);
+    let has_error = response.get("error").is_some_and(|error| !error.is_null());
+    if !matches!(status, Some("failed" | "cancelled")) && !has_error {
+        return None;
+    }
+    let error = response
+        .get("error")
+        .filter(|error| !error.is_null())
+        .unwrap_or(response);
+    let bytes = serde_json::to_vec(error).ok()?;
+    detect_responses_opaque_state_error_body(&bytes)
+}
+
 fn string_at_error_or_top_level<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value
         .get("error")
@@ -11711,54 +12162,271 @@ fn should_rectify_responses_encrypted_content(status_code: u16, body: &[u8]) -> 
     detect_responses_encrypted_content_error(status_code, body).is_some()
 }
 
+#[cfg(test)]
+fn test_rectifier_rejection(
+    strip_reasoning: bool,
+    strip_item_ids: bool,
+    replace_compaction: bool,
+) -> ResponsesEncryptedContentError {
+    ResponsesEncryptedContentError {
+        message: None,
+        strip_reasoning,
+        strip_item_ids,
+        should_cache_cipher: false,
+        requires_plaintext_reasoning: false,
+        replace_compaction,
+    }
+}
+
+/// Replaces encrypted fragments nested in a function output with readable text.
+const ENCRYPTED_PART_PLACEHOLDER: &str = "[encrypted content omitted]";
+
+fn replace_encrypted_content_parts(parts: Option<&mut Vec<Value>>) -> bool {
+    let Some(parts) = parts else {
+        return false;
+    };
+    let mut replaced = false;
+    for part in parts {
+        let is_encrypted = part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+            && part
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| !content.is_empty());
+        if is_encrypted {
+            *part = json!({
+                "type": "input_text",
+                "text": ENCRYPTED_PART_PLACEHOLDER,
+            });
+            replaced = true;
+        }
+    }
+    replaced
+}
+
+/// The id prefix OpenAI's Responses backend expects for each known item type.
+fn expected_responses_item_id_prefix(item_type: &str) -> Option<&'static str> {
+    Some(match item_type {
+        "message" => "msg_",
+        "agent_message" => "amsg_",
+        "reasoning" => "rs_",
+        "function_call" => "fc_",
+        "custom_tool_call" => "ctc_",
+        "tool_search_call" => "tsc_",
+        "web_search_call" => "ws_",
+        _ => return None,
+    })
+}
+
+/// Drops an id whose prefix does not match the item type (ids minted by a
+/// converter or another provider). The id is optional on input; calls and
+/// their outputs pair through `call_id`, so nothing else needs rewriting.
+fn strip_mismatched_responses_item_id(
+    item_obj: &mut serde_json::Map<String, Value>,
+    item_type: &str,
+) -> bool {
+    let Some(prefix) = expected_responses_item_id_prefix(item_type) else {
+        return false;
+    };
+    let Some(id) = item_obj.get("id") else {
+        return false;
+    };
+    let mismatched = match id.as_str() {
+        Some(id) => id.is_empty() || !id.starts_with(prefix),
+        // A non-string id is not something the Responses backend can match.
+        None => true,
+    };
+    mismatched && item_obj.remove("id").is_some()
+}
+
+/// Whether an input item type is one Codex replays as an opaque compaction
+/// envelope. `compaction_summary` and `context_compaction` are aliases seen in
+/// replayed histories; the official backend may reject them, and third-party
+/// providers generally do not implement them at all.
+fn is_compaction_item_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "compaction" | "compaction_summary" | "context_compaction"
+    )
+}
+
+/// The last item is the turn's new input; Codex appends control items after it.
+fn current_input_index(items: &[Value]) -> Option<usize> {
+    items.iter().rposition(|item| {
+        !matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("compaction_trigger" | "additional_tools")
+        )
+    })
+}
+
+fn is_encrypted_content_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+        && part
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.trim().is_empty())
+}
+
+/// Text to replay for a compaction item. This Gateway's capsule is decoded;
+/// any other provider's ciphertext becomes an explanatory note. A marker with
+/// no payload has nothing to replay and returns `None`.
+fn compaction_item_replay_text(item: &Value) -> Option<String> {
+    let encrypted_content = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|content| !content.trim().is_empty())?;
+    Some(
+        match codex_remote_compaction::open_compaction_summary(encrypted_content) {
+            Some(summary) => format!(
+                "{}\n{summary}",
+                codex_remote_compaction::COMPACTED_CONTEXT_HEADING
+            ),
+            None => codex_remote_compaction::OPAQUE_COMPACTION_NOTE.to_string(),
+        },
+    )
+}
+
+fn user_message_item(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": text }],
+    })
+}
+
+/// Whether the turn's own new input is a sub-agent task whose content is
+/// encrypted by another provider. Replacing it would leave the sub-agent with
+/// an empty task, so the retry cannot be repaired.
+fn current_input_is_encrypted_agent_task(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(items) = value.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    current_input_index(items).is_some_and(|index| {
+        items.get(index).is_some_and(|item| {
+            item.get("type").and_then(Value::as_str) == Some("agent_message")
+                && item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(is_encrypted_content_part))
+        })
+    })
+}
+
+/// Whether a replayed compaction item belongs to another provider or carries
+/// no payload at all, i.e. this Gateway cannot decode it.
+fn is_unrecognized_compaction_item(item: &Value) -> bool {
+    is_compaction_item_type(item.get("type").and_then(Value::as_str).unwrap_or_default())
+        && item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .and_then(codex_remote_compaction::open_compaction_summary)
+            .is_none()
+}
+
+fn request_has_unrecognized_compaction(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    value
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(is_unrecognized_compaction_item))
+}
+
 fn build_responses_encrypted_content_rectified_body(
     body: &[u8],
-    strip_item_ids: bool,
+    rejection: &ResponsesEncryptedContentError,
 ) -> Result<Option<Vec<u8>>, GatewayForwardError> {
     let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
         return Ok(None);
     };
     let mut changed = false;
-    if strip_item_ids {
+    if rejection.strip_item_ids {
         if let Some(obj) = value.as_object_mut() {
             changed |= obj.remove("previous_response_id").is_some();
         }
     }
     if let Some(input) = value.get_mut("input").and_then(Value::as_array_mut) {
-        let original_len = input.len();
-        input.retain(|item| {
-            let is_reasoning = item.get("type").and_then(Value::as_str) == Some("reasoning");
-            let has_encrypted_content = item
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_some_and(|encrypted_content| !encrypted_content.trim().is_empty());
-            !(is_reasoning && has_encrypted_content)
-        });
-        changed |= input.len() != original_len;
-
-        for item in input.iter_mut() {
-            let Some(item_obj) = item.as_object_mut() else {
-                continue;
-            };
-            let item_type = item_obj
+        let current_input = current_input_index(input);
+        let mut rectified = Vec::with_capacity(input.len());
+        for (index, mut item) in std::mem::take(input).into_iter().enumerate() {
+            let item_type = item
                 .get("type")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            let is_compaction = item_type == "compaction";
-            let is_item_reference = item_type == "item_reference";
-            let has_non_empty_encrypted_content = item_obj
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !is_compaction && has_non_empty_encrypted_content {
-                changed |= item_obj.remove("encrypted_content").is_some();
+                .unwrap_or_default()
+                .to_string();
+            // Drop the whole reasoning item, not only the field named in the
+            // error. Two upstream families reject different parts of the same
+            // item (`array_above_max_length` on plaintext `content`, Responses
+            // ciphers on `encrypted_content`), and a retry that keeps the item
+            // can still be refused for its id or summary. cc-switch's
+            // rectifier uses the same all-or-nothing rule, which also keeps
+            // the replayed prefix stable across retries.
+            if rejection.strip_reasoning && item_type == "reasoning" {
+                changed = true;
+                continue;
             }
-            changed |= item_obj.remove("encrypted_function_args").is_some();
-            if strip_item_ids && !is_item_reference {
-                // Keep `call_id` intact so function_call / function_call_output pairing survives.
-                changed |= item_obj.remove("id").is_some();
+            // A compaction item is the only carrier of the earlier
+            // conversation. When the target cannot read its envelope, replay
+            // it as text (our own capsule) or an explanatory note (a foreign
+            // ciphertext); a payload-less marker has nothing to replay.
+            if rejection.replace_compaction && is_compaction_item_type(&item_type) {
+                changed = true;
+                if let Some(text) = compaction_item_replay_text(&item) {
+                    rectified.push(user_message_item(&text));
+                }
+                continue;
             }
+            if let Some(item_obj) = item.as_object_mut() {
+                let is_item_reference = item_type == "item_reference";
+                let is_compaction = is_compaction_item_type(&item_type);
+                let has_non_empty_encrypted_content = item_obj
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                // The compaction-only fallback deliberately keeps the
+                // provider's own reasoning chain, including its ciphertext.
+                if rejection.strip_reasoning && !is_compaction && has_non_empty_encrypted_content {
+                    changed |= item_obj.remove("encrypted_content").is_some();
+                }
+                // These repairs belong to the same rejection family as
+                // reasoning: only touch them when the caller asked to clear
+                // replayed reasoning state. The compaction-only fallback keeps
+                // the provider's own tool output and ids intact.
+                if rejection.strip_reasoning {
+                    changed |= item_obj.remove("encrypted_function_args").is_some();
+                    if matches!(
+                        item_type.as_str(),
+                        "function_call_output" | "custom_tool_call_output"
+                    ) {
+                        changed |= replace_encrypted_content_parts(
+                            item_obj.get_mut("output").and_then(Value::as_array_mut),
+                        );
+                    }
+                    // The trailing agent_message is this turn's sub-agent task;
+                    // replacing its ciphertext would erase the task. Older
+                    // agent_messages are history and can be rewritten.
+                    if item_type == "agent_message" && Some(index) != current_input {
+                        changed |= replace_encrypted_content_parts(
+                            item_obj.get_mut("content").and_then(Value::as_array_mut),
+                        );
+                    }
+                }
+                if !is_item_reference {
+                    if rejection.strip_item_ids {
+                        // Keep `call_id` intact so function_call / function_call_output pairing survives.
+                        changed |= item_obj.remove("id").is_some();
+                    } else if rejection.strip_reasoning {
+                        changed |= strip_mismatched_responses_item_id(item_obj, &item_type);
+                    }
+                }
+            }
+            rectified.push(item);
         }
+        *input = rectified;
     }
     if !changed {
         return Ok(None);
@@ -11861,42 +12529,56 @@ fn should_rectify_thinking_signature(status_code: u16, body: &[u8]) -> bool {
     };
     let lower = message.to_ascii_lowercase();
 
-    if lower.contains("invalid")
-        && lower.contains("signature")
-        && lower.contains("thinking")
-        && lower.contains("block")
-    {
-        return true;
-    }
-    if lower.contains("thought signature")
-        && (lower.contains("not valid") || lower.contains("invalid"))
-    {
-        return true;
-    }
-    if lower.contains("must start with a thinking block") {
-        return true;
-    }
-    if lower.contains("expected")
-        && (lower.contains("thinking") || lower.contains("redacted_thinking"))
-        && lower.contains("found")
-        && lower.contains("tool_use")
-    {
-        return true;
-    }
-    if lower.contains("signature") && lower.contains("field required") {
-        return true;
-    }
-    if lower.contains("signature") && lower.contains("extra inputs are not permitted") {
-        return true;
-    }
-    if (lower.contains("thinking") || lower.contains("redacted_thinking"))
-        && lower.contains("cannot be modified")
-    {
-        return true;
-    }
-    lower.contains("非法请求")
+    message_reports_thinking_signature_problem(&lower)
+        || message_reports_unreadable_encrypted_state(&lower)
+        // A Responses->Anthropic bridge can reject the encrypted reasoning state
+        // it issued itself (account/channel/instance-bound or expired). The
+        // wording is the same self-evident decryption/verification failure the
+        // Responses cipher rectifier recognizes; treat it as signature-class so
+        // the retry can rebuild the body without the replayed reasoning state.
+        || lower.contains("非法请求")
         || lower.contains("illegal request")
         || lower.contains("invalid request")
+}
+
+/// Fixed wording that points at a replayed thinking block or signature the
+/// retry can remove. Shared by the broad Claude matcher and the narrow
+/// Responses->Anthropic matcher; the broad `invalid request` fallback is not
+/// part of this predicate.
+fn message_reports_thinking_signature_problem(lower: &str) -> bool {
+    (lower.contains("invalid")
+        && lower.contains("signature")
+        && lower.contains("thinking")
+        && lower.contains("block"))
+        || (lower.contains("thought signature")
+            && (lower.contains("not valid") || lower.contains("invalid")))
+        || lower.contains("must start with a thinking block")
+        || (lower.contains("expected")
+            && (lower.contains("thinking") || lower.contains("redacted_thinking"))
+            && lower.contains("found")
+            && lower.contains("tool_use"))
+        || (lower.contains("signature") && lower.contains("field required"))
+        || (lower.contains("signature") && lower.contains("extra inputs are not permitted"))
+        || ((lower.contains("thinking") || lower.contains("redacted_thinking"))
+            && lower.contains("cannot be modified"))
+}
+
+/// Narrow variant for Responses->Anthropic retries.
+///
+/// The generic `invalid request` fallback in
+/// [`should_rectify_thinking_signature`] is safe for a native Claude request
+/// (the repair only removes thinking blocks it owns), but a Codex retry that
+/// strips every reasoning item should require the upstream to name the
+/// encrypted state or the thinking signature it could not accept.
+fn should_rectify_encrypted_reasoning_state(status_code: u16, body: &[u8]) -> bool {
+    if !(400..500).contains(&status_code) {
+        return false;
+    }
+    extract_error_message_from_body(body).is_some_and(|message| {
+        let lower = message.to_ascii_lowercase();
+        message_reports_unreadable_encrypted_state(&lower)
+            || message_reports_thinking_signature_problem(&lower)
+    })
 }
 
 fn should_attempt_unsupported_media_rectifier(status_code: u16) -> bool {
@@ -12218,14 +12900,26 @@ fn extract_error_message_from_value(value: &Value) -> Option<String> {
 
 fn should_attempt_thinking_signature_rectifier(
     enabled: bool,
+    target_protocol: AiProtocol,
+    source_protocol: Option<AiProtocol>,
     request: &DebugHttpRequest,
     route: &GatewayRoute,
     headers: &HeaderMap,
     status_code: u16,
 ) -> bool {
+    let claude_inbound = route.cli_key == GatewayCliKey::Claude;
+    // Codex replays Responses history into an Anthropic target: the reasoning
+    // state is converted into thinking blocks and a Responses->Anthropic
+    // bridge can reject the encrypted state it issued itself. The retry
+    // rebuilds the body and strips the source reasoning items before the
+    // conversion, so cover that path alongside the native Claude one.
+    let responses_to_anthropic = target_protocol == AiProtocol::AnthropicMessages
+        && source_protocol == Some(AiProtocol::OpenAiResponses);
     enabled
-        && route.cli_key == GatewayCliKey::Claude
-        && !route.is_agent()
+        // Native Claude traffic keeps the original agent-route exclusion; the
+        // protocol-based Responses->Anthropic branch applies to agent routes
+        // too, because they carry the same replay state and rebuild path.
+        && ((claude_inbound && !route.is_agent()) || responses_to_anthropic)
         && !should_stream_response(request, route, headers, status_code)
         && (400..500).contains(&status_code)
 }
@@ -13236,8 +13930,21 @@ fn build_upstream_body_for_provider(
             );
         }
     }
-    if cli_key == GatewayCliKey::Claude && strip_thinking_for_retry {
-        strip_thinking_blocks(&mut value);
+    if strip_thinking_for_retry {
+        match source_protocol {
+            // Responses history replayed into a non-Responses target: the
+            // reasoning items become thinking blocks in the converted body.
+            // Drop the whole item so the retry cannot replay rejected cipher
+            // state (or plaintext) through the bridge.
+            Some(AiProtocol::OpenAiResponses) => strip_responses_reasoning_items(
+                &mut value,
+                target_protocol == AiProtocol::AnthropicMessages,
+            ),
+            // Native Claude Messages request: keep the existing top-level
+            // thinking/signature cleanup.
+            _ if cli_key == GatewayCliKey::Claude => strip_thinking_blocks(&mut value),
+            _ => {}
+        }
     }
     // Expanding this Gateway's capsules is not the replay turn's private step.
     // Codex keeps the compaction item at the head of its history, so the *next*
@@ -14730,6 +15437,51 @@ fn apply_codex_official_responses_body_compat(object: &mut serde_json::Map<Strin
             .entry("summary".to_string())
             .or_insert_with(|| Value::String("auto".to_string()));
     }
+    scrub_codex_official_replayed_state(object);
+}
+
+/// Removes replayed state the official ChatGPT backend cannot read.
+///
+/// A thread that moved between providers can carry reasoning items this
+/// Gateway sealed (`ai-toolbox.sig.*`) or items with no ciphertext at all.
+/// With `store:false` the backend can only rebuild reasoning from
+/// `encrypted_content`, so such items fail verification or lookup; drop them.
+/// Native OpenAI ciphertext is left untouched, and item ids minted by
+/// converters or other providers are stripped so the backend's prefix check
+/// accepts the replayed history.
+fn scrub_codex_official_replayed_state(object: &mut serde_json::Map<String, Value>) -> usize {
+    let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+
+    let original_len = input.len();
+    input.retain(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return true;
+        }
+        item.get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| {
+                !content.trim().is_empty() && !content.starts_with("ai-toolbox.sig.")
+            })
+    });
+
+    let mut changed = original_len - input.len();
+    for item in input.iter_mut() {
+        let Some(item_obj) = item.as_object_mut() else {
+            continue;
+        };
+        let item_type = item_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if item_type != "item_reference" && strip_mismatched_responses_item_id(item_obj, &item_type)
+        {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 fn apply_copilot_model_normalization(object: &mut serde_json::Map<String, Value>) {
@@ -17410,6 +18162,29 @@ fn strip_thinking_blocks(value: &mut Value) {
                     strip_message_content(content);
                 }
             }
+        }
+    }
+}
+
+/// Drops every `reasoning` item from a Responses body before a retry.
+///
+/// The item may carry `encrypted_content`, plaintext `content`, or only a
+/// `summary`; the upstream rejection does not say which entry is foreign, and
+/// cc-switch's rectifier removes the whole item for the same reason. Removing
+/// all of them also keeps the replayed prefix stable across retries.
+///
+/// When the target is Anthropic, the top-level `reasoning` request config is
+/// dropped too. The converted body would otherwise still ask for thinking,
+/// while the signed thinking blocks it needs were just removed; models that
+/// cannot disable thinking (`anthropic_thinking_cannot_be_disabled`) fail the
+/// conversion locally before the retry is sent.
+fn strip_responses_reasoning_items(value: &mut Value, drop_reasoning_config: bool) {
+    if let Some(object) = value.as_object_mut() {
+        if drop_reasoning_config {
+            object.remove("reasoning");
+        }
+        if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
+            input.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
         }
     }
 }
@@ -24852,6 +25627,37 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
+    fn codex_official_scrub_drops_unreadable_replayed_state() {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "model".to_string(),
+            Value::String("gpt-5.1-codex".to_string()),
+        );
+        object.insert(
+            "input".to_string(),
+            json!([
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"no cipher"}]},
+                {"type":"reasoning","encrypted_content":"ai-toolbox.sig.anthropic:xxx"},
+                {"type":"reasoning","encrypted_content":"gAAAA-native"},
+                {"type":"message","role":"assistant","id":"chatcmpl-1","content":[{"type":"output_text","text":"a"}]},
+                {"type":"message","role":"assistant","id":"msg_ok","content":[{"type":"output_text","text":"b"}]}
+            ]),
+        );
+
+        // Two reasoning items removed plus one mismatched id stripped.
+        assert_eq!(scrub_codex_official_replayed_state(&mut object), 3);
+
+        let input = object["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["type"], "reasoning");
+        assert_eq!(input[0]["encrypted_content"], "gAAAA-native");
+        assert_eq!(input[1]["type"], "message");
+        assert!(input[1].get("id").is_none());
+        assert_eq!(input[2]["type"], "message");
+        assert_eq!(input[2]["id"], "msg_ok");
+    }
+
+    #[test]
     fn codex_official_compat_strips_max_output_tokens_from_converted_sources() {
         use crate::coding::proxy_gateway::transformer::convert_request_value;
 
@@ -27264,7 +28070,27 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
     }
 
     #[test]
-    fn responses_encrypted_content_rectifier_removes_only_encrypted_reasoning_items() {
+    fn responses_encrypted_content_rectifier_matches_only_the_pinned_502_wording() {
+        // The ChatGPT backend answers an undecodable function-output fragment
+        // with this exact sentence and HTTP 502.
+        assert!(should_rectify_responses_encrypted_content(
+            502,
+            br#"{"error":{"message":"Encrypted function output content could not be decrypted or decoded."}}"#
+        ));
+        // Any other 502 is an upstream failure, not a statement about the
+        // replayed state, so it must not trigger the rectifier.
+        assert!(!should_rectify_responses_encrypted_content(
+            502,
+            br#"{"error":{"message":"The encrypted content could not be verified"}}"#
+        ));
+        assert!(!should_rectify_responses_encrypted_content(
+            500,
+            br#"{"error":{"message":"Encrypted function output content could not be decrypted or decoded."}}"#
+        ));
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_removes_every_reasoning_item() {
         let body = br#"{
             "model":"gpt-5.6-sol",
             "store":false,
@@ -27276,6 +28102,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible"}]},
                 {"type":"reasoning","summary":[{"type":"summary_text","text":"public summary only"}]},
                 {"type":"reasoning","summary":[],"encrypted_content":"   "},
+                {"type":"reasoning","content":[{"type":"reasoning_text","text":"plaintext plan"}]},
                 {"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"},
                 {"type":"function_call_output","call_id":"call_1","output":"ok"},
                 {"type":"custom_tool_call","call_id":"custom_1","name":"apply_patch","input":"patch"},
@@ -27283,24 +28110,23 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             ]
         }"#;
 
-        let rectified = build_responses_encrypted_content_rectified_body(body, false)
+        let rectified = build_responses_encrypted_content_rectified_body(
+            body,
+            &test_rectifier_rejection(true, false, false),
+        )
             .unwrap()
-            .expect("encrypted reasoning should be removed");
+            .expect("all reasoning items should be removed");
         let value = serde_json::from_slice::<Value>(&rectified).unwrap();
         let input = value["input"].as_array().unwrap();
 
-        assert_eq!(input.len(), 8);
+        assert_eq!(input.len(), 6);
         assert_eq!(input[0]["type"], "message");
         assert_eq!(input[1]["type"], "message");
         assert_eq!(input[1]["content"][0]["text"], "visible");
-        assert_eq!(input[2]["type"], "reasoning");
-        assert_eq!(input[2]["summary"][0]["text"], "public summary only");
-        assert_eq!(input[3]["type"], "reasoning");
-        assert_eq!(input[3]["encrypted_content"], "   ");
-        assert_eq!(input[4]["type"], "function_call");
-        assert_eq!(input[5]["type"], "function_call_output");
-        assert_eq!(input[6]["type"], "custom_tool_call");
-        assert_eq!(input[7]["type"], "custom_tool_call_output");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[4]["type"], "custom_tool_call");
+        assert_eq!(input[5]["type"], "custom_tool_call_output");
         assert_eq!(value["store"], false);
         assert_eq!(
             value["include"],
@@ -27309,7 +28135,487 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert_eq!(value["reasoning"]["effort"], "xhigh");
         assert_eq!(value["reasoning"]["summary"], "detailed");
         assert!(!value.to_string().contains("private plan"));
+        assert!(!value.to_string().contains("public summary only"));
         assert!(!value.to_string().contains("gAAAA-old"));
+        assert!(!value.to_string().contains("plaintext plan"));
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_replaces_nested_encrypted_output_parts() {
+        let body = br#"{
+            "model":"gpt-5.6-sol",
+            "input":[
+                {"type":"function_call_output","call_id":"call_1","output":[
+                    {"type":"input_text","text":"visible output"},
+                    {"type":"encrypted_content","encrypted_content":"enc_opaque"}
+                ]},
+                {"type":"custom_tool_call_output","call_id":"custom_1","output":[
+                    {"type":"encrypted_content","encrypted_content":"enc_custom"},
+                    {"type":"input_text","text":"kept"}
+                ]}
+            ]
+        }"#;
+
+        let rectified = build_responses_encrypted_content_rectified_body(
+            body,
+            &test_rectifier_rejection(true, false, false),
+        )
+            .unwrap()
+            .expect("nested encrypted output parts should be replaced");
+        let value = serde_json::from_slice::<Value>(&rectified).unwrap();
+        let input = value["input"].as_array().unwrap();
+
+        assert_eq!(
+            input[0]["output"][0],
+            json!({"type": "input_text", "text": "visible output"})
+        );
+        assert_eq!(
+            input[0]["output"][1],
+            json!({"type": "input_text", "text": "[encrypted content omitted]"})
+        );
+        assert_eq!(
+            input[1]["output"][0],
+            json!({"type": "input_text", "text": "[encrypted content omitted]"})
+        );
+        assert_eq!(
+            input[1]["output"][1],
+            json!({"type": "input_text", "text": "kept"})
+        );
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_replaces_unreadable_compaction_items() {
+        let own_capsule = codex_remote_compaction::build_compaction_item("handoff summary", "fixture-model")
+            .unwrap()["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "inspect"}]},
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": own_capsule},
+                {"type": "compaction", "id": "cmp_2", "encrypted_content": "gAAAA-foreign"},
+                {"type": "context_compaction"}
+            ]
+        }))
+        .unwrap();
+
+        let rectified = build_responses_encrypted_content_rectified_body(
+            &body,
+            &test_rectifier_rejection(true, false, true),
+        )
+        .unwrap()
+        .expect("compaction items should be replaced");
+        let value = serde_json::from_slice::<Value>(&rectified).unwrap();
+        let input = value["input"].as_array().unwrap();
+
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(
+            input[1]["content"][0]["text"],
+            "Context summary from previous turns:\nhandoff summary"
+        );
+        assert_eq!(input[2]["type"], "message");
+        assert_eq!(
+            input[2]["content"][0]["text"],
+            json!(codex_remote_compaction::OPAQUE_COMPACTION_NOTE)
+        );
+        assert!(!value.to_string().contains("gAAAA-foreign"));
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_keeps_the_current_agent_task() {
+        let body = br#"{
+            "model":"gpt-5.6-sol",
+            "input":[
+                {"type":"agent_message","author":"/root","recipient":"/root/old","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-old-task"}]},
+                {"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-current-task"}]},
+                {"type":"compaction_trigger"}
+            ]
+        }"#;
+        let rectified = build_responses_encrypted_content_rectified_body(
+            body,
+            &test_rectifier_rejection(true, false, false),
+        )
+        .unwrap()
+        .expect("historical agent messages should be rewritten");
+        let value = serde_json::from_slice::<Value>(&rectified).unwrap();
+        let input = value["input"].as_array().unwrap();
+
+        assert_eq!(input.len(), 3);
+        assert_eq!(
+            input[0]["content"][0],
+            json!({"type": "input_text", "text": "[encrypted content omitted]"})
+        );
+        assert_eq!(
+            input[1]["content"][0]["encrypted_content"],
+            "gAAAA-current-task"
+        );
+        assert_eq!(input[2]["type"], "compaction_trigger");
+        assert!(current_input_is_encrypted_agent_task(body));
+    }
+
+    #[test]
+    fn current_agent_task_detection_ignores_history_and_plain_input() {
+        let encrypted_task = br#"{"input":[
+            {"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-old"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}
+        ]}"#;
+        assert!(!current_input_is_encrypted_agent_task(encrypted_task));
+
+        let trailing_task = br#"{"input":[
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+            {"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-task"}]},
+            {"type":"additional_tools"}
+        ]}"#;
+        assert!(current_input_is_encrypted_agent_task(trailing_task));
+
+        let plain_task = br#"{"input":[
+            {"type":"agent_message","content":[{"type":"input_text","text":"visible task"}]}
+        ]}"#;
+        assert!(!current_input_is_encrypted_agent_task(plain_task));
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_keeps_reasoning_for_compaction_only_rejection() {
+        let body = br#"{
+            "previous_response_id":"resp_keep",
+            "input":[
+                {"type":"reasoning","encrypted_content":"rs_own"},
+                {"type":"function_call_output","call_id":"call_1","output":[
+                    {"type":"input_text","text":"visible"},
+                    {"type":"encrypted_content","encrypted_content":"enc_own"}
+                ]},
+                {"type":"agent_message","id":"amsg_ok","content":[
+                    {"type":"encrypted_content","encrypted_content":"gAAAA-history"}
+                ]},
+                {"type":"message","id":"chatcmpl-bad","content":[
+                    {"type":"output_text","text":"history"}
+                ]},
+                {"type":"compaction","encrypted_content":"gAAAA-foreign"}
+            ]
+        }"#;
+        let rectified = build_responses_encrypted_content_rectified_body(
+            body,
+            &test_rectifier_rejection(false, false, true),
+        )
+        .unwrap()
+        .expect("compaction should be replaced");
+        let value = serde_json::from_slice::<Value>(&rectified).unwrap();
+        let input = value["input"].as_array().unwrap();
+
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[0]["type"], "reasoning");
+        assert_eq!(input[0]["encrypted_content"], "rs_own");
+        assert_eq!(
+            input[1]["output"][1]["encrypted_content"],
+            "enc_own",
+            "the provider's own function output ciphertext must survive"
+        );
+        assert_eq!(
+            input[2]["content"][0]["encrypted_content"],
+            "gAAAA-history",
+            "historical agent_message ciphertext must survive"
+        );
+        assert_eq!(
+            input[3]["id"], "chatcmpl-bad",
+            "compaction-only repair must not touch foreign ids"
+        );
+        assert_eq!(input[4]["type"], "message");
+        assert!(
+            value.get("previous_response_id").is_some(),
+            "the conversation reference must survive"
+        );
+    }
+
+    #[test]
+    fn unrecognized_compaction_detection_matches_foreign_and_payloadless_items() {
+        let own = codex_remote_compaction::build_compaction_item("summary", "fixture-model").unwrap();
+        let own_body = serde_json::to_vec(&json!({"input": [own]})).unwrap();
+        assert!(!request_has_unrecognized_compaction(&own_body));
+
+        assert!(request_has_unrecognized_compaction(
+            br#"{"input":[{"type":"compaction","encrypted_content":"gAAAA-foreign"}]}"#
+        ));
+        assert!(request_has_unrecognized_compaction(
+            br#"{"input":[{"type":"context_compaction"}]}"#
+        ));
+        assert!(!request_has_unrecognized_compaction(
+            br#"{"input":[{"type":"message","role":"user","content":[]}]}"#
+        ));
+    }
+
+    #[test]
+    fn unreadable_agent_task_marker_is_recognized_by_code() {
+        assert!(body_declares_unreadable_agent_task(
+            br#"{"error":{"type":"invalid_request_error","code":"unreadable_encrypted_agent_task","message":"x"}}"#
+        ));
+        assert!(!body_declares_unreadable_agent_task(
+            br#"{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"x"}}"#
+        ));
+        assert!(!body_declares_unreadable_agent_task(br#"{"error":"bad request"}"#));
+        assert!(!body_declares_unreadable_agent_task(b"not-json"));
+    }
+
+    #[test]
+    fn success_envelope_detection_recognizes_opaque_failures_only() {
+        assert!(detect_success_envelope_opaque_error(
+            br#"{"status":"failed","error":{"code":"invalid_encrypted_content","message":"bad"}}"#
+        )
+        .is_some());
+        assert!(detect_success_envelope_opaque_error(
+            br#"{"response":{"status":"failed","error":{"message":"previous encrypted reasoning state could not be verified"}}}"#
+        )
+        .is_some());
+        assert!(detect_success_envelope_opaque_error(
+            br#"{"error":{"code":"invalid_encrypted_content","message":"bad"}}"#
+        )
+        .is_some());
+        assert!(
+            detect_success_envelope_opaque_error(br#"{"status":"completed","output":[]}"#).is_none()
+        );
+        assert!(detect_success_envelope_opaque_error(
+            br#"{"status":"failed","error":{"message":"quota exhausted"}}"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_strips_mismatched_item_ids() {
+        let body = br#"{
+            "model":"gpt-5.6-sol",
+            "input":[
+                {"type":"message","role":"assistant","id":"chatcmpl-1","content":[{"type":"output_text","text":"a"}]},
+                {"type":"message","role":"assistant","id":"msg_abc","content":[{"type":"output_text","text":"b"}]},
+                {"type":"function_call","id":"msg_wrong","call_id":"call_1","name":"shell","arguments":"{}"}
+            ]
+        }"#;
+
+        let rectified = build_responses_encrypted_content_rectified_body(
+            body,
+            &test_rectifier_rejection(true, false, false),
+        )
+            .unwrap()
+            .expect("mismatched ids should be stripped");
+        let value = serde_json::from_slice::<Value>(&rectified).unwrap();
+        let input = value["input"].as_array().unwrap();
+
+        assert!(input[0].get("id").is_none());
+        assert_eq!(input[1]["id"], "msg_abc");
+        assert!(input[2].get("id").is_none());
+        // The pairing key must survive when the id is removed.
+        assert_eq!(input[2]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_matches_plaintext_content_rejection() {
+        let error = br#"{"error":{"message":"[ArrayParam] [input[40].content] [array_above_max_length] Invalid 'input[40].content': array too long. Expected an array with maximum length 0, but got an array with length 1","type":"invalid_request_error","code":"array_above_max_length"}}"#;
+        let detected =
+            detect_responses_encrypted_content_error(400, error).expect("content rejection");
+        assert!(detected.requires_plaintext_reasoning);
+        assert!(
+            !detected.strip_item_ids,
+            "a content rejection must keep ids and previous_response_id"
+        );
+        assert!(!detected.should_cache_cipher);
+
+        // Some relays echo the code in the message and omit the structured field.
+        let message_only = br#"{"error":{"message":"[ArrayParam] [input[2].content] [array_above_max_length] Invalid 'input[2].content': array too long. Expected an array with maximum length 0, but got an array with length 1","type":"invalid_request_error"}}"#;
+        let detected =
+            detect_responses_encrypted_content_error(400, message_only).expect("message rejection");
+        assert!(detected.requires_plaintext_reasoning);
+        assert!(!detected.strip_item_ids);
+        assert!(!detected.should_cache_cipher);
+
+        let with_plaintext = br#"{"input":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"why"}]}]}"#;
+        let without_plaintext = br#"{"input":[{"type":"reasoning","encrypted_content":"gAAAA"}]}"#;
+        assert!(body_carries_plaintext_reasoning(with_plaintext));
+        assert!(!body_carries_plaintext_reasoning(without_plaintext));
+        assert!(opaque_state_retry_allows_request(
+            &detected,
+            Some(with_plaintext.as_slice())
+        ));
+        assert!(!opaque_state_retry_allows_request(
+            &detected,
+            Some(without_plaintext.as_slice())
+        ));
+        assert!(!opaque_state_retry_allows_request(&detected, None));
+        let mut without_gate = detected.clone();
+        without_gate.requires_plaintext_reasoning = false;
+        assert!(opaque_state_retry_allows_request(&without_gate, None));
+    }
+
+    #[test]
+    fn thinking_signature_rectifier_matches_encrypted_reasoning_state_rejection() {
+        let error = br#"{"error":{"message":"previous encrypted reasoning state could not be verified: The encrypted content for item rs_09a093d2 could not be decrypted or parsed","type":"invalid_request_error"}}"#;
+        assert!(should_rectify_encrypted_reasoning_state(400, error));
+        assert!(should_rectify_thinking_signature(400, error));
+        // The same Responses->Anthropic bridge can reject the replayed
+        // signature with the canonical Anthropic wording.
+        assert!(should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#
+        ));
+        assert!(should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"messages: must start with a thinking block"}}"#
+        ));
+        // OpenAI's "signed for another caller" / `store:false` wording.
+        assert!(should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"reasoning `encrypted_content` was not issued to this caller"}}"#
+        ));
+        assert!(should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"Item with id 'rs_1' not found. Items are not persisted when `store` is set to false."}}"#
+        ));
+        assert!(!should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"Invalid request"}}"#
+        ));
+        assert!(!should_rectify_encrypted_reasoning_state(500, error));
+    }
+
+    #[test]
+    fn thinking_signature_rectifier_covers_responses_to_anthropic_targets() {
+        let request = debug_request(
+            br#"{"model":"gpt-5","stream":false,"input":[{"type":"message","role":"user","content":"hi"}]}"#,
+        );
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/responses");
+        let headers = HeaderMap::new();
+
+        assert!(should_attempt_thinking_signature_rectifier(
+            true,
+            AiProtocol::AnthropicMessages,
+            Some(AiProtocol::OpenAiResponses),
+            &request,
+            &route,
+            &headers,
+            400,
+        ));
+        assert!(!should_attempt_thinking_signature_rectifier(
+            true,
+            AiProtocol::OpenAiResponses,
+            Some(AiProtocol::OpenAiResponses),
+            &request,
+            &route,
+            &headers,
+            400,
+        ));
+        assert!(!should_attempt_thinking_signature_rectifier(
+            true,
+            AiProtocol::AnthropicMessages,
+            Some(AiProtocol::AnthropicMessages),
+            &request,
+            &route,
+            &headers,
+            400,
+        ));
+    }
+
+    #[test]
+    fn thinking_signature_rectifier_strips_responses_reasoning_before_conversion() {
+        let request = debug_request(
+            br#"{
+                "model":"gpt-5",
+                "stream":false,
+                "input":[
+                    {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+                    {"type":"reasoning","summary":[{"type":"summary_text","text":"hidden plan"}],"encrypted_content":"ai-toolbox.sig.anthropic:private-signature"},
+                    {"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible"}]}
+                ]
+            }"#,
+        );
+        let conversion_route = Some(ConversionRoute::new(
+            AiProtocol::OpenAiResponses,
+            AiProtocol::AnthropicMessages,
+        ));
+        let original_body = build_upstream_body(
+            &request,
+            "gpt-5",
+            "claude-sonnet-4-6",
+            false,
+            false,
+            GatewayCliKey::Codex,
+            AiProtocol::AnthropicMessages,
+            conversion_route,
+            false,
+        )
+        .unwrap();
+        let rectified_body = build_upstream_body(
+            &request,
+            "gpt-5",
+            "claude-sonnet-4-6",
+            true,
+            false,
+            GatewayCliKey::Codex,
+            AiProtocol::AnthropicMessages,
+            conversion_route,
+            false,
+        )
+        .unwrap();
+
+        let original = serde_json::from_slice::<Value>(&original_body).unwrap();
+        let rectified = serde_json::from_slice::<Value>(&rectified_body).unwrap();
+        assert_eq!(
+            original["messages"][1]["content"][0]["type"], "thinking",
+            "normal conversion should restore the Anthropic thinking block: {original}"
+        );
+        assert_eq!(
+            original["messages"][1]["content"][0]["signature"],
+            "private-signature"
+        );
+        assert!(
+            !rectified.to_string().contains("private-signature"),
+            "rectifier retry should drop the reasoning item before conversion: {rectified}"
+        );
+        assert!(
+            !rectified.to_string().contains("hidden plan"),
+            "rectifier retry should drop the reasoning summary too: {rectified}"
+        );
+        assert!(rectified.to_string().contains("visible"));
+    }
+
+    #[test]
+    fn thinking_signature_rectifier_disables_thinking_for_required_models() {
+        let request = debug_request(
+            br#"{
+                "model":"gpt-5",
+                "stream":false,
+                "reasoning":{"effort":"high"},
+                "input":[
+                    {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+                    {"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"ai-toolbox.sig.anthropic:private-signature"},
+                    {"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_1","output":"ok"}
+                ]
+            }"#,
+        );
+        let conversion_route = Some(ConversionRoute::new(
+            AiProtocol::OpenAiResponses,
+            AiProtocol::AnthropicMessages,
+        ));
+        let body = build_upstream_body(
+            &request,
+            "claude-fable-5-1",
+            "claude-fable-5-1",
+            true,
+            false,
+            GatewayCliKey::Codex,
+            AiProtocol::AnthropicMessages,
+            conversion_route,
+            false,
+        )
+        .expect("the retry must disable thinking when its signed blocks were removed");
+        let value = serde_json::from_slice::<Value>(&body).unwrap();
+        assert!(value.get("thinking").is_none(), "{value}");
+        assert!(
+            !value.to_string().contains("private-signature"),
+            "the rejected signature must not be replayed: {value}"
+        );
     }
 
     #[test]
@@ -27545,26 +28851,34 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             item.get("type").and_then(Value::as_str) == Some("function_call_output")
                 && item.get("call_id").and_then(Value::as_str) == Some("call_1")
         }));
-        assert!(
-            build_responses_encrypted_content_rectified_body(&original_body, false)
-                .unwrap()
-                .is_none()
-        );
+        // The rectifier's all-or-nothing rule drops every reasoning item once a
+        // row is being repaired; it still must not invent cipher fields.
+        let rectified = build_responses_encrypted_content_rectified_body(
+            &original_body,
+            &test_rectifier_rejection(true, false, false),
+        )
+            .unwrap()
+            .expect("reasoning items alone are enough to rebuild the body");
+        let rectified = serde_json::from_slice::<Value>(&rectified).unwrap();
+        assert!(!rectified.to_string().contains("private plan"));
+        assert!(!rectified.to_string().contains(encrypted_content));
+        assert!(rectified.to_string().contains("visible"));
     }
 
     #[test]
     fn responses_encrypted_content_rectifier_skips_unrelated_bodies() {
         assert!(build_responses_encrypted_content_rectified_body(
             br#"{"model":"gpt-5","input":[{"type":"message","role":"user","content":"hi"}]}"#,
-            false
+            &test_rectifier_rejection(true, false, false)
         )
         .unwrap()
         .is_none());
-        assert!(
-            build_responses_encrypted_content_rectified_body(b"not-json", false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(build_responses_encrypted_content_rectified_body(
+            b"not-json",
+            &test_rectifier_rejection(true, false, false)
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
@@ -29286,7 +30600,22 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
         let minimax_prefix = br#"{"error":{"message":"Expected an ID that begins with 'msg_'"}}"#;
         let err2 = detect_responses_encrypted_content_error(400, minimax_prefix).expect("prefix");
-        assert!(err2.strip_item_ids);
+        assert!(!err2.strip_item_ids);
+        let prefix_body = br#"{
+            "previous_response_id":"resp_old",
+            "input":[
+                {"type":"message","id":"abc_msg_1","content":[{"type":"input_text","text":"a"}]},
+                {"type":"message","id":"msg_ok","content":[{"type":"input_text","text":"b"}]}
+            ]
+        }"#;
+        let prefix_rectified =
+            build_responses_encrypted_content_rectified_body(prefix_body, &err2)
+                .unwrap()
+                .expect("mismatched ids should be stripped");
+        let prefix_value: Value = serde_json::from_slice(&prefix_rectified).unwrap();
+        assert!(prefix_value.get("previous_response_id").is_some());
+        assert!(prefix_value["input"][0].get("id").is_none());
+        assert_eq!(prefix_value["input"][1]["id"], "msg_ok");
 
         let func_output_err =
             br#"{"error":{"message":"Encrypted function output content could not be decrypted"}}"#;
@@ -29307,9 +30636,12 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
                 {"type":"item_reference","id":"ir_keep"}
             ]
         }"#;
-        let rectified = build_responses_encrypted_content_rectified_body(body, true)
-            .unwrap()
-            .expect("should rectify");
+        let rectified = build_responses_encrypted_content_rectified_body(
+            body,
+            &test_rectifier_rejection(true, true, false),
+        )
+        .unwrap()
+        .expect("should rectify");
         let parsed: Value = serde_json::from_slice(&rectified).unwrap();
         assert!(parsed.get("previous_response_id").is_none());
         let input = parsed["input"].as_array().unwrap();

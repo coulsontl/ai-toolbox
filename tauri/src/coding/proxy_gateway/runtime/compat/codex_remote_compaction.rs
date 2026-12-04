@@ -348,7 +348,14 @@ pub(super) const COMPACTION_USER_INSTRUCTION: &str = "Produce the continuation s
 
 /// Heading prefixed to a restored summary so the model reads it as background
 /// rather than as its own prior words.
-pub(super) const COMPACTED_CONTEXT_HEADING: &str = "Context summary from previous turns:";
+pub(in crate::coding::proxy_gateway::runtime) const COMPACTED_CONTEXT_HEADING: &str =
+    "Context summary from previous turns:";
+
+/// Stand-in for a historical compaction item whose ciphertext belongs to a
+/// provider this model cannot read. The item is the only carrier of the earlier
+/// conversation, so dropping it silently would make the model repeat work.
+pub(in crate::coding::proxy_gateway::runtime) const OPAQUE_COMPACTION_NOTE: &str =
+    "[earlier conversation was compacted; the summary is stored in a format this model cannot read]";
 
 /// Whether a request is a Codex remote compaction v2 request.
 ///
@@ -423,24 +430,44 @@ pub(super) fn carries_gateway_compaction_capsule(body: &Value) -> bool {
 /// Rewrites a Codex remote compaction request into a plain summarization turn.
 ///
 /// The upstream must see an ordinary chat request: Codex's `compaction_trigger`
-/// is a private control item no third-party provider understands, the tool
-/// inventory is irrelevant to summarizing, and Codex's base instructions would
-/// otherwise make the model resume the coding task instead of summarizing it.
+/// is a private control item no third-party provider understands, tool calls
+/// are disabled while the definitions stay visible (see below), and Codex's
+/// base instructions would otherwise make the model resume the coding task
+/// instead of summarizing it.
 pub(in crate::coding::proxy_gateway::runtime) fn build_compaction_summary_request(
     body: &Value,
 ) -> Option<Value> {
     let mut summary_request = body.clone();
     let object = summary_request.as_object_mut()?;
 
-    for key in [
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-        "response_format",
-        "stop",
-        "previous_response_id",
-    ] {
+    for key in ["response_format", "stop", "previous_response_id"] {
         object.remove(key);
+    }
+
+    // The replayed history may contain `function_call` / `web_search_call`
+    // items; some upstreams reject a request that carries call history but no
+    // tool definitions (cc-switch #7976). Keep the inventory and forbid calls
+    // instead. Without tools there is nothing to gate, so the call-shape
+    // fields are dropped as before.
+    if object.get("tools").is_some() {
+        object.insert("tool_choice".to_string(), Value::String("none".to_string()));
+    } else {
+        object.remove("tool_choice");
+        object.remove("parallel_tool_calls");
+    }
+
+    // A structured-output format would turn the summary into JSON, which the
+    // compaction item cannot carry; leave any other `text` fields alone.
+    let text_is_empty = object
+        .get_mut("text")
+        .and_then(Value::as_object_mut)
+        .map(|text| {
+            text.remove("format");
+            text.is_empty()
+        })
+        .unwrap_or(false);
+    if text_is_empty {
+        object.remove("text");
     }
 
     // Codex's base instructions describe the coding agent, not the summarizer.
@@ -1216,12 +1243,31 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_request_drops_tools_and_replaces_instructions() {
-        let summary = build_compaction_summary_request(&compaction_request()).unwrap();
+    fn the_summary_request_keeps_tools_but_disables_tool_calls() {
+        let mut request = compaction_request();
+        request.as_object_mut().unwrap().insert(
+            "text".to_string(),
+            serde_json::json!({
+                "format": { "type": "json_schema", "name": "summary" },
+                "verbosity": "low",
+            }),
+        );
+        let summary = build_compaction_summary_request(&request).unwrap();
 
-        assert!(summary.get("tools").is_none());
-        assert!(summary.get("tool_choice").is_none());
-        assert!(summary.get("parallel_tool_calls").is_none());
+        assert_eq!(summary.get("tools"), request.get("tools"));
+        assert_eq!(
+            summary.get("tool_choice").and_then(Value::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            summary.get("parallel_tool_calls").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(summary.pointer("/text/format").is_none());
+        assert_eq!(
+            summary.pointer("/text/verbosity").and_then(Value::as_str),
+            Some("low")
+        );
         assert_eq!(
             summary.get("instructions").and_then(Value::as_str),
             Some(COMPACTION_SYSTEM_INSTRUCTION)
@@ -1246,6 +1292,17 @@ mod tests {
                 .and_then(Value::as_str),
             Some(COMPACTION_USER_INSTRUCTION)
         );
+    }
+
+    #[test]
+    fn the_summary_request_without_tools_drops_tool_choice() {
+        let mut request = compaction_request();
+        request.as_object_mut().unwrap().remove("tools");
+        let summary = build_compaction_summary_request(&request).unwrap();
+
+        assert!(summary.get("tools").is_none());
+        assert!(summary.get("tool_choice").is_none());
+        assert!(summary.get("parallel_tool_calls").is_none());
     }
 
     #[test]

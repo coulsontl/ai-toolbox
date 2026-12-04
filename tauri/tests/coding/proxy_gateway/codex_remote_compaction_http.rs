@@ -158,12 +158,17 @@ async fn identity_responses_compaction_is_rewritten_and_sealed() {
             input.last().unwrap()["content"][0]["text"],
             "Produce the continuation summary now."
         );
-        for stripped in ["tools", "tool_choice", "parallel_tool_calls"] {
-            assert!(
-                body.get(stripped).is_none(),
-                "`{stripped}` leaked upstream: {body}"
-            );
-        }
+        assert!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must be kept: {body}"
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!("none"),
+            "the summarizer must not call tools: {body}"
+        );
         let instructions = body["instructions"].as_str().unwrap();
         assert!(
             instructions.contains("continuation summary"),
@@ -426,7 +431,17 @@ async fn a_second_compaction_expands_the_previous_capsule_before_summarizing() {
             json!(false),
             "the summary must be fetched in one piece: {body}"
         );
-        assert!(body.get("tools").is_none(), "tools leaked upstream: {body}");
+        assert!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must be kept: {body}"
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!("none"),
+            "the summarizer must not call tools: {body}"
+        );
         // ...but the item Codex kept from the first compaction is ours.
         assert!(
             !body.to_string().contains(CAPSULE_PREFIX),
@@ -851,7 +866,17 @@ async fn a_reply_without_a_compaction_item_is_retried_as_a_summary() {
             json!(false),
             "the summary must be fetched in one piece: {body}"
         );
-        assert!(body.get("tools").is_none(), "tools leaked upstream: {body}");
+        assert!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must be kept: {body}"
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!("none"),
+            "the summarizer must not call tools: {body}"
+        );
         assert!(
             body["instructions"]
                 .as_str()
@@ -1199,7 +1224,17 @@ async fn a_disabled_passthrough_never_offers_the_trigger() {
             json!(false),
             "the summary must be fetched in one piece: {body}"
         );
-        assert!(body.get("tools").is_none(), "tools leaked upstream: {body}");
+        assert!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must be kept: {body}"
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!("none"),
+            "the summarizer must not call tools: {body}"
+        );
         reply_with(&mut socket, &responses_reply(SUMMARY_TEXT)).await;
         assert_no_further_upstream_request(
             &listener,
