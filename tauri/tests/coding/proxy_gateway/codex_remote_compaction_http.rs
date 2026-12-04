@@ -683,7 +683,15 @@ async fn a_streaming_chat_upstream_still_yields_one_compaction_item() {
     let upstream_url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move {
         let mut socket = accept_upstream(&listener).await;
-        read_mock_request(&mut socket, "/v1/chat/completions ").await;
+        let body = read_mock_request(&mut socket, "/v1/chat/completions ").await;
+        assert!(
+            body.get("tools").is_none(),
+            "a converted summary target must not receive the tool inventory: {body}"
+        );
+        assert!(
+            body.get("tool_choice").is_none(),
+            "a converted summary target must not receive a tool choice: {body}"
+        );
         write_mock_reply(&mut socket, 200, &chat_summary_stream(SUMMARY_TEXT), true).await;
     });
 
@@ -1269,6 +1277,167 @@ async fn a_disabled_passthrough_never_offers_the_trigger() {
             .unwrap()
             .starts_with(CAPSULE_PREFIX),
         "the Gateway must seal its own item: {completed}"
+    );
+
+    upstream.await.unwrap();
+}
+
+/// Some third-party Responses gateways reject the summary turn's
+/// `tool_choice: "none"` with a bare 400 ("Invalid request"). The Gateway drops
+/// only that field and retries once, keeping the tool inventory
+/// (cc-switch `compaction_retry_without_tool_choice`, Kimi For Coding measured).
+#[tokio::test]
+async fn a_summary_turn_rejected_for_tool_choice_is_retried_without_it() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut first = accept_upstream(&listener).await;
+        let first_body = read_mock_request(&mut first, "/v1/responses ").await;
+        assert_eq!(
+            first_body["tool_choice"],
+            json!("none"),
+            "the first summary attempt must forbid tool calls: {first_body}"
+        );
+        assert!(
+            first_body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must travel with the summary: {first_body}"
+        );
+        write_mock_reply(
+            &mut first,
+            400,
+            br#"{"error":{"message":"Invalid request Error","type":"invalid_request_error"}}"#,
+            false,
+        )
+        .await;
+        drop(first);
+
+        let mut retry = accept_upstream(&listener).await;
+        let retry_body = read_mock_request(&mut retry, "/v1/responses ").await;
+        assert!(
+            retry_body.get("tool_choice").is_none(),
+            "the retry must drop tool_choice: {retry_body}"
+        );
+        assert!(
+            retry_body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must survive the retry: {retry_body}"
+        );
+        assert_eq!(
+            retry_body["stream"],
+            json!(false),
+            "the summary is still fetched in one piece: {retry_body}"
+        );
+        reply_with(&mut retry, &responses_reply(SUMMARY_TEXT)).await;
+        assert_no_further_upstream_request(&listener, "one retry is enough").await;
+    });
+
+    let gateway = RunningGateway::new_for_api_format_configured(
+        &upstream_url,
+        "custom",
+        BodyLogging::Disabled,
+        "openai_responses",
+        |settings| settings.codex_compaction_native_passthrough_enabled = false,
+    );
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&compaction_turn(true))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let completed = completed_response(&sse_events(&bytes));
+    assert_eq!(completed["output"][0]["type"], "compaction");
+    assert!(
+        completed["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(CAPSULE_PREFIX),
+        "the Gateway must seal the retried summary: {completed}"
+    );
+
+    upstream.await.unwrap();
+}
+
+/// The same rejection can arrive on the summary retry that follows a refused
+/// native attempt; that site must drop `tool_choice` too.
+#[tokio::test]
+async fn a_refused_native_attempt_retries_the_summary_without_tool_choice() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        // Native attempt: an upstream without v2 answers an ordinary message.
+        let mut native = accept_upstream(&listener).await;
+        let native_body = read_mock_request(&mut native, "/v1/responses ").await;
+        assert!(
+            native_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "compaction_trigger"),
+            "the first attempt must offer the trigger: {native_body}"
+        );
+        reply_with(&mut native, &responses_reply("An ordinary assistant reply")).await;
+        drop(native);
+
+        // The summarizing retry is rejected for its forced tool choice.
+        let mut summary = accept_upstream(&listener).await;
+        let summary_body = read_mock_request(&mut summary, "/v1/responses ").await;
+        assert_eq!(
+            summary_body["tool_choice"],
+            json!("none"),
+            "the summary retry must forbid tool calls: {summary_body}"
+        );
+        write_mock_reply(
+            &mut summary,
+            400,
+            br#"{"error":{"message":"Invalid request Error","type":"invalid_request_error"}}"#,
+            false,
+        )
+        .await;
+        drop(summary);
+
+        // Second summary attempt: the same turn without the rejected field.
+        let mut retry = accept_upstream(&listener).await;
+        let retry_body = read_mock_request(&mut retry, "/v1/responses ").await;
+        assert!(
+            retry_body.get("tool_choice").is_none(),
+            "the retry must drop tool_choice: {retry_body}"
+        );
+        assert!(
+            retry_body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the tool inventory must survive the retry: {retry_body}"
+        );
+        reply_with(&mut retry, &responses_reply(SUMMARY_TEXT)).await;
+        assert_no_further_upstream_request(&listener, "the retry must not loop").await;
+    });
+
+    let gateway = compaction_gateway(&upstream_url);
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&compaction_turn(true))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let completed = completed_response(&sse_events(&bytes));
+    assert_eq!(completed["output"][0]["type"], "compaction");
+    assert!(
+        completed["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(CAPSULE_PREFIX),
+        "the Gateway must seal the retried summary: {completed}"
     );
 
     upstream.await.unwrap();

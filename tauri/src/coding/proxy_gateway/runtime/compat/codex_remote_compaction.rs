@@ -430,12 +430,19 @@ pub(super) fn carries_gateway_compaction_capsule(body: &Value) -> bool {
 /// Rewrites a Codex remote compaction request into a plain summarization turn.
 ///
 /// The upstream must see an ordinary chat request: Codex's `compaction_trigger`
-/// is a private control item no third-party provider understands, tool calls
-/// are disabled while the definitions stay visible (see below), and Codex's
+/// is a private control item no third-party provider understands, and Codex's
 /// base instructions would otherwise make the model resume the coding task
 /// instead of summarizing it.
+///
+/// A native Responses target keeps its tool inventory: replayed
+/// `function_call` / `web_search_call` items reference those definitions, and
+/// some upstreams reject call history without them (cc-switch #7976).
+/// `tool_choice: "none"` forbids new calls instead. A converted target keeps
+/// the older no-tools shape, matching cc-switch's Chat/Anthropic conversion,
+/// which drops the inventory for summarization turns.
 pub(in crate::coding::proxy_gateway::runtime) fn build_compaction_summary_request(
     body: &Value,
+    target_protocol: AiProtocol,
 ) -> Option<Value> {
     let mut summary_request = body.clone();
     let object = summary_request.as_object_mut()?;
@@ -444,14 +451,17 @@ pub(in crate::coding::proxy_gateway::runtime) fn build_compaction_summary_reques
         object.remove(key);
     }
 
-    // The replayed history may contain `function_call` / `web_search_call`
-    // items; some upstreams reject a request that carries call history but no
-    // tool definitions (cc-switch #7976). Keep the inventory and forbid calls
-    // instead. Without tools there is nothing to gate, so the call-shape
-    // fields are dropped as before.
-    if object.get("tools").is_some() {
-        object.insert("tool_choice".to_string(), Value::String("none".to_string()));
+    if target_protocol == AiProtocol::OpenAiResponses {
+        // Without tools there is nothing to gate, so the call-shape fields are
+        // dropped even on a Responses target.
+        if object.get("tools").is_some() {
+            object.insert("tool_choice".to_string(), Value::String("none".to_string()));
+        } else {
+            object.remove("tool_choice");
+            object.remove("parallel_tool_calls");
+        }
     } else {
+        object.remove("tools");
         object.remove("tool_choice");
         object.remove("parallel_tool_calls");
     }
@@ -1252,7 +1262,8 @@ mod tests {
                 "verbosity": "low",
             }),
         );
-        let summary = build_compaction_summary_request(&request).unwrap();
+        let summary =
+            build_compaction_summary_request(&request, AiProtocol::OpenAiResponses).unwrap();
 
         assert_eq!(summary.get("tools"), request.get("tools"));
         assert_eq!(
@@ -1298,11 +1309,30 @@ mod tests {
     fn the_summary_request_without_tools_drops_tool_choice() {
         let mut request = compaction_request();
         request.as_object_mut().unwrap().remove("tools");
-        let summary = build_compaction_summary_request(&request).unwrap();
+        let summary =
+            build_compaction_summary_request(&request, AiProtocol::OpenAiResponses).unwrap();
 
         assert!(summary.get("tools").is_none());
         assert!(summary.get("tool_choice").is_none());
         assert!(summary.get("parallel_tool_calls").is_none());
+    }
+
+    #[test]
+    fn a_converted_summary_request_drops_the_tool_inventory() {
+        // Chat/Anthropic conversion (and its own compaction turns) keeps the
+        // older no-tools shape; only a native Responses target keeps the
+        // inventory (cc-switch #7976).
+        let request = compaction_request();
+        let summary =
+            build_compaction_summary_request(&request, AiProtocol::AnthropicMessages).unwrap();
+
+        assert!(summary.get("tools").is_none());
+        assert!(summary.get("tool_choice").is_none());
+        assert!(summary.get("parallel_tool_calls").is_none());
+        assert_eq!(
+            summary.get("instructions").and_then(Value::as_str),
+            Some(COMPACTION_SYSTEM_INSTRUCTION)
+        );
     }
 
     #[test]
