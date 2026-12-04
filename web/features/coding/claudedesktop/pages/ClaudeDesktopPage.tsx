@@ -105,6 +105,7 @@ import {
   mergeCustomHeadersIntoMeta,
 } from '@/features/coding/shared/providerHeaders/customHeadersUtils';
 import { mergeModelRewritesIntoMeta } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
+import { mergeSkipPrivacyIntoMeta } from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
 import {
   buildFavoriteProviderOptions,
   buildFavoriteProviderStorageKey,
@@ -255,6 +256,7 @@ function buildProviderMeta(
     delete meta.custom_user_agent;
     delete meta.modelRewrites;
     delete meta.model_rewrites;
+    delete meta.skipPrivacy;
     return meta;
   }
 
@@ -286,9 +288,12 @@ function buildProviderMeta(
     delete meta.apiFormat;
   }
 
-  return mergeModelRewritesIntoMeta(
-    mergeCustomHeadersIntoMeta(meta, values.customHeaders ?? { enabled: false, headers: [] }),
-    values.modelRewrites ?? { enabled: false, rewrites: [] },
+  return mergeSkipPrivacyIntoMeta(
+    mergeModelRewritesIntoMeta(
+      mergeCustomHeadersIntoMeta(meta, values.customHeaders ?? { enabled: false, headers: [] }),
+      values.modelRewrites ?? { enabled: false, rewrites: [] },
+    ),
+    values.skipPrivacy === true,
   );
 }
 

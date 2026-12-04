@@ -48,6 +48,12 @@ export interface ClaudeDesktopMeta {
   customHeaders?: CustomHeaderEntry[];
   /** Provider-level exact model rewrite rules applied by the gateway (issue #321). */
   modelRewrites?: ModelRewriteEntry[];
+  /**
+   * Forward this provider's request text without privacy redaction. Only the
+   * provider that actually serves a request applies it; `block` rules still
+   * take precedence. Absent means "redact as usual".
+   */
+  skipPrivacy?: boolean;
   [key: string]: unknown;
 }
 
@@ -164,4 +170,6 @@ export interface ClaudeDesktopFormValues {
   customHeaders?: CustomHeadersState;
   /** Provider-level exact model rewrite rules applied by the gateway (issue #321). */
   modelRewrites?: ModelRewritesState;
+  /** `meta.skipPrivacy`: forward this provider's request text without redaction. */
+  skipPrivacy?: boolean;
 }

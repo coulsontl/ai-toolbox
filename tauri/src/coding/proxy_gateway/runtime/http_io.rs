@@ -249,6 +249,10 @@ pub(super) struct DebugHttpRequest {
 
 pub(super) struct DebugHttpResponse {
     pub(super) privacy: Option<crate::coding::proxy_gateway::privacy::PrivacyRequest>,
+    /// Set when privacy was intentionally skipped for the final attempt. When
+    /// present, `privacy` stays `None`, the response is not restored, and
+    /// observability must not treat the missing mapping as a failure.
+    pub(super) privacy_skip: Option<crate::coding::proxy_gateway::privacy::PrivacySkip>,
     pub(super) status_code: u16,
     pub(super) status_text: String,
     pub(super) headers: Vec<(String, String)>,
@@ -634,6 +638,7 @@ pub(super) fn json_response(
         .unwrap_or_else(|_| br#"{"error":"response_serialize_failed"}"#.to_vec());
     DebugHttpResponse {
         privacy: None,
+        privacy_skip: None,
         status_code,
         status_text: status_text.to_string(),
         headers: vec![("Content-Type".to_string(), "application/json".to_string())],
@@ -693,6 +698,7 @@ pub(super) fn empty_response(
 ) -> DebugHttpResponse {
     DebugHttpResponse {
         privacy: None,
+        privacy_skip: None,
         status_code,
         status_text: status_text.to_string(),
         headers: Vec::new(),
@@ -1538,6 +1544,7 @@ mod tests {
     fn test_streaming_response(chunks: Vec<Result<Vec<u8>, String>>) -> DebugHttpResponse {
         DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: 200,
             status_text: "OK".to_string(),
             headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
@@ -1770,9 +1777,10 @@ mod tests {
     /// but no terminal was delivered, so it must stay countable as a failure.
     #[tokio::test]
     async fn eof_truncated_stream_is_incomplete_without_terminal_delivery() {
-        let (response, result, received) =
-            run_stream_test(vec![Ok(b"data: {\"type\":\"response.created\"}\n\n".to_vec())])
-                .await;
+        let (response, result, received) = run_stream_test(vec![Ok(
+            b"data: {\"type\":\"response.created\"}\n\n".to_vec(),
+        )])
+        .await;
         assert!(result.is_ok());
         assert_eq!(response.stream_outcome, GatewayStreamOutcome::Incomplete);
         assert!(!response.stream_terminal_delivered);

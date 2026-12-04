@@ -18,7 +18,7 @@ use super::providers::{GatewayProviderSelection, UpstreamProvider};
 use super::routes::{match_gateway_route, GatewayRoute};
 use super::{upstream, GatewayRuntimeContext, NEXT_REQUEST_ID};
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
-use crate::coding::proxy_gateway::privacy::PrivacyRequest;
+use crate::coding::proxy_gateway::privacy::{PrivacyRequest, PrivacySkip};
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
     GatewayCliKey, GatewayProviderAttempt, GatewayProxyMode, GatewayRequestKind,
@@ -1013,6 +1013,10 @@ impl PendingTurn {
             attempt_count: 1,
             total_attempt_count: 1,
         }];
+        // `finish` consumes the turn, so a completed WebSocket turn notifies at
+        // most once, matching the HTTP path. Skipped/blocked turns have no
+        // privacy detail with masked values and therefore produce nothing.
+        context.notify_privacy_masked(&self.response);
         record_gateway_observability_with_transport(
             &self.request,
             &self.response,
@@ -1547,6 +1551,11 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
     handshake_attempts: Vec<GatewayProviderAttempt>,
     max_pending_bytes: usize,
 ) -> io::Result<()> {
+    // The pinned provider decides for the whole connection whether privacy is
+    // enforced. `privacy.begin` still runs for a skip provider so `block` rules
+    // keep rejecting before anything is sent.
+    let provider_skips_privacy = provider.meta.skip_privacy;
+    let privacy_enforced = context.privacy.enabled() && !provider_skips_privacy;
     let mut pending = PendingTurns::with_max_pending_bytes(max_pending_bytes);
     let (aux_completion_tx, mut aux_completion_rx) = mpsc::unbounded_channel::<AuxHttpCompletion>();
     let mut shutdown = context.websocket_shutdown.subscribe();
@@ -1838,7 +1847,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             }
                         }
                         if event_type != Some("response.create") {
-                            if context.privacy.enabled() && !value.as_ref().is_some_and(|value| {
+                            if privacy_enforced && !value.as_ref().is_some_and(|value| {
                                 event_type == Some("response.cancel") && value.as_object().is_some_and(|object| object.keys().all(|key| matches!(key.as_str(), "type" | "response_id" | "stream_id" | "event_id")))
                             }) {
                                 let payload = json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"privacy_unsupported_event","message":"Privacy protection supports response.create and response.cancel events"}});
@@ -1875,7 +1884,11 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             body: text.as_bytes().to_vec(),
                         };
                         let connection_scope = format!("{}:{}", connection_id, value.get("stream_id").and_then(Value::as_str).unwrap_or_default());
-                        let privacy = context.privacy.begin("codex", &request.headers, &request.body, Some(&connection_scope));
+                        let privacy_active = context.privacy.enabled();
+                        let privacy = context
+                            .privacy
+                            .begin("codex", &request.headers, &request.body, Some(&connection_scope))
+                            .map(|privacy| if provider_skips_privacy { None } else { privacy });
                         // Resolved once and carried by the turn: the relay
                         // decides how the reply is served from this value, and
                         // the request half must not disagree with it.
@@ -1939,6 +1952,12 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             &upstream_url,
                             requested_model.clone(),
                         );
+                        // A block rejection never reached the provider, so it
+                        // must not be reported as an intentional skip.
+                        if provider_skips_privacy && privacy_active && privacy.is_ok() {
+                            response.privacy_skip =
+                                Some(PrivacySkip::Provider(provider.id.clone()));
+                        }
                         response.privacy = privacy
                             .as_ref()
                             .ok()
@@ -2216,7 +2235,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         );
                     }
                     Some(Ok(other)) => {
-                        if context.privacy.enabled() {
+                        if privacy_enforced {
                             break (GatewayStreamOutcome::Canceled, "privacy_unsupported_event", "Binary data is unsupported while privacy protection is enabled");
                         }
                         if send_message(&mut upstream_socket, other).await.is_err() {
@@ -2353,7 +2372,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         // Late duplicate terminals must not consume or leak into another protected turn.
                         if value.as_ref().and_then(|value| value.pointer("/response/id").or_else(|| value.get("response_id"))).and_then(Value::as_str)
                             .is_some_and(|id| pending.completed.iter().any(|completed| completed == id)
-                                && (context.privacy.enabled() || pending.protected_completed.contains(id))) {
+                                && (privacy_enforced || pending.protected_completed.contains(id))) {
                             continue;
                         }
                         // Determine scope before popping a default-lane terminal.
@@ -2452,7 +2471,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 }
                             }
                         }
-                        let privacy_unscoped = lane.is_none() && (context.privacy.enabled()
+                        let privacy_unscoped = lane.is_none() && (privacy_enforced
                             || pending.lanes.values().flatten().any(|turn| turn.privacy_restorer.is_some()));
                         if privacy_unscoped {
                             outgoing = json!({"type":"error","status":502,"error":{"code":"privacy_unscoped_event","message":"Could not associate an upstream event with its privacy mapping"}}).to_string().into_bytes();
@@ -2670,7 +2689,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         );
                     }
                     Some(Ok(other)) => {
-                        if context.privacy.enabled() || pending.lanes.values().flatten().any(|turn| turn.privacy_restorer.is_some()) {
+                        if privacy_enforced || pending.lanes.values().flatten().any(|turn| turn.privacy_restorer.is_some()) {
                             for turn in pending.lanes.values_mut().flatten() {
                                 if let Some(privacy) = &turn.response.privacy { privacy.fail(); }
                             }

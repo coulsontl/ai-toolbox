@@ -34,6 +34,11 @@ import {
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
 import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrites/ModelRewritesCollapse';
+import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
+import {
+  getSkipPrivacyFromMeta,
+  mergeSkipPrivacyIntoMeta,
+} from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
 import { useGatewaySupportedCliKeys } from '@/features/coding/shared/gateway/useGatewaySupportedCliKeys';
 import {
   CUSTOM_PROVIDER_ENDPOINT_KEY,
@@ -334,6 +339,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
   const [billingConfig, setBillingConfig] = React.useState(() => getBillingConfigFromMeta(provider?.meta));
   const [customHeaders, setCustomHeaders] = React.useState(() => getCustomHeadersFromMeta(provider?.meta));
   const [modelRewrites, setModelRewrites] = React.useState<ModelRewritesState>(() => getModelRewritesFromMeta(provider?.meta));
+  const [skipPrivacy, setSkipPrivacy] = React.useState(() => getSkipPrivacyFromMeta(provider?.meta));
   const gatewayProviderProfilesVersion = React.useSyncExternalStore(
     subscribeGatewayProviderProfiles,
     getGatewayProviderProfilesVersion,
@@ -458,6 +464,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
     setBillingConfig(getBillingConfigFromMeta(provider?.meta));
     setCustomHeaders(getCustomHeadersFromMeta(provider?.meta));
     setModelRewrites(getModelRewritesFromMeta(provider?.meta));
+    setSkipPrivacy(getSkipPrivacyFromMeta(provider?.meta));
 
     if (provider) {
       let settingsConfig: GrokSettingsConfig = {};
@@ -700,6 +707,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
       handleProviderCategoryChange('official');
       setFetchedModels([]);
       setCurrentBaseUrl('');
+      setSkipPrivacy(false);
       form.setFieldsValue({
         category: 'official',
         apiKey: undefined,
@@ -897,25 +905,28 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
         providerEndpointId: selectedEndpoint?.id,
         settingsConfig: finalSettingsConfig,
         apiFormat: selectedApiFormat,
-        meta: mergeModelRewritesIntoMeta(
-          mergeCustomHeadersIntoMeta(
-            mergeBillingConfigIntoMeta(
-              mergeGatewayMetaIntoProviderMeta(
-                provider?.meta,
-                gatewayProfile,
-                gatewayProfile ? undefined : selectedApiFormat,
+        meta: mergeSkipPrivacyIntoMeta(
+          mergeModelRewritesIntoMeta(
+            mergeCustomHeadersIntoMeta(
+              mergeBillingConfigIntoMeta(
+                mergeGatewayMetaIntoProviderMeta(
+                  provider?.meta,
+                  gatewayProfile,
+                  gatewayProfile ? undefined : selectedApiFormat,
+                ),
+                selectedCategory === 'official'
+                  ? { enabled: false, pricingModelSource: 'inherit' }
+                  : billingConfig,
               ),
               selectedCategory === 'official'
-                ? { enabled: false, pricingModelSource: 'inherit' }
-                : billingConfig,
+                ? { enabled: false, headers: [] }
+                : customHeaders,
             ),
             selectedCategory === 'official'
-              ? { enabled: false, headers: [] }
-              : customHeaders,
+              ? { enabled: false, rewrites: [] }
+              : modelRewrites,
           ),
-          selectedCategory === 'official'
-            ? { enabled: false, rewrites: [] }
-            : modelRewrites,
+          selectedCategory !== 'official' && skipPrivacy,
         ),
         notes: submittedValues.notes,
         sourceProviderId: mode === 'import' ? selectedProvider?.id : undefined,
@@ -1328,6 +1339,12 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
             value={modelRewrites}
             onChange={setModelRewrites}
           />
+        </Form.Item>
+      )}
+
+      {!isOfficialMode && gatewaySupportsThisCli && (
+        <Form.Item wrapperCol={sectionWrapperCol}>
+          <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
         </Form.Item>
       )}
 

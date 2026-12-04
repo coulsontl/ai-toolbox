@@ -16,8 +16,17 @@ mod settings_tests;
 #[path = "privacy_tests.rs"]
 mod privacy_tests;
 
+#[path = "privacy_skip_tests.rs"]
+mod privacy_skip_tests;
+
+#[path = "route_to_tests.rs"]
+mod route_to_tests;
+
 #[path = "privacy_matrix_tests.rs"]
 mod privacy_matrix_tests;
+
+#[path = "plugin_model_tests.rs"]
+mod plugin_model_tests;
 
 fn test_context(
     upstream_url: &str,

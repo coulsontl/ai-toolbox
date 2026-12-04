@@ -510,6 +510,12 @@ pub struct ProviderGatewayMeta {
     /// endpoint and credentials are resolved from the plugin host per request.
     #[serde(default, rename = "pluginProvider", alias = "plugin_provider")]
     pub plugin_provider: Option<PluginProviderRef>,
+    /// User opt-in that lets this provider receive the request unredacted.
+    /// Privacy `block` rules still reject at `privacy.begin` before any
+    /// provider is chosen; this flag only skips masking and response
+    /// restoration. Request details never store its bodies or headers.
+    #[serde(default, alias = "skipPrivacy")]
+    pub skip_privacy: bool,
 }
 
 /// One user-defined exact model rewrite rule: when the CLI requests `from`
@@ -692,6 +698,7 @@ impl Default for ProviderGatewayMeta {
             model_service_tiers: None,
             declared_models: Vec::new(),
             plugin_provider: None,
+            skip_privacy: false,
         }
     }
 }

@@ -26,6 +26,10 @@ import {
   type GatewayProviderModelRewritesMeta,
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
+import {
+  getSkipPrivacyFromMeta,
+  mergeSkipPrivacyIntoMeta,
+} from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
 import { API_FORMAT_VALUES, parseModelIds } from '../utils/agentProviderForm';
 
 /**
@@ -107,6 +111,7 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
   const [modelRewrites, setModelRewrites] = React.useState<ModelRewritesState>(
     () => getModelRewritesFromMeta(),
   );
+  const [skipPrivacy, setSkipPrivacy] = React.useState(false);
 
   const labelCol = { span: language === 'zh-CN' ? 4 : 6 };
   const wrapperCol = { span: 20 };
@@ -152,6 +157,7 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
     setBillingConfig(getBillingConfigFromMeta(meta ?? undefined));
     setCustomHeaders(getCustomHeadersFromMeta(meta));
     setModelRewrites(getModelRewritesFromMeta(meta));
+    setSkipPrivacy(getSkipPrivacyFromMeta(meta));
   }, [form, isCopy, open, provider]);
 
   /**
@@ -168,14 +174,18 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
     }
     // Chain the subset merges so each helper only rewrites its own keys.
     // `null` (rather than `undefined`) tells the backend to clear the metadata
-    // when the user emptied every gateway section.
-    const meta = mergeModelRewritesIntoMeta(
+    // when the user emptied every gateway section. Skip-privacy is gateway-only
+    // metadata, so a mode without a gateway write path leaves it untouched.
+    const gatewayMeta = mergeModelRewritesIntoMeta(
       mergeCustomHeadersIntoMeta(
         mergeBillingConfigIntoMeta(provider?.meta ?? undefined, billingConfig),
         customHeaders,
       ),
       modelRewrites,
     );
+    const meta = isGatewayMode
+      ? mergeSkipPrivacyIntoMeta(gatewayMeta, skipPrivacy)
+      : gatewayMeta;
     const submitted: AgentProviderFormValues = {
       ...values,
       meta: (meta ?? null) as Record<string, unknown> | null,
@@ -272,6 +282,9 @@ const AgentProviderFormModal: React.FC<AgentProviderFormModalProps> = ({
             modelRewrites={modelRewrites}
             onModelRewritesChange={setModelRewrites}
             showModelServiceTiers={false}
+            showSkipPrivacy={isGatewayMode}
+            skipPrivacy={skipPrivacy}
+            onSkipPrivacyChange={setSkipPrivacy}
             showNotes
             notesRows={2}
             notesResetKey={notesResetKey}

@@ -45,10 +45,10 @@ use super::routes::{
 use super::side_stores::{
     record_gemini_sse_stream, record_responses_sse_stream, GeminiShadowSessionKey,
 };
-use super::GatewayRuntimeContext;
+use super::{GatewayRuntimeContext, ProviderCandidates};
 use super::{cache_injector, thinking_budget};
 use crate::coding::proxy_gateway::model_health::{self, GatewayFailureKind};
-use crate::coding::proxy_gateway::privacy::PrivacyRequest;
+use crate::coding::proxy_gateway::privacy::{PrivacyRequest, PrivacySkip};
 use crate::coding::proxy_gateway::transformer::{
     anthropic_thinking_cannot_be_disabled, append_utf8_safe, check_lossy_conversion,
     convert_error_response_body, convert_request_body_with_context,
@@ -1742,8 +1742,12 @@ pub(super) async fn route_request_with_options(
     }
 
     if let Some(plugin_route) = match_plugin_route(&request.path) {
-        return route_plugin_request(request, context, &plugin_route, options.is_loopback_peer)
-            .await;
+        let response =
+            route_plugin_request(request, context, &plugin_route, options.is_loopback_peer).await;
+        // Plugin inference shares the privacy policy; notify once per finished
+        // request after its response (including the privacy mapping) is built.
+        context.notify_privacy_masked(&response);
+        return response;
     }
 
     let route = if let Some(agent_route) = match_agent_route(&request.path) {
@@ -1899,16 +1903,33 @@ pub(super) async fn route_request_with_options(
             );
         }
     };
+    // `route_to` only applies when the policy snapshot would actually mask a
+    // value and every provider the target model can reach is `skip_privacy`.
+    // Any uncertainty keeps the original request and normal redaction.
+    let route_to = match privacy.as_ref() {
+        Some(privacy) => apply_route_to(request, &route, privacy, db, context, options).await,
+        None => None,
+    };
+    let (forward_request, forward_route, forward_privacy) = match route_to.as_ref() {
+        Some((rewritten_request, rewritten_route, _)) => {
+            (rewritten_request, rewritten_route, None)
+        }
+        None => (request, &route, privacy.as_ref()),
+    };
     let mut response = forward_to_upstream(
-        request,
+        forward_request,
         db,
         context,
-        &route,
+        forward_route,
         options,
-        privacy.as_ref(),
+        forward_privacy,
         &middleware_state,
     )
     .await;
+    if let Some((_, _, target)) = route_to.as_ref() {
+        // The skip is intentional whether the upstream call succeeds or fails.
+        response.privacy_skip = Some(PrivacySkip::RouteTo(target.clone()));
+    }
     if let Some(task) = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
         .then(|| {
             crate::coding::proxy_gateway::runtime::compat::codex_aux_task::classify_codex_aux_task(
@@ -1938,63 +1959,188 @@ pub(super) async fn route_request_with_options(
             });
         }
     }
-    if let Some(privacy) = privacy {
-        privacy.set_usage_provider(response.provider_type.clone());
-        privacy.set_usage_gateway_generated(matches!(
-            (response.source_protocol, response.target_protocol),
-            (Some(source), Some(target)) if source != target
-        ));
-        if let Some(stream) = response.body_stream.take() {
-            response.body_stream = Some(
-                crate::coding::proxy_gateway::privacy::stream::restore_sse_stream(
-                    stream,
-                    privacy.clone(),
-                ),
-            );
-        } else {
-            match restore_response_body(
-                &privacy,
-                &response.body,
-                response.status_code,
-                &response.headers,
-            ) {
-                Ok(body) => {
-                    let original = std::mem::replace(&mut response.body, body);
-                    if original != response.body && response.upstream_response_body.is_none() {
-                        response.upstream_response_body_bytes = original.len() as u64;
-                        response.upstream_response_body = Some(original);
+    // An intentional skip (provider `skip_privacy`, or later `route_to`) keeps
+    // the upstream response untouched and attaches `privacy_skip` instead of a
+    // mapping. The request mapping is dropped with this branch on purpose.
+    if response.privacy_skip.is_none() {
+        if let Some(privacy) = privacy {
+            privacy.set_usage_provider(response.provider_type.clone());
+            privacy.set_usage_gateway_generated(matches!(
+                (response.source_protocol, response.target_protocol),
+                (Some(source), Some(target)) if source != target
+            ));
+            if let Some(stream) = response.body_stream.take() {
+                response.body_stream = Some(
+                    crate::coding::proxy_gateway::privacy::stream::restore_sse_stream(
+                        stream,
+                        privacy.clone(),
+                    ),
+                );
+            } else {
+                match restore_response_body(
+                    &privacy,
+                    &response.body,
+                    response.status_code,
+                    &response.headers,
+                ) {
+                    Ok(body) => {
+                        let original = std::mem::replace(&mut response.body, body);
+                        if original != response.body && response.upstream_response_body.is_none() {
+                            response.upstream_response_body_bytes = original.len() as u64;
+                            response.upstream_response_body = Some(original);
+                        }
+                        response.response_body_bytes = response.body.len() as u64;
+                        response.headers.retain(|(name, _)| {
+                            !name.eq_ignore_ascii_case("content-length")
+                                && !name.eq_ignore_ascii_case("etag")
+                        });
                     }
-                    response.response_body_bytes = response.body.len() as u64;
-                    response.headers.retain(|(name, _)| {
-                        !name.eq_ignore_ascii_case("content-length")
-                            && !name.eq_ignore_ascii_case("etag")
-                    });
-                }
-                Err(error) => {
-                    privacy.fail();
-                    if response.upstream_url.is_some() && response.upstream_status_code.is_none() {
-                        response.upstream_status_code = Some(response.status_code);
+                    Err(error) => {
+                        privacy.fail();
+                        if response.upstream_url.is_some()
+                            && response.upstream_status_code.is_none()
+                        {
+                            response.upstream_status_code = Some(response.status_code);
+                        }
+                        response.status_code = 502;
+                        response.status_text = "Bad Gateway".into();
+                        response.body =
+                            privacy_error_value(&route, 502, "privacy_restore_failed", &error)
+                                .to_string()
+                                .into_bytes();
+                        response.response_body_bytes = response.body.len() as u64;
+                        response.headers =
+                            vec![("Content-Type".into(), "application/json".into())];
+                        response.error_category = Some("privacy_restore_failed".into());
+                        response.note = error;
                     }
-                    response.status_code = 502;
-                    response.status_text = "Bad Gateway".into();
-                    response.body =
-                        privacy_error_value(&route, 502, "privacy_restore_failed", &error)
-                            .to_string()
-                            .into_bytes();
-                    response.response_body_bytes = response.body.len() as u64;
-                    response.headers = vec![("Content-Type".into(), "application/json".into())];
-                    response.error_category = Some("privacy_restore_failed".into());
-                    response.note = error;
                 }
             }
+            response.privacy = Some(privacy);
         }
-        response.privacy = Some(privacy);
+    }
+    // One notification per finished request. Connectivity tests carry a
+    // provider override and are not user traffic, so they stay silent.
+    if options.provider_override_id.is_none() {
+        context.notify_privacy_masked(&response);
     }
     apply_response_middleware(context, request, &route, &mut response, &middleware_state).await;
     let mut response =
         finalize_middleware_response(response, middleware_request.as_ref(), &middleware_state);
     settle_gateway_hook_run(gateway_hook_run, request, &route, &mut response);
     response
+}
+
+/// Re-route a request to the policy's `route_to` model when redaction would
+/// actually change it. The caller then forwards the returned request without a
+/// privacy mapping and marks the response as an intentional skip.
+///
+/// Only standard CLI HTTP routes are eligible: agent/plugin routes borrow a
+/// `cli_key`, and connectivity tests pin a provider and model on purpose.
+async fn apply_route_to(
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    privacy: &PrivacyRequest,
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> Option<(DebugHttpRequest, GatewayRoute, String)> {
+    let target = privacy.route_to()?;
+    if route.is_agent()
+        || route.plugin_provider_id.is_some()
+        || options.provider_override_id.is_some()
+    {
+        return None;
+    }
+    if !privacy.route_to_would_mask(&request.body).unwrap_or(false) {
+        return None;
+    }
+    let (rewritten_request, rewritten_route) =
+        rewrite_request_model_for_route_to(request, route, target)?;
+    // Every provider the target could reach must skip masking; otherwise the
+    // request keeps its original route and is redacted normally.
+    if !route_to_target_is_safe(target, &rewritten_route, db, context).await {
+        return None;
+    }
+    Some((rewritten_request, rewritten_route, target.to_string()))
+}
+
+/// Rewrite the request-side model entry so the normal forwarding path selects
+/// the `route_to` target. Non-Gemini protocols carry the model in the JSON
+/// body; Gemini carries it in the path (and optionally the body too). Any
+/// shape that cannot be rewritten unambiguously fails the route.
+fn rewrite_request_model_for_route_to(
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    target: &str,
+) -> Option<(DebugHttpRequest, GatewayRoute)> {
+    let mut value: Value = serde_json::from_slice(&request.body).ok()?;
+    let object = value.as_object_mut()?;
+    let body_has_model = object.contains_key("model");
+    let mut request = request.clone();
+    let mut route = route.clone();
+    if body_has_model {
+        object.insert("model".to_string(), Value::String(target.to_string()));
+        request.body = serde_json::to_vec(&value).ok()?;
+    }
+    let gemini = matches!(
+        route.cli_key,
+        GatewayCliKey::Gemini | GatewayCliKey::Antigravity
+    );
+    if gemini {
+        route.forwarded_path = rewrite_gemini_path_model_segment(&route.forwarded_path, target)?;
+    } else if !body_has_model {
+        return None;
+    }
+    let expected = if gemini {
+        strip_one_m_context_marker(target)
+    } else {
+        target
+    };
+    if extract_requested_model(&request, &route).as_deref() != Some(expected) {
+        return None;
+    }
+    Some((request, route))
+}
+
+/// Conservative target check: load the same candidates `forward_to_upstream`
+/// would use and require every possible attempt to be marked `skip_privacy`.
+async fn route_to_target_is_safe(
+    target: &str,
+    route: &GatewayRoute,
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+) -> bool {
+    match context.load_candidate_providers(db, route.cli_key).await {
+        Ok(candidates) => route_to_candidates_are_safe(target, candidates),
+        Err(_) => false,
+    }
+}
+
+fn route_to_candidates_are_safe(target: &str, candidates: ProviderCandidates) -> bool {
+    if candidates.providers.is_empty() {
+        return false;
+    }
+    // A model router is itself a routing layer: its targets cannot be proven
+    // statically, so a router candidate always makes the target unsafe.
+    if candidates
+        .providers
+        .iter()
+        .any(is_model_router_upstream_provider)
+    {
+        return false;
+    }
+    let providers = match candidates.selection {
+        Some(selection) if selection.mode == GatewayProxyMode::Aggregate => {
+            match resolve_aggregate_request_candidates(target, &selection, candidates.providers, true)
+            {
+                Ok(aggregate) => aggregate.providers,
+                Err(_) => return false,
+            }
+        }
+        _ => candidates.providers,
+    };
+    !providers.is_empty() && providers.iter().all(|provider| provider.meta.skip_privacy)
 }
 
 /// Answer `/mcp/plugins` (and its Magpie alias) in-process. The plugin tools
@@ -5460,6 +5606,15 @@ async fn forward_to_upstream(
                     .into_owned();
             let mut provider =
                 effective_upstream_provider_for_request(&provider, &upstream_model_id);
+            // `skip_privacy` is per attempt: the provider that actually serves
+            // this attempt decides whether masking/restoration applies. Block
+            // rules already ran in `privacy.begin` before provider selection.
+            // `skip_privacy` is a privacy-policy opt-out: with privacy disabled
+            // (or a bodyless request that never had a mapping) there is nothing
+            // to skip, and the marker must not change normal log behavior.
+            let privacy_skip = (privacy.is_some() && provider.meta.skip_privacy)
+                .then(|| PrivacySkip::Provider(provider.id.clone()));
+            let attempt_privacy = if privacy_skip.is_some() { None } else { privacy };
             match send_upstream_request(
                 context,
                 request,
@@ -5477,13 +5632,14 @@ async fn forward_to_upstream(
                 app_config.non_streaming_timeout_secs,
                 app_config.streaming_idle_timeout_secs,
                 upstream_response_snapshot_limit,
-                privacy,
+                attempt_privacy,
                 middleware_state,
                 None,
             )
             .await
             {
                 Ok(mut response) => {
+                    response.privacy_skip = privacy_skip.clone();
                     response.cli_key = Some(route.cli_key);
                     response.provider_id = Some(provider.id.clone());
                     response.provider_name = Some(provider.name.clone());
@@ -5701,6 +5857,7 @@ async fn forward_to_upstream(
                             provider_retry_count.saturating_add(1),
                             attempted_provider_count > 1,
                         );
+                        response.privacy_skip = privacy_skip.clone();
                         response.provider_attempts = provider_attempts;
                         return response;
                     }
@@ -5741,6 +5898,7 @@ async fn forward_to_upstream(
                     response.attempt_count = attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
                     response.failover = attempted_provider_count > 1;
+                    response.privacy_skip = privacy_skip.clone();
                     provider_attempts.push(provider_attempt_log(&response));
                     last_failure_response = Some(response);
                     if can_retry_current_provider(
@@ -8334,6 +8492,7 @@ async fn build_gateway_response(
 
         return Ok(DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or("Unknown").to_string(),
             headers: response_headers,
@@ -8528,6 +8687,7 @@ async fn build_gateway_response(
         };
         let gateway_response = DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or("Unknown").to_string(),
             headers: response_headers,
@@ -8788,6 +8948,7 @@ async fn build_gateway_response(
 
     let gateway_response = DebugHttpResponse {
         privacy: None,
+        privacy_skip: None,
         status_code: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or("Unknown").to_string(),
         headers: response_headers,
@@ -11251,6 +11412,7 @@ fn buffered_gateway_response(
         .unwrap_or(0);
     DebugHttpResponse {
         privacy: None,
+        privacy_skip: None,
         status_code,
         status_text,
         headers,
@@ -11447,6 +11609,9 @@ fn streaming_first_chunk_failure_response(
     failure_response.aux_task = response.aux_task;
     failure_response.aux_route_source = response.aux_route_source;
     failure_response.auxiliary = response.auxiliary;
+    // The failure belongs to the same attempt, so an intentional skip stays
+    // visible to observability (which must not log the raw error body).
+    failure_response.privacy_skip = response.privacy_skip;
     failure_response
 }
 
@@ -11498,6 +11663,7 @@ fn empty_success_failure_response(
     failure_response.aux_task = response.aux_task;
     failure_response.aux_route_source = response.aux_route_source;
     failure_response.auxiliary = response.auxiliary;
+    failure_response.privacy_skip = response.privacy_skip;
     failure_response
 }
 
@@ -15437,6 +15603,7 @@ fn apply_codex_official_responses_body_compat(object: &mut serde_json::Map<Strin
             .entry("summary".to_string())
             .or_insert_with(|| Value::String("auto".to_string()));
     }
+
     scrub_codex_official_replayed_state(object);
 }
 
@@ -23022,6 +23189,7 @@ data: {data}\r\n\r\n"
     fn protocol_error_debug_response(body: &[u8]) -> DebugHttpResponse {
         DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: 200,
             status_text: "OK".to_string(),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
@@ -25751,6 +25919,7 @@ data: {data}\r\n\r\n"
         .to_vec())]));
         let mut response = DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: 200,
             status_text: "OK".to_string(),
             headers: vec![(CONTENT_TYPE.to_string(), "text/event-stream".to_string())],
@@ -26128,6 +26297,7 @@ data: {data}\r\n\r\n"
         ]));
         let mut response = DebugHttpResponse {
             privacy: None,
+            privacy_skip: None,
             status_code: 200,
             status_text: "OK".to_string(),
             headers: vec![(CONTENT_TYPE.to_string(), "text/event-stream".to_string())],
@@ -33215,6 +33385,332 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let request_body = request.split("\r\n\r\n").nth(1).expect("request body");
         let sent: Value = serde_json::from_str(request_body).expect("request body json");
         assert_eq!(sent["model"], "vendor-model");
+    }
+
+    // ---- M4d: route_to model rewriting and target safety -------------------
+
+    fn skip_privacy_provider(id: &str) -> UpstreamProvider {
+        let mut provider = provider_for_cli(GatewayCliKey::Codex);
+        provider.id = id.to_string();
+        provider.name = format!("Provider {id}");
+        provider.meta.skip_privacy = true;
+        provider
+    }
+
+    fn route_to_candidates(
+        selection: Option<GatewayProviderSelection>,
+        providers: Vec<UpstreamProvider>,
+    ) -> ProviderCandidates {
+        ProviderCandidates {
+            selection,
+            providers,
+        }
+    }
+
+    #[test]
+    fn route_to_rewrite_updates_the_json_body_model_for_every_protocol() {
+        for (cli_key, path) in [
+            (GatewayCliKey::Claude, "/v1/messages"),
+            (GatewayCliKey::Codex, "/v1/responses"),
+            (GatewayCliKey::Kimi, "/v1/chat/completions"),
+        ] {
+            let route = gateway_route(cli_key, path);
+            let request =
+                debug_request(br#"{"model":"old-model","max_tokens":8,"messages":[]}"#);
+            let (rewritten, rewritten_route) =
+                rewrite_request_model_for_route_to(&request, &route, "target-model")
+                    .expect("body model must be rewritable");
+            assert_eq!(rewritten_route, route);
+            let value: Value = serde_json::from_slice(&rewritten.body).unwrap();
+            assert_eq!(value["model"], "target-model");
+            assert_eq!(value["max_tokens"], 8);
+            assert_eq!(
+                extract_requested_model(&rewritten, &rewritten_route).as_deref(),
+                Some("target-model")
+            );
+        }
+    }
+
+    #[test]
+    fn route_to_rewrite_handles_gemini_path_and_body_models() {
+        // Path-only Gemini requests keep their body bytes; only the path changes.
+        let route = gateway_route(
+            GatewayCliKey::Gemini,
+            "/v1beta/models/old-model:generateContent",
+        );
+        let request = debug_request(br#"{"contents":[]}"#);
+        let (rewritten, rewritten_route) =
+            rewrite_request_model_for_route_to(&request, &route, "target-model")
+                .expect("gemini path must be rewritable");
+        assert_eq!(rewritten.body, request.body);
+        assert!(rewritten_route
+            .forwarded_path
+            .contains("/models/target-model:"));
+        assert_eq!(
+            extract_requested_model(&rewritten, &rewritten_route).as_deref(),
+            Some("target-model")
+        );
+
+        // A body model is rewritten too when present.
+        let request = debug_request(br#"{"model":"old-model","contents":[]}"#);
+        let (rewritten, rewritten_route) =
+            rewrite_request_model_for_route_to(&request, &route, "target-model").unwrap();
+        let value: Value = serde_json::from_slice(&rewritten.body).unwrap();
+        assert_eq!(value["model"], "target-model");
+        assert!(rewritten_route
+            .forwarded_path
+            .contains("/models/target-model:"));
+
+        // The `[1m]` context marker is stripped from the forwarded path.
+        let route = gateway_route(
+            GatewayCliKey::Antigravity,
+            "/v1beta/models/old-model:streamGenerateContent",
+        );
+        let request = debug_request(br#"{"contents":[]}"#);
+        let (rewritten, rewritten_route) =
+            rewrite_request_model_for_route_to(&request, &route, "target-model[1m]").unwrap();
+        assert!(rewritten_route
+            .forwarded_path
+            .contains("/models/target-model:"));
+        assert_eq!(
+            extract_requested_model(&rewritten, &rewritten_route).as_deref(),
+            Some("target-model")
+        );
+    }
+
+    #[test]
+    fn route_to_rewrite_rejects_shapes_it_cannot_rewrite() {
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/responses");
+        assert!(rewrite_request_model_for_route_to(
+            &debug_request(br#"{"input":"hello"}"#),
+            &route,
+            "target-model",
+        )
+        .is_none());
+        assert!(rewrite_request_model_for_route_to(
+            &debug_request(b"not json"),
+            &route,
+            "target-model",
+        )
+        .is_none());
+
+        let route = gateway_route(GatewayCliKey::Gemini, "/v1beta/models");
+        assert!(rewrite_request_model_for_route_to(
+            &debug_request(br#"{"contents":[]}"#),
+            &route,
+            "target-model",
+        )
+        .is_none());
+
+        // `rewrite_gemini_path_model_segment` returns None when the path has no
+        // model segment or already names the target; both count as failures.
+        let route = gateway_route(
+            GatewayCliKey::Gemini,
+            "/v1beta/models/target-model:generateContent",
+        );
+        assert!(rewrite_request_model_for_route_to(
+            &debug_request(br#"{"contents":[]}"#),
+            &route,
+            "target-model",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn route_to_candidates_require_every_candidate_to_skip_privacy() {
+        let skip_a = skip_privacy_provider("a");
+        let skip_b = skip_privacy_provider("b");
+        assert!(route_to_candidates_are_safe(
+            "target-model",
+            route_to_candidates(None, vec![skip_a.clone(), skip_b.clone()]),
+        ));
+
+        let mut masked_b = skip_b;
+        masked_b.meta.skip_privacy = false;
+        assert!(!route_to_candidates_are_safe(
+            "target-model",
+            route_to_candidates(None, vec![skip_a, masked_b]),
+        ));
+        assert!(!route_to_candidates_are_safe(
+            "target-model",
+            route_to_candidates(None, Vec::new()),
+        ));
+    }
+
+    #[test]
+    fn route_to_aggregate_resolution_governs_the_skip_check() {
+        let mut site_a = declaring_codex_site("site-a", "Site A", &["gpt-5.6-terra"]);
+        site_a.meta.skip_privacy = true;
+        let mut site_b = declaring_codex_site("site-b", "Site B", &["gpt-5.6-terra"]);
+        site_b.meta.skip_privacy = false;
+        let selection = aggregate_route_selection(&["site-a", "site-b"], false);
+
+        // An explicit target site keeps only that site as the attempt provider.
+        assert!(route_to_candidates_are_safe(
+            "site-a.gpt-5.6-terra",
+            route_to_candidates(
+                Some(selection.clone()),
+                vec![site_a.clone(), site_b.clone()],
+            ),
+        ));
+
+        // A bare unknown model resolves to no site.
+        assert!(!route_to_candidates_are_safe(
+            "ghost-model",
+            route_to_candidates(
+                Some(selection.clone()),
+                vec![site_a.clone(), site_b.clone()],
+            ),
+        ));
+
+        // The resolved target site must itself skip privacy.
+        let mut masked_site = site_a;
+        masked_site.meta.skip_privacy = false;
+        assert!(!route_to_candidates_are_safe(
+            "site-a.gpt-5.6-terra",
+            route_to_candidates(Some(selection), vec![masked_site]),
+        ));
+    }
+
+    #[test]
+    fn route_to_rejects_model_router_candidates() {
+        let mut router = skip_privacy_provider("router");
+        router.plugin_provider = Some(PluginProviderRef {
+            plugin_spec: crate::plugins::model_router::MODEL_ROUTER_PLUGIN_SPEC.to_string(),
+            provider_id: crate::plugins::model_router::MODEL_ROUTER_PROVIDER_ID.to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        });
+        assert!(!route_to_candidates_are_safe(
+            "target-model",
+            route_to_candidates(
+                None,
+                vec![skip_privacy_provider("normal"), router],
+            ),
+        ));
+    }
+
+    fn insert_route_to_provider(db: &SqliteDbState, skip_privacy: bool, sort_index: i64) {
+        use crate::db::helpers::db_create;
+        use crate::db::schema::{Cli, DbTable};
+        db.with_conn(|conn| {
+            db_create(
+                conn,
+                DbTable::CliProvider(Cli::Codex),
+                &json!({
+                    "name": format!("route-provider-{sort_index}"),
+                    "category": "custom",
+                    "is_applied": true,
+                    "is_disabled": false,
+                    "settings_config": json!({
+                        "auth": {"OPENAI_API_KEY": "upstream-test-key"},
+                        "config": "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"https://api.example.com/v1\"\nwire_api = \"responses\"\n",
+                    })
+                    .to_string(),
+                    "extra_settings_config": "{}",
+                    "sort_index": sort_index,
+                    "meta": {"apiFormat": "openai_responses", "skipPrivacy": skip_privacy},
+                }),
+            )
+        })
+        .expect("insert route_to provider");
+    }
+
+    #[tokio::test]
+    async fn apply_route_to_skips_agent_plugin_and_provider_override_routes() {
+        use crate::coding::proxy_gateway::privacy::{
+            CompiledPolicy, PrivacyCustomRule, PrivacyRuleKind, PrivacyRuntime, PrivacySettings,
+        };
+
+        let runtime = PrivacyRuntime::new(None, None);
+        let mut settings = PrivacySettings {
+            enabled: true,
+            ..PrivacySettings::default()
+        };
+        settings.route_to = Some("target-model".into());
+        settings.rules.custom.push(PrivacyCustomRule {
+            id: "route".into(),
+            name: "Route".into(),
+            enabled: true,
+            kind: PrivacyRuleKind::Literal,
+            pattern: "secret-value".into(),
+            priority: 200,
+            value_kind: "CUSTOM".into(),
+        });
+        runtime.publish(CompiledPolicy::compile(&settings).unwrap());
+        let body = br#"{"model":"test-model","input":"secret-value"}"#;
+        let privacy = runtime
+            .begin("codex", &[], body, None)
+            .unwrap()
+            .expect("privacy request");
+        let request = debug_request(body);
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/responses");
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_route_to_provider(&db, true, 0);
+        let context =
+            GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db.clone()), None);
+        let options = GatewayRequestOptions::default();
+
+        let (rewritten, _, target) =
+            apply_route_to(&request, &route, &privacy, &db, &context, &options)
+                .await
+                .expect("a fully skip_privacy target must be routable");
+        assert_eq!(target, "target-model");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rewritten.body).unwrap()["model"],
+            "target-model"
+        );
+
+        let mut agent_route = route.clone();
+        agent_route.agent_id = Some("demo-agent".into());
+        assert!(
+            apply_route_to(&request, &agent_route, &privacy, &db, &context, &options)
+                .await
+                .is_none(),
+            "agent routes must never be re-routed"
+        );
+
+        let mut plugin_route = route.clone();
+        plugin_route.plugin_provider_id = Some("demo-plugin".into());
+        assert!(
+            apply_route_to(&request, &plugin_route, &privacy, &db, &context, &options)
+                .await
+                .is_none(),
+            "plugin routes must never be re-routed"
+        );
+
+        let override_options = GatewayRequestOptions {
+            provider_override_id: Some("p1".into()),
+            ..GatewayRequestOptions::default()
+        };
+        assert!(
+            apply_route_to(&request, &route, &privacy, &db, &context, &override_options)
+                .await
+                .is_none(),
+            "connectivity tests must keep their pinned provider and model"
+        );
+
+        let unsafe_db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_route_to_provider(&unsafe_db, false, 0);
+        let unsafe_context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings::default(),
+            Some(unsafe_db.clone()),
+            None,
+        );
+        assert!(
+            apply_route_to(
+                &request,
+                &route,
+                &privacy,
+                &unsafe_db,
+                &unsafe_context,
+                &options,
+            )
+            .await
+            .is_none(),
+            "a masked candidate must keep the original route"
+        );
     }
 }
 

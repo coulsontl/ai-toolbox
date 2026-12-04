@@ -33,8 +33,8 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 
 安装时宿主会探测并持久化 `contributions`：`hasHooks` / `hooksEntry`、`hasPanels`、`hasActions`、`hasReplaces`、`hasAgent`、`hasPrivacyModels` 与 `unsupportedFeatures`。
 
-- `hooks`、`panels`、`actions` 已接入宿主。
-- `replaces`、`agent`、`privacyModels` 仍属本版本不消费的能力，会按固定顺序进入 `unsupportedFeatures`。
+- `hooks`、`panels`、`actions` 与合法 `magpie.privacyModels` launcher 已接入宿主。
+- `replaces`、`agent` 仍属本版本不消费的能力，会按固定顺序进入 `unsupportedFeatures`；`privacyModels` 只有在非空声明无法解析成 `{command,args}` launcher 时才进入该列表。
 - 安装成功但存在 `unsupportedFeatures` 时，插件中心显示 warning 胶囊并逐项提示，不会静默失效。
 - 如果包只声明了未消费能力、又没有 provider/middleware/hooks/page/panel 入口，安装失败并在错误信息里点名这些能力。
 
@@ -171,7 +171,7 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 > **安全边界说明**：
 > - 每个页面的静态根目录严格限定在 `file` 所在的父目录内；HTML 与 `.svg` 均下发严格 CSP（含显式 `http://127.0.0.1:<port>/_plugin/<token>/` 来源，兼容 macOS WKWebView 与 Windows WebView2）。
 > - 页面运行在 `<iframe sandbox="allow-scripts">` 中，无法触碰 `__TAURI__`、文件系统或外网；若 iframe 内部发生自我跳转（如外链导航），宿主会立即检测并断开 Bridge 保护数据安全。
-> - 兼容边界：`magpie.actions`、`magpie.panels`、`magpie.hooks` 已实现；`replaces`、`agent`、`privacyModels` 仍未消费，会在安装记录的 `contributions.unsupportedFeatures` 中明确提示。
+> - 兼容边界：`magpie.actions`、`magpie.panels`、`magpie.hooks` 与合法的 `magpie.privacyModels` launcher 已实现；`replaces`、`agent` 仍未消费，无法解析的 `privacyModels` 声明也会在安装记录的 `contributions.unsupportedFeatures` 中明确提示。
 
 ### 3.2 页面 Bridge API（`_magpie/bridge.js`）
 

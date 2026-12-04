@@ -70,6 +70,12 @@ export interface GatewayProviderMeta {
    * preset endpoint's `codexResponsesToolProfile`, then defaults to `full`.
    */
   codexResponsesToolProfile?: 'safe' | 'full';
+  /**
+   * Forward this provider's request text without privacy redaction. Only the
+   * provider that actually serves a request applies it; `block` rules still
+   * take precedence. Absent means "redact as usual".
+   */
+  skipPrivacy?: boolean;
 }
 
 export interface CodexAuthConfig extends Record<string, unknown> {

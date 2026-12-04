@@ -1142,7 +1142,8 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_os::init());
+        .plugin(tauri_plugin_os::init())
+        .plugin(tauri_plugin_notification::init());
 
     #[cfg(not(test))]
     let builder = builder.plugin(tauri_plugin_dialog::init());
@@ -1309,7 +1310,14 @@ pub fn run() {
                     );
                 });
 
-                app.manage(coding::proxy_gateway::ProxyGatewayState::default());
+                let privacy_model_root = coding::proxy_gateway::paths::ProxyGatewayPaths::new(
+                    app_data_dir.clone(),
+                )
+                .privacy_models_dir()
+                .join(coding::proxy_gateway::privacy::models::MODEL_NAME);
+                app.manage(coding::proxy_gateway::ProxyGatewayState::with_model_store(
+                    privacy_model_root,
+                ));
                 info!("网关状态已注册到应用");
 
                 let control_api_startup_handle = app_handle.clone();
@@ -2364,6 +2372,11 @@ pub fn run() {
             coding::proxy_gateway::proxy_gateway_get_privacy_settings,
             coding::proxy_gateway::proxy_gateway_update_privacy_settings,
             coding::proxy_gateway::proxy_gateway_preview_privacy,
+            coding::proxy_gateway::proxy_gateway_preview_privacy_settings,
+            coding::proxy_gateway::proxy_gateway_reveal_privacy_values,
+            coding::proxy_gateway::proxy_gateway_get_privacy_model_status,
+            coding::proxy_gateway::proxy_gateway_get_privacy_model_catalog,
+            coding::proxy_gateway::proxy_gateway_download_privacy_model,
             coding::proxy_gateway::proxy_gateway_update_settings,
             coding::proxy_gateway::proxy_gateway_start,
             coding::proxy_gateway::proxy_gateway_stop,

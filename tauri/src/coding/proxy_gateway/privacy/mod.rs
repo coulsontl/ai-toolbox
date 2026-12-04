@@ -1,11 +1,16 @@
 //! Optional runtime privacy policy. Wire conversion and credentials remain outside this module.
 mod config;
+pub(crate) mod models;
 mod payload;
+mod personal;
+pub(crate) mod plugin_models;
+pub(crate) mod reveal;
 pub(crate) mod stream;
 
 pub(crate) use config::load_settings;
 pub use config::{
-    PrivacyCustomRule, PrivacyRuleKind, PrivacyRules, PrivacySettings, PrivacySettingsUpdate,
+    PrivacyAction, PrivacyCustomRule, PrivacyModelSettings, PrivacyRuleKind, PrivacyRules,
+    PrivacySettings, PrivacySettingsUpdate,
 };
 
 use super::paths::ProxyGatewayPaths;
@@ -15,6 +20,7 @@ use super::usage_parser::{
     is_anthropic_cumulative_usage_snapshot_bytes, TokenUsage,
 };
 use crate::db::SqliteDbState;
+use crate::plugins::paths::PluginPaths;
 use regex::{Captures, Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::Value;
@@ -34,18 +40,95 @@ const MAX_MAPPING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE_IDS: usize = 2048;
 const RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_MATCHES: usize = 8192;
+const MAX_HITS: usize = 200;
+const MAX_WORDS: usize = 500;
+const MAX_WORD_BYTES: usize = 200;
+const MAX_VALUE_KIND_BYTES: usize = 64;
 /// Deterministic placeholders are 64-bit; a salt retry only matters for an
 /// astronomically unlikely collision between two different originals.
 const MAX_PLACEHOLDER_SALT: u8 = 32;
 const PRIVACY_KEY_BYTES: usize = 32;
 
+/// Why a response was intentionally left un-redacted.
+///
+/// Observability must treat every variant as an explicit opt-out rather than a
+/// privacy failure, while still refusing to persist request/response bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacySkip {
+    /// The request was re-routed to another model (reserved for M4d).
+    RouteTo(String),
+    /// The provider that served the attempt is configured with `skip_privacy`.
+    Provider(String),
+}
+
+impl PrivacySkip {
+    /// Provider id when this skip came from a provider-level flag.
+    pub(crate) fn provider_skipped_id(&self) -> Option<&str> {
+        match self {
+            Self::Provider(id) => Some(id),
+            Self::RouteTo(_) => None,
+        }
+    }
+
+    /// Target model when the request was intentionally re-routed by `route_to`.
+    pub(crate) fn route_to_model(&self) -> Option<&str> {
+        match self {
+            Self::RouteTo(model) => Some(model),
+            Self::Provider(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, Default)]
+#[serde(default)]
 pub struct PrivacyDetail {
     pub matched_values: usize,
     pub restored_values: usize,
     pub rules: BTreeMap<String, usize>,
     pub log_redacted: bool,
     pub failed: bool,
+    /// Provider that served the request with `skip_privacy` enabled. Set only
+    /// on an intentional skip; no values were masked for this request.
+    pub provider_skipped: Option<String>,
+    /// Target model the request was routed to by `route_to`. Set only on an
+    /// intentional skip; the request body was sent unredacted.
+    #[serde(default)]
+    pub route_to: Option<String>,
+    /// Local model that contributed spans to this request, if any.
+    pub model_used: Option<String>,
+    /// Degradation code when the model could not run (`unavailable`, `load`,
+    /// `inference`, `timeout`, `truncated`); rules still ran.
+    pub model_failed: Option<String>,
+    /// First-hit order, deduplicated by original value; at most `MAX_HITS`.
+    pub hits: Vec<PrivacyHit>,
+    pub warned_values: usize,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, Default)]
+pub struct PrivacyHit {
+    /// Empty for `warn` and `block` hits, which never produce a placeholder.
+    pub placeholder: String,
+    pub kind: String,
+    pub rule_id: String,
+    /// `rule`, `word`, `known` or `model`.
+    pub by: String,
+    /// `mask`, `warn` or `block`.
+    pub action: String,
+    /// UTF-8-safe and never the full original value.
+    pub preview: String,
+    /// Character count of the original value, not bytes.
+    pub original_len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedactMode {
+    /// Live request: `block` fails closed and `warn` passes the value through.
+    Request,
+    /// Local preview: records every action but never rejects and never sends.
+    Preview,
+    /// Logs always mask, whatever actions the user configured.
+    Log,
 }
 
 #[derive(Clone, Copy)]
@@ -56,14 +139,184 @@ enum RuleFilter {
     ConnectionString,
     Email,
     Ip,
+    Phone,
+    IdCard,
+    BankCard,
+    Ssn,
+    Passport,
+    Iban,
+    Birthday,
+    Mac,
+    Serial,
+    Username,
+    Hostname,
+    Bucket,
 }
 
 struct CompiledRule {
     id: String,
+    kind: String,
+    by: &'static str,
     regex: Regex,
     priority: i32,
     capture_group: Option<&'static str>,
     filter: RuleFilter,
+    whole_word: bool,
+}
+
+struct SelectedMatch {
+    start: usize,
+    end: usize,
+    rule_id: String,
+    kind: String,
+    by: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledModel {
+    /// Selected model ID (`astrlink-guard` or `plugin:<plugin>:<model>`);
+    /// kept on the snapshot for labels and hit rule IDs.
+    name: String,
+    min_score: f32,
+    /// True when the user saved a score for this model. A plugin model without
+    /// one falls back to its package-declared `minScore` at request time.
+    score_configured: bool,
+}
+
+/// The request path only needs scanning; keeping it behind a trait lets tests
+/// and detector-less runtimes skip the model without touching `models.rs`.
+pub(crate) trait ModelDetector: Send + Sync {
+    fn scan(
+        &self,
+        text: &str,
+        min_score: f32,
+        budget: Duration,
+    ) -> Result<models::ModelScan, models::PrivacyModelError>;
+}
+
+impl ModelDetector for models::PrivacyModelStore {
+    fn scan(
+        &self,
+        text: &str,
+        min_score: f32,
+        budget: Duration,
+    ) -> Result<models::ModelScan, models::PrivacyModelError> {
+        self.scan_with_budget(text, min_score, budget)
+    }
+}
+
+const MAX_MODEL_CACHE_TEXTS: usize = 128;
+const MAX_MODEL_CACHE_TEXT_BYTES: usize = 512 * 1024;
+
+/// Per-request model budget and text cache. The lock is never held while the
+/// detector runs: scanning may block for the whole remaining budget.
+struct ModelRequestCache {
+    budget: Duration,
+    started: Option<Instant>,
+    disabled: bool,
+    used: Option<String>,
+    failed: Option<String>,
+    spans: HashMap<String, Vec<models::ModelSpan>>,
+}
+
+impl ModelRequestCache {
+    fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            started: None,
+            disabled: false,
+            used: None,
+            failed: None,
+            spans: HashMap::new(),
+        }
+    }
+
+    fn summary(&self) -> (Option<String>, Option<String>) {
+        (self.used.clone(), self.failed.clone())
+    }
+}
+
+fn run_detector(
+    detector: &dyn ModelDetector,
+    text: &str,
+    min_score: f32,
+    budget: Duration,
+) -> Result<models::ModelScan, models::PrivacyModelError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| detector.scan(text, min_score, budget))
+        }
+        _ => detector.scan(text, min_score, budget),
+    }
+}
+
+fn model_error_code(error: &models::PrivacyModelError) -> &'static str {
+    match error {
+        models::PrivacyModelError::NotDownloaded
+        | models::PrivacyModelError::RuntimeUnavailable(_)
+        | models::PrivacyModelError::Download(_)
+        | models::PrivacyModelError::DownloadBusy => "unavailable",
+        models::PrivacyModelError::Load(_) => "load",
+        models::PrivacyModelError::Inference(_) => "inference",
+        models::PrivacyModelError::Timeout => "timeout",
+    }
+}
+
+/// Scan once per text and share one time budget across the whole request. A
+/// timeout or detector error disables further scans but never blocks the rules.
+fn scan_text_with_cache(
+    cache: &Mutex<ModelRequestCache>,
+    detector: &dyn ModelDetector,
+    model_name: &str,
+    text: &str,
+    min_score: f32,
+) -> Vec<models::ModelSpan> {
+    let remaining = {
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.disabled {
+            return Vec::new();
+        }
+        if let Some(spans) = cache.spans.get(text) {
+            return spans.clone();
+        }
+        let started = *cache.started.get_or_insert_with(Instant::now);
+        let elapsed = started.elapsed();
+        if elapsed >= cache.budget {
+            cache.disabled = true;
+            cache.failed = Some("timeout".into());
+            return Vec::new();
+        }
+        cache.budget - elapsed
+    };
+    match run_detector(detector, text, min_score, remaining) {
+        Ok(scan) => {
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.used = Some(model_name.to_string());
+            if cache.spans.len() < MAX_MODEL_CACHE_TEXTS && text.len() <= MAX_MODEL_CACHE_TEXT_BYTES
+            {
+                cache.spans.insert(text.to_string(), scan.spans.clone());
+            }
+            if scan.timed_out {
+                cache.disabled = true;
+                cache.failed = Some("timeout".into());
+            } else if scan.truncated {
+                cache.failed = Some("truncated".into());
+            }
+            scan.spans
+        }
+        Err(error) => {
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.disabled = true;
+            cache.failed = Some(model_error_code(&error).to_string());
+            Vec::new()
+        }
+    }
 }
 
 pub(crate) struct CompiledPolicy {
@@ -71,6 +324,11 @@ pub(crate) struct CompiledPolicy {
     rules: Vec<CompiledRule>,
     allowlist: Vec<String>,
     passwords: bool,
+    actions: HashMap<String, PrivacyAction>,
+    keep_key_shape: bool,
+    notify_masked: bool,
+    route_to: Option<String>,
+    model: Option<CompiledModel>,
 }
 
 impl CompiledPolicy {
@@ -80,7 +338,28 @@ impl CompiledPolicy {
             rules: Vec::new(),
             allowlist: Vec::new(),
             passwords: false,
+            actions: HashMap::new(),
+            keep_key_shape: false,
+            notify_masked: false,
+            route_to: None,
+            model: None,
         })
+    }
+
+    /// Whether this request's policy snapshot asked for a masking notification.
+    /// Read from the compiled snapshot so the request path never queries SQLite.
+    pub(crate) fn notify_masked(&self) -> bool {
+        self.notify_masked
+    }
+
+    fn action_for(&self, kind: &str) -> PrivacyAction {
+        self.actions.get(kind).copied().unwrap_or_default()
+    }
+
+    fn has_block_actions(&self) -> bool {
+        self.actions
+            .values()
+            .any(|action| *action == PrivacyAction::Block)
     }
 
     pub(crate) fn compile(settings: &PrivacySettings) -> Result<Arc<Self>, String> {
@@ -97,27 +376,94 @@ impl CompiledPolicy {
         {
             return Err("privacy_allowlist_invalid: values must contain 1 to 4096 bytes".into());
         }
+        // `route_to` is a model id forwarded upstream; control characters would
+        // split/obfuscate headers and an unbounded value is never legitimate.
+        let route_to = match settings.route_to.as_deref() {
+            Some(value) => {
+                let value = value.trim();
+                if value.is_empty() {
+                    None
+                } else if value.len() > 512 || value.chars().any(char::is_control) {
+                    return Err("privacy_route_to_invalid".into());
+                } else {
+                    Some(value.to_string())
+                }
+            }
+            None => None,
+        };
+        // Model settings are validated even while the model is disabled, so a
+        // stale or hand-edited record cannot silently become activatable.
+        // `None` and the empty string mean the built-in model.
+        let model_name = settings
+            .model
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                if plugin_models::is_valid_model_id(name) {
+                    Ok(name.to_string())
+                } else {
+                    Err("privacy_model_unknown".to_string())
+                }
+            })
+            .transpose()?
+            .unwrap_or_else(|| models::MODEL_NAME.to_string());
+        for (name, score) in &settings.model_scores {
+            // A score for a plugin that has since been uninstalled stays
+            // savable; availability is checked by the catalog/request path.
+            if !plugin_models::is_valid_model_id(name) {
+                return Err("privacy_model_unknown".into());
+            }
+            if !(models::MIN_SCORE_FLOOR as f64..=1.0).contains(score) {
+                return Err("privacy_model_score_invalid".into());
+            }
+        }
+        let model = if settings.model.enabled {
+            let configured_score = settings.model_scores.get(&model_name).copied();
+            let min_score = configured_score.unwrap_or(models::DEFAULT_MIN_SCORE as f64) as f32;
+            Some(CompiledModel {
+                name: model_name,
+                min_score,
+                score_configured: configured_score.is_some(),
+            })
+        } else {
+            None
+        };
         let mut rules = Vec::new();
         let mut ids = HashSet::new();
         for id in &config.builtins {
             if !ids.insert(id.clone()) {
                 return Err("privacy_duplicate_rule".into());
             }
-            // `credentials` needs three shapes: standalone token formats, and the
-            // two header forms whose value follows a prefix.
-            let compiled: Vec<(&'static str, i32, Option<&'static str>, RuleFilter)> = match id
-                .as_str()
-            {
+            // `credentials` splits into stable kinds: standalone API key shapes
+            // (API_KEY) and JWT/header credentials (TOKEN). Both share the
+            // builtin id so `detail.rules` keeps its builtin-id contract.
+            let compiled: Vec<(
+                &'static str,
+                &'static str,
+                i32,
+                Option<&'static str>,
+                RuleFilter,
+            )> = match id.as_str() {
                 "credentials" => vec![
-                    (CREDENTIALS_TOKEN_PATTERN, 80, None, RuleFilter::Credentials),
+                    (
+                        CREDENTIALS_TOKEN_PATTERN,
+                        "API_KEY",
+                        80,
+                        None,
+                        RuleFilter::Credentials,
+                    ),
+                    (CREDENTIALS_JWT_PATTERN, "TOKEN", 80, None, RuleFilter::None),
                     (
                         CREDENTIALS_AUTHORIZATION_PATTERN,
+                        "TOKEN",
                         80,
                         Some("secret"),
                         RuleFilter::None,
                     ),
                     (
                         CREDENTIALS_COOKIE_PATTERN,
+                        "TOKEN",
                         80,
                         Some("secret"),
                         RuleFilter::None,
@@ -125,28 +471,40 @@ impl CompiledPolicy {
                 ],
                 "private_keys" => vec![(
                     r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----.*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----",
+                    "PRIVATE_KEY",
                     100,
                     None,
                     RuleFilter::None,
                 )],
-                "passwords" => vec![(PASSWORDS_PATTERN, 70, Some("secret"), RuleFilter::Password)],
+                "passwords" => vec![(
+                    PASSWORDS_PATTERN,
+                    "PASSWORD",
+                    70,
+                    Some("secret"),
+                    RuleFilter::Password,
+                )],
                 "connection_strings" => vec![(
                     CONNECTION_STRINGS_PATTERN,
+                    "SECRET",
                     90,
                     Some("secret"),
                     RuleFilter::ConnectionString,
                 )],
-                "email" => vec![(EMAIL_PATTERN, 10, Some("email"), RuleFilter::Email)],
-                "ip" => vec![(IP_PATTERN, 10, None, RuleFilter::Ip)],
-                _ => return Err(format!("privacy_builtin_unknown: {id}")),
+                "email" => vec![(EMAIL_PATTERN, "EMAIL", 10, Some("email"), RuleFilter::Email)],
+                "ip" => vec![(IP_PATTERN, "IP", 10, None, RuleFilter::Ip)],
+                _ => personal::builtin_rules(id)
+                    .ok_or_else(|| format!("privacy_builtin_unknown: {id}"))?,
             };
-            for (pattern, priority, capture_group, filter) in compiled {
+            for (pattern, kind, priority, capture_group, filter) in compiled {
                 rules.push(CompiledRule {
                     id: id.clone(),
+                    kind: kind.to_string(),
+                    by: "rule",
                     regex: Regex::new(pattern).map_err(|_| "privacy_builtin_invalid")?,
                     priority,
                     capture_group,
                     filter,
+                    whole_word: false,
                 });
             }
         }
@@ -170,9 +528,16 @@ impl CompiledPolicy {
             {
                 return Err(format!("privacy_rule_invalid: {}", rule.id));
             }
+            let value_kind = normalize_value_kind(&rule.value_kind);
+            if value_kind.len() > MAX_VALUE_KIND_BYTES {
+                return Err(format!("privacy_rule_value_kind_invalid: {}", rule.id));
+            }
             let pattern = match rule.kind {
                 PrivacyRuleKind::Literal => regex::escape(&rule.pattern),
                 PrivacyRuleKind::Regex => rule.pattern.clone(),
+                PrivacyRuleKind::Prefix => {
+                    format!("^{}", regex::escape(&rule.pattern))
+                }
             };
             let regex = RegexBuilder::new(&pattern).size_limit(1024 * 1024).build()
                 .map_err(|_| format!("privacy_regex_invalid: {} (use Rust regex syntax; no lookaround or backreferences)", rule.id))?;
@@ -182,12 +547,45 @@ impl CompiledPolicy {
             if rule.enabled {
                 rules.push(CompiledRule {
                     id: rule.id.clone(),
+                    kind: value_kind,
+                    by: "rule",
                     regex,
                     priority: rule.priority,
                     capture_group: None,
                     filter: RuleFilter::None,
+                    whole_word: false,
                 });
             }
+        }
+        if settings.words.len() > MAX_WORDS {
+            return Err(format!("privacy_words_limit: at most {MAX_WORDS} words"));
+        }
+        let mut seen_words = HashSet::new();
+        for word in &settings.words {
+            let word = word.trim();
+            if word.is_empty() || word.len() > MAX_WORD_BYTES {
+                return Err(format!(
+                    "privacy_words_invalid: each word must contain 1 to {MAX_WORD_BYTES} bytes"
+                ));
+            }
+            if !seen_words.insert(word.to_string()) {
+                continue;
+            }
+            let regex = RegexBuilder::new(&regex::escape(word))
+                .case_insensitive(settings.words_any_case)
+                .size_limit(1024 * 1024)
+                .build()
+                .map_err(|_| format!("privacy_word_invalid: {word}"))?;
+            rules.push(CompiledRule {
+                id: "words".to_string(),
+                kind: "TERM".to_string(),
+                by: "word",
+                regex,
+                priority: 120,
+                capture_group: None,
+                filter: RuleFilter::None,
+                whole_word: settings.words_whole,
+            });
         }
         rules.sort_by(|a, b| b.priority.cmp(&a.priority));
         let mut allowlist = config
@@ -198,11 +596,22 @@ impl CompiledPolicy {
             .collect::<Vec<_>>();
         allowlist.sort_by(|a, b| b.len().cmp(&a.len()));
         allowlist.dedup();
+        let mut actions = HashMap::new();
+        for (kind, action) in &settings.actions {
+            if let Some(kind) = normalize_action_kind(kind) {
+                actions.insert(kind, *action);
+            }
+        }
         Ok(Arc::new(Self {
             enabled: settings.enabled,
             rules,
             allowlist,
             passwords: config.builtins.iter().any(|id| id == "passwords"),
+            actions,
+            keep_key_shape: settings.keep_key_shape,
+            notify_masked: settings.notify_masked,
+            route_to,
+            model,
         }))
     }
 
@@ -226,27 +635,36 @@ impl CompiledPolicy {
         ranges
     }
 
-    fn matches<'a>(
-        &'a self,
-        text: &str,
-        credential: bool,
-    ) -> Result<Vec<(usize, usize, &'a str)>, String> {
+    fn matches(&self, text: &str, credential: bool) -> Result<Vec<SelectedMatch>, String> {
         if self.allowlisted(text) {
             return Ok(Vec::new());
         }
-        let mut selected = Vec::new();
+        let mut selected: Vec<SelectedMatch> = Vec::new();
         let mut protected = placeholder_ranges(text);
         protected.extend(self.allowlist_ranges(text));
-        if credential && self.passwords && !text.is_empty() && !is_exact_placeholder(text) {
-            return Ok(vec![(0, text.len(), "passwords")]);
+        if credential
+            && self.passwords
+            && !text.is_empty()
+            && !is_exact_placeholder(text)
+            && !is_exact_shaped_placeholder(text)
+        {
+            return Ok(vec![SelectedMatch {
+                start: 0,
+                end: text.len(),
+                rule_id: "passwords".to_string(),
+                kind: "PASSWORD".to_string(),
+                by: "rule",
+            }]);
         }
         for rule in &self.rules {
             for captures in rule.regex.captures_iter(text) {
-                let found = rule
+                let Some(found) = rule
                     .capture_group
                     .and_then(|name| captures.name(name))
                     .or_else(|| captures.get(0))
-                    .expect("regex match");
+                else {
+                    continue;
+                };
                 if found.is_empty() {
                     return Err("privacy_regex_empty_match".into());
                 }
@@ -255,6 +673,9 @@ impl CompiledPolicy {
                 }
                 let start = found.start();
                 let end = found.end();
+                if rule.whole_word && !whole_word_match(text, start, end) {
+                    continue;
+                }
                 if !rule_accepts(rule.filter, &captures, text, start, end) {
                     continue;
                 }
@@ -266,21 +687,93 @@ impl CompiledPolicy {
                 }
                 if !selected
                     .iter()
-                    .any(|(left, right, _)| start < *right && end > *left)
+                    .any(|found| start < found.end && end > found.start)
                 {
-                    selected.push((start, end, rule.id.as_str()));
+                    selected.push(SelectedMatch {
+                        start,
+                        end,
+                        rule_id: rule.id.clone(),
+                        kind: rule.kind.clone(),
+                        by: rule.by,
+                    });
                     if selected.len() > MAX_MATCHES {
                         return Err("privacy_match_limit".into());
                     }
                 }
             }
         }
-        selected.sort_by_key(|(start, _, _)| *start);
+        selected.sort_by_key(|found| found.start);
         Ok(selected)
     }
 }
 
-const CREDENTIALS_TOKEN_PATTERN: &str = r#"(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{30,}|ASIA[0-9A-Z]{16}|(?:sk|rk)_live_[0-9A-Za-z]{16,}|glpat-[0-9A-Za-z_-]{20,}|hf_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|cf(?:ut|at|k|oat)_[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|ark-[A-Za-z0-9_-]{20,}|sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})"#;
+/// Custom-rule kinds are display/action labels, not match syntax: uppercase
+/// them and fold spaces/dots/hyphens into underscores.
+fn normalize_value_kind(raw: &str) -> String {
+    let mut kind = String::with_capacity(raw.len());
+    for character in raw.trim().to_ascii_uppercase().chars() {
+        match character {
+            ' ' | '.' | '-' => kind.push('_'),
+            'A'..='Z' | '0'..='9' | '_' => kind.push(character),
+            _ => {}
+        }
+    }
+    let kind = kind.trim_matches('_').to_string();
+    if kind.is_empty() {
+        "CUSTOM".to_string()
+    } else {
+        kind
+    }
+}
+
+fn normalize_action_kind(raw: &str) -> Option<String> {
+    let kind = raw.trim().to_ascii_uppercase();
+    if kind.is_empty()
+        || !kind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    Some(kind)
+}
+
+/// `words_whole` means the literal touch no Unicode word character on either
+/// side. CJK text therefore only matches when the word stands alone, which is
+/// what a user asking for whole-word matching expects.
+fn whole_word_match(text: &str, start: usize, end: usize) -> bool {
+    let word_character = |character: char| character.is_alphanumeric() || character == '_';
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    !before.is_some_and(word_character) && !after.is_some_and(word_character)
+}
+
+/// Never reveal the full value: values up to 6 characters are fully masked;
+/// longer ones keep only the first 4 and last 2 characters.
+fn preview_of(original: &str) -> String {
+    let characters = original.chars().collect::<Vec<_>>();
+    if characters.len() <= 6 {
+        return "*".repeat(characters.len());
+    }
+    let mut preview = String::new();
+    preview.extend(&characters[..4]);
+    preview.push('…');
+    preview.extend(&characters[characters.len() - 2..]);
+    if preview == original {
+        "*".repeat(characters.len())
+    } else {
+        preview
+    }
+}
+
+fn blocked_message(kind: &str, rule_id: &str) -> String {
+    format!("privacy_request_blocked: kind={kind} rule={rule_id}")
+}
+
+const CREDENTIALS_TOKEN_PATTERN: &str = r#"(?:AIza[0-9A-Za-z_-]{30,}|ASIA[0-9A-Z]{16}|(?:sk|rk)_live_[0-9A-Za-z]{16,}|glpat-[0-9A-Za-z_-]{20,}|hf_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|cf(?:ut|at|k|oat)_[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|ark-[A-Za-z0-9_-]{20,}|sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})"#;
+
+const CREDENTIALS_JWT_PATTERN: &str =
+    r#"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"#;
 
 const CREDENTIALS_AUTHORIZATION_PATTERN: &str = r#"(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|basic|digest|token)\s+(?P<secret>[^\r\n"',;<>]{8,})"#;
 
@@ -312,6 +805,18 @@ fn rule_accepts(
         RuleFilter::ConnectionString => connection_password_is_real(captures, &text[start..end]),
         RuleFilter::Email => email_value_is_real(&text[start..end]),
         RuleFilter::Ip => ip_value_is_real(text, start, end),
+        RuleFilter::Phone => personal::phone_value_is_real(text, start, end),
+        RuleFilter::IdCard => personal::id_card_value_is_real(text, start, end),
+        RuleFilter::BankCard => personal::bank_card_value_is_real(text, start, end),
+        RuleFilter::Ssn => personal::ssn_value_is_real(text, start, end),
+        RuleFilter::Passport => personal::passport_value_is_real(text, start, end),
+        RuleFilter::Iban => personal::iban_value_is_real(text, start, end),
+        RuleFilter::Birthday => personal::birthday_value_is_real(&text[start..end]),
+        RuleFilter::Mac => personal::mac_value_is_real(text, start, end),
+        RuleFilter::Serial => personal::serial_value_is_real(&text[start..end]),
+        RuleFilter::Username => personal::username_value_is_real(text, start, end),
+        RuleFilter::Hostname => personal::hostname_value_is_real(&text[start..end]),
+        RuleFilter::Bucket => personal::bucket_value_is_real(&text[start..end]),
     }
 }
 
@@ -528,6 +1033,83 @@ fn is_exact_placeholder(text: &str) -> bool {
     )
 }
 
+/// Structured credential fields may already hold a shaped placeholder from an
+/// earlier turn (`sk-proj-__AITB_PRIV_<hex>__`). It is already redacted and
+/// must not be treated as a whole-value password again.
+fn is_exact_shaped_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(head) = key_head(trimmed) else {
+        return false;
+    };
+    is_exact_placeholder(&trimmed[head.len()..])
+}
+
+/// Prefixes that may stay in front of a placeholder when `keep_key_shape` is
+/// on. They mirror the built-in API key shapes so a kept head never invents a
+/// new recognizable credential form.
+const KEY_HEADS: &[&str] = &[
+    "sk-svcacct-",
+    "sk-proj-",
+    "sk-or-v1-",
+    "sk-ant-",
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "github_pat_",
+    "glpat-",
+    "hf_",
+    "gsk_",
+    "xai-",
+    "npm_",
+    "pypi-",
+    "cfoat_",
+    "cfut_",
+    "cfat_",
+    "cfk_",
+    "SG.",
+    "ark-",
+    "xoxb-",
+    "xoxa-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "AIza",
+    "ASIA",
+    "AKIA",
+];
+
+/// A safe prefix of an API key: ASCII letters, digits, `-`, `_` and `.`, with
+/// at least one character of the secret left after it. Known multi-segment
+/// prefixes win; otherwise a Magpie-style `abc-`/`abc_` head of at most four
+/// letters is accepted. Unknown shapes (for example bare hex) have no head and
+/// keep the ordinary placeholder.
+fn key_head(original: &str) -> Option<&str> {
+    for head in KEY_HEADS {
+        if let Some(rest) = original.strip_prefix(head) {
+            if !rest.is_empty() {
+                return Some(&original[..head.len()]);
+            }
+        }
+    }
+    let letters = original
+        .bytes()
+        .take(4)
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if letters == 0 {
+        return None;
+    }
+    match original.as_bytes().get(letters) {
+        Some(&b'-') | Some(&b'_') if original.len() > letters + 1 => Some(&original[..=letters]),
+        _ => None,
+    }
+}
+
 enum PlaceholderParse {
     Valid { end: usize, token: String },
     Incomplete,
@@ -711,8 +1293,13 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     out
 }
 
-fn placeholder_token(key: &[u8], original: &str, salt: u8) -> String {
-    let mut message = Vec::with_capacity(original.len() + 4);
+fn placeholder_token(key: &[u8], original: &str, salt: u8, shaped: bool) -> String {
+    let mut message = Vec::with_capacity(original.len() + 12);
+    // A shaped marker uses its own HMAC domain so the same original never
+    // shares a token between the plain and the kept-head form.
+    if shaped {
+        message.extend_from_slice(b"shape\0");
+    }
     if salt > 0 {
         message.extend_from_slice(format!("salt-{salt}\0").as_bytes());
     }
@@ -774,8 +1361,50 @@ fn write_privacy_key(path: &Path, key: &[u8; PRIVACY_KEY_BYTES]) -> std::io::Res
 
 #[derive(Default)]
 struct KnownEntry {
+    /// Full original value; used for LRU bookkeeping and kind lookups.
     original: String,
+    /// Text substituted when the marker is restored: the full original, or its
+    /// tail without the kept head for shaped tokens.
+    restore: String,
+    /// Kind of the first redaction that produced this token. Later turns reuse
+    /// it so the same value keeps the same action semantics.
+    kind: String,
     last_used: u64,
+}
+
+/// An emitted token may start with a kept head; the marker begins at the
+/// placeholder prefix and is the only part the restore parser sees.
+fn marker_of(token: &str) -> &str {
+    token
+        .find(TOKEN_PREFIX)
+        .map_or(token, |start| &token[start..])
+}
+
+/// Log copies drop the kept head again so JSONL only ever contains the plain
+/// placeholder. Only a recognized `KEY_HEADS` entry directly in front of a
+/// marker is removed; ordinary text keeps its prefixes.
+fn strip_kept_heads(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut offset = 0;
+    while let Some(start) = text[offset..]
+        .find(TOKEN_PREFIX)
+        .map(|index| offset + index)
+    {
+        out.push_str(&text[offset..start]);
+        let mut head_len = 0;
+        for head in KEY_HEADS {
+            if start >= offset + head.len() && text[..start].ends_with(head) {
+                head_len = head_len.max(head.len());
+            }
+        }
+        if head_len > 0 {
+            out.truncate(out.len() - head_len);
+        }
+        out.push_str(TOKEN_PREFIX);
+        offset = start + TOKEN_PREFIX.len();
+    }
+    out.push_str(&text[offset..]);
+    out
 }
 
 /// One process-wide, bounded LRU. Deterministic placeholders make the mapping
@@ -806,38 +1435,47 @@ impl GlobalMappings {
         }
     }
 
-    fn original_for(&mut self, token: &str) -> Option<String> {
-        let original = self.by_token.get(token)?.original.clone();
-        self.touch(token);
-        Some(original)
+    fn restore_for(&mut self, marker: &str) -> Option<String> {
+        let restore = self.by_token.get(marker)?.restore.clone();
+        self.touch(marker);
+        Some(restore)
     }
 
-    fn token_for(&mut self, key: &[u8], original: &str) -> Result<String, String> {
+    /// `shaped` asks for a kept-head token; an existing mapping for the same
+    /// original wins so a token never changes its shape during the process.
+    fn token_for(
+        &mut self,
+        key: &[u8],
+        original: &str,
+        kind: &str,
+        shaped: bool,
+    ) -> Result<String, String> {
         if let Some(token) = self.by_original.get(original) {
             let token = token.clone();
-            self.touch(&token);
+            self.touch(marker_of(&token));
             return Ok(token);
         }
         if original.len() > MAX_MAPPING_BYTES {
             return Err("privacy_mapping_limit: start a new conversation".into());
         }
-        let mut token = None;
+        let head = if shaped { key_head(original) } else { None };
+        let mut marker = None;
         for salt in 0..=MAX_PLACEHOLDER_SALT {
-            let candidate = placeholder_token(key, original, salt);
+            let candidate = placeholder_token(key, original, salt, head.is_some());
             match self.by_token.get(&candidate) {
                 Some(entry) if entry.original == original => {
-                    token = Some(candidate);
+                    marker = Some(candidate);
                     break;
                 }
                 None => {
-                    token = Some(candidate);
+                    marker = Some(candidate);
                     break;
                 }
                 _ => continue,
             }
         }
-        let token =
-            token.ok_or("privacy_placeholder_collision: start a new conversation".to_string())?;
+        let marker =
+            marker.ok_or("privacy_placeholder_collision: start a new conversation".to_string())?;
         while self.by_token.len() >= MAX_MAPPINGS
             || self.bytes.saturating_add(original.len()) > MAX_MAPPING_BYTES
         {
@@ -847,15 +1485,26 @@ impl GlobalMappings {
         }
         let clock = self.next_clock();
         self.bytes += original.len();
-        self.by_original.insert(original.to_string(), token.clone());
+        let emitted = match head {
+            Some(head) => format!("{head}{marker}"),
+            None => marker.clone(),
+        };
+        let restore = match head {
+            Some(head) => original[head.len()..].to_string(),
+            None => original.to_string(),
+        };
+        self.by_original
+            .insert(original.to_string(), emitted.clone());
         self.by_token.insert(
-            token.clone(),
+            marker.clone(),
             KnownEntry {
                 original: original.to_string(),
+                restore,
+                kind: kind.to_string(),
                 last_used: clock,
             },
         );
-        self.order.push_back((token.clone(), clock));
+        self.order.push_back((marker, clock));
         if original.len() >= 4 {
             let mut head = [0u8; 4];
             head.copy_from_slice(&original.as_bytes()[..4]);
@@ -866,7 +1515,7 @@ impl GlobalMappings {
         } else {
             self.short_originals.push(original.to_string());
         }
-        Ok(token)
+        Ok(emitted)
     }
 
     fn evict_one(&mut self) -> bool {
@@ -906,19 +1555,34 @@ impl GlobalMappings {
         false
     }
 
+    /// (emitted token, full original), longest original first. Shaped tokens
+    /// keep their head so known-value replacement produces the same bytes the
+    /// request path emitted.
     fn snapshot_pairs(&self) -> Vec<(String, String)> {
         let mut pairs = self
-            .by_token
+            .by_original
             .iter()
-            .map(|(token, entry)| (token.clone(), entry.original.clone()))
+            .map(|(original, token)| (token.clone(), original.clone()))
             .collect::<Vec<_>>();
         pairs.sort_by(|left, right| right.1.len().cmp(&left.1.len()));
         pairs
     }
 
+    fn kind_for(&self, original: &str) -> Option<&str> {
+        let token = self.by_original.get(original)?;
+        self.by_token
+            .get(marker_of(token))
+            .map(|entry| entry.kind.as_str())
+    }
+
     /// Known values in `text`, longest first, never overlapping `blocked`.
-    fn known_spans(&self, text: &str, blocked: &[(usize, usize)]) -> Vec<(usize, usize, String)> {
-        let mut found: Vec<(usize, usize, String)> = Vec::new();
+    /// Returns `(start, end, original, kind)`.
+    fn known_spans(
+        &self,
+        text: &str,
+        blocked: &[(usize, usize)],
+    ) -> Vec<(usize, usize, String, String)> {
+        let mut found: Vec<(usize, usize, String, String)> = Vec::new();
         let bytes = text.as_bytes();
         if bytes.len() >= 4 {
             for start in 0..=bytes.len() - 4 {
@@ -950,7 +1614,12 @@ impl GlobalMappings {
                     {
                         continue;
                     }
-                    found.push((start, end, original.clone()));
+                    found.push((
+                        start,
+                        end,
+                        original.clone(),
+                        self.kind_for(original).unwrap_or("CUSTOM").to_string(),
+                    ));
                     break;
                 }
             }
@@ -966,19 +1635,24 @@ impl GlobalMappings {
                         .iter()
                         .any(|(left, right)| start < *right && end > *left)
                 {
-                    found.push((start, end, original.clone()));
+                    found.push((
+                        start,
+                        end,
+                        original.clone(),
+                        self.kind_for(original).unwrap_or("CUSTOM").to_string(),
+                    ));
                 }
             }
         }
-        found.sort_by_key(|(start, _, _)| *start);
+        found.sort_by_key(|(start, _, _, _)| *start);
         found
     }
 }
 
-fn overlaps(found: &[(usize, usize, String)], start: usize, end: usize) -> bool {
+fn overlaps(found: &[(usize, usize, String, String)], start: usize, end: usize) -> bool {
     found
         .iter()
-        .any(|(left, right, _)| start < *right && end > *left)
+        .any(|(left, right, _, _)| start < *right && end > *left)
 }
 
 struct ResponseEntry {
@@ -1045,6 +1719,13 @@ pub(crate) struct PrivacyRuntime {
     responses: Arc<Mutex<ResponseStore>>,
     key: Arc<[u8; PRIVACY_KEY_BYTES]>,
     epoch: Arc<AtomicU64>,
+    /// `None` for previews and unit tests: model settings then degrade to the
+    /// rule-only path without recording `model_failed`.
+    model: Option<Arc<dyn ModelDetector>>,
+    /// Live plugin detector manager. `None` without both a database and gateway
+    /// paths (tests and previews), which keeps plugin selections on the M4a
+    /// `unavailable` degradation path.
+    plugin_models: Option<Arc<plugin_models::PluginModelManager>>,
 }
 
 impl PrivacyRuntime {
@@ -1059,13 +1740,35 @@ impl PrivacyRuntime {
                     Ok(CompiledPolicy::disabled())
                 }
             });
+        let model = paths.map(|paths| {
+            Arc::new(models::PrivacyModelStore::new(
+                paths.privacy_models_dir().join(models::MODEL_NAME),
+            )) as Arc<dyn ModelDetector>
+        });
+        // Plugin declarations live under app data, not under the gateway
+        // subdirectory that `privacy_models_dir` belongs to.
+        let plugin_models = match (db, paths) {
+            (Some(db), Some(paths)) => Some(Arc::new(plugin_models::PluginModelManager::new(
+                db.clone(),
+                PluginPaths::new(paths.app_data_dir()),
+            ))),
+            _ => None,
+        };
         Self {
             policy: Arc::new(RwLock::new(policy)),
             mappings: Arc::new(Mutex::new(GlobalMappings::default())),
             responses: Arc::new(Mutex::new(ResponseStore::default())),
             key: load_privacy_key(paths),
             epoch: Arc::new(AtomicU64::new(0)),
+            model,
+            plugin_models,
         }
+    }
+
+    /// Shared manager for catalog queries; `None` when plugin detection is not
+    /// wired for this runtime (tests, previews, plugin-less contexts).
+    pub(crate) fn plugin_models(&self) -> Option<Arc<plugin_models::PluginModelManager>> {
+        self.plugin_models.clone()
     }
 
     pub(crate) fn publish(&self, policy: Arc<CompiledPolicy>) {
@@ -1122,9 +1825,15 @@ impl PrivacyRuntime {
             previous: None,
             cli_key: GatewayCliKey::Codex,
             state: Arc::new(Mutex::new(RequestState::default())),
+            model: None,
+            plugin_models: None,
+            model_cache: Arc::new(Mutex::new(ModelRequestCache::new(
+                models::DEFAULT_SCAN_BUDGET,
+            ))),
         };
         request
-            .redact_text(&text, false)
+            .redact_log_text(&text, false)
+            .map(|text| strip_kept_heads(&text))
             .unwrap_or_else(|_| "[privacy: text omitted]".into())
     }
 
@@ -1145,7 +1854,7 @@ impl PrivacyRuntime {
         if !policy.enabled {
             return Ok(None);
         }
-        let value: Value = serde_json::from_slice(body)
+        let mut value: Value = serde_json::from_slice(body)
             .map_err(|_| "privacy_request_invalid: expected a JSON request")?;
         if !value.is_object() {
             return Err("privacy_request_invalid: expected a JSON object".into());
@@ -1197,7 +1906,7 @@ impl PrivacyRuntime {
             .filter(|id| !id.is_empty())
             .map(str::to_string);
         let cli_key = cli_key_from_route_key(cli);
-        Ok(Some(PrivacyRequest {
+        let request = PrivacyRequest {
             policy,
             mappings: self.mappings.clone(),
             responses: self.responses.clone(),
@@ -1207,7 +1916,93 @@ impl PrivacyRuntime {
             previous,
             cli_key,
             state: Arc::new(Mutex::new(RequestState::default())),
-        }))
+            model: self.model.clone(),
+            plugin_models: self.plugin_models.clone(),
+            model_cache: Arc::new(Mutex::new(ModelRequestCache::new(
+                models::DEFAULT_SCAN_BUDGET,
+            ))),
+        };
+        // A blocked kind rejects the whole request before any provider work.
+        // The message names only the kind and rule, never the matched value.
+        if let Some((kind, rule_id)) = request.first_blocked_value(&mut value)? {
+            return Err(blocked_message(&kind, &rule_id));
+        }
+        Ok(Some(request))
+    }
+}
+
+/// Pre-scan for `route_to`: reports whether a real request pass would mask a
+/// value without producing placeholders, writing mappings or recording detail
+/// hits. Model spans go through the request cache, so the later real redaction
+/// does not scan the same text twice.
+struct RouteScan<'a> {
+    request: &'a PrivacyRequest,
+    masked: bool,
+    blocked: bool,
+}
+
+impl payload::TextOps for RouteScan<'_> {
+    fn redact(&mut self, text: &str, credential: bool) -> Result<String, String> {
+        if self.blocked {
+            return Ok(text.to_string());
+        }
+        let model_spans = self.request.model_spans_for_text(text, credential, true);
+        let mapping = self
+            .request
+            .mappings
+            .lock()
+            .map_err(|_| "privacy_state_unavailable")?;
+        let selected = self
+            .request
+            .select_matches(text, credential, &mapping, &model_spans)?;
+        for found in selected {
+            match self.request.policy.action_for(&found.kind) {
+                PrivacyAction::Mask => self.masked = true,
+                PrivacyAction::Block => {
+                    self.blocked = true;
+                    break;
+                }
+                PrivacyAction::Warn => {}
+            }
+        }
+        Ok(text.to_string())
+    }
+
+    fn remap_known(&mut self, text: &str) -> Result<String, String> {
+        if self.blocked {
+            return Ok(text.to_string());
+        }
+        let remapped = self.request.remap_known_values(text)?;
+        if remapped != text {
+            self.masked = true;
+        }
+        Ok(remapped)
+    }
+
+    fn restore(&mut self, text: &str) -> Result<String, String> {
+        Ok(text.to_string())
+    }
+}
+
+struct BlockScan<'a> {
+    request: &'a PrivacyRequest,
+    blocked: Option<(String, String)>,
+}
+
+impl payload::TextOps for BlockScan<'_> {
+    fn redact(&mut self, text: &str, credential: bool) -> Result<String, String> {
+        if self.blocked.is_none() {
+            self.blocked = self.request.first_blocked_text(text, credential)?;
+        }
+        Ok(text.to_string())
+    }
+
+    fn remap_known(&mut self, text: &str) -> Result<String, String> {
+        Ok(text.to_string())
+    }
+
+    fn restore(&mut self, text: &str) -> Result<String, String> {
+        Ok(text.to_string())
     }
 }
 
@@ -1216,6 +2011,10 @@ struct RequestState {
     provider: String,
     previous_authorized: bool,
     matched_tokens: HashSet<String>,
+    warned_originals: HashSet<String>,
+    hit_values: HashSet<String>,
+    /// Index-aligned with `detail.hits`; never serialized with the detail.
+    hit_originals: Vec<String>,
     detail: PrivacyDetail,
     usage: TokenUsage,
     usage_provider_type: Option<String>,
@@ -1243,6 +2042,9 @@ pub(crate) struct PrivacyRequest {
     previous: Option<String>,
     cli_key: GatewayCliKey,
     state: Arc<Mutex<RequestState>>,
+    model: Option<Arc<dyn ModelDetector>>,
+    plugin_models: Option<Arc<plugin_models::PluginModelManager>>,
+    model_cache: Arc<Mutex<ModelRequestCache>>,
 }
 
 impl PrivacyRequest {
@@ -1297,25 +2099,127 @@ impl PrivacyRequest {
         payload::transform(value, &mut ops, restoring)
     }
 
-    pub(crate) fn redact_text(&self, text: &str, credential: bool) -> Result<String, String> {
-        let matches = self.policy.matches(text, credential)?;
-        let mut state = self.state.lock().map_err(|_| "privacy_state_unavailable")?;
-        let mut mapping = self
-            .mappings
+    /// Without a saved score, plugin models use the threshold declared in the
+    /// plugin's `options.models` (`minScore` missing/0 is resolved to 0.5 at
+    /// parse time). The built-in model keeps its 0.8 default.
+    fn effective_model_min_score(&self, model: &CompiledModel) -> f32 {
+        if model.score_configured {
+            return model.min_score;
+        }
+        if model.name.starts_with(plugin_models::PLUGIN_MODEL_PREFIX) {
+            if let Some(manager) = self.plugin_models.as_ref() {
+                if let Some(score) = manager.declared_min_score(&model.name) {
+                    return score;
+                }
+            }
+        }
+        model.min_score
+    }
+
+    /// Plugin models scan through the shared process manager. Without a
+    /// manager (tests, previews) the M4a degradation records `unavailable` and
+    /// keeps the rule pass running. Previews pass `record_unavailable=false`
+    /// because they are deliberately rule-only and must never start a process.
+    fn model_spans_for_text(
+        &self,
+        text: &str,
+        credential: bool,
+        record_unavailable: bool,
+    ) -> Vec<models::ModelSpan> {
+        if credential || text.chars().count() < 2 {
+            return Vec::new();
+        }
+        let Some(model) = self.policy.model.as_ref() else {
+            return Vec::new();
+        };
+        let min_score = self.effective_model_min_score(model);
+        if model.name.starts_with(plugin_models::PLUGIN_MODEL_PREFIX) {
+            if !record_unavailable {
+                return Vec::new();
+            }
+            let Some(manager) = self.plugin_models.as_ref() else {
+                let mut cache = self
+                    .model_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.failed.is_none() {
+                    cache.disabled = true;
+                    cache.failed = Some("unavailable".into());
+                }
+                return Vec::new();
+            };
+            return scan_text_with_cache(
+                &self.model_cache,
+                &plugin_models::PluginDetector::new(manager, &model.name),
+                &model.name,
+                text,
+                min_score,
+            );
+        }
+        let Some(detector) = self.model.as_deref() else {
+            return Vec::new();
+        };
+        scan_text_with_cache(&self.model_cache, detector, &model.name, text, min_score)
+    }
+
+    fn model_summary(&self) -> (Option<String>, Option<String>) {
+        self.model_cache
             .lock()
-            .map_err(|_| "privacy_state_unavailable")?;
-        let key: &[u8] = &self.key[..];
-        let mut selected = matches
-            .iter()
-            .map(|(start, end, rule)| (*start, *end, (*rule).to_string()))
-            .collect::<Vec<_>>();
+            .map(|cache| cache.summary())
+            .unwrap_or((None, None))
+    }
+
+    /// Rule matches plus known values from earlier turns, first-hit order.
+    /// Model spans only fill ranges that rules, existing placeholders and the
+    /// allowlist left uncovered, so a rule hit always wins an overlap.
+    fn select_matches(
+        &self,
+        text: &str,
+        credential: bool,
+        mapping: &GlobalMappings,
+        model_spans: &[models::ModelSpan],
+    ) -> Result<Vec<SelectedMatch>, String> {
+        let mut selected = self.policy.matches(text, credential)?;
+        let mut occupied = placeholder_ranges(text);
+        occupied.extend(selected.iter().map(|found| (found.start, found.end)));
+        occupied.extend(self.policy.allowlist_ranges(text));
+        let model_name = self
+            .policy
+            .model
+            .as_ref()
+            .map(|model| model.name.as_str())
+            .unwrap_or(models::MODEL_NAME);
+        let mut spans = model_spans.to_vec();
+        spans.sort_by_key(|span| (span.start, span.end));
+        for span in spans {
+            if span.start >= span.end
+                || span.end > text.len()
+                || !text.is_char_boundary(span.start)
+                || !text.is_char_boundary(span.end)
+                || text[span.start..span.end].trim().is_empty()
+            {
+                continue;
+            }
+            if occupied
+                .iter()
+                .any(|(left, right)| span.start < *right && span.end > *left)
+            {
+                continue;
+            }
+            if selected.len() >= MAX_MATCHES {
+                break;
+            }
+            selected.push(SelectedMatch {
+                start: span.start,
+                end: span.end,
+                rule_id: format!("model:{model_name}"),
+                kind: span.kind.to_string(),
+                by: "model",
+            });
+            occupied.push((span.start, span.end));
+        }
         if !credential {
-            let blocked = placeholder_ranges(text)
-                .into_iter()
-                .chain(selected.iter().map(|(start, end, _)| (*start, *end)))
-                .chain(self.policy.allowlist_ranges(text))
-                .collect::<Vec<_>>();
-            for (start, end, original) in mapping.known_spans(text, &blocked) {
+            for (start, end, original, kind) in mapping.known_spans(text, &occupied) {
                 // A value the user explicitly allowlisted must not come back
                 // through the known-values LRU.
                 if self.policy.allowlisted(&original) {
@@ -1324,21 +2228,189 @@ impl PrivacyRequest {
                 if selected.len() >= MAX_MATCHES {
                     return Err("privacy_match_limit".into());
                 }
-                selected.push((start, end, "known_values".to_string()));
+                selected.push(SelectedMatch {
+                    start,
+                    end,
+                    rule_id: "known_values".to_string(),
+                    kind,
+                    by: "known",
+                });
             }
         }
-        selected.sort_by_key(|(start, _, _)| *start);
+        selected.sort_by_key(|found| found.start);
+        Ok(selected)
+    }
+
+    /// Whether the normal request pass would mask at least one value.
+    ///
+    /// Reuses `payload::transform` and `select_matches`, so rules, words,
+    /// allowlist, known values, credential fields and model spans all behave
+    /// exactly like `prepare`. Invalid bodies report `false` (the real path
+    /// still reports its own errors), and a block hit also reports `false` so
+    /// `route_to` can never bypass a blocked value.
+    pub(crate) fn route_to_would_mask(&self, body: &[u8]) -> Result<bool, String> {
+        let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
+            return Ok(false);
+        };
+        if !value.is_object() {
+            return Ok(false);
+        }
+        let mut scan = RouteScan {
+            request: self,
+            masked: false,
+            blocked: false,
+        };
+        if payload::transform(&mut value, &mut scan, false).is_err() {
+            return Ok(false);
+        }
+        Ok(scan.masked && !scan.blocked)
+    }
+
+    fn first_blocked_value(&self, value: &mut Value) -> Result<Option<(String, String)>, String> {
+        if !self.policy.has_block_actions() {
+            return Ok(None);
+        }
+        let mut scan = BlockScan {
+            request: self,
+            blocked: None,
+        };
+        payload::transform(value, &mut scan, false)?;
+        Ok(scan.blocked)
+    }
+
+    fn first_blocked_text(
+        &self,
+        text: &str,
+        credential: bool,
+    ) -> Result<Option<(String, String)>, String> {
+        // Scan before locking any shared mapping; the detector may block for
+        // the rest of the request budget.
+        let model_spans = self.model_spans_for_text(text, credential, true);
+        let mapping = self
+            .mappings
+            .lock()
+            .map_err(|_| "privacy_state_unavailable")?;
+        for found in self.select_matches(text, credential, &mapping, &model_spans)? {
+            if self.policy.action_for(&found.kind) == PrivacyAction::Block {
+                return Ok(Some((found.kind, found.rule_id)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn redact_text(&self, text: &str, credential: bool) -> Result<String, String> {
+        self.redact_text_inner(text, credential, RedactMode::Request)
+    }
+
+    fn preview_redact_text(&self, text: &str, credential: bool) -> Result<String, String> {
+        self.redact_text_inner(text, credential, RedactMode::Preview)
+    }
+
+    fn redact_log_text(&self, text: &str, credential: bool) -> Result<String, String> {
+        self.redact_text_inner(text, credential, RedactMode::Log)
+    }
+
+    fn redact_text_inner(
+        &self,
+        text: &str,
+        credential: bool,
+        mode: RedactMode,
+    ) -> Result<String, String> {
+        // Scan before locking `state`/`mappings`: the detector may block for the
+        // rest of the request budget, and no shared lock may be held meanwhile.
+        let model_spans = if mode == RedactMode::Log {
+            Vec::new()
+        } else {
+            self.model_spans_for_text(text, credential, mode == RedactMode::Request)
+        };
+        let mut state = self.state.lock().map_err(|_| "privacy_state_unavailable")?;
+        let (used, failed) = self.model_summary();
+        if used.is_some() {
+            state.detail.model_used = used;
+        }
+        if failed.is_some() {
+            state.detail.model_failed = failed;
+        }
+        let mut mapping = self
+            .mappings
+            .lock()
+            .map_err(|_| "privacy_state_unavailable")?;
+        let selected = self.select_matches(text, credential, &mapping, &model_spans)?;
+        if mode == RedactMode::Request {
+            if let Some(found) = selected
+                .iter()
+                .find(|found| self.policy.action_for(&found.kind) == PrivacyAction::Block)
+            {
+                return Err(blocked_message(&found.kind, &found.rule_id));
+            }
+        }
+        let key: &[u8] = &self.key[..];
         let mut out = String::new();
         let mut offset = 0;
-        for (start, end, rule) in selected {
-            out.push_str(&text[offset..start]);
-            let token = mapping.token_for(key, &text[start..end])?;
-            if state.matched_tokens.insert(token.clone()) {
-                state.detail.matched_values += 1;
-                *state.detail.rules.entry(rule).or_default() += 1;
+        for found in selected {
+            let action = if mode == RedactMode::Log {
+                // A log copy must never keep a value just because the live
+                // policy is `warn` or `block`.
+                PrivacyAction::Mask
+            } else {
+                self.policy.action_for(&found.kind)
+            };
+            let original = &text[found.start..found.end];
+            match action {
+                PrivacyAction::Block => {
+                    state.detail.blocked = true;
+                    if record_hit(
+                        &mut state,
+                        original,
+                        "",
+                        &found.kind,
+                        &found.rule_id,
+                        found.by,
+                        action,
+                    ) {
+                        *state.detail.rules.entry(found.rule_id).or_default() += 1;
+                    }
+                }
+                PrivacyAction::Warn => {
+                    if state.warned_originals.insert(original.to_string()) {
+                        state.detail.warned_values += 1;
+                        *state.detail.rules.entry(found.rule_id.clone()).or_default() += 1;
+                        record_hit(
+                            &mut state,
+                            original,
+                            "",
+                            &found.kind,
+                            &found.rule_id,
+                            found.by,
+                            action,
+                        );
+                    }
+                }
+                PrivacyAction::Mask => {
+                    out.push_str(&text[offset..found.start]);
+                    // Log copies keep the plain placeholder shape: the JSONL
+                    // must not preserve any part of the original key.
+                    let shaped = mode != RedactMode::Log
+                        && self.policy.keep_key_shape
+                        && found.kind == "API_KEY";
+                    let token = mapping.token_for(key, original, &found.kind, shaped)?;
+                    if state.matched_tokens.insert(token.clone()) {
+                        state.detail.matched_values += 1;
+                        *state.detail.rules.entry(found.rule_id.clone()).or_default() += 1;
+                        record_hit(
+                            &mut state,
+                            original,
+                            &token,
+                            &found.kind,
+                            &found.rule_id,
+                            found.by,
+                            action,
+                        );
+                    }
+                    out.push_str(&token);
+                    offset = found.end;
+                }
             }
-            out.push_str(&token);
-            offset = end;
         }
         out.push_str(&text[offset..]);
         Ok(out)
@@ -1358,7 +2430,7 @@ impl PrivacyRequest {
         }
         let mut out = String::new();
         let mut offset = 0;
-        for (start, end, original) in spans {
+        for (start, end, original, _kind) in spans {
             let token = mapping
                 .by_original
                 .get(&original)
@@ -1393,15 +2465,15 @@ impl PrivacyRequest {
             out.push_str(&text[offset..start]);
             match parse_placeholder(text, start) {
                 PlaceholderParse::Valid { end, token } => {
-                    let original = mapping.original_for(&token).ok_or(
+                    let restored = mapping.restore_for(&token).ok_or(
                         "privacy_token_unknown: mapping unavailable; start a new conversation",
                     )?;
                     if json_fragment {
-                        let escaped = serde_json::to_string(&original)
+                        let escaped = serde_json::to_string(&restored)
                             .map_err(|_| "privacy_payload_invalid")?;
                         out.push_str(&escaped[1..escaped.len() - 1]);
                     } else {
-                        out.push_str(&original);
+                        out.push_str(&restored);
                     }
                     count += 1;
                     offset = end;
@@ -1515,6 +2587,26 @@ impl PrivacyRequest {
             })
     }
 
+    /// Originals aligned with `detail().hits`, for the opt-in in-memory reveal
+    /// store only. Callers must never persist or log this vector.
+    pub(crate) fn hit_originals(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|state| state.hit_originals.clone())
+            .unwrap_or_default()
+    }
+
+    /// Notification preference captured with this request's policy snapshot.
+    pub(crate) fn notify_masked(&self) -> bool {
+        self.policy.notify_masked()
+    }
+
+    /// Target model configured when this request's policy snapshot was taken.
+    /// Read from the snapshot so a mid-request settings change cannot reroute.
+    pub(crate) fn route_to(&self) -> Option<&str> {
+        self.policy.route_to.as_deref()
+    }
+
     /// Logs are independent copies; truncated/invalid payloads must never fall back to plaintext.
     pub(crate) fn log_body(&self, body: &[u8], original_len: u64) -> String {
         if (body.len() as u64) < original_len {
@@ -1524,15 +2616,15 @@ impl PrivacyRequest {
         let originals = self.known_values();
         let mut redact = |text: &str, credential: bool| {
             let text = redact_known_values(text, &originals)?;
-            preview.redact_text(&text, credential)
+            preview.redact_log_text(&text, credential)
         };
         if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
             let mut ops = payload::ClosureOps::new(&mut redact);
             if payload::transform_business(&mut value, &mut ops, true).is_ok() {
-                return value.to_string();
+                return strip_kept_heads(&value.to_string());
             }
         } else if let Ok(log) = stream::redact_log(body, &mut redact) {
-            return log;
+            return strip_kept_heads(&log);
         }
         "[privacy: unparseable or incomplete body omitted]".into()
     }
@@ -1546,7 +2638,8 @@ impl PrivacyRequest {
 
     pub(crate) fn log_text(&self, text: &str) -> String {
         redact_known_values(text, &self.known_values())
-            .and_then(|text| self.isolated().redact_text(&text, false))
+            .and_then(|text| self.isolated().redact_log_text(&text, false))
+            .map(|text| strip_kept_heads(&text))
             .unwrap_or_else(|_| "[privacy: text omitted]".into())
     }
 
@@ -1564,6 +2657,13 @@ impl PrivacyRequest {
             previous: None,
             cli_key: self.cli_key,
             state: Arc::new(Mutex::new(RequestState::default())),
+            // Log copies never call the model; `RedactMode::Log` also skips it
+            // before the scan, so no detector is needed here.
+            model: None,
+            plugin_models: None,
+            model_cache: Arc::new(Mutex::new(ModelRequestCache::new(
+                models::DEFAULT_SCAN_BUDGET,
+            ))),
         }
     }
 }
@@ -1596,18 +2696,36 @@ pub struct PrivacyPreview {
 }
 
 pub(crate) fn preview(rules: PrivacyRules, text: String) -> Result<PrivacyPreview, String> {
+    preview_settings(
+        PrivacySettings {
+            enabled: true,
+            rules,
+            ..Default::default()
+        },
+        text,
+    )
+}
+
+/// The rule-only command keeps its old shape; tests and the future settings
+/// sections use this entry point so words and actions also affect the preview.
+pub(crate) fn preview_settings(
+    settings: PrivacySettings,
+    text: String,
+) -> Result<PrivacyPreview, String> {
     if text.len() > 64 * 1024 {
         return Err("privacy_preview_limit: at most 64 KiB".into());
     }
     let runtime = PrivacyRuntime::new(None, None);
     runtime.publish(CompiledPolicy::compile(&PrivacySettings {
         enabled: true,
-        rules,
+        ..settings
     })?);
     let request = runtime
         .begin("preview", &[], b"{}", None)?
         .ok_or("privacy_preview_unavailable")?;
-    let redacted = request.redact_text(&text, false)?;
+    // The preview reports block hits instead of failing: it never sends text
+    // anywhere, and users need to see which action fired.
+    let redacted = request.preview_redact_text(&text, false)?;
     let restored = request.restore_text(&redacted, false)?.0;
     Ok(PrivacyPreview {
         redacted,
@@ -1616,20 +2734,91 @@ pub(crate) fn preview(rules: PrivacyRules, text: String) -> Result<PrivacyPrevie
     })
 }
 
+fn record_hit(
+    state: &mut RequestState,
+    original: &str,
+    placeholder: &str,
+    kind: &str,
+    rule_id: &str,
+    by: &'static str,
+    action: PrivacyAction,
+) -> bool {
+    if !state.hit_values.insert(original.to_string()) {
+        return false;
+    }
+    if state.detail.hits.len() < MAX_HITS {
+        state.hit_originals.push(original.to_string());
+        state.detail.hits.push(PrivacyHit {
+            placeholder: placeholder.to_string(),
+            kind: kind.to_string(),
+            rule_id: rule_id.to_string(),
+            by: by.to_string(),
+            action: match action {
+                PrivacyAction::Mask => "mask",
+                PrivacyAction::Warn => "warn",
+                PrivacyAction::Block => "block",
+            }
+            .to_string(),
+            preview: preview_of(original),
+            original_len: original.chars().count(),
+        });
+    }
+    true
+}
+
 /// Caller serializes the entire read/compile/save/publish operation with the manager lock.
 pub(crate) fn update_settings(
     db: &SqliteDbState,
     update: PrivacySettingsUpdate,
 ) -> Result<(PrivacySettings, Arc<CompiledPolicy>), String> {
     let mut settings = load_settings(db)?;
-    let validate_rules = update.rules.is_some();
+    let validate_policy = update.rules.is_some()
+        || update.actions.is_some()
+        || update.words.is_some()
+        || update.words_any_case.is_some()
+        || update.words_whole.is_some()
+        || update.keep_key_shape.is_some()
+        || update.route_to.is_some()
+        || update.model.is_some()
+        || update.model_scores.is_some();
     if let Some(enabled) = update.enabled {
         settings.enabled = enabled;
     }
     if let Some(rules) = update.rules {
         settings.rules = rules;
     }
-    let policy = if !settings.enabled && !validate_rules {
+    if let Some(actions) = update.actions {
+        settings.actions = actions;
+    }
+    if let Some(words) = update.words {
+        settings.words = words;
+    }
+    if let Some(words_any_case) = update.words_any_case {
+        settings.words_any_case = words_any_case;
+    }
+    if let Some(words_whole) = update.words_whole {
+        settings.words_whole = words_whole;
+    }
+    if let Some(keep_key_shape) = update.keep_key_shape {
+        settings.keep_key_shape = keep_key_shape;
+    }
+    if let Some(notify_masked) = update.notify_masked {
+        settings.notify_masked = notify_masked;
+    }
+    if let Some(route_to) = update.route_to {
+        // Normalize on write so old records need no migration and a whitespace
+        // value clears the target instead of forwarding a blank model id.
+        settings.route_to = route_to
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+    if let Some(model) = update.model {
+        settings.model = model;
+    }
+    if let Some(model_scores) = update.model_scores {
+        settings.model_scores = model_scores;
+    }
+    let policy = if !settings.enabled && !validate_policy {
         CompiledPolicy::disabled()
     } else {
         CompiledPolicy::compile(&settings)?
@@ -1640,5 +2829,13 @@ pub(crate) fn update_settings(
 
 #[cfg(test)]
 mod extra_tests;
+#[cfg(test)]
+mod model_tests;
+#[cfg(test)]
+mod personal_tests;
+#[cfg(test)]
+mod plugin_runtime_tests;
+#[cfg(test)]
+mod route_to_tests;
 #[cfg(test)]
 mod tests;

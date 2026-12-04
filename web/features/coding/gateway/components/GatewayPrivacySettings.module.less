@@ -103,12 +103,184 @@
 .grow { flex: 1; min-width: 0; }
 .empty { color: var(--color-text-secondary); }
 
+.modelHeading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.modelNameRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.modelNameLabel {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.modelNameValue {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.modelSelectRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  :global(.ant-select) { flex: 1; min-width: 0; }
+}
+
+.modelPathRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.modelPath {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
+.modelProgress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+
+  :global(.ant-progress) { flex: 1; min-width: 0; margin: 0; }
+}
+
+.modelBytes {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.modelScoreHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.modelScoreValue {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .error {
   display: flex;
   align-items: center;
   gap: 8px;
   color: var(--color-status-error);
   font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.optionRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  min-width: 0;
+}
+
+.sectionDivider {
+  margin-top: 4px;
+  border-top: 1px solid var(--color-border);
+  padding-top: 10px;
+}
+
+.actionRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 32px;
+  min-width: 0;
+}
+
+.actionName {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.actionKind {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.actionCode {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.actionSegmented {
+  flex-shrink: 0;
+
+  :global(.ant-segmented-item-label) { white-space: nowrap; }
+}
+
+.routeToSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wordInputRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  :global(.ant-input) { flex: 1; min-width: 0; }
+}
+
+.wordList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wordTag {
+  max-width: 100%;
+  margin-inline-end: 0;
+  font-size: 12px;
+  line-height: 20px;
   overflow-wrap: anywhere;
 }
 
@@ -122,7 +294,7 @@
 
 .ruleToolbar {
   display: grid;
-  grid-template-columns: auto minmax(160px, 1fr) auto 32px;
+  grid-template-columns: auto minmax(160px, 1fr) 32px;
   align-items: center;
   gap: 8px;
 
@@ -130,12 +302,27 @@
 }
 
 .ruleOptions {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: 140px minmax(140px, 1fr) 104px;
+  align-items: end;
   gap: 8px;
+  min-width: 0;
 
-  :global(.ant-select) { width: 144px; }
-  :global(.ant-input-number) { width: 88px; }
+  :global(.ant-select) { width: 100%; }
+  :global(.ant-input-number) { width: 100%; }
+}
+
+.inlineField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+
+  > span {
+    color: var(--color-text-secondary);
+    font-size: 11px;
+    line-height: 16px;
+  }
 }
 
 .actionButton:global(.ant-btn) {
@@ -164,10 +351,94 @@
   label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 }
 
+.importPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.importActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hiddenFileInput { display: none; }
+
+.statusRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.warnStatus {
+  color: var(--color-status-warning);
+  font-size: 12px;
+}
+
+.blockedStatus {
+  color: var(--color-status-error);
+  font-size: 12px;
+}
+
+.hitHeading {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.hitList {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow: auto;
+  border-top: 1px solid var(--color-border);
+}
+
+.hitRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) 64px minmax(0, 1fr) 48px;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--color-border);
+  padding: 6px 0;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.hitHeader {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--color-bg-container);
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
+.hitCell {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hitPreview {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.hitLength {
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 @media (max-width: 640px) {
-  .previewGrid, .field { grid-template-columns: minmax(0, 1fr); }
-  .ruleToolbar { grid-template-columns: 32px minmax(0, 1fr) 32px; }
-  .ruleOptions { grid-row: 2; grid-column: 1 / -1; }
-  .ruleToolbar > :last-child { grid-row: 1; grid-column: 3; }
-  .row { flex-wrap: wrap; }
+  .previewGrid, .field, .ruleOptions { grid-template-columns: minmax(0, 1fr); }
+  .row, .actionRow, .optionRow { flex-wrap: wrap; }
+  .hitRow { grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr) 40px; }
 }

@@ -134,11 +134,20 @@ sequenceDiagram
 
 ## 数据脱敏边界
 
-- 数据脱敏位于设置右列“接管状态”和“日志与统计”之间，不增加顶层 Tab。独立 `gatewayPrivacyApi` 读写：总开关自动保存 enabled，规则 Modal 一次保存 rules，不得用全量旧草稿覆盖另一项。关闭仍可编辑/测试；测试文本不能持久化或发送模型。
+- 数据脱敏位于设置右列“接管状态”和“日志与统计”之间，不增加顶层 Tab。独立 `gatewayPrivacyApi` 读写：总开关自动保存 enabled，规则 Modal 一次保存 `rules + actions + words + words_any_case + words_whole + keep_key_shape + notify_masked`，不得用全量旧草稿覆盖总开关。预览走 `proxy_gateway_preview_privacy_settings`（发送完整策略草稿），旧 `proxy_gateway_preview_privacy` 仅保留兼容。关闭仍可编辑/测试；测试文本不能持久化或发送模型。
+- 规则 Modal 是策略设置页：内置规则、本地模型、类别动作、脱敏词、自定义规则（literal/regex/prefix + `value_kind`）、白名单、试一试。动作只列与当前启用规则相关的 kind，并保留已配置动作的自定义 kind 以便撤销；缺省 mask，选择 mask 时从 `actions` 删除该 key。导入全部是纯前端文本处理：词表按行或逗号、白名单按行、规则按 JSON 数组逐条校验，失败只显示行内错误且不修改草稿；复制走 `@/services/clipboardApi`。不要为导入新增后端命令，也不要静默丢弃非法条目。规则 Modal 一次保存的字段现在包含 `model` 与 `model_scores`；模型开关和阈值随草稿一起保存，不要另发设置更新。
+- 「个人信息」内置规则（`phone`、`id_card`、`bank_card`、`ssn`、`passport`、`iban`、`birthday`、`mac`、`serial`、`username`、`hostname`、`bucket`）全部默认关闭，`PrivacyRules::default` 不包含它们；启用的规则只做格式/上下文匹配（手机号字段词与单位排除、身份证/银行卡校验、生日须早于一年前、MAC 文档地址排除、用户名/主机名排除项等），不是通用 PII 识别。所有格式规则要求 ASCII 字母数字/下划线边界，避免命中哈希片段；IBAN 和 bucket 的边界放在捕获组外，紧邻中文也能识别。新增这类 kind 时必须同步 `gatewayPrivacyDraft.ts` 的 `KIND_SOURCES`、`gatewayPrivacyLabels.ts` 的 `privacyKindLabel` 分支和中英文 `gateway.privacy.kinds.*`；新增开关还要同步内置分组的 label/hint 键。
+- 本地模型分区通过 `proxy_gateway_get_privacy_model_catalog` 读取「内置 + 已启用插件」的模型目录（`GatewayPrivacyModelCatalog`），用 `Select` 选择；`model.name` 为 `null`/空串表示内置，插件模型写完整 `plugin:<pluginId>:<modelId>`，选择/分数变换统一走 `utils/gatewayPrivacyModel.ts`，不要在组件里另写一套。阈值按选中模型写入 `model_scores[selectedId]`，未保存时显示目录的 `minScore`（内置 0.8、插件声明值/0.5），切换模型必须显示各自的分数。内置模型的状态走 `proxy_gateway_get_privacy_model_status`，下载走 `proxy_gateway_download_privacy_model`，两者都不随保存自动触发；只有选中内置时轮询状态，下载中每 500ms 刷新，组件卸载/下载结束/状态离开 `downloading` 时清理定时器。插件模型不显示下载按钮；`runtimeAvailable=false`、权重缺失（`state=error`）、选中模型不在目录（插件被禁用/卸载）分别提示，并允许改选内置。目录错误只展示后端 `errors` 汇总，不把权重路径当错误文本。
+- 预览仍只运行规则，不调用模型；模型只在实际网关请求中生效，UI 必须用 `gateway.privacy.model.previewHint` 明确提示这一点。
+- 插件模型的 `runtimeAvailable=false` 只表示当前没有已就绪的同模型进程（加载中/冷却/网关停止），不是禁用或权重错误；模型分区用 info 提示按需启动且首次请求可能先走规则。只有目录中找不到选中项才显示「模型不可用」，`state=error/weights_missing` 才显示权重缺失。
+- 数据脱敏设置的「命中脱敏时改用」只编辑并随草稿保存 `route_to`（空值存 null，保存时 trim）；实际是否改路由完全由后端判定，前端不得自行推断。请求详情 `privacy.route_to` 非空时只显示「已改路由到 {{model}}，未脱敏」及说明，不显示命中列表/原值按钮；`privacy.provider_skipped` 非空时同理显示供应商不脱敏摘要；没有 hits 的 route_to/provider_skipped 详情也必须显示隐私块。
+- 试一试只渲染后端 `PrivacyDetail`：命中数、`warned_values`、`blocked` 和 `hits` 的 kind/action/preview/长度；原值不会出现在 hit 中，UI 不得自行推测或补全。
+- 「保留密钥格式」（`keep_key_shape`）放在内置规则列表下方，只作用于 API_KEY：开启后保留后端识别到的前缀（如 `sk-`、`sk-proj-`、`github_pat_`）作为密钥外形，前缀之后仍是确定性占位符；未识别前缀回退普通占位符。开关只受保存中状态约束，不随 credentials 规则关闭而禁用，说明文案需写明只对启用的凭据规则生效。
 - 数据脱敏开关标题与辅助说明属于同一文字组，使用紧凑的 2px 间距，不能拆成各自占用 section gap 的独立行。规则摘要使用次级字号，管理入口采用带小图标的轻量文字按钮，避免普通灰边框按钮抢占开关的视觉层级。
 - 规则弹窗底部的历史说明是独立内容组，与 Tabs 内最后一行操作保留 12px 外部间距；Tabs 与说明是兄弟节点，内部列表的 gap 不会自动为它们提供间距。
 - 隐私设置与普通 settings 的保存状态独立，异步预览按 revision 丢弃过期结果。失败保持弹窗和草稿、提供行内错误；白名单输入保留正在编辑的换行，保存值才忽略空行。视觉继续使用 DESIGN.md 的紧凑横向表单、原生 Modal 和主题 token。
-- 隐私详情仅在实际命中/还原/失败时展示，来自 JSONL 的 privacy 字段；不从当前开关推测旧请求是否脱敏。日志标注独立脱敏副本，不能把脱敏副本说成客户端实际收到的原始正文。
+- 隐私详情仅在实际命中/还原/失败、`route_to` 或 `provider_skipped` 时展示，来自 JSONL 的 privacy 字段；不从当前开关推测旧请求是否脱敏。日志标注独立脱敏副本，不能把脱敏副本说成客户端实际收到的原始正文。
+- 请求详情的隐私块（`GatewayRequestPrivacyBlock`）默认只渲染 `hits` 的 kind/action/by/preview/长度/占位符，绝不自动读取原值；只有用户点击「显示原值」才调用 `proxy_gateway_reveal_privacy_values`，结果只存在组件局部 state，trace id 变化时必须卸载/清空并让在途结果失效。命令返回 `null` 显示「原值已过期或不可用」，抛错只提示失败、保留已显示内容。原值只在本机内存，重启或超时后失效；不得写入 `PrivacyDetail`、JSONL、SQLite、日志或通知，也不得把读取结果缓存到 store、localStorage 或导出内容。显示的命中行为 warn-only 也能出现（`hits.length`、`warned_values`、`blocked` 都参与空态判断）。
 
 ## 最小验证
 
