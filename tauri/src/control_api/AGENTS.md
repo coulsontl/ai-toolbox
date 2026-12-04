@@ -3,7 +3,7 @@
 ## 一句话职责
 
 - `tauri/src/control_api/` 是仅绑定 `127.0.0.1` 的本地 Agent 控制面：HTTP 路由、Bearer 鉴权、L0/L1/L2 风险分级、桌面授权等待、按 CLI 分发到既有 Tauri 命令、凭据脱敏，以及 `aitoolbox` 安装/状态命令。
-- 它不重新实现任何 CLI 配置写入逻辑；所有 provider/model/config/prompt/gateway/plugin 操作都通过 `app.state::<T>()` 调用既有 `#[tauri::command]` 实现。
+- 它不重新实现任何 CLI 配置写入逻辑；所有 provider/model/config/prompt/gateway/plugin/settings 操作都通过 `app.state::<T>()` 调用既有 `#[tauri::command]` 实现。
 
 ## Source of Truth
 
@@ -117,6 +117,7 @@ sequenceDiagram
 - **文件型 CLI 的 patch 必须保留未知字段**：OpenCode/OpenClaw/Pi/OMP/Hermes/DSH/OMO 的公开结构只是视图，写入要用模块的 `save_*` helper，不要在 `cli_dispatch` 手写整文件覆盖。
 - **WorkBuddy/CodeBuddy 的 channel 身份是 `(baseUrl, apiKey)`**：channel id 由 FNV 派生；`update` 不能原地改这两项（会变成新 channel），模型编辑走 model 端点。`delete` 必须重新读取原始 channel 拿真实 key，不能使用脱敏后的 `***`。
 - **Gateway 响应同样要脱敏**：status/logs/health/takeover 返回值可能包含 provider URL、header、请求体；`routes_gateway` 的每个 `to_value` 结果都要过 `redacted`。
+- **Settings 路由的脱敏边界与并发窗口**：`GET /v1/settings` 必须过 `redact_value`（`webdav.password` / `s3.access_key` / `s3.secret_key`，以及 `proxy_url` / `webdav.url` / `s3.endpoint_url` 的 URL userinfo，userinfo 只到第一个 `/`、`?`、`#`，查询值里的 `@` 不是凭据）；`PUT /v1/settings` 在授权弹窗前读取**原始** `AppSettings` 并合并一次做纯校验（未知顶层字段、类型错误、空对象先 400），`approve_write` 通过后**重新读取最新记录**、用同一 patch 再合并（`merge_settings_patch`，`***`/null 保留密钥、空串清空）再调用 `settings::commands::save_settings`；绝不能把 GET 的脱敏结果或审批前快照回写——审批最长 `approvalTimeoutSecs`（默认 60s），期间其它写入会被旧快照回退，残余窗口仅为审批后的读-合并-写。`merge_settings_patch` **只校验顶层字段名**，嵌套对象的未知键/拼写错误按 serde 语义被忽略（不会 400）。`GET /v1/privacy/settings` 是唯一不经过 `redact_value` 的读取：`words` 与自定义规则 pattern 是用户的脱敏配置，通用文本脱敏会破坏它们；对应审批摘要只能写固定文案，不能携带请求正文。`PUT /v1/gateway/settings` 同样先校验、授权后重读再合并（未知顶层字段 400），再调用既有 get/update 命令；`GET`/`PUT /v1/gateway/settings` 只接受精确路径，`/v1/gateway/settings/extra` 返回 404，不要用 tail 匹配放过多余段，也不要在路由层做归一化。
 - **Stop 保护来自后端**：`gateway.stop` 在仍有 CLI 被接管时会报错；不要为了“让 CLI 成功”在路由层跳过检查。接管/恢复本身是 L2，必须弹窗。
 - **Host/Origin 防护不能放宽**：只接受 `Host: 127.0.0.1:<port>` / `localhost:<port>`，任何 `Origin` 头直接 403；Bearer 比较必须常量时间。不要加入 CORS 或“开发模式例外”。
 - **发现文件删除要认 pid**：`remove_discovery_file_if_owned` 只删除属于当前进程的文件；测试/多实例时不要直接 `remove_file`。
@@ -131,7 +132,7 @@ sequenceDiagram
 
 ## 跨模块依赖
 
-- 依赖 `db/`（`SqliteDbState`、`DbTable::Settings`）、`coding/<cli>/commands` 与 `types`、`coding/proxy_gateway/{commands,types}`、`plugins/{commands,store,installer,model_router,custom_channels}`、`coding/skills/builtin.rs`（内置技能嵌入 `references/control-cli.md`）、`app_paths::resolved_data_dir`。
+- 依赖 `db/`（`SqliteDbState`、`DbTable::Settings`）、`coding/<cli>/commands` 与 `types`、`coding/proxy_gateway/{commands,types,privacy}`、`plugins/{commands,store,installer,model_router,custom_channels}`、`settings::{commands,types}`（`/v1/settings` 只做适配）、`coding/skills/builtin.rs`（内置技能嵌入 `references/control-cli.md`）、`app_paths::resolved_data_dir`。
 - 被 `lib.rs` 托管（`ControlApiState` + `start_if_enabled` + `RunEvent::Exit` 清理）并转发 `control_api_*` 命令。
 - 前端契约：`web/services/controlApi.ts`、`web/features/settings/components/ControlApiSettingsCard.tsx`、`web/components/common/ControlApiApprovalModal.tsx`。字段名（settings snake_case，status camelCase）是公开契约，改动要同步前端与 `references/control-cli.md`。
 - `aitoolbox`（`cli/`）消费发现文件和 HTTP 契约；退出码 0/2/3/4/5 是 Agent 依赖的稳定接口，不要改语义。

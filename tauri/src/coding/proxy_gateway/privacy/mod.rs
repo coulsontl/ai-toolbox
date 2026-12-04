@@ -96,8 +96,10 @@ pub struct PrivacyDetail {
     pub route_to: Option<String>,
     /// Local model that contributed spans to this request, if any.
     pub model_used: Option<String>,
-    /// Degradation code when the model could not run (`unavailable`, `load`,
-    /// `inference`, `timeout`, `truncated`); rules still ran.
+    /// Failure code when an enabled model could not run (`unavailable`,
+    /// `load`, `inference`, `timeout`, `truncated`). In request mode the
+    /// request is blocked before it is sent; previews and log copies never
+    /// set this field.
     pub model_failed: Option<String>,
     /// First-hit order, deduplicated by original value; at most `MAX_HITS`.
     pub hits: Vec<PrivacyHit>,
@@ -115,7 +117,9 @@ pub struct PrivacyHit {
     pub by: String,
     /// `mask`, `warn` or `block`.
     pub action: String,
-    /// UTF-8-safe and never the full original value.
+    /// UTF-8-safe and never the full original value. Personal kinds keep at
+    /// most the first character; secret kinds keep the non-random key head for
+    /// values of at least 16 characters. The tail is never kept.
     pub preview: String,
     /// Character count of the original value, not bytes.
     pub original_len: usize,
@@ -263,7 +267,8 @@ fn model_error_code(error: &models::PrivacyModelError) -> &'static str {
 }
 
 /// Scan once per text and share one time budget across the whole request. A
-/// timeout or detector error disables further scans but never blocks the rules.
+/// timeout or detector error disables further scans and records the failure
+/// code; request mode turns that record into a strict error afterwards.
 fn scan_text_with_cache(
     cache: &Mutex<ModelRequestCache>,
     detector: &dyn ModelDetector,
@@ -536,7 +541,14 @@ impl CompiledPolicy {
                 PrivacyRuleKind::Literal => regex::escape(&rule.pattern),
                 PrivacyRuleKind::Regex => rule.pattern.clone(),
                 PrivacyRuleKind::Prefix => {
-                    format!("^{}", regex::escape(&rule.pattern))
+                    // Magpie masks the prefix and at least eight key characters
+                    // anywhere in the text; anchoring it would leave keys in the
+                    // middle of a prompt in the clear.
+                    let prefix = rule.pattern.trim();
+                    if !(3..=64).contains(&prefix.chars().count()) {
+                        return Err(format!("privacy_rule_prefix_invalid: {}", rule.id));
+                    }
+                    format!("{}[A-Za-z0-9_-]{{8,}}", regex::escape(prefix))
                 }
             };
             let regex = RegexBuilder::new(&pattern).size_limit(1024 * 1024).build()
@@ -748,22 +760,71 @@ fn whole_word_match(text: &str, start: usize, end: usize) -> bool {
     !before.is_some_and(word_character) && !after.is_some_and(word_character)
 }
 
-/// Never reveal the full value: values up to 6 characters are fully masked;
-/// longer ones keep only the first 4 and last 2 characters.
-fn preview_of(original: &str) -> String {
+/// Personal data and word kinds may keep at most the first character.
+fn personal_preview_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "PRIVATE_PERSON"
+            | "PRIVATE_ADDRESS"
+            | "EMAIL"
+            | "IP"
+            | "PHONE"
+            | "ID_CARD"
+            | "BANK_CARD"
+            | "ACCOUNT"
+            | "SSN"
+            | "PASSPORT"
+            | "IBAN"
+            | "BIRTHDAY"
+            | "MAC"
+            | "SERIAL"
+            | "USERNAME"
+            | "HOSTNAME"
+            | "BUCKET"
+            | "TERM"
+    )
+}
+
+/// Magpie `Hint`: up to four leading letters, `-` or `_`, ending at the
+/// separator that names the key's kind. A value without such a head keeps one
+/// character at most.
+fn non_random_prefix_len(characters: &[char]) -> usize {
+    let mut length = 0;
+    for character in characters {
+        let separator = *character == '-' || *character == '_';
+        if length >= 4 || !(character.is_ascii_alphabetic() || separator) {
+            break;
+        }
+        length += 1;
+        if separator {
+            break;
+        }
+    }
+    length.max(1)
+}
+
+/// Kind-aware preview: personal data keeps at most its first character and a
+/// secret keeps the non-random head of a key. The tail is never kept, and
+/// values of one or two characters are fully masked.
+fn preview_of(kind: &str, original: &str) -> String {
     let characters = original.chars().collect::<Vec<_>>();
-    if characters.len() <= 6 {
-        return "*".repeat(characters.len());
+    let length = characters.len();
+    if length <= 2 {
+        return "*".repeat(length);
     }
-    let mut preview = String::new();
-    preview.extend(&characters[..4]);
-    preview.push('…');
-    preview.extend(&characters[characters.len() - 2..]);
-    if preview == original {
-        "*".repeat(characters.len())
+    let head_len = if personal_preview_kind(kind) {
+        1
+    } else if length >= 16 {
+        non_random_prefix_len(&characters)
     } else {
-        preview
+        0
+    };
+    if head_len == 0 {
+        return "*".repeat(length);
     }
+    let mut preview = characters[..head_len].iter().collect::<String>();
+    preview.push('…');
+    preview
 }
 
 fn blocked_message(kind: &str, rule_id: &str) -> String {
@@ -1719,12 +1780,13 @@ pub(crate) struct PrivacyRuntime {
     responses: Arc<Mutex<ResponseStore>>,
     key: Arc<[u8; PRIVACY_KEY_BYTES]>,
     epoch: Arc<AtomicU64>,
-    /// `None` for previews and unit tests: model settings then degrade to the
-    /// rule-only path without recording `model_failed`.
+    /// `None` for previews and unit tests. In request mode an enabled model
+    /// without a detector fails closed with `unavailable`; previews and log
+    /// copies never reach this field.
     model: Option<Arc<dyn ModelDetector>>,
     /// Live plugin detector manager. `None` without both a database and gateway
-    /// paths (tests and previews), which keeps plugin selections on the M4a
-    /// `unavailable` degradation path.
+    /// paths (tests and previews); request mode then fails closed with
+    /// `unavailable` when a plugin model is enabled.
     plugin_models: Option<Arc<plugin_models::PluginModelManager>>,
 }
 
@@ -1946,7 +2008,9 @@ impl payload::TextOps for RouteScan<'_> {
         if self.blocked {
             return Ok(text.to_string());
         }
-        let model_spans = self.request.model_spans_for_text(text, credential, true);
+        let model_spans =
+            self.request
+                .model_spans_for_text(text, credential, RedactMode::Request)?;
         let mapping = self
             .request
             .mappings
@@ -2116,50 +2180,80 @@ impl PrivacyRequest {
         model.min_score
     }
 
-    /// Plugin models scan through the shared process manager. Without a
-    /// manager (tests, previews) the M4a degradation records `unavailable` and
-    /// keeps the rule pass running. Previews pass `record_unavailable=false`
-    /// because they are deliberately rule-only and must never start a process.
+    /// Strict model scan for live requests. Preview and log copies are
+    /// deliberately rule-only: they return empty without touching the
+    /// detector or starting a plugin process.
+    ///
+    /// An enabled model is required in request mode, so a missing detector or
+    /// manager and every recorded scan failure (including a truncated result)
+    /// become `privacy_model_failed: <code>`.
     fn model_spans_for_text(
         &self,
         text: &str,
         credential: bool,
-        record_unavailable: bool,
-    ) -> Vec<models::ModelSpan> {
+        mode: RedactMode,
+    ) -> Result<Vec<models::ModelSpan>, String> {
+        if mode != RedactMode::Request {
+            return Ok(Vec::new());
+        }
         if credential || text.chars().count() < 2 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(model) = self.policy.model.as_ref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let min_score = self.effective_model_min_score(model);
         if model.name.starts_with(plugin_models::PLUGIN_MODEL_PREFIX) {
-            if !record_unavailable {
-                return Vec::new();
-            }
             let Some(manager) = self.plugin_models.as_ref() else {
-                let mut cache = self
-                    .model_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if cache.failed.is_none() {
-                    cache.disabled = true;
-                    cache.failed = Some("unavailable".into());
-                }
-                return Vec::new();
+                return Err(self.record_model_failure("unavailable"));
             };
-            return scan_text_with_cache(
+            let spans = scan_text_with_cache(
                 &self.model_cache,
                 &plugin_models::PluginDetector::new(manager, &model.name),
                 &model.name,
                 text,
                 min_score,
             );
+            return self.finish_model_scan(spans);
         }
         let Some(detector) = self.model.as_deref() else {
-            return Vec::new();
+            return Err(self.record_model_failure("unavailable"));
         };
-        scan_text_with_cache(&self.model_cache, detector, &model.name, text, min_score)
+        let spans = scan_text_with_cache(&self.model_cache, detector, &model.name, text, min_score);
+        self.finish_model_scan(spans)
+    }
+
+    /// Record `code` once and return the only error text the request path may
+    /// expose: no request text, model output or plugin stderr ever appears.
+    fn record_model_failure(&self, code: &str) -> String {
+        let mut cache = self
+            .model_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.failed.is_none() {
+            cache.disabled = true;
+            cache.failed = Some(code.to_string());
+        }
+        let code = cache.failed.clone().unwrap_or_else(|| code.to_string());
+        format!("privacy_model_failed: {code}")
+    }
+
+    /// A truncated scan still yields spans, so the cache is checked after
+    /// every call instead of relying on an empty span vector.
+    fn finish_model_scan(
+        &self,
+        spans: Vec<models::ModelSpan>,
+    ) -> Result<Vec<models::ModelSpan>, String> {
+        let failed = self
+            .model_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .failed
+            .clone();
+        match failed {
+            Some(code) => Err(format!("privacy_model_failed: {code}")),
+            None => Ok(spans),
+        }
     }
 
     fn model_summary(&self) -> (Option<String>, Option<String>) {
@@ -2285,7 +2379,7 @@ impl PrivacyRequest {
     ) -> Result<Option<(String, String)>, String> {
         // Scan before locking any shared mapping; the detector may block for
         // the rest of the request budget.
-        let model_spans = self.model_spans_for_text(text, credential, true);
+        let model_spans = self.model_spans_for_text(text, credential, RedactMode::Request)?;
         let mapping = self
             .mappings
             .lock()
@@ -2318,10 +2412,19 @@ impl PrivacyRequest {
     ) -> Result<String, String> {
         // Scan before locking `state`/`mappings`: the detector may block for the
         // rest of the request budget, and no shared lock may be held meanwhile.
-        let model_spans = if mode == RedactMode::Log {
-            Vec::new()
-        } else {
-            self.model_spans_for_text(text, credential, mode == RedactMode::Request)
+        let model_spans = match self.model_spans_for_text(text, credential, mode) {
+            Ok(spans) => spans,
+            Err(error) => {
+                // Strict failures happen before the state lock, so record the
+                // stable code here; prepare-stage failures then still explain
+                // in the request detail why the request was blocked.
+                if let Some(code) = error.strip_prefix("privacy_model_failed: ") {
+                    if let Ok(mut state) = self.state.lock() {
+                        state.detail.model_failed = Some(code.to_string());
+                    }
+                }
+                return Err(error);
+            }
         };
         let mut state = self.state.lock().map_err(|_| "privacy_state_unavailable")?;
         let (used, failed) = self.model_summary();
@@ -2494,27 +2597,39 @@ impl PrivacyRequest {
         Ok((out, count))
     }
 
-    pub(crate) fn remember_response(&self, value: &Value) {
+    /// Registers a response ID observed on an unmasked path (`skip_privacy` or
+    /// `route_to`), where `prepare` never ran and `state.provider` stays empty.
+    /// Only the ID is kept; the response body is never stored.
+    pub(crate) fn remember_opaque_response(&self, value: &Value, provider: &str) {
+        if provider.is_empty() {
+            return;
+        }
         let response = value.get("response").unwrap_or(value);
         let Some(id) = response.get("id").and_then(Value::as_str) else {
             return;
         };
-        if id.len() > 512 {
-            return;
-        }
-        let Ok(state) = self.state.lock() else {
-            return;
-        };
-        if state.provider.is_empty() {
+        if id.is_empty() || id.len() > 512 {
             return;
         }
         let Ok(mut store) = self.responses.lock() else {
             return;
         };
         store.remember(
-            format!("{}:{}:{id}", self.namespace, state.provider),
+            format!("{}:{}:{id}", self.namespace, provider),
             self.session.clone(),
         );
+    }
+
+    pub(crate) fn remember_response(&self, value: &Value) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if state.provider.is_empty() {
+            return;
+        }
+        let provider = state.provider.clone();
+        drop(state);
+        self.remember_opaque_response(value, &provider);
     }
 
     pub(crate) fn observe_usage(&self, bytes: &[u8]) {
@@ -2759,7 +2874,7 @@ fn record_hit(
                 PrivacyAction::Block => "block",
             }
             .to_string(),
-            preview: preview_of(original),
+            preview: preview_of(kind, original),
             original_len: original.chars().count(),
         });
     }

@@ -40,6 +40,7 @@ aitoolbox cli list --json
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
+- 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
 - 每次写操作后做一次只读核对，不要只相信退出码。
 
 ### 1.4 授权与失败处理
@@ -63,6 +64,7 @@ aitoolbox cli list --json
 | --- | --- | --- |
 | Coding CLI 配置管理 | 统一管理 16 个内置 Coding CLI 与动态插件 Agent 的供应商、模型、官方账号、全局提示词、插件和根目录 | 左侧对应 CLI 的 Tab，或 `aitoolbox` |
 | Proxy Gateway | 在本机启动多协议代理网关，接管 Claude Code / Claude Desktop / Codex / Grok / Kimi / Gemini CLI / OpenCode / WorkBuddy / CodeBuddy 等客户端，做协议转换、故障切换、请求日志和用量统计 | `Gateway` Tab，或 `aitoolbox gateway` |
+| 数据脱敏 | 在请求发往上游前把密钥、个人信息和自定义词替换为确定性占位符，响应再还原；支持内置规则、字面量/正则/前缀规则、脱敏词、本地模型、插件模型、Provider 跳过与 `route_to` | `Gateway` → 设置 → 数据脱敏，或 `aitoolbox privacy settings` |
 | Skills 中央仓库 | 从 Git 仓库或本地目录安装 Skill，保存在中央仓库，再按工具同步；支持 Universal 公共目录、自动发现、分组、标签和批量操作 | `Skills` Tab |
 | MCP 管理 | 集中维护 MCP Server，导入导出、分组、收藏，并同步到多个支持 MCP 的工具 | `MCP` Tab |
 | 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录 | 各 CLI Tab 的会话区或 `Session` 入口 |
@@ -98,7 +100,7 @@ aitoolbox channel fetch-models <id>  # 用已存凭据拉取上游模型（L0）
 
 删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。
 
-安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力（`replaces` / `agent` / `privacyModels`）；这是明确提示，不是静默失效。开发细节见 `references/plugins.md`。
+安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；这是明确提示，不是静默失效。开发细节见 `references/plugins.md`。
 
 ## 3. 常用操作
 
@@ -208,6 +210,34 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
    - **严禁打印、回显、写日志或提交 token 明文**，也不要把 token 放进 URL、argv、环境变量示例或脚本；用一次性脚本从文件读取并只发送请求头。
    - 不要带 `Origin` 请求头（会被 403），`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
    - 该方式只用于临时排障，长期使用仍应安装 `aitoolbox`。
+
+### 3.10 数据脱敏：操作与排查
+
+数据脱敏在 **Gateway → 设置 → 数据脱敏** 中启用。它只处理经过本机网关的请求，不修改 CLI 原始配置或上游已保存的历史。
+
+**配置项**
+- 总开关：关闭时 `begin` 直接返回，不解析正文、不跑规则/模型、不生成占位符、不发通知；`provider skip` 与 `route_to` 也不会生效。
+- 内置规则：凭据/私钥/密码/连接串/邮箱/IP 与 12 类个人信息；个人信息规则默认关闭，需要逐项开启。
+- 自定义规则：`literal` 精确文本、`regex` Rust 正则、`prefix` 前缀 + 至少 8 个 `A-Za-z0-9_-` 字符（可出现在文本任意位置，前缀本身 3–64 字符）。优先级高的先匹配，重叠只替换一次。
+- 类别动作：`mask` 替换为确定性占位符 `__AITB_PRIV_<16 hex>__`；`warn` 保留原文但记录命中；`block` 在请求发往任何 Provider 前拒绝。`block` 优先于 `warn`/`mask`。
+- 脱敏词：普通词、任意大小写、整词三种模式；与自定义规则共用命中列表。
+- 白名单：精确值、trim 后 ASCII 小写比较，按子串保护；当前**不支持通配符**。
+- `keep_key_shape`：只对 `API_KEY` 生效，保留 `sk-`、`ghp_` 等可识别前缀，后半段仍是占位符。
+- 本地模型：内置 AstrLink Guard 或插件提供的 `pf-serve` 模型；`minScore` 默认 0.8，下限 0.5。请求详情会记录 `model_used` / `model_failed`。
+- 命中提醒：开启后每个发生 mask 的请求最多弹一条系统通知，只含数量/类别，不含 preview、规则 id 或原值；它不是可查询的历史。
+- Provider 级“不脱敏”：该 Provider 收到原文，请求详情不保存 body/headers；`block` 仍然优先。
+- `route_to`：只有预扫描确认会 mask、且目标模型的所有候选 Provider 都“不脱敏”时才按原文转发；首版仅标准 HTTP，不改写 WS/Agent/插件路由。
+
+**查看命中与排查**
+1. **请求详情（首选）**：Gateway →「请求记录」→ 点开请求 →「数据脱敏」。可看到 `matched_values`、`restored_values`、`rules`、`hits[]`（kind、action、by、rule_id、preview、original_len、placeholder）。个人信息/词表 preview 只保留第 1 个字符；密钥类只在长度 ≥16 时保留最多 4 个非随机前缀字符，**永不保留尾部**。
+2. **原值对照**：只有点击「显示原值」才调用 `proxy_gateway_reveal_privacy_values(trace_id)`。原值只存在内存：30 分钟、最多 256 个请求、总量 4 MiB、单值 64 KiB；应用/网关重启或超时后显示“原值已过期或不可用”。它不写 JSONL、SQLite、应用日志或导出文件。
+3. **JSONL 明细**：请求日志开启时，每条请求追加到 `<data-dir>/proxy-gateway/request-logs/YYYY-MM-DD.jsonl`；Windows 默认 `<data-dir>` 是 `%APPDATA%\com.ai-toolbox`。用 `rg '"trace_id":"<id>"'` 或 `jq -c 'select(.detail.summary.trace_id=="<id>") | .detail.privacy'` 查看。`request_log_enabled` 默认开启；`store_request_body`/`store_headers` 默认关闭，只影响正文/头，隐私命中元数据仍会写入。
+4. **没有记录**：确认请求日志未关闭；请求是否走了 provider skip / `route_to`（这两类不存 body/headers，只显示 `provider_skipped` / `route_to`）；是否被 `block`（请求没有发往上游，详情标失败）；是否是 GET/HEAD 空 body 等不参与脱敏的请求。
+5. **没有命中**：检查规则是否启用、动作是否为 `warn`/`block`、值是否被白名单保护、字段/协议是否参与扫描；模型请求看 `model_failed`（`unavailable`=模型不可用/未下载，`load`=加载失败，`inference`=推理或崩溃，`timeout`=2 秒预算超时，`truncated`=文本过大）。插件模型还要检查插件启用、权重路径、launcher 和 `aitoolbox plugin logs`。
+6. **模型失败的当前边界**：模型启用后，模型失败（`unavailable` / `load` / `inference` / `timeout` / `truncated`）会**阻断实时请求**，返回 400 `privacy_request_blocked`，message 为 `privacy_model_failed: <code>`；不会降级到规则结果继续发送。预览与日志副本仍只跑规则。显式 `skip_privacy` 的 provider 是 unmasked 路由，不运行模型，因此模型失败不阻断它，但 `block` 仍优先。如果模型保护是硬要求，先确认模型状态为 ready 且插件权重可读；否则关闭模型，或接受未就绪期间的请求阻断。
+7. **CLI 排查**：`aitoolbox privacy settings --json` 是 L0，返回的 `words`/规则是配置原文，不会遮罩，禁止写日志或发外部；`--json-body` 写操作是 L1，`read_only` 返回 403/退出码 4，审批拒绝/超时也是退出码 4。错误码以 `privacy_` 开头通常是配置校验失败（如非法正则、规则 id 重复、prefix 长度越界）。
+8. **安全提醒**：`aitoolbox settings` 的 GET 会遮罩 WebDAV/S3 凭据与 URL userinfo；不要拿 GET 结果直接回写。隐私 GET 刻意不脱敏，因为它是用户自己的脱敏配置。
+9. **下一轮报 `privacy_history_missing` / `privacy_history_scope_mismatch`**：确认上一轮与当前轮是否同一 Provider、同一会话，且未超过 30 分钟/2,048 条限制。provider skip 与生效的 `route_to` 在标准 HTTP（含 SSE）成功响应中会按实际 Provider 登记 response ID；WebSocket 的 skip/route_to 暂不登记，换 Provider 或换会话也会按既有规则拒绝。
 
 ## 4. 常见问题排查
 

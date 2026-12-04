@@ -8,8 +8,8 @@ use args::{
     ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
     GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
     PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
-    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PromptCommand, ProviderCommand,
-    ProviderFields, RouteCommand, RouteFields, TakeoverMode,
+    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PrivacyCommand, PromptCommand,
+    ProviderCommand, ProviderFields, RouteCommand, RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -109,6 +109,8 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Route { command } => run_route(cli, command),
         Command::Channel { command } => run_channel(cli, command),
         Command::Persona { command } => run_persona(cli, command),
+        Command::Settings { json_body } => run_app_settings(cli, json_body),
+        Command::Privacy { command } => run_privacy(cli, command),
     }
 }
 
@@ -838,6 +840,43 @@ fn run_gateway(cli: &Cli, command: &GatewayCommand) -> Result<Value, Failure> {
             Ok(client
                 .request(Method::Post, "/v1/gateway/takeover/restore", Some(&body))?
                 .body)
+        }
+        GatewayCommand::Settings { json_body } => {
+            send_settings_request(&client, "/v1/gateway/settings", json_body)
+        }
+    }
+}
+
+/// `None` is a read; any supplied source (even `{}`) is a write so the server
+/// reports an empty or unknown patch instead of silently reading.
+fn settings_request_body(source: &Option<String>) -> Result<Option<Value>, Failure> {
+    match source {
+        None => Ok(None),
+        Some(source) => Ok(Some(optional_json_object(Some(source.as_str()))?)),
+    }
+}
+
+fn send_settings_request(
+    client: &Client,
+    path: &str,
+    json_body: &Option<String>,
+) -> Result<Value, Failure> {
+    match settings_request_body(json_body)? {
+        None => Ok(client.request(Method::Get, path, None)?.body),
+        Some(body) => Ok(client.request(Method::Put, path, Some(&body))?.body),
+    }
+}
+
+fn run_app_settings(cli: &Cli, json_body: &Option<String>) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    send_settings_request(&client, "/v1/settings", json_body)
+}
+
+fn run_privacy(cli: &Cli, command: &PrivacyCommand) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    match command {
+        PrivacyCommand::Settings { json_body } => {
+            send_settings_request(&client, "/v1/privacy/settings", json_body)
         }
     }
 }
@@ -2149,6 +2188,17 @@ mod tests {
     fn settings_patch_is_empty_without_edit_flags() {
         let patch = settings_patch(&settings_fields()).unwrap();
         assert!(patch.as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_request_body_reads_only_when_no_source_is_given() {
+        assert_eq!(settings_request_body(&None).unwrap(), None);
+
+        // A missing or malformed source is a usage error (exit 2), never a
+        // silent read.
+        let missing = Some("aitoolbox-missing-settings-patch.json".to_string());
+        let error = settings_request_body(&missing).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]

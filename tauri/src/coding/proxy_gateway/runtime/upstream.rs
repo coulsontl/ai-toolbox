@@ -2018,6 +2018,23 @@ pub(super) async fn route_request_with_options(
             }
             response.privacy = Some(privacy);
         }
+    } else if let Some(privacy) = privacy {
+        // Unmasked responses still carry the upstream response ID. Registering
+        // it keeps the next turn's `previous_response_id` authorized for this
+        // provider; the body sent to the client is never modified.
+        if let Some(provider_id) = response.provider_id.clone() {
+            if let Some(stream) = response.body_stream.take() {
+                response.body_stream = Some(
+                    crate::coding::proxy_gateway::privacy::stream::observe_response_ids_stream(
+                        stream,
+                        privacy,
+                        provider_id,
+                    ),
+                );
+            } else if let Ok(value) = serde_json::from_slice::<Value>(&response.body) {
+                privacy.remember_opaque_response(&value, &provider_id);
+            }
+        }
     }
     // One notification per finished request. Connectivity tests carry a
     // provider override and are not user traffic, so they stay silent.

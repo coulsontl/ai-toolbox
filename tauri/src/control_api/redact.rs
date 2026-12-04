@@ -37,6 +37,16 @@ static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer regex")
 });
 
+/// Matches URL userinfo (`scheme://user:pass@host`) so app settings'
+/// proxy/WebDAV/S3 endpoints never echo embedded credentials.
+///
+/// Userinfo ends at the first `/`, `?` or `#`; letting the match run past those
+/// would mask a query value instead, e.g.
+/// `https://dav.example.test?email=user@example.com` must stay untouched.
+static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/@?#\s]+)@").expect("valid URL userinfo regex")
+});
+
 /// Masks secret-looking values inside a JSON tree in place.
 pub fn redact_value(value: &mut Value) {
     match value {
@@ -126,6 +136,11 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
             | "clientsecret"
             | "password"
             | "secret"
+            // App settings store S3/WebDAV credentials under these names; a
+            // short access key would otherwise survive the `*key` length
+            // heuristic below.
+            | "accesskey"
+            | "secretkey"
             | "authorization"
             | "cookie"
             | "setcookie"
@@ -200,7 +215,7 @@ pub fn redact_text(text: &str) -> String {
         }
     }
     if let Some(redacted) = redact_toml_text(text) {
-        return redacted;
+        return mask_url_userinfo(&redacted);
     }
     // YAML parses almost any prose containing `key: value` as a one-line
     // mapping. Feeding an error message through it mangles the sentence and
@@ -208,7 +223,7 @@ pub fn redact_text(text: &str) -> String {
     // YAML when every meaningful line starts with a config-shaped key.
     if looks_like_yaml_mapping(text) {
         if let Some(redacted) = redact_yaml_text(text) {
-            return redacted;
+            return mask_url_userinfo(&redacted);
         }
     }
 
@@ -233,9 +248,19 @@ pub fn redact_text(text: &str) -> String {
     let text = BEARER_RE.replace_all(&text, |caps: &regex::Captures<'_>| {
         format!("{}{}", &caps[1], REDACTED)
     });
+    let text = mask_url_userinfo(&text);
     URL_QUERY_SECRET_RE
         .replace_all(&text, |caps: &regex::Captures<'_>| {
             format!("{}{}", &caps[1], REDACTED)
+        })
+        .into_owned()
+}
+
+/// Masks URL userinfo while keeping the scheme and host readable.
+fn mask_url_userinfo(text: &str) -> String {
+    URL_USERINFO_RE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            format!("{}{}@", &caps[1], REDACTED)
         })
         .into_owned()
 }
@@ -579,6 +604,76 @@ mod tests {
         assert!(!redacted.contains("sk-jklmnop"));
         assert!(redacted.contains("model = \"gpt\""));
         assert!(redacted.contains("model=a"));
+    }
+
+    #[test]
+    fn url_userinfo_is_masked_in_text_and_json() {
+        assert_eq!(
+            redact_text("proxy=http://alice:s3cret@proxy.test:8080"),
+            "proxy=http://***@proxy.test:8080"
+        );
+        assert_eq!(
+            redact_text("https://bob:hunter2@dav.example.test/remote"),
+            "https://***@dav.example.test/remote"
+        );
+        // Plain hosts and bare email addresses keep their shape.
+        assert_eq!(
+            redact_text("https://example.test/v1"),
+            "https://example.test/v1"
+        );
+        assert_eq!(redact_text("dev@example.test"), "dev@example.test");
+        // `@` in a query value is not userinfo: only the first `/`, `?` or `#`
+        // ends the authority, so these must not be masked.
+        assert_eq!(
+            redact_text("https://dav.e2e.test?email=user@example.com"),
+            "https://dav.e2e.test?email=user@example.com"
+        );
+        assert_eq!(
+            redact_text("https://dav.e2e.test/remote#note=user@example.com"),
+            "https://dav.e2e.test/remote#note=user@example.com"
+        );
+        // Real userinfo before the path/query boundary is still masked, and the
+        // query after it is left readable.
+        assert_eq!(
+            redact_text("https://dav-user:dav-pass@dav.example.test/remote?email=user@example.com"),
+            "https://***@dav.example.test/remote?email=user@example.com"
+        );
+
+        let mut value = json!({
+            "proxy_url": "http://alice:s3cret@proxy.test:8080",
+            "webdav": {
+                "url": "https://bob:hunter2@dav.example.test/remote",
+                "host_label": "https://dav.e2e.test?email=user@example.com"
+            },
+            "s3": {
+                "access_key": "AKIAEXAMPLE",
+                "secret_key": "short-s3-secret",
+                "endpoint_url": "https://minio-user:minio-pass@minio.example.test"
+            }
+        });
+        redact_value(&mut value);
+        assert_eq!(value["proxy_url"], "http://***@proxy.test:8080");
+        assert_eq!(
+            value["webdav"]["url"],
+            "https://***@dav.example.test/remote"
+        );
+        // S3 credentials are masked by key name even when shorter than 20
+        // characters, which the generic `*key` heuristic would keep visible.
+        assert_eq!(value["s3"]["access_key"], REDACTED);
+        assert_eq!(value["s3"]["secret_key"], REDACTED);
+        assert_eq!(
+            value["s3"]["endpoint_url"],
+            "https://***@minio.example.test"
+        );
+        // An `@` inside a query value is data, not userinfo.
+        assert_eq!(
+            value["webdav"]["host_label"],
+            "https://dav.e2e.test?email=user@example.com"
+        );
+        let text = value.to_string();
+        for secret in ["s3cret", "hunter2", "AKIAEXAMPLE", "short-s3-secret", "minio-pass"] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
     }
 
     #[test]

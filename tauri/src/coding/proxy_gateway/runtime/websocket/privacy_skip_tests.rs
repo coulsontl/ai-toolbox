@@ -30,6 +30,29 @@ fn enable_privacy(context: &GatewayRuntimeContext) {
     context.settings.write().unwrap().log_max_body_size_kb = 64;
 }
 
+/// A skip provider is an explicit unmasked route: it never calls `prepare`,
+/// so an enabled-but-unavailable model (the test's model store points at an
+/// empty temp directory) must not block the raw request. `block` still wins
+/// in `begin`, covered by `privacy_http_provider_skip_does_not_bypass_block`.
+fn enable_privacy_with_enabled_model(context: &GatewayRuntimeContext) {
+    let mut settings = PrivacySettings::default();
+    settings.enabled = true;
+    settings.model.enabled = true;
+    settings.rules.custom.push(PrivacyCustomRule {
+        id: "integration".into(),
+        name: "Integration".into(),
+        enabled: true,
+        kind: PrivacyRuleKind::Literal,
+        pattern: SECRET.into(),
+        priority: 200,
+        value_kind: "CUSTOM".into(),
+    });
+    context
+        .privacy
+        .publish(CompiledPolicy::compile(&settings).unwrap());
+    context.settings.write().unwrap().log_max_body_size_kb = 64;
+}
+
 fn token(body: &[u8]) -> String {
     let text = std::str::from_utf8(body).unwrap();
     assert!(
@@ -245,6 +268,245 @@ async fn privacy_http_provider_skip_sends_raw_and_omits_detail_bodies() {
     assert!(!serde_json::to_string(detail).unwrap().contains("secret"));
 }
 
+/// The explicit unmasked route does not require a ready model. The runtime is
+/// built with an empty model directory, so any `prepare`/model scan would fail
+/// with `unavailable`; the skip path must still forward the raw request.
+#[tokio::test]
+async fn privacy_http_provider_skip_does_not_require_a_ready_model() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, provider_id) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    enable_privacy_with_enabled_model(&context);
+    set_provider_skip_privacy(&context, &provider_id, true);
+
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let request_text = String::from_utf8_lossy(&request.body);
+        assert!(request_text.contains("secret"), "{request_text}");
+        let body = upstream_json("openai_responses", SECRET).to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (address, gateway) = start_gateway(context.clone(), 1).await;
+    let response = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .json(&json!({"model":"test-model","input":SECRET}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["output"][0]["content"][0]["text"], SECRET);
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let details = recorded_details(&context);
+    assert_eq!(details.len(), 1);
+    let privacy = details[0].privacy.as_ref().expect("skip privacy detail");
+    assert_eq!(
+        privacy.provider_skipped.as_deref(),
+        Some(provider_id.as_str())
+    );
+    assert_eq!(privacy.model_failed, None);
+}
+
+/// A skip provider's response ID is registered even though `prepare` never
+/// ran; the next turn on a masked provider may then continue that response.
+#[tokio::test]
+async fn privacy_http_skip_registers_response_id_for_the_next_masked_turn() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, provider_id) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    enable_privacy(&context);
+    set_provider_skip_privacy(&context, &provider_id, true);
+
+    let upstream = tokio::spawn(async move {
+        // First turn: the skip provider receives raw text and answers with a
+        // response ID the gateway has never seen through `prepare`.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&request.body).contains("secret"));
+        let body = upstream_json("openai_responses", SECRET).to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        // Second turn: a masked provider continues from that ID.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["previous_response_id"], "resp_privacy");
+        let text = sent["input"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("__AITB_PRIV_"), "{text}");
+        let body = upstream_json("openai_responses", &text).to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (address, gateway) = start_gateway(context.clone(), 2).await;
+    let first = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .header("session_id", "one")
+        .json(&json!({"model":"test-model","input":SECRET}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_body: Value = first.json().await.unwrap();
+    assert_eq!(first_body["id"], "resp_privacy");
+
+    set_provider_skip_privacy(&context, &provider_id, false);
+    context.clear_provider_cache().unwrap();
+    let second = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .header("session_id", "one")
+        .json(&json!({
+            "model":"test-model",
+            "input":SECRET,
+            "previous_response_id":"resp_privacy",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_body: Value = second.json().await.unwrap();
+    assert_eq!(second_body["output"][0]["content"][0]["text"], SECRET);
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+}
+
+/// The SSE observer registers the ID while forwarding the stream untouched.
+#[tokio::test]
+async fn privacy_http_skip_stream_registers_response_id_for_the_next_turn() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, provider_id) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    enable_privacy(&context);
+    set_provider_skip_privacy(&context, &provider_id, true);
+
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["stream"], true);
+        let sse = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream_skip\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"response_id\":\"resp_stream_skip\",\"delta\":\"raw\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_skip\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["previous_response_id"], "resp_stream_skip");
+        let text = sent["input"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("__AITB_PRIV_"), "{text}");
+        let body = upstream_json("openai_responses", &text).to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (address, gateway) = start_gateway(context.clone(), 2).await;
+    let first = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .header("session_id", "one")
+        .json(&json!({"model":"test-model","input":SECRET,"stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_text = first.text().await.unwrap();
+    assert!(first_text.contains("resp_stream_skip"), "{first_text}");
+    assert!(first_text.contains("data: [DONE]"), "{first_text}");
+
+    set_provider_skip_privacy(&context, &provider_id, false);
+    context.clear_provider_cache().unwrap();
+    let second = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .header("session_id", "one")
+        .json(&json!({
+            "model":"test-model",
+            "input":SECRET,
+            "previous_response_id":"resp_stream_skip",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_body: Value = second.json().await.unwrap();
+    assert_eq!(second_body["output"][0]["content"][0]["text"], SECRET);
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+}
+
 /// With privacy disabled there is no policy to skip: the provider flag must
 /// not attach a skip marker or suppress the normal request/response logs.
 #[tokio::test]
@@ -304,6 +566,65 @@ async fn privacy_disabled_provider_skip_keeps_the_normal_log_detail() {
     );
     assert!(detail.response_body.is_some());
     assert!(detail.request_headers.is_some());
+}
+
+/// Privacy disabled means no response-ID bookkeeping at all: an unknown
+/// `previous_response_id` is forwarded unchanged and no privacy detail is
+/// attached, exactly as before P1-3.
+#[tokio::test]
+async fn privacy_disabled_skip_forwards_previous_response_id_without_bookkeeping() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, provider_id) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    set_provider_skip_privacy(&context, &provider_id, true);
+
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::super::super::http_io::read_http_request(&mut socket, 0)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent["previous_response_id"], "resp_unknown");
+        assert_eq!(sent["input"], "hello");
+        let body = upstream_json("openai_responses", "hello").to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (address, gateway) = start_gateway(context.clone(), 1).await;
+    let response = crate::http_client::create_client_no_proxy(10)
+        .unwrap()
+        .post(format!("http://{address}/openai/v1/responses"))
+        .json(&json!({
+            "model":"test-model",
+            "input":"hello",
+            "previous_response_id":"resp_unknown",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let details = recorded_details(&context);
+    assert_eq!(details.len(), 1);
+    assert!(details[0].summary.success);
+    assert!(
+        details[0].privacy.is_none(),
+        "disabled privacy must not attach a skip detail or touch the response store"
+    );
 }
 
 #[tokio::test]

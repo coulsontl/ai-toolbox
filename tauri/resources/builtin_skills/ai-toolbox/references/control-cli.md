@@ -227,11 +227,14 @@ aitoolbox gateway engage --cli <cliKey> --mode failover
 aitoolbox gateway engage --cli <cliKey> --mode aggregate --provider <id1> --provider <id2> [--separator "|"]
 aitoolbox gateway switch --cli <cliKey> --provider <providerId>
 aitoolbox gateway restore --cli <cliKey>
+aitoolbox gateway settings [--json-body <path|->]
 ```
 
 - `gateway clis` 返回每个可接管 CLI 的 `mode`、`primaryProviderId`、`aggregate` 与运行状态；先看它再决定 `engage` 还是 `switch`。
 - `gateway switch` 只切换已被接管的 CLI 的主 Provider，保留 single/failover/aggregate 其余配置（aggregate 的站点选择、别名、`[agents]` 默认值不变）。未接管时用 `provider apply`，不要用 `switch`。
 - `gateway stop` 在仍有 CLI 被接管时会被后端拒绝；先 `restore` 再停。
+- `gateway settings` 不带 `--json-body` 时是 GET，返回完整 `ProxyGatewaySettings`（字段名 snake_case）。带 `--json-body` 时是 PUT 局部更新（L1）：只覆盖提交的顶层字段，嵌套对象递归合并、数组整体替换；未知顶层字段、类型不符或空对象返回 400。**只校验顶层字段名**：嵌套对象里的拼写错误按 serde 语义被忽略，不会返回 400，写完请 GET 核对。网关运行中修改会立即作用到运行时；运行中后端还会把 `enabled_on_startup` 强制为 `true`（这是自动恢复标记），提交 `false` 不会生效。
+- `GET`/`PUT /v1/gateway/settings` 只接受精确路径，`/v1/gateway/settings/extra` 返回 404。
 - `engage` / `switch` / `restore` / `start` / `stop` 都是 L2 高风险操作，默认每次都要桌面确认。停止控制面或切到 `read_only` 时，所有等待中的授权会立即过期，CLI 得到退出码 4。
 
 ### 2.8 模型路由（`route`）
@@ -310,6 +313,19 @@ aitoolbox persona targets [--kind gateway|prompt]
 - `persona push <id> --cli <key>` 是 L1（`persona.push`）：把正文写入这些 CLI 的提示词方案（固定名称 `Persona: <name>`，已存在则更新并应用）。首次推送且目标 CLI 只有手写的本地提示词时，会先创建一个不应用的 `Original Local Backup` 方案保留原内容。Grok 目标超过 9,600 字符时按 UTF-8 字符边界截断，并在结果的 `message` 中注明。`--cli` 可重复或用逗号分隔；可用 `persona targets --kind prompt` 查看目标及其 `targetFile` / `layer` / `maxChars` / `note` 披露。`persona targets --kind gateway` 返回网关 target（CLI / Agent / 插件渠道 / 已缓存插件 Provider）及 `takenOver`，用于配置 `overrides` 或 `scopeTargets`。
 - `POST /v1/plugins/personas/preview` 是 L0 纯内存计算，桌面页面用它展示改写前后对比；`aitoolbox` 没有对应子命令，需要时按 §5 的端点直接调用。
 
+### 2.11 应用设置与数据脱敏（`settings` / `privacy`）
+
+```bash
+aitoolbox settings [--json-body <path|->]
+aitoolbox privacy settings [--json-body <path|->]
+```
+
+- `settings` 不带参数时是 GET（L0），返回应用设置 `AppSettings`（字段名 snake_case）。响应会把凭据字段遮罩为 `***`：`webdav.password`、`s3.access_key`、`s3.secret_key` 等；`proxy_url`、`webdav.url`、`s3.endpoint_url` 里的 URL userinfo（`scheme://user:pass@host`）也会变成 `scheme://***@host`。
+- `settings --json-body` 是 PUT 局部更新（L1 `settings.update`）：只覆盖提交的顶层字段，嵌套对象递归合并、数组整体替换；`***` 或 secret 字段的 `null` 表示保留原密钥，空字符串表示清空。未知顶层字段、类型错误或空对象返回 400。**只校验顶层字段名**：嵌套对象里的拼写错误按 serde 语义被静默忽略，不会返回 400，写完请 GET 核对。写操作在桌面授权通过后才重新读取最新设置并合并，审批等待期间其它设置的写入不会被本次保存回退。**不要把 GET 的脱敏结果直接回写**；要保留密钥就省略对应字段。
+- `privacy settings` 不带参数时是 GET（L0），返回网关数据脱敏设置原文：`enabled`、`rules`、`actions`、`words`、`words_any_case`、`words_whole`、`keep_key_shape`、`notify_masked`、`route_to`、`model`、`model_scores`。这些字段就是用户的脱敏配置（脱敏词、自定义规则 pattern），**不会**被 `***` 遮罩；不要把响应转发到外部或写进日志。
+- `privacy settings --json-body` 是 PUT 局部更新（L1 `privacy.settings.update`）：只更新提交的顶层字段；`rules` / `actions` / `model` / `model_scores` 这些对象是整体替换，不是深合并。`route_to` 省略表示保留、`null` 表示清空、字符串表示设置。未知顶层字段、空对象或校验失败（如非法正则、规则 id 重复，错误码以 `privacy_` 开头）返回 400；嵌套对象内部的未知键按 serde 语义被忽略，不会单独报错。授权通过后后端从最新记录起只更新提交的字段，审批等待期间其它设置写入不会被回退。
+- 三类设置的写操作都受 `read_only` 约束：只读模式下直接 403，CLI 退出码 4。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -364,7 +380,7 @@ aitoolbox persona targets [--kind gateway|prompt]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、修改应用设置、修改网关设置、修改数据脱敏设置。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设。
 - L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
@@ -396,6 +412,12 @@ POST   /v1/gateway/start|stop|restart
 GET    /v1/gateway/logs?cliKey=...
 POST   /v1/gateway/health/reset
 POST   /v1/gateway/takeover/engage|restore|switch
+GET    /v1/gateway/settings
+PUT    /v1/gateway/settings
+GET    /v1/settings
+PUT    /v1/settings
+GET    /v1/privacy/settings
+PUT    /v1/privacy/settings
 GET    /v1/plugins/providers
 GET    /v1/plugins/providers/:provider/options
 PUT    /v1/plugins/providers/:provider/options
@@ -463,6 +485,7 @@ DELETE /v1/plugins/:id?purgeData=true
 ## 6. 安全红线
 
 - 不打印发现文件的 `token`，不把 token 放进 argv、URL、日志或提交；仅 §1.1 的降级场景可在内存内读取并使用。
-- 不在命令输出里暴露 API Key / OAuth token；GET 结果里的 `***` 是掩码，不是可写值。
+- 不在命令输出里暴露 API Key / OAuth token；GET 结果里的 `***` 是掩码，不是可写值。`aitoolbox settings` 的 GET 同样会把 WebDAV/S3 凭据和 URL userinfo 遮罩成 `***`。
+- `aitoolbox privacy settings` 返回的是用户自己的脱敏词与规则原文（这是配置，不是凭据），不要把它写进日志、提交或发给外部服务。
 - 安装远程插件、删除供应商、启停网关前，先向用户说明影响；等待桌面确认，不要代点。
 - 插件凭据只由宿主管理，不要手工改 `plugin-auth.json` 或数据库。

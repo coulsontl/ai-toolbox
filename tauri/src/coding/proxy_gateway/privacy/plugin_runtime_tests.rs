@@ -177,33 +177,28 @@ fn plugin_declared_min_score_applies_without_a_saved_score() {
 }
 
 #[test]
-fn load_error_degrades_to_rules_without_blocking_the_request() {
+fn load_error_blocks_the_request_before_it_is_sent() {
     let (_root, db, paths, _model_id) = plugin_fixture("loaderror", true, true);
     let runtime = PrivacyRuntime::new(Some(&db), Some(&paths));
     runtime.publish(CompiledPolicy::compile(&with_email_rule(plugin_settings())).unwrap());
 
     let body = body_with_content("mail alice@example.com");
     let request = runtime.begin("codex", &[], &body, None).unwrap().unwrap();
-    let prepared = request.prepare(&body, "openai_responses").unwrap();
-    let value: Value = serde_json::from_slice(&prepared).unwrap();
-    let redacted = value["messages"][0]["content"].as_str().unwrap();
-    assert!(redacted.contains(TOKEN_PREFIX), "{redacted}");
-    assert!(!redacted.contains("alice@example.com"), "{redacted}");
+    let error = request
+        .prepare(&body, "openai_responses")
+        .err()
+        .expect("a plugin load failure must block the request");
+    assert_eq!(error, "privacy_model_failed: load");
+    assert!(!error.contains("alice@example.com"), "{error}");
 
     let detail = request.detail();
     assert_eq!(detail.model_used, None);
     assert_eq!(detail.model_failed.as_deref(), Some("load"));
-    let hit = detail
-        .hits
-        .iter()
-        .find(|hit| hit.by == "rule")
-        .expect("rule hit");
-    assert_eq!(hit.kind, "EMAIL");
-    assert_eq!(hit.action, "mask");
+    assert!(detail.hits.is_empty(), "{:?}", detail.hits);
 }
 
 #[test]
-fn missing_weights_and_disabled_plugins_record_unavailable() {
+fn missing_weights_and_disabled_plugins_fail_closed_as_unavailable() {
     for (weights_present, plugin_enabled, label) in [
         (false, true, "missing weights"),
         (true, false, "disabled plugin"),
@@ -213,14 +208,12 @@ fn missing_weights_and_disabled_plugins_record_unavailable() {
         runtime.publish(CompiledPolicy::compile(&with_email_rule(plugin_settings())).unwrap());
 
         let request = request(&runtime, label);
-        let redacted = request
+        let error = request
             .redact_text("mail alice@example.com", false)
-            .unwrap();
-        assert!(redacted.contains(TOKEN_PREFIX), "{label}: {redacted}");
-        assert!(
-            !redacted.contains("alice@example.com"),
-            "{label}: {redacted}"
-        );
+            .err()
+            .expect("an unavailable plugin model must block the request");
+        assert_eq!(error, "privacy_model_failed: unavailable", "{label}");
+        assert!(!error.contains("alice@example.com"), "{label}: {error}");
 
         let detail = request.detail();
         assert_eq!(detail.model_used, None, "{label}");
@@ -228,11 +221,6 @@ fn missing_weights_and_disabled_plugins_record_unavailable() {
             detail.model_failed.as_deref(),
             Some("unavailable"),
             "{label}"
-        );
-        assert!(
-            detail.hits.iter().any(|hit| hit.by == "rule"),
-            "{label}: {:?}",
-            detail.hits
         );
     }
 }

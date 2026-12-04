@@ -697,13 +697,13 @@ Bridge 会自动设置：
 | `hasPanels` | `magpie.panels` 非空 | 是 |
 | `hasActions` | `magpie.actions` 非空 | 是 |
 | `hasReplaces` | `magpie.page(s)[].replaces` 非空 | 否，列入 `unsupportedFeatures` |
-| `hasAgent` | `magpie.agent` 非空 | 否，列入 `unsupportedFeatures` |
-| `hasPrivacyModels` | `magpie.privacyModels` 非空 | 否，列入 `unsupportedFeatures` |
-| `unsupportedFeatures` | 本版本不消费的能力名，固定顺序 `replaces` / `agent` / `privacyModels` | 只读提示 |
+| `hasAgent` | `magpie.agent` 非空 | 是（rquickjs agent 沙箱），不列入 `unsupportedFeatures` |
+| `hasPrivacyModels` | `magpie.privacyModels` 非空 | 合法 launcher 已消费；无法解析为 launcher 的声明列入 `unsupportedFeatures` |
+| `unsupportedFeatures` | 本版本不消费的能力名，固定顺序 `replaces` / `privacyModels` | 只读提示 |
 
 - 安装成功但存在 `unsupportedFeatures` 时，插件中心会显示明确 warning；这是提示而非静默失效。
 - 如果包**只**声明了未消费的能力、又没有 provider/middleware/hooks/page/panel 入口，安装会失败，并在错误信息里逐项点名这些能力，而不是笼统报「不是插件」。
-- `hooks` / `panels` / `actions` 已接入；不要把它们误写成不支持。
+- `hooks` / `panels` / `actions` / `agent` / 合法的 `privacyModels` launcher 已接入；不要把它们误写成不支持。
 
 ## 6. 插件工具与 MCP
 

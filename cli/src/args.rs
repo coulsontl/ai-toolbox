@@ -81,6 +81,17 @@ pub enum Command {
         #[command(subcommand)]
         command: PersonaCommand,
     },
+    /// Read the application settings, or update them with --json-body
+    Settings {
+        /// Partial settings patch JSON (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+    /// Read or write the gateway data-masking (privacy) settings
+    Privacy {
+        #[command(subcommand)]
+        command: PrivacyCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -512,6 +523,22 @@ pub enum GatewayCommand {
     Restore {
         #[arg(long)]
         cli: String,
+    },
+    /// Read the gateway settings, or update them with --json-body
+    Settings {
+        /// Partial gateway settings patch JSON (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrivacyCommand {
+    /// Read the privacy settings, or update them with --json-body
+    Settings {
+        /// Partial privacy settings patch JSON (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
     },
 }
 
@@ -1762,6 +1789,59 @@ mod tests {
                     kind: PersonaTargetKind::Gateway
                 }
             }
+        ));
+    }
+
+    #[test]
+    fn parses_settings_privacy_and_gateway_settings_commands() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "settings"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Settings { json_body: None }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "settings", "--json-body", "-"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Settings {
+                json_body: Some(ref body)
+            } if body == "-"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "privacy", "settings"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Privacy {
+                command: PrivacyCommand::Settings { json_body: None }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "privacy",
+            "settings",
+            "--json-body",
+            "patch.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Privacy {
+                command: PrivacyCommand::Settings {
+                    json_body: Some(ref body)
+                }
+            } if body == "patch.json"
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "gateway", "settings", "--json-body", "-"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Gateway {
+                command: GatewayCommand::Settings {
+                    json_body: Some(ref body)
+                }
+            } if body == "-"
         ));
     }
 }

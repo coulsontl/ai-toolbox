@@ -853,16 +853,18 @@ fn decode_bio(labels: &[(u32, f32)], offsets: &[(usize, usize)]) -> Vec<RawSpan>
     spans
 }
 
-/// Magpie-compatible kind compression; url/ip_address/private_date stay out of
-/// the model result.
+/// Magpie-compatible kind compression. Plugins may emit Magpie's canonical
+/// labels (`private_phone`, `account_number`, `secret`, ...) instead of
+/// AstrLink's raw ones; both spellings map to the same shared privacy kinds.
+/// url/ip_address/private_date stay out of the model result.
 pub(crate) fn mapped_kind(raw: &str) -> Option<&'static str> {
     match raw {
         "private_person" => Some("PRIVATE_PERSON"),
         "private_address" => Some("PRIVATE_ADDRESS"),
-        "phone" => Some("PHONE"),
-        "email" => Some("EMAIL"),
-        "account" | "payment_card" => Some("ACCOUNT"),
-        "common_secret" => Some("SECRET"),
+        "phone" | "private_phone" => Some("PHONE"),
+        "email" | "private_email" => Some("EMAIL"),
+        "account" | "account_number" | "payment_card" => Some("ACCOUNT"),
+        "secret" | "common_secret" => Some("SECRET"),
         _ => None,
     }
 }
@@ -1172,6 +1174,7 @@ mod tests {
 
     #[test]
     fn model_labels_map_to_the_shared_privacy_kinds() {
+        // AstrLink Guard's raw labels.
         assert_eq!(mapped_kind("private_person"), Some("PRIVATE_PERSON"));
         assert_eq!(mapped_kind("private_address"), Some("PRIVATE_ADDRESS"));
         assert_eq!(mapped_kind("phone"), Some("PHONE"));
@@ -1179,6 +1182,11 @@ mod tests {
         assert_eq!(mapped_kind("account"), Some("ACCOUNT"));
         assert_eq!(mapped_kind("payment_card"), Some("ACCOUNT"));
         assert_eq!(mapped_kind("common_secret"), Some("SECRET"));
+        // Magpie's canonical labels, as plugin `pf-serve` detectors emit them.
+        assert_eq!(mapped_kind("private_phone"), Some("PHONE"));
+        assert_eq!(mapped_kind("private_email"), Some("EMAIL"));
+        assert_eq!(mapped_kind("account_number"), Some("ACCOUNT"));
+        assert_eq!(mapped_kind("secret"), Some("SECRET"));
         assert_eq!(mapped_kind("url"), None);
         assert_eq!(mapped_kind("ip_address"), None);
         assert_eq!(mapped_kind("private_date"), None);
