@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Route,
+  ScrollText,
   Store,
   Terminal,
   UserCog,
@@ -27,6 +28,7 @@ const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
   personas: <UserCog size={15} aria-hidden="true" />,
   market: <Store size={15} aria-hidden="true" />,
   runtime: <Terminal size={15} aria-hidden="true" />,
+  logs: <ScrollText size={15} aria-hidden="true" />,
 };
 
 interface PluginSidebarProps {
@@ -35,7 +37,7 @@ interface PluginSidebarProps {
   onToggleCollapsed: () => void;
   activeTab: PluginsPageTab | null;
   activePageKey: string | null;
-  counts: Record<PluginsPageTab, number>;
+  counts: Partial<Record<PluginsPageTab, number>>;
   pages: RegisteredPluginPage[];
   onSelectTab: (tab: PluginsPageTab) => void;
   onSelectPage: (page: RegisteredPluginPage) => void;
@@ -123,17 +125,21 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
           {PLUGIN_TABS.map((tab) => {
             const label = t(tab.labelKey);
             const count = counts[tab.key];
+            const hasCount = typeof count === 'number';
+            const itemLabel = hasCount
+              ? t('plugins.sidebar.itemTooltip', { label, count })
+              : label;
             const selected = activeTab === tab.key;
             return (
               <Tooltip
                 key={tab.key}
-                title={collapsed ? t('plugins.sidebar.itemTooltip', { label, count }) : undefined}
+                title={collapsed ? itemLabel : undefined}
                 placement="right"
               >
                 <button
                   type="button"
                   className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
-                  aria-label={t('plugins.sidebar.itemTooltip', { label, count })}
+                  aria-label={itemLabel}
                   aria-current={selected ? 'page' : undefined}
                   onClick={() => onSelectTab(tab.key)}
                 >
@@ -141,7 +147,7 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
                   {!collapsed ? (
                     <>
                       <span className={styles.navLabel}>{label}</span>
-                      <span className={styles.navCount}>{count}</span>
+                      {hasCount ? <span className={styles.navCount}>{count}</span> : null}
                     </>
                   ) : null}
                 </button>

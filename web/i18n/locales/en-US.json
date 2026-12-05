@@ -6672,7 +6672,8 @@
         "accounts": "Channels & Accounts",
         "routes": "Model Routing",
         "market": "Plugin Market",
-        "runtime": "Runtime & Logs",
+        "runtime": "Runtime Environment",
+        "logs": "Diagnostic Logs",
         "personas": "Personas"
       },
       "actions": {
@@ -6688,7 +6689,7 @@
         "missing": "Bun not ready",
         "missingTooltip": "Click to download the Bun runtime",
         "ready": "Bun {{version}}",
-        "readyTooltip": "Bun {{version}} is ready; click to view runtime status"
+        "readyTooltip": "Bun {{version}} is ready; click to view the runtime environment"
       },
       "notice": {
         "loadFailed": "Failed to load plugin data: {{error}}",
@@ -6800,7 +6801,7 @@
       },
       "bunReady": "Plugins run on Bun {{version}}",
       "bunMissing": "Bun runtime is not ready",
-      "viewRuntime": "View runtime",
+      "viewRuntime": "View runtime environment",
       "checkUpdates": "Check updates",
       "updateAvailable": "New v{{version}}",
       "updateAll": "Update all ({{count}})",
@@ -6822,8 +6823,8 @@
       "browseMarket": "Browse plugin market",
       "loadFailedTitle": "Could not load provider plugins",
       "bunRequiredTitle": "Bun runtime is not ready",
-      "bunRequiredDesc": "Provider plugins run inside the Bun host. Initialize Bun under Runtime & Logs, then come back to sign in.",
-      "goRuntime": "Open runtime",
+      "bunRequiredDesc": "Provider plugins run inside the Bun host. Initialize Bun under Runtime Environment, then come back to sign in.",
+      "goRuntime": "Open runtime environment",
       "selectProvider": "Select a channel on the left",
       "accountsTitle": "Accounts",
       "accountsHint": "Credentials stay on this machine.",
@@ -7777,26 +7778,7 @@
       "moveDown": "Move down",
       "reorderSuccess": "Execution order updated",
       "reorderFailed": "Failed to reorder: {{error}}",
-      "logsTitle": "Diagnostic logs",
-      "logsCount": "{{count}} entries",
-      "logsRedactedHint": "Sensitive fields are redacted",
-      "logsEmpty": "No logs yet",
-      "logsFilter": {
-        "all": "All",
-        "info": "Info",
-        "warn": "Warnings",
-        "error": "Errors"
-      },
-      "logsRefresh": "Refresh logs",
-      "logsCopy": "Copy logs",
-      "logsClear": "Clear logs",
-      "logsCopied": "Logs copied",
-      "logsCleared": "Logs cleared",
-      "logsCopyFailed": "Failed to copy logs: {{error}}",
-      "logsLoadFailed": "Failed to load logs: {{error}}",
-      "logsClearConfirmTitle": "Clear diagnostic logs",
-      "logsClearConfirmContent": "Clear the in-memory plugin host logs?",
-      "autoRefreshHint": "Host status, middleware counters and logs refresh every 5 seconds while this page is visible",
+      "autoRefreshHint": "Host status, middleware counters and gateway hooks refresh every 5 seconds while this page is visible",
       "chinaMirror": "China mirror",
       "chinaMirrorHint": "Use the npmmirror registry to speed up plugin installs and market fetches",
       "npmRegistryHint": "Custom plugin package registry URL",
@@ -7815,6 +7797,28 @@
         "checkUpdatesPartial": "{{available}} update(s) available, {{failed}} check(s) failed",
         "checkUpdatesFailed": "Failed to check updates: {{error}}"
       }
+    },
+    "logs": {
+      "title": "Diagnostic logs",
+      "count": "{{count}} entries",
+      "redactedHint": "Sensitive fields are redacted",
+      "empty": "No logs yet",
+      "filter": {
+        "all": "All",
+        "info": "Info",
+        "warn": "Warnings",
+        "error": "Errors"
+      },
+      "refresh": "Refresh logs",
+      "copy": "Copy logs",
+      "clear": "Clear logs",
+      "copied": "Logs copied",
+      "cleared": "Logs cleared",
+      "copyFailed": "Failed to copy logs: {{error}}",
+      "loadFailed": "Failed to load logs: {{error}}",
+      "clearConfirmTitle": "Clear diagnostic logs",
+      "clearConfirmContent": "Clear the in-memory plugin host logs?",
+      "autoRefreshHint": "Diagnostic logs refresh every 5 seconds while this page is visible"
     },
     "providerCard": {
       "badge": "Plugin",

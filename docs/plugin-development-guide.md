@@ -164,7 +164,7 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 }
 ```
 
-- `slot` 只接受 `provider` / `settings` / `usage` / `agents`；当前宿主挂载 `provider`（渠道头部）与 `settings`（插件运行时设置页）。
+- `slot` 只接受 `provider` / `settings` / `usage` / `agents`；当前宿主挂载 `provider`（渠道头部）与 `settings`（插件运行环境页）。
 - `file` 必须是插件根目录内的 `.html` / `.htm`；未填 `id` 时生成 `<slot>-<序号>`；最多 8 个面板。
 - 面板没有本地服务（CSP `connect-src 'none'`），token 作用域为 `panel:<panel_id>`；Bridge 自动上报文档高度，宿主把面板高度限制在 `80–720 px`、默认 `220 px`。
 
@@ -358,7 +358,7 @@ export function onUsage(row, options) {
 - **协议字段**：`ctx.protocol` 始终与传入该钩子的 `body` 实际协议一致；`onProvider` 在协议转换后运行，所以它看到的就是目标协议。`ctx.sourceProtocol` 是入站来源协议。
 - **Fail-open**：除显式 `ctx.reject(400..599, message)` 外，超时、抛错或非法返回值均自动放行原请求。
 - **仅允许包内相对 import**：无 `node_modules` 解析与网络 IO，第三方工具库请提前打包进入口文件。
-- **日志**：沙箱提供限流的 `console.*`；每次调用最多 20 行、每行 2000 字符，写入前自动脱敏，「运行时与日志」面板每分钟最多 60 行。
+- **日志**：沙箱提供限流的 `console.*`；每次调用最多 20 行、每行 2000 字符，写入前自动脱敏，「诊断日志」页每分钟最多 60 行。
 
 ### 4.4 `onAccount` 账号过滤
 
@@ -416,10 +416,10 @@ export function onResponse(reply, ctx) {
 
 ### 4.6 执行顺序、热重载与模块状态
 
-- 中间件按已安装插件的 `sortOrder` 升序执行；没有显式排序的插件排在已排序插件之后，并保持安装顺序。可在「插件中心 → 运行时设置」拖拽，或执行 `aitoolbox plugin reorder <id>...`（`#1` 最先执行），调整后立即重载运行时。
+- 中间件按已安装插件的 `sortOrder` 升序执行；没有显式排序的插件排在已排序插件之后，并保持安装顺序。可在「插件中心 → 运行环境」拖拽，或执行 `aitoolbox plugin reorder <id>...`（`#1` 最先执行），调整后立即重载运行时。
 - 本地目录插件的入口与相对 import 文件每秒最多比对一次 mtime/size，检测到变化后约 1 秒内自动热重载；`package.json` 的清单/权限/Provider 列表变化仍建议显式 reload。
 - 请求钩子使用常驻 worker 运行时，模块顶层状态在运行期间跨请求保留；`onUsage` 使用单常驻 Runtime 保留顶层状态，`plugin reload` 保留仍存在插件的历史统计。
-- `console.*` 日志自动脱敏并限流（单次 20 行、每行 2000 字符、面板每分钟 60 行），可在「运行时与日志」面板和 `aitoolbox plugin logs` 查看。
+- `console.*` 日志自动脱敏并限流（单次 20 行、每行 2000 字符、面板每分钟 60 行），可在「插件中心 → 诊断日志」页和 `aitoolbox plugin logs` 查看。
 
 ### 4.7 网关请求明细里的插件改写
 

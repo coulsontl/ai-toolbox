@@ -1,10 +1,9 @@
 import React from 'react';
-import { App, Input, Select, Switch, Tooltip } from 'antd';
+import { App, Input, Select, Switch } from 'antd';
 import {
   Activity,
   ArrowDown,
   ArrowUp,
-  Copy,
   Cpu,
   Download,
   Loader2,
@@ -12,19 +11,15 @@ import {
   RotateCcw,
   Save,
   ShieldCheck,
-  Trash2,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
-import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
-  clearPluginRuntimeLogs,
   ensurePluginBun,
   getPluginBunStatus,
   getPluginGatewayHookStates,
   getPluginHostStatus,
   getPluginMiddlewareStates,
-  getPluginRuntimeLogs,
   getPluginSettings,
   probePluginBunPath,
   reorderPlugins,
@@ -36,7 +31,6 @@ import {
   type GatewayHookStateDto,
   type InstalledPluginRecord,
   type MiddlewareStateView,
-  type PluginRuntimeLogEntry,
   type PluginSettings,
   type PluginUpdateSummary,
   type RegisteredPluginPanel,
@@ -45,13 +39,11 @@ import {
   formatMicroseconds,
   formatPluginError,
   isChinaMirrorRegistry,
-  redactPluginLog,
 } from '../utils/pluginFormatters';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import PluginPanelSlot from './PluginPanelSlot';
 import styles from './PluginRuntimeView.module.less';
 
-type LogFilter = 'all' | 'info' | 'warn' | 'error';
 type ReorderDirection = 'up' | 'down';
 
 interface PluginRuntimeViewProps {
@@ -86,9 +78,6 @@ const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
 /** The presets offered by the interval picker; a custom backend value is added on top. */
 const UPDATE_INTERVAL_PRESETS = [6, 12, 24, 72, 168];
 
-const redactLogEntries = (entries: PluginRuntimeLogEntry[]): PluginRuntimeLogEntry[] =>
-  entries.map((entry) => ({ ...entry, message: redactPluginLog(entry.message) }));
-
 const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   active,
   refreshKey,
@@ -106,7 +95,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   onPluginsReordered,
 }) => {
   const { t, i18n } = useTranslation();
-  const { message, modal } = App.useApp();
+  const { message } = App.useApp();
   const { isActive } = useKeepAlive();
   const bridgeTheme = usePluginBridgeTheme();
 
@@ -116,7 +105,6 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const [draft, setDraft] = React.useState<PluginSettings>(DEFAULT_PLUGIN_SETTINGS);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
   const [gatewayHookStates, setGatewayHookStates] = React.useState<GatewayHookStateDto[]>([]);
-  const [logs, setLogs] = React.useState<PluginRuntimeLogEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [refreshingAll, setRefreshingAll] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -125,22 +113,19 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const [probeResult, setProbeResult] = React.useState<BunPathProbe | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [hostBusy, setHostBusy] = React.useState(false);
-  const [logsBusy, setLogsBusy] = React.useState(false);
   const [reorderBusy, setReorderBusy] = React.useState(false);
-  const [logFilter, setLogFilter] = React.useState<LogFilter>('all');
   const settingsDirtyRef = React.useRef(false);
   // Read by the polling tick, which must not race an in-flight reorder.
   const reorderBusyRef = React.useRef(false);
 
   const loadAll = React.useCallback(async (): Promise<boolean> => {
     setLoading(true);
-    const [bunResult, hostResult, settingsResult, middlewareResult, logsResult, hooksResult] =
+    const [bunResult, hostResult, settingsResult, middlewareResult, hooksResult] =
       await Promise.allSettled([
         getPluginBunStatus(),
         getPluginHostStatus(),
         getPluginSettings(),
         getPluginMiddlewareStates(),
-        getPluginRuntimeLogs(300),
         getPluginGatewayHookStates(),
       ]);
     let firstError: string | null = null;
@@ -168,11 +153,6 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       setMiddlewareStates(middlewareResult.value);
     } else if (!firstError) {
       firstError = formatPluginError(middlewareResult.reason);
-    }
-    if (logsResult.status === 'fulfilled') {
-      setLogs(redactLogEntries(logsResult.value));
-    } else if (!firstError) {
-      firstError = formatPluginError(logsResult.reason);
     }
     // Async hooks are an optional diagnostic: a backend without the command
     // simply shows no hook section instead of failing the whole runtime page.
@@ -237,11 +217,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     let disposed = false;
     const tick = async () => {
       if (document.visibilityState === 'hidden' || reorderBusyRef.current) return;
-      const [hostResult, bunResult, logsResult, middlewareResult, hooksResult] =
+      const [hostResult, bunResult, middlewareResult, hooksResult] =
         await Promise.allSettled([
           getPluginHostStatus(),
           getPluginBunStatus(),
-          getPluginRuntimeLogs(300),
           getPluginMiddlewareStates(),
           getPluginGatewayHookStates(),
         ]);
@@ -251,9 +230,8 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         setBunStatus(bunResult.value);
         onBunStatusChange(bunResult.value);
       }
-      if (logsResult.status === 'fulfilled') setLogs(redactLogEntries(logsResult.value));
-      // Middleware counters, console logs and hook stats move while the page
-      // is open; a failed poll keeps the last good snapshot.
+      // Middleware counters and hook stats move while the page is open; a
+      // failed poll keeps the last good snapshot.
       if (middlewareResult.status === 'fulfilled') {
         setMiddlewareStates(middlewareResult.value);
       }
@@ -432,19 +410,6 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     }
   };
 
-  const handleRefreshLogs = async () => {
-    setLogsBusy(true);
-    try {
-      setLogs(redactLogEntries(await getPluginRuntimeLogs(300)));
-    } catch (logsError) {
-      message.error(
-        t('plugins.runtime.logsLoadFailed', { error: formatPluginError(logsError) }),
-      );
-    } finally {
-      setLogsBusy(false);
-    }
-  };
-
   // Reordering one middleware above or below its neighbour swaps the two
   // plugins inside the full installed order: the host persists a single global
   // order, and these tables only show their own slice of it.
@@ -510,71 +475,11 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     }
   };
 
-  const handleClearLogs = () => {
-    modal.confirm({
-      title: t('plugins.runtime.logsClearConfirmTitle'),
-      content: t('plugins.runtime.logsClearConfirmContent'),
-      okText: t('common.clear'),
-      cancelText: t('common.cancel'),
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        try {
-          await clearPluginRuntimeLogs();
-          setLogs([]);
-          message.success(t('plugins.runtime.logsCleared'));
-        } catch (clearError) {
-          message.error(formatPluginError(clearError));
-        }
-      },
-    });
-  };
-
-  const filteredLogs = React.useMemo(() => {
-    if (logFilter === 'all') return logs;
-    if (logFilter === 'info') {
-      return logs.filter((entry) => entry.level === 'info' || entry.level === 'debug');
-    }
-    return logs.filter((entry) => entry.level === logFilter);
-  }, [logFilter, logs]);
-
-  const handleCopyLogs = async () => {
-    const text = filteredLogs
-      .map((entry) => `[${formatLogTime(entry.at)}] [${entry.level}] [${entry.source}] ${entry.message}`)
-      .join('\n');
-    try {
-      await copyTextToClipboard(text);
-      message.success(t('plugins.runtime.logsCopied'));
-    } catch (copyError) {
-      message.error(
-        t('plugins.runtime.logsCopyFailed', { error: formatPluginError(copyError) }),
-      );
-    }
-  };
-
-  function formatLogTime(value: string) {
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return '';
-    return date.toLocaleTimeString(i18n.language, { hour12: false });
-  }
-
   const bunSourceLabel = (source: string | null | undefined) => {
     if (source === 'manual') return t('plugins.runtime.bunSourceManual');
     if (source === 'managed') return t('plugins.runtime.bunSourceManaged');
     if (source === 'system') return t('plugins.runtime.bunSourceSystem');
     return t('plugins.runtime.bunSourceNone');
-  };
-
-  const logLevelClass = (level: string) => {
-    if (level === 'error') return styles.logLevelError;
-    if (level === 'warn') return styles.logLevelWarn;
-    return styles.logLevelInfo;
-  };
-
-  const logFilterLabels: Record<LogFilter, string> = {
-    all: t('plugins.runtime.logsFilter.all'),
-    info: t('plugins.runtime.logsFilter.info'),
-    warn: t('plugins.runtime.logsFilter.warn'),
-    error: t('plugins.runtime.logsFilter.error'),
   };
 
   const updateIntervalOptions = React.useMemo(() => {
@@ -1105,93 +1010,6 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           </div>
         </div>
       ) : null}
-
-      <div className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h3>{t('plugins.runtime.logsTitle')}</h3>
-          <span className={styles.sectionHint}>
-            {t('plugins.runtime.logsCount', { count: filteredLogs.length })}
-          </span>
-          <span className={styles.sectionHint}>
-            {t('plugins.runtime.logsRedactedHint')}
-          </span>
-        </div>
-
-        <div className={styles.logsCard}>
-          <div className={styles.logsToolbar}>
-            <div className={styles.segmented}>
-              {(['all', 'info', 'warn', 'error'] as LogFilter[]).map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={`${styles.segmentButton} ${logFilter === key ? styles.segmentButtonActive : ''}`}
-                  onClick={() => setLogFilter(key)}
-                >
-                  {logFilterLabels[key]}
-                </button>
-              ))}
-            </div>
-            <div className={styles.logsActions}>
-              <Tooltip title={t('plugins.runtime.logsRefresh')}>
-                <button
-                  type="button"
-                  className={styles.iconButton}
-                  aria-label={t('plugins.runtime.logsRefresh')}
-                  disabled={logsBusy}
-                  onClick={() => void handleRefreshLogs()}
-                >
-                  <RefreshCw
-                    size={14}
-                    className={logsBusy ? styles.spin : undefined}
-                    aria-hidden="true"
-                  />
-                </button>
-              </Tooltip>
-              <Tooltip title={t('plugins.runtime.logsCopy')}>
-                <button
-                  type="button"
-                  className={styles.iconButton}
-                  aria-label={t('plugins.runtime.logsCopy')}
-                  disabled={filteredLogs.length === 0}
-                  onClick={() => void handleCopyLogs()}
-                >
-                  <Copy size={14} aria-hidden="true" />
-                </button>
-              </Tooltip>
-              <Tooltip title={t('plugins.runtime.logsClear')}>
-                <button
-                  type="button"
-                  className={`${styles.iconButton} ${styles.iconButtonDanger}`}
-                  aria-label={t('plugins.runtime.logsClear')}
-                  disabled={logs.length === 0}
-                  onClick={handleClearLogs}
-                >
-                  <Trash2 size={14} aria-hidden="true" />
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-
-          <div className={styles.logsList}>
-            {filteredLogs.length === 0 ? (
-              <div className={styles.logsEmpty}>{t('plugins.runtime.logsEmpty')}</div>
-            ) : (
-              filteredLogs.map((entry) => (
-                <div key={entry.seq} className={styles.logRow}>
-                  <span className={styles.logTime}>{formatLogTime(entry.at)}</span>
-                  <span className={`${styles.logLevel} ${logLevelClass(entry.level)}`}>
-                    {entry.level}
-                  </span>
-                  <span className={styles.logSource} title={entry.source}>
-                    {entry.source}
-                  </span>
-                  <span className={styles.logMessage}>{entry.message}</span>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      </div>
 
       <PluginPanelSlot
         slot="settings"

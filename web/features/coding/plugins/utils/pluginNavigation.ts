@@ -4,7 +4,8 @@ export type PluginsPageTab =
   | 'routes'
   | 'personas'
   | 'market'
-  | 'runtime';
+  | 'runtime'
+  | 'logs';
 
 /** The management tab or one plugin page the `/plugins` workspace shows. */
 export type PluginsRoute =
@@ -47,6 +48,11 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
     key: 'runtime',
     labelKey: 'plugins.page.tabs.runtime',
     path: '/plugins/runtime',
+  },
+  {
+    key: 'logs',
+    labelKey: 'plugins.page.tabs.logs',
+    path: '/plugins/logs',
   },
 ];
 
