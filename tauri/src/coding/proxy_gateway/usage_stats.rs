@@ -5340,6 +5340,17 @@ mod tests {
     #[test]
     fn model_pricing_supports_month_day_releases_and_preserves_exact_prices() {
         let db = test_db();
+        // Simulate a database seeded before the exact `-0731` row shipped, so
+        // the date-suffix fallback path is still exercised.
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM model_pricing WHERE model_id = 'deepseek-v4-flash-0731'",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("remove exact release row");
         insert_model_pricing(&db, "deepseek-v4-flash", "0.14", "0.28");
         db.with_conn(|conn| {
             let pricing = find_model_pricing(conn, "provider/deepseek-v4-flash-0731-high").unwrap();
