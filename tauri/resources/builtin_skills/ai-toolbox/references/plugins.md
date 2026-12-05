@@ -398,7 +398,7 @@ export function onUsage(usage, ctx) {
 - **禁止篡改顶层 `stream` 字段**。`onRequest` / `onProvider` 新增或修改 `stream` 会被回滚并计入失败；`onProvider` 运行在协议转换之后，`stream` 同样受保护。
 - 除显式 `ctx.reject(status, message)` 外，抛错、超时或非法返回值都 fail-open，请求继续发往上游。
 - 沙箱内没有 `node_modules` 解析和网络 IO，只允许包内相对 import。需要第三方库时先用 esbuild / bun build 打包进入口文件。
-- 沙箱提供限流的 `console.log` / `info` / `warn` / `error` / `debug`。每次调用最多 20 行、每行截断到 2000 字符，写入前自动脱敏；「运行时与日志」面板每分钟最多展示 60 行。
+- 沙箱提供限流的 `console.log` / `info` / `warn` / `error` / `debug`。每次调用最多 20 行、每行截断到 2000 字符，写入前自动脱敏；「诊断日志」页每分钟最多展示 60 行。
 
 ### 4.2 请求头读取与改写（`ctx.headers` / `ctx.setHeader` / `ctx.deleteHeader`）
 
@@ -474,10 +474,10 @@ export function onResponse(reply, ctx) {
 
 ### 4.6 执行顺序、热重载、模块状态与日志
 
-- **执行顺序**：网关中间件按已安装插件的 `sortOrder` 升序执行；没有显式排序的插件排在已排序插件之后，并保持安装顺序。可在「插件中心 → 运行时设置」拖拽，或运行 `aitoolbox plugin reorder <id>...`（`#1` 最先执行）。调整后立即重载中间件运行时，新顺序对后续请求生效。
+- **执行顺序**：网关中间件按已安装插件的 `sortOrder` 升序执行；没有显式排序的插件排在已排序插件之后，并保持安装顺序。可在「插件中心 → 运行环境」拖拽，或运行 `aitoolbox plugin reorder <id>...`（`#1` 最先执行）。调整后立即重载中间件运行时，新顺序对后续请求生效。
 - **热重载**：本地目录插件的入口与相对 import 文件会每秒最多一次比对 mtime/size，检测到变化后在约 1 秒内自动重载，无需手工 `plugin reload`。`package.json` 的清单/权限/Provider 列表变化仍建议显式 reload。
 - **模块状态**：`onRequest` / `onProvider` / `onEvent` / `onResponse` 使用常驻 worker 运行时，模块顶层变量在同一次运行期间跨请求保留（滑动窗口、计数器、缓存可用）。`onUsage` 也常驻单 Runtime，专门保留模块顶层状态；只有超时让运行时不可用时才重建。`plugin reload` 会保留仍然存在的插件的历史统计。
-- **日志**：中间件里的 `console.*` 会写入「运行时与日志」面板（自动脱敏、单次 20 行、每分钟 60 行），诊断时先看这里和 `aitoolbox plugin logs`。
+- **日志**：中间件里的 `console.*` 会写入「插件中心 → 诊断日志」页（自动脱敏、单次 20 行、每分钟 60 行），诊断时先看这里和 `aitoolbox plugin logs`。
 - **用量行**：`onUsage(row, options)` 的 `row` 使用 Magpie 字段，包含真实的 `rejected`、`providerAccount`、`cost`，以及 `provider` / `agent` / `model` / `requested` / `served` / token 用量 / `ms` / `ttftMs` / `status` / `errType` / `tries`。
 
 ### 4.7 网关请求明细里的插件改写
@@ -681,7 +681,7 @@ Bridge 会自动设置：
 }
 ```
 
-- `slot` 只接受 `provider` / `settings` / `usage` / `agents`；当前宿主挂载 `provider`（渠道头部）与 `settings`（插件运行时设置页）。
+- `slot` 只接受 `provider` / `settings` / `usage` / `agents`；当前宿主挂载 `provider`（渠道头部）与 `settings`（插件运行环境页）。
 - `file` 必须是插件根目录内的 `.html` / `.htm`；相对路径中的反斜杠会先规范化为 `/`，随后拒绝绝对路径、`..` 与逃逸符号链接。
 - 显式 `id` 会清洗后使用；未填时生成 `<slot>-<序号>`；最多 8 个面板。
 - 面板通过同一个 Bridge 握手，`magpie.context` 包含 `{ pluginId, panelId, slot, ... }`；Bridge 会自动观察文档高度并上报 `size` 事件，宿主把高度限制在 `80–720 px`、默认 `220 px`。

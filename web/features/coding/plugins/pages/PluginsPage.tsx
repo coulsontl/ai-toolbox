@@ -38,6 +38,7 @@ import {
 import InstalledPluginsView from '../components/InstalledPluginsView';
 import PluginAccountsView from '../components/PluginAccountsView';
 import PluginInstallModal from '../components/PluginInstallModal';
+import PluginLogsView from '../components/PluginLogsView';
 import PluginMarketView from '../components/PluginMarketView';
 import PluginModelRoutesView from '../components/PluginModelRoutesView';
 import PluginOptionsModal from '../components/PluginOptionsModal';
@@ -739,7 +740,7 @@ const PluginsPage: React.FC = () => {
     return isRecord(rawOptions) ? rawOptions : null;
   };
 
-  const tabCounts: Record<PluginsPageTab, number> = {
+  const tabCounts: Partial<Record<PluginsPageTab, number>> = {
     installed: installedPlugins.length,
     // Signed-in plugin accounts plus enabled custom channels, matching the
     // channel table's "usable now" reading.
@@ -949,6 +950,17 @@ const PluginsPage: React.FC = () => {
                 onSettingsSaved={setPluginSettings}
                 onBunStatusChange={setBunStatus}
                 onPluginsReordered={setInstalledPlugins}
+              />
+            </div>
+          ) : null}
+          {visitedTabs.has('logs') ? (
+            <div
+              className={styles.stageTabFill}
+              style={{ display: activeTab === 'logs' ? undefined : 'none' }}
+            >
+              <PluginLogsView
+                active={keepAliveActive && !isPageRoute && activeTab === 'logs'}
+                refreshKey={refreshKey}
               />
             </div>
           ) : null}

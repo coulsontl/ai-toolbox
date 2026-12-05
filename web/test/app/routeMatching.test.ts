@@ -109,6 +109,7 @@ test('plugins workspace sub-routes inherit the borderless content chrome', () =>
     '/plugins/accounts',
     '/plugins/market',
     '/plugins/runtime',
+    '/plugins/logs',
     '/plugins/page/demo-plugin/demo-page',
   ]) {
     assert.equal(

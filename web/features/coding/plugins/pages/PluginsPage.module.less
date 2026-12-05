@@ -45,6 +45,15 @@
   padding: 0 0 24px;
 }
 
+/* Views that should fill the stage instead of growing with their content.
+   The wrapper is a flex container so the view can stretch to the bottom. */
+.stageTabFill {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
 .stagePage {
   overflow: hidden;
 }

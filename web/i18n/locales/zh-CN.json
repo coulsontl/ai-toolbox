@@ -6669,7 +6669,8 @@
         "accounts": "渠道与账号",
         "routes": "模型路由",
         "market": "插件市场",
-        "runtime": "运行时与日志",
+        "runtime": "运行环境",
+        "logs": "诊断日志",
         "personas": "人设管理"
       },
       "actions": {
@@ -6685,7 +6686,7 @@
         "missing": "Bun 未就绪",
         "missingTooltip": "点击自动下载 Bun 运行时",
         "ready": "Bun {{version}}",
-        "readyTooltip": "Bun {{version}} 已就绪，点击查看运行时状态"
+        "readyTooltip": "Bun {{version}} 已就绪，点击查看运行环境状态"
       },
       "notice": {
         "loadFailed": "加载插件数据失败：{{error}}",
@@ -6797,7 +6798,7 @@
       },
       "bunReady": "插件运行在 Bun {{version}} 上",
       "bunMissing": "Bun 运行时未就绪",
-      "viewRuntime": "查看运行时",
+      "viewRuntime": "查看运行环境",
       "checkUpdates": "检查更新",
       "updateAvailable": "有新版 v{{version}}",
       "updateAll": "更新全部 ({{count}})",
@@ -6819,8 +6820,8 @@
       "browseMarket": "浏览插件市场",
       "loadFailedTitle": "无法加载渠道插件",
       "bunRequiredTitle": "Bun 运行时未就绪",
-      "bunRequiredDesc": "渠道插件运行在 Bun 宿主中。请先在「运行时与日志」完成 Bun 初始化，再回来登录账号。",
-      "goRuntime": "前往运行时",
+      "bunRequiredDesc": "渠道插件运行在 Bun 宿主中。请先在「运行环境」完成 Bun 初始化，再回来登录账号。",
+      "goRuntime": "前往运行环境",
       "selectProvider": "选择左侧渠道查看账号与模型",
       "accountsTitle": "账号",
       "accountsHint": "凭据只保存在本机。",
@@ -7774,26 +7775,7 @@
       "moveDown": "下移",
       "reorderSuccess": "执行顺序已更新",
       "reorderFailed": "调整执行顺序失败：{{error}}",
-      "logsTitle": "诊断日志",
-      "logsCount": "{{count}} 条",
-      "logsRedactedHint": "敏感字段已脱敏",
-      "logsEmpty": "暂无日志",
-      "logsFilter": {
-        "all": "全部",
-        "info": "信息",
-        "warn": "警告",
-        "error": "错误"
-      },
-      "logsRefresh": "刷新日志",
-      "logsCopy": "复制日志",
-      "logsClear": "清空日志",
-      "logsCopied": "日志已复制",
-      "logsCleared": "日志已清空",
-      "logsCopyFailed": "复制日志失败：{{error}}",
-      "logsLoadFailed": "加载日志失败：{{error}}",
-      "logsClearConfirmTitle": "清空诊断日志",
-      "logsClearConfirmContent": "将清空当前内存中的插件宿主日志，确定继续吗？",
-      "autoRefreshHint": "页面可见时每 5 秒自动刷新宿主状态、中间件统计与日志",
+      "autoRefreshHint": "页面可见时每 5 秒自动刷新宿主状态、中间件统计与网关钩子",
       "chinaMirror": "国内镜像",
       "chinaMirrorHint": "启用后使用 npmmirror 镜像加速插件安装与市场拉取",
       "npmRegistryHint": "自定义插件包源地址",
@@ -7812,6 +7794,28 @@
         "checkUpdatesPartial": "发现 {{available}} 个新版本，{{failed}} 个检查失败",
         "checkUpdatesFailed": "检查更新失败：{{error}}"
       }
+    },
+    "logs": {
+      "title": "诊断日志",
+      "count": "{{count}} 条",
+      "redactedHint": "敏感字段已脱敏",
+      "empty": "暂无日志",
+      "filter": {
+        "all": "全部",
+        "info": "信息",
+        "warn": "警告",
+        "error": "错误"
+      },
+      "refresh": "刷新日志",
+      "copy": "复制日志",
+      "clear": "清空日志",
+      "copied": "日志已复制",
+      "cleared": "日志已清空",
+      "copyFailed": "复制日志失败：{{error}}",
+      "loadFailed": "加载日志失败：{{error}}",
+      "clearConfirmTitle": "清空诊断日志",
+      "clearConfirmContent": "将清空当前内存中的插件宿主日志，确定继续吗？",
+      "autoRefreshHint": "页面可见时每 5 秒自动刷新诊断日志"
     },
     "providerCard": {
       "badge": "插件",
