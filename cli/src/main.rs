@@ -238,6 +238,34 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
         PluginCommand::ClearLogs => Ok(client
             .request(Method::Delete, "/v1/plugins/logs", None)?
             .body),
+        PluginCommand::TestRuns {
+            kind,
+            target,
+            model,
+            failed,
+            limit,
+        } => {
+            let mut query = vec![format!("limit={limit}")];
+            if let Some(kind) = kind {
+                query.push(format!("kind={}", encode_query(kind)));
+            }
+            if let Some(target) = target {
+                query.push(format!("target={}", encode_query(target)));
+            }
+            if let Some(model) = model {
+                query.push(format!("model={}", encode_query(model)));
+            }
+            if *failed {
+                query.push("success=false".to_string());
+            }
+            Ok(client
+                .request(
+                    Method::Get,
+                    &format!("/v1/plugins/test-runs?{}", query.join("&")),
+                    None,
+                )?
+                .body)
+        }
         PluginCommand::Middleware => Ok(client
             .request(Method::Get, "/v1/plugins/middleware", None)?
             .body),
@@ -1934,6 +1962,12 @@ fn summarize_item(item: &Value) -> String {
     if object.contains_key("referencedRouteCount") {
         return summarize_custom_channel(object);
     }
+    if object.contains_key("targetId")
+        && object.contains_key("request")
+        && object.contains_key("response")
+    {
+        return summarize_test_run(object);
+    }
     if object.contains_key("success") && object.contains_key("modelId") {
         return summarize_channel_test(object);
     }
@@ -2127,6 +2161,50 @@ fn summarize_custom_channel(object: &Map<String, Value>) -> String {
     line
 }
 
+/// `<at>  <kind>  <target>  <model>  [ok|failed]  <status>  <latency>  <error>`
+fn summarize_test_run(object: &Map<String, Value>) -> String {
+    let at = object
+        .get("at")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let target = object
+        .get("targetName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| object.get("targetId").and_then(Value::as_str))
+        .unwrap_or("-");
+    let model = object
+        .get("modelId")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let status = if object.get("success").and_then(Value::as_bool) == Some(true) {
+        "ok"
+    } else {
+        "failed"
+    };
+    let mut line = format!("{at}  {kind}  {target}  {model}  [{status}]");
+    if let Some(code) = object.get("statusCode").and_then(Value::as_u64) {
+        line.push_str(&format!("  {code}"));
+    }
+    if let Some(latency) = object.get("latencyMs").and_then(Value::as_u64) {
+        line.push_str(&format!("  {latency}ms"));
+    }
+    if let Some(error) = object
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+    {
+        line.push_str(&format!("  {error}"));
+    }
+    line
+}
+
 /// `<modelId>  [ok|failed]  <latency>ms  <error>`
 fn summarize_channel_test(object: &Map<String, Value>) -> String {
     let mut line = text(object.get("modelId"));
@@ -2301,6 +2379,26 @@ mod tests {
             120
         );
         assert_eq!(plugin_command_timeout(&PluginCommand::List, base), 120);
+    }
+
+    #[test]
+    fn summarize_item_shows_test_run_traces() {
+        assert_eq!(
+            summarize_item(&json!({
+                "at": "2026-12-05T21:40:12+08:00",
+                "kind": "custom-channel",
+                "targetId": "custom-demo",
+                "targetName": "Demo",
+                "modelId": "gpt-5",
+                "success": false,
+                "statusCode": 429,
+                "latencyMs": 812,
+                "error": "rate limited",
+                "request": {"method": "POST", "url": "https://example.test"},
+                "response": {"statusCode": 429},
+            })),
+            "2026-12-05T21:40:12+08:00  custom-channel  Demo  gpt-5  [failed]  429  812ms  rate limited"
+        );
     }
 
     #[test]

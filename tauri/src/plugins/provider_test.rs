@@ -26,6 +26,7 @@ use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::plugins::gateway_bridge::{
     self, model_supports_chat, PluginAccountStrategy, PluginProviderRef,
 };
+use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::PluginManagerState;
 
 const DEFAULT_PROBE_PROMPT: &str = "Reply with OK.";
@@ -142,6 +143,8 @@ pub async fn test_plugin_provider_model(
     let body_bytes = serde_json::to_vec(&body)
         .map_err(|error| format!("Failed to encode the probe body: {error}"))?;
     let headers = probe_headers(endpoint.target_protocol);
+    let request_headers = header_map_value(&headers);
+    let request_body = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
     let timeout = Duration::from_secs(input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
 
     let reference = PluginProviderRef {
@@ -168,29 +171,67 @@ pub async fn test_plugin_provider_model(
         )
         .await?;
         let status = reply.status;
+        let headers = reply.headers;
         let body = read_limited_body(reply.body, RESPONSE_BODY_LIMIT).await?;
-        Ok::<_, String>((status, body))
+        Ok::<_, String>((status, headers, body))
     })
     .await;
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let (status_code, error) = match outcome {
-        Ok(Ok((status, body))) => {
+    let (status_code, error, response_headers, response_body) = match outcome {
+        Ok(Ok((status, headers, body))) => {
+            let body_text = String::from_utf8_lossy(&body).to_string();
+            let headers = Some(header_map_value(&headers));
             if (200..300).contains(&status) {
-                (Some(status), None)
+                (Some(status), None, headers, Some(body_text))
             } else {
-                (Some(status), Some(probe_error_message(status, &body)))
+                (
+                    Some(status),
+                    Some(probe_error_message(status, &body)),
+                    headers,
+                    Some(body_text),
+                )
             }
         }
         Ok(Err(message)) => (
             None,
             Some(format!("Plugin upstream request failed: {message}")),
+            None,
+            None,
         ),
         Err(_) => (
             None,
             Some(format!("The probe timed out after {}s", timeout.as_secs())),
+            None,
+            None,
         ),
     };
+
+    let mut run = TestRunRecord::new(
+        "plugin-provider",
+        provider_id,
+        model_id.clone(),
+        TestRunRequest {
+            method: "POST".to_string(),
+            url,
+            headers: Some(request_headers),
+            body: Some(request_body),
+        },
+        TestRunResponse {
+            status_code,
+            headers: response_headers,
+            body: response_body,
+        },
+    );
+    run.target_name = Some(row.name.clone()).filter(|name| !name.is_empty());
+    run.plugin_spec = Some(endpoint.plugin_spec.clone());
+    run.upstream_model_id = Some(upstream_model_id).filter(|id| id != &model_id);
+    run.account_key = Some(account).filter(|key| !key.is_empty());
+    run.success = error.is_none();
+    run.status_code = status_code;
+    run.latency_ms = Some(latency_ms);
+    run.error = error.clone();
+    append_test_run(manager.paths(), run);
 
     Ok(PluginProviderModelTestResult {
         model_id,
@@ -199,6 +240,17 @@ pub async fn test_plugin_provider_model(
         latency_ms: Some(latency_ms),
         error,
     })
+}
+
+/// Flatten the probe's minimal headers into the JSON shape the trace stores.
+fn header_map_value(headers: &HeaderMap) -> Value {
+    let mut map = serde_json::Map::new();
+    for (name, value) in headers {
+        if let Ok(text) = value.to_str() {
+            map.insert(name.as_str().to_string(), Value::String(text.to_string()));
+        }
+    }
+    Value::Object(map)
 }
 
 /// Build the probe URL and body with the same helpers the custom-channel

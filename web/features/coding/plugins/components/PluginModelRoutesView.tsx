@@ -96,6 +96,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [settings, setSettings] = React.useState<PluginModelRouterSettings | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
+  // Guards channel state against a slow earlier load overwriting a newer one.
+  const providersRequestSeqRef = React.useRef(0);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [providersLoadError, setProvidersLoadError] = React.useState<string | null>(null);
   const [providersReloading, setProvidersReloading] = React.useState(false);
@@ -178,6 +180,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     } else {
       setLoading(true);
     }
+    const providersSeq = providersRequestSeqRef.current + 1;
+    providersRequestSeqRef.current = providersSeq;
     const [
       routesResult,
       settingsResult,
@@ -204,6 +208,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       setSettings(settingsResult.value);
     }
 
+    const providersAreLatest = providersSeq === providersRequestSeqRef.current;
     const mergedProviders: PluginProviderRow[] = [];
     const providerErrors: string[] = [];
     if (providersResult.status === 'fulfilled') {
@@ -212,15 +217,19 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       providerErrors.push(formatPluginError(providersResult.reason));
     }
     if (customResult.status === 'fulfilled') {
-      setCustomChannels(customResult.value);
+      if (providersAreLatest) {
+        setCustomChannels(customResult.value);
+      }
       mergedProviders.push(...customResult.value.map(customChannelToProviderRow));
     } else {
       providerErrors.push(formatPluginError(customResult.reason));
     }
-    setProviders(mergedProviders);
-    setProvidersLoadError(
-      providerErrors.length > 0 ? providerErrors.join(' · ') : null,
-    );
+    if (providersAreLatest) {
+      setProviders(mergedProviders);
+      setProvidersLoadError(
+        providerErrors.length > 0 ? providerErrors.join(' · ') : null,
+      );
+    }
 
     if (accountsResult.status === 'fulfilled') {
       setAccounts(accountsResult.value);
@@ -243,12 +252,17 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   }, [hasProviderPlugins, message, t]);
 
   const reloadProviders = React.useCallback(async () => {
+    const providersSeq = providersRequestSeqRef.current + 1;
+    providersRequestSeqRef.current = providersSeq;
     setProvidersReloading(true);
     try {
       const [pluginRows, customRows] = await Promise.allSettled([
         hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
         listCustomChannels(),
       ]);
+      if (providersSeq !== providersRequestSeqRef.current) {
+        return;
+      }
       const mergedProviders: PluginProviderRow[] = [];
       const providerErrors: string[] = [];
       if (pluginRows.status === 'fulfilled') {
@@ -675,6 +689,9 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const openAssociations = (route: PluginModelRouteRecord) => {
     setAssociationsTarget(route);
     setAssociationsOpen(true);
+    // The picker is the first place a newly installed channel must appear.
+    // Refresh while it opens so no page-level refresh is required.
+    void reloadProviders();
   };
 
   const closeAssociations = () => {
@@ -1117,6 +1134,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
         open={associationsOpen}
         route={associationsTarget}
         providers={providers}
+        providersReloading={providersReloading}
         accountCounts={channelAccountCounts}
         onClose={closeAssociations}
         onSaved={() => {

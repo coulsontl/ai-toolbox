@@ -274,6 +274,7 @@ pub fn plugins_list_installed(
 
 #[tauri::command]
 pub async fn plugins_install(
+    app: AppHandle,
     manager: State<'_, PluginManagerState>,
     spec: String,
     market_id: Option<String>,
@@ -300,6 +301,9 @@ pub async fn plugins_install(
     )
     .await?;
     reload_runtimes(&manager).await;
+    // Install from the desktop, Control API or a plugin update all funnel into
+    // this command, so open pages must learn about the new provider entry.
+    let _ = app.emit("plugins-changed", json!({ "id": record.id }));
     Ok(record)
 }
 
@@ -363,6 +367,7 @@ pub async fn plugins_uninstall(
         Ok(())
     };
     reload_runtimes(&manager).await;
+    let _ = app.emit("plugins-changed", json!({ "id": id }));
     if contributes_agents || !released_agents.is_empty() {
         // The tray renders agent providers/prompts from live discovery; the
         // plugin manager event path only emits `plugins-changed`.
@@ -388,6 +393,9 @@ pub async fn plugins_set_enabled(
     };
     let record = store::set_plugin_enabled(manager.db(), &id, enabled)?;
     reload_runtimes(&manager).await;
+    // Provider entry visibility changes with the enabled flag; pages keeping
+    // the model-route picker open must refresh without a manual reload.
+    let _ = app.emit("plugins-changed", json!({ "id": record.id }));
     if contributes_agents || !released_agents.is_empty() {
         let _ = app.emit("config-changed", "plugins");
     }

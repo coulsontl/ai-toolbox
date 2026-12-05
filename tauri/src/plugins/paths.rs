@@ -92,6 +92,14 @@ impl PluginPaths {
         self.root().join("runtimes").join("bun")
     }
 
+    /// `<app_data>/plugins/test-runs` — daily JSONL traces of connectivity tests.
+    ///
+    /// These are diagnostic data, not configuration: they are intentionally kept
+    /// outside SQLite so backups and restores never carry test bodies.
+    pub fn test_runs_dir(&self) -> PathBuf {
+        self.root().join("test-runs")
+    }
+
     /// `<app_data>/plugins/data` — private per-plugin persistent storage.
     pub fn data_dir(&self) -> PathBuf {
         self.root().join("data")

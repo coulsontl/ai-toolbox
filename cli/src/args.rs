@@ -151,6 +151,23 @@ pub enum PluginCommand {
     },
     /// Clear the runtime log buffer
     ClearLogs,
+    /// Read recent connectivity-test traces (JSONL, 7-day retention)
+    TestRuns {
+        /// Only `plugin-provider` or `custom-channel`
+        #[arg(long, value_name = "plugin-provider|custom-channel")]
+        kind: Option<String>,
+        /// Match a channel/provider id or display name
+        #[arg(long)]
+        target: Option<String>,
+        /// Match a public or upstream model id
+        #[arg(long)]
+        model: Option<String>,
+        /// Only failed probes
+        #[arg(long)]
+        failed: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Show middleware states
     Middleware,
     /// List plugin providers
@@ -1174,6 +1191,43 @@ mod tests {
             "--enabled"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_test_run_filters() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "test-runs",
+            "--kind",
+            "custom-channel",
+            "--target",
+            "axonhub",
+            "--model",
+            "gpt-5",
+            "--failed",
+            "--limit",
+            "20",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::TestRuns {
+                    kind,
+                    target,
+                    model,
+                    failed,
+                    limit,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin test-runs`");
+        };
+        assert_eq!(kind.as_deref(), Some("custom-channel"));
+        assert_eq!(target.as_deref(), Some("axonhub"));
+        assert_eq!(model.as_deref(), Some("gpt-5"));
+        assert!(failed);
+        assert_eq!(limit, 20);
     }
 
     #[test]
