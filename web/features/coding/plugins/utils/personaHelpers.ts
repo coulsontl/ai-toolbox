@@ -69,13 +69,16 @@ const splitFrontmatter = (raw: string): { head: string; body: string; found: boo
     return { head: '', body: normalized.trim(), found: false };
   }
   const rest = normalized.slice(4);
-  const end = rest.indexOf('\n---');
-  if (end === -1) {
+  // The closing delimiter must be a complete `---` line: `\n---` followed by
+  // a newline or the end of the document. A body line like `---not-a-close`
+  // or a `----` rule must not terminate the frontmatter early.
+  const close = /\n---(?:\n|$)/.exec(rest);
+  if (!close) {
     return { head: '', body: normalized.trim(), found: false };
   }
   return {
-    head: rest.slice(0, end).trim(),
-    body: rest.slice(end + 4).trim(),
+    head: rest.slice(0, close.index).trim(),
+    body: rest.slice(close.index + close[0].length).trim(),
     found: true,
   };
 };
