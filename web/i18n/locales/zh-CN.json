@@ -7968,6 +7968,7 @@
         "filteredEmpty": "没有匹配的人设",
         "charCount": "{{count}} 字符",
         "activeTag": "生效中",
+        "selectedTag": "已选中",
         "setActive": "设为当前"
       },
       "editor": {

@@ -7971,6 +7971,7 @@
         "filteredEmpty": "No personas match this search",
         "charCount": "{{count}} chars",
         "activeTag": "Active",
+        "selectedTag": "Selected",
         "setActive": "Set active"
       },
       "editor": {
