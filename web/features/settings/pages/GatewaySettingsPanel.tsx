@@ -894,6 +894,31 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
                 </div>
                 <div className={styles.fieldStack}>
                   <FieldRow
+                    label={t('settings.gateway.fields.rateLimitRetryBudget')}
+                    help={t('settings.gateway.fieldHelp.rateLimitRetryBudget')}
+                  >
+                    <input
+                      className={styles.numberInput}
+                      type="number"
+                      min={0}
+                      max={3600}
+                      value={draftSettings.rate_limit_retry_budget_secs}
+                      onChange={(event) =>
+                        updateDraftSetting(
+                          'rate_limit_retry_budget_secs',
+                          Math.min(
+                            toInteger(
+                              event.currentTarget.value,
+                              draftSettings.rate_limit_retry_budget_secs,
+                              0,
+                            ),
+                            3600,
+                          ),
+                        )
+                      }
+                    />
+                  </FieldRow>
+                  <FieldRow
                     label={t('settings.gateway.fields.retryableStatusCodes')}
                     help={t('settings.gateway.fieldHelp.retryableStatusCodes')}
                     follow

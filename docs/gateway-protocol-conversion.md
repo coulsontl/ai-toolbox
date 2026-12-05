@@ -117,6 +117,17 @@ flowchart LR
 
 模型路由不新增任何 provider/channel wire 兼容：每个 target 仍通过 `gateway_bridge` 解析端点，并按 §14 的 provider meta 执行兼容规则；兼容细节仍以 `docs/gateway-provider-compatibility.md` 为准。
 
+### 3.2 上游 429 自动等待重试（issue #482）
+
+这条策略属于 runtime 编排，与协议转换无关。`ProxyGatewaySettings.rate_limit_retry_budget_secs`（默认 30 秒；0 完全关闭新增预算行为，显式 `per_provider_retry_count` 的旧固定间隔重试保留）只作用于上游 HTTP 429，且 429 必须仍在 `retryable_status_codes` 中；其它状态码的行为不变。
+
+- 等待时长优先取上游 `Retry-After`（十进制秒或 HTTP-date，网关侧限制在 1s..=1h），缺失时取 `retry_interval_secs.max(1) * 2^(n-1)`，`n` 为该 provider 内第几次 429 等待重试。
+- 预算按单个请求累计，不随 provider 切换重置；只有真正 sleep 才扣减。单次等待超过剩余预算时不截断等待，直接放弃本次重试并返回原 429（`Retry-After` 保留在响应头中）。
+- 候选顺序（预算 > 0 时）：failover 与聚合模式下，非最后一个候选收到 429 立即切下一个候选，显式与自动 429 重试都遵循；只有候选列表最后一个才等待重试。single 模式唯一的 P0 天然满足。预算为 0 时新增行为关闭，显式 `per_provider_retry_count` 保持旧的固定间隔重试。等待重试计入 `provider_retry_count`，仍受 `max_retry_count` 限制。`provider_override_id` 的连通性测试不启用新增自动等待，立即回报真实上游状态。
+- 硬配额 429 不重试：只读取结构化 `/error/code`、`/error/type`、`/code`、`/type`，命中 `insufficient_quota` 等配额耗尽 code 时跳过同 provider 重试与自动等待，直接走既有 failover/返回 429；不做 message 文本匹配。
+- Codex WebSocket 握手路径复用同一套判定；等待必须用 `tokio::select!` 同时监听 shutdown，不能阻塞停网关。
+- 每次 provider attempt 的 `started_at` / `duration_ms` / `retry_wait_ms` 只写入 JSONL 请求详情（HTTP 的 `duration_ms` 覆盖发送与首块校验），旧详情缺字段时前端直接省略；不修改 SQLite schema。
+
 ## 4. Provider target protocol
 
 provider 读取在 `runtime/providers.rs`。`load_candidate_providers*()` 从对应 CLI provider 表加载记录，跳过 disabled provider 和 `category=official` provider，然后构造 `UpstreamProvider`。

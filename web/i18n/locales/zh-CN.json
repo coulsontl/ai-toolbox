@@ -444,7 +444,9 @@
           "hint": "上游实际调用过的原生工具：{{tools}}。仅在确认调用时显示；这里没有不代表没有使用。",
           "more": "+{{count}}"
         },
-        "transportHint": "这条请求实际使用的传输方式。握手被拒绝或回退的请求不算使用 WebSocket。"
+        "transportHint": "这条请求实际使用的传输方式。握手被拒绝或回退的请求不算使用 WebSocket。",
+        "attemptTiming": "开始 {{start}} · 耗时 {{duration}}",
+        "attemptTimingWithWait": "开始 {{start}} · 耗时 {{duration}} · 等待 {{wait}}"
       },
       "requestRateHint": "RPM 表示所选 CLI 最近 60 秒进入网关的请求数，每 5 秒刷新，不受日期筛选影响；本地会话用量不计入实时网关速率。",
       "rpm": "RPM"
@@ -1100,7 +1102,8 @@
         "sessionUsage": "本地会话统计",
         "codexWebsocket": "Codex WebSocket",
         "codexCompactionNativePassthrough": "Codex 透传 v2 远程压缩",
-        "skipUndeclaredModels": "跳过未声明该模型的站点"
+        "skipUndeclaredModels": "跳过未声明该模型的站点",
+        "rateLimitRetryBudget": "429 自动等待重试预算"
       },
       "fieldHelp": {
         "perProviderRetry": "当前渠道失败后，最多在同一渠道额外重试多少次；达到后在故障转移模式下切到下一个渠道，单渠道代理则返回错误。",
@@ -1114,7 +1117,8 @@
         "failureWindow": "只统计最近这段时间内的失败；窗口外的失败会逐步失效。",
         "baseCooldown": "模型首次熔断后的最短冷却时间，冷却结束后进入探测。",
         "maxCooldown": "连续熔断时冷却时间的上限，避免退避无限增长。",
-        "probeSuccess": "冷却结束后需要连续成功多少次，才恢复为健康状态。"
+        "probeSuccess": "冷却结束后需要连续成功多少次，才恢复为健康状态。",
+        "rateLimitRetryBudget": "仅对上游 HTTP 429 生效：优先按 Retry-After 等待，缺失时按重试间隔做指数退避；累计等待不超过此预算，超出剩余预算的单次等待不截断而是直接返回原 429。故障转移模式下非最后候选会立即切换，只有最后一个候选等待。0 关闭该自动等待重试，显式重试恢复旧的固定间隔行为。"
       },
       "hints": {
         "host": "MVP 仅允许 127.0.0.1 / localhost",

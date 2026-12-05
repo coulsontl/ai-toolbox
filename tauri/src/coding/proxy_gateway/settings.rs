@@ -261,6 +261,7 @@ mod tests {
         assert_eq!(settings.per_provider_retry_count, 0);
         assert_eq!(settings.max_retry_count, 8);
         assert_eq!(settings.retry_interval_secs, 1);
+        assert_eq!(settings.rate_limit_retry_budget_secs, 30);
         assert_eq!(
             settings.retryable_status_codes,
             super::super::retryable_status::DEFAULT_RETRYABLE_STATUS_CODES_COMPACT
@@ -268,6 +269,46 @@ mod tests {
         assert!(settings.thinking_rectifier_enabled);
         assert!(settings.responses_encrypted_content_rectifier_enabled);
         assert!(!settings.lossy_rejection_enabled);
+    }
+
+    #[test]
+    fn legacy_settings_without_rate_limit_budget_default_to_thirty_without_resetting_others() {
+        let sqlite_state = SqliteDbState::in_memory_for_test().expect("sqlite");
+        sqlite_state
+            .with_conn(|conn| {
+                db_put(
+                    conn,
+                    DbTable::ProxyGatewaySettings,
+                    SETTINGS_ID,
+                    &json!({
+                        "listen_port": 38125,
+                        "metrics_enabled": false,
+                        "retry_interval_secs": 2,
+                    }),
+                )
+            })
+            .expect("seed legacy settings");
+
+        let settings = load_settings_from_sqlite_state(&sqlite_state).expect("load settings");
+        assert_eq!(settings.rate_limit_retry_budget_secs, 30);
+        assert_eq!(settings.listen_port, 38125);
+        assert!(!settings.metrics_enabled);
+        assert_eq!(settings.retry_interval_secs, 2);
+    }
+
+    #[test]
+    fn rate_limit_retry_budget_round_trips_and_is_capped() {
+        let sqlite_state = SqliteDbState::in_memory_for_test().expect("sqlite");
+        let mut settings = load_settings_from_sqlite_state(&sqlite_state).expect("defaults");
+        for budget in [0_u64, 10, 3600, 0] {
+            settings.rate_limit_retry_budget_secs = budget;
+            save_settings_to_sqlite_state(&sqlite_state, settings).expect("save settings");
+            let loaded = load_settings_from_sqlite_state(&sqlite_state).expect("reload settings");
+            assert_eq!(loaded.rate_limit_retry_budget_secs, budget);
+            settings = loaded;
+        }
+        settings.rate_limit_retry_budget_secs = 3601;
+        assert!(normalize_settings(settings).is_err());
     }
 
     #[test]

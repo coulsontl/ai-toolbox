@@ -52,6 +52,7 @@
 | 单渠道重试次数 | `per_provider_retry_count` | `0` | 当前 provider 失败后，最多在同一 provider 上额外重试多少次。耗尽后，failover 模式会切到下一个 provider；single 模式直接返回错误。 |
 | 最大重试次数 | `max_retry_count` | `8` | 单次请求跨所有 provider 累计允许的额外重试总上限，用来限制整体耗时。 |
 | 单渠道重试间隔秒 | `retry_interval_secs` | `1` | 同一 provider 内两次重试之间的等待时间。设为 `0` 表示立即重试。跨 provider 故障转移不等待该间隔。 |
+| 429 自动等待重试预算秒 | `rate_limit_retry_budget_secs` | `30` | 仅对上游 HTTP 429 生效，且 429 仍须在 `retryable_status_codes` 中。优先按上游 `Retry-After`（十进制秒或 HTTP-date，网关侧限制 1s..=1h）等待；缺失时按 `retry_interval_secs.max(1) * 2^(n-1)` 指数退避。预算按单个请求累计，只有实际等待才扣减；单次等待超过剩余预算时不截断，直接放弃重试并返回原 429。failover/聚合模式只有候选列表的最后一个候选才等待，前面的候选收到 429 立即切下一个；预算 >0 时显式重试同样遵循该规则，预算为 `0` 时显式重试保持旧的固定间隔行为。single 模式的唯一 P0 天然满足。命中结构化硬配额 code/type（如 `insufficient_quota`、`usage_limit_reached`）时跳过同 provider 重试与自动等待，直接按既有 failover 逻辑处理。设为 `0` 关闭该自动等待重试，不影响“单渠道重试次数”的显式重试。 |
 
 ## 模型健康
 

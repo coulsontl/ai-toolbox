@@ -1168,6 +1168,19 @@ pub fn parse_retry_after(headers: &[(String, String)], now: SystemTime) -> Optio
 /// A single `Retry-After` value as a clamped cooldown. Shared with the custom
 /// channel key rotation, which reads the header from a `reqwest` response.
 pub fn parse_retry_after_header(value: Option<&str>, now: SystemTime) -> Option<Duration> {
+    parse_retry_after_header_with_bounds(value, now, RETRY_AFTER_MIN, RETRY_AFTER_MAX)
+}
+
+/// Same parser with caller-chosen clamps. The gateway's 429 wait uses
+/// `1s..=1h` so a test can exercise a one-second `Retry-After` without waiting
+/// for the five-second account-cooldown floor. `Retry-After` stays optional:
+/// malformed values return `None` so callers fall back to their own backoff.
+pub fn parse_retry_after_header_with_bounds(
+    value: Option<&str>,
+    now: SystemTime,
+    min: Duration,
+    max: Duration,
+) -> Option<Duration> {
     let raw = value.map(str::trim).filter(|value| !value.is_empty())?;
     let duration = if let Ok(seconds) = raw.parse::<u64>() {
         Duration::from_secs(seconds)
@@ -1176,7 +1189,7 @@ pub fn parse_retry_after_header(value: Option<&str>, now: SystemTime) -> Option<
         let now = chrono::DateTime::<chrono::Utc>::from(now);
         Duration::from_secs(at.signed_duration_since(now).num_seconds().max(0) as u64)
     };
-    Some(duration.clamp(RETRY_AFTER_MIN, RETRY_AFTER_MAX))
+    Some(duration.clamp(min, max))
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -2081,6 +2094,35 @@ mod tests {
 
         assert_eq!(parse_retry_after(&header("soon"), now), None);
         assert_eq!(parse_retry_after(&[], now), None);
+    }
+
+    #[test]
+    fn parse_retry_after_with_bounds_keeps_short_values_for_the_gateway() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let min = Duration::from_secs(1);
+        let max = Duration::from_secs(3600);
+
+        assert_eq!(
+            parse_retry_after_header_with_bounds(Some("1"), now, min, max),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_retry_after_header_with_bounds(Some("0"), now, min, max),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_retry_after_header_with_bounds(Some("7200"), now, min, max),
+            Some(Duration::from_secs(3600))
+        );
+        let at = chrono::DateTime::<chrono::Utc>::from(now) + chrono::Duration::seconds(1);
+        assert_eq!(
+            parse_retry_after_header_with_bounds(Some(&at.to_rfc2822()), now, min, max),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_retry_after_header_with_bounds(Some("not-a-date"), now, min, max),
+            None
+        );
     }
 
     #[test]

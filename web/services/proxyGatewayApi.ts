@@ -171,6 +171,8 @@ export interface ProxyGatewaySettings {
   per_provider_retry_count: number;
   max_retry_count: number;
   retry_interval_secs: number;
+  /** Per-request budget (seconds) for automatic HTTP 429 wait-and-retry; 0 disables it. */
+  rate_limit_retry_budget_secs: number;
   /** Comma-separated HTTP status codes/ranges, e.g. "400,401,429,500-599". */
   retryable_status_codes: string;
   app_configs: Partial<Record<GatewayCliKey, AppProxyConfig>>;
@@ -518,6 +520,12 @@ export interface GatewayProviderAttempt {
   error_message: string | null;
   attempt_count: number;
   total_attempt_count: number;
+  /** Detail-only timing; absent on rows written before this field existed. */
+  started_at?: string | null;
+  /** Detail-only attempt duration, including the streaming first-chunk check. */
+  duration_ms?: number | null;
+  /** Wait performed before this attempt, if any. */
+  retry_wait_ms?: number | null;
 }
 
 /**

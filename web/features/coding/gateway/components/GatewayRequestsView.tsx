@@ -730,8 +730,10 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       // Only the native/simulated split is user-visible; the item itself looks
       // the same on the wire either way.
       const compactionModeLabel = compactionModeKey(detail.compaction_mode);
-      const handshakeAttemptsText = detail.websocket?.handshake_attempts?.map((attempt) =>
-        `${attempt.provider_name ?? attempt.provider_id ?? '-'}: ${attempt.status_code ?? '-'}`).join(' → ');
+      const handshakeAttemptsText = detail.websocket?.handshake_attempts?.map((attempt) => {
+        const duration = attempt.duration_ms != null ? ` (${formatDuration(attempt.duration_ms)})` : '';
+        return `${attempt.provider_name ?? attempt.provider_id ?? '-'}: ${attempt.status_code ?? '-'}${duration}`;
+      }).join(' → ');
       const requestDisplay = deriveGatewayRequestDisplay(detail);
       const requestDisplayTitle = detail.data_source === 'session' && !requestDisplay.modelApplicable
         ? t('gateway.page.requests.localSession')
@@ -925,6 +927,21 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
               <div className={styles.attemptTimeline}>
                 {providerAttempts.map((attempt, index) => {
                   const itemAttemptCounts = normalizeAttemptCounts(attempt);
+                  // Timing fields are detail-only and absent on old JSONL rows;
+                  // omit the line rather than rendering undefined/NaN.
+                  const attemptTimingText =
+                    attempt.started_at && attempt.duration_ms != null
+                      ? attempt.retry_wait_ms != null
+                        ? t('gateway.page.requests.attemptTimingWithWait', {
+                            start: formatDateTime(attempt.started_at),
+                            duration: formatDuration(attempt.duration_ms),
+                            wait: formatDuration(attempt.retry_wait_ms),
+                          })
+                        : t('gateway.page.requests.attemptTiming', {
+                            start: formatDateTime(attempt.started_at),
+                            duration: formatDuration(attempt.duration_ms),
+                          })
+                      : null;
                   return (
                     <div
                       key={`${attempt.provider_id ?? 'unknown'}-${index}`}
@@ -940,6 +957,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                           error: attempt.error_category ?? '-',
                         })}
                       </small>
+                      {attemptTimingText && <small>{attemptTimingText}</small>}
                     </div>
                   );
                 })}

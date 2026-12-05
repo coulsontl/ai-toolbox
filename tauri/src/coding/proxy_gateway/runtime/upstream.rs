@@ -83,6 +83,7 @@ use crate::plugins::middleware_rt::{
     ProviderTarget, RequestInfo, RequestOutcome,
 };
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::header::{
@@ -96,7 +97,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 use uuid::Uuid;
 
@@ -5209,6 +5210,120 @@ fn is_gateway_hello_probe(request: &DebugHttpRequest, route: &GatewayRoute) -> b
         )
 }
 
+/// `Retry-After` lower bound for the gateway's 429 wait. It deliberately
+/// differs from the 5s account-cooldown floor in `plugins::gateway_bridge` so a
+/// one-second header can be exercised without a five-second sleep.
+const RATE_LIMIT_RETRY_AFTER_MIN: Duration = Duration::from_secs(1);
+const RATE_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(3600);
+
+/// Structured 429 error codes that mean the provider will not recover by
+/// waiting: the account has no quota/credit left. Only `code` / `type` fields
+/// are matched — never free-form message text, which is provider-specific.
+pub(super) const HARD_QUOTA_ERROR_CODES: [&str; 7] = [
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+    "usage_limit_reached",
+    "usage_not_included",
+];
+
+pub(super) fn is_hard_quota_rate_limit_body(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    ["/error/code", "/error/type", "/code", "/type"]
+        .into_iter()
+        .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
+        .any(|candidate| {
+            let normalized = candidate.trim().to_ascii_lowercase();
+            HARD_QUOTA_ERROR_CODES.contains(&normalized.as_str())
+        })
+}
+
+/// Detect a hard-quota 429 across protocol conversion.
+///
+/// `response.body` is what the client receives and may have been rewritten into
+/// a dialect that drops `code` (the Anthropic transformer keeps only
+/// type/message). When conversion changed the body, `upstream_response_body`
+/// holds the original bytes and must be consulted too.
+fn is_hard_quota_rate_limit_response(response: &DebugHttpResponse) -> bool {
+    is_hard_quota_rate_limit_body(&response.body)
+        || response
+            .upstream_response_body
+            .as_deref()
+            .is_some_and(is_hard_quota_rate_limit_body)
+}
+
+pub(super) fn parse_rate_limit_retry_after(raw: Option<&str>) -> Option<Duration> {
+    gateway_bridge::parse_retry_after_header_with_bounds(
+        raw,
+        SystemTime::now(),
+        RATE_LIMIT_RETRY_AFTER_MIN,
+        RATE_LIMIT_RETRY_AFTER_MAX,
+    )
+}
+
+fn retry_after_from_headers(headers: &[(String, String)]) -> Option<Duration> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.as_str())
+        .and_then(|raw| parse_rate_limit_retry_after(Some(raw)))
+}
+
+/// One wait before the next attempt on the same provider.
+///
+/// `Retry-After` wins; otherwise the wait is `retry_interval_secs.max(1) * 2^(n-1)`
+/// where `n` is this provider's n-th 429 wait retry. A wait that would exceed
+/// the remaining per-request budget is not clamped — the caller abandons the
+/// retry and returns the original 429.
+pub(super) fn rate_limit_retry_wait(
+    retry_after: Option<Duration>,
+    retry_index: u32,
+    retry_interval_secs: u64,
+    remaining_budget: Duration,
+) -> Option<Duration> {
+    let wait = retry_after.unwrap_or_else(|| {
+        let exponent = retry_index.saturating_sub(1).min(63);
+        Duration::from_secs(retry_interval_secs.max(1).saturating_mul(1_u64 << exponent))
+    });
+    (wait <= remaining_budget).then_some(wait)
+}
+
+/// Whether this candidate is the final one in the resolved candidate list.
+/// Only the final candidate may wait out a 429; earlier ones fail over at once.
+pub(super) fn is_last_candidate(candidate_index: usize, candidate_count: usize) -> bool {
+    candidate_index + 1 == candidate_count
+}
+
+pub(super) fn duration_millis(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// Timing collected for one provider attempt. Detail-only: it is written to
+/// the JSONL request log and never to the SQLite summary.
+#[derive(Clone, Copy)]
+struct AttemptTiming {
+    started_at: DateTime<Utc>,
+    duration_ms: u64,
+    retry_wait_ms: Option<u64>,
+}
+
+impl AttemptTiming {
+    fn finish(started_at: DateTime<Utc>, started: Instant, retry_wait: Option<Duration>) -> Self {
+        Self {
+            started_at,
+            duration_ms: duration_millis(started.elapsed()),
+            retry_wait_ms: retry_wait.map(duration_millis),
+        }
+    }
+}
+
 async fn forward_to_upstream(
     request: &DebugHttpRequest,
     db: &SqliteDbState,
@@ -5412,6 +5527,10 @@ async fn forward_to_upstream(
                 .into_iter()
                 .collect()
         });
+    // Per-request budget for the automatic 429 wait-and-retry. Only actual
+    // sleeps consume it, and it never resets when the candidate changes.
+    let mut rate_limit_budget_remaining =
+        Duration::from_secs(settings.rate_limit_retry_budget_secs);
     let upstream_response_snapshot_limit = settings
         .store_response_body
         .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
@@ -5453,7 +5572,8 @@ async fn forward_to_upstream(
     let candidate_count = providers.len();
     let mut skipped_by_aux_config: Vec<(String, String, Option<String>)> = Vec::new();
 
-    'providers: for provider in providers {
+    'providers: for (candidate_index, provider) in providers.into_iter().enumerate() {
+        let current_is_last_candidate = is_last_candidate(candidate_index, candidate_count);
         // A model-router candidate is a routing layer, not a Bun-hosted plugin
         // channel: sending the literal "model-router" provider id to the
         // plugin host could never resolve. The first-position case returns
@@ -5597,6 +5717,8 @@ async fn forward_to_upstream(
 
         attempted_provider_count = attempted_provider_count.saturating_add(1);
         let mut provider_retry_count = 0_u32;
+        let mut rate_limit_retry_count = 0_u32;
+        let mut next_attempt_retry_wait: Option<Duration> = None;
         let mut force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError> = None;
         let mut is_opaque_state_rectifier_retry = false;
         loop {
@@ -5615,6 +5737,9 @@ async fn forward_to_upstream(
                     retry_count = retry_count.saturating_add(1);
                 }
             }
+            let attempt_retry_wait = next_attempt_retry_wait.take();
+            let attempt_started_at = Utc::now();
+            let attempt_started = Instant::now();
 
             // Resolve once per attempt so forwarding and every failure path
             // share the actual model and protocol, including Copilot warmups.
@@ -5771,7 +5896,14 @@ async fn forward_to_upstream(
                                     provider_retry_count.saturating_add(1),
                                     attempted_provider_count > 1,
                                 );
-                                provider_attempts.push(provider_attempt_log(&failure_response));
+                                provider_attempts.push(provider_attempt_log(
+                                    &failure_response,
+                                    AttemptTiming::finish(
+                                        attempt_started_at,
+                                        attempt_started,
+                                        attempt_retry_wait,
+                                    ),
+                                ));
                                 last_failure_response = Some(failure_response);
                                 if can_retry_current_provider(
                                     failure_kind,
@@ -5781,7 +5913,8 @@ async fn forward_to_upstream(
                                     app_config.max_retry_count,
                                 ) {
                                     provider_retry_count = provider_retry_count.saturating_add(1);
-                                    wait_before_retry(app_config.retry_interval_secs).await;
+                                    next_attempt_retry_wait =
+                                        wait_before_retry(app_config.retry_interval_secs).await;
                                     continue;
                                 }
                                 continue 'providers;
@@ -5796,7 +5929,14 @@ async fn forward_to_upstream(
                         // health changes still need the same persistence as
                         // every other terminal return.
                         save_health_registry_if_needed(context, health_changed);
-                        provider_attempts.push(provider_attempt_log(&response));
+                        provider_attempts.push(provider_attempt_log(
+                            &response,
+                            AttemptTiming::finish(
+                                attempt_started_at,
+                                attempt_started,
+                                attempt_retry_wait,
+                            ),
+                        ));
                         response.provider_attempts = provider_attempts;
                         return response;
                     }
@@ -5805,6 +5945,17 @@ async fn forward_to_upstream(
                         .or_else(|| classify_empty_success_response(&response))
                         .or_else(|| classify_status_failure(response.status_code))
                     {
+                        // 429 facts must be read before `response` moves into the
+                        // failure envelope or `last_failure_response`.
+                        let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
+                            && response.status_code == 429;
+                        let hard_quota =
+                            is_rate_limit && is_hard_quota_rate_limit_response(&response);
+                        let retry_after = if is_rate_limit {
+                            retry_after_from_headers(&response.headers)
+                        } else {
+                            None
+                        };
                         let category = model_health::classify_failure(failure_kind).category;
                         if failure_kind == GatewayFailureKind::EmptyResponse {
                             response = empty_success_failure_response(
@@ -5828,18 +5979,91 @@ async fn forward_to_upstream(
                             failure_kind,
                             &retryable_status_codes,
                         ) {
-                            provider_attempts.push(provider_attempt_log(&response));
+                            provider_attempts.push(provider_attempt_log(
+                                &response,
+                                AttemptTiming::finish(
+                                    attempt_started_at,
+                                    attempt_started,
+                                    attempt_retry_wait,
+                                ),
+                            ));
                             last_failure_response = Some(response);
-                            if can_retry_current_provider(
-                                failure_kind,
-                                provider_retry_count,
-                                app_config.per_provider_retry_count,
-                                retry_count,
-                                app_config.max_retry_count,
-                            ) {
-                                provider_retry_count = provider_retry_count.saturating_add(1);
-                                wait_before_retry(app_config.retry_interval_secs).await;
-                                continue;
+                            // A hard quota 429 cannot recover on this provider:
+                            // skip both the explicit retry and the automatic
+                            // wait, then let the normal failover path run.
+                            let explicit_retry_allowed = !hard_quota
+                                && can_retry_current_provider(
+                                    failure_kind,
+                                    provider_retry_count,
+                                    app_config.per_provider_retry_count,
+                                    retry_count,
+                                    app_config.max_retry_count,
+                                );
+                            if explicit_retry_allowed {
+                                if is_rate_limit
+                                    && rate_limit_budget_remaining > Duration::ZERO
+                                {
+                                    // Budget enabled: failover candidates move
+                                    // on immediately; only the final candidate
+                                    // may wait. A wait that does not fit the
+                                    // remaining budget abandons this retry
+                                    // instead of truncating it.
+                                    if current_is_last_candidate {
+                                        if let Some(wait) = rate_limit_retry_wait(
+                                            retry_after,
+                                            rate_limit_retry_count.saturating_add(1),
+                                            app_config.retry_interval_secs,
+                                            rate_limit_budget_remaining,
+                                        ) {
+                                            rate_limit_retry_count =
+                                                rate_limit_retry_count.saturating_add(1);
+                                            provider_retry_count =
+                                                provider_retry_count.saturating_add(1);
+                                            tokio::time::sleep(wait).await;
+                                            rate_limit_budget_remaining =
+                                                rate_limit_budget_remaining.saturating_sub(wait);
+                                            next_attempt_retry_wait = Some(wait);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    // Budget disabled: keep the legacy fixed
+                                    // explicit retry interval on any candidate.
+                                    provider_retry_count =
+                                        provider_retry_count.saturating_add(1);
+                                    next_attempt_retry_wait =
+                                        wait_before_retry(app_config.retry_interval_secs).await;
+                                    continue;
+                                }
+                            } else if is_rate_limit
+                                && !hard_quota
+                                && current_is_last_candidate
+                                // Connectivity tests pin one provider and must
+                                // report the real upstream status immediately;
+                                // only their explicit retry path still applies.
+                                && options.provider_override_id.is_none()
+                                && rate_limit_budget_remaining > Duration::ZERO
+                                && retry_count < app_config.max_retry_count
+                            {
+                                // Failover mode switches candidates immediately;
+                                // only the last candidate waits. Single mode's
+                                // sole P0 is always the last candidate.
+                                if let Some(wait) = rate_limit_retry_wait(
+                                    retry_after,
+                                    rate_limit_retry_count.saturating_add(1),
+                                    app_config.retry_interval_secs,
+                                    rate_limit_budget_remaining,
+                                ) {
+                                    rate_limit_retry_count =
+                                        rate_limit_retry_count.saturating_add(1);
+                                    provider_retry_count =
+                                        provider_retry_count.saturating_add(1);
+                                    tokio::time::sleep(wait).await;
+                                    rate_limit_budget_remaining =
+                                        rate_limit_budget_remaining.saturating_sub(wait);
+                                    next_attempt_retry_wait = Some(wait);
+                                    continue;
+                                }
                             }
                             continue 'providers;
                         }
@@ -5856,7 +6080,14 @@ async fn forward_to_upstream(
                         last_failure_response.as_ref(),
                         &response,
                     );
-                    provider_attempts.push(provider_attempt_log(&response));
+                    provider_attempts.push(provider_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                    ));
                     response.provider_attempts = provider_attempts;
                     return response;
                 }
@@ -5919,7 +6150,14 @@ async fn forward_to_upstream(
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
                     response.failover = attempted_provider_count > 1;
                     response.privacy_skip = privacy_skip.clone();
-                    provider_attempts.push(provider_attempt_log(&response));
+                    provider_attempts.push(provider_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                    ));
                     last_failure_response = Some(response);
                     if can_retry_current_provider(
                         error.kind,
@@ -5929,7 +6167,8 @@ async fn forward_to_upstream(
                         app_config.max_retry_count,
                     ) {
                         provider_retry_count = provider_retry_count.saturating_add(1);
-                        wait_before_retry(app_config.retry_interval_secs).await;
+                        next_attempt_retry_wait =
+                            wait_before_retry(app_config.retry_interval_secs).await;
                         continue;
                     }
                     continue 'providers;
@@ -11855,7 +12094,10 @@ fn local_request_schema_failure_response(
     response
 }
 
-fn provider_attempt_log(response: &DebugHttpResponse) -> GatewayProviderAttempt {
+fn provider_attempt_log(
+    response: &DebugHttpResponse,
+    timing: AttemptTiming,
+) -> GatewayProviderAttempt {
     GatewayProviderAttempt {
         provider_id: response.provider_id.clone(),
         provider_name: response.provider_name.clone(),
@@ -11870,6 +12112,9 @@ fn provider_attempt_log(response: &DebugHttpResponse) -> GatewayProviderAttempt 
             .filter(|message| !message.trim().is_empty()),
         attempt_count: response.provider_attempt_count.max(1),
         total_attempt_count: response.attempt_count.max(1),
+        started_at: Some(timing.started_at),
+        duration_ms: Some(timing.duration_ms),
+        retry_wait_ms: timing.retry_wait_ms,
     }
 }
 
@@ -13322,9 +13567,13 @@ pub(super) fn can_retry_current_provider(
         && retry_count < max_retry_count
 }
 
-async fn wait_before_retry(retry_interval_secs: u64) {
+async fn wait_before_retry(retry_interval_secs: u64) -> Option<Duration> {
     if retry_interval_secs > 0 {
-        tokio::time::sleep(Duration::from_secs(retry_interval_secs)).await;
+        let wait = Duration::from_secs(retry_interval_secs);
+        tokio::time::sleep(wait).await;
+        Some(wait)
+    } else {
+        None
     }
 }
 
@@ -30393,6 +30642,121 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             0,
             3
         ));
+    }
+
+    #[test]
+    fn rate_limit_retry_after_defaults_to_exponential_backoff() {
+        let budget = Duration::from_secs(60);
+        assert_eq!(
+            rate_limit_retry_wait(None, 1, 1, budget),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            rate_limit_retry_wait(None, 2, 1, budget),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            rate_limit_retry_wait(None, 3, 1, budget),
+            Some(Duration::from_secs(4))
+        );
+        // A zero retry interval still backs off from one second.
+        assert_eq!(
+            rate_limit_retry_wait(None, 1, 0, budget),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn rate_limit_retry_after_wins_and_never_exceeds_the_budget() {
+        let budget = Duration::from_secs(30);
+        assert_eq!(
+            rate_limit_retry_wait(Some(Duration::from_secs(7)), 1, 1, budget),
+            Some(Duration::from_secs(7))
+        );
+        // Exactly the remaining budget is allowed; anything above it abandons
+        // the retry instead of truncating the server-requested wait.
+        assert_eq!(
+            rate_limit_retry_wait(Some(Duration::from_secs(30)), 1, 1, budget),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            rate_limit_retry_wait(Some(Duration::from_secs(31)), 1, 1, budget),
+            None
+        );
+        // Zero budget disables the automatic wait entirely.
+        assert_eq!(
+            rate_limit_retry_wait(None, 1, 1, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn rate_limit_retry_after_parses_seconds_through_the_gateway_bounds() {
+        assert_eq!(
+            parse_rate_limit_retry_after(Some("1")),
+            Some(Duration::from_secs(1))
+        );
+        // The gateway floor is one second, not the account-cooldown 5s floor.
+        assert_eq!(
+            parse_rate_limit_retry_after(Some("0")),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_rate_limit_retry_after(Some("7200")),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(parse_rate_limit_retry_after(Some("soon")), None);
+        assert_eq!(parse_rate_limit_retry_after(None), None);
+    }
+
+    #[test]
+    fn hard_quota_detection_requires_a_structured_code_or_type() {
+        for body in [
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            r#"{"error":{"type":"credit_balance_exhausted"}}"#,
+            r#"{"code":"organization_spend_limit_exceeded"}"#,
+            r#"{"type":"project_spend_limit_exceeded"}"#,
+            r#"{"error":{"code":"organization_usage_limit_exceeded"}}"#,
+            r#"{"error":{"code":"usage_limit_reached"}}"#,
+            r#"{"error":{"type":"usage_not_included"}}"#,
+        ] {
+            assert!(is_hard_quota_rate_limit_body(body.as_bytes()), "{body}");
+        }
+
+        assert!(!is_hard_quota_rate_limit_body(
+            br#"{"error":{"code":"rate_limit_exceeded","message":"insufficient_quota"}}"#
+        ));
+        assert!(!is_hard_quota_rate_limit_body(
+            br#"{"error":{"message":"You hit insufficient_quota, retry later"}}"#
+        ));
+        assert!(!is_hard_quota_rate_limit_body(b""));
+        assert!(!is_hard_quota_rate_limit_body(b"not json"));
+    }
+
+    #[test]
+    fn hard_quota_detection_uses_the_pre_conversion_body() {
+        let mut response = empty_response(
+            429,
+            "Too Many Requests",
+            "anthropic-messages",
+            "quota exhausted",
+        );
+        // Anthropic conversion keeps only type/message and drops `code`.
+        response.body =
+            br#"{"type":"error","error":{"type":"api_error","message":"quota"}}"#.to_vec();
+        response.upstream_response_body =
+            Some(br#"{"error":{"code":"insufficient_quota","message":"quota"}}"#.to_vec());
+        assert!(is_hard_quota_rate_limit_response(&response));
+
+        response.upstream_response_body = None;
+        assert!(!is_hard_quota_rate_limit_response(&response));
+    }
+
+    #[test]
+    fn only_the_final_candidate_waits_for_a_rate_limit() {
+        assert!(is_last_candidate(0, 1));
+        assert!(!is_last_candidate(0, 2));
+        assert!(is_last_candidate(1, 2));
     }
 
     #[test]
