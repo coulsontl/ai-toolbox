@@ -521,6 +521,13 @@
   white-space: nowrap;
 }
 
+/* The tag means "currently applied", which is only true while rewriting is
+   enabled; a paused engine must not show it in the accent color. */
+.activeTagIdle {
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-muted);
+}
+
 .personaId {
   display: inline-block;
   max-width: 100%;

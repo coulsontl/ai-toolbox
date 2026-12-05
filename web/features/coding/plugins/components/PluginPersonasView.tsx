@@ -855,7 +855,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
               <span className={styles.switchWrap}>
                 <Switch
                   size="small"
-                  checked={settings?.showInTray ?? true}
+                  checked={Boolean(settings?.enabled && (settings?.showInTray ?? true))}
                   loading={busySettingKey === 'tray'}
                   disabled={!settings || !settings.enabled || Boolean(busySettingKey)}
                   aria-label={t('plugins.personas.tray.label')}
@@ -1052,8 +1052,14 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
                       >
                         <span className={styles.personaName}>{persona.name}</span>
                         {isActivePersona ? (
-                          <span className={styles.activeTag}>
-                            {t('plugins.personas.list.activeTag')}
+                          <span
+                            className={`${styles.activeTag} ${
+                              settings?.enabled ? '' : styles.activeTagIdle
+                            }`}
+                          >
+                            {settings?.enabled
+                              ? t('plugins.personas.list.activeTag')
+                              : t('plugins.personas.list.selectedTag')}
                           </span>
                         ) : null}
                       </span>
