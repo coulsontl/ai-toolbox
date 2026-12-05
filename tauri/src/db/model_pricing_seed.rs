@@ -37,6 +37,246 @@ struct ModelPricingSeedItem {
     cache_creation_cost_per_million: String,
 }
 
+/// A bundled default whose price changed after release. The repair only fires
+/// when all four stored costs still equal the outdated defaults, so rows the
+/// user edited are left untouched.
+struct PricingRepair {
+    model_id: &'static str,
+    old_input: &'static str,
+    old_output: &'static str,
+    old_cache_read: &'static str,
+    old_cache_creation: &'static str,
+    new_input: &'static str,
+    new_output: &'static str,
+    new_cache_read: &'static str,
+    new_cache_creation: &'static str,
+}
+
+/// Must stay in sync with the changed rows in `resources/model_pricing.json`;
+/// `pricing_repairs_match_bundled_defaults` fails when the two drift apart.
+const PRICING_REPAIRS: &[PricingRepair] = &[
+    PricingRepair {
+        model_id: "gpt-5.6-terra",
+        old_input: "2.50",
+        old_output: "15",
+        old_cache_read: "0.25",
+        old_cache_creation: "3.125",
+        new_input: "2",
+        new_output: "12",
+        new_cache_read: "0.20",
+        new_cache_creation: "2.50",
+    },
+    PricingRepair {
+        model_id: "gpt-5.6-luna",
+        old_input: "1",
+        old_output: "6",
+        old_cache_read: "0.10",
+        old_cache_creation: "1.25",
+        new_input: "0.20",
+        new_output: "1.20",
+        new_cache_read: "0.02",
+        new_cache_creation: "0.25",
+    },
+    PricingRepair {
+        model_id: "gemini-3.8-flash",
+        old_input: "1.50",
+        old_output: "7.50",
+        old_cache_read: "0.15",
+        old_cache_creation: "0",
+        new_input: "0.75",
+        new_output: "3.75",
+        new_cache_read: "0.075",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "gemini-3.7-flash",
+        old_input: "1.50",
+        old_output: "7.50",
+        old_cache_read: "0.15",
+        old_cache_creation: "0",
+        new_input: "0.75",
+        new_output: "3.75",
+        new_cache_read: "0.075",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "gemini-3.6-flash",
+        old_input: "1.50",
+        old_output: "7.50",
+        old_cache_read: "0.15",
+        old_cache_creation: "0",
+        new_input: "0.75",
+        new_output: "3.75",
+        new_cache_read: "0.075",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "gemini-2.5-pro",
+        old_input: "1.25",
+        old_output: "10",
+        old_cache_read: "0.125",
+        old_cache_creation: "0",
+        new_input: "0.75",
+        new_output: "3.75",
+        new_cache_read: "0.075",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "deepseek-chat",
+        old_input: "0.27",
+        old_output: "1.10",
+        old_cache_read: "0.07",
+        old_cache_creation: "0",
+        new_input: "0.44",
+        new_output: "1.32",
+        new_cache_read: "0.014",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "deepseek-reasoner",
+        old_input: "0.55",
+        old_output: "2.19",
+        old_cache_read: "0.14",
+        old_cache_creation: "0",
+        new_input: "0.44",
+        new_output: "1.32",
+        new_cache_read: "0.014",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "deepseek-v4.1-flash",
+        old_input: "0.15",
+        old_output: "0.60",
+        old_cache_read: "0.003",
+        old_cache_creation: "0",
+        new_input: "0.3",
+        new_output: "1.2",
+        new_cache_read: "0.006",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "deepseek-v4-flash",
+        old_input: "0.14",
+        old_output: "0.28",
+        old_cache_read: "0.0028",
+        old_cache_creation: "0",
+        new_input: "0.3",
+        new_output: "1.2",
+        new_cache_read: "0.006",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "deepseek-v4-pro",
+        old_input: "0.435",
+        old_output: "0.87",
+        old_cache_read: "0.003625",
+        old_cache_creation: "0",
+        new_input: "1.32",
+        new_output: "3.96",
+        new_cache_read: "0.044",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "kimi-k3",
+        old_input: "3.00",
+        old_output: "15.00",
+        old_cache_read: "0.30",
+        old_cache_creation: "0",
+        new_input: "3.00",
+        new_output: "15.00",
+        new_cache_read: "0.30",
+        new_cache_creation: "3.00",
+    },
+    PricingRepair {
+        model_id: "MiniMax-M2.1",
+        old_input: "0.27",
+        old_output: "0.95",
+        old_cache_read: "0.03",
+        old_cache_creation: "0",
+        new_input: "0.30",
+        new_output: "1.20",
+        new_cache_read: "0.03",
+        new_cache_creation: "0.375",
+    },
+    PricingRepair {
+        model_id: "MiniMax-M2",
+        old_input: "0.27",
+        old_output: "0.95",
+        old_cache_read: "0.03",
+        old_cache_creation: "0",
+        new_input: "0.30",
+        new_output: "1.20",
+        new_cache_read: "0.03",
+        new_cache_creation: "0.375",
+    },
+    PricingRepair {
+        model_id: "MiniMax-M2.5",
+        old_input: "0.15",
+        old_output: "0.95",
+        old_cache_read: "0.03",
+        old_cache_creation: "0",
+        new_input: "0.30",
+        new_output: "1.20",
+        new_cache_read: "0.03",
+        new_cache_creation: "0.375",
+    },
+    PricingRepair {
+        model_id: "mimo-v2.5",
+        old_input: "0.14",
+        old_output: "0.29",
+        old_cache_read: "0.0028",
+        old_cache_creation: "0",
+        new_input: "0.14",
+        new_output: "0.28",
+        new_cache_read: "0.0028",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "qwen3.8-max",
+        old_input: "2",
+        old_output: "6",
+        old_cache_read: "0.25",
+        old_cache_creation: "0",
+        new_input: "2",
+        new_output: "6",
+        new_cache_read: "0.25",
+        new_cache_creation: "2.50",
+    },
+    PricingRepair {
+        model_id: "qwen3.8-flash",
+        old_input: "0.16",
+        old_output: "0.47",
+        old_cache_read: "0.016",
+        old_cache_creation: "0",
+        new_input: "0.15",
+        new_output: "0.47",
+        new_cache_read: "0.016",
+        new_cache_creation: "0.20",
+    },
+    PricingRepair {
+        model_id: "grok-4.5",
+        old_input: "2",
+        old_output: "6",
+        old_cache_read: "0.50",
+        old_cache_creation: "0",
+        new_input: "2",
+        new_output: "6",
+        new_cache_read: "0.30",
+        new_cache_creation: "0",
+    },
+    PricingRepair {
+        model_id: "o3-mini",
+        old_input: "0.55",
+        old_output: "2.20",
+        old_cache_read: "0.55",
+        old_cache_creation: "0",
+        new_input: "1.10",
+        new_output: "4.40",
+        new_cache_read: "0.55",
+        new_cache_creation: "0",
+    },
+];
+
 /// One remote source the sync touched, in attempt order. `error` is `None` for
 /// the source that succeeded, so the caller can tell a primary-source success
 /// (`attempts.len() == 1`) from a mirror fallback.
@@ -97,7 +337,56 @@ pub fn ensure_seeded_from_bundled(conn: &Connection) -> Result<usize, String> {
 pub fn ensure_seeded(conn: &Connection) -> Result<usize, String> {
     let cache_inserted_count = ensure_seeded_from_cache(conn)?;
     let bundled_inserted_count = ensure_seeded_from_bundled(conn)?;
+    let repaired_count = repair_known_outdated_pricing(conn)?;
+    if repaired_count > 0 {
+        log::info!(
+            "[ModelPricing] Repaired {} outdated default price rows",
+            repaired_count
+        );
+    }
+    // The count keeps meaning "newly inserted rows"; repairs are logged only.
     Ok(cache_inserted_count + bundled_inserted_count)
+}
+
+/// Corrects bundled default prices that changed after release, but only while
+/// all four columns still match the outdated defaults. Inserts stay
+/// `INSERT OR IGNORE`; this is the single deliberate exception to that rule.
+pub fn repair_known_outdated_pricing(conn: &Connection) -> Result<usize, String> {
+    let mut statement = conn
+        .prepare(
+            "UPDATE model_pricing SET
+                input_cost_per_million = ?2,
+                output_cost_per_million = ?3,
+                cache_read_cost_per_million = ?4,
+                cache_creation_cost_per_million = ?5
+             WHERE model_id = ?1
+                AND input_cost_per_million = ?6
+                AND output_cost_per_million = ?7
+                AND cache_read_cost_per_million = ?8
+                AND cache_creation_cost_per_million = ?9",
+        )
+        .map_err(|error| format!("Failed to prepare model pricing repair statement: {error}"))?;
+
+    let mut updated_count = 0;
+    for repair in PRICING_REPAIRS {
+        updated_count += statement
+            .execute(params![
+                repair.model_id,
+                repair.new_input,
+                repair.new_output,
+                repair.new_cache_read,
+                repair.new_cache_creation,
+                repair.old_input,
+                repair.old_output,
+                repair.old_cache_read,
+                repair.old_cache_creation,
+            ])
+            .map_err(|error| {
+                format!("Failed to repair model pricing {}: {error}", repair.model_id)
+            })?;
+    }
+
+    Ok(updated_count)
 }
 
 pub async fn fetch_remote_model_pricing(
@@ -408,9 +697,9 @@ mod tests {
             ("claude-sonnet-5", "2", "10", "0.20", "2.50"),
             ("gpt-5.6", "5", "30", "0.50", "6.25"),
             ("gpt-5.6-sol", "5", "30", "0.50", "6.25"),
-            ("gpt-5.6-terra", "2.50", "15", "0.25", "3.125"),
-            ("gpt-5.6-luna", "1", "6", "0.10", "1.25"),
-            ("grok-4.5", "2", "6", "0.50", "0"),
+            ("gpt-5.6-terra", "2", "12", "0.20", "2.50"),
+            ("gpt-5.6-luna", "0.20", "1.20", "0.02", "0.25"),
+            ("grok-4.5", "2", "6", "0.30", "0"),
             ("grok-4.5-latest", "2", "6", "0.50", "0"),
             ("grok-build-latest", "2", "6", "0.50", "0"),
             // Published models that had no price at all before issue #390: a
@@ -423,6 +712,16 @@ mod tests {
             ("gemini-2.0-flash-lite", "0.075", "0.3", "0", "0"),
             ("claude-sonnet-4-0", "3", "15", "0.30", "3.75"),
             ("claude-3-7-sonnet-latest", "3", "15", "0.30", "3.75"),
+            // Newly published presets must not silently fall back to
+            // `cost_source = "unavailable"` because their price row was missed.
+            ("glm-5.4", "1.4", "4.4", "0.26", "0"),
+            ("MiniMax-M4", "0.80", "3.10", "0.05", "0"),
+            ("step-5", "1.00", "2.70", "0.10", "0"),
+            ("qwen4-35b-a3b", "0.06", "0.36", "0.003", "0.075"),
+            ("gemini-4-carbon", "4", "20", "0.20", "0"),
+            ("gemini-4-neon", "3", "15", "0.15", "0"),
+            ("gemini-4-hydrogen", "1.50", "7.50", "0.075", "0"),
+            ("gemini-4-argon", "4", "20", "0.20", "0"),
         ] {
             let pricing = pricing_items
                 .iter()
@@ -501,5 +800,107 @@ mod tests {
 
         let error = parse_pricing_items(json, "test pricing").expect_err("duplicate rejected");
         assert!(error.contains("duplicate model_id duplicate-model"));
+    }
+
+    #[test]
+    fn repair_known_outdated_pricing_updates_only_matching_rows() {
+        let conn = Connection::open_in_memory().expect("sqlite");
+        create_test_table(&conn);
+        conn.execute_batch(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+             ) VALUES
+                ('gpt-5.6-terra', 'GPT-5.6 Terra', '2.50', '15', '0.25', '3.125'),
+                ('gpt-5.6-luna', 'GPT-5.6 Luna', '1', '7', '0.10', '1.25');",
+        )
+        .expect("insert pricing rows");
+
+        assert_eq!(repair_known_outdated_pricing(&conn).unwrap(), 1);
+
+        let repaired: (String, String, String, String) = conn
+            .query_row(
+                "SELECT input_cost_per_million, output_cost_per_million,
+                        cache_read_cost_per_million, cache_creation_cost_per_million
+                 FROM model_pricing WHERE model_id = 'gpt-5.6-terra'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("query repaired row");
+        assert_eq!(repaired, ("2".into(), "12".into(), "0.20".into(), "2.50".into()));
+
+        // The user had edited one column, so the four-column guard must skip it.
+        let untouched: (String, String, String, String) = conn
+            .query_row(
+                "SELECT input_cost_per_million, output_cost_per_million,
+                        cache_read_cost_per_million, cache_creation_cost_per_million
+                 FROM model_pricing WHERE model_id = 'gpt-5.6-luna'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("query untouched row");
+        assert_eq!(untouched, ("1".into(), "7".into(), "0.10".into(), "1.25".into()));
+    }
+
+    #[test]
+    fn repair_known_outdated_pricing_is_idempotent() {
+        let conn = Connection::open_in_memory().expect("sqlite");
+        create_test_table(&conn);
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+             ) VALUES ('gemini-3.8-flash', 'Gemini 3.8 Flash', '1.50', '7.50', '0.15', '0')",
+            [],
+        )
+        .expect("insert outdated row");
+
+        assert!(repair_known_outdated_pricing(&conn).unwrap() > 0);
+        assert_eq!(repair_known_outdated_pricing(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn pricing_repairs_match_bundled_defaults() {
+        let pricing_items =
+            parse_pricing_items(BUNDLED_MODEL_PRICING_JSON, "bundled model pricing")
+                .expect("bundled pricing");
+
+        for repair in PRICING_REPAIRS {
+            let pricing = pricing_items
+                .iter()
+                .find(|pricing| pricing.model_id == repair.model_id)
+                .unwrap_or_else(|| {
+                    panic!("bundled pricing should include repair target {}", repair.model_id)
+                });
+
+            assert_eq!(
+                pricing.input_cost_per_million, repair.new_input,
+                "{} input price drifted from the repair table",
+                repair.model_id
+            );
+            assert_eq!(
+                pricing.output_cost_per_million, repair.new_output,
+                "{} output price drifted from the repair table",
+                repair.model_id
+            );
+            assert_eq!(
+                pricing.cache_read_cost_per_million, repair.new_cache_read,
+                "{} cache read price drifted from the repair table",
+                repair.model_id
+            );
+            assert_eq!(
+                pricing.cache_creation_cost_per_million, repair.new_cache_creation,
+                "{} cache creation price drifted from the repair table",
+                repair.model_id
+            );
+            assert!(
+                repair.old_input != repair.new_input
+                    || repair.old_output != repair.new_output
+                    || repair.old_cache_read != repair.new_cache_read
+                    || repair.old_cache_creation != repair.new_cache_creation,
+                "{} repair must change at least one column",
+                repair.model_id
+            );
+        }
     }
 }

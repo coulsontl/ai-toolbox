@@ -64,7 +64,7 @@ sequenceDiagram
 - **迁移前快照只对真实文件库做**：`in_memory_for_test` / `initialize_connection` 不产生快照；文件库在 `0 < user_version < TARGET` 时写到 `<db 目录>/sqlite-migration-backups/`，写不出来就阻断升级（错误信息里带 from/to 版本）。
 - **`change_hook` 目前只在测试里用**：`install_change_recorder` 记录 `(action, database, table, row_id)`，但生产启动路径没有安装它——**DB 层不发任何 Tauri 事件**。需要「改完通知前端」的模块必须自己 `emit`（如 `config-changed`），不要假设写库会触发同步或缓存失效。
 - **`backup::backup_to_path` 是唯一的安全拷贝入口**（先 `wal_checkpoint(TRUNCATE)` 再 `conn.backup`）：迁移前快照、备份 zip、恢复前回滚点都用它，不要另写 `conn.backup` 直调。`vacuum` 目前没有生产调用点。
-- **模型定价 seed 只增不改**：缓存文件、内置资源、远端同步一律 `INSERT OR IGNORE`，绝不覆盖用户改过的行；缓存文件解析失败只 `warn` 并跳过（不阻断启动）；远端同步成功后用 tmp + rename 写缓存。`set_cache_dir` 是 `OnceLock`，只能在启动时设置一次。
+- **模型定价 seed 只增不改**：缓存文件、内置资源、远端同步一律 `INSERT OR IGNORE`，绝不覆盖用户改过的行；缓存文件解析失败只 `warn` 并跳过（不阻断启动）；远端同步成功后用 tmp + rename 写缓存。`set_cache_dir` 是 `OnceLock`，只能在启动时设置一次。唯一例外是 `repair_known_outdated_pricing`：它只修正内置默认价变更过的行，且要求四列仍精确等于旧默认值，用户手改过的行不受影响；改默认价必须同时维护 `PRICING_REPAIRS`。
 - **同步 DB 调用不能进 async 热路径**：`with_conn` 闭包持有全局锁，长闭包会卡住整个运行时；async 上下文读设置用 `settings::store::load_settings_from_sqlite_state_async`（内部 `spawn_blocking`），新增同类 helper 照此办理。
 - `db_create` 生成 32 位 hex id 并回读一次记录；需要指定 id 时用固定约定（`settings/app`、`*_common_config/common`）或 `coding::db_id::db_new_id`。
 
