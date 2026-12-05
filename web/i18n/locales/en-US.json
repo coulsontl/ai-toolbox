@@ -444,7 +444,9 @@
           "hint": "Native tools the upstream actually invoked: {{tools}}. Shown only for confirmed calls; absence here does not mean none were used.",
           "more": "+{{count}}"
         },
-        "transportHint": "The transport this request actually used. A refused or downgraded handshake did not use WebSocket."
+        "transportHint": "The transport this request actually used. A refused or downgraded handshake did not use WebSocket.",
+        "attemptTiming": "Start {{start}} · took {{duration}}",
+        "attemptTimingWithWait": "Start {{start}} · took {{duration}} · waited {{wait}}"
       },
       "requestRateHint": "RPM counts requests entering the gateway for the selected CLI in the last 60 seconds. It refreshes every 5 seconds, is independent of the date filter, and excludes local session imports.",
       "rpm": "RPM"
@@ -1100,7 +1102,8 @@
         "sessionUsage": "Local session usage",
         "codexWebsocket": "Codex WebSocket",
         "codexCompactionNativePassthrough": "Codex v2 compaction passthrough",
-        "skipUndeclaredModels": "Skip sites that don't declare the model"
+        "skipUndeclaredModels": "Skip sites that don't declare the model",
+        "rateLimitRetryBudget": "429 retry budget"
       },
       "fieldHelp": {
         "perProviderRetry": "Extra retries allowed on the same channel after it fails; after this limit, failover mode switches to the next channel and single-channel proxy returns an error.",
@@ -1114,7 +1117,8 @@
         "failureWindow": "Only failures inside this recent time window are counted; older failures expire gradually.",
         "baseCooldown": "Minimum cooldown after the first circuit break. The model enters probing after the cooldown.",
         "maxCooldown": "Upper bound for cooldown after repeated circuit breaks, so backoff cannot grow without limit.",
-        "probeSuccess": "Number of consecutive successful probes required before the model is treated as healthy again."
+        "probeSuccess": "Number of consecutive successful probes required before the model is treated as healthy again.",
+        "rateLimitRetryBudget": "Only applies to upstream HTTP 429: wait for Retry-After when present, otherwise back off exponentially from the retry interval. The cumulative wait stays within this budget; a wait that would exceed it is not shortened and the original 429 is returned. In failover mode only the final candidate waits; earlier candidates move on immediately. 0 disables the automatic wait-and-retry and restores the legacy fixed retry interval for explicit per-channel retries."
       },
       "hints": {
         "host": "MVP allows only 127.0.0.1 / localhost",

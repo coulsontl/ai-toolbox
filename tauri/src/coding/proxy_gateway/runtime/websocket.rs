@@ -466,7 +466,15 @@ pub(super) async fn handle_upgrade_with_limit(
                 .into_iter()
                 .collect()
         });
-    'providers: for provider in candidates.providers {
+    let candidate_count = candidates.providers.len();
+    let mut rate_limit_budget_remaining =
+        Duration::from_secs(settings.rate_limit_retry_budget_secs);
+    // A non-final candidate that answered 429 must fail over immediately, not
+    // sleep the generic retry interval before the next provider.
+    let mut skip_retry_wait_before_next_attempt = false;
+    'providers: for (candidate_index, provider) in candidates.providers.into_iter().enumerate() {
+        let current_is_last_candidate =
+            upstream::is_last_candidate(candidate_index, candidate_count);
         if attempts.len() as u64 > u64::from(app_config.max_retry_count) {
             break;
         }
@@ -505,6 +513,8 @@ pub(super) async fn handle_upgrade_with_limit(
             .await;
         }
         let mut provider_attempt_count = 0;
+        let mut rate_limit_retry_count = 0_u32;
+        let mut next_attempt_retry_wait: Option<Duration> = None;
         loop {
             if attempts.len() as u64 > u64::from(app_config.max_retry_count) {
                 break 'providers;
@@ -512,13 +522,30 @@ pub(super) async fn handle_upgrade_with_limit(
             if *shutdown.borrow() {
                 return Ok(());
             }
-            if !attempts.is_empty() {
+            let attempt_retry_wait = if attempts.is_empty() {
+                None
+            } else if skip_retry_wait_before_next_attempt {
+                skip_retry_wait_before_next_attempt = false;
+                None
+            } else if let Some(wait) = next_attempt_retry_wait.take() {
+                // A budgeted 429 wait replaces the fixed retry interval for
+                // this attempt, and must stay interruptible by shutdown.
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(app_config.retry_interval_secs)) => {},
+                    _ = tokio::time::sleep(wait) => {},
                     _ = shutdown.changed() => return Ok(()),
                 }
-            }
+                Some(wait)
+            } else {
+                let wait = Duration::from_secs(app_config.retry_interval_secs);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {},
+                    _ = shutdown.changed() => return Ok(()),
+                }
+                (wait > Duration::ZERO).then_some(wait)
+            };
             provider_attempt_count += 1;
+            let attempt_started_at = Utc::now();
+            let attempt_started = Instant::now();
             let connected = tokio::select! {
                 result = connect_upstream(&request, &provider, context, &route, max_message_bytes) => result,
                 _ = shutdown.changed() => return Ok(()),
@@ -545,6 +572,9 @@ pub(super) async fn handle_upgrade_with_limit(
                 error_message: connected.as_ref().err().map(|error| error.message.clone()),
                 attempt_count: provider_attempt_count,
                 total_attempt_count: attempts.len() as u32 + 1,
+                started_at: Some(attempt_started_at),
+                duration_ms: Some(upstream::duration_millis(attempt_started.elapsed())),
+                retry_wait_ms: attempt_retry_wait.map(upstream::duration_millis),
             });
             match connected {
                 Ok((upstream_socket, upstream_headers, upstream_url)) => {
@@ -619,24 +649,87 @@ pub(super) async fn handle_upgrade_with_limit(
                     .await;
                 }
                 Err(failure) => {
+                    let is_rate_limit = failure.status == 429;
+                    let hard_quota = is_rate_limit
+                        && upstream::is_hard_quota_rate_limit_body(&failure.body);
+                    let retry_after = if is_rate_limit {
+                        failure
+                            .headers
+                            .get("retry-after")
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|raw| upstream::parse_rate_limit_retry_after(Some(raw)))
+                    } else {
+                        None
+                    };
                     let retryable =
                         failure.status != 426 && retryable_status_codes.contains(&failure.status);
-                    let retry_current = upstream::can_retry_current_provider(
-                        upstream::classify_status_failure(failure.status)
-                            .unwrap_or(GatewayFailureKind::Connection),
-                        provider_attempt_count - 1,
-                        app_config.per_provider_retry_count,
-                        attempts.len().saturating_sub(1) as u32,
-                        app_config.max_retry_count,
-                    );
+                    let retry_current = !hard_quota
+                        && upstream::can_retry_current_provider(
+                            upstream::classify_status_failure(failure.status)
+                                .unwrap_or(GatewayFailureKind::Connection),
+                            provider_attempt_count - 1,
+                            app_config.per_provider_retry_count,
+                            attempts.len().saturating_sub(1) as u32,
+                            app_config.max_retry_count,
+                        );
+                    let retry_count = attempts.len().saturating_sub(1) as u32;
+                    let automatic_rate_limit_retry = is_rate_limit
+                        && !hard_quota
+                        && current_is_last_candidate
+                        && rate_limit_budget_remaining > Duration::ZERO
+                        && retry_count < app_config.max_retry_count;
                     last_failure = failure;
                     last_provider = Some(provider.clone());
                     if !retryable {
                         break 'providers;
                     }
-                    if !retry_current {
-                        break;
+                    if retry_current {
+                        if is_rate_limit && rate_limit_budget_remaining > Duration::ZERO {
+                            // Budget enabled: failover candidates move on
+                            // immediately; only the final candidate may wait.
+                            if !current_is_last_candidate {
+                                skip_retry_wait_before_next_attempt = true;
+                                break;
+                            }
+                            let Some(wait) = upstream::rate_limit_retry_wait(
+                                retry_after,
+                                rate_limit_retry_count.saturating_add(1),
+                                app_config.retry_interval_secs,
+                                rate_limit_budget_remaining,
+                            ) else {
+                                // An over-budget wait is not truncated; the
+                                // final candidate returns its original 429.
+                                break;
+                            };
+                            rate_limit_retry_count =
+                                rate_limit_retry_count.saturating_add(1);
+                            rate_limit_budget_remaining =
+                                rate_limit_budget_remaining.saturating_sub(wait);
+                            next_attempt_retry_wait = Some(wait);
+                            continue;
+                        }
+                        continue;
                     }
+                    if automatic_rate_limit_retry {
+                        let Some(wait) = upstream::rate_limit_retry_wait(
+                            retry_after,
+                            rate_limit_retry_count.saturating_add(1),
+                            app_config.retry_interval_secs,
+                            rate_limit_budget_remaining,
+                        ) else {
+                            break 'providers;
+                        };
+                        rate_limit_retry_count = rate_limit_retry_count.saturating_add(1);
+                        rate_limit_budget_remaining =
+                            rate_limit_budget_remaining.saturating_sub(wait);
+                        next_attempt_retry_wait = Some(wait);
+                        continue;
+                    }
+                    if is_rate_limit && !current_is_last_candidate {
+                        // Move to the next candidate immediately.
+                        skip_retry_wait_before_next_attempt = true;
+                    }
+                    break;
                 }
             }
         }
@@ -1012,6 +1105,9 @@ impl PendingTurn {
             error_message: (!outcome.is_success()).then(|| self.response.note.clone()),
             attempt_count: 1,
             total_attempt_count: 1,
+            started_at: Some(self.started_at),
+            duration_ms: Some(upstream::duration_millis(self.started.elapsed())),
+            retry_wait_ms: None,
         }];
         // `finish` consumes the turn, so a completed WebSocket turn notifies at
         // most once, matching the HTTP path. Skipped/blocked turns have no

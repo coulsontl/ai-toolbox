@@ -7,6 +7,7 @@ mod native_tools_http;
 mod parallel_tools;
 mod parallel_tools_http;
 mod parallel_tools_matrix;
+mod rate_limit_retry_http;
 mod rectifier_http;
 mod support;
 mod usage_http;

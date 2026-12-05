@@ -744,6 +744,10 @@ pub struct ProxyGatewaySettings {
     pub per_provider_retry_count: u32,
     pub max_retry_count: u32,
     pub retry_interval_secs: u64,
+    /// Per-request budget (seconds) for the automatic HTTP 429 wait-and-retry.
+    /// `0` disables the new automatic retry; the explicit
+    /// `per_provider_retry_count` behavior is kept either way.
+    pub rate_limit_retry_budget_secs: u64,
     /// Comma-separated HTTP status codes/ranges that may trigger same-provider
     /// retry or cross-provider failover. Example: `400,401,429,500-599`.
     pub retryable_status_codes: String,
@@ -828,6 +832,7 @@ impl Default for ProxyGatewaySettings {
             per_provider_retry_count: 0,
             max_retry_count: 8,
             retry_interval_secs: 1,
+            rate_limit_retry_budget_secs: 30,
             retryable_status_codes: super::retryable_status::default_retryable_status_codes_compact(
             ),
             skip_undeclared_models: false,
@@ -1634,6 +1639,17 @@ pub struct GatewayProviderAttempt {
     pub error_message: Option<String>,
     pub attempt_count: u32,
     pub total_attempt_count: u32,
+    /// When this attempt started. Detail-only timing; absent on old JSONL rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How long this attempt took, including the streaming first-chunk check.
+    /// Detail-only timing; absent on old JSONL rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Wait performed before this attempt (rate-limit backoff or the explicit
+    /// retry interval). `None` when the attempt followed immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_wait_ms: Option<u64>,
 }
 
 /// One native/hosted tool seen on a request, recorded for the detail dialog.
@@ -1994,5 +2010,30 @@ impl Default for GatewayUsageRecordedEvent {
             data_source: "proxy".to_string(),
             inserted_records: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_attempt_timing_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_attempt_rows_without_timing_still_deserialize() {
+        let attempt: GatewayProviderAttempt = serde_json::from_value(serde_json::json!({
+            "provider_id": "p0",
+            "provider_name": "P0",
+            "upstream_model_id": "m",
+            "status_code": 429,
+            "success": false,
+            "error_category": "rate_limit",
+            "error_message": "limited",
+            "attempt_count": 1,
+            "total_attempt_count": 1
+        }))
+        .expect("old attempt rows must stay readable");
+
+        assert_eq!(attempt.started_at, None);
+        assert_eq!(attempt.duration_ms, None);
+        assert_eq!(attempt.retry_wait_ms, None);
     }
 }

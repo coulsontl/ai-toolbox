@@ -44,6 +44,12 @@ pub fn validate_settings(settings: &ProxyGatewaySettings) -> Result<(String, u16
     if settings.per_provider_retry_count > settings.max_retry_count {
         return Err("Gateway per-provider retry count cannot exceed max retry count".to_string());
     }
+    if settings.rate_limit_retry_budget_secs > 3600 {
+        return Err(format!(
+            "Gateway rate-limit retry budget must be 0-3600 seconds, got {}",
+            settings.rate_limit_retry_budget_secs
+        ));
+    }
     // Streaming/non-streaming timeouts must be positive so the runtime never
     // builds a zero Duration from persisted settings. The runtime also clamps
     // via `.max(1)`, but rejecting at save time gives users a clear error
@@ -235,6 +241,22 @@ mod tests {
 
         assert_ne!(bound.listen_port, occupied_port);
         assert_eq!(bound.listen_host, "127.0.0.1");
+    }
+
+    #[test]
+    fn rate_limit_retry_budget_rejects_values_above_the_cap() {
+        let mut settings = ProxyGatewaySettings {
+            rate_limit_retry_budget_secs: 3600,
+            ..ProxyGatewaySettings::default()
+        };
+        assert!(validate_settings(&settings).is_ok());
+
+        settings.rate_limit_retry_budget_secs = 0;
+        assert!(validate_settings(&settings).is_ok());
+
+        settings.rate_limit_retry_budget_secs = 3601;
+        let error = validate_settings(&settings).unwrap_err();
+        assert!(error.contains("0-3600"), "{error}");
     }
 
     #[test]

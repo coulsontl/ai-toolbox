@@ -1408,6 +1408,315 @@ async fn handshake_retry_is_recorded_separately_from_turn_attempts() {
 }
 
 #[tokio::test]
+async fn rate_limited_handshake_waits_within_budget_and_records_timing() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    {
+        let mut settings = context.settings.write().unwrap();
+        settings.max_retry_count = 1;
+        settings.per_provider_retry_count = 0;
+        settings.retry_interval_secs = 0;
+        settings.rate_limit_retry_budget_secs = 5;
+    }
+    let upstream = tokio::spawn(async move {
+        let (mut rejected, _) = listener.accept().await.unwrap();
+        super::super::http_io::read_http_request(&mut rejected, 0)
+            .await
+            .unwrap();
+        rejected
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        send_json(&mut socket, json!({"type":"response.completed","response":{"id":"retry-response","usage":{"input_tokens":1,"output_tokens":2}}})).await;
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    receive_json(&mut client).await;
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    let attempts = detail.websocket.unwrap().handshake_attempts;
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status_code, Some(429));
+    assert_eq!(attempts[1].status_code, Some(101));
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.started_at.is_some() && attempt.duration_ms.is_some()),
+        "every handshake attempt must carry timing: {attempts:?}"
+    );
+    assert!(
+        attempts[1].retry_wait_ms.unwrap_or(0) >= 900,
+        "Retry-After: 1 must be awaited before the retry: {attempts:?}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_retry_on_the_final_candidate_still_waits_within_budget() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    {
+        let mut settings = context.settings.write().unwrap();
+        settings.max_retry_count = 1;
+        settings.per_provider_retry_count = 1;
+        settings.retry_interval_secs = 10;
+        settings.rate_limit_retry_budget_secs = 10;
+    }
+    let upstream = tokio::spawn(async move {
+        let (mut rejected, _) = listener.accept().await.unwrap();
+        super::super::http_io::read_http_request(&mut rejected, 0)
+            .await
+            .unwrap();
+        rejected
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        send_json(&mut socket, json!({"type":"response.completed","response":{"id":"retry-response","usage":{"input_tokens":1,"output_tokens":2}}})).await;
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    receive_json(&mut client).await;
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    let attempts = detail.websocket.unwrap().handshake_attempts;
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status_code, Some(429));
+    assert_eq!(attempts[1].status_code, Some(101));
+    assert_eq!(
+        attempts[0].provider_id, attempts[1].provider_id,
+        "the final candidate retries on the same provider"
+    );
+    assert!(
+        attempts[1].retry_wait_ms.unwrap_or(0) >= 900,
+        "Retry-After: 1 must be awaited before the explicit retry: {attempts:?}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limited_handshake_with_zero_budget_fails_without_waiting() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    {
+        let mut settings = context.settings.write().unwrap();
+        settings.max_retry_count = 1;
+        settings.per_provider_retry_count = 0;
+        settings.retry_interval_secs = 0;
+        settings.rate_limit_retry_budget_secs = 0;
+    }
+    let (address, gateway) = start_gateway(context.clone(), 1).await;
+    let upgrade = tokio::spawn(async move {
+        rejected_upgrade(address, "/openai/v1/responses").await
+    });
+    let (mut socket, _) = timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("gateway must probe the upstream handshake")
+        .unwrap();
+    super::super::http_io::read_http_request(&mut socket, 0)
+        .await
+        .unwrap();
+    socket
+        .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let response = upgrade.await.unwrap();
+    assert_eq!(response.status(), 429);
+    gateway.await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "a zero budget must not retry the handshake"
+    );
+}
+
+#[tokio::test]
+async fn explicit_retry_on_a_non_final_candidate_fails_over_without_waiting() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    {
+        let mut settings = context.settings.write().unwrap();
+        settings.max_retry_count = 1;
+        settings.per_provider_retry_count = 1;
+        settings.retry_interval_secs = 10;
+        settings.rate_limit_retry_budget_secs = 30;
+    }
+    let mut candidates = context
+        .load_candidate_providers(context.db.as_ref().unwrap(), GatewayCliKey::Codex)
+        .await
+        .unwrap()
+        .providers;
+    let mut second_candidate = candidates[0].clone();
+    second_candidate.id = "second-site".into();
+    second_candidate.name = "Second site".into();
+    candidates.push(second_candidate);
+    context
+        .provider_cache
+        .lock()
+        .unwrap()
+        .get_mut(&GatewayCliKey::Codex)
+        .unwrap()
+        .providers = candidates;
+    let upstream = tokio::spawn(async move {
+        let (mut limited, _) = listener.accept().await.unwrap();
+        super::super::http_io::read_http_request(&mut limited, 0)
+            .await
+            .unwrap();
+        limited
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        send_json(&mut socket, json!({"type":"response.completed","response":{"id":"failover-response","usage":{"input_tokens":1,"output_tokens":2}}})).await;
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    let frame = receive_json(&mut client).await;
+    assert_eq!(frame["type"], "response.completed");
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+    let detail = recorded_details(&context).pop().unwrap();
+    let attempts = detail.websocket.unwrap().handshake_attempts;
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[0].status_code, Some(429));
+    assert_eq!(attempts[1].status_code, Some(101));
+    assert_eq!(
+        attempts[1].provider_id.as_deref(),
+        Some("second-site"),
+        "a 429 on a non-final candidate must fail over immediately: {attempts:?}"
+    );
+    assert_eq!(
+        attempts[1].retry_wait_ms, None,
+        "failover must not wait the retry interval: {attempts:?}"
+    );
+}
+
+#[tokio::test]
+async fn over_budget_explicit_retry_still_fails_over_to_the_next_candidate() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    {
+        let mut settings = context.settings.write().unwrap();
+        settings.max_retry_count = 1;
+        settings.per_provider_retry_count = 1;
+        settings.retry_interval_secs = 10;
+        settings.rate_limit_retry_budget_secs = 30;
+    }
+    let mut candidates = context
+        .load_candidate_providers(context.db.as_ref().unwrap(), GatewayCliKey::Codex)
+        .await
+        .unwrap()
+        .providers;
+    let mut second_candidate = candidates[0].clone();
+    second_candidate.id = "second-site".into();
+    second_candidate.name = "Second site".into();
+    candidates.push(second_candidate);
+    context
+        .provider_cache
+        .lock()
+        .unwrap()
+        .get_mut(&GatewayCliKey::Codex)
+        .unwrap()
+        .providers = candidates;
+    let started = Instant::now();
+    let upstream = tokio::spawn(async move {
+        let (mut limited, _) = listener.accept().await.unwrap();
+        super::super::http_io::read_http_request(&mut limited, 0)
+            .await
+            .unwrap();
+        limited
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        send_json(&mut socket, json!({"type":"response.completed","response":{"id":"failover-response","usage":{"input_tokens":1,"output_tokens":2}}})).await;
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    let frame = receive_json(&mut client).await;
+    assert_eq!(frame["type"], "response.completed");
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "an over-budget Retry-After must fail over instead of waiting"
+    );
+    let detail = recorded_details(&context).pop().unwrap();
+    let attempts = detail.websocket.unwrap().handshake_attempts;
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[0].status_code, Some(429));
+    assert_eq!(attempts[1].status_code, Some(101));
+    assert_eq!(
+        attempts[1].retry_wait_ms, None,
+        "failover must not wait the retry interval: {attempts:?}"
+    );
+}
+
+#[tokio::test]
 async fn exhausted_handshake_budget_keeps_the_real_upstream_error() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (_directory, context, _) = test_context(
