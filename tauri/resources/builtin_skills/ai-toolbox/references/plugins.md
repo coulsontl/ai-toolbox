@@ -764,6 +764,7 @@ aitoolbox plugin update --json
 aitoolbox plugin list --json
 aitoolbox plugin get my-plugin-id --json
 aitoolbox plugin logs --limit 200 --json
+aitoolbox plugin test-runs --limit 20 --json
 aitoolbox plugin middleware --json
 aitoolbox plugin settings --json
 aitoolbox plugin bun-status --json
@@ -830,6 +831,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | Bun 宿主崩溃 / 请求一直 Pending | `aitoolbox plugin host-status`（`crashes`、`circuitOpen`）与 `plugin logs` | 修复插件代码后 `plugin reload`；必要时 `plugin host-restart` |
 | npm 安装插件很慢或超时 | `aitoolbox plugin settings` 的 `npmRegistry` 与 `followAppProxy` | 切国内镜像：`aitoolbox plugin settings --china-mirror true` |
 | Provider 模型列表为空 | `aitoolbox plugin refresh-models`；`auth.loader` 的 baseURL/apiKey；`provider.models` 返回值 | 修正 loader 或模型 hook 后 reload |
+| 模型连通性测试失败 | `aitoolbox plugin test-runs --target <id-or-name> --failed --json`；核对请求 URL/headers/body、上游响应 body 与状态码 | 按上游错误修正账号、模型 id、协议或渠道配置；留痕保留 7 天 |
 | 添加到 CLI 后仍不通 | `aitoolbox provider list --cli <key>`；`aitoolbox gateway clis --json` 看目标 CLI 是否已被接管；Base URL 是否指向网关 | 直接 `aitoolbox provider test`（后端用原始凭据）；不要先 `restore`，否则会丢 aggregate 配置 |
 | 请求日志里看不到插件流量 | 网关是否启动；客户端是否真的经网关；插件 Provider 是否被选中 | `aitoolbox gateway status`、`aitoolbox gateway logs` |
 | 修改代码后行为没变 | 是否执行了 `aitoolbox plugin reload`；Bun host 是否被复用 | reload 指定 id；必要时 disable→enable |
@@ -847,6 +849,14 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - Agent 不要为了“快速验证”去直接改 `plugin-auth.json`、数据库或网关内部状态；用插件命令和授权弹窗。
 - 远程插件安装前先确认来源可信；中间件在沙箱内运行，Provider 插件拥有完整 Node 能力。
 - 卸载默认保留插件私有数据；只有显式 `--purge-data` 才删除 `plugins/data/<plugin>`，删除前必须让用户确认。
+
+### 7.4 模型测试留痕（JSONL）
+
+- 插件渠道与自定义渠道的「测试 / 连通性测试」都会把一次探测写入 `<data-dir>/plugins/test-runs/YYYY-MM-DD.jsonl`；Windows 默认 `<data-dir>` 是 `%APPDATA%/com.ai-toolbox`。
+- 每条记录包含 `at`、`kind`（`plugin-provider` / `custom-channel`）、`targetId` / `targetName`、`pluginSpec`、`modelId` / `upstreamModelId`、`accountKey`（插件账号标识，不是凭据）/ `keyHint`（自定义渠道 Key 掩码提示）、`success`、`statusCode`、`latencyMs`、`error`，以及脱敏后的 `request` 与 `response`（headers / body）。
+- 保留 7 个自然日；读取或追加时自动清理更早的日期文件。日志不写入 SQLite，因此不会进入应用备份。
+- 查询：`aitoolbox plugin test-runs`，可叠加 `--kind`、`--target`、`--model`、`--failed`、`--limit`；`--json` 返回完整结构，适合用 `jq` 继续过滤。
+- 安全边界：`authorization` / `x-api-key` / `cookie` 等凭据头固定写成 `***`；URL 查询参数 `key` / `token` / `secret` 等也会被掩码；正文先经共享 `redact_secrets` 规则再按 32 KiB 截断。自定义渠道的多 Key 测试只记录掩码提示，绝不记录 Key 明文。
 
 ## 8. 安全与边界
 

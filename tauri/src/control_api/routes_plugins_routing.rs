@@ -568,6 +568,7 @@ async fn test_custom_channel_model(
     let (model_id, api_id) = parse_channel_test_body(body)?;
     let result = custom_channels::plugins_test_custom_channel_model(
         db_state(context),
+        manager_state(context),
         TestCustomChannelModelInput {
             id: Some(id),
             base_url: None,

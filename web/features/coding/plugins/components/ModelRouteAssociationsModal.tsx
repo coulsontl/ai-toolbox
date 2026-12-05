@@ -41,6 +41,8 @@ interface ModelRouteAssociationsModalProps {
   /** The route whose upstream channel chain is edited. */
   route: PluginModelRouteRecord | null;
   providers: PluginProviderRow[];
+  /** True while the opener refreshes channels; the picker shows progress. */
+  providersReloading?: boolean;
   /** Signed-in account counts, keyed by plugin provider id. */
   accountCounts: Record<string, number>;
   onClose: () => void;
@@ -51,6 +53,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   open,
   route,
   providers,
+  providersReloading = false,
   accountCounts,
   onClose,
   onSaved,
@@ -373,6 +376,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                   >
                     <Select<string>
                       showSearch
+                      loading={providersReloading}
                       optionFilterProp="label"
                       value={target.providerId || undefined}
                       options={providerOptions}

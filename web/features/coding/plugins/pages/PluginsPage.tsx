@@ -572,6 +572,10 @@ const PluginsPage: React.FC = () => {
     if (personasResult.status === 'fulfilled') {
       setPersonasCount(personasResult.value.length);
     }
+    // Keep-alive views reload from this counter when they become visible.
+    // Without it a provider installed or enabled elsewhere stays missing from
+    // the model-route channel picker until the page-level refresh button.
+    setRefreshKey((current) => current + 1);
   }, []);
 
   React.useEffect(() => {
@@ -603,11 +607,20 @@ const PluginsPage: React.FC = () => {
       }
       void refreshAfterPluginUpdate();
     }));
+    // Install / enable / disable / uninstall from the desktop or Control API.
+    subscribe(listen<{ id?: string | null }>('plugins-changed', () => {
+      void refreshAfterPluginUpdate();
+    }));
     // Persona changes also land as `config-changed`; keep the sidebar badge and
     // shared settings in sync without raising page-level errors.
     subscribe(listen<string>('config-changed', (event) => {
       if (event.payload === 'plugins') {
         void refreshAfterPluginUpdate();
+      } else if (event.payload === 'custom-channels') {
+        // Channel metadata changed without an installed-plugin change; the
+        // model-route picker still needs the new provider row.
+        void reloadSharedData();
+        setRefreshKey((current) => current + 1);
       }
     }));
     return () => {

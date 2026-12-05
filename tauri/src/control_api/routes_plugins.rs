@@ -15,6 +15,7 @@ use super::routes::{approve_write, body_bool, body_optional_string, body_string}
 use super::ServerContext;
 use crate::plugins::installer;
 use crate::plugins::store;
+use crate::plugins::test_runs::{self, ListTestRunsFilter};
 use crate::plugins::types::PluginSettings;
 use crate::plugins::{commands as plugin_commands, PluginManagerState};
 
@@ -108,6 +109,13 @@ pub async fn dispatch(
             .map_err(ApiError::from)?;
             Ok(redacted(json!({ "mcpServerId": server_id })))
         }
+        (&Method::GET, "test-runs") if segments.len() == 2 => list_test_runs(context, query),
+        // `test-runs` is a reserved read-only namespace. Without this arm a
+        // `DELETE /v1/plugins/test-runs` would fall through to the generic
+        // plugin `:id` uninstall flow and raise an approval prompt.
+        (_, "test-runs") if segments.len() == 2 => Err(ApiError::not_found(
+            "Unknown plugin route '/plugins/test-runs' (only GET is supported)",
+        )),
         (&Method::GET, "providers") if is_provider_listing(segments) => {
             let listing = plugin_commands::plugins_list_providers(manager_state(context))
                 .await
@@ -226,6 +234,38 @@ pub async fn dispatch(
         }
         _ => dispatch_nested(context, method, segments, query, body).await,
     }
+}
+
+/// `GET /v1/plugins/test-runs` — read-only JSONL test traces.
+fn list_test_runs(context: &ServerContext, query: &HashMap<String, String>) -> ApiResult<Value> {
+    let success = match query.get("success").map(|value| value.trim()) {
+        None | Some("") => None,
+        Some("true") | Some("1") => Some(true),
+        Some("false") | Some("0") => Some(false),
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "success must be true or false, got '{other}'"
+            )))
+        }
+    };
+    let limit = query
+        .get("limit")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .map_err(|_| ApiError::bad_request("limit must be a positive integer"))
+        })
+        .transpose()?;
+    let filter = ListTestRunsFilter {
+        kind: query.get("kind").cloned(),
+        target: query.get("target").cloned(),
+        model: query.get("model").cloned(),
+        success,
+        limit,
+    };
+    let runs = test_runs::plugins_list_test_runs(manager_state(context), Some(filter))
+        .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(runs)?))
 }
 
 /// Read-only plugin diagnostics. Each route calls the Tauri command the
@@ -740,9 +780,14 @@ async fn install(context: &ServerContext, body: Value) -> ApiResult<Value> {
         false,
     )
     .await?;
-    let record = plugin_commands::plugins_install(manager_state(context), spec, market_id)
-        .await
-        .map_err(ApiError::from)?;
+    let record = plugin_commands::plugins_install(
+        context.app.clone(),
+        manager_state(context),
+        spec,
+        market_id,
+    )
+    .await
+    .map_err(ApiError::from)?;
     Ok(redacted(serde_json::to_value(record)?))
 }
 
@@ -1120,7 +1165,7 @@ mod tests {
             );
         }
 
-        for tail in ["providers", "accounts", "settings", "demo"] {
+        for tail in ["providers", "accounts", "settings", "test-runs", "demo"] {
             assert_eq!(
                 collection_route(&Method::GET, &segments(&["plugins", tail])),
                 None,

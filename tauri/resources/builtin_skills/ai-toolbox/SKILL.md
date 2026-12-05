@@ -35,7 +35,7 @@ aitoolbox cli list --json
 - 写入：新增/修改供应商 → `apply` → `provider test`；改全局配置 → `config set` 后再 `config get` 核对；提示词 → `prompt apply` 后检查 `isApplied`。
 - 网关：`gateway status` / `gateway clis` → `engage` 或 `switch` → `gateway logs --only-failed`；停止前先 `restore`。
 - 已被网关接管的 CLI 不要手工 `restore` 再改供应商：直接 `provider update` / `provider apply` / `model add`，后端会恢复直连、写入、再按原模式重新接管。
-- 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）。
+- 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。
 - 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
@@ -254,6 +254,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 
 - 在插件中心打开对应 Provider，先确认账号状态为已登录。
 - 点「检查 / 连通性测试」，确认模型列表能拉到；或 `aitoolbox plugin account-check <provider>`。
+- 测试失败时用 `aitoolbox plugin test-runs --target <渠道 id 或名称> --failed --json` 查看留痕：请求 URL/headers/body、上游响应 body、状态码与延迟都在里面；日志保留 7 天，凭据已脱敏，正文按 32 KiB 截断。
 - Provider 插件依赖 Bun：先 `aitoolbox plugin bun-status` 看是否可用；不可用时 `aitoolbox plugin bun-ensure`，或设置 `--bun-path` / 用 `plugin bun-probe <path>` 验证手填路径。
 - Bun 宿主异常（崩溃、熔断、请求卡住）时看 `aitoolbox plugin host-status` 与 `aitoolbox plugin logs`；确需复位再用 `aitoolbox plugin host-restart`（会中断进行中的插件请求）。
 - 如果 Provider 插件声明的模型 `npm` 与上游协议不匹配，网关会按声明的协议转发；检查 `npm` 映射是否正确：

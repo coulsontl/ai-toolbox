@@ -38,6 +38,8 @@ use crate::db::SqliteDbState;
 use crate::http_client;
 use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderEndpoint, PluginProviderRow};
 use crate::plugins::model_router;
+use crate::plugins::paths::PluginPaths;
+use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::PluginManagerState;
 
 /// Plugin spec every custom channel is published under.
@@ -2092,6 +2094,9 @@ fn channel_connectivity_format(protocol: &str) -> Option<ConnectivityApiFormat> 
 
 struct ResolvedChannelInput {
     id: Option<String>,
+    /// Stored channel name, when the probe resolves one. Diagnostic traces use
+    /// it so a renamed channel remains recognizable after the fact.
+    name: Option<String>,
     base_url: String,
     protocol: String,
     api_key: Option<String>,
@@ -2151,6 +2156,7 @@ fn resolve_channel_input(
         .unwrap_or_default();
     Ok(ResolvedChannelInput {
         id: record.as_ref().map(|record| record.id.clone()),
+        name: record.as_ref().map(|record| record.name.clone()),
         base_url,
         protocol,
         api_key,
@@ -2295,6 +2301,7 @@ pub async fn sync_custom_channel_models(
 
 pub async fn test_custom_channel_model(
     db: &SqliteDbState,
+    paths: Option<&PluginPaths>,
     input: TestCustomChannelModelInput,
 ) -> Result<CustomChannelModelTestResult, String> {
     let model_id = input.model_id.trim().to_string();
@@ -2329,6 +2336,8 @@ pub async fn test_custom_channel_model(
                 .filter(|value| !value.is_empty())
         })
         .unwrap_or_else(|| model_id.clone());
+    // Only a masked hint reaches the trace; the key itself stays in memory.
+    let key_hint = channel.api_key.as_deref().map(api_key_preview);
 
     let client = http_client::client_with_timeout(db, 30).await?;
     let target_protocol = protocol_ai_protocol(&channel.protocol).unwrap_or(AiProtocol::OpenAiChat);
@@ -2370,6 +2379,40 @@ pub async fn test_custom_channel_model(
         Some(&header_transform),
     )
     .await;
+
+    if let Some(paths) = paths {
+        let request_body = serde_json::to_string(&result.request_body)
+            .unwrap_or_else(|_| result.request_body.to_string());
+        let response_body = result
+            .response_body
+            .as_ref()
+            .map(|value| serde_json::to_string(value).unwrap_or_else(|_| value.to_string()));
+        let mut run = TestRunRecord::new(
+            "custom-channel",
+            channel.id.clone().unwrap_or_else(|| "unsaved".to_string()),
+            model_id.clone(),
+            TestRunRequest {
+                method: "POST".to_string(),
+                url: result.request_url.clone(),
+                headers: Some(result.request_headers.clone()),
+                body: Some(request_body),
+            },
+            TestRunResponse {
+                status_code: result.status_code,
+                headers: result.response_headers.clone(),
+                body: response_body,
+            },
+        );
+        run.target_name = channel.name.clone().filter(|name| !name.is_empty());
+        run.upstream_model_id = Some(test_model_id).filter(|id| id != &model_id);
+        run.key_hint = key_hint;
+        run.success = result.status == "success";
+        run.status_code = result.status_code;
+        run.latency_ms = result.total_ms;
+        run.error = result.error_message.clone();
+        append_test_run(paths, run);
+    }
+
     Ok(CustomChannelModelTestResult {
         model_id,
         success: result.status == "success",
@@ -2445,9 +2488,10 @@ pub async fn plugins_sync_custom_channel_models<R: tauri::Runtime>(
 #[tauri::command]
 pub async fn plugins_test_custom_channel_model(
     db: State<'_, SqliteDbState>,
+    manager: State<'_, PluginManagerState>,
     input: TestCustomChannelModelInput,
 ) -> Result<CustomChannelModelTestResult, String> {
-    test_custom_channel_model(db.inner(), input).await
+    test_custom_channel_model(db.inner(), Some(manager.paths()), input).await
 }
 
 #[cfg(test)]
@@ -4058,6 +4102,7 @@ mod tests {
 
         let result = test_custom_channel_model(
             &db,
+            None,
             TestCustomChannelModelInput {
                 id: Some(view.id.clone()),
                 base_url: None,
@@ -4205,6 +4250,7 @@ mod tests {
 
         let result = test_custom_channel_model(
             &db,
+            None,
             TestCustomChannelModelInput {
                 id: Some(view.id.clone()),
                 base_url: None,
@@ -4255,6 +4301,7 @@ mod tests {
 
         let result = test_custom_channel_model(
             &db,
+            None,
             TestCustomChannelModelInput {
                 id: Some(view.id.clone()),
                 base_url: None,

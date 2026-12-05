@@ -66,6 +66,7 @@ aitoolbox plugin remove <id> [--purge-data]
 aitoolbox plugin options <id> [--set '{"key":"value"}']
 aitoolbox plugin logs [--limit 200]
 aitoolbox plugin clear-logs
+aitoolbox plugin test-runs [--kind plugin-provider|custom-channel] [--target <id-or-name>] [--model <id>] [--failed] [--limit 50]
 aitoolbox plugin middleware
 aitoolbox plugin providers
 aitoolbox plugin provider-options <provider> [--set '{"key":"value"}']
@@ -93,6 +94,7 @@ aitoolbox plugin hooks
 - `plugin settings` 不带修改参数时是 GET，返回 `bunManualPath` / `npmRegistry` / `followAppProxy` / `providerAutoCheckin` / `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；带任一参数或 `--json-body` 时是 PUT，只更新传入字段（未传字段保留）。`--china-mirror true|false` 映射到 `https://registry.npmmirror.com` / `https://registry.npmjs.org`；`--clear-bun-path` 把 `bunManualPath` 置空，恢复自动探测。`lastAutoUpdateCheckAt` 由后端维护，`--json-body` 传入也不会覆盖；`autoUpdateIntervalHours` 由后端 clamp 到 1–720。
 - `plugin reorder <id>...`（L1）按给定顺序持久化插件 `sortOrder`，同时决定网关中间件 `onRequest → onProvider → onEvent → onResponse` 的执行顺序，并立即重载运行时。至少给一个 id；重复 id、未安装 id 由后端忽略，未列出的已安装插件按原顺序排在后面。人类可读输出按新顺序打印 `#1`、`#2`…；`--json` 原样返回重排后的已安装插件记录数组。
 - `plugin update` 不带 `--check-only` 时会实际下载并安装新版本（L2；本地/锁定版本/local/GitHub 的规则见下）。`--check-only` 只查询，不写 `lastAutoUpdateCheckAt`，不下载、不启动 Bun。全量 npm 检查包含已停用插件，更新后仍保持停用；`spec` / `options` / `enabled` / `installedAt` / `marketId` 会保留。GitHub check-only 无法比较版本，返回 `skipped` 并提示执行单插件更新；单插件 apply 会用原 spec 重装。单插件 apply 的本地 socket 至少 600s，全部 apply 至少 1800s。
+- `plugin test-runs`（L0）读取渠道/账号模型连通性测试的 JSONL 留痕，默认按时间倒序返回 50 条，`--limit` 上限 1000。筛选：`--kind` 区分 `plugin-provider` / `custom-channel`，`--target` 匹配渠道/Provider 的 id 或显示名（大小写不敏感），`--model` 匹配公开或上游模型 id，`--failed` 只看失败。返回项含 `at` / `kind` / `targetId` / `targetName` / `pluginSpec` / `modelId` / `upstreamModelId` / `accountKey` / `keyHint` / `success` / `statusCode` / `latencyMs` / `error`，以及脱敏后的 `request`（method/url/headers/body）与 `response`（statusCode/headers/body）。`accountKey` 是选中的插件账号标识（不是凭据），`keyHint` 是自定义渠道 Key 的掩码提示。日志位于 `<data-dir>/plugins/test-runs/YYYY-MM-DD.jsonl`，保留 7 个自然日；凭据头与 URL 里的 `key`/`token` 已替换为 `***`，正文经脱敏并按 32 KiB 截断。
 - `plugin provider-options` 不传 `--set` 时读取，传 `--set` 时整对象替换该渠道的选项（与 `plugin options` 相同语义）。
 - `plugin provider-auto-checkin` 只切换渠道级每日自动签到开关；账号级旧标记的兼容合并由后端处理。
 - `plugin bun-status` / `plugin bun-probe <path>` 只读：分别查看当前 Bun 运行时来源与探测任意可执行文件；`plugin bun-ensure` 会下载/校验托管 Bun（L1，需要授权）。
@@ -419,6 +421,7 @@ PUT    /v1/settings
 GET    /v1/privacy/settings
 PUT    /v1/privacy/settings
 GET    /v1/plugins/providers
+GET    /v1/plugins/test-runs?kind=...&target=...&model=...&success=...&limit=...
 GET    /v1/plugins/providers/:provider/options
 PUT    /v1/plugins/providers/:provider/options
 PUT    /v1/plugins/providers/:provider/auto-checkin
@@ -478,7 +481,7 @@ DELETE /v1/plugins/:id?purgeData=true
 
 `PUT /v1/plugins/personas/order` 的 body 是 `{ "ids": ["id1", "id2", ...] }`，同样要求非空字符串数组；`POST /v1/plugins/personas/:id/push` 的 body 是 `{ "cliKeys": ["codex", ...] }`，必须是非空字符串数组。`PUT /v1/plugins/personas/:id` 是局部更新：未出现的 `name` / `description` / `body` 保留原值，路径里的 id 优先于 body 里的 `id`；`PUT /v1/plugins/persona-settings` 的 body 必须是 JSON 对象，只更新出现的字段；`applyTarget` 只接受 `gateway_only` / `gateway_and_prompts`，`syncPromptClis` 必须是字符串数组（去空白、去重保序）。
 
-`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
+`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 
