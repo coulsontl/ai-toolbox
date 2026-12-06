@@ -3,7 +3,7 @@
 ## 一句话职责
 
 - `tauri/resources/` 存放会被后端在编译期嵌入的模型默认数据资源；这里的 JSON 不是运行时缓存副本，而是本仓随版本发布的 bundled defaults。
-- `tauri/resources/onnxruntime/onnxruntime.dll` 是 Windows x64 官方 ONNX Runtime 1.31.0 动态库，供可选本地脱敏模型使用；来源、大小与 sha256 记录在同目录 `README.md`，许可文本在 `tauri/licenses/MIT-ONNX-Runtime.txt`。它由 `privacy/models.rs` 通过 `include_bytes!` 编译期嵌入并在首次加载时写到模型目录，**不能**替换成静态库（见 README 的 MSVC STL 链接说明）。macOS/Linux 运行时库尚未随包，缺失时本地模型降级到规则脱敏。
+- `tauri/resources/onnxruntime/README.md` 记录可选本地脱敏模型使用的 ONNX Runtime 1.31.0 动态库来源。仓库**不再**随包携带 `onnxruntime.dll`：`privacy/onnx_runtime.rs` 在用户下载模型时按平台从 Microsoft PyPI 拉取固定版本 wheel，校验文件大小与 SHA-256 后解压到 `<privacy_models_dir>/runtime/`，并用 `.sha256` marker 标记有效版本；也可用 `AI_TOOLBOX_ONNXRUNTIME_PATH` 指定外部库。Windows/macOS/Linux 均走按需下载，其他平台只能手动指定路径。**不能**替换成静态库（见 README 的 MSVC STL 链接说明）。运行时缺失时本地模型状态为 `runtime_missing`，启用模型时实时请求严格失败，规则脱敏照常。
 
 ## Source of Truth
 

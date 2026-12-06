@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::db::SqliteDbState;
 use crate::plugins::installer;
@@ -26,6 +27,7 @@ use crate::plugins::paths::PluginPaths;
 use crate::plugins::store;
 use crate::plugins::types::InstalledPluginRecord;
 
+use super::model_cache::ModelCache;
 use super::models;
 
 /// Full plugin model IDs are opaque `plugin:<plugin_id>:<model_id>` strings.
@@ -49,6 +51,7 @@ const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 /// Text above this size is never written to the plugin; request mode records
 /// `model_failed=truncated` and fails closed.
 const MAX_SCAN_TEXT_BYTES: usize = 512 * 1024;
+const MAX_BATCH_TEXTS: usize = 128;
 /// Upper bound for one response frame, before any allocation.
 const MAX_RESPONSE_SPANS: u32 = 10_000;
 const MAX_ERROR_MESSAGE_BYTES: u32 = 64 * 1024;
@@ -195,6 +198,7 @@ fn builtin_entry(status: &models::PrivacyModelStatus) -> PrivacyModelEntry {
         state: match status.state {
             models::PrivacyModelState::Absent => "absent",
             models::PrivacyModelState::Downloading => "downloading",
+            models::PrivacyModelState::RuntimeMissing => "runtime_missing",
             models::PrivacyModelState::Ready => "ready",
             models::PrivacyModelState::Error => "error",
         }
@@ -214,30 +218,6 @@ fn plugin_label(record: &InstalledPluginRecord) -> &str {
         record.id.trim()
     } else {
         display
-    }
-}
-
-/// Borrowed adapter that lets the request chain scan one selected plugin model
-/// through the shared process manager.
-pub(crate) struct PluginDetector<'a> {
-    manager: &'a PluginModelManager,
-    model_id: &'a str,
-}
-
-impl<'a> PluginDetector<'a> {
-    pub(crate) fn new(manager: &'a PluginModelManager, model_id: &'a str) -> Self {
-        Self { manager, model_id }
-    }
-}
-
-impl super::ModelDetector for PluginDetector<'_> {
-    fn scan(
-        &self,
-        text: &str,
-        min_score: f32,
-        budget: Duration,
-    ) -> Result<models::ModelScan, models::PrivacyModelError> {
-        self.manager.scan(self.model_id, text, min_score, budget)
     }
 }
 
@@ -460,12 +440,22 @@ struct WireSpan {
     label: String,
 }
 
-fn encode_scan_request(text: &str) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + text.len());
-    frame.extend_from_slice(&1_u32.to_le_bytes());
-    frame.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    frame.extend_from_slice(text.as_bytes());
+/// Encode one pf-serve batch frame: `u32 count` followed by `u32 len + bytes`
+/// per text. Multiple cache-miss texts share one IPC round trip.
+fn encode_scan_requests(texts: &[&str]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + texts.iter().map(|text| 4 + text.len()).sum::<usize>());
+    frame.extend_from_slice(&(texts.len() as u32).to_le_bytes());
+    for text in texts {
+        frame.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        frame.extend_from_slice(text.as_bytes());
+    }
     frame
+}
+
+/// Single-text helper kept for the existing unit tests and the single scan
+/// path; it emits the same one-text batch frame.
+fn encode_scan_request(text: &str) -> Vec<u8> {
+    encode_scan_requests(&[text])
 }
 
 fn read_wire_u32(reader: &mut impl Read) -> Result<u32, ()> {
@@ -474,10 +464,10 @@ fn read_wire_u32(reader: &mut impl Read) -> Result<u32, ()> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-/// Decode a response for exactly one scanned text. Every limit is enforced
-/// before allocating, and any malformed frame is a protocol error rather than
-/// a partial result.
-fn decode_scan_response(reader: &mut impl Read, text: &str) -> Result<Vec<WireSpan>, ()> {
+/// Decode one response for every text in the request, in order. Every limit is
+/// enforced before allocating, and any malformed frame is a protocol error
+/// rather than a partial result.
+fn decode_scan_responses(reader: &mut impl Read, texts: &[&str]) -> Result<Vec<Vec<WireSpan>>, ()> {
     match read_wire_u32(reader)? {
         0 => {}
         // The message is deliberately discarded: plugin text must never reach
@@ -493,10 +483,22 @@ fn decode_scan_response(reader: &mut impl Read, text: &str) -> Result<Vec<WireSp
         }
         _ => return Err(()),
     }
-    let span_count = read_wire_u32(reader)?;
-    if span_count > MAX_RESPONSE_SPANS {
-        return Err(());
+    let mut results = Vec::with_capacity(texts.len());
+    for text in texts {
+        let span_count = read_wire_u32(reader)?;
+        if span_count > MAX_RESPONSE_SPANS {
+            return Err(());
+        }
+        results.push(read_wire_spans(reader, text, span_count)?);
     }
+    Ok(results)
+}
+
+fn read_wire_spans(
+    reader: &mut impl Read,
+    text: &str,
+    span_count: u32,
+) -> Result<Vec<WireSpan>, ()> {
     let mut spans = Vec::with_capacity(span_count as usize);
     for _ in 0..span_count {
         let start = read_wire_u32(reader)? as i32;
@@ -532,6 +534,11 @@ fn decode_scan_response(reader: &mut impl Read, text: &str) -> Result<Vec<WireSp
     Ok(spans)
 }
 
+#[cfg(test)]
+fn decode_scan_response(reader: &mut impl Read, text: &str) -> Result<Vec<WireSpan>, ()> {
+    decode_scan_responses(reader, &[text]).map(|mut results| results.remove(0))
+}
+
 /// The JSON hello line Magpie prints once the detector has loaded.
 #[derive(Debug, Deserialize)]
 struct PluginHello {
@@ -559,8 +566,8 @@ fn hello_loaded(hello: &PluginHello) -> bool {
 
 #[derive(Debug)]
 struct ScanRequest {
-    text: String,
-    reply: Sender<Result<Vec<WireSpan>, ()>>,
+    texts: Vec<String>,
+    reply: Sender<Result<Vec<Vec<WireSpan>>, ()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,6 +626,9 @@ struct SharedState {
 struct ManagerInner {
     shared: Mutex<SharedState>,
     ready: Condvar,
+    /// The idle monitor is started with the first detector process, not when
+    /// the manager is constructed, so an unused plugin model costs no thread.
+    monitor_started: std::sync::atomic::AtomicBool,
 }
 
 impl ManagerInner {
@@ -733,6 +743,16 @@ fn spawn_idle_monitor(inner: Weak<ManagerInner>, idle_timeout: Duration) {
         });
 }
 
+/// Start the idle monitor once, right before the first process is spawned.
+fn ensure_idle_monitor(inner: &Arc<ManagerInner>, idle_timeout: Duration) {
+    if !inner
+        .monitor_started
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        spawn_idle_monitor(Arc::downgrade(inner), idle_timeout);
+    }
+}
+
 struct SpecCache {
     loaded_at: Option<Instant>,
     specs: Vec<PluginModelSpec>,
@@ -748,6 +768,10 @@ pub(crate) struct PluginModelManager {
     inner: Arc<ManagerInner>,
     specs: Mutex<SpecCache>,
     scan_lock: Mutex<()>,
+    /// `None` in unit tests that construct a manager directly: those runs keep
+    /// the in-request cache only and never write scan snapshots.
+    cache_root: Option<PathBuf>,
+    caches: Mutex<HashMap<String, Arc<ModelCache>>>,
 }
 
 impl PluginModelManager {
@@ -770,8 +794,8 @@ impl PluginModelManager {
                 stopped: false,
             }),
             ready: Condvar::new(),
+            monitor_started: std::sync::atomic::AtomicBool::new(false),
         });
-        spawn_idle_monitor(Arc::downgrade(&inner), config.idle_timeout);
         Self {
             db,
             paths,
@@ -782,7 +806,16 @@ impl PluginModelManager {
                 specs: Vec::new(),
             }),
             scan_lock: Mutex::new(()),
+            cache_root: None,
+            caches: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Enable cross-request plugin scan caching under the gateway privacy model
+    /// directory. Runtime construction sets this; unit tests may leave it off.
+    pub(crate) fn with_cache_root(mut self, root: PathBuf) -> Self {
+        self.cache_root = Some(root);
+        self
     }
 
     /// Run one text through the plugin declared for `model_id`.
@@ -809,6 +842,14 @@ impl PluginModelManager {
         if !spec.weights_path.is_file() {
             return Err(models::PrivacyModelError::NotDownloaded);
         }
+        let cache = self.model_cache(&spec);
+        if let Some(spans) = cache.as_ref().and_then(|cache| cache.get(text)) {
+            return Ok(models::ModelScan {
+                spans: threshold_plugin_spans(spans, min_score),
+                timed_out: false,
+                truncated: false,
+            });
+        }
 
         let deadline = Instant::now() + budget;
         let _serialized = self
@@ -823,7 +864,7 @@ impl PluginModelManager {
         let (reply_tx, reply_rx) = mpsc::channel();
         if request_tx
             .send(ScanRequest {
-                text: text.to_string(),
+                texts: vec![text.to_string()],
                 reply: reply_tx,
             })
             .is_err()
@@ -835,10 +876,14 @@ impl PluginModelManager {
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         match reply_rx.recv_timeout(remaining) {
-            Ok(Ok(spans)) => {
+            Ok(Ok(mut groups)) => {
                 self.inner.mark_used(generation);
+                let raw = map_plugin_spans_raw(groups.pop().unwrap_or_default());
+                if let Some(cache) = cache.as_ref() {
+                    cache.remember(text, &raw);
+                }
                 Ok(models::ModelScan {
-                    spans: map_plugin_spans(spans, min_score),
+                    spans: threshold_plugin_spans(raw, min_score),
                     timed_out: false,
                     truncated: false,
                 })
@@ -854,6 +899,161 @@ impl PluginModelManager {
                 Err(models::PrivacyModelError::Timeout)
             }
         }
+    }
+
+    /// Scan several texts in one pf-serve frame. Cache hits never reach the
+    /// plugin process; a request timeout is reported per text as `timed_out`
+    /// (busy), while load/protocol failures stay broken errors.
+    pub(crate) fn scan_batch(
+        &self,
+        model_id: &str,
+        texts: &[&str],
+        min_score: f32,
+        budget: Duration,
+    ) -> Result<Vec<models::ModelScan>, models::PrivacyModelError> {
+        let spec = self.spec_for(model_id).ok_or_else(unavailable_error)?;
+        if !spec.weights_path.is_file() {
+            return Err(models::PrivacyModelError::NotDownloaded);
+        }
+        let cache = self.model_cache(&spec);
+        let mut results: Vec<Option<models::ModelScan>> = (0..texts.len()).map(|_| None).collect();
+        let mut pending: Vec<(usize, &str)> = Vec::new();
+        for (index, text) in texts.iter().enumerate() {
+            if text.len() > MAX_SCAN_TEXT_BYTES {
+                results[index] = Some(models::ModelScan {
+                    spans: Vec::new(),
+                    timed_out: false,
+                    truncated: true,
+                });
+                continue;
+            }
+            if let Some(spans) = cache.as_ref().and_then(|cache| cache.get(text)) {
+                results[index] = Some(models::ModelScan {
+                    spans: threshold_plugin_spans(spans, min_score),
+                    timed_out: false,
+                    truncated: false,
+                });
+                continue;
+            }
+            pending.push((index, *text));
+        }
+        if pending.len() > MAX_BATCH_TEXTS {
+            for (index, _) in pending.drain(MAX_BATCH_TEXTS..) {
+                results[index] = Some(models::ModelScan {
+                    spans: Vec::new(),
+                    timed_out: true,
+                    truncated: false,
+                });
+            }
+        }
+        if pending.is_empty() {
+            return Ok(results
+                .into_iter()
+                .map(|scan| scan.expect("every text was resolved"))
+                .collect());
+        }
+
+        let deadline = Instant::now() + budget;
+        let _serialized = self
+            .scan_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Instant::now() >= deadline {
+            for (index, _) in pending {
+                results[index] = Some(models::ModelScan {
+                    spans: Vec::new(),
+                    timed_out: true,
+                    truncated: false,
+                });
+            }
+            return Ok(results
+                .into_iter()
+                .map(|scan| scan.expect("every text was resolved"))
+                .collect());
+        }
+
+        let (request_tx, generation) = self.wait_until_ready(&spec, deadline)?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if request_tx
+            .send(ScanRequest {
+                texts: pending
+                    .iter()
+                    .map(|(_, text)| (*text).to_string())
+                    .collect(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.inner
+                .record_failure(generation, &spec.model_id, self.config.cooldown, None);
+            return Err(inference_error());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match reply_rx.recv_timeout(remaining) {
+            Ok(Ok(groups)) => {
+                if groups.len() != pending.len() {
+                    self.inner.record_failure(
+                        generation,
+                        &spec.model_id,
+                        self.config.cooldown,
+                        None,
+                    );
+                    return Err(inference_error());
+                }
+                self.inner.mark_used(generation);
+                for ((index, text), group) in pending.iter().zip(groups) {
+                    let raw = map_plugin_spans_raw(group);
+                    if let Some(cache) = cache.as_ref() {
+                        cache.remember(text, &raw);
+                    }
+                    results[*index] = Some(models::ModelScan {
+                        spans: threshold_plugin_spans(raw, min_score),
+                        timed_out: false,
+                        truncated: false,
+                    });
+                }
+                Ok(results
+                    .into_iter()
+                    .map(|scan| scan.expect("every text was resolved"))
+                    .collect())
+            }
+            Ok(Err(())) | Err(RecvTimeoutError::Disconnected) => {
+                self.inner
+                    .record_failure(generation, &spec.model_id, self.config.cooldown, None);
+                Err(inference_error())
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.inner
+                    .record_failure(generation, &spec.model_id, self.config.cooldown, None);
+                for (index, _) in pending {
+                    results[index] = Some(models::ModelScan {
+                        spans: Vec::new(),
+                        timed_out: true,
+                        truncated: false,
+                    });
+                }
+                Ok(results
+                    .into_iter()
+                    .map(|scan| scan.expect("every text was resolved"))
+                    .collect())
+            }
+        }
+    }
+
+    fn model_cache(&self, spec: &PluginModelSpec) -> Option<Arc<ModelCache>> {
+        let root = self.cache_root.as_ref()?;
+        let revision = weights_revision(&spec.weights_path);
+        let key = format!("{}:{revision}", spec.model_id);
+        let mut caches = self
+            .caches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cache) = caches.get(&key) {
+            return Some(cache.clone());
+        }
+        let cache = ModelCache::new(root, &spec.model_id, &revision);
+        caches.insert(key, cache.clone());
+        Some(cache)
     }
 
     /// The threshold the plugin declared for this model (`minScore`, with
@@ -1021,16 +1221,12 @@ fn inference_error() -> models::PrivacyModelError {
     models::PrivacyModelError::Inference("plugin inference failed".into())
 }
 
-fn map_plugin_spans(spans: Vec<WireSpan>, min_score: f32) -> Vec<models::ModelSpan> {
-    if min_score.is_nan() {
-        return Vec::new();
-    }
-    let floor = min_score.clamp(0.0, 1.0);
+fn map_plugin_spans_raw(spans: Vec<WireSpan>) -> Vec<models::ModelSpan> {
     spans
         .into_iter()
         .filter_map(|span| {
             let kind = models::mapped_kind(&span.label)?;
-            (span.score >= floor).then_some(models::ModelSpan {
+            Some(models::ModelSpan {
                 start: span.start,
                 end: span.end,
                 kind,
@@ -1040,12 +1236,45 @@ fn map_plugin_spans(spans: Vec<WireSpan>, min_score: f32) -> Vec<models::ModelSp
         .collect()
 }
 
+fn threshold_plugin_spans(spans: Vec<models::ModelSpan>, min_score: f32) -> Vec<models::ModelSpan> {
+    if min_score.is_nan() {
+        return Vec::new();
+    }
+    let floor = min_score.clamp(0.0, 1.0);
+    spans
+        .into_iter()
+        .filter(|span| span.score >= floor)
+        .collect()
+}
+
+/// Weight identity for the cross-request cache: a replaced or modified weights
+/// file must never be served stale spans.
+fn weights_revision(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    if let Ok(metadata) = std::fs::metadata(path) {
+        hasher.update(metadata.len().to_le_bytes());
+        if let Ok(modified) = metadata.modified() {
+            if let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(age.as_secs().to_le_bytes());
+            }
+        }
+    }
+    hex::encode(&hasher.finalize()[..8])
+}
+
+#[cfg(test)]
+fn map_plugin_spans(spans: Vec<WireSpan>, min_score: f32) -> Vec<models::ModelSpan> {
+    threshold_plugin_spans(map_plugin_spans_raw(spans), min_score)
+}
+
 fn spawn_running_process(
     inner: &Arc<ManagerInner>,
     spec: &PluginModelSpec,
     generation: u64,
     config: &PluginManagerConfig,
 ) -> Result<RunningProcess, models::PrivacyModelError> {
+    ensure_idle_monitor(inner, config.idle_timeout);
     let plan = plan_launcher(spec).map_err(|_| unavailable_error())?;
     let mut command = match &plan.program {
         LauncherProgram::Path(path) => Command::new(path),
@@ -1203,7 +1432,7 @@ fn plugin_worker(
     loop {
         match requests.recv_timeout(WORKER_POLL_INTERVAL) {
             Ok(request) => {
-                let outcome = write_and_read(&mut stdin, &mut reader, &request.text);
+                let outcome = write_and_read(&mut stdin, &mut reader, &request.texts);
                 match outcome {
                     Ok(spans) => {
                         inner.mark_used(generation);
@@ -1235,12 +1464,17 @@ fn plugin_worker(
 fn write_and_read(
     stdin: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
-    text: &str,
-) -> Result<Vec<WireSpan>, ()> {
-    let frame = encode_scan_request(text);
+    texts: &[String],
+) -> Result<Vec<Vec<WireSpan>>, ()> {
+    let refs = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let frame = if refs.len() == 1 {
+        encode_scan_request(refs[0])
+    } else {
+        encode_scan_requests(&refs)
+    };
     stdin.write_all(&frame).map_err(|_| ())?;
     stdin.flush().map_err(|_| ())?;
-    decode_scan_response(reader, text)
+    decode_scan_responses(reader, &refs)
 }
 
 /// Test-only helpers shared by the manager unit tests and the runtime
@@ -1311,6 +1545,7 @@ mod tests {
             total_bytes: 456,
             error: None,
             runtime_available: true,
+            runtime_download_supported: true,
         }
     }
 
@@ -1884,6 +2119,44 @@ mod tests {
 
         let empty = spec_with("   ", &plugin_dir);
         assert!(plan_launcher(&empty).is_err());
+    }
+
+    #[test]
+    fn codec_round_trips_a_multi_text_batch() {
+        let texts = ["first Alice", "second bob@example.com"];
+        let frame = encode_scan_requests(&texts);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&2_u32.to_le_bytes());
+        for text in texts {
+            expected.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            expected.extend_from_slice(text.as_bytes());
+        }
+        assert_eq!(frame, expected);
+
+        let mut response = Vec::new();
+        response.extend_from_slice(&0_u32.to_le_bytes());
+        // Group one: one span covering "Alice".
+        response.extend_from_slice(&1_u32.to_le_bytes());
+        response.extend_from_slice(&6_i32.to_le_bytes());
+        response.extend_from_slice(&11_i32.to_le_bytes());
+        response.extend_from_slice(&0.9_f32.to_le_bytes());
+        response.push(b"email".len() as u8);
+        response.extend_from_slice(b"email");
+        // Group two: the second text is clean.
+        response.extend_from_slice(&0_u32.to_le_bytes());
+
+        let groups = decode_scan_responses(&mut Cursor::new(response), &texts).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0],
+            vec![WireSpan {
+                start: 6,
+                end: 11,
+                score: 0.9,
+                label: "email".to_string(),
+            }]
+        );
+        assert!(groups[1].is_empty());
     }
 
     #[test]

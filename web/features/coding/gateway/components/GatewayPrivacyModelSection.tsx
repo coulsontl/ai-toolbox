@@ -199,6 +199,8 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
     switch (state) {
       case 'downloading':
         return <Tag color="processing">{t('gateway.privacy.model.status.downloading')}</Tag>;
+      case 'runtime_missing':
+        return <Tag color="warning">{t('gateway.privacy.model.status.runtime_missing')}</Tag>;
       case 'ready':
         return <Tag color="success">{t('gateway.privacy.model.status.ready')}</Tag>;
       case 'error':
@@ -348,7 +350,11 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
                       </span>
                     </div>
                   )}
-                  {!isDownloading && (status.state === 'absent' || status.state === 'error') && (
+                  {!isDownloading && (
+                    status.state === 'absent'
+                    || status.state === 'error'
+                    || (status.state === 'runtime_missing' && status.runtimeDownloadSupported)
+                  ) && (
                     <Button
                       className={styles.actionButton}
                       icon={<Download size={14} aria-hidden="true" />}
@@ -357,10 +363,21 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
                     >
                       {status.state === 'error'
                         ? t('gateway.privacy.model.retry')
-                        : t('gateway.privacy.model.download')}
+                        : status.state === 'runtime_missing'
+                          ? t('gateway.privacy.model.downloadRuntime')
+                          : t('gateway.privacy.model.download')}
                     </Button>
                   )}
-                  {!status.runtimeAvailable && (
+                  {status.state === 'runtime_missing' && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      title={t(status.runtimeDownloadSupported
+                        ? 'gateway.privacy.model.runtimeUnavailable'
+                        : 'gateway.privacy.model.runtimeManualRequired')}
+                    />
+                  )}
+                  {status.state === 'ready' && !status.runtimeAvailable && (
                     <Alert type="warning" showIcon title={t('gateway.privacy.model.runtimeUnavailable')} />
                   )}
                   {model.enabled && status.state !== 'ready' && !isDownloading && (

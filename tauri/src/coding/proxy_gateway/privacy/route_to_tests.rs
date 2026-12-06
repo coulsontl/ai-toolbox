@@ -212,6 +212,36 @@ fn route_scan_detects_mask_hits_without_recording_detail() {
 }
 
 #[test]
+fn route_scan_returns_hit_summaries_without_placeholders_or_originals() {
+    let runtime = runtime_with(settings_with_literal("secret-value"));
+    let request = begin_request(&runtime, "one");
+    let hits = request
+        .scan_route_to_hits(br#"{"input":"secret-value"}"#)
+        .unwrap()
+        .expect("the pre-scan must report why it would mask");
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind, "CUSTOM");
+    assert_eq!(hits[0].rule_id, "route");
+    assert_eq!(hits[0].by, "rule");
+    assert_eq!(hits[0].placeholder, "");
+    assert!(!hits[0].preview.contains("secret-value"));
+    assert!(request.detail().hits.is_empty());
+
+    let blocked = runtime_with({
+        let mut settings = settings_with_literal("secret-value");
+        settings
+            .actions
+            .insert("CUSTOM".into(), PrivacyAction::Block);
+        settings
+    });
+    assert!(begin_request(&blocked, "one")
+        .scan_route_to_hits(br#"{"input":"secret-value"}"#)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn route_scan_ignores_warn_only_and_blocked_values_and_invalid_bodies() {
     let runtime = runtime_with(settings_with_literal("secret-value"));
     let request = begin_request(&runtime, "one");

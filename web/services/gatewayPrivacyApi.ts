@@ -25,7 +25,12 @@ export interface GatewayPrivacyModelSettings {
   name: string | null;
 }
 
-export type GatewayPrivacyModelState = 'absent' | 'downloading' | 'ready' | 'error';
+export type GatewayPrivacyModelState =
+  | 'absent'
+  | 'downloading'
+  | 'runtime_missing'
+  | 'ready'
+  | 'error';
 
 /** Status DTO returned by the backend (camelCase). */
 export interface GatewayPrivacyModelStatus {
@@ -36,6 +41,8 @@ export interface GatewayPrivacyModelStatus {
   totalBytes: number;
   error: string | null;
   runtimeAvailable: boolean;
+  /** Whether this platform has a pinned managed ONNX Runtime download. */
+  runtimeDownloadSupported: boolean;
 }
 
 /** One selectable model: the built-in AstrLink Guard or a plugin-provided model. */

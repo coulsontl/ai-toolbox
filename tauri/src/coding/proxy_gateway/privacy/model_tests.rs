@@ -44,6 +44,39 @@ impl ModelDetector for FakeDetector {
     }
 }
 
+/// Detector that only supports the batch protocol. Request preparation must
+/// call `scan_batch` exactly once; the per-text `scan` path is a test failure.
+struct BatchDetector {
+    batches: Mutex<Vec<Vec<String>>>,
+}
+
+impl ModelDetector for BatchDetector {
+    fn scan(
+        &self,
+        _text: &str,
+        _min_score: f32,
+        _budget: Duration,
+    ) -> Result<models::ModelScan, models::PrivacyModelError> {
+        panic!("request preparation must scan through the batch API");
+    }
+
+    fn scan_batch(
+        &self,
+        texts: &[&str],
+        _min_score: f32,
+        _budget: Duration,
+    ) -> Result<Vec<models::ModelScan>, models::PrivacyModelError> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push(texts.iter().map(|text| (*text).to_string()).collect());
+        Ok(texts
+            .iter()
+            .map(|text| scan(vec![span("EMAIL", 0, text.len())]))
+            .collect())
+    }
+}
+
 fn span(kind: &'static str, start: usize, end: usize) -> models::ModelSpan {
     models::ModelSpan {
         start,
@@ -539,15 +572,15 @@ fn allowlist_and_existing_placeholders_are_not_overridden_by_model_spans() {
 fn model_failures_block_the_request_before_sending() {
     for (error, expected) in [
         (models::PrivacyModelError::NotDownloaded, "unavailable"),
-        (
-            models::PrivacyModelError::Load("boom".into()),
-            "load",
-        ),
+        (models::PrivacyModelError::Load("boom".into()), "load"),
         (
             models::PrivacyModelError::Inference("boom".into()),
             "inference",
         ),
-        (models::PrivacyModelError::Timeout, "timeout"),
+        (
+            models::PrivacyModelError::RuntimeUnavailable("no runtime".into()),
+            "unavailable",
+        ),
     ] {
         let mut settings = model_settings();
         settings.rules.builtins.push("email".into());
@@ -597,7 +630,7 @@ fn logs_and_credential_fields_never_scan_with_the_model() {
     request.prepare(&body_with_content(content), "p").unwrap();
     assert_eq!(fake.calls(), 1);
 
-    let log = request.redact_log_text(content, false).unwrap();
+    let log = request.log_text(content);
     assert!(log.contains(TOKEN_PREFIX));
     assert!(!log.contains("alice@example.com"));
     assert_eq!(fake.calls(), 1);
@@ -649,14 +682,55 @@ fn identical_texts_are_scanned_once_per_request() {
 }
 
 #[test]
+fn one_batch_prefetches_every_business_text() {
+    let first = "first alice@example.com";
+    let second = "second bob@example.com";
+    let body = serde_json::to_vec(&json!({"messages":[
+        {"role":"user","content": first},
+        {"role":"user","content": second},
+    ]}))
+    .unwrap();
+    let detector = Arc::new(BatchDetector {
+        batches: Mutex::new(Vec::new()),
+    });
+    let runtime = runtime_with_model(model_settings(), detector.clone());
+    let request = runtime
+        .begin(
+            "codex",
+            &[("session_id".into(), "batch".into())],
+            &body,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+    let redacted = request.prepare(&body, "p").unwrap();
+    let value: Value = serde_json::from_slice(&redacted).unwrap();
+    for index in 0..2 {
+        assert!(value["messages"][index]["content"]
+            .as_str()
+            .unwrap()
+            .contains(TOKEN_PREFIX));
+    }
+    let batches = detector.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(*batches[0], vec![first.to_string(), second.to_string()]);
+}
+
+#[test]
 fn model_budget_disables_further_scans() {
     let result = Ok(scan(vec![span("EMAIL", 0, 5)]));
-    let fake = FakeDetector::after(Duration::from_millis(20), result);
+    let fake = Arc::new(FakeDetector::after(Duration::from_millis(20), result));
     let cache = Mutex::new(ModelRequestCache::new(Duration::from_millis(10)));
 
-    let first = scan_text_with_cache(&cache, &fake, models::MODEL_NAME, "first", 0.8);
+    let dispatcher = PrivacyModelDispatcher::Builtin {
+        detector: Arc::clone(&fake) as Arc<dyn ModelDetector>,
+        name: models::MODEL_NAME.to_string(),
+        min_score: 0.8,
+    };
+    let first = scan_text_with_cache(&cache, &dispatcher, "first");
     assert_eq!(first.len(), 1);
-    let second = scan_text_with_cache(&cache, &fake, models::MODEL_NAME, "second", 0.8);
+    let second = scan_text_with_cache(&cache, &dispatcher, "second");
     assert!(second.is_empty());
     assert_eq!(fake.calls(), 1);
     assert_eq!(
@@ -666,7 +740,7 @@ fn model_budget_disables_further_scans() {
 }
 
 #[test]
-fn truncated_model_scan_blocks_the_request() {
+fn truncated_model_scan_keeps_its_spans_and_does_not_block() {
     let content = "contact alice@example.com";
     let start = content.find("alice@example.com").unwrap();
     let fake = Arc::new(FakeDetector::new(Ok(models::ModelScan {
@@ -677,15 +751,29 @@ fn truncated_model_scan_blocks_the_request() {
     let runtime = runtime_with_model(model_settings(), fake);
     let request = request(&runtime, "truncated-model");
 
-    let error = request
-        .prepare(&body_with_content(content), "p")
-        .err()
-        .expect("a truncated scan is incomplete and must block the request");
-    assert_eq!(error, "privacy_model_failed: truncated");
-    assert!(!error.contains("alice@example.com"), "{error}");
-    let detail = request.detail();
-    assert_eq!(detail.model_used, None);
+    // Truncation is a partial (busy) outcome: the spans collected from the
+    // prefix stay usable, the rules cover the rest, and the request proceeds.
+    let (redacted, detail) = prepared_content(&request, content);
+    assert!(!redacted.contains("alice@example.com"), "{redacted}");
+    assert!(redacted.contains(TOKEN_PREFIX), "{redacted}");
+    assert_eq!(detail.model_used.as_deref(), Some(models::MODEL_NAME));
     assert_eq!(detail.model_failed.as_deref(), Some("truncated"));
+}
+
+#[test]
+fn model_timeout_keeps_rule_matches_and_does_not_block() {
+    let mut settings = model_settings();
+    settings.rules.builtins.push("email".into());
+    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Timeout)));
+    let runtime = runtime_with_model(settings, fake.clone());
+    let request = request(&runtime, "timeout-model");
+
+    let (redacted, detail) = prepared_content(&request, "mail alice@example.com");
+    assert!(!redacted.contains("alice@example.com"), "{redacted}");
+    assert!(redacted.contains(TOKEN_PREFIX), "{redacted}");
+    assert_eq!(detail.model_failed.as_deref(), Some("timeout"));
+    // One batch attempt runs out of budget; the rule pass needs no rescan.
+    assert_eq!(fake.calls(), 1);
 }
 
 #[test]
@@ -699,13 +787,18 @@ fn missing_detector_with_an_enabled_model_fails_closed() {
         .err()
         .expect("an enabled model without a detector must block the request");
     assert_eq!(error, "privacy_model_failed: unavailable");
-    assert_eq!(request.detail().model_failed.as_deref(), Some("unavailable"));
+    assert_eq!(
+        request.detail().model_failed.as_deref(),
+        Some("unavailable")
+    );
 }
 
 #[test]
 fn begin_with_block_actions_fails_closed_on_a_model_error() {
     let mut settings = model_settings();
-    settings.actions.insert("EMAIL".into(), PrivacyAction::Block);
+    settings
+        .actions
+        .insert("EMAIL".into(), PrivacyAction::Block);
     let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Load(
         "boom".into(),
     ))));
@@ -728,7 +821,9 @@ fn begin_with_block_actions_fails_closed_on_a_model_error() {
 fn begin_without_block_actions_defers_the_model_failure_to_prepare() {
     let mut settings = model_settings();
     settings.rules.builtins.push("email".into());
-    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Timeout)));
+    let fake = Arc::new(FakeDetector::new(Err(
+        models::PrivacyModelError::Inference("boom".into()),
+    )));
     let runtime = runtime_with_model(settings, fake);
     let body = body_with_content("mail alice@example.com");
 
@@ -740,8 +835,8 @@ fn begin_without_block_actions_defers_the_model_failure_to_prepare() {
         .prepare(&body, "p")
         .err()
         .expect("prepare must scan and block the request");
-    assert_eq!(error, "privacy_model_failed: timeout");
-    assert_eq!(request.detail().model_failed.as_deref(), Some("timeout"));
+    assert_eq!(error, "privacy_model_failed: inference");
+    assert_eq!(request.detail().model_failed.as_deref(), Some("inference"));
 }
 
 #[test]
@@ -773,9 +868,7 @@ fn preview_and_log_copies_never_scan_a_failing_model() {
         .unwrap();
     assert!(preview.contains(TOKEN_PREFIX));
     assert!(!preview.contains("alice@example.com"));
-    let log = request
-        .redact_log_text("mail alice@example.com", false)
-        .unwrap();
+    let log = request.log_text("mail alice@example.com");
     assert!(log.contains(TOKEN_PREFIX));
     assert!(!log.contains("alice@example.com"));
     assert_eq!(fake.calls(), 0);
@@ -787,9 +880,9 @@ fn route_to_prescan_failure_never_routes_away_from_strict_redaction() {
     let mut settings = model_settings();
     settings.route_to = Some("plugin:demo:v1".into());
     settings.rules.builtins.push("email".into());
-    let fake = Arc::new(FakeDetector::new(Err(models::PrivacyModelError::Inference(
-        "boom".into(),
-    ))));
+    let fake = Arc::new(FakeDetector::new(Err(
+        models::PrivacyModelError::Inference("boom".into()),
+    )));
     let runtime = runtime_with_model(settings, fake);
     let request = request(&runtime, "route-to-strict");
     let body = body_with_content("mail alice@example.com");
@@ -802,18 +895,19 @@ fn route_to_prescan_failure_never_routes_away_from_strict_redaction() {
 }
 
 #[test]
-#[ignore = "needs the 37 MB AstrLink Guard model and the bundled ONNX Runtime"]
+#[ignore = "needs the 37 MB AstrLink Guard model and an ONNX Runtime download"]
 fn real_model_supplements_the_request_rule_pass() {
     let app_data = std::env::temp_dir().join("aitb-astrlink-guard-e2e-app");
     let paths = ProxyGatewayPaths::new(&app_data);
-    let store_root = paths.privacy_models_dir().join(models::MODEL_NAME);
-    std::fs::create_dir_all(&store_root).unwrap();
+    let store_root = paths.privacy_models_dir();
+    let model_dir = store_root.join(models::MODEL_NAME);
+    std::fs::create_dir_all(&model_dir).unwrap();
     // Reuse the stage-1 inference cache when present so the test does not
     // download 37 MB on every run; a fresh machine downloads normally.
     let staged = std::env::temp_dir().join("aitb-astrlink-guard-test");
     for name in ["model_int8.onnx", "model_int8.onnx_data", "tokenizer.json"] {
         let source = staged.join(name);
-        let destination = store_root.join(name);
+        let destination = model_dir.join(name);
         if source.is_file() && !destination.is_file() {
             std::fs::copy(source, destination).unwrap();
         }
