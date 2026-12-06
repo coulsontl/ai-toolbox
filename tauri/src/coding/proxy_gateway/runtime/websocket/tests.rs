@@ -28,6 +28,9 @@ mod privacy_matrix_tests;
 #[path = "plugin_model_tests.rs"]
 mod plugin_model_tests;
 
+#[path = "persona_tests.rs"]
+mod persona_tests;
+
 fn test_context(
     upstream_url: &str,
     protocol: &str,

@@ -727,6 +727,7 @@ session key 来源：
 - 全局容量上限是 4096 个摘要键，按插入顺序淘汰。
 - 这是 runtime 反应式兼容缓存，不是 transformer 的 provider-local signature sidecar。Transformer 仍负责同 provider roundtrip 时保留 `encrypted_content`，不能主动判断某个上游能否验证它。
 - xAI namespace restore map 不属于 side store；它由原始请求现场推导，保存在 `PreparedUpstreamBody`，只服务同一次 request/response。
+- 整流器重建正文（尤其解包自家 compaction capsule 后）会还原明文，重试发送前必须重新经过 `privacy.prepare`；2xx 失败信封若带 `Content-Encoding` 先解压并剥离实体头再检测；SSE 首包整流返回“无需改写”且本轮输入末尾是加密子 agent 任务、或剥 reasoning 重试后再次被拒时，都直接本地 400 终态（RECT-023），不重试、不 failover、不扣健康。
 
 ## 14. Provider 兼容不属于 transformer
 
@@ -1083,6 +1084,7 @@ single/failover 接管写入的 `supports_websockets` 描述本机网关能力�
 逐轮处理遵守以下不变量：
 
 - 每个文本 `response.create` 建立独立请求记录，按 `stream_id` 隔离 FIFO 队列；通过 response ID 关联后续事件，忽略已完成 ID 的重复终态对统计的影响。`previous_response_id`、`generate:false` 和事件控制字段保留。模型映射及已证明的同协议 provider body 兼容复用 `upstream.rs`，不调用跨协议 transformer。
+- 内置人格引擎在帧进入 `privacy.begin` 之前改写提示词：协议固定为 `AiProtocol::OpenAiResponses`，target key 用 `GatewayRoute::persona_target_key`，模型读帧内 `model`，子 agent 复用 HTTP 侧同一判定。改写后的 body 必须同步回解析后的 `value`，否则辅助 HTTP 轮次会用未改写副本重建正文；命中记 `REWRITE_BUILTIN_PERSONA`，辅助轮次的标记在 HTTP 完成合并观测时保留。引擎停用时只做一次原子读短路，不解析、不复制帧。
 - 有 `route_key` 的 Codex 辅助任务（title / description / summary / prediction / memory）仍在 `response.create` 帧上分类和解析模型，但上游请求改走**一次性 HTTP 非流式 Responses 通道**：去掉 WS 控制字段、设置 `stream:false`，复用 HTTP 侧的聚合与整形，然后把 JSON 合成为裸 JSON WS 帧。这样做是为了避开 New API 系中转的 per-connection 模型锁定，以及主/辅模型不同导致的重连。`auto_review` / `review` / `compact` 没有 `route_key`，继续走 pinned WS 直通。
 - Codex remote compaction v2 的轮次在 WS 上同样被识别（`input[]` 含 `compaction_trigger`，`RemoteCompactionCompat::resolve_websocket`），但处理方式与普通轮次不同：上游帧先喂给 `CompactionStreamSummary` 累加而**不转发**（透传 delta 会把摘要明文送上线路，且摘要未封装完成时无可发内容），收到终态后合成为恰好一个 `compaction` item，再以 5 个**裸 JSON** 帧发出。WS 帧没有 SSE 的 `event:`/`data:` 外壳（Codex 直接按 JSON 解析文本帧），且 WS 没有非流模式，摘要必须从 delta 重组，不能像 HTTP 那样请求一次性 JSON。上游自己的 `response.completed` 必须丢弃，否则 Codex 会看到两个终态。
 - 摘要不可用时（上游 error、截断、空、封装失败）该轮**不合成 item**，改转发上游自己的终态：Codex 把返回的 item 当作整段对话历史安装，占位文本会静默丢弃上下文，同时按 error code 分类重试的能力也会被吞掉。`finish()` 必须先判失败——失败前到达的 delta 是半截草稿而非摘要。这条同样适用于「上游**成功**但没有可用摘要」：`response.completed` 不带文本（转发该 completed，Codex 报自己的 `expected exactly one compaction output item`）与 `response.incomplete` 截断（转发 incomplete，部分文本不下发）。回归 `websocket_empty_summary_forwards_the_upstream_terminal`、`websocket_truncated_summary_forwards_the_upstream_terminal`。
