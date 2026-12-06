@@ -123,10 +123,12 @@ fn get_persona(context: &ServerContext, id: &str) -> ApiResult<Value> {
 
 async fn update_persona(context: &ServerContext, id: &str, body: &Value) -> ApiResult<Value> {
     let id = id.trim().to_string();
+    personas::validate_persona_id(&id).map_err(ApiError::bad_request)?;
     let existing = personas::plugins_persona_get(manager_state(context), id.clone())
         .map_err(persona_command_error)?
         .ok_or_else(|| ApiError::not_found(format!("Persona '{id}' was not found")))?;
-    let input = merge_persona_update(&existing, body)?;
+    // Validate the patch (shape, types) before asking the desktop user.
+    merge_persona_update(&existing, body)?;
     approve_write(
         context,
         RiskLevel::L1,
@@ -136,10 +138,12 @@ async fn update_persona(context: &ServerContext, id: &str, body: &Value) -> ApiR
         false,
     )
     .await?;
-    // The approval can take a while; the persona may have been deleted meanwhile.
-    personas::plugins_persona_get(manager_state(context), id.clone())
-        .map_err(persona_command_error)?
-        .ok_or_else(|| ApiError::not_found(format!("Persona '{id}' was not found")))?;
+    // The approval can take a while; another writer may have changed or deleted
+    // the persona. Re-read the latest record and merge the same patch again so
+    // the approval window cannot roll back a concurrent write.
+    let latest = personas::plugins_persona_get(manager_state(context), id.clone())
+        .map_err(persona_command_error)?;
+    let input = merge_persona_update_from_latest(latest, &id, body)?;
     let saved = personas::plugins_persona_upsert(
         manager_state(context),
         context.app.clone(),
@@ -348,6 +352,18 @@ fn merge_persona_update(existing: &PersonaRecord, body: &Value) -> ApiResult<Per
     }
     serde_json::from_value(merged)
         .map_err(|error| ApiError::bad_request(format!("Invalid persona payload: {error}")))
+}
+
+/// Re-read + re-merge after approval. Using the pre-approval snapshot here
+/// would overwrite anything written while the dialog was open.
+fn merge_persona_update_from_latest(
+    latest: Option<PersonaRecord>,
+    id: &str,
+    body: &Value,
+) -> ApiResult<PersonaRecord> {
+    let latest = latest
+        .ok_or_else(|| ApiError::not_found(format!("Persona '{id}' was not found")))?;
+    merge_persona_update(&latest, body)
 }
 
 /// `{ "ids": ["id1", "id2", ...] }` with at least one non-empty string.
@@ -608,6 +624,39 @@ mod tests {
                 .status,
             400
         );
+    }
+
+    /// The approval dialog can stay open while another writer updates the same
+    /// persona. The post-approval merge must start from the latest record, not
+    /// from the pre-approval snapshot.
+    #[test]
+    fn update_merges_the_patch_into_the_latest_record_after_approval() {
+        let stale = sample_persona();
+        let mut latest = sample_persona();
+        latest.name = "Concurrent rename".to_string();
+        latest.description = "Concurrent description".to_string();
+        latest.body = "Concurrent body".to_string();
+
+        let merged =
+            merge_persona_update_from_latest(Some(latest), "neutral", &json!({"body": "NEW"}))
+                .unwrap();
+        assert_eq!(merged.id, "neutral");
+        assert_eq!(merged.body, "NEW");
+        assert_eq!(
+            merged.name, "Concurrent rename",
+            "the pre-approval snapshot must not overwrite the latest name"
+        );
+        assert_eq!(merged.description, "Concurrent description");
+
+        // A concurrent delete turns the post-approval merge into a 404.
+        let error = merge_persona_update_from_latest(None, "neutral", &json!({"body": "NEW"}))
+            .unwrap_err();
+        assert_eq!(error.status, 404);
+
+        // The stale record is only used for pre-approval validation; merging
+        // it would keep its name instead of the concurrent one.
+        let stale_merge = merge_persona_update(&stale, &json!({"body": "NEW"})).unwrap();
+        assert_eq!(stale_merge.name, "Neutral");
     }
 
     #[test]

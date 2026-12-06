@@ -70,6 +70,29 @@ test('stripPersonaFrontmatter handles CRLF and documents without frontmatter', (
   assert.equal(stripPersonaFrontmatter('---\nid: open\n正文'), '---\nid: open\n正文');
 });
 
+test('stripPersonaFrontmatter only closes on a complete --- line', () => {
+  // `---not-a-close` and `----` inside the block are body text, not delimiters.
+  const unclosed = '---\nid: x\n---not-a-close\nbody';
+  assert.equal(stripPersonaFrontmatter(unclosed), unclosed);
+  assert.deepEqual(parsePersonaFrontmatter(unclosed).hasFrontmatter, false);
+
+  const rule = '---\nid: x\n----\nbody';
+  assert.equal(stripPersonaFrontmatter(rule), rule);
+
+  // A real closing line still ends the block, including on the last line.
+  assert.equal(stripPersonaFrontmatter('---\nid: x\n---'), '');
+  assert.equal(
+    stripPersonaFrontmatter('---\nid: x\n---\nfirst\n---not-a-close\nsecond'),
+    'first\n---not-a-close\nsecond',
+  );
+
+  // CRLF documents normalize before matching.
+  assert.equal(
+    stripPersonaFrontmatter('---\r\nid: crlf\r\n---foo\r\nbody'),
+    '---\r\nid: crlf\r\n---foo\r\nbody'.replace(/\r\n/g, '\n'),
+  );
+});
+
 test('parsePersonaFrontmatter extracts id, name, description and order', () => {
   const parsed = parsePersonaFrontmatter([
     '---',
