@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "ai-toolbox"
-version = "1.2.4"
+version = "1.2.5"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
