@@ -119,16 +119,33 @@ fn env_runtime_path() -> Option<PathBuf> {
     path.is_file().then(|| absolute_path(path))
 }
 
+fn manual_fallback_library_path(root: &Path) -> PathBuf {
+    let name = match std::env::consts::OS {
+        "windows" => "onnxruntime.dll",
+        "macos" => "libonnxruntime.dylib",
+        _ => "libonnxruntime.so",
+    };
+    runtime_dir(root).join(name)
+}
+
 /// Absolute path of the ONNX Runtime library this process must load.
 pub(crate) fn runtime_library_path(root: &Path) -> Result<PathBuf, PrivacyModelError> {
     if let Some(path) = env_runtime_path() {
         return Ok(path);
     }
     let Some(spec) = current_spec() else {
+        let manual = manual_fallback_library_path(root);
+        if manual.is_file() {
+            return Ok(absolute_path(manual));
+        }
         return Err(PrivacyModelError::RuntimeUnavailable(format!(
-            "no managed ONNX Runtime is available for {}/{}; set {ENV_RUNTIME_PATH} or place the library under {RUNTIME_DIR}/",
+            "no managed ONNX Runtime is available for {}/{}; set {ENV_RUNTIME_PATH} or place {} under {RUNTIME_DIR}/",
             std::env::consts::OS,
-            std::env::consts::ARCH
+            std::env::consts::ARCH,
+            manual
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("the ONNX Runtime library")
         )));
     };
     if managed_runtime_valid(root, spec) {
