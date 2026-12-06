@@ -11,6 +11,9 @@
 //!   previews and counts are returned.
 //! - `headerOverrides` rows that `set` a credential-shaped header have their
 //!   value replaced with `***`.
+//! - Model route `targets[].when.condition` leaves that match on a
+//!   credential-shaped `request_header.<Name>` have their value replaced with
+//!   `***` (see [`redact_model_route_response`]).
 //! - A write body containing `***` is rejected before approval so a masked
 //!   read cannot be echoed back into storage.
 
@@ -20,7 +23,7 @@ use tauri::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::{is_secret_header_name, redact_value, REDACTED};
+use super::redact::{contains_redacted, is_secret_header_name, redact_value, REDACTED};
 use super::routes::approve_write;
 use super::ServerContext;
 use crate::plugins::custom_channels::{
@@ -28,9 +31,10 @@ use crate::plugins::custom_channels::{
     CustomChannelView, FetchCustomChannelModelsInput, TestCustomChannelModelInput,
 };
 use crate::plugins::model_router::{
-    self, PluginModelRouteImportItem, PluginModelRouteUpsertInput, PluginModelRouterSettings,
-    PluginModelRouterSettingsInput,
+    self, PluginModelRouteImportItem, PluginModelRouteRecord, PluginModelRouteUpsertInput,
+    PluginModelRouterSettings, PluginModelRouterSettingsInput,
 };
+use crate::plugins::model_router_conditions::{normalize_target_when, ModelRouteTargetWhen};
 use crate::plugins::PluginManagerState;
 
 /// Reserved namespace check used by `routes_plugins.rs` before its plugin-id
@@ -74,14 +78,14 @@ async fn model_routes(
         (&Method::GET, 2, _, _) => {
             let routes = model_router::plugins_model_routes_list(manager_state(context))
                 .map_err(ApiError::from)?;
-            Ok(redacted(serde_json::to_value(routes)?))
+            Ok(redact_model_route_response(serde_json::to_value(routes)?))
         }
         (&Method::POST, 2, _, _) => create_model_route(context, body).await,
         // Checked before the `:id` arms: `import` is a reserved sub-path.
         (&Method::POST, 3, Some("import"), _) => import_model_routes(context, body).await,
         (&Method::GET, 3, Some(id), _) => {
             let route = find_model_route(context, id)?;
-            Ok(redacted(serde_json::to_value(route)?))
+            Ok(redact_model_route_response(serde_json::to_value(route)?))
         }
         (&Method::PUT, 3, Some(id), _) => update_model_route(context, id, body).await,
         (&Method::DELETE, 3, Some(id), _) => delete_model_route(context, id).await,
@@ -90,6 +94,11 @@ async fn model_routes(
         }
         (&Method::POST, 4, Some(id), Some("disable")) => {
             set_model_route_enabled(context, id, false).await
+        }
+        (&Method::PUT, 6, Some(id), Some("targets"))
+            if segments.get(5).map(String::as_str) == Some("when") =>
+        {
+            set_model_route_target_when(context, id, &segments[4], body).await
         }
         _ => Err(routing_route_error(method, segments)),
     }
@@ -139,6 +148,7 @@ async fn create_model_route(context: &ServerContext, body: &Value) -> ApiResult<
     if model_id.is_empty() {
         return Err(ApiError::bad_request("'modelId' is required"));
     }
+    reject_masked_route_conditions(body, "targets")?;
     approve_write(
         context,
         RiskLevel::L1,
@@ -150,7 +160,7 @@ async fn create_model_route(context: &ServerContext, body: &Value) -> ApiResult<
     .await?;
     let route = model_router::plugins_model_routes_upsert(manager_state(context), input)
         .map_err(command_error)?;
-    Ok(redacted(serde_json::to_value(route)?))
+    Ok(redact_model_route_response(serde_json::to_value(route)?))
 }
 
 const MODEL_ROUTE_EDITABLE_FIELDS: &[&str] = &[
@@ -180,6 +190,7 @@ async fn update_model_route(context: &ServerContext, id: &str, body: &Value) -> 
             "Provide at least one editable model route field",
         ));
     }
+    reject_masked_route_conditions(body, "targets")?;
     let mut input: PluginModelRouteUpsertInput = parse_json_input(body, "model route")?;
     if let Some(body_id) = input
         .id
@@ -211,7 +222,7 @@ async fn update_model_route(context: &ServerContext, id: &str, body: &Value) -> 
     model_route_by_record_id(context, &id)?;
     let route = model_router::plugins_model_routes_upsert(manager_state(context), input)
         .map_err(command_error)?;
-    Ok(redacted(serde_json::to_value(route)?))
+    Ok(redact_model_route_response(serde_json::to_value(route)?))
 }
 
 async fn set_model_route_enabled(
@@ -242,7 +253,61 @@ async fn set_model_route_enabled(
         enabled,
     )
     .map_err(command_error)?;
-    Ok(redacted(serde_json::to_value(route)?))
+    Ok(redact_model_route_response(serde_json::to_value(route)?))
+}
+
+/// `PUT /v1/plugins/model-routes/:id/targets/:targetId/when`.
+///
+/// Replaces one target's condition tree. The body is `{ "when": <object|null> }`;
+/// `null` clears the tree. Validation happens before approval so an obviously
+/// invalid tree never opens a desktop prompt, but the write itself still goes
+/// through `model_router::set_model_route_target_when` — no SQLite access or
+/// second validator lives in this route.
+async fn set_model_route_target_when(
+    context: &ServerContext,
+    id: &str,
+    target_id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let target_id = target_id.trim().to_string();
+    let existing = model_route_by_record_id(context, &id)?;
+    if !route_has_target(&existing, &target_id) {
+        return Err(ApiError::not_found(format!(
+            "Model route target '{target_id}' was not found"
+        )));
+    }
+    let when = parse_target_when_request(body)?;
+    let when = normalize_target_when(when).map_err(ApiError::bad_request)?;
+    let summary = if when.is_some() {
+        format!(
+            "Set the request condition on model route '{}' target '{target_id}'",
+            existing.model_id
+        )
+    } else {
+        format!(
+            "Clear the request condition on model route '{}' target '{target_id}'",
+            existing.model_id
+        )
+    };
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_route.set_target_when",
+        summary,
+        Some(existing.id.clone()),
+        false,
+    )
+    .await?;
+    // The approval can take a while; both records may have changed meanwhile.
+    let route = model_router::set_model_route_target_when(
+        manager_state(context).db(),
+        &existing.id,
+        &target_id,
+        when,
+    )
+    .map_err(command_error)?;
+    Ok(redact_model_route_response(serde_json::to_value(route)?))
 }
 
 async fn delete_model_route(context: &ServerContext, id: &str) -> ApiResult<Value> {
@@ -287,7 +352,7 @@ async fn import_model_routes(context: &ServerContext, body: &Value) -> ApiResult
     let result =
         model_router::plugins_model_routes_import(manager_state(context), items, merge_existing)
             .map_err(command_error)?;
-    Ok(redacted(serde_json::to_value(result)?))
+    Ok(redact_model_route_response(serde_json::to_value(result)?))
 }
 
 fn parse_import_request(body: &Value) -> ApiResult<(Vec<PluginModelRouteImportItem>, bool)> {
@@ -306,6 +371,7 @@ fn parse_import_request(body: &Value) -> ApiResult<(Vec<PluginModelRouteImportIt
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(ApiError::bad_request("'mergeExisting' must be a boolean")),
     };
+    reject_masked_route_conditions(body, "items")?;
     let items =
         serde_json::from_value::<Vec<PluginModelRouteImportItem>>(Value::Array(items.clone()))
             .map_err(|error| ApiError::bad_request(format!("Invalid import item: {error}")))?;
@@ -876,6 +942,135 @@ fn redacted(value: Value) -> Value {
     value
 }
 
+/// Parses the `PUT .../targets/:targetId/when` body.
+///
+/// The `when` key is mandatory so a missing field can never be mistaken for a
+/// request to clear the tree; clearing is an explicit `{ "when": null }`.
+fn parse_target_when_request(body: &Value) -> ApiResult<Option<ModelRouteTargetWhen>> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    let when = object.get("when").ok_or_else(|| {
+        ApiError::bad_request("'when' is required; use {\"when\": null} to clear the condition")
+    })?;
+    if contains_redacted(when) {
+        return Err(masked_condition_error());
+    }
+    match when {
+        Value::Null => Ok(None),
+        Value::Object(_) => serde_json::from_value(when.clone())
+            .map(Some)
+            .map_err(|error| ApiError::bad_request(format!("Invalid 'when' payload: {error}"))),
+        _ => Err(ApiError::bad_request("'when' must be an object or null")),
+    }
+}
+
+/// Rejects a masked read echoed back into `targets[].when` / `items[].when`.
+///
+/// The condition tree can carry real credentials (for example
+/// `request_header.Authorization`), so a `***` placeholder is never a writable
+/// value. This runs before `approve_write` so the caller gets a 400 instead of
+/// a pointless desktop prompt.
+fn reject_masked_route_conditions(body: &Value, key: &str) -> ApiResult<()> {
+    let Some(items) = body.get(key).and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for item in items {
+        if item.get("when").is_some_and(contains_redacted) {
+            return Err(masked_condition_error());
+        }
+    }
+    Ok(())
+}
+
+fn masked_condition_error() -> ApiError {
+    ApiError::bad_request(
+        "Condition values must not contain the redaction placeholder '***'; send a real value instead of echoing a masked read",
+    )
+}
+
+fn route_has_target(route: &PluginModelRouteRecord, target_id: &str) -> bool {
+    route
+        .targets
+        .iter()
+        .any(|target| target.id.trim() == target_id)
+}
+
+/// Response-boundary redaction for every model-routes payload.
+///
+/// Generic `redact_value` cannot see inside a condition leaf because its value
+/// lives under the innocuous key `value`; the field name carries the meaning
+/// (`request_header.Authorization`). This second pass masks those leaves.
+fn redact_model_route_response(value: Value) -> Value {
+    let mut value = redacted(value);
+    let mut painted_routes = false;
+    if let Value::Object(object) = &mut value {
+        if let Some(Value::Array(routes)) = object.get_mut("routes") {
+            for route in routes {
+                redact_model_route_target_conditions(route);
+            }
+            painted_routes = true;
+        }
+    }
+    if !painted_routes {
+        match &mut value {
+            Value::Array(routes) => {
+                for route in routes {
+                    redact_model_route_target_conditions(route);
+                }
+            }
+            route => redact_model_route_target_conditions(route),
+        }
+    }
+    value
+}
+
+fn redact_model_route_target_conditions(route: &mut Value) {
+    let Some(targets) = route.get_mut("targets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for target in targets {
+        let Some(condition) = target
+            .get_mut("when")
+            .and_then(|when| when.get_mut("condition"))
+        else {
+            continue;
+        };
+        redact_condition_tree(condition);
+    }
+}
+
+fn redact_condition_tree(condition: &mut Value) {
+    let Some(object) = condition.as_object_mut() else {
+        return;
+    };
+    let is_group = object
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("group"))
+        || object.get("conditions").is_some();
+    if is_group {
+        if let Some(children) = object.get_mut("conditions").and_then(Value::as_array_mut) {
+            for child in children {
+                redact_condition_tree(child);
+            }
+        }
+        return;
+    }
+    let Some(field) = object.get("field").and_then(Value::as_str) else {
+        return;
+    };
+    let field = field.trim();
+    let field_lower = field.to_ascii_lowercase();
+    if !field_lower.starts_with("request_header.") {
+        return;
+    }
+    let header_name = &field["request_header.".len()..];
+    if is_secret_header_name(header_name) {
+        object.insert("value".to_string(), Value::String(REDACTED.to_string()));
+    }
+}
+
 fn parse_json_input<T: serde::de::DeserializeOwned>(body: &Value, what: &str) -> ApiResult<T> {
     serde_json::from_value(body.clone())
         .map_err(|error| ApiError::bad_request(format!("Invalid {what} payload: {error}")))
@@ -897,7 +1092,10 @@ pub(crate) fn command_error(message: String) -> ApiError {
         "duplicate",
         "cannot point",
         "cannot contain",
+        "cannot define",
+        "exceeds the maximum",
         "must be ",
+        "must use ",
         "must start",
         "must include",
         "missing a required",
@@ -923,6 +1121,7 @@ fn is_known_routing_path(segments: &[String]) -> bool {
         ["plugins", "model-routes"]
             | ["plugins", "model-routes", _]
             | ["plugins", "model-routes", _, "enable" | "disable"]
+            | ["plugins", "model-routes", _, "targets", _, "when"]
             | ["plugins", "model-router", "settings"]
             | ["plugins", "custom-channels"]
             | ["plugins", "custom-channels", _]
@@ -1311,6 +1510,10 @@ mod tests {
             404
         );
         assert_eq!(
+            command_error("Model route target 'target-x' was not found".to_string()).status,
+            404
+        );
+        assert_eq!(
             command_error("Base URL must start with http:// or https://".to_string()).status,
             400
         );
@@ -1363,6 +1566,386 @@ mod tests {
         let error = routing_route_error(
             &Method::GET,
             &segments(&["plugins", "custom-channels", "custom-1", "extra", "deep"]),
+        );
+        assert_eq!(error.status, 404);
+    }
+
+    fn conditional_when() -> Value {
+        json!({
+            "enabled": true,
+            "condition": {
+                "type": "group",
+                "logic": "and",
+                "conditions": [
+                    {
+                        "type": "condition",
+                        "field": "prompt_tokens",
+                        "operator": "<",
+                        "value": 4000
+                    },
+                    {
+                        "type": "condition",
+                        "field": "request_header.Authorization",
+                        "operator": "contains",
+                        "value": "Bearer sk-live-secret"
+                    },
+                    {
+                        "type": "condition",
+                        "field": "request_header.User-Agent",
+                        "operator": "contains",
+                        "value": "claude/1.0"
+                    }
+                ]
+            }
+        })
+    }
+
+    fn conditional_route(id: &str) -> Value {
+        json!({
+            "id": id,
+            "modelId": "conditional-model",
+            "targets": [{
+                "id": "target-a",
+                "providerId": "channel-a",
+                "targetModel": "vendor-a",
+                "when": conditional_when(),
+            }]
+        })
+    }
+
+    #[test]
+    fn model_route_payloads_round_trip_target_conditions() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let create = json!({
+            "modelId": "conditional-model",
+            "displayName": "Conditional",
+            "targets": [{
+                "id": "target-a",
+                "providerId": "channel-a",
+                "targetModel": "vendor-a",
+                "when": conditional_when(),
+            }],
+        });
+        let input: PluginModelRouteUpsertInput = parse_json_input(&create, "model route").unwrap();
+        let created = model_router::upsert_model_route(&db, input).unwrap();
+        assert_eq!(created.targets.len(), 1);
+        let when = created.targets[0].when.as_ref().expect("condition stored");
+        assert!(when.enabled);
+        let condition = when.condition.as_ref().expect("condition tree");
+        assert_eq!(condition.logic.as_deref(), Some("and"));
+        assert_eq!(condition.conditions.len(), 3);
+        assert_eq!(condition.conditions[0].operator.as_deref(), Some("lt"));
+
+        // PUT accepts the same `targets[].when` shape and persists the update.
+        let update = json!({
+            "id": created.id,
+            "modelId": created.model_id,
+            "displayName": "Renamed",
+            "targets": [{
+                "id": "target-a",
+                "providerId": "channel-a",
+                "targetModel": "vendor-b",
+                "when": {
+                    "enabled": true,
+                    "condition": {
+                        "type": "condition",
+                        "field": "stream",
+                        "operator": "eq",
+                        "value": true
+                    }
+                }
+            }],
+        });
+        let input: PluginModelRouteUpsertInput = parse_json_input(&update, "model route").unwrap();
+        let updated = model_router::upsert_model_route(&db, input).unwrap();
+        assert_eq!(updated.display_name, "Renamed");
+        assert_eq!(updated.targets[0].target_model, "vendor-b");
+        let condition = updated.targets[0]
+            .when
+            .as_ref()
+            .unwrap()
+            .condition
+            .as_ref()
+            .unwrap();
+        assert_eq!(condition.field.as_deref(), Some("stream"));
+    }
+
+    #[test]
+    fn target_when_updates_and_clears_through_the_backend_command() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let route = model_router::upsert_model_route(
+            &db,
+            serde_json::from_value(json!({
+                "modelId": "conditional-model",
+                "targets": [{
+                    "id": "target-a",
+                    "providerId": "channel-a",
+                    "targetModel": "vendor-a",
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let target_id = route.targets[0].id.clone();
+        assert!(route_has_target(&route, &target_id));
+        assert!(!route_has_target(&route, "missing-target"));
+
+        let parsed = parse_target_when_request(&json!({"when": conditional_when()})).unwrap();
+        let when = normalize_target_when(parsed).unwrap();
+        let updated =
+            model_router::set_model_route_target_when(&db, &route.id, &target_id, when).unwrap();
+        assert!(updated.targets[0].when.is_some());
+
+        let parsed = parse_target_when_request(&json!({
+            "when": {
+                "enabled": true,
+                "condition": {
+                    "type": "condition",
+                    "field": "stream",
+                    "operator": "eq",
+                    "value": true
+                }
+            }
+        }))
+        .unwrap();
+        let when = normalize_target_when(parsed).unwrap();
+        let updated =
+            model_router::set_model_route_target_when(&db, &route.id, &target_id, when).unwrap();
+        assert_eq!(
+            updated.targets[0]
+                .when
+                .as_ref()
+                .unwrap()
+                .condition
+                .as_ref()
+                .unwrap()
+                .field
+                .as_deref(),
+            Some("stream")
+        );
+
+        let cleared = parse_target_when_request(&json!({"when": null})).unwrap();
+        let updated =
+            model_router::set_model_route_target_when(&db, &route.id, &target_id, cleared).unwrap();
+        assert!(updated.targets[0].when.is_none());
+        assert!(model_router::get_model_route(&db, &route.id)
+            .unwrap()
+            .unwrap()
+            .targets[0]
+            .when
+            .is_none());
+
+        assert!(
+            model_router::set_model_route_target_when(&db, "missing-route", &target_id, None)
+                .is_err()
+        );
+        assert!(
+            model_router::set_model_route_target_when(&db, &route.id, "missing-target", None)
+                .is_err()
+        );
+        let invalid = parse_target_when_request(&json!({
+            "when": {
+                "enabled": true,
+                "condition": {
+                    "type": "condition",
+                    "field": "bogus_field",
+                    "operator": "eq",
+                    "value": 1
+                }
+            }
+        }))
+        .unwrap();
+        let error = normalize_target_when(invalid).expect_err("invalid field");
+        assert!(
+            error.contains("Invalid model route condition field"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn target_when_request_is_strict_and_rejects_masks() {
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"when": "x"}),
+            json!({"when": 42}),
+            json!({"when": true}),
+        ] {
+            let error = parse_target_when_request(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+        assert_eq!(
+            parse_target_when_request(&json!({"when": null})).unwrap(),
+            None
+        );
+
+        let when = parse_target_when_request(&json!({
+            "when": {
+                "enabled": false,
+                "condition": {
+                    "type": "condition",
+                    "field": "stream",
+                    "operator": "eq",
+                    "value": true
+                }
+            }
+        }))
+        .unwrap()
+        .expect("draft tree");
+        assert!(!when.enabled);
+
+        let error = parse_target_when_request(&json!({
+            "when": {
+                "enabled": true,
+                "condition": {
+                    "type": "condition",
+                    "field": "request_header.Authorization",
+                    "operator": "eq",
+                    "value": "***"
+                }
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("***"), "{}", error.message);
+    }
+
+    #[test]
+    fn masked_route_conditions_are_rejected_for_targets_and_import_items() {
+        let masked_target = json!({
+            "targets": [{
+                "when": {
+                    "enabled": true,
+                    "condition": {
+                        "type": "condition",
+                        "field": "request_header.Authorization",
+                        "operator": "eq",
+                        "value": "***"
+                    }
+                }
+            }]
+        });
+        let error = reject_masked_route_conditions(&masked_target, "targets").unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("***"), "{}", error.message);
+
+        let masked_import = json!({
+            "items": [{
+                "modelId": "conditional-model",
+                "when": {
+                    "enabled": true,
+                    "condition": {
+                        "type": "condition",
+                        "field": "request_header.X-Api-Key",
+                        "operator": "contains",
+                        "value": "Bearer ***"
+                    }
+                }
+            }]
+        });
+        let error = reject_masked_route_conditions(&masked_import, "items").unwrap_err();
+        assert_eq!(error.status, 400);
+
+        assert!(reject_masked_route_conditions(
+            &json!({
+                "targets": [{
+                    "when": {
+                        "enabled": true,
+                        "condition": {
+                            "type": "condition",
+                            "field": "request_header.User-Agent",
+                            "operator": "contains",
+                            "value": "claude/1.0"
+                        }
+                    }
+                }]
+            }),
+            "targets"
+        )
+        .is_ok());
+        assert!(reject_masked_route_conditions(&json!({"items": []}), "items").is_ok());
+    }
+
+    #[test]
+    fn model_route_responses_mask_secret_request_header_conditions() {
+        let route = redact_model_route_response(conditional_route("route-1"));
+        let conditions = &route["targets"][0]["when"]["condition"]["conditions"];
+        assert_eq!(conditions[0]["value"], 4000);
+        assert_eq!(conditions[1]["value"], "***");
+        assert_eq!(conditions[2]["value"], "claude/1.0");
+        let text = route.to_string();
+        assert!(!text.contains("sk-live-secret"), "{text}");
+
+        let list = redact_model_route_response(json!([conditional_route("route-1")]));
+        assert_eq!(
+            list[0]["targets"][0]["when"]["condition"]["conditions"][1]["value"],
+            "***"
+        );
+
+        let imported = redact_model_route_response(json!({
+            "created": 1,
+            "updated": 0,
+            "skipped": 0,
+            "routes": [conditional_route("route-1")],
+        }));
+        assert_eq!(
+            imported["routes"][0]["targets"][0]["when"]["condition"]["conditions"][1]["value"],
+            "***"
+        );
+
+        // Nested groups and mixed-case prefixes are walked too.
+        let nested = redact_model_route_response(json!({
+            "id": "route-1",
+            "targets": [{
+                "id": "target-a",
+                "when": {
+                    "enabled": true,
+                    "condition": {
+                        "type": "group",
+                        "logic": "or",
+                        "conditions": [{
+                            "type": "group",
+                            "logic": "and",
+                            "conditions": [{
+                                "type": "condition",
+                                "field": "REQUEST_HEADER.X-Api-Key",
+                                "operator": "eq",
+                                "value": "sk-nested-secret"
+                            }]
+                        }]
+                    }
+                }
+            }]
+        }));
+        assert_eq!(
+            nested["targets"][0]["when"]["condition"]["conditions"][0]["conditions"][0]["value"],
+            "***"
+        );
+        assert!(!nested.to_string().contains("sk-nested-secret"));
+    }
+
+    #[test]
+    fn target_when_path_is_known_but_only_for_put() {
+        let path = segments(&[
+            "plugins",
+            "model-routes",
+            "route-1",
+            "targets",
+            "target-a",
+            "when",
+        ]);
+        assert!(is_known_routing_path(&path));
+        assert_eq!(routing_route_error(&Method::GET, &path).status, 405);
+        let error = routing_route_error(
+            &Method::PUT,
+            &segments(&[
+                "plugins",
+                "model-routes",
+                "route-1",
+                "targets",
+                "target-a",
+                "bogus",
+            ]),
         );
         assert_eq!(error.status, 404);
     }

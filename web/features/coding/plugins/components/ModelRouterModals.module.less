@@ -479,7 +479,7 @@
 /* The 7 columns fit inside the left column on standard desktop viewports. */
 .targetTableInner {
   display: flex;
-  min-width: 582px;
+  min-width: 600px;
   flex-direction: column;
   gap: 12px;
 }
@@ -488,11 +488,11 @@
 .targetRow {
   display: grid;
   grid-template-columns:
-    minmax(128px, 1.05fr)
-    minmax(144px, 1.25fr)
-    86px
+    minmax(140px, 1.05fr)
+    minmax(164px, 1.25fr)
     56px
-    62px
+    68px
+    56px
     42px
     28px;
   align-items: center;
@@ -514,6 +514,13 @@
   text-align: center;
 }
 
+/* One rule = main row + (optionally) its inline condition band. */
+.targetItem {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
 .targetRow {
   min-width: 0;
 }
@@ -526,23 +533,225 @@
   min-width: 0;
 }
 
-.targetProtocolCell {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-}
-
-.protocolEmpty {
-  color: var(--pl-text-muted);
-  font-size: 11px;
-  line-height: 1.4;
-}
-
 .targetSwitchCell {
   display: flex;
   min-width: 0;
   align-items: center;
   justify-content: center;
+}
+
+.targetConditionCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Stable 30px hit area: count changes must never resize the row. */
+.conditionButton {
+  display: inline-flex;
+  width: 100%;
+  height: 30px;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pl-text-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+
+  &:hover {
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-secondary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent);
+    outline-offset: 1px;
+  }
+}
+
+/* Neutral button while its panel is open, before any condition exists. */
+.conditionButtonOpen {
+  border-color: var(--pl-border);
+  background: var(--pl-surface-hover);
+  color: var(--pl-text-secondary);
+}
+
+/* Draft conditions exist but the gate is still off. */
+.conditionButtonDraft {
+  border-color: var(--pl-border);
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+}
+
+.conditionButtonActive {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+
+  &:hover {
+    border-color: var(--pl-accent-border);
+    background: var(--pl-accent-bg-hover);
+    color: var(--pl-accent-text);
+  }
+}
+
+/* A tonal band inside the rule item, not a second card. */
+.conditionPanel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 10px 10px 11px;
+  border-top: 1px dashed var(--pl-border-strong);
+  border-radius: 0 0 var(--pl-radius-control) var(--pl-radius-control);
+  background: var(--pl-surface-raised);
+}
+
+.conditionToolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.conditionSwitchGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.conditionToolbarLabel {
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.conditionLogicGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.conditionLogicSelect {
+  width: 116px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+/* Content-width action that may wrap inside the narrow left column. */
+.conditionContentButton {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.conditionRows {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conditionRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Fixed-choice controls keep their full label and never shrink below it. */
+.conditionFieldSelect {
+  width: 140px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+/* Header name may shrink first so the row keeps a single line. */
+.conditionHeaderInput {
+  width: 148px;
+  max-width: 100%;
+  min-width: 120px;
+  flex: 0 1 148px;
+}
+
+/* Long English operator labels (`<= Less than or equal`) stay untruncated. */
+.conditionOperatorSelect {
+  width: 166px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+.conditionValueControl {
+  width: 150px;
+  max-width: 100%;
+  flex: 0 1 150px;
+}
+
+/* The wide value absorbs the remaining panel width on a request-header row,
+   keeping the remove button on the first line at the standard modal width. */
+.conditionValueWide {
+  width: auto;
+  min-width: 130px;
+  max-width: 240px;
+  flex: 1 1 150px;
+}
+
+.conditionEmptyHint {
+  padding: 2px 0;
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.conditionHint {
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.conditionError {
+  color: var(--pl-error);
+  font-size: 10.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* Preserved nested tree shown verbatim until the user converts it. */
+.conditionReadonly {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+  color: var(--pl-text-secondary);
+  font-size: 10.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.conditionReadonlyLabel {
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .fieldWarning {
@@ -562,6 +771,33 @@
   color: var(--pl-accent-text);
   font-size: 9.5px;
   font-weight: 600;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+/* Provisional protocol slot while the channel list is still reloading. */
+.previewChannelLoading {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+/* Quiet gate marker: icon + leaf count, full summary lives in the tooltip. */
+.previewConditionBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border: 1px solid var(--pl-border-strong);
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 15px;
   white-space: nowrap;
 }

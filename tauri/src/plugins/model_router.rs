@@ -26,9 +26,15 @@ use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEn
 use crate::db::SqliteDbState;
 
 use super::gateway_bridge::{PluginModelInfo, PluginProviderRow};
+use super::model_router_conditions::normalize_target_when;
 use super::store;
 use super::types::PluginSettings;
 use super::PluginManagerState;
+
+pub use super::model_router_conditions::{
+    matches_target_when, route_has_enabled_conditions, ModelRouteCondition, ModelRouteEvalContext,
+    ModelRouteTargetWhen,
+};
 
 /// Provider id the built-in router is published under.
 pub const MODEL_ROUTER_PROVIDER_ID: &str = "model-router";
@@ -97,7 +103,7 @@ pub fn is_model_router_provider(provider_id: &str, plugin_spec: Option<&str>) ->
 // ---- DTOs -------------------------------------------------------------------
 
 /// One channel a route may route to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRouteTarget {
     pub id: String,
@@ -111,6 +117,11 @@ pub struct ModelRouteTarget {
     pub weight: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional condition tree evaluated against the inbound request. `None`
+    /// and disabled trees always match, so older records keep routing exactly
+    /// as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ModelRouteTargetWhen>,
 }
 
 /// Resolved per-million token prices for one model id, in USD.
@@ -210,6 +221,8 @@ pub struct ModelRouteTargetInput {
     pub weight: Option<u32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ModelRouteTargetWhen>,
 }
 
 /// Create-or-update payload for one route.
@@ -262,6 +275,8 @@ pub struct PluginModelRouteImportItem {
     pub priority: Option<i32>,
     #[serde(default)]
     pub weight: Option<u32>,
+    #[serde(default)]
+    pub when: Option<ModelRouteTargetWhen>,
 }
 
 /// Summary of one bulk import plus the resulting route list.
@@ -534,6 +549,7 @@ fn build_route_targets(
                 .unwrap_or(DEFAULT_TARGET_WEIGHT)
                 .clamp(MIN_TARGET_WEIGHT, MAX_TARGET_WEIGHT),
             enabled: target.enabled.unwrap_or(true),
+            when: normalize_target_when(target.when)?,
         });
     }
     Ok(built)
@@ -686,6 +702,37 @@ pub fn set_model_route_enabled(
         .ok_or_else(|| format!("Model route '{id}' was not found"))
 }
 
+/// Replace one target's condition tree.
+///
+/// The tree is validated and normalized with the same rules the upsert path
+/// uses, so the Control API and CLI can reuse this without duplicating logic.
+pub fn set_model_route_target_when(
+    db: &SqliteDbState,
+    route_id: &str,
+    target_id: &str,
+    when: Option<ModelRouteTargetWhen>,
+) -> Result<PluginModelRouteRecord, String> {
+    let route_id = route_id.trim();
+    if route_id.is_empty() {
+        return Err("Model route id cannot be empty".to_string());
+    }
+    let mut record = get_model_route(db, route_id)?
+        .ok_or_else(|| format!("Model route '{route_id}' was not found"))?;
+    let target_id = target_id.trim();
+    if target_id.is_empty() {
+        return Err("Model route target id cannot be empty".to_string());
+    }
+    let target = record
+        .targets
+        .iter_mut()
+        .find(|target| target.id.trim() == target_id)
+        .ok_or_else(|| format!("Model route target '{target_id}' was not found"))?;
+    target.when = normalize_target_when(when)?;
+    write_model_route(db, &record)?;
+    get_model_route(db, &record.id)?
+        .ok_or_else(|| format!("Model route '{}' disappeared after write", record.id))
+}
+
 /// Merge a bulk import into the stored routes.
 ///
 /// Items whose `model_id` already exists are skipped unless `merge_existing`
@@ -719,6 +766,12 @@ pub fn import_model_routes(
             skipped += 1;
             continue;
         }
+        // An import item with an invalid condition tree is skipped exactly
+        // like any other malformed item; it never aborts the whole batch.
+        let Ok(when) = normalize_target_when(item.when.clone()) else {
+            skipped += 1;
+            continue;
+        };
         let target = ModelRouteTarget {
             id: uuid::Uuid::new_v4().to_string(),
             plugin_spec: item
@@ -735,6 +788,7 @@ pub fn import_model_routes(
                 .unwrap_or(DEFAULT_TARGET_WEIGHT)
                 .clamp(MIN_TARGET_WEIGHT, MAX_TARGET_WEIGHT),
             enabled: true,
+            when,
         };
         if let Some(route) = routes
             .iter_mut()
@@ -1045,17 +1099,39 @@ impl ModelRouterRuntime {
     where
         F: Fn(&ModelRouteTarget) -> bool,
     {
-        let mut state = self.lock();
-        let now = Instant::now();
+        self.select_targets_matching(route, policy, session_key, |_| true, cooldown_checker)
+    }
+
+    /// Ordered fallback chain filtered by a caller-provided target predicate.
+    ///
+    /// The predicate runs before sticky promotion, priority grouping and
+    /// load-balancer ordering: a sticky channel that no longer matches the
+    /// request is simply absent from the candidate set, so the session can
+    /// migrate to a channel that does.
+    pub fn select_targets_matching<M, F>(
+        &self,
+        route: &PluginModelRouteRecord,
+        policy: &ModelRouterPolicy,
+        session_key: Option<&str>,
+        mut target_matcher: M,
+        cooldown_checker: F,
+    ) -> Vec<ModelRouteTarget>
+    where
+        M: FnMut(&ModelRouteTarget) -> bool,
+        F: Fn(&ModelRouteTarget) -> bool,
+    {
         let mut candidates: Vec<ModelRouteTarget> = route
             .targets
             .iter()
-            .filter(|target| target.enabled)
+            .filter(|target| target.enabled && target_matcher(target))
             .cloned()
             .collect();
         if candidates.is_empty() {
             return candidates;
         }
+
+        let mut state = self.lock();
+        let now = Instant::now();
 
         let mut sticky_target = None;
         if policy.effective_sticky_mode(route) == "prefer_previous_channel" {
@@ -1437,6 +1513,7 @@ mod tests {
             priority,
             weight,
             enabled: true,
+            when: None,
         }
     }
 
@@ -2421,7 +2498,8 @@ mod tests {
                     priority: 0,
                     weight: 200,
                     enabled: true,
-                        },
+                    when: None,
+                },
                 ModelRouteTarget {
                     id: "t-light".to_string(),
                     plugin_spec: String::new(),
@@ -2430,7 +2508,8 @@ mod tests {
                     priority: 0,
                     weight: 100,
                     enabled: true,
-                        },
+                    when: None,
+                },
                 ModelRouteTarget {
                     id: "t-cooling".to_string(),
                     plugin_spec: String::new(),
@@ -2439,7 +2518,8 @@ mod tests {
                     priority: 0,
                     weight: 100,
                     enabled: true,
-                        },
+                    when: None,
+                },
             ],
             sort_order: None,
             created_at: String::new(),

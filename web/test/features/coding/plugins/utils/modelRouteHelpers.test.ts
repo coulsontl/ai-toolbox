@@ -2,32 +2,50 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { TFunction } from 'i18next';
+import type { ModelRouteCondition, ModelRouteTargetWhen } from '../../../../../services/pluginsApi.ts';
 
 import {
   buildGlobalPricingUpsert,
   collectPresetModelsForDeveloper,
   collectPresetReasoningEfforts,
   computePriorityWeightPreview,
+  convertModelRouteTargetWhenDraftToSingleGroup,
   countAvailableRouteChannels,
+  countModelRouteConditions,
+  createEmptyModelRouteTargetWhenDraft,
   decideGlobalPricingMutation,
   DEFAULT_MODEL_ROUTE_CARD,
   deriveModelRouterEndpoints,
+  draftFromTargetWhen,
   EMPTY_MODEL_ROUTE_PRICING_DRAFT,
   filterModelRoutePreviewGroups,
   filterModelRoutes,
+  flattenModelRouteConditions,
+  formatModelRouteConditionSummary,
   formatPricingDecimal,
+  getAllowedOperatorsForConditionField,
+  getDefaultConditionItemForField,
+  getModelRouteConditionFieldKey,
   groupModelRoutesByFamily,
   inferImportedModelDeveloper,
   inferModelFamily,
   inferPluginProtocolLabel,
+  isNestedModelRouteCondition,
   isPricingDraftEmpty,
+  MODEL_ROUTE_CONDITION_FIELD_KEYS,
+  MODEL_ROUTE_DAILY_TIME_PATTERN,
+  MODEL_ROUTE_HEADER_SUGGESTIONS,
   MODEL_ROUTE_REASONING_EFFORTS,
+  MODEL_ROUTE_REQUEST_FORMATS,
   normalizeModelRouteCard,
   normalizePricingDraftValue,
   presetModelToRouteFields,
   pricingDraftFromResolved,
   pricingDraftsEqual,
   resolveModelRouteDeveloper,
+  targetWhenFromDraft,
+  validateModelRouteTargetWhen,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
 
 test('inferModelFamily classifies mainstream model IDs by vendor', () => {
@@ -856,5 +874,625 @@ test('decideGlobalPricingMutation deletes only an exact row cleared to blank', (
       true,
     ),
     { kind: 'noop' },
+  );
+});
+
+const conditionLabels: Record<string, string> = {
+  'plugins.routes.conditions.fields.promptTokens': 'Prompt tokens',
+  'plugins.routes.conditions.fields.stream': 'Stream',
+  'plugins.routes.conditions.fields.hasImage': 'Has image',
+  'plugins.routes.conditions.fields.hasVideo': 'Has video',
+  'plugins.routes.conditions.fields.hasDocument': 'Has document',
+  'plugins.routes.conditions.fields.hasAudio': 'Has audio',
+  'plugins.routes.conditions.fields.requestFormat': 'Request format',
+  'plugins.routes.conditions.fields.reasoningEffort': 'Reasoning effort',
+  'plugins.routes.conditions.fields.dailyTime': 'Daily time',
+  'plugins.routes.conditions.fields.requestHeader': 'Request header',
+  'plugins.routes.conditions.operators.lt': '<',
+  'plugins.routes.conditions.operators.lte': '<=',
+  'plugins.routes.conditions.operators.gt': '>',
+  'plugins.routes.conditions.operators.gte': '>=',
+  'plugins.routes.conditions.operators.eq': '=',
+  'plugins.routes.conditions.operators.ne': '!=',
+  'plugins.routes.conditions.operators.within': 'within',
+  'plugins.routes.conditions.operators.notWithin': 'not within',
+  'plugins.routes.conditions.operators.contains': 'contains',
+  'plugins.routes.conditions.operators.notContains': 'does not contain',
+  'plugins.routes.conditions.operators.startWith': 'starts with',
+  'plugins.routes.conditions.operators.endWith': 'ends with',
+  'plugins.routes.conditions.logicAnd': 'AND',
+  'plugins.routes.conditions.logicOr': 'OR',
+  'plugins.routes.conditions.values.yes': 'Yes',
+  'plugins.routes.conditions.values.no': 'No',
+};
+
+const conditionT = ((key: string) => conditionLabels[key] ?? key) as unknown as TFunction;
+
+test('condition constants list the gateway request formats and header suggestions', () => {
+  assert.deepEqual(
+    [...MODEL_ROUTE_REQUEST_FORMATS],
+    [
+      'openai/chat_completions',
+      'openai/responses',
+      'openai/responses_compact',
+      'anthropic/messages',
+      'gemini/contents',
+    ],
+  );
+  assert.deepEqual(
+    [...MODEL_ROUTE_CONDITION_FIELD_KEYS],
+    [
+      'prompt_tokens',
+      'stream',
+      'has_image',
+      'has_video',
+      'has_document',
+      'has_audio',
+      'request_format',
+      'reasoning_effort',
+      'daily_time',
+      'request_header',
+    ],
+  );
+  assert.ok(MODEL_ROUTE_HEADER_SUGGESTIONS.includes('User-Agent'));
+  assert.ok(MODEL_ROUTE_HEADER_SUGGESTIONS.includes('X-Model'));
+  assert.ok(MODEL_ROUTE_HEADER_SUGGESTIONS.includes('X-Session-Id'));
+  assert.equal(
+    MODEL_ROUTE_DAILY_TIME_PATTERN.test('22:00-06:00'),
+    true,
+  );
+  assert.equal(
+    MODEL_ROUTE_DAILY_TIME_PATTERN.test('9:00-18:00'),
+    false,
+  );
+});
+
+test('getModelRouteConditionFieldKey recognizes built-ins and request headers', () => {
+  assert.equal(getModelRouteConditionFieldKey('prompt_tokens'), 'prompt_tokens');
+  assert.equal(getModelRouteConditionFieldKey(' daily_time '), 'daily_time');
+  assert.equal(getModelRouteConditionFieldKey('request_header'), 'request_header');
+  assert.equal(
+    getModelRouteConditionFieldKey('request_header.User-Agent'),
+    'request_header',
+  );
+  assert.equal(getModelRouteConditionFieldKey('future_field'), null);
+  assert.equal(getModelRouteConditionFieldKey(''), null);
+});
+
+test('getAllowedOperatorsForConditionField matches each field semantics', () => {
+  assert.deepEqual(
+    getAllowedOperatorsForConditionField('prompt_tokens'),
+    ['lt', 'lte', 'gt', 'gte', 'eq', 'ne'],
+  );
+  assert.deepEqual(getAllowedOperatorsForConditionField('stream'), ['eq', 'ne']);
+  assert.deepEqual(getAllowedOperatorsForConditionField('has_image'), ['eq', 'ne']);
+  assert.deepEqual(getAllowedOperatorsForConditionField('request_format'), ['eq', 'ne']);
+  assert.deepEqual(getAllowedOperatorsForConditionField('reasoning_effort'), ['eq', 'ne']);
+  assert.deepEqual(
+    getAllowedOperatorsForConditionField('daily_time'),
+    ['within', 'not_within'],
+  );
+  assert.deepEqual(
+    getAllowedOperatorsForConditionField('request_header'),
+    ['eq', 'ne', 'contains', 'not_contains', 'start_with', 'end_with'],
+  );
+});
+
+test('getDefaultConditionItemForField seeds valid values and operators', () => {
+  assert.deepEqual(getDefaultConditionItemForField('prompt_tokens'), {
+    field: 'prompt_tokens',
+    headerName: '',
+    operator: 'lt',
+    value: null,
+  });
+  assert.deepEqual(getDefaultConditionItemForField('stream'), {
+    field: 'stream',
+    headerName: '',
+    operator: 'eq',
+    value: true,
+  });
+  assert.deepEqual(getDefaultConditionItemForField('request_format'), {
+    field: 'request_format',
+    headerName: '',
+    operator: 'eq',
+    value: 'openai/chat_completions',
+  });
+  assert.deepEqual(getDefaultConditionItemForField('reasoning_effort'), {
+    field: 'reasoning_effort',
+    headerName: '',
+    operator: 'eq',
+    value: 'high',
+  });
+  assert.deepEqual(getDefaultConditionItemForField('daily_time'), {
+    field: 'daily_time',
+    headerName: '',
+    operator: 'within',
+    value: '09:00-18:00',
+  });
+  assert.deepEqual(getDefaultConditionItemForField('request_header'), {
+    field: 'request_header',
+    headerName: '',
+    operator: 'eq',
+    value: '',
+  });
+});
+
+test('draftFromTargetWhen converts a flat group and keeps its logic', () => {
+  const when: ModelRouteTargetWhen = {
+    enabled: true,
+    condition: {
+      type: 'group',
+      logic: 'or',
+      conditions: [
+        { type: 'condition', field: 'prompt_tokens', operator: 'gt', value: 1000 },
+        {
+          type: 'condition',
+          field: 'request_header.X-Model',
+          operator: 'start_with',
+          value: 'claude',
+        },
+        { type: 'condition', field: 'daily_time', operator: 'within', value: '22:00-06:00' },
+      ],
+    },
+  };
+
+  const draft = draftFromTargetWhen(when);
+
+  assert.equal(draft.enabled, true);
+  assert.equal(draft.logic, 'or');
+  assert.equal(draft.nested, false);
+  assert.equal(draft.original, null);
+  assert.deepEqual(draft.conditions, [
+    { field: 'prompt_tokens', headerName: '', operator: 'gt', value: 1000 },
+    {
+      field: 'request_header',
+      headerName: 'X-Model',
+      operator: 'start_with',
+      value: 'claude',
+    },
+    { field: 'daily_time', headerName: '', operator: 'within', value: '22:00-06:00' },
+  ]);
+});
+
+test('draftFromTargetWhen falls back to an empty disabled draft', () => {
+  assert.deepEqual(draftFromTargetWhen(null), createEmptyModelRouteTargetWhenDraft());
+  assert.deepEqual(
+    draftFromTargetWhen({ enabled: true, condition: null }),
+    { ...createEmptyModelRouteTargetWhenDraft(), enabled: true },
+  );
+});
+
+test('isNestedModelRouteCondition only flags groups below the root', () => {
+  const flat: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+    ],
+  };
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+      {
+        type: 'group',
+        logic: 'or',
+        conditions: [
+          { type: 'condition', field: 'prompt_tokens', operator: 'lt', value: 100 },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(isNestedModelRouteCondition(null), false);
+  assert.equal(isNestedModelRouteCondition(flat), false);
+  assert.equal(isNestedModelRouteCondition(nested), true);
+  assert.equal(isNestedModelRouteCondition(nested.conditions![1]), false);
+});
+
+test('draftFromTargetWhen preserves nested and unknown-field trees read-only', () => {
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'or',
+    conditions: [
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+      {
+        type: 'group',
+        logic: 'and',
+        conditions: [
+          { type: 'condition', field: 'prompt_tokens', operator: 'lt', value: 10 },
+        ],
+      },
+    ],
+  };
+  const nestedDraft = draftFromTargetWhen({ enabled: true, condition: nested });
+  assert.equal(nestedDraft.nested, true);
+  assert.equal(nestedDraft.logic, 'or');
+  assert.deepEqual(nestedDraft.conditions, []);
+  assert.equal(nestedDraft.original, nested);
+
+  const unknownField: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'future_field', operator: 'eq', value: 'x' },
+    ],
+  };
+  const unknownDraft = draftFromTargetWhen({ enabled: false, condition: unknownField });
+  assert.equal(unknownDraft.nested, true);
+  assert.equal(unknownDraft.original, unknownField);
+});
+
+test('targetWhenFromDraft round-trips a flat group and drops empty gates', () => {
+  const when: ModelRouteTargetWhen = {
+    enabled: true,
+    condition: {
+      type: 'group',
+      logic: 'and',
+      conditions: [
+        { type: 'condition', field: 'stream', operator: 'eq', value: true },
+        { type: 'condition', field: 'reasoning_effort', operator: 'eq', value: 'high' },
+      ],
+    },
+  };
+
+  assert.deepEqual(targetWhenFromDraft(draftFromTargetWhen(when)), when);
+  assert.equal(targetWhenFromDraft(createEmptyModelRouteTargetWhenDraft()), null);
+});
+
+test('targetWhenFromDraft keeps a disabled draft and drops incomplete rows', () => {
+  const draft = createEmptyModelRouteTargetWhenDraft();
+  draft.enabled = false;
+  draft.conditions = [
+    {
+      field: 'request_header',
+      headerName: 'X-Model',
+      operator: 'contains',
+      value: 'claude',
+    },
+    {
+      field: 'request_header',
+      headerName: ' ',
+      operator: 'contains',
+      value: 'ignored',
+    },
+  ];
+
+  assert.deepEqual(targetWhenFromDraft(draft), {
+    enabled: false,
+    condition: {
+      type: 'group',
+      logic: 'and',
+      conditions: [
+        {
+          type: 'condition',
+          field: 'request_header.X-Model',
+          operator: 'contains',
+          value: 'claude',
+        },
+      ],
+    },
+  });
+});
+
+test('targetWhenFromDraft passes nested trees through until converted', () => {
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'or',
+    conditions: [
+      {
+        type: 'group',
+        logic: 'and',
+        conditions: [
+          { type: 'condition', field: 'stream', operator: 'eq', value: true },
+        ],
+      },
+    ],
+  };
+  const draft = draftFromTargetWhen({ enabled: true, condition: nested });
+  assert.deepEqual(targetWhenFromDraft(draft), { enabled: true, condition: nested });
+
+  draft.enabled = false;
+  assert.deepEqual(targetWhenFromDraft(draft), { enabled: false, condition: nested });
+});
+
+test('flattenModelRouteConditions and countModelRouteConditions count leaves', () => {
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+      {
+        type: 'group',
+        logic: 'or',
+        conditions: [
+          { type: 'condition', field: 'has_image', operator: 'eq', value: true },
+          { type: 'condition', field: 'daily_time', operator: 'within', value: '09:00-18:00' },
+        ],
+      },
+    ],
+  };
+
+  assert.deepEqual(
+    flattenModelRouteConditions(nested).map((condition) => condition.field),
+    ['stream', 'has_image', 'daily_time'],
+  );
+  assert.equal(countModelRouteConditions(nested), 3);
+  assert.equal(countModelRouteConditions(null), 0);
+});
+
+test('convertModelRouteTargetWhenDraftToSingleGroup flattens nested leaves', () => {
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'or',
+    conditions: [
+      { type: 'condition', field: 'prompt_tokens', operator: 'gt', value: 500 },
+      {
+        type: 'group',
+        logic: 'and',
+        conditions: [
+          {
+            type: 'condition',
+            field: 'request_header.X-Model',
+            operator: 'eq',
+            value: 'fast',
+          },
+        ],
+      },
+    ],
+  };
+  const converted = convertModelRouteTargetWhenDraftToSingleGroup(
+    draftFromTargetWhen({ enabled: true, condition: nested }),
+  );
+
+  assert.equal(converted.nested, false);
+  assert.equal(converted.logic, 'or');
+  assert.equal(converted.original, null);
+  assert.deepEqual(converted.conditions, [
+    { field: 'prompt_tokens', headerName: '', operator: 'gt', value: 500 },
+    {
+      field: 'request_header',
+      headerName: 'X-Model',
+      operator: 'eq',
+      value: 'fast',
+    },
+  ]);
+  const plain = createEmptyModelRouteTargetWhenDraft();
+  assert.equal(convertModelRouteTargetWhenDraftToSingleGroup(plain), plain);
+});
+
+test('validateModelRouteTargetWhen accepts a disabled empty draft', () => {
+  assert.equal(validateModelRouteTargetWhen(createEmptyModelRouteTargetWhenDraft()), null);
+});
+
+test('validateModelRouteTargetWhen requires at least one condition when enabled', () => {
+  const draft = createEmptyModelRouteTargetWhenDraft();
+  draft.enabled = true;
+  assert.deepEqual(validateModelRouteTargetWhen(draft), { code: 'noConditions' });
+});
+
+test('validateModelRouteTargetWhen checks prompt token integers', () => {
+  const base = () => {
+    const draft = createEmptyModelRouteTargetWhenDraft();
+    draft.enabled = true;
+    draft.conditions = [{ ...getDefaultConditionItemForField('prompt_tokens'), value: 0 }];
+    return draft;
+  };
+
+  assert.equal(validateModelRouteTargetWhen(base()), null);
+  const fractional = base();
+  fractional.conditions[0].value = 1.5;
+  assert.deepEqual(
+    validateModelRouteTargetWhen(fractional),
+    { code: 'promptTokens', index: 0 },
+  );
+  const negative = base();
+  negative.conditions[0].value = -1;
+  assert.deepEqual(validateModelRouteTargetWhen(negative), {
+    code: 'promptTokens',
+    index: 0,
+  });
+  const empty = base();
+  empty.conditions[0].value = null;
+  assert.deepEqual(validateModelRouteTargetWhen(empty), {
+    code: 'promptTokens',
+    index: 0,
+  });
+});
+
+test('validateModelRouteTargetWhen checks boolean, format and text fields', () => {
+  const single = (field: Parameters<typeof getDefaultConditionItemForField>[0]) => {
+    const draft = createEmptyModelRouteTargetWhenDraft();
+    draft.enabled = true;
+    draft.conditions = [getDefaultConditionItemForField(field)];
+    return draft;
+  };
+
+  const booleanDraft = single('stream');
+  booleanDraft.conditions[0].value = 'yes';
+  assert.deepEqual(validateModelRouteTargetWhen(booleanDraft), {
+    code: 'boolean',
+    index: 0,
+  });
+
+  for (const format of MODEL_ROUTE_REQUEST_FORMATS) {
+    const formatDraft = single('request_format');
+    formatDraft.conditions[0].value = format;
+    assert.equal(validateModelRouteTargetWhen(formatDraft), null);
+  }
+  const badFormat = single('request_format');
+  badFormat.conditions[0].value = 'openai/completions';
+  assert.deepEqual(validateModelRouteTargetWhen(badFormat), {
+    code: 'requestFormat',
+    index: 0,
+  });
+
+  const emptyEffort = single('reasoning_effort');
+  emptyEffort.conditions[0].value = '   ';
+  assert.deepEqual(validateModelRouteTargetWhen(emptyEffort), {
+    code: 'reasoningEffort',
+    index: 0,
+  });
+
+  const invalidOperator = single('prompt_tokens');
+  invalidOperator.conditions[0].operator = 'contains';
+  assert.deepEqual(validateModelRouteTargetWhen(invalidOperator), {
+    code: 'operator',
+    index: 0,
+  });
+});
+
+test('validateModelRouteTargetWhen checks daily time format and endpoints', () => {
+  const draft = () => {
+    const next = createEmptyModelRouteTargetWhenDraft();
+    next.enabled = true;
+    next.conditions = [getDefaultConditionItemForField('daily_time')];
+    return next;
+  };
+
+  const valid = draft();
+  valid.conditions[0].value = '22:00-06:00';
+  assert.equal(validateModelRouteTargetWhen(valid), null);
+
+  const badFormat = draft();
+  badFormat.conditions[0].value = '9:00-18:00';
+  assert.deepEqual(validateModelRouteTargetWhen(badFormat), {
+    code: 'dailyTimeFormat',
+    index: 0,
+  });
+
+  const sameEndpoints = draft();
+  sameEndpoints.conditions[0].value = '09:00-09:00';
+  assert.deepEqual(validateModelRouteTargetWhen(sameEndpoints), {
+    code: 'dailyTimeRange',
+    index: 0,
+  });
+});
+
+test('validateModelRouteTargetWhen requires request header names and values', () => {
+  const draft = () => {
+    const next = createEmptyModelRouteTargetWhenDraft();
+    next.enabled = true;
+    next.conditions = [getDefaultConditionItemForField('request_header')];
+    return next;
+  };
+
+  assert.deepEqual(validateModelRouteTargetWhen(draft()), { code: 'headerName', index: 0 });
+
+  const noValue = draft();
+  noValue.conditions[0].headerName = 'X-Model';
+  assert.deepEqual(validateModelRouteTargetWhen(noValue), {
+    code: 'headerValue',
+    index: 0,
+  });
+
+  const valid = draft();
+  valid.conditions[0].headerName = 'X-Model';
+  valid.conditions[0].value = 'fast';
+  assert.equal(validateModelRouteTargetWhen(valid), null);
+});
+
+test('validateModelRouteTargetWhen accepts a preserved nested tree', () => {
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      {
+        type: 'group',
+        logic: 'or',
+        conditions: [
+          { type: 'condition', field: 'stream', operator: 'eq', value: true },
+        ],
+      },
+    ],
+  };
+  const draft = draftFromTargetWhen({ enabled: true, condition: nested });
+  assert.equal(validateModelRouteTargetWhen(draft), null);
+  draft.original = null;
+  assert.deepEqual(validateModelRouteTargetWhen(draft), { code: 'noConditions' });
+});
+
+test('formatModelRouteConditionSummary renders readable flat and nested text', () => {
+  const flat: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'prompt_tokens', operator: 'gt', value: 1000 },
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+    ],
+  };
+  assert.equal(
+    formatModelRouteConditionSummary(flat, conditionT),
+    'Prompt tokens > 1000 AND Stream = Yes',
+  );
+
+  const header: ModelRouteCondition = {
+    type: 'group',
+    logic: 'or',
+    conditions: [
+      {
+        type: 'condition',
+        field: 'request_header.User-Agent',
+        operator: 'contains',
+        value: 'Mozilla',
+      },
+      { type: 'condition', field: 'has_image', operator: 'ne', value: true },
+    ],
+  };
+  assert.equal(
+    formatModelRouteConditionSummary(header, conditionT),
+    'Request header User-Agent contains Mozilla OR Has image != Yes',
+  );
+
+  const nested: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+      {
+        type: 'group',
+        logic: 'or',
+        conditions: [
+          { type: 'condition', field: 'prompt_tokens', operator: 'lt', value: 100 },
+          {
+            type: 'condition',
+            field: 'request_header.X-Model',
+            operator: 'start_with',
+            value: 'claude',
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(
+    formatModelRouteConditionSummary(nested, conditionT),
+    'Stream = Yes AND (Prompt tokens < 100 OR Request header X-Model starts with claude)',
+  );
+  assert.equal(formatModelRouteConditionSummary(null, conditionT), '');
+});
+
+test('formatModelRouteConditionSummary drops symbolic operator prefixes', () => {
+  const symbolicT = ((key: string) => {
+    if (key === 'plugins.routes.conditions.operators.gt') {
+      return '> 大于';
+    }
+    if (key === 'plugins.routes.conditions.operators.eq') {
+      return '= 等于';
+    }
+    return conditionLabels[key] ?? key;
+  }) as unknown as TFunction;
+  const condition: ModelRouteCondition = {
+    type: 'group',
+    logic: 'and',
+    conditions: [
+      { type: 'condition', field: 'prompt_tokens', operator: 'gt', value: 1000 },
+      { type: 'condition', field: 'stream', operator: 'eq', value: true },
+    ],
+  };
+
+  assert.equal(
+    formatModelRouteConditionSummary(condition, symbolicT),
+    'Prompt tokens 大于 1000 AND Stream 等于 Yes',
   );
 });

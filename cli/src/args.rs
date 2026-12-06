@@ -677,6 +677,30 @@ pub enum RouteCommand {
         #[arg(long)]
         merge_existing: bool,
     },
+    /// Set or clear the request condition gate on one route target
+    SetWhen {
+        /// Route record id
+        id: String,
+        /// Target id within the route
+        #[arg(long)]
+        target: String,
+        /// Enable or disable the condition gate (defaults to true when --cond is given)
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set, conflicts_with = "clear")]
+        enabled: Option<bool>,
+        /// Group logic when using --cond: and or or (default: and)
+        #[arg(long, value_name = "and|or", conflicts_with_all = ["clear", "json_body"])]
+        logic: Option<String>,
+        /// Repeatable leaf condition in <field>:<op>:<value> form
+        /// (e.g. prompt_tokens:lt:4000, has_image:eq:true, daily_time:within:22:00-06:00, request_header.User-Agent:contains:claude)
+        #[arg(long = "cond", value_name = "FIELD:OP:VALUE", conflicts_with_all = ["clear", "json_body"])]
+        conditions: Vec<String>,
+        /// Clear the condition gate on this target
+        #[arg(long, conflicts_with_all = ["enabled", "logic", "conditions", "json_body"])]
+        clear: bool,
+        /// Full `when` JSON object (or `{ "when": ... }` wrapper; file path or - for stdin)
+        #[arg(long, value_name = "PATH|-", conflicts_with_all = ["clear", "logic", "conditions"])]
+        json_body: Option<String>,
+    },
     /// Read the model router policy, or update it with flags / --json-body
     Settings {
         /// Load-balancer strategy: adaptive, weighted_round_robin or failover
@@ -1414,6 +1438,134 @@ mod tests {
 
         // `--enabled` requires an explicit value.
         assert!(Cli::try_parse_from(["aitoolbox", "route", "create", "--enabled"]).is_err());
+    }
+
+    #[test]
+    fn parses_route_set_when_flags_and_conflicts() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "set-when",
+            "route-1",
+            "--target",
+            "target-a",
+            "--logic",
+            "or",
+            "--enabled",
+            "false",
+            "--cond",
+            "prompt_tokens:lt:4000",
+            "--cond",
+            "daily_time:within:22:00-06:00",
+        ])
+        .unwrap();
+        let Command::Route {
+            command:
+                RouteCommand::SetWhen {
+                    id,
+                    target,
+                    enabled,
+                    logic,
+                    conditions,
+                    clear,
+                    json_body,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `route set-when`");
+        };
+        assert_eq!(id, "route-1");
+        assert_eq!(target, "target-a");
+        assert_eq!(enabled, Some(false));
+        assert_eq!(logic.as_deref(), Some("or"));
+        assert_eq!(
+            conditions,
+            vec![
+                "prompt_tokens:lt:4000".to_string(),
+                "daily_time:within:22:00-06:00".to_string()
+            ]
+        );
+        assert!(!clear);
+        assert!(json_body.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "set-when",
+            "route-1",
+            "--target",
+            "target-a",
+            "--clear",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Route {
+                command: RouteCommand::SetWhen { clear: true, .. }
+            }
+        ));
+
+        for argv in [
+            vec![
+                "aitoolbox",
+                "route",
+                "set-when",
+                "r",
+                "--target",
+                "t",
+                "--clear",
+                "--cond",
+                "stream:eq:true",
+            ],
+            vec![
+                "aitoolbox",
+                "route",
+                "set-when",
+                "r",
+                "--target",
+                "t",
+                "--clear",
+                "--json-body",
+                "when.json",
+            ],
+            vec![
+                "aitoolbox",
+                "route",
+                "set-when",
+                "r",
+                "--target",
+                "t",
+                "--cond",
+                "stream:eq:true",
+                "--json-body",
+                "when.json",
+            ],
+            vec![
+                "aitoolbox",
+                "route",
+                "set-when",
+                "r",
+                "--target",
+                "t",
+                "--json-body",
+                "when.json",
+                "--logic",
+                "or",
+            ],
+            vec![
+                "aitoolbox",
+                "route",
+                "set-when",
+                "r",
+                "--target",
+                "t",
+                "--clear",
+                "--enabled",
+                "true",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]

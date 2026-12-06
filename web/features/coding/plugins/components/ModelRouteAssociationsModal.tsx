@@ -1,11 +1,12 @@
 import React from 'react';
 import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
-import { Plus, Save, Search, Trash2, TriangleAlert } from 'lucide-react';
+import { Filter, Plus, Save, Search, Trash2, TriangleAlert, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import FieldHelp from '@/components/common/FieldHelp';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
   upsertPluginModelRoute,
+  type ModelRouteConditionLogic,
   type ModelRouteLoadBalancerStrategy,
   type ModelRouteStickyMode,
   type PluginModelRouteRecord,
@@ -14,16 +15,56 @@ import {
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   computePriorityWeightPreview,
+  convertModelRouteTargetWhenDraftToSingleGroup,
+  countModelRouteConditions,
+  createEmptyModelRouteTargetWhenDraft,
+  draftFromTargetWhen,
   filterModelRoutePreviewGroups,
+  flattenModelRouteConditions,
+  formatModelRouteConditionSummary,
+  getAllowedOperatorsForConditionField,
+  getDefaultConditionItemForField,
   inferPluginProtocolLabel,
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
+  MODEL_ROUTE_CONDITION_FIELD_KEYS,
+  MODEL_ROUTE_HEADER_SUGGESTIONS,
+  MODEL_ROUTE_REQUEST_FORMATS,
+  modelRouteConditionBooleanLabel,
+  modelRouteConditionFieldLabel,
+  modelRouteConditionOperatorLabel,
   modelRouteDeveloperLabel,
   resolveModelRouteDeveloper,
+  targetWhenFromDraft,
+  validateModelRouteTargetWhen,
+  type ModelRouteConditionDraft,
+  type ModelRouteConditionFieldKey,
+  type ModelRouteTargetWhenDraft,
+  type ModelRouteTargetWhenValidationError,
 } from '../utils/modelRouteHelpers';
 import PluginIcon from './PluginIcon';
 import modalStyles from './PluginModals.module.less';
 import styles from './ModelRouterModals.module.less';
+
+const MODEL_ROUTE_REASONING_EFFORT_SUGGESTIONS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+/** Suggestion lists shared by every condition row; free text stays allowed. */
+const conditionHeaderNameOptions = MODEL_ROUTE_HEADER_SUGGESTIONS.map((value) => ({ value }));
+const conditionRequestFormatOptions = MODEL_ROUTE_REQUEST_FORMATS.map((value) => ({
+  value,
+  label: value,
+}));
+const conditionReasoningEffortOptions = MODEL_ROUTE_REASONING_EFFORT_SUGGESTIONS.map(
+  (value) => ({ value }),
+);
 
 interface DraftTarget {
   /** Stable React key; never written to the backend. */
@@ -34,6 +75,7 @@ interface DraftTarget {
   priority: number;
   weight: number;
   enabled: boolean;
+  when: ModelRouteTargetWhenDraft;
 }
 
 interface ModelRouteAssociationsModalProps {
@@ -48,6 +90,307 @@ interface ModelRouteAssociationsModalProps {
   onClose: () => void;
   onSaved: (route: PluginModelRouteRecord) => void;
 }
+
+interface TargetConditionPanelProps {
+  /** DOM id referenced by the row toggle's `aria-controls`. */
+  id: string;
+  when: ModelRouteTargetWhenDraft;
+  error?: string;
+  onChange: (update: (when: ModelRouteTargetWhenDraft) => ModelRouteTargetWhenDraft) => void;
+}
+
+/**
+ * Inline condition gate editor below one upstream rule.
+ *
+ * Stored trees this single-group editor cannot represent stay read-only until
+ * the user explicitly converts them, so no condition is ever dropped silently.
+ */
+const TargetConditionPanel: React.FC<TargetConditionPanelProps> = ({
+  id,
+  when,
+  error,
+  onChange,
+}) => {
+  const { t } = useTranslation();
+
+  const conditionFieldOptions = React.useMemo(
+    () => MODEL_ROUTE_CONDITION_FIELD_KEYS.map((field) => ({
+      value: field,
+      label: modelRouteConditionFieldLabel(field, t),
+    })),
+    [t],
+  );
+
+  const conditionLogicOptions = React.useMemo<Array<{
+    value: ModelRouteConditionLogic;
+    label: string;
+  }>>(() => [
+    { value: 'and', label: t('plugins.routes.conditions.logicAnd') },
+    { value: 'or', label: t('plugins.routes.conditions.logicOr') },
+  ], [t]);
+
+  const savedWhen = targetWhenFromDraft(when);
+  const conditionSummary = formatModelRouteConditionSummary(savedWhen?.condition, t);
+  const hasDailyTimeCondition = flattenModelRouteConditions(savedWhen?.condition)
+    .some((condition) => condition.field === 'daily_time')
+    || when.conditions.some((condition) => condition.field === 'daily_time');
+
+  const patchConditionItem = (
+    index: number,
+    patch: Partial<ModelRouteConditionDraft>,
+  ) => {
+    onChange((current) => ({
+      ...current,
+      conditions: current.conditions.map((item, itemIndex) => (
+        itemIndex === index ? { ...item, ...patch } : item
+      )),
+    }));
+  };
+
+  const replaceConditionItem = (index: number, nextItem: ModelRouteConditionDraft) => {
+    onChange((current) => ({
+      ...current,
+      conditions: current.conditions.map((item, itemIndex) => (
+        itemIndex === index ? nextItem : item
+      )),
+    }));
+  };
+
+  const renderValueControl = (condition: ModelRouteConditionDraft, index: number) => {
+    const fieldLabel = modelRouteConditionFieldLabel(condition.field, t);
+    switch (condition.field) {
+      case 'prompt_tokens':
+        return (
+          <InputNumber
+            className={styles.conditionValueControl}
+            min={0}
+            precision={0}
+            value={typeof condition.value === 'number' ? condition.value : null}
+            placeholder={t('plugins.routes.conditions.promptTokensPlaceholder')}
+            aria-label={fieldLabel}
+            onChange={(value) => patchConditionItem(index, {
+              value: typeof value === 'number' ? value : null,
+            })}
+          />
+        );
+      case 'stream':
+      case 'has_image':
+      case 'has_video':
+      case 'has_document':
+      case 'has_audio':
+        return (
+          // antd options only accept string/number raw values, so the boolean
+          // draft is mapped through `true`/`false` tokens at this boundary.
+          <Select
+            className={styles.conditionValueControl}
+            popupMatchSelectWidth={false}
+            value={typeof condition.value === 'boolean'
+              ? String(condition.value)
+              : undefined}
+            options={[
+              { value: 'true', label: modelRouteConditionBooleanLabel(true, t) },
+              { value: 'false', label: modelRouteConditionBooleanLabel(false, t) },
+            ]}
+            aria-label={fieldLabel}
+            onChange={(value) => patchConditionItem(index, { value: value === 'true' })}
+          />
+        );
+      case 'request_format':
+        return (
+          <Select<string>
+            className={`${styles.conditionValueControl} ${styles.conditionValueWide}`}
+            popupMatchSelectWidth={false}
+            value={typeof condition.value === 'string' ? condition.value : undefined}
+            options={conditionRequestFormatOptions}
+            aria-label={fieldLabel}
+            onChange={(value) => patchConditionItem(index, { value })}
+          />
+        );
+      case 'reasoning_effort':
+        return (
+          <ImeSafeAutoComplete
+            className={`${styles.conditionValueControl} ${styles.conditionValueWide}`}
+            value={typeof condition.value === 'string' ? condition.value : ''}
+            options={conditionReasoningEffortOptions}
+            aria-label={fieldLabel}
+            onChange={(value: string) => patchConditionItem(index, { value: value ?? '' })}
+          />
+        );
+      case 'daily_time':
+        return (
+          <Input
+            className={styles.conditionValueControl}
+            value={typeof condition.value === 'string' ? condition.value : ''}
+            placeholder="22:00-06:00"
+            aria-label={fieldLabel}
+            onChange={(event) => patchConditionItem(index, { value: event.target.value })}
+          />
+        );
+      default:
+        return (
+          <Input
+            className={`${styles.conditionValueControl} ${styles.conditionValueWide}`}
+            value={typeof condition.value === 'string' ? condition.value : ''}
+            placeholder={t('plugins.routes.conditions.headerValuePlaceholder')}
+            aria-label={fieldLabel}
+            onChange={(event) => patchConditionItem(index, { value: event.target.value })}
+          />
+        );
+    }
+  };
+
+  return (
+    <div className={styles.conditionPanel} id={id}>
+      <div className={styles.conditionToolbar}>
+        <label className={styles.conditionSwitchGroup}>
+          <Switch
+            size="small"
+            checked={when.enabled}
+            aria-label={t('plugins.routes.conditions.enabled')}
+            onChange={(checked) => onChange((current) => ({ ...current, enabled: checked }))}
+          />
+          <span className={styles.conditionToolbarLabel}>
+            {t('plugins.routes.conditions.enabled')}
+          </span>
+        </label>
+        {when.nested ? null : (
+          <>
+            <div className={styles.conditionLogicGroup}>
+              <span className={styles.conditionToolbarLabel}>
+                {t('plugins.routes.conditions.logic')}
+              </span>
+              <Select<ModelRouteConditionLogic>
+                className={styles.conditionLogicSelect}
+                popupMatchSelectWidth={false}
+                value={when.logic}
+                options={conditionLogicOptions}
+                aria-label={t('plugins.routes.conditions.logic')}
+                onChange={(logic) => onChange((current) => ({ ...current, logic }))}
+              />
+            </div>
+            <button
+              type="button"
+              className={`${modalStyles.actionButton} ${styles.conditionContentButton}`}
+              onClick={() => onChange((current) => ({
+                ...current,
+                conditions: [
+                  ...current.conditions,
+                  getDefaultConditionItemForField('prompt_tokens'),
+                ],
+              }))}
+            >
+              <Plus size={14} aria-hidden="true" />
+              <span>{t('plugins.routes.conditions.addCondition')}</span>
+            </button>
+          </>
+        )}
+      </div>
+
+      {when.nested ? (
+        <>
+          <div className={styles.inlineWarning} role="status">
+            <TriangleAlert size={13} aria-hidden="true" />
+            <span>{t('plugins.routes.conditions.nestedHint')}</span>
+          </div>
+          <div className={styles.conditionReadonly}>
+            <span className={styles.conditionReadonlyLabel}>
+              {t('plugins.routes.conditions.readonlySummary')}
+            </span>
+            <span>{conditionSummary || '—'}</span>
+          </div>
+          <button
+            type="button"
+            className={`${modalStyles.actionButton} ${styles.conditionContentButton}`}
+            onClick={() => onChange(
+              (current) => convertModelRouteTargetWhenDraftToSingleGroup(current),
+            )}
+          >
+            <span>{t('plugins.routes.conditions.convertToSingleGroup')}</span>
+          </button>
+        </>
+      ) : (
+        <>
+          <div className={styles.conditionRows}>
+            {when.conditions.length === 0 ? (
+              <div className={styles.conditionEmptyHint}>
+                {t('plugins.routes.conditions.emptyHint')}
+              </div>
+            ) : null}
+            {when.conditions.map((condition, index) => (
+              <div key={`${condition.field}-${index}`} className={styles.conditionRow}>
+                <Select<ModelRouteConditionFieldKey>
+                  className={styles.conditionFieldSelect}
+                  popupMatchSelectWidth={false}
+                  value={condition.field}
+                  options={conditionFieldOptions}
+                  aria-label={t('plugins.routes.conditions.fieldLabel')}
+                  onChange={(nextField) => replaceConditionItem(
+                    index,
+                    getDefaultConditionItemForField(nextField),
+                  )}
+                />
+                {condition.field === 'request_header' ? (
+                  <ImeSafeAutoComplete
+                    className={styles.conditionHeaderInput}
+                    value={condition.headerName}
+                    options={conditionHeaderNameOptions}
+                    placeholder={t('plugins.routes.conditions.headerNamePlaceholder')}
+                    aria-label={t('plugins.routes.conditions.headerNamePlaceholder')}
+                    onChange={(value: string) => patchConditionItem(index, {
+                      headerName: value ?? '',
+                    })}
+                  />
+                ) : null}
+                <Select
+                  className={styles.conditionOperatorSelect}
+                  popupMatchSelectWidth={false}
+                  value={condition.operator}
+                  options={getAllowedOperatorsForConditionField(condition.field).map(
+                    (operator) => ({
+                      value: operator,
+                      label: modelRouteConditionOperatorLabel(operator, t),
+                    }),
+                  )}
+                  aria-label={t('plugins.routes.conditions.operatorLabel')}
+                  onChange={(operator) => patchConditionItem(index, { operator })}
+                />
+                {renderValueControl(condition, index)}
+                <Tooltip title={t('plugins.routes.conditions.removeCondition')}>
+                  <span className={styles.iconTooltipHost}>
+                    <button
+                      type="button"
+                      className={modalStyles.iconButton}
+                      aria-label={t('plugins.routes.conditions.removeCondition')}
+                      onClick={() => onChange((current) => ({
+                        ...current,
+                        conditions: current.conditions.filter(
+                          (_item, itemIndex) => itemIndex !== index,
+                        ),
+                      }))}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </span>
+                </Tooltip>
+              </div>
+            ))}
+          </div>
+          {hasDailyTimeCondition ? (
+            <div className={styles.conditionHint}>
+              {t('plugins.routes.conditions.dailyTimeHint')}
+            </div>
+          ) : null}
+        </>
+      )}
+
+      {error ? (
+        <div className={styles.conditionError} role="alert">
+          {error}
+        </div>
+      ) : null}
+    </div>
+  );
+};
 
 const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = ({
   open,
@@ -75,6 +418,10 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   const [previewFilter, setPreviewFilter] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
+  const [expandedConditionKeys, setExpandedConditionKeys] = React.useState<Set<string>>(
+    () => new Set(),
+  );
+  const [conditionErrors, setConditionErrors] = React.useState<Record<string, string>>({});
 
   React.useEffect(() => {
     if (!open) {
@@ -98,10 +445,13 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       priority: target.priority,
       weight: target.weight,
       enabled: target.enabled,
+      when: draftFromTargetWhen(target.when),
     })));
     setPreviewFilter('');
     setSaving(false);
     setFormError(null);
+    setExpandedConditionKeys(new Set());
+    setConditionErrors({});
   }, [open, route]);
 
   const providerById = React.useMemo(
@@ -178,6 +528,45 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     )));
   };
 
+  const clearConditionError = (key: string) => {
+    setConditionErrors((current) => {
+      if (!(key in current)) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  };
+
+  /**
+   * Apply one draft transform to a rule's condition gate.
+   *
+   * Every edit clears the rule's stored validation error so a fixed row stops
+   * showing stale copy before the next save.
+   */
+  const patchTargetWhen = (
+    key: string,
+    update: (when: ModelRouteTargetWhenDraft) => ModelRouteTargetWhenDraft,
+  ) => {
+    setTargets((current) => current.map((target) => (
+      target.key === key ? { ...target, when: update(target.when) } : target
+    )));
+    clearConditionError(key);
+  };
+
+  const toggleConditionPanel = (key: string) => {
+    setExpandedConditionKeys((current) => {
+      const next = new Set(current);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
   const handleAddRule = () => {
     setTargets((current) => [...current, {
       key: nextKey(),
@@ -187,11 +576,49 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       priority: 0,
       weight: 100,
       enabled: true,
+      when: createEmptyModelRouteTargetWhenDraft(),
     }]);
   };
 
   const handleRemoveRule = (key: string) => {
     setTargets((current) => current.filter((target) => target.key !== key));
+    setExpandedConditionKeys((current) => {
+      if (!current.has(key)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+    clearConditionError(key);
+  };
+
+  const describeConditionError = (
+    error: ModelRouteTargetWhenValidationError,
+  ): string => {
+    const values = error.index == null ? undefined : { index: error.index + 1 };
+    switch (error.code) {
+      case 'noConditions':
+        return t('plugins.routes.conditions.errors.noConditions');
+      case 'operator':
+        return t('plugins.routes.conditions.errors.operator', values);
+      case 'promptTokens':
+        return t('plugins.routes.conditions.errors.promptTokens', values);
+      case 'boolean':
+        return t('plugins.routes.conditions.errors.boolean', values);
+      case 'requestFormat':
+        return t('plugins.routes.conditions.errors.requestFormat', values);
+      case 'reasoningEffort':
+        return t('plugins.routes.conditions.errors.reasoningEffort', values);
+      case 'dailyTimeFormat':
+        return t('plugins.routes.conditions.errors.dailyTimeFormat', values);
+      case 'dailyTimeRange':
+        return t('plugins.routes.conditions.errors.dailyTimeRange', values);
+      case 'headerName':
+        return t('plugins.routes.conditions.errors.headerName', values);
+      case 'headerValue':
+        return t('plugins.routes.conditions.errors.headerValue', values);
+    }
   };
 
   const handleSave = async () => {
@@ -209,6 +636,52 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       return;
     }
 
+    const nextConditionErrors: Record<string, string> = {};
+    const nextExpandedConditionKeys = new Set(expandedConditionKeys);
+    let firstConditionFormError: string | null = null;
+    let firstErrorTargetKey: string | null = null;
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index];
+      if (!target.when.enabled) {
+        continue;
+      }
+      const validationError = validateModelRouteTargetWhen(target.when);
+      if (!validationError) {
+        continue;
+      }
+      const conditionErrorMessage = describeConditionError(validationError);
+      nextConditionErrors[target.key] = conditionErrorMessage;
+      nextExpandedConditionKeys.add(target.key);
+      if (!firstConditionFormError) {
+        firstConditionFormError = t('plugins.routes.conditions.errors.rule', {
+          rule: index + 1,
+          message: conditionErrorMessage,
+        });
+        firstErrorTargetKey = target.key;
+      }
+    }
+    if (firstConditionFormError) {
+      setConditionErrors(nextConditionErrors);
+      setExpandedConditionKeys(nextExpandedConditionKeys);
+      setFormError(firstConditionFormError);
+      // The error panel may mount in this same commit; wait one frame so the
+      // inline message is visible instead of only the summary at the bottom
+      // of the dialog.
+      const errorTargetKey = firstErrorTargetKey;
+      if (errorTargetKey) {
+        window.requestAnimationFrame(() => {
+          const panel = document.getElementById(`condition-panel-${errorTargetKey}`);
+          if (!panel) {
+            return;
+          }
+          const alert = panel.querySelector<HTMLElement>('[role="alert"]');
+          (alert ?? panel).scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        });
+      }
+      return;
+    }
+    setConditionErrors({});
+
     setSaving(true);
     setFormError(null);
     try {
@@ -225,6 +698,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
           priority: target.priority,
           weight: target.weight,
           enabled: target.enabled,
+          when: targetWhenFromDraft(target.when),
         })),
       });
       message.success(t('plugins.routes.associations.saveSuccess'));
@@ -338,42 +812,57 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                   <span className={styles.targetLabel}>
                     {t('plugins.routes.editor.targetChannel')}
                   </span>
-                <span className={styles.targetLabel}>
-                  {t('plugins.routes.editor.targetModel')}
-                </span>
-                <span className={styles.targetLabel}>
-                  {t('plugins.routes.editor.protocol')}
-                </span>
-                <span className={styles.targetLabel}>
-                  {t('plugins.routes.editor.priority')}
-                </span>
-                <span className={styles.targetLabel}>
-                  {t('plugins.routes.editor.weight')}
-                </span>
-                <span className={`${styles.targetLabel} ${styles.targetLabelCenter}`}>
-                  {t('plugins.routes.editor.ruleEnabled')}
-                </span>
-                <span className={styles.targetLabel}>
-                  {t('plugins.routes.editor.deleteColumn')}
-                </span>
-              </div>
+                  <span className={styles.targetLabel}>
+                    {t('plugins.routes.editor.targetModel')}
+                  </span>
+                  <span className={styles.targetLabel}>
+                    {t('plugins.routes.editor.priority')}
+                  </span>
+                  <span className={styles.targetLabel}>
+                    {t('plugins.routes.editor.weight')}
+                  </span>
+                  <span className={`${styles.targetLabel} ${styles.targetLabelCenter}`}>
+                    {t('plugins.routes.conditions.label')}
+                  </span>
+                  <span className={`${styles.targetLabel} ${styles.targetLabelCenter}`}>
+                    {t('plugins.routes.editor.ruleEnabled')}
+                  </span>
+                  <span className={styles.targetLabel}>
+                    {t('plugins.routes.editor.deleteColumn')}
+                  </span>
+                </div>
 
               {targets.map((target) => {
                 const provider = providerById.get(target.providerId);
-                const protocol = inferPluginProtocolLabel(provider, target.targetModel);
                 const modelOptions = (provider?.models ?? []).map((model) => ({
                   value: model.id,
                   label: model.name && model.name !== model.id
                     ? `${model.name} · ${model.id}`
                     : model.id,
                 }));
+                const savedWhen = targetWhenFromDraft(target.when);
+                const conditionSummary = formatModelRouteConditionSummary(
+                  savedWhen?.condition,
+                  t,
+                );
+                const conditionCount = target.when.nested
+                  ? countModelRouteConditions(target.when.original)
+                  : target.when.conditions.length;
+                const isConditionPanelOpen = expandedConditionKeys.has(target.key);
+                const conditionButtonClassName = target.when.enabled
+                  ? `${styles.conditionButton} ${styles.conditionButtonActive}`
+                  : conditionCount > 0
+                    ? `${styles.conditionButton} ${styles.conditionButtonDraft}`
+                    : `${styles.conditionButton}${
+                      isConditionPanelOpen ? ` ${styles.conditionButtonOpen}` : ''
+                    }`;
                 return (
-                  <div
-                    key={target.key}
-                    className={`${styles.targetRow} ${
-                      target.enabled ? '' : styles.targetRowDisabled
-                    }`}
-                  >
+                  <div key={target.key} className={styles.targetItem}>
+                    <div
+                      className={`${styles.targetRow} ${
+                        target.enabled ? '' : styles.targetRowDisabled
+                      }`}
+                    >
                     <Select<string>
                       showSearch
                       loading={providersReloading}
@@ -442,13 +931,6 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                         }}
                       />
                     </div>
-                    <div className={styles.targetProtocolCell}>
-                      {protocol ? (
-                        <span className={styles.protocolBadge}>{protocol}</span>
-                      ) : (
-                        <span className={styles.protocolEmpty}>—</span>
-                      )}
-                    </div>
                     <InputNumber
                       className={styles.numberInput}
                       min={0}
@@ -470,6 +952,25 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                         weight: typeof value === 'number' ? value : 1,
                       })}
                     />
+                    <div className={styles.targetConditionCell}>
+                      <Tooltip
+                        title={conditionSummary || t('plugins.routes.conditions.configure')}
+                      >
+                        <button
+                          type="button"
+                          className={conditionButtonClassName}
+                          aria-label={t('plugins.routes.conditions.label')}
+                          aria-expanded={isConditionPanelOpen}
+                          aria-controls={isConditionPanelOpen
+                            ? `condition-panel-${target.key}`
+                            : undefined}
+                          onClick={() => toggleConditionPanel(target.key)}
+                        >
+                          <Filter size={13} aria-hidden="true" />
+                          {conditionCount > 0 ? <span>{conditionCount}</span> : null}
+                        </button>
+                      </Tooltip>
+                    </div>
                     <div className={styles.targetSwitchCell}>
                       <Switch
                         size="small"
@@ -490,6 +991,15 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                         </button>
                       </span>
                     </Tooltip>
+                    </div>
+                    {isConditionPanelOpen ? (
+                      <TargetConditionPanel
+                        id={`condition-panel-${target.key}`}
+                        when={target.when}
+                        error={conditionErrors[target.key]}
+                        onChange={(update) => patchTargetWhen(target.key, update)}
+                      />
+                    ) : null}
                   </div>
                 );
               })}
@@ -553,7 +1063,14 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                     <div className={styles.previewRows}>
                       {group.entries.map(({ target, percent }) => {
                         const provider = providerById.get(target.providerId);
+                        // A channel that is missing only because the list is
+                        // still reloading is not a missing channel yet.
+                        const providerLoading = !provider && providersReloading;
                         const protocol = inferPluginProtocolLabel(provider, target.targetModel);
+                        const savedWhen = targetWhenFromDraft(target.when);
+                        const conditionCount = savedWhen?.enabled
+                          ? countModelRouteConditions(savedWhen.condition)
+                          : 0;
                         return (
                           <div
                             key={target.key}
@@ -583,7 +1100,11 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                                 : t('plugins.routes.rule.disabled')}
                             </span>
                             <span className={styles.previewRouteLine}>
-                              {protocol ? (
+                              {providerLoading ? (
+                                <span className={styles.previewChannelLoading}>
+                                  {t('plugins.routes.associations.loadingChannel')}
+                                </span>
+                              ) : protocol ? (
                                 <span className={styles.protocolBadge}>{protocol}</span>
                               ) : null}
                               <span className={styles.previewArrow} aria-hidden="true">→</span>
@@ -593,6 +1114,22 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                               >
                                 {target.targetModel || '—'}
                               </code>
+                              {conditionCount > 0 ? (
+                                <Tooltip
+                                  title={formatModelRouteConditionSummary(
+                                    savedWhen?.condition,
+                                    t,
+                                  )}
+                                >
+                                  <span
+                                    className={styles.previewConditionBadge}
+                                    aria-label={t('plugins.routes.conditions.label')}
+                                  >
+                                    <Filter size={10} aria-hidden="true" />
+                                    <span>{conditionCount}</span>
+                                  </span>
+                                </Tooltip>
+                              ) : null}
                             </span>
                           </div>
                         );

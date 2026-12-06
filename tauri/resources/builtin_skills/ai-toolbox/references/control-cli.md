@@ -252,14 +252,42 @@ aitoolbox route enable <id>
 aitoolbox route disable <id>
 aitoolbox route delete <id>
 aitoolbox route import --json-body <path|-> [--merge-existing]
+aitoolbox route set-when <id> --target <targetId> [--enabled true|false] [--logic and|or] [--cond <field>:<op>:<value>]... [--clear] [--json-body <path|->]
 aitoolbox route settings [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--sticky-ttl <SECS>] [--json-body <path|->]
 ```
 
 - `route list` / `route get` 是 L0 只读。`get` 先按记录 id 查，未命中再按公开 `modelId` 查。
-- `route create`（L1）必须提供 `--model-id` 或 `--json-body` 里的 `modelId`；body 不接受 `id`（更新用 `route update`）。`--json-body` 里的 target 数组字段为 `targets`（`providerId` / `targetModel` / `priority` / `weight` / `enabled` / `pluginSpec`）。
-- `route update`（L1）是局部更新：省略的 `modelId`、targets、策略与开关都保留原值；body 里的 `id`（若给）必须与路径一致。
+- `route create`（L1）必须提供 `--model-id` 或 `--json-body` 里的 `modelId`；body 不接受 `id`（更新用 `route update`）。`--json-body` 里的 target 数组字段为 `targets`（`providerId` / `targetModel` / `priority` / `weight` / `enabled` / `pluginSpec` / `when`）；`when` 的结构见下，含 `***` 会在授权前被 400 拒绝。
+- `route update`（L1）是局部更新：省略的 `modelId`、targets、策略与开关都保留原值；body 里的 `id`（若给）必须与路径一致。**但 `targets` 一旦提交就是整数组替换**：未出现在数组中的 target 会被删除，数组里某条 target 省略 `when` 会清空它已有的条件门（不会保留原值）。只想改单条 target 的条件时优先用 `route set-when`；需要回传整个 `targets` 时，先 `route get` 并完整保留每条 target 的 `when`。`targets[].when` 与 create 使用同一结构与掩码规则。
 - `route enable` / `route disable` 是 L1 可逆写；`route delete` 是 L2 高风险删除。
 - `route import`（L1）的 `--json-body` 可以是 JSON 数组（自动包成 `{ "items": [...], "mergeExisting": <flag> }`）或含 `items` 的对象；`--merge-existing` 只把对象里的 `mergeExisting` 强制设为 `true`。重复的 `modelId` 默认跳过，合并模式下只补新增的 `(providerId, targetModel)`。
+- `route set-when`（L1，`plugin.model_route.set_target_when`）替换单个 target 的 `targets[].when` 条件门。`--clear` 发送 `{ "when": null }`；`--json-body` 接受完整 `{ "when": ... }` 包装或裸 `when` 对象（`--enabled` 可覆写 `when.enabled`）；`--cond` 可重复，按 `<field>:<op>:<value>` 拼成 `logic` 分组，字段名 trim 后小写，`prompt_tokens` 解析为整数、`stream` / `has_image` / `has_video` / `has_document` / `has_audio` 解析为布尔，其余字段保留原字符串。三者必须至少给一个。路由或 target 不存在返回 404；非法条件在授权前返回 400。
+- `targets[].when` 结构（`enabled` 为 false 时运行期总是放行；enabled 为 true 时必须至少有 1 个叶子条件，嵌套最多 4 层）：
+
+  ```json
+  {
+    "when": {
+      "enabled": true,
+      "condition": {
+        "type": "group",
+        "logic": "and",
+        "conditions": [
+          {"type": "condition", "field": "prompt_tokens", "operator": "lt", "value": 4000},
+          {"type": "condition", "field": "request_header.User-Agent", "operator": "contains", "value": "claude"}
+        ]
+      }
+    }
+  }
+  ```
+
+- 10 个条件字段与规范操作符：
+  - `prompt_tokens`：`lt` / `lte` / `gt` / `gte` / `eq` / `ne`，非负整数。
+  - `stream`、`has_image`、`has_video`、`has_document`、`has_audio`：`eq` / `ne`，布尔值。
+  - `request_format`：`eq` / `ne`，值为 `openai/chat_completions`、`openai/responses`、`openai/responses_compact`、`anthropic/messages` 或 `gemini/contents`。
+  - `reasoning_effort`：`eq` / `ne`，非空字符串（存储时转小写）。
+  - `daily_time`：`within` / `not_within`，值必须是本地时区的 `HH:mm-HH:mm`；支持跨午夜（如 `22:00-06:00`），起止相同会 400。
+  - `request_header.<Name>`：`eq` / `ne` / `contains` / `not_contains` / `start_with` / `end_with`，值必须是非空字符串；header 名大小写不敏感。
+- 条件里的敏感请求头（`request_header.Authorization`、`request_header.X-Api-Key`、`Cookie` 等由 `is_secret_header_name` 判定）在**所有** model-routes 响应中，其 `value` 一律替换为 `***`；普通头（如 `request_header.User-Agent`）保持明文。写入（create/update/import/set-when）只要 `when` 里出现 `***` 就在授权前直接 400——不能把 GET 的脱敏结果回写，保持原值应省略条件或显式重发。
 - `route settings` 不带任何参数时是 GET，返回 `loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs` / `endpointUrl` / `gatewayRunning`；带 `--strategy`、`--sticky-mode`、`--sticky-ttl` 或 `--json-body` 时是 PUT 局部更新（未提供的字段保留）。`stickyTtlSecs` 必须是正整数，后端会 clamp 到 60–86400。
 - 模型路由不维护独立价格副本：路由的 `modelCard` 只描述模型能力（上下文长度、模态、推理档位等）。查询或修改某模型的实际价格统一走 `aitoolbox pricing`（见 §2.11），不要在 route 记录里塞价格字段。
 - 把模型路由接到 CLI：`aitoolbox plugin link-cli model-router --json-body <path|->`，其中 `providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。没有已启用且至少有一个启用 target 的路由时，`link-cli` 会报错。
@@ -402,7 +430,7 @@ aitoolbox privacy settings [--json-body <path|->]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除全局模型定价。
 - L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
@@ -474,6 +502,7 @@ GET    /v1/plugins/model-routes/:id
 PUT    /v1/plugins/model-routes/:id
 DELETE /v1/plugins/model-routes/:id
 POST   /v1/plugins/model-routes/:id/enable|disable
+PUT    /v1/plugins/model-routes/:id/targets/:targetId/when
 GET    /v1/plugins/model-router/settings
 PUT    /v1/plugins/model-router/settings
 GET    /v1/plugins/custom-channels
