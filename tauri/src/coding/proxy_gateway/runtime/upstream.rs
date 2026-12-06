@@ -2930,6 +2930,7 @@ async fn forward_plugin_inference(
             route,
             privacy.as_ref(),
             &middleware_state,
+            None,
         )
         .await;
         return finish_plugin_inference_response(
@@ -3358,6 +3359,12 @@ fn model_router_not_found_response(
 /// Expand one request over the route's channel chain: sticky preference
 /// first, then priority layers under the effective load-balancer strategy,
 /// falling through to the next channel whenever an attempt fails.
+///
+/// `billing_meta` is the metadata of the provider record that owns this route.
+/// The router resolves each target to its own plugin/custom-channel row, so the
+/// takeover provider's `cost_multiplier` / `pricing_model_source` / tier
+/// multipliers must be inherited explicitly. Direct `/plugin/model-router`
+/// routes pass `None` and use the per-CLI app-config defaults.
 #[allow(clippy::too_many_arguments)]
 async fn forward_model_router_targets(
     request: &DebugHttpRequest,
@@ -3366,6 +3373,7 @@ async fn forward_model_router_targets(
     route: &GatewayRoute,
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
+    billing_meta: Option<&ProviderGatewayMeta>,
 ) -> DebugHttpResponse {
     let requested_model = extract_requested_model(request, route)
         .map(|model| model.trim().to_string())
@@ -3424,6 +3432,28 @@ async fn forward_model_router_targets(
         });
 
     let settings = context.settings_snapshot();
+    // Inherit the owning provider's billing metadata; fall back to the per-CLI
+    // app-config defaults when the route is a direct `/plugin/model-router` hit.
+    let cost_multiplier = billing_meta
+        .map(|meta| meta.cost_multiplier.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| settings.default_cost_multiplier_for(route.cli_key));
+    let pricing_model_source = billing_meta
+        .map(|meta| meta.pricing_model_source.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| settings.default_pricing_model_source_for(route.cli_key));
+    let fast_cost_multiplier = billing_meta.and_then(|meta| meta.fast_cost_multiplier.clone());
+    let ultrafast_cost_multiplier =
+        billing_meta.and_then(|meta| meta.ultrafast_cost_multiplier.clone());
+    // Attach the billing metadata to every response, including the 502 built
+    // after all channels failed: the usage log must price failed attempts with
+    // exactly the multiplier/source a successful attempt would have used.
+    let apply_billing_meta = |response: &mut DebugHttpResponse| {
+        response.cost_multiplier = Some(cost_multiplier.clone());
+        response.pricing_model_source = Some(pricing_model_source.clone());
+        response.fast_cost_multiplier = fast_cost_multiplier.clone();
+        response.ultrafast_cost_multiplier = ultrafast_cost_multiplier.clone();
+    };
     let retryable_status_codes =
         crate::coding::proxy_gateway::retryable_status::retryable_status_code_set(
             &settings.retryable_status_codes,
@@ -3541,8 +3571,7 @@ async fn forward_model_router_targets(
                 response.provider_id = Some(provider.id.clone());
                 response.provider_name = Some(provider.name.clone());
                 response.provider_type = provider.meta.provider_type.clone();
-                response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
-                response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
+                apply_billing_meta(&mut response);
                 // Keep the client's original spelling (`[1m]` included) so the
                 // Anthropic response rewrite echoes what Claude Code asked for.
                 response.requested_model = Some(requested_model.clone());
@@ -3612,6 +3641,9 @@ async fn forward_model_router_targets(
             response.attempt_count = attempt_count;
             response.provider_attempt_count = attempt_count;
             response.failover = attempt_count > 1;
+            // The response already carries the metadata from the success path;
+            // re-applying keeps both `last_failure` arms explicit.
+            apply_billing_meta(&mut response);
             response
         }
         Some(ModelRouterFailure::Transport(provider, upstream_model_id, error)) => {
@@ -3640,6 +3672,9 @@ async fn forward_model_router_targets(
             response.attempt_count = attempt_count;
             response.provider_attempt_count = attempt_count;
             response.failover = attempt_count > 1;
+            // The response already carries the metadata from the success path;
+            // re-applying keeps both `last_failure` arms explicit.
+            apply_billing_meta(&mut response);
             response
         }
         None => {
@@ -5549,8 +5584,16 @@ async fn forward_to_upstream(
             .first()
             .is_some_and(is_model_router_upstream_provider)
     {
-        return forward_model_router_targets(request, db, context, route, privacy, middleware_state)
-            .await;
+        return forward_model_router_targets(
+            request,
+            db,
+            context,
+            route,
+            privacy,
+            middleware_state,
+            Some(&providers[0].meta),
+        )
+        .await;
     }
 
     // Aggregate routing is shared with the Responses WebSocket transport so
@@ -5693,6 +5736,7 @@ async fn forward_to_upstream(
                 route,
                 privacy,
                 middleware_state,
+                Some(&provider.meta),
             )
             .await;
             if attempted_provider_count > 0 {

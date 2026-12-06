@@ -92,6 +92,11 @@ pub enum Command {
         #[command(subcommand)]
         command: PrivacyCommand,
     },
+    /// Manage global model pricing (shared by gateway stats, session usage, routes and CLI sync)
+    Pricing {
+        #[command(subcommand)]
+        command: PricingCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -557,6 +562,50 @@ pub enum PrivacyCommand {
         #[arg(long, value_name = "PATH|-")]
         json_body: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PricingCommand {
+    /// List global model pricing rows
+    List {
+        /// Filter by model id or display name (case-insensitive contains)
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Resolve the effective price for one model id
+    Resolve {
+        model_id: String,
+    },
+    /// Insert or update one global model pricing row
+    Set {
+        /// Model id (required unless --json-body carries it)
+        #[arg(long)]
+        model_id: Option<String>,
+        /// Display name (defaults to the model id)
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Input price per million tokens in USD
+        #[arg(long, value_name = "USD")]
+        input: Option<String>,
+        /// Output price per million tokens in USD
+        #[arg(long, value_name = "USD")]
+        output: Option<String>,
+        /// Cache-read price per million tokens in USD (default 0)
+        #[arg(long, value_name = "USD")]
+        cache_read: Option<String>,
+        /// Cache-write price per million tokens in USD (default 0)
+        #[arg(long, value_name = "USD")]
+        cache_write: Option<String>,
+        /// Full pricing JSON (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+    /// Delete one global model pricing row
+    Delete {
+        model_id: String,
+    },
+    /// Sync the official pricing list (insert missing rows only)
+    Sync,
 }
 
 /// Partial model-route fields. Every flag is optional; `--json-body` is the
@@ -1896,6 +1945,97 @@ mod tests {
                     json_body: Some(ref body)
                 }
             } if body == "-"
+        ));
+    }
+
+    #[test]
+    fn parses_pricing_list_resolve_and_delete() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "pricing", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Pricing {
+                command: PricingCommand::List { query: None }
+            }
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "pricing", "list", "--query", "gpt"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Pricing {
+                command: PricingCommand::List { query: Some(ref query) }
+            } if query == "gpt"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "pricing", "resolve", "gpt-5"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Pricing {
+                command: PricingCommand::Resolve { ref model_id }
+            } if model_id == "gpt-5"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "pricing", "delete", "gpt-5"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Pricing {
+                command: PricingCommand::Delete { ref model_id }
+            } if model_id == "gpt-5"
+        ));
+        assert!(Cli::try_parse_from(["aitoolbox", "pricing", "delete"]).is_err());
+    }
+
+    #[test]
+    fn parses_pricing_set_flags_and_sync() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "pricing",
+            "set",
+            "--model-id",
+            "gpt-5",
+            "--display-name",
+            "GPT-5",
+            "--input",
+            "1.25",
+            "--output",
+            "10",
+            "--cache-read",
+            "0.125",
+            "--cache-write",
+            "1.5",
+            "--json-body",
+            "pricing.json",
+        ])
+        .unwrap();
+        let Command::Pricing {
+            command:
+                PricingCommand::Set {
+                    model_id,
+                    display_name,
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    json_body,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `pricing set`");
+        };
+        assert_eq!(model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(display_name.as_deref(), Some("GPT-5"));
+        assert_eq!(input.as_deref(), Some("1.25"));
+        assert_eq!(output.as_deref(), Some("10"));
+        assert_eq!(cache_read.as_deref(), Some("0.125"));
+        assert_eq!(cache_write.as_deref(), Some("1.5"));
+        assert_eq!(json_body.as_deref(), Some("pricing.json"));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "pricing", "sync"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Pricing {
+                command: PricingCommand::Sync
+            }
         ));
     }
 }

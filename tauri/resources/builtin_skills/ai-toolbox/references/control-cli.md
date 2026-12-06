@@ -261,6 +261,7 @@ aitoolbox route settings [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--stick
 - `route enable` / `route disable` 是 L1 可逆写；`route delete` 是 L2 高风险删除。
 - `route import`（L1）的 `--json-body` 可以是 JSON 数组（自动包成 `{ "items": [...], "mergeExisting": <flag> }`）或含 `items` 的对象；`--merge-existing` 只把对象里的 `mergeExisting` 强制设为 `true`。重复的 `modelId` 默认跳过，合并模式下只补新增的 `(providerId, targetModel)`。
 - `route settings` 不带任何参数时是 GET，返回 `loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs` / `endpointUrl` / `gatewayRunning`；带 `--strategy`、`--sticky-mode`、`--sticky-ttl` 或 `--json-body` 时是 PUT 局部更新（未提供的字段保留）。`stickyTtlSecs` 必须是正整数，后端会 clamp 到 60–86400。
+- 模型路由不维护独立价格副本：路由的 `modelCard` 只描述模型能力（上下文长度、模态、推理档位等）。查询或修改某模型的实际价格统一走 `aitoolbox pricing`（见 §2.11），不要在 route 记录里塞价格字段。
 - 把模型路由接到 CLI：`aitoolbox plugin link-cli model-router --json-body <path|->`，其中 `providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。没有已启用且至少有一个启用 target 的路由时，`link-cli` 会报错。
 
 ### 2.9 自定义渠道（`channel`）
@@ -315,7 +316,26 @@ aitoolbox persona targets [--kind gateway|prompt]
 - `persona push <id> --cli <key>` 是 L1（`persona.push`）：把正文写入这些 CLI 的提示词方案（固定名称 `Persona: <name>`，已存在则更新并应用）。首次推送且目标 CLI 只有手写的本地提示词时，会先创建一个不应用的 `Original Local Backup` 方案保留原内容。Grok 目标超过 9,600 字符时按 UTF-8 字符边界截断，并在结果的 `message` 中注明。`--cli` 可重复或用逗号分隔；可用 `persona targets --kind prompt` 查看目标及其 `targetFile` / `layer` / `maxChars` / `note` 披露。`persona targets --kind gateway` 返回网关 target（CLI / Agent / 插件渠道 / 已缓存插件 Provider）及 `takenOver`，用于配置 `overrides` 或 `scopeTargets`。
 - `POST /v1/plugins/personas/preview` 是 L0 纯内存计算，桌面页面用它展示改写前后对比；`aitoolbox` 没有对应子命令，需要时按 §5 的端点直接调用。
 
-### 2.11 应用设置与数据脱敏（`settings` / `privacy`）
+### 2.11 全局模型定价（`pricing`）
+
+全局 `model_pricing` 表是**全系统唯一的价格事实源**：网关统计、请求记录明细、本地 Session 估算、模型路由，以及 Pi / OMP / OMO Native / OpenClaw 等同步都读取同一份数据。模型路由的 `modelCard` 只描述上下文长度、模态等能力，不保存独立价格副本；查询或修改价格统一用本节的 `pricing` 命令。
+
+```bash
+aitoolbox pricing list [--query <text>]
+aitoolbox pricing resolve <modelId>
+aitoolbox pricing set --model-id <modelId> --input <USD> --output <USD> [--display-name <name>] [--cache-read <USD>] [--cache-write <USD>] [--json-body <path|->]
+aitoolbox pricing delete <modelId>
+aitoolbox pricing sync
+```
+
+- 价格单位是**每百万 token 的美元数**；`--input` / `--output` 必填，`--cache-read` / `--cache-write` 省略时按 `0` 保存。价格可以是 `1.25` 这样的十进制字符串或 JSON 数字；负数、NaN、带指数的字符串等非法值会在授权前返回 400。
+- `pricing list`（L0）返回完整价格表；`--query` 按 `model_id` / `display_name` 做 trim + 大小写不敏感的包含匹配（与桌面定价弹窗一致），价格字段不参与搜索。
+- `pricing resolve <modelId>`（L0）走网关与模型路由共用的解析器：`matchKind=exact` 表示模型 id 精确命中某一行；`fallback` 表示通过命名空间/日期/effort 别名或前缀命中 `matchedModelId`。未命中返回 404 `not_found`。返回 `input` / `output` / `cacheRead` / `cacheWrite` 四个每百万 token 美元价格。
+- `pricing set`（L1，`gateway.pricing.upsert`）按 `model_id` 新增或覆盖一行；`--display-name` 省略或为空时默认使用 `model_id`。`--json-body` 接受 snake_case（`model_id` / `input_cost_per_million` / ...）、camelCase 或短名（`modelId` / `input` / `cacheRead` / `cache_write` 等），显式 flag 覆盖同名字段；未知顶层字段直接 400，不会被静默忽略。
+- `pricing delete <modelId>`（L2，`gateway.pricing.delete`）只删除精确匹配的 `model_id`；不存在时在弹窗前返回 404。删除后所有依赖该行的统计与估算回退到未定价行为。模型 ID 含 `/` 时优先使用 `DELETE /v1/gateway/pricing?model=<id>`（CLI 默认走此形式）；如改用路径形式 `/v1/gateway/pricing/<id>`，必须先将 `/` 编码为 `%2F`。
+- `pricing sync`（L1，`gateway.pricing.sync`）从后端内置的官方价格源（主源 + 镜像回退）**只增量补齐缺失行**，不覆盖用户已修改的价格；返回 `inserted_count`、`source_url` 与 `attempts`。
+
+### 2.12 应用设置与数据脱敏（`settings` / `privacy`）
 
 ```bash
 aitoolbox settings [--json-body <path|->]
@@ -382,9 +402,9 @@ aitoolbox privacy settings [--json-body <path|->]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、修改应用设置、修改网关设置、修改数据脱敏设置。
-- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设。
-- L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`POST /v1/plugins/personas/preview`。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除全局模型定价。
+- L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -416,6 +436,11 @@ POST   /v1/gateway/health/reset
 POST   /v1/gateway/takeover/engage|restore|switch
 GET    /v1/gateway/settings
 PUT    /v1/gateway/settings
+GET    /v1/gateway/pricing
+GET    /v1/gateway/pricing/resolve?model=<id>
+PUT    /v1/gateway/pricing
+DELETE /v1/gateway/pricing?model=<id>
+POST   /v1/gateway/pricing/sync
 GET    /v1/settings
 PUT    /v1/settings
 GET    /v1/privacy/settings
@@ -474,6 +499,8 @@ GET    /v1/plugins/persona-settings
 PUT    /v1/plugins/persona-settings
 DELETE /v1/plugins/:id?purgeData=true
 ```
+
+`PUT /v1/gateway/pricing` 的 body 必须是 JSON 对象：`model_id`（或 `modelId`）与 `input` / `output`（或 `input_cost_per_million` / `output_cost_per_million`）必填，缓存价格省略按 `0`；其余短名与 snake_case 见 §2.11，未知顶层字段返回 400。`GET /v1/gateway/pricing/resolve?model=<id>` 复用模型路由的解析器。`DELETE /v1/gateway/pricing?model=<id>` 也可写成 `DELETE /v1/gateway/pricing/<id>`，两种形式同时出现且不一致时返回 400；`sync` 只做增量补齐。
 
 `POST /v1/plugins/update` 的 body 是 `{ "id": "<pluginId>", "checkOnly": true|false }`；`id` 可省略或为 `null`。`checkOnly=true` 为 L0 只读，否则为 L2。
 

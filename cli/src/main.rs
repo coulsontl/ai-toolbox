@@ -8,8 +8,8 @@ use args::{
     ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
     GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
     PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
-    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PrivacyCommand, PromptCommand,
-    ProviderCommand, ProviderFields, RouteCommand, RouteFields, TakeoverMode,
+    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PricingCommand, PrivacyCommand,
+    PromptCommand, ProviderCommand, ProviderFields, RouteCommand, RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -111,6 +111,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Persona { command } => run_persona(cli, command),
         Command::Settings { json_body } => run_app_settings(cli, json_body),
         Command::Privacy { command } => run_privacy(cli, command),
+        Command::Pricing { command } => run_pricing(cli, command),
     }
 }
 
@@ -907,6 +908,119 @@ fn run_privacy(cli: &Cli, command: &PrivacyCommand) -> Result<Value, Failure> {
             send_settings_request(&client, "/v1/privacy/settings", json_body)
         }
     }
+}
+
+fn run_pricing(cli: &Cli, command: &PricingCommand) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    match command {
+        PricingCommand::List { query } => Ok(client
+            .request(Method::Get, &pricing_list_path(query.as_deref()), None)?
+            .body),
+        PricingCommand::Resolve { model_id } => {
+            let model_id = model_id.trim();
+            if model_id.is_empty() {
+                return Err(Failure::Usage(
+                    "pricing resolve needs a non-empty model id".to_string(),
+                ));
+            }
+            Ok(client
+                .request(Method::Get, &pricing_resolve_path(model_id), None)?
+                .body)
+        }
+        PricingCommand::Set {
+            model_id,
+            display_name,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            json_body,
+        } => {
+            let body = pricing_body(
+                model_id.as_deref(),
+                display_name.as_deref(),
+                input.as_deref(),
+                output.as_deref(),
+                cache_read.as_deref(),
+                cache_write.as_deref(),
+                json_body.as_deref(),
+            )?;
+            Ok(client
+                .request(Method::Put, "/v1/gateway/pricing", Some(&body))?
+                .body)
+        }
+        PricingCommand::Delete { model_id } => {
+            let model_id = model_id.trim();
+            if model_id.is_empty() {
+                return Err(Failure::Usage(
+                    "pricing delete needs a non-empty model id".to_string(),
+                ));
+            }
+            Ok(client
+                .request(Method::Delete, &pricing_delete_path(model_id), None)?
+                .body)
+        }
+        PricingCommand::Sync => Ok(client
+            .request(Method::Post, "/v1/gateway/pricing/sync", Some(&json!({})))?
+            .body),
+    }
+}
+
+fn pricing_list_path(query: Option<&str>) -> String {
+    match query.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(query) => format!("/v1/gateway/pricing?query={}", encode_query(query)),
+        None => "/v1/gateway/pricing".to_string(),
+    }
+}
+
+fn pricing_resolve_path(model_id: &str) -> String {
+    format!(
+        "/v1/gateway/pricing/resolve?model={}",
+        encode_query(model_id)
+    )
+}
+
+fn pricing_delete_path(model_id: &str) -> String {
+    format!("/v1/gateway/pricing?model={}", encode_query(model_id))
+}
+
+/// `--json-body` is the base object; explicit flags override the same stored
+/// field. Without either a body or `--model-id` the request would be a
+/// guaranteed 400, so it fails locally as a usage error (exit 2).
+fn pricing_body(
+    model_id: Option<&str>,
+    display_name: Option<&str>,
+    input: Option<&str>,
+    output: Option<&str>,
+    cache_read: Option<&str>,
+    cache_write: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if json_body.is_none() && model_id.is_none() {
+        return Err(Failure::Usage(
+            "pricing set needs --model-id or a 'model_id' in --json-body".to_string(),
+        ));
+    }
+    let mut body = optional_json_object(json_body)?;
+    if let Some(value) = model_id {
+        body["model_id"] = json!(value);
+    }
+    if let Some(value) = display_name {
+        body["display_name"] = json!(value);
+    }
+    if let Some(value) = input {
+        body["input_cost_per_million"] = json!(value);
+    }
+    if let Some(value) = output {
+        body["output_cost_per_million"] = json!(value);
+    }
+    if let Some(value) = cache_read {
+        body["cache_read_cost_per_million"] = json!(value);
+    }
+    if let Some(value) = cache_write {
+        body["cache_creation_cost_per_million"] = json!(value);
+    }
+    Ok(body)
 }
 
 fn run_route(cli: &Cli, command: &RouteCommand) -> Result<Value, Failure> {
@@ -1903,6 +2017,26 @@ fn print_human(value: &Value) {
             println!("{line}");
             return;
         }
+        if object.get("deleted").and_then(Value::as_bool) == Some(true) {
+            if let Some(model_id) = object.get("model_id").and_then(Value::as_str) {
+                println!("deleted:        {model_id}");
+                return;
+            }
+        }
+        if object.contains_key("inserted_count") && object.contains_key("attempts") {
+            for line in format_pricing_sync(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("matchedModelId") && object.contains_key("matchKind") {
+            println!("{}", summarize_pricing_resolve(object));
+            return;
+        }
+        if object.contains_key("model_id") && object.contains_key("input_cost_per_million") {
+            println!("{}", summarize_model_pricing(object));
+            return;
+        }
         for key in ["clis", "providers", "plugins", "prompts", "models", "items"] {
             if let Some(items) = object.get(key).and_then(Value::as_array) {
                 if items.is_empty() {
@@ -1973,6 +2107,9 @@ fn summarize_item(item: &Value) -> String {
     }
     if object.contains_key("targets") && object.contains_key("modelId") {
         return summarize_model_route(object);
+    }
+    if object.contains_key("input_cost_per_million") && object.contains_key("model_id") {
+        return summarize_model_pricing(object);
     }
     // Plugin diagnostics carry their own shapes; summarize them by their
     // stable human fields instead of the generic id/name fallback.
@@ -2159,6 +2296,72 @@ fn summarize_custom_channel(object: &Map<String, Value>) -> String {
         _ => "  [enabled]",
     });
     line
+}
+
+/// `<model_id>  <display_name>  in=$1.25/M out=$2.5/M cache-read=$.../M cache-write=$.../M`
+fn summarize_model_pricing(object: &Map<String, Value>) -> String {
+    let model_id = text(object.get("model_id"));
+    let mut line = model_id.clone();
+    let display_name = object
+        .get("display_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !display_name.is_empty() && display_name != model_id {
+        line.push_str(&format!("  {display_name}"));
+    }
+    line.push_str(&format!(
+        "  in=${}/M out=${}/M cache-read=${}/M cache-write=${}/M",
+        text(object.get("input_cost_per_million")),
+        text(object.get("output_cost_per_million")),
+        text(object.get("cache_read_cost_per_million")),
+        text(object.get("cache_creation_cost_per_million")),
+    ));
+    line
+}
+
+/// `<modelId>  [exact|fallback]  matched=<row>  in=$.../M out=$.../M ...`
+fn summarize_pricing_resolve(object: &Map<String, Value>) -> String {
+    format!(
+        "{}  [{}]  matched={}  in=${}/M out=${}/M cache-read=${}/M cache-write=${}/M",
+        text(object.get("modelId")),
+        text(object.get("matchKind")),
+        text(object.get("matchedModelId")),
+        text(object.get("input")),
+        text(object.get("output")),
+        text(object.get("cacheRead")),
+        text(object.get("cacheWrite")),
+    )
+}
+
+/// Sync result: inserted count, the source that answered, and every attempt.
+fn format_pricing_sync(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "inserted:       {}",
+            object
+                .get("inserted_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ),
+        format!("source:         {}", text(object.get("source_url"))),
+    ];
+    for attempt in object
+        .get("attempts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let error = attempt
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("ok");
+        lines.push(format!(
+            "attempt:        {}  {error}",
+            text(attempt.get("url"))
+        ));
+    }
+    lines
 }
 
 /// `<at>  <kind>  <target>  <model>  [ok|failed]  <status>  <latency>  <error>`
@@ -2974,5 +3177,131 @@ mod tests {
                 command: ConfigCommand::Set { .. }
             }
         ));
+    }
+
+    #[test]
+    fn pricing_body_merges_flags_over_the_json_body() {
+        let body = pricing_body(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(body.exit_code(), 2);
+
+        let body = pricing_body(
+            Some("gpt-5"),
+            Some("GPT-5"),
+            Some("1.25"),
+            Some("10"),
+            Some("0.125"),
+            Some("1.5"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model_id": "gpt-5",
+                "display_name": "GPT-5",
+                "input_cost_per_million": "1.25",
+                "output_cost_per_million": "10",
+                "cache_read_cost_per_million": "0.125",
+                "cache_creation_cost_per_million": "1.5",
+            })
+        );
+    }
+
+    #[test]
+    fn pricing_body_requires_a_source_even_without_a_model_flag() {
+        // A transient file keeps the merge behaviour observable.
+        let path = std::env::temp_dir().join("aitoolbox-pricing-body-test.json");
+        std::fs::write(&path, "{\"modelId\":\"body-model\",\"input\":\"1\",\"output\":\"2\"}")
+            .unwrap();
+        let body = pricing_body(
+            Some("flag-model"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(path.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(body["modelId"], "body-model");
+        assert_eq!(body["model_id"], "flag-model");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn pricing_paths_encode_query_values() {
+        assert_eq!(pricing_list_path(None), "/v1/gateway/pricing");
+        assert_eq!(pricing_list_path(Some("  ")), "/v1/gateway/pricing");
+        assert_eq!(
+            pricing_list_path(Some(" gpt 5 ")),
+            "/v1/gateway/pricing?query=gpt%205"
+        );
+        assert_eq!(
+            pricing_resolve_path("anthropic/gpt-5"),
+            "/v1/gateway/pricing/resolve?model=anthropic%2Fgpt-5"
+        );
+        assert_eq!(
+            pricing_delete_path("gpt 5"),
+            "/v1/gateway/pricing?model=gpt%205"
+        );
+    }
+
+    #[test]
+    fn pricing_sync_summary_lists_count_source_and_attempts() {
+        let result = json!({
+            "inserted_count": 12,
+            "source_url": "https://mirror.test/pricing.json",
+            "attempts": [
+                {"url": "https://primary.test/pricing.json", "error": "timed out"},
+                {"url": "https://mirror.test/pricing.json", "error": null},
+            ],
+        });
+        assert_eq!(
+            format_pricing_sync(result.as_object().unwrap()),
+            vec![
+                "inserted:       12".to_string(),
+                "source:         https://mirror.test/pricing.json".to_string(),
+                "attempt:        https://primary.test/pricing.json  timed out".to_string(),
+                "attempt:        https://mirror.test/pricing.json  ok".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_item_shows_pricing_rows_and_resolutions() {
+        assert_eq!(
+            summarize_item(&json!({
+                "model_id": "gpt-5",
+                "display_name": "GPT-5",
+                "input_cost_per_million": "1.25",
+                "output_cost_per_million": "10",
+                "cache_read_cost_per_million": "0.125",
+                "cache_creation_cost_per_million": "0",
+            })),
+            "gpt-5  GPT-5  in=$1.25/M out=$10/M cache-read=$0.125/M cache-write=$0/M"
+        );
+        let resolved = json!({
+            "modelId": "anthropic/gpt-5",
+            "matchedModelId": "gpt-5",
+            "matchKind": "fallback",
+            "input": 1.25,
+            "output": 10.0,
+            "cacheRead": 0.0,
+            "cacheWrite": 0.0,
+        });
+        assert_eq!(
+            summarize_pricing_resolve(resolved.as_object().unwrap()),
+            "anthropic/gpt-5  [fallback]  matched=gpt-5  in=$1.25/M out=$10.0/M \
+             cache-read=$0.0/M cache-write=$0.0/M"
+        );
     }
 }

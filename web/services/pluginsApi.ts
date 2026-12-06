@@ -604,14 +604,6 @@ export interface ModelRouteTargetInput {
 /** Kind of model a route exposes; mirrors the Rust whitelist. */
 export type ModelRouteModelType = 'chat' | 'embedding' | 'rerank' | 'image';
 
-/** Token pricing a model route advertises, in USD per million tokens. */
-export interface PluginModelRouteCost {
-  input?: number | null;
-  output?: number | null;
-  cacheRead?: number | null;
-  cacheWrite?: number | null;
-}
-
 /** Capability metadata shown on the model-center card. */
 export interface PluginModelRouteCard {
   contextLimit?: number | null;
@@ -624,8 +616,6 @@ export interface PluginModelRouteCard {
   temperature: boolean;
   inputModalities: string[];
   outputModalities: string[];
-  /** Advertised token pricing; `null`/absent means unset. */
-  cost?: PluginModelRouteCost | null;
 }
 
 /** One routed model ID and its upstream rules. */
@@ -1138,16 +1128,31 @@ export const setPluginModelRouteEnabled = (
 ): Promise<PluginModelRouteRecord> =>
   invoke<PluginModelRouteRecord>('plugins_model_routes_set_enabled', { id, enabled });
 
+/** Whether a resolved price is the model's own row or an inherited one. */
+export type ModelPricingMatchKind = 'exact' | 'fallback';
+
+/** Global `model_pricing` row the editor shows for a routed model ID. */
+export interface PluginModelRouteResolvedPricing {
+  /** Row that supplied the price; equals `modelId` for an exact match. */
+  matchedModelId: string;
+  /** `exact` for this model's own row, `fallback` for an inherited one. */
+  matchKind: ModelPricingMatchKind;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 /**
- * Look up the gateway pricing a routed model advertises, if any.
+ * Look up the global model pricing row behind a routed model ID.
  *
- * Best-effort: a miss or transport error only means the editor keeps the
- * preset-derived values, so callers must not surface failures as form errors.
+ * Best-effort: a miss or transport error means the model has no known global
+ * price, so callers must not surface failures as form errors.
  */
 export const resolvePluginModelRouteCost = (
   modelId: string,
-): Promise<PluginModelRouteCost | null> =>
-  invoke<PluginModelRouteCost | null>('plugins_model_routes_resolve_cost', { modelId });
+): Promise<PluginModelRouteResolvedPricing | null> =>
+  invoke<PluginModelRouteResolvedPricing | null>('plugins_model_routes_resolve_cost', { modelId });
 
 export const importPluginModelRoutes = (
   items: PluginModelRouteImportItem[],

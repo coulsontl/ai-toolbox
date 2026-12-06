@@ -2720,8 +2720,8 @@ fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPricing>
 /// Per-million token prices resolved for callers outside this module.
 ///
 /// Plain `f64` keeps the internal `Decimal` type private. A value that cannot
-/// be represented as a finite non-negative `f64` becomes `NaN`, so the caller's
-/// shared card normalizer drops just that field.
+/// be represented as a finite non-negative `f64` becomes `NaN`, so each caller
+/// (the CLI cost projection, for example) can drop just that field.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ResolvedModelPricingPerMillion {
     pub input: f64,
@@ -2730,26 +2730,130 @@ pub(crate) struct ResolvedModelPricingPerMillion {
     pub cache_write: f64,
 }
 
-/// Resolve the pricing table for one model id through the gateway's single
-/// matcher (`find_model_pricing`): exact id, then prefix, then aliases.
-pub(crate) fn find_model_pricing_for_model(
+/// How the pricing matcher found a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelPricingMatchKind {
+    Exact,
+    Fallback,
+}
+
+impl ModelPricingMatchKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// A resolved price plus the table row that produced it.
+///
+/// `matched_model_id` is the actual `model_pricing.model_id`, so callers can
+/// show that a prefix or alias match was not an exact price.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedModelPricingLookup {
+    pub matched_model_id: String,
+    pub match_kind: ModelPricingMatchKind,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+/// Resolve pricing through the gateway's single matcher, keeping match metadata.
+///
+/// `Exact` means the trimmed request id itself named a row; `Fallback` means
+/// the full matcher (namespace/date/effort aliases, then prefix) found one.
+pub(crate) fn find_model_pricing_lookup(
     db: &SqliteDbState,
     model_id: &str,
-) -> Result<Option<ResolvedModelPricingPerMillion>, String> {
+) -> Result<Option<ResolvedModelPricingLookup>, String> {
     let model_id = model_id.trim();
     if model_id.is_empty() {
         return Ok(None);
     }
     db.with_conn(|conn| {
-        Ok(
-            find_model_pricing(conn, model_id).map(|pricing| ResolvedModelPricingPerMillion {
-                input: price_per_million(&pricing.input_cost_per_million),
-                output: price_per_million(&pricing.output_cost_per_million),
-                cache_read: price_per_million(&pricing.cache_read_cost_per_million),
-                cache_write: price_per_million(&pricing.cache_creation_cost_per_million),
-            }),
-        )
+        // Run the exact same candidates and exact/prefix stages as
+        // `find_model_pricing`, so gateway billing and every external editor
+        // can never disagree about which row prices a model id.
+        let Some(matched) =
+            find_matched_pricing_for_candidates(conn, &model_pricing_candidates(model_id))
+        else {
+            return Ok(None);
+        };
+        let match_kind = if matched.model_id.eq_ignore_ascii_case(model_id) {
+            ModelPricingMatchKind::Exact
+        } else {
+            ModelPricingMatchKind::Fallback
+        };
+        Ok(Some(ResolvedModelPricingLookup {
+            matched_model_id: matched.model_id,
+            match_kind,
+            input: price_per_million(&matched.pricing.input_cost_per_million),
+            output: price_per_million(&matched.pricing.output_cost_per_million),
+            cache_read: price_per_million(&matched.pricing.cache_read_cost_per_million),
+            cache_write: price_per_million(&matched.pricing.cache_creation_cost_per_million),
+        }))
     })
+}
+
+/// Resolve the pricing table for one model id through the gateway's single
+/// matcher; delegates to [`find_model_pricing_lookup`].
+///
+/// The CLI sync path prices whole model lists through
+/// [`find_model_pricing_for_models`], so this single-id form has no in-tree
+/// caller today; keep it as the documented one-model accessor.
+#[allow(dead_code)]
+pub(crate) fn find_model_pricing_for_model(
+    db: &SqliteDbState,
+    model_id: &str,
+) -> Result<Option<ResolvedModelPricingPerMillion>, String> {
+    Ok(find_model_pricing_lookup(db, model_id)?.map(|lookup| ResolvedModelPricingPerMillion {
+        input: lookup.input,
+        output: lookup.output,
+        cache_read: lookup.cache_read,
+        cache_write: lookup.cache_write,
+    }))
+}
+
+/// Resolve the pricing table for several model ids in one database snapshot.
+///
+/// Uses the same matcher as [`find_model_pricing_lookup`]; the map is keyed by
+/// the trimmed model id and unresolved ids are absent. Callers that price a
+/// whole model list (CLI sync) use this instead of acquiring the connection
+/// lock once per model.
+pub(crate) fn find_model_pricing_for_models(
+    db: &SqliteDbState,
+    model_ids: &[&str],
+) -> Result<HashMap<String, ResolvedModelPricingPerMillion>, String> {
+    let mut resolved = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    db.with_conn(|conn| {
+        for raw_model_id in model_ids {
+            let model_id = raw_model_id.trim();
+            if model_id.is_empty() || !seen.insert(model_id) {
+                continue;
+            }
+            let Some(matched) =
+                find_matched_pricing_for_candidates(conn, &model_pricing_candidates(model_id))
+            else {
+                continue;
+            };
+            resolved.insert(
+                model_id.to_string(),
+                ResolvedModelPricingPerMillion {
+                    input: price_per_million(&matched.pricing.input_cost_per_million),
+                    output: price_per_million(&matched.pricing.output_cost_per_million),
+                    cache_read: price_per_million(&matched.pricing.cache_read_cost_per_million),
+                    cache_write: price_per_million(
+                        &matched.pricing.cache_creation_cost_per_million,
+                    ),
+                },
+            );
+        }
+        Ok(())
+    })?;
+    Ok(resolved)
 }
 
 fn price_per_million(value: &Decimal) -> f64 {
@@ -2765,10 +2869,27 @@ pub(super) fn session_model_needs_legacy_fallback(conn: &Connection, model: &str
         && find_model_pricing(conn, model).is_some()
 }
 
+/// One pricing-table row plus the real `model_id` that matched.
+///
+/// Callers that report *which* row priced a model (the model-router editor and
+/// the CLI cost projection) need the id, not only the numbers.
+#[derive(Debug, Clone)]
+struct MatchedModelPricing {
+    model_id: String,
+    pricing: ModelPricing,
+}
+
 fn find_pricing_for_candidates(conn: &Connection, candidates: &[String]) -> Option<ModelPricing> {
+    find_matched_pricing_for_candidates(conn, candidates).map(|matched| matched.pricing)
+}
+
+fn find_matched_pricing_for_candidates(
+    conn: &Connection,
+    candidates: &[String],
+) -> Option<MatchedModelPricing> {
     for candidate in candidates {
-        if let Some(pricing) = query_model_pricing_exact(conn, &candidate) {
-            return Some(pricing);
+        if let Some(matched) = query_model_pricing_exact(conn, candidate) {
+            return Some(matched);
         }
     }
 
@@ -2776,8 +2897,8 @@ fn find_pricing_for_candidates(conn: &Connection, candidates: &[String]) -> Opti
         if !should_try_pricing_prefix_match(candidate) {
             continue;
         }
-        if let Some(pricing) = query_model_pricing_prefix(conn, &candidate) {
-            return Some(pricing);
+        if let Some(matched) = query_model_pricing_prefix(conn, candidate) {
+            return Some(matched);
         }
     }
     None
@@ -2806,50 +2927,61 @@ fn find_summary_model_pricing(
         .find_map(|model| find_model_pricing(conn, model))
 }
 
-fn query_model_pricing_exact(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
+fn query_model_pricing_exact(conn: &Connection, model_id: &str) -> Option<MatchedModelPricing> {
     conn.query_row(
-        "SELECT input_cost_per_million, output_cost_per_million,
+        "SELECT model_id, input_cost_per_million, output_cost_per_million,
                 cache_read_cost_per_million, cache_creation_cost_per_million
          FROM model_pricing
          WHERE LOWER(model_id) = LOWER(?1)
          LIMIT 1",
         [model_id],
-        row_to_model_pricing,
+        row_to_matched_model_pricing,
     )
     .optional()
     .ok()
     .flatten()
 }
 
-fn query_model_pricing_prefix(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
+fn query_model_pricing_prefix(conn: &Connection, model_id: &str) -> Option<MatchedModelPricing> {
     let like_pattern = format!("{}-%", model_id.to_ascii_lowercase());
     conn.query_row(
-        "SELECT input_cost_per_million, output_cost_per_million,
+        "SELECT model_id, input_cost_per_million, output_cost_per_million,
                 cache_read_cost_per_million, cache_creation_cost_per_million
          FROM model_pricing
          WHERE LOWER(model_id) LIKE ?1
          ORDER BY LENGTH(model_id) ASC
          LIMIT 1",
         [like_pattern],
-        row_to_model_pricing,
+        row_to_matched_model_pricing,
     )
     .optional()
     .ok()
     .flatten()
 }
 
-fn row_to_model_pricing(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelPricing> {
-    Ok(ModelPricing {
-        input_cost_per_million: parse_decimal_or_default(&row.get::<_, String>(0)?, Decimal::ZERO),
-        output_cost_per_million: parse_decimal_or_default(&row.get::<_, String>(1)?, Decimal::ZERO),
-        cache_read_cost_per_million: parse_decimal_or_default(
-            &row.get::<_, String>(2)?,
-            Decimal::ZERO,
-        ),
-        cache_creation_cost_per_million: parse_decimal_or_default(
-            &row.get::<_, String>(3)?,
-            Decimal::ZERO,
-        ),
+fn row_to_matched_model_pricing(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<MatchedModelPricing> {
+    Ok(MatchedModelPricing {
+        model_id: row.get::<_, String>(0)?,
+        pricing: ModelPricing {
+            input_cost_per_million: parse_decimal_or_default(
+                &row.get::<_, String>(1)?,
+                Decimal::ZERO,
+            ),
+            output_cost_per_million: parse_decimal_or_default(
+                &row.get::<_, String>(2)?,
+                Decimal::ZERO,
+            ),
+            cache_read_cost_per_million: parse_decimal_or_default(
+                &row.get::<_, String>(3)?,
+                Decimal::ZERO,
+            ),
+            cache_creation_cost_per_million: parse_decimal_or_default(
+                &row.get::<_, String>(4)?,
+                Decimal::ZERO,
+            ),
+        },
     })
 }
 
@@ -2861,12 +2993,20 @@ fn pricing_candidates_with_legacy_aliases(
     model_id: &str,
     include_legacy_aliases: bool,
 ) -> Vec<String> {
+    let trimmed = model_id.trim();
     let cleaned = clean_model_id_for_pricing(model_id);
     if is_placeholder_pricing_model(&cleaned) {
         return Vec::new();
     }
 
     let mut candidates = Vec::new();
+    // The caller's own id (for example `anthropic/claude-sonnet-5`) wins over
+    // every cleaned derivative when a row is stored under that exact id. It is
+    // only pre-pushed when it differs from `cleaned`: the queue below must
+    // still see the cleaned candidate as new so its alias derivations run.
+    if !trimmed.is_empty() && !is_placeholder_pricing_model(trimmed) && trimmed != cleaned {
+        push_candidate(&mut candidates, trimmed.to_string());
+    }
     let mut queue = vec![cleaned];
 
     while let Some(candidate) = queue.pop() {
@@ -5335,6 +5475,112 @@ mod tests {
             Ok(())
         })
         .expect("pricing normalization assertions");
+    }
+
+    #[test]
+    fn model_pricing_lookup_reports_the_matched_row_and_match_kind() {
+        let db = test_db();
+        insert_model_pricing(&db, "lookup-exact-model", "1.25", "5");
+        insert_model_pricing(&db, "deepseek-lookup-alpha-0731", "0.5", "2");
+        insert_model_pricing(&db, "claude-lookup-alias", "3", "15");
+
+        let exact = find_model_pricing_lookup(&db, "  LOOKUP-EXACT-MODEL  ")
+            .unwrap()
+            .expect("exact pricing");
+        assert_eq!(exact.matched_model_id, "lookup-exact-model");
+        assert_eq!(exact.match_kind, ModelPricingMatchKind::Exact);
+        assert_eq!(exact.match_kind.as_str(), "exact");
+        assert!((exact.input - 1.25).abs() < 1e-9);
+        assert!((exact.output - 5.0).abs() < 1e-9);
+
+        // A namespace wrapper only resolves through the fallback matcher, but
+        // still reports the real table row.
+        let namespaced = find_model_pricing_lookup(&db, "anthropic/lookup-exact-model")
+            .unwrap()
+            .expect("namespaced pricing");
+        assert_eq!(namespaced.match_kind, ModelPricingMatchKind::Fallback);
+        assert_eq!(namespaced.matched_model_id, "lookup-exact-model");
+        assert_eq!(namespaced.input, exact.input);
+
+        // A shorter family id matches the released variant by prefix.
+        let prefix = find_model_pricing_lookup(&db, "deepseek-lookup-alpha")
+            .unwrap()
+            .expect("prefix pricing");
+        assert_eq!(prefix.match_kind, ModelPricingMatchKind::Fallback);
+        assert_eq!(prefix.matched_model_id, "deepseek-lookup-alpha-0731");
+        assert!((prefix.input - 0.5).abs() < 1e-9);
+
+        // Legacy `-thinking` aliases resolve to the base model row.
+        let alias = find_model_pricing_lookup(&db, "claude-lookup-alias-thinking")
+            .unwrap()
+            .expect("alias pricing");
+        assert_eq!(alias.match_kind, ModelPricingMatchKind::Fallback);
+        assert_eq!(alias.matched_model_id, "claude-lookup-alias");
+        assert!((alias.output - 15.0).abs() < 1e-9);
+
+        assert_eq!(
+            find_model_pricing_lookup(&db, "unpriced-model-zz").unwrap(),
+            None
+        );
+        assert_eq!(find_model_pricing_lookup(&db, "   ").unwrap(), None);
+    }
+
+    #[test]
+    fn gateway_billing_and_lookup_prefer_a_row_stored_under_the_raw_model_id() {
+        let db = test_db();
+        insert_model_pricing(&db, "claude-sonnet-5", "2", "10");
+        insert_model_pricing(&db, "anthropic/claude-sonnet-5", "3", "15");
+        insert_model_pricing(&db, "my-vendor/custom-v1", "1", "4");
+
+        // Gateway billing (`find_model_pricing`) and session pricing must
+        // resolve the same raw row the editor's lookup reports as exact.
+        db.with_conn(|conn| {
+            let base = find_model_pricing(conn, "claude-sonnet-5").expect("base row");
+            assert_eq!(base.input_cost_per_million, Decimal::from(2));
+            assert_eq!(base.output_cost_per_million, Decimal::from(10));
+
+            let raw = find_model_pricing(conn, "anthropic/claude-sonnet-5")
+                .expect("namespaced row prices the namespaced id");
+            assert_eq!(raw.input_cost_per_million, Decimal::from(3));
+            assert_eq!(raw.output_cost_per_million, Decimal::from(15));
+            assert!(session_model_has_pricing(conn, "anthropic/claude-sonnet-5"));
+
+            let custom = find_model_pricing(conn, "my-vendor/custom-v1")
+                .expect("custom namespaced row prices the custom id");
+            assert_eq!(custom.input_cost_per_million, Decimal::ONE);
+            assert_eq!(custom.output_cost_per_million, Decimal::from(4));
+            assert!(session_model_has_pricing(conn, "my-vendor/custom-v1"));
+            // The namespaced custom row is the only price source for this id.
+            assert!(find_model_pricing(conn, "custom-v1").is_none());
+            Ok(())
+        })
+        .expect("gateway pricing assertions");
+
+        let namespaced = find_model_pricing_lookup(&db, "anthropic/claude-sonnet-5")
+            .unwrap()
+            .expect("namespaced lookup");
+        assert_eq!(namespaced.matched_model_id, "anthropic/claude-sonnet-5");
+        assert_eq!(namespaced.match_kind, ModelPricingMatchKind::Exact);
+        assert!((namespaced.input - 3.0).abs() < 1e-9);
+        assert!((namespaced.output - 15.0).abs() < 1e-9);
+
+        let custom = find_model_pricing_lookup(&db, "my-vendor/custom-v1")
+            .unwrap()
+            .expect("custom lookup");
+        assert_eq!(custom.matched_model_id, "my-vendor/custom-v1");
+        assert_eq!(custom.match_kind, ModelPricingMatchKind::Exact);
+        assert!((custom.input - 1.0).abs() < 1e-9);
+        assert!((custom.output - 4.0).abs() < 1e-9);
+
+        // Without a row under the raw id, the cleaned base row still wins and
+        // is reported as a fallback rather than a false exact match.
+        let fallback = find_model_pricing_lookup(&db, "openai/claude-sonnet-5")
+            .unwrap()
+            .expect("fallback lookup");
+        assert_eq!(fallback.matched_model_id, "claude-sonnet-5");
+        assert_eq!(fallback.match_kind, ModelPricingMatchKind::Fallback);
+        assert!((fallback.input - 2.0).abs() < 1e-9);
+        assert!((fallback.output - 10.0).abs() < 1e-9);
     }
 
     #[test]

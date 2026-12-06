@@ -2,9 +2,11 @@
 //! restart reuses the dedicated hot-restart path.
 
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use hyper::Method;
-use serde_json::Value;
+use rust_decimal::Decimal;
+use serde_json::{json, Map, Value};
 use tauri::Manager;
 
 use super::approval::RiskLevel;
@@ -17,7 +19,7 @@ use super::routes::{
 use super::ServerContext;
 use crate::coding::proxy_gateway::commands as gateway_commands;
 use crate::coding::proxy_gateway::types::{
-    GatewayCliKey, GatewayRequestLogFilters, GatewayUsageTool,
+    GatewayCliKey, GatewayRequestLogFilters, GatewayUsageTool, ModelPricing,
 };
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::db::SqliteDbState;
@@ -30,6 +32,13 @@ pub async fn dispatch(
     body: Value,
 ) -> ApiResult<Value> {
     let tail = segments.get(1).map(String::as_str).unwrap_or_default();
+    // Pricing is method-agnostic at this level: `pricing_routes` answers 405
+    // for a known pricing path with an unsupported method and 404 for an
+    // unknown path, so `PATCH` and friends must reach it instead of falling
+    // into the top-level 404.
+    if is_pricing_tail(tail) {
+        return pricing_routes(context, method, segments, query, &body).await;
+    }
     match (method, tail) {
         (&Method::GET, "settings") if is_exact_settings_path(segments) => {
             let settings = gateway_commands::proxy_gateway_get_settings(sqlite_state(context))
@@ -374,6 +383,400 @@ async fn switch_primary(context: &ServerContext, body: Value) -> ApiResult<Value
     Ok(redacted(serde_json::to_value(status)?))
 }
 
+// ---- Global model pricing ---------------------------------------------------
+//
+// The `model_pricing` table is the single price source shared by gateway
+// statistics, request details, session usage, model routes and the coding
+// CLIs. These routes only adapt it to the control plane: reads call
+// `get_model_pricing_list` / the model router's shared resolver, writes call
+// the existing gateway commands after `approve_write`.
+
+async fn pricing_routes(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    query: &HashMap<String, String>,
+    body: &Value,
+) -> ApiResult<Value> {
+    let leaf = segments.get(2).map(String::as_str);
+    match (method, segments.len(), leaf) {
+        (&Method::GET, 2, _) => pricing_list(context, query),
+        (&Method::PUT, 2, _) => pricing_upsert(context, body).await,
+        (&Method::DELETE, 2, _) => {
+            let model_id = delete_model_pricing_target(query, None)?;
+            pricing_delete(context, model_id).await
+        }
+        (&Method::GET, 3, Some("resolve")) => pricing_resolve(context, query),
+        (&Method::POST, 3, Some("sync")) => pricing_sync(context).await,
+        // `resolve` and `sync` are reserved sub-paths; deleting a model with
+        // either name must use `?model=<id>` so the two forms cannot collide.
+        (&Method::DELETE, 3, Some(id)) if !matches!(id, "resolve" | "sync") => {
+            let model_id = delete_model_pricing_target(query, Some(id))?;
+            pricing_delete(context, model_id).await
+        }
+        _ => Err(pricing_route_error(method, segments)),
+    }
+}
+
+fn pricing_list(context: &ServerContext, query: &HashMap<String, String>) -> ApiResult<Value> {
+    let items = gateway_commands::get_model_pricing_list(sqlite_state(context))
+        .map_err(ApiError::from)?;
+    let items = filter_model_pricing(items, query.get("query").map(String::as_str));
+    Ok(redacted(serde_json::to_value(items)?))
+}
+
+/// Same matching as the desktop pricing modal's `filterModelPricing`: trim,
+/// lowercase, and match `model_id` / `display_name` by substring. Price fields
+/// stay out of the haystack so a one-digit query cannot match nearly every row.
+fn filter_model_pricing(items: Vec<ModelPricing>, query: Option<&str>) -> Vec<ModelPricing> {
+    let Some(keyword) = query.map(str::trim).filter(|value| !value.is_empty()) else {
+        return items;
+    };
+    let keyword = keyword.to_lowercase();
+    items
+        .into_iter()
+        .filter(|pricing| {
+            pricing.model_id.to_lowercase().contains(&keyword)
+                || pricing.display_name.to_lowercase().contains(&keyword)
+        })
+        .collect()
+}
+
+fn pricing_resolve(context: &ServerContext, query: &HashMap<String, String>) -> ApiResult<Value> {
+    let model = query
+        .get("model")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("'model' query parameter is required"))?
+        .to_string();
+    // Reuse the model router's resolver: it already normalizes each price to a
+    // finite non-negative f64 and reports the matched row and match kind.
+    let lookup = crate::plugins::model_router::resolve_model_route_cost(
+        sqlite_state(context).inner(),
+        &model,
+    )
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::not_found(format!("No model pricing matched '{model}'")))?;
+    Ok(redacted(json!({
+        "modelId": model,
+        "matchedModelId": lookup.matched_model_id,
+        "matchKind": lookup.match_kind,
+        "input": lookup.input,
+        "output": lookup.output,
+        "cacheRead": lookup.cache_read,
+        "cacheWrite": lookup.cache_write,
+    })))
+}
+
+async fn pricing_upsert(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    // Parse before approval so a typo is a 400 without a desktop dialog.
+    let pricing = parse_model_pricing_input(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "gateway.pricing.upsert",
+        format!("Upsert model pricing '{}'", pricing.model_id),
+        Some(pricing.model_id.clone()),
+        false,
+    )
+    .await?;
+    let saved = gateway_commands::upsert_model_pricing(sqlite_state(context), pricing)
+        .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(saved)?))
+}
+
+async fn pricing_delete(context: &ServerContext, model_id: String) -> ApiResult<Value> {
+    // The row must exist before the L2 dialog: a typo should not look like a
+    // successful high-risk deletion.
+    let items = gateway_commands::get_model_pricing_list(sqlite_state(context))
+        .map_err(ApiError::from)?;
+    if !items.iter().any(|row| row.model_id == model_id) {
+        return Err(ApiError::not_found(format!(
+            "Model pricing '{model_id}' was not found"
+        )));
+    }
+    approve_write(
+        context,
+        RiskLevel::L2,
+        "gateway.pricing.delete",
+        format!("Delete model pricing '{model_id}'"),
+        Some(model_id.clone()),
+        false,
+    )
+    .await?;
+    // The desktop dialog may stay open for a while; re-check existence after
+    // approval so a concurrent delete is reported as 404 instead of a
+    // "deleted": true for a row this request never removed.
+    let items = gateway_commands::get_model_pricing_list(sqlite_state(context))
+        .map_err(ApiError::from)?;
+    if !items.iter().any(|row| row.model_id == model_id) {
+        return Err(ApiError::not_found(format!(
+            "Model pricing '{model_id}' was not found"
+        )));
+    }
+    gateway_commands::delete_model_pricing(sqlite_state(context), model_id.clone())
+        .map_err(ApiError::from)?;
+    Ok(redacted(json!({ "deleted": true, "model_id": model_id })))
+}
+
+async fn pricing_sync(context: &ServerContext) -> ApiResult<Value> {
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "gateway.pricing.sync",
+        "Sync official model pricing list (insert missing rows only)".to_string(),
+        None,
+        false,
+    )
+    .await?;
+    let result = gateway_commands::fetch_remote_model_pricing(sqlite_state(context))
+        .await
+        .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
+/// Accepts the stored snake_case names plus the camelCase / short spellings a
+/// form or Agent may send. Unknown keys are rejected so a typo cannot be
+/// silently ignored (the upsert would otherwise save defaults).
+fn parse_model_pricing_input(body: &Value) -> ApiResult<ModelPricing> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    const ALLOWED_KEYS: &[&str] = &[
+        "model_id",
+        "modelId",
+        "display_name",
+        "displayName",
+        "input",
+        "input_cost_per_million",
+        "output",
+        "output_cost_per_million",
+        "cache_read",
+        "cacheRead",
+        "cache_read_cost_per_million",
+        "cache_creation",
+        "cacheCreation",
+        "cache_write",
+        "cacheWrite",
+        "cache_creation_cost_per_million",
+    ];
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !ALLOWED_KEYS.contains(&key.as_str()))
+    {
+        return Err(ApiError::bad_request(format!(
+            "Unknown model pricing field '{unknown}'"
+        )));
+    }
+
+    let model_id = required_pricing_string(object, &["model_id", "modelId"], "model_id")?;
+    let display_name = match pricing_field(object, &["display_name", "displayName"]) {
+        Some((key, value)) => {
+            let text = value.as_str().ok_or_else(|| {
+                ApiError::bad_request(format!("'{key}' must be a string"))
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                model_id.clone()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => model_id.clone(),
+    };
+    Ok(ModelPricing {
+        model_id,
+        display_name,
+        input_cost_per_million: required_pricing_price(
+            object,
+            &["input_cost_per_million", "input"],
+            "input",
+        )?,
+        output_cost_per_million: required_pricing_price(
+            object,
+            &["output_cost_per_million", "output"],
+            "output",
+        )?,
+        cache_read_cost_per_million: optional_pricing_price(
+            object,
+            &["cache_read_cost_per_million", "cache_read", "cacheRead"],
+        )?,
+        cache_creation_cost_per_million: optional_pricing_price(
+            object,
+            &[
+                "cache_creation_cost_per_million",
+                "cache_creation",
+                "cache_write",
+                "cacheWrite",
+                "cacheCreation",
+            ],
+        )?,
+    })
+}
+
+fn pricing_field<'a, 'k>(
+    object: &'a Map<String, Value>,
+    keys: &'k [&'k str],
+) -> Option<(&'k str, &'a Value)> {
+    keys.iter()
+        .find_map(|key| object.get(*key).map(|value| (*key, value)))
+}
+
+fn required_pricing_string(
+    object: &Map<String, Value>,
+    keys: &[&str],
+    label: &str,
+) -> ApiResult<String> {
+    let (key, value) =
+        pricing_field(object, keys).ok_or_else(|| ApiError::bad_request(format!("'{label}' is required")))?;
+    let text = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("'{key}' must be a string")))?
+        .trim();
+    if text.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "'{key}' must not be empty"
+        )));
+    }
+    Ok(text.to_string())
+}
+
+fn required_pricing_price(
+    object: &Map<String, Value>,
+    keys: &[&str],
+    label: &str,
+) -> ApiResult<String> {
+    let (key, value) =
+        pricing_field(object, keys).ok_or_else(|| ApiError::bad_request(format!("'{label}' is required")))?;
+    pricing_price_value(key, value)
+}
+
+fn optional_pricing_price(object: &Map<String, Value>, keys: &[&str]) -> ApiResult<String> {
+    match pricing_field(object, keys) {
+        Some((key, value)) => pricing_price_value(key, value),
+        None => Ok("0".to_string()),
+    }
+}
+
+/// Prices are stored as non-negative decimal strings (per million tokens).
+/// JSON numbers and numeric strings are both accepted; the backend
+/// (`pricing::normalize_model_pricing`) remains the final validator.
+fn pricing_price_value(key: &str, value: &Value) -> ApiResult<String> {
+    match value {
+        Value::String(raw) => normalize_pricing_decimal(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "'{key}' must be a non-negative decimal number"
+            ))
+        }),
+        Value::Number(number) => {
+            let parsed = number
+                .as_f64()
+                .filter(|price| price.is_finite() && *price >= 0.0)
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "'{key}' must be a non-negative decimal number"
+                    ))
+                })?;
+            let text = if parsed == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{parsed}")
+            };
+            // A finite `f64` can still be far beyond `Decimal`'s range; reject
+            // it here rather than letting the upsert fail as a 500 later.
+            normalize_pricing_decimal(&text).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "'{key}' is outside the supported decimal range"
+                ))
+            })
+        }
+        _ => Err(ApiError::bad_request(format!(
+            "'{key}' must be a number or a decimal string"
+        ))),
+    }
+}
+
+/// Plain non-negative decimals only: no minus sign, no exponent, no
+/// `NaN`/`inf`, and at least one digit on each side of the point.
+///
+/// A leading `+` is dropped, so `+1.5` is stored as `1.5`. The value must also
+/// fit `Decimal`; that turns an overlong digit string into an immediate 400
+/// instead of a 500 from `upsert_model_pricing`.
+fn normalize_pricing_decimal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if body.is_empty() || body.starts_with('.') || body.ends_with('.') {
+        return None;
+    }
+    let mut dot_seen = false;
+    let mut digit_count = 0;
+    for character in body.chars() {
+        match character {
+            '.' if !dot_seen => dot_seen = true,
+            '0'..='9' => digit_count += 1,
+            _ => return None,
+        }
+    }
+    if digit_count == 0 {
+        return None;
+    }
+    let parsed = Decimal::from_str(body).ok()?;
+    (parsed >= Decimal::ZERO).then(|| body.to_string())
+}
+
+/// Both delete forms are supported: `?model=<id>` and `/<id>`. When neither is
+/// given, or the two disagree, the request is rejected before approval.
+fn delete_model_pricing_target(
+    query: &HashMap<String, String>,
+    path_id: Option<&str>,
+) -> ApiResult<String> {
+    let query_id = query
+        .get("model")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let path_id = path_id.map(str::trim).filter(|value| !value.is_empty());
+    match (query_id, path_id) {
+        (Some(query_id), Some(path_id)) if query_id != path_id => Err(ApiError::bad_request(
+            format!("Path model '{path_id}' does not match query model '{query_id}'"),
+        )),
+        (Some(query_id), _) => Ok(query_id.to_string()),
+        (None, Some(path_id)) => Ok(path_id.to_string()),
+        (None, None) => Err(ApiError::bad_request("'model' query parameter is required")),
+    }
+}
+
+/// Whether `dispatch` should hand this tail to `pricing_routes` without
+/// looking at the method first.
+fn is_pricing_tail(tail: &str) -> bool {
+    tail == "pricing"
+}
+
+fn is_known_pricing_path(segments: &[String]) -> bool {
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    matches!(
+        parts.as_slice(),
+        ["gateway", "pricing"] | ["gateway", "pricing", _]
+    )
+}
+
+fn pricing_route_error(method: &Method, segments: &[String]) -> ApiError {
+    if is_known_pricing_path(segments) {
+        ApiError::new(
+            405,
+            "method_not_allowed",
+            format!(
+                "Method {method} is not allowed on '/{}'",
+                segments.join("/")
+            ),
+        )
+    } else {
+        ApiError::not_found(format!(
+            "Unknown gateway pricing path '/{}'",
+            segments.join("/")
+        ))
+    }
+}
+
 /// `aitoolbox gateway logs --cli claudecode` uses the coding-tab spelling; usage
 /// statistics and the log filter use the gateway tool spelling.
 fn gateway_usage_tool(cli_key: &str) -> ApiResult<GatewayUsageTool> {
@@ -606,5 +1009,218 @@ mod tests {
             GatewayUsageTool::Codex
         );
         assert_eq!(gateway_usage_tool("not-a-cli").unwrap_err().status, 400);
+    }
+
+    fn pricing_row(model_id: &str, display_name: &str) -> ModelPricing {
+        ModelPricing {
+            model_id: model_id.to_string(),
+            display_name: display_name.to_string(),
+            input_cost_per_million: "1".to_string(),
+            output_cost_per_million: "2".to_string(),
+            cache_read_cost_per_million: "0".to_string(),
+            cache_creation_cost_per_million: "0".to_string(),
+        }
+    }
+
+    #[test]
+    fn pricing_input_accepts_snake_case_strings_and_numbers() {
+        let pricing = parse_model_pricing_input(&json!({
+            "model_id": " demo-model ",
+            "display_name": " Demo ",
+            "input_cost_per_million": "1.25",
+            "output_cost_per_million": 2.5,
+            "cache_read_cost_per_million": "0.125",
+            "cache_creation_cost_per_million": 0,
+        }))
+        .unwrap();
+        assert_eq!(pricing.model_id, "demo-model");
+        assert_eq!(pricing.display_name, "Demo");
+        assert_eq!(pricing.input_cost_per_million, "1.25");
+        assert_eq!(pricing.output_cost_per_million, "2.5");
+        assert_eq!(pricing.cache_read_cost_per_million, "0.125");
+        assert_eq!(pricing.cache_creation_cost_per_million, "0");
+    }
+
+    #[test]
+    fn pricing_input_accepts_camel_case_and_short_aliases() {
+        let pricing = parse_model_pricing_input(&json!({
+            "modelId": "demo",
+            "displayName": "  ",
+            "input": "1",
+            "output": 2,
+            "cacheRead": "0.1",
+            "cacheWrite": "0.2",
+        }))
+        .unwrap();
+        assert_eq!(pricing.model_id, "demo");
+        // A blank display name falls back to the model id; the backend rejects
+        // an empty name, so this must be filled here rather than at the dialog.
+        assert_eq!(pricing.display_name, "demo");
+        assert_eq!(pricing.output_cost_per_million, "2");
+        assert_eq!(pricing.cache_read_cost_per_million, "0.1");
+        assert_eq!(pricing.cache_creation_cost_per_million, "0.2");
+
+        let pricing = parse_model_pricing_input(&json!({
+            "modelId": "demo",
+            "input": 1,
+            "output": 2,
+        }))
+        .unwrap();
+        assert_eq!(pricing.cache_read_cost_per_million, "0");
+        assert_eq!(pricing.cache_creation_cost_per_million, "0");
+    }
+
+    #[test]
+    fn pricing_input_rejects_unknown_fields_and_invalid_prices() {
+        let unknown = parse_model_pricing_input(&json!({
+            "model_id": "m",
+            "input": "1",
+            "output": "2",
+            "input_cost": "1",
+        }))
+        .unwrap_err();
+        assert_eq!(unknown.status, 400);
+        assert!(unknown.message.contains("Unknown model pricing field"));
+
+        for body in [
+            json!({"input": "1", "output": "2"}),
+            json!({"model_id": "  ", "input": "1", "output": "2"}),
+            json!({"model_id": "m", "output": "2"}),
+            json!({"model_id": "m", "input": "1"}),
+            json!({"model_id": "m", "input": "-1", "output": "2"}),
+            json!({"model_id": "m", "input": -1, "output": 2}),
+            json!({"model_id": "m", "input": "1e3", "output": "2"}),
+            json!({"model_id": "m", "input": "abc", "output": "2"}),
+            json!({"model_id": "m", "input": ".5", "output": "2"}),
+            json!({"model_id": "m", "input": "1", "output": "2", "cacheRead": "-0.1"}),
+            json!({"model_id": "m", "input": "1", "output": "2", "cache_write": true}),
+            json!({"model_id": 42, "input": "1", "output": "2"}),
+            json!([]),
+        ] {
+            let error = parse_model_pricing_input(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body} must be rejected");
+        }
+    }
+
+    #[test]
+    fn pricing_input_normalizes_leading_plus_and_rejects_overflowing_digits() {
+        let pricing = parse_model_pricing_input(&json!({
+            "model_id": "demo",
+            "input": "+1.5",
+            "output": "+2",
+        }))
+        .unwrap();
+        assert_eq!(pricing.input_cost_per_million, "1.5");
+        assert_eq!(pricing.output_cost_per_million, "2");
+
+        // A 400-digit number is unparseable as a `Decimal`; rejecting it here
+        // keeps the error a 400 instead of an upsert 500.
+        let huge = format!("1{}", "0".repeat(400));
+        let error = parse_model_pricing_input(&json!({
+            "model_id": "demo",
+            "input": huge,
+            "output": "2",
+        }))
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+
+    #[test]
+    fn pricing_dispatch_forwards_any_method_to_the_pricing_router() {
+        // `dispatch` selects the pricing router by tail only; the router then
+        // answers 405 for a known pricing path with an unsupported method.
+        assert!(is_pricing_tail("pricing"));
+        assert!(!is_pricing_tail("pricing-extra"));
+        assert!(!is_pricing_tail("settings"));
+
+        let parts = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        let error = pricing_route_error(&Method::PATCH, &parts(&["gateway", "pricing"]));
+        assert_eq!(error.status, 405);
+        assert_eq!(error.code, "method_not_allowed");
+    }
+
+    #[test]
+    fn pricing_list_filters_model_or_display_name_case_insensitively() {
+        let rows = vec![
+            pricing_row("GPT-5", "Flagship"),
+            pricing_row("claude-x", "Claude X"),
+        ];
+        assert_eq!(filter_model_pricing(rows.clone(), Some("  ")).len(), 2);
+        assert_eq!(filter_model_pricing(rows.clone(), None).len(), 2);
+
+        let filtered = filter_model_pricing(rows.clone(), Some("gpt"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].model_id, "GPT-5");
+
+        let filtered = filter_model_pricing(rows, Some("claude"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].display_name, "Claude X");
+    }
+
+    #[test]
+    fn pricing_delete_target_accepts_either_form_but_rejects_conflicts() {
+        let query = |value: &str| {
+            let mut map = HashMap::new();
+            map.insert("model".to_string(), value.to_string());
+            map
+        };
+
+        assert_eq!(
+            delete_model_pricing_target(&query(" gpt-5 "), None).unwrap(),
+            "gpt-5"
+        );
+        assert_eq!(
+            delete_model_pricing_target(&HashMap::new(), Some(" gpt-5 ")).unwrap(),
+            "gpt-5"
+        );
+        assert_eq!(
+            delete_model_pricing_target(&query("gpt-5"), Some("gpt-5")).unwrap(),
+            "gpt-5"
+        );
+        let empty_query = HashMap::new();
+        assert_eq!(
+            delete_model_pricing_target(&empty_query, Some("gpt-5")).unwrap(),
+            "gpt-5"
+        );
+
+        for (query, path) in [
+            (query("gpt-5"), Some("gpt-4")),
+            (HashMap::new(), None),
+            (query("  "), None),
+            (query(""), Some(" ")),
+        ] {
+            let error = delete_model_pricing_target(&query, path).unwrap_err();
+            assert_eq!(error.status, 400);
+        }
+    }
+
+    #[test]
+    fn pricing_paths_are_exact_and_report_405_for_known_leaves() {
+        let parts = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+
+        for parts_value in [
+            vec!["gateway", "pricing"],
+            vec!["gateway", "pricing", "resolve"],
+            vec!["gateway", "pricing", "sync"],
+            vec!["gateway", "pricing", "gpt-5"],
+        ] {
+            assert!(is_known_pricing_path(&parts(&parts_value)));
+            assert_eq!(
+                pricing_route_error(&Method::PATCH, &parts(&parts_value)).status,
+                405
+            );
+        }
+
+        for parts_value in [
+            vec!["gateway", "pricing", "a", "b"],
+            vec!["gateway", "pricing", "resolve", "extra"],
+            vec!["gateway"],
+        ] {
+            assert!(!is_known_pricing_path(&parts(&parts_value)));
+            assert_eq!(
+                pricing_route_error(&Method::PATCH, &parts(&parts_value)).status,
+                404
+            );
+        }
     }
 }

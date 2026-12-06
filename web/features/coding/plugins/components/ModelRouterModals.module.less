@@ -220,6 +220,64 @@
   white-space: nowrap;
 }
 
+/* Label + global-pricing source state, with the revert action on the right. */
+.costHeaderRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.costHeaderMain {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pricingStatus {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: var(--pl-radius-tag);
+  overflow: hidden;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pricingStatusLoading {
+  padding: 0;
+  color: var(--pl-text-muted);
+}
+
+.pricingStatusDirty {
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+}
+
+.pricingStatusExact {
+  background: var(--pl-success-bg);
+  color: var(--pl-success);
+}
+
+.pricingStatusFallback {
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+}
+
+.pricingStatusMissing {
+  padding: 0;
+  color: var(--pl-text-muted);
+}
+
 .costGrid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -231,6 +289,13 @@
   min-width: 0;
   flex-direction: column;
   gap: 6px;
+}
+
+.costHint {
+  margin: 0;
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .presetOption {
