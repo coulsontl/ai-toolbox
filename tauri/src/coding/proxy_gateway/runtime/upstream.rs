@@ -77,7 +77,8 @@ use crate::plugins::gateway_bridge::{
     self, PluginAccountStrategy, PluginGatewayBody, PluginModelInfo, PluginProviderRef,
 };
 use crate::plugins::model_router::{
-    self as model_router, is_model_router_provider, ModelRouteTarget, ModelRouterPolicy,
+    self as model_router, is_model_router_provider, matches_target_when, ModelRouteEvalContext,
+    ModelRouteTarget, ModelRouterPolicy,
 };
 use crate::plugins::middleware_rt::{
     AccountCandidate, AccountOutcome, EventOutcome, EventSession, HeaderMutations, MiddlewareState,
@@ -3425,11 +3426,35 @@ async fn forward_model_router_targets(
     refresh_health_registry(context);
 
     let session_key = model_router::extract_session_key(&request.headers, &request.body);
-    let targets = manager
-        .model_router()
-        .select_targets(&route_record, &policy, session_key.as_deref(), |target| {
-            !is_model_available(context, &model_router_health_key(route, target))
-        });
+    // Only routes that actually carry enabled conditions pay for the lazy
+    // request inspection (JSON parse, token estimate, feature scan).
+    let mut condition_context = model_router::route_has_enabled_conditions(&route_record).then(|| {
+        ModelRouteEvalContext::from_http_request(
+            source_protocol_from_route(route),
+            &route.forwarded_path,
+            route.query.as_deref(),
+            &request.headers,
+            &request.body,
+        )
+    });
+    let targets = manager.model_router().select_targets_matching(
+        &route_record,
+        &policy,
+        session_key.as_deref(),
+        |target| match condition_context.as_mut() {
+            Some(eval_context) => matches_target_when(target.when.as_ref(), eval_context),
+            None => true,
+        },
+        |target| !is_model_available(context, &model_router_health_key(route, target)),
+    );
+    if targets.is_empty() && route_record.targets.iter().any(|target| target.enabled) {
+        return plugin_failure_response(
+            route,
+            503,
+            "model_router_no_matching_targets",
+            "No model route channel matched the configured conditions for this request.",
+        );
+    }
 
     let settings = context.settings_snapshot();
     // Inherit the owning provider's billing metadata; fall back to the per-CLI
@@ -3672,8 +3697,6 @@ async fn forward_model_router_targets(
             response.attempt_count = attempt_count;
             response.provider_attempt_count = attempt_count;
             response.failover = attempt_count > 1;
-            // The response already carries the metadata from the success path;
-            // re-applying keeps both `last_failure` arms explicit.
             apply_billing_meta(&mut response);
             response
         }

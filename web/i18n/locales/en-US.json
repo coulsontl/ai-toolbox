@@ -7420,7 +7420,6 @@
         "targetsHint": "Priority starts at 0; lower numbers win. Within one priority, traffic is split by weight.",
         "targetChannel": "Channel",
         "targetModel": "Upstream model",
-        "protocol": "Protocol",
         "deleteColumn": "Delete",
         "priority": "Priority",
         "weight": "Weight",
@@ -7487,6 +7486,69 @@
         "tokenCount": "{{value}} tokens",
         "presetHint": "Picking a built-in preset fills the name, type and capability fields; you can also type any custom ID.",
         "addSuccess": "Model added. It has no channel rules yet — click the association pill in the list to wire upstream channels."
+      },
+      "conditions": {
+        "label": "Conditions",
+        "configure": "Configure conditions",
+        "fieldLabel": "Field",
+        "operatorLabel": "Operator",
+        "enabled": "Enabled",
+        "logic": "Logic",
+        "logicAnd": "Match all",
+        "logicOr": "Match any",
+        "addCondition": "Add condition",
+        "removeCondition": "Remove this condition",
+        "emptyHint": "Add conditions to gate which requests use this rule; the draft is kept while enabled is off.",
+        "promptTokensPlaceholder": "Enter token threshold",
+        "headerNamePlaceholder": "Header name, e.g. X-Model",
+        "headerValuePlaceholder": "Header value",
+        "dailyTimeHint": "Matches local time on this machine; overnight ranges such as 22:00-06:00 are supported.",
+        "nestedHint": "This rule contains nested condition groups or unknown fields; this editor supports one group only. Saving as-is keeps the stored tree intact — converting to a single group flattens nested AND/OR levels (which can change match semantics) and drops unknown fields.",
+        "readonlySummary": "Saved conditions",
+        "convertToSingleGroup": "Convert to a single group",
+        "fields": {
+          "promptTokens": "Prompt tokens",
+          "stream": "Stream",
+          "hasImage": "Has image",
+          "hasVideo": "Has video",
+          "hasDocument": "Has document",
+          "hasAudio": "Has audio",
+          "requestFormat": "Request format",
+          "reasoningEffort": "Reasoning effort",
+          "dailyTime": "Daily time",
+          "requestHeader": "Request header"
+        },
+        "operators": {
+          "lt": "< Less than",
+          "lte": "<= Less than or equal",
+          "gt": "> Greater than",
+          "gte": ">= Greater than or equal",
+          "eq": "= Equals",
+          "ne": "!= Not equal",
+          "within": "Within",
+          "notWithin": "Not within",
+          "contains": "Contains",
+          "notContains": "Does not contain",
+          "startWith": "Starts with",
+          "endWith": "Ends with"
+        },
+        "values": {
+          "yes": "Yes",
+          "no": "No"
+        },
+        "errors": {
+          "noConditions": "An enabled condition gate needs at least one complete condition.",
+          "operator": "Condition {{index}}: choose a valid operator for this condition.",
+          "promptTokens": "Condition {{index}}: prompt tokens must be a whole number of 0 or more.",
+          "boolean": "Condition {{index}}: choose yes or no.",
+          "requestFormat": "Condition {{index}}: choose a supported request format.",
+          "reasoningEffort": "Condition {{index}}: enter a reasoning effort.",
+          "dailyTimeFormat": "Condition {{index}}: use the HH:mm-HH:mm time range format.",
+          "dailyTimeRange": "Condition {{index}}: the time range start and end must differ.",
+          "headerName": "Condition {{index}}: enter the request header name.",
+          "headerValue": "Condition {{index}}: enter the request header value.",
+          "rule": "Rule {{rule}}: {{message}}"
+        }
       },
       "import": {
         "title": "Import models from plugin channels",
@@ -7570,7 +7632,8 @@
         "emptyRulesHint": "This model is enabled but has no channel rules. After saving it stays out of the catalog and requests return 404.",
         "noRules": "No channel rules yet. This model will not appear in the catalog.",
         "previewFilterPlaceholder": "Filter by channel name...",
-        "previewFilterEmpty": "No channels match the filter"
+        "previewFilterEmpty": "No channels match the filter",
+        "loadingChannel": "Loading channel…"
       }
     },
     "market": {

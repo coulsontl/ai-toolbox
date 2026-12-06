@@ -10,8 +10,12 @@ import type { TFunction } from 'i18next';
 import type { PresetModel } from '@/constants/presetModels';
 import type {
   ModelPricing,
+  ModelRouteCondition,
+  ModelRouteConditionLogic,
+  ModelRouteConditionOperator,
   ModelRouteModelType,
   ModelRouteTarget,
+  ModelRouteTargetWhen,
   PluginModelRouteCard,
   PluginModelRouteResolvedPricing,
   PluginProviderModel,
@@ -957,4 +961,633 @@ export function presetModelToRouteFields(
       outputModalities,
     },
   };
+}
+
+// ---- target conditions ------------------------------------------------------
+
+/** Request formats this gateway exposes; the raw value is stored as-is. */
+export const MODEL_ROUTE_REQUEST_FORMATS = [
+  'openai/chat_completions',
+  'openai/responses',
+  'openai/responses_compact',
+  'anthropic/messages',
+  'gemini/contents',
+] as const;
+
+export type ModelRouteRequestFormat = (typeof MODEL_ROUTE_REQUEST_FORMATS)[number];
+
+/** Header names suggested by the editor; custom names stay allowed. */
+export const MODEL_ROUTE_HEADER_SUGGESTIONS = [
+  'User-Agent',
+  'X-Model',
+  'X-Request-Id',
+  'X-Trace-Id',
+  'Accept',
+  'Accept-Language',
+  'Content-Type',
+  'Origin',
+  'Referer',
+  'X-Session-Id',
+] as const;
+
+/** Editable field keys; `request_header` expands to `request_header.<Name>`. */
+export const MODEL_ROUTE_CONDITION_FIELD_KEYS = [
+  'prompt_tokens',
+  'stream',
+  'has_image',
+  'has_video',
+  'has_document',
+  'has_audio',
+  'request_format',
+  'reasoning_effort',
+  'daily_time',
+  'request_header',
+] as const;
+
+export type ModelRouteConditionFieldKey = (typeof MODEL_ROUTE_CONDITION_FIELD_KEYS)[number];
+
+/** `HH:mm-HH:mm` on a 24-hour clock. */
+export const MODEL_ROUTE_DAILY_TIME_PATTERN =
+  /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/;
+
+const REQUEST_HEADER_FIELD_PREFIX = 'request_header.';
+
+const MODEL_ROUTE_REQUEST_FORMAT_SET: ReadonlySet<string> =
+  new Set(MODEL_ROUTE_REQUEST_FORMATS);
+
+const MODEL_ROUTE_CONDITION_OPERATORS: Readonly<
+  Record<ModelRouteConditionFieldKey, readonly ModelRouteConditionOperator[]>
+> = {
+  prompt_tokens: ['lt', 'lte', 'gt', 'gte', 'eq', 'ne'],
+  stream: ['eq', 'ne'],
+  has_image: ['eq', 'ne'],
+  has_video: ['eq', 'ne'],
+  has_document: ['eq', 'ne'],
+  has_audio: ['eq', 'ne'],
+  request_format: ['eq', 'ne'],
+  reasoning_effort: ['eq', 'ne'],
+  daily_time: ['within', 'not_within'],
+  request_header: ['eq', 'ne', 'contains', 'not_contains', 'start_with', 'end_with'],
+};
+
+/** Value accepted while editing; `null` means the input is currently empty. */
+export type ModelRouteConditionDraftValue = string | number | boolean | null;
+
+/** One editable condition row. `headerName` only applies to request headers. */
+export interface ModelRouteConditionDraft {
+  field: ModelRouteConditionFieldKey;
+  headerName: string;
+  operator: ModelRouteConditionOperator;
+  value: ModelRouteConditionDraftValue;
+}
+
+/**
+ * Editor state for one rule's condition gate.
+ *
+ * `nested` marks a stored tree this single-group editor cannot represent
+ * (nested groups or an unknown field). `original` is passed through unchanged
+ * until the user explicitly converts it to a single group.
+ */
+export interface ModelRouteTargetWhenDraft {
+  enabled: boolean;
+  logic: ModelRouteConditionLogic;
+  conditions: ModelRouteConditionDraft[];
+  nested: boolean;
+  original: ModelRouteCondition | null;
+}
+
+export type ModelRouteTargetWhenValidationErrorCode =
+  | 'noConditions'
+  | 'operator'
+  | 'promptTokens'
+  | 'boolean'
+  | 'requestFormat'
+  | 'reasoningEffort'
+  | 'dailyTimeFormat'
+  | 'dailyTimeRange'
+  | 'headerName'
+  | 'headerValue';
+
+export interface ModelRouteTargetWhenValidationError {
+  code: ModelRouteTargetWhenValidationErrorCode;
+  /** Zero-based index of the offending row; absent for group-level errors. */
+  index?: number;
+}
+
+/** Blank draft used for a new rule and for rules without a saved gate. */
+export function createEmptyModelRouteTargetWhenDraft(): ModelRouteTargetWhenDraft {
+  return {
+    enabled: false,
+    logic: 'and',
+    conditions: [],
+    nested: false,
+    original: null,
+  };
+}
+
+function isModelRouteConditionFieldKey(value: string): value is ModelRouteConditionFieldKey {
+  return (MODEL_ROUTE_CONDITION_FIELD_KEYS as readonly string[]).includes(value);
+}
+
+/** Map a stored field (`request_header.<Name>`) to the editor's field key. */
+export function getModelRouteConditionFieldKey(
+  field?: string | null,
+): ModelRouteConditionFieldKey | null {
+  const trimmed = field?.trim() ?? '';
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed === 'request_header' || trimmed.startsWith(REQUEST_HEADER_FIELD_PREFIX)) {
+    return 'request_header';
+  }
+  return isModelRouteConditionFieldKey(trimmed) ? trimmed : null;
+}
+
+function getRequestHeaderName(field?: string | null): string {
+  const trimmed = field?.trim() ?? '';
+  return trimmed.startsWith(REQUEST_HEADER_FIELD_PREFIX)
+    ? trimmed.slice(REQUEST_HEADER_FIELD_PREFIX.length).trim()
+    : '';
+}
+
+/** Operators the editor offers for one field, in display order. */
+export function getAllowedOperatorsForConditionField(
+  field: ModelRouteConditionFieldKey,
+): ModelRouteConditionOperator[] {
+  return [...MODEL_ROUTE_CONDITION_OPERATORS[field]];
+}
+
+/** A fresh row when the user picks (or adds) a field. */
+export function getDefaultConditionItemForField(
+  field: ModelRouteConditionFieldKey,
+): ModelRouteConditionDraft {
+  switch (field) {
+    case 'prompt_tokens':
+      return { field, headerName: '', operator: 'lt', value: null };
+    case 'stream':
+    case 'has_image':
+    case 'has_video':
+    case 'has_document':
+    case 'has_audio':
+      return { field, headerName: '', operator: 'eq', value: true };
+    case 'request_format':
+      return {
+        field,
+        headerName: '',
+        operator: 'eq',
+        value: 'openai/chat_completions',
+      };
+    case 'reasoning_effort':
+      return { field, headerName: '', operator: 'eq', value: 'high' };
+    case 'daily_time':
+      return { field, headerName: '', operator: 'within', value: '09:00-18:00' };
+    default:
+      return { field: 'request_header', headerName: '', operator: 'eq', value: '' };
+  }
+}
+
+/**
+ * True when a stored tree contains a group below the root.
+ *
+ * The editor owns exactly one group of leaf conditions, so anything deeper is
+ * preserved read-only instead of being flattened implicitly.
+ */
+export function isNestedModelRouteCondition(
+  condition?: ModelRouteCondition | null,
+): boolean {
+  if (!condition || condition.type !== 'group') {
+    return false;
+  }
+  return (condition.conditions ?? []).some(
+    (nested) => nested.type === 'group' || isNestedModelRouteCondition(nested),
+  );
+}
+
+function draftConditionFromStoredCondition(
+  condition: ModelRouteCondition,
+): ModelRouteConditionDraft | null {
+  const field = getModelRouteConditionFieldKey(condition.field);
+  if (!field) {
+    return null;
+  }
+  const fallback = getDefaultConditionItemForField(field);
+  const operator = getAllowedOperatorsForConditionField(field)
+    .find((candidate) => candidate === condition.operator) ?? fallback.operator;
+  const headerName = field === 'request_header' ? getRequestHeaderName(condition.field) : '';
+  let value: ModelRouteConditionDraftValue = fallback.value;
+  switch (field) {
+    case 'prompt_tokens':
+      if (typeof condition.value === 'number') {
+        value = condition.value;
+      }
+      break;
+    case 'stream':
+    case 'has_image':
+    case 'has_video':
+    case 'has_document':
+    case 'has_audio':
+      if (typeof condition.value === 'boolean') {
+        value = condition.value;
+      }
+      break;
+    default:
+      if (typeof condition.value === 'string') {
+        value = condition.value;
+      }
+  }
+  return { field, headerName, operator, value };
+}
+
+/** Convert a stored gate into editor state. */
+export function draftFromTargetWhen(
+  when?: ModelRouteTargetWhen | null,
+): ModelRouteTargetWhenDraft {
+  const enabled = Boolean(when?.enabled);
+  const condition = when?.condition ?? null;
+  if (!condition) {
+    return { ...createEmptyModelRouteTargetWhenDraft(), enabled };
+  }
+  const logic: ModelRouteConditionLogic = condition.logic === 'or' ? 'or' : 'and';
+  const preserve = (): ModelRouteTargetWhenDraft => ({
+    enabled,
+    logic,
+    conditions: [],
+    nested: true,
+    original: condition,
+  });
+  if (isNestedModelRouteCondition(condition)) {
+    return preserve();
+  }
+  const leafConditions = condition.type === 'group'
+    ? condition.conditions ?? []
+    : [condition];
+  const conditions: ModelRouteConditionDraft[] = [];
+  for (const leaf of leafConditions) {
+    if (leaf.type === 'group') {
+      return preserve();
+    }
+    const item = draftConditionFromStoredCondition(leaf);
+    if (!item) {
+      return preserve();
+    }
+    conditions.push(item);
+  }
+  return { enabled, logic, conditions, nested: false, original: null };
+}
+
+function isValidDailyTimeRange(value: string): boolean {
+  const trimmed = value.trim();
+  if (!MODEL_ROUTE_DAILY_TIME_PATTERN.test(trimmed)) {
+    return false;
+  }
+  const [start, end] = trimmed.split('-');
+  return start !== end;
+}
+
+function isValidRequestHeaderName(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && !/[\s:\u0000-\u001f\u007f]/.test(trimmed);
+}
+
+function isCompleteConditionDraftItem(item: ModelRouteConditionDraft): boolean {
+  if (!getAllowedOperatorsForConditionField(item.field).includes(item.operator)) {
+    return false;
+  }
+  switch (item.field) {
+    case 'prompt_tokens':
+      return typeof item.value === 'number'
+        && Number.isInteger(item.value)
+        && item.value >= 0;
+    case 'stream':
+    case 'has_image':
+    case 'has_video':
+    case 'has_document':
+    case 'has_audio':
+      return typeof item.value === 'boolean';
+    case 'request_format':
+      return typeof item.value === 'string' && MODEL_ROUTE_REQUEST_FORMAT_SET.has(item.value);
+    case 'reasoning_effort':
+      return typeof item.value === 'string' && item.value.trim().length > 0;
+    case 'daily_time':
+      return typeof item.value === 'string' && isValidDailyTimeRange(item.value);
+    default:
+      return isValidRequestHeaderName(item.headerName)
+        && typeof item.value === 'string'
+        && item.value.trim().length > 0;
+  }
+}
+
+function conditionFromDraftItem(
+  item: ModelRouteConditionDraft,
+): ModelRouteCondition | null {
+  if (!isCompleteConditionDraftItem(item)) {
+    return null;
+  }
+  const field = item.field === 'request_header'
+    ? `${REQUEST_HEADER_FIELD_PREFIX}${item.headerName.trim()}`
+    : item.field;
+  let value: string | number | boolean;
+  if (item.field === 'prompt_tokens') {
+    value = Number(item.value);
+  } else if (typeof item.value === 'string') {
+    value = item.value.trim();
+  } else {
+    value = Boolean(item.value);
+  }
+  return { type: 'condition', field, operator: item.operator, value };
+}
+
+/**
+ * Serialize editor state for the upsert payload.
+ *
+ * Incomplete rows are dropped. An empty gate becomes `null`, while a disabled
+ * gate with a usable draft still sends its condition so it can be toggled on
+ * later without retyping. Nested trees round-trip untouched.
+ */
+export function targetWhenFromDraft(
+  draft: ModelRouteTargetWhenDraft,
+): ModelRouteTargetWhen | null {
+  if (draft.nested) {
+    if (!draft.enabled && !draft.original) {
+      return null;
+    }
+    return { enabled: draft.enabled, condition: draft.original };
+  }
+  const conditions = draft.conditions
+    .map(conditionFromDraftItem)
+    .filter((item): item is ModelRouteCondition => item !== null);
+  if (!draft.enabled && conditions.length === 0) {
+    return null;
+  }
+  return {
+    enabled: draft.enabled,
+    condition: conditions.length > 0
+      ? { type: 'group', logic: draft.logic, conditions }
+      : null,
+  };
+}
+
+/** Collect every leaf condition in display order, dropping group wrappers. */
+export function flattenModelRouteConditions(
+  condition?: ModelRouteCondition | null,
+): ModelRouteCondition[] {
+  if (!condition) {
+    return [];
+  }
+  if (condition.type === 'group') {
+    return (condition.conditions ?? []).flatMap(
+      (nested) => flattenModelRouteConditions(nested),
+    );
+  }
+  return [condition];
+}
+
+/** Number of leaf conditions, including those inside preserved nested groups. */
+export function countModelRouteConditions(
+  condition?: ModelRouteCondition | null,
+): number {
+  return flattenModelRouteConditions(condition).length;
+}
+
+/**
+ * Explicit user action for a nested tree: flatten every leaf into one group.
+ *
+ * Unknown fields are dropped because the single-group editor cannot represent
+ * them; the caller only offers this after the user confirms the conversion.
+ */
+export function convertModelRouteTargetWhenDraftToSingleGroup(
+  draft: ModelRouteTargetWhenDraft,
+): ModelRouteTargetWhenDraft {
+  if (!draft.nested) {
+    return draft;
+  }
+  const conditions = flattenModelRouteConditions(draft.original)
+    .map((condition) => draftConditionFromStoredCondition(condition))
+    .filter((item): item is ModelRouteConditionDraft => item !== null);
+  return {
+    enabled: draft.enabled,
+    logic: draft.logic,
+    conditions,
+    nested: false,
+    original: null,
+  };
+}
+
+/** Localized field label; request-header fields share one label. */
+export function modelRouteConditionFieldLabel(
+  field: string | undefined,
+  t: TFunction,
+): string {
+  const key = getModelRouteConditionFieldKey(field);
+  if (!key) {
+    return field?.trim() ?? '';
+  }
+  switch (key) {
+    case 'prompt_tokens':
+      return t('plugins.routes.conditions.fields.promptTokens');
+    case 'stream':
+      return t('plugins.routes.conditions.fields.stream');
+    case 'has_image':
+      return t('plugins.routes.conditions.fields.hasImage');
+    case 'has_video':
+      return t('plugins.routes.conditions.fields.hasVideo');
+    case 'has_document':
+      return t('plugins.routes.conditions.fields.hasDocument');
+    case 'has_audio':
+      return t('plugins.routes.conditions.fields.hasAudio');
+    case 'request_format':
+      return t('plugins.routes.conditions.fields.requestFormat');
+    case 'reasoning_effort':
+      return t('plugins.routes.conditions.fields.reasoningEffort');
+    case 'daily_time':
+      return t('plugins.routes.conditions.fields.dailyTime');
+    default:
+      return t('plugins.routes.conditions.fields.requestHeader');
+  }
+}
+
+/** Localized operator label; unknown stored values pass through. */
+export function modelRouteConditionOperatorLabel(
+  operator: string | undefined,
+  t: TFunction,
+): string {
+  switch (operator) {
+    case 'lt':
+      return t('plugins.routes.conditions.operators.lt');
+    case 'lte':
+      return t('plugins.routes.conditions.operators.lte');
+    case 'gt':
+      return t('plugins.routes.conditions.operators.gt');
+    case 'gte':
+      return t('plugins.routes.conditions.operators.gte');
+    case 'eq':
+      return t('plugins.routes.conditions.operators.eq');
+    case 'ne':
+      return t('plugins.routes.conditions.operators.ne');
+    case 'within':
+      return t('plugins.routes.conditions.operators.within');
+    case 'not_within':
+      return t('plugins.routes.conditions.operators.notWithin');
+    case 'contains':
+      return t('plugins.routes.conditions.operators.contains');
+    case 'not_contains':
+      return t('plugins.routes.conditions.operators.notContains');
+    case 'start_with':
+      return t('plugins.routes.conditions.operators.startWith');
+    case 'end_with':
+      return t('plugins.routes.conditions.operators.endWith');
+    default:
+      return operator?.trim() ?? '';
+  }
+}
+
+export function modelRouteConditionBooleanLabel(value: boolean, t: TFunction): string {
+  return value
+    ? t('plugins.routes.conditions.values.yes')
+    : t('plugins.routes.conditions.values.no');
+}
+
+function formatConditionLeaf(condition: ModelRouteCondition, t: TFunction): string {
+  const field = condition.field ?? '';
+  const fieldLabel = modelRouteConditionFieldLabel(field, t);
+  // Select labels keep the symbolic form (`< 小于`); summaries read better
+  // without repeating the symbol before the localized comparison.
+  const operatorLabel = modelRouteConditionOperatorLabel(condition.operator, t)
+    .replace(/^[<>=!]+\s+/, '');
+  if (!fieldLabel || !operatorLabel) {
+    return '';
+  }
+  const rawValue = condition.value;
+  const valueLabel = typeof rawValue === 'boolean'
+    ? modelRouteConditionBooleanLabel(rawValue, t)
+    : rawValue == null
+      ? ''
+      : String(rawValue);
+  if (getModelRouteConditionFieldKey(field) === 'request_header') {
+    const headerName = getRequestHeaderName(field);
+    return `${fieldLabel} ${headerName} ${operatorLabel} ${valueLabel}`.trim();
+  }
+  return `${fieldLabel} ${operatorLabel} ${valueLabel}`.trim();
+}
+
+function formatConditionNode(condition: ModelRouteCondition, t: TFunction): string {
+  if (condition.type !== 'group') {
+    return formatConditionLeaf(condition, t);
+  }
+  const logicLabel = condition.logic === 'or'
+    ? t('plugins.routes.conditions.logicOr')
+    : t('plugins.routes.conditions.logicAnd');
+  const parts = (condition.conditions ?? [])
+    .map((nested) => formatConditionNode(nested, t))
+    .filter((part) => part.length > 0);
+  const joined = parts.join(` ${logicLabel} `);
+  return parts.length > 1 ? `(${joined})` : joined;
+}
+
+/**
+ * Human-readable condition summary used by tooltips.
+ *
+ * The root group is joined without parentheses; nested groups keep them so the
+ * logic precedence stays visible.
+ */
+export function formatModelRouteConditionSummary(
+  condition: ModelRouteCondition | null | undefined,
+  t: TFunction,
+): string {
+  if (!condition) {
+    return '';
+  }
+  if (condition.type !== 'group') {
+    return formatConditionLeaf(condition, t);
+  }
+  const logicLabel = condition.logic === 'or'
+    ? t('plugins.routes.conditions.logicOr')
+    : t('plugins.routes.conditions.logicAnd');
+  return (condition.conditions ?? [])
+    .map((nested) => formatConditionNode(nested, t))
+    .filter((part) => part.length > 0)
+    .join(` ${logicLabel} `);
+}
+
+/**
+ * Validate an enabled gate.
+ *
+ * A disabled gate is always valid because its draft is retained for later.
+ * The first offending row is returned so the editor can focus the exact
+ * condition and show a specific message.
+ */
+export function validateModelRouteTargetWhen(
+  draft: ModelRouteTargetWhenDraft,
+): ModelRouteTargetWhenValidationError | null {
+  if (draft.nested) {
+    if (draft.enabled && !draft.original) {
+      return { code: 'noConditions' };
+    }
+    return null;
+  }
+  if (!draft.enabled) {
+    return null;
+  }
+  if (draft.conditions.length === 0) {
+    return { code: 'noConditions' };
+  }
+  for (let index = 0; index < draft.conditions.length; index += 1) {
+    const item = draft.conditions[index];
+    if (!getAllowedOperatorsForConditionField(item.field).includes(item.operator)) {
+      return { code: 'operator', index };
+    }
+    switch (item.field) {
+      case 'prompt_tokens':
+        if (
+          typeof item.value !== 'number'
+          || !Number.isInteger(item.value)
+          || item.value < 0
+        ) {
+          return { code: 'promptTokens', index };
+        }
+        break;
+      case 'stream':
+      case 'has_image':
+      case 'has_video':
+      case 'has_document':
+      case 'has_audio':
+        if (typeof item.value !== 'boolean') {
+          return { code: 'boolean', index };
+        }
+        break;
+      case 'request_format':
+        if (
+          typeof item.value !== 'string'
+          || !MODEL_ROUTE_REQUEST_FORMAT_SET.has(item.value)
+        ) {
+          return { code: 'requestFormat', index };
+        }
+        break;
+      case 'reasoning_effort':
+        if (typeof item.value !== 'string' || item.value.trim().length === 0) {
+          return { code: 'reasoningEffort', index };
+        }
+        break;
+      case 'daily_time': {
+        const trimmed = typeof item.value === 'string' ? item.value.trim() : '';
+        if (!MODEL_ROUTE_DAILY_TIME_PATTERN.test(trimmed)) {
+          return { code: 'dailyTimeFormat', index };
+        }
+        const [start, end] = trimmed.split('-');
+        if (start === end) {
+          return { code: 'dailyTimeRange', index };
+        }
+        break;
+      }
+      case 'request_header':
+        if (!isValidRequestHeaderName(item.headerName)) {
+          return { code: 'headerName', index };
+        }
+        if (typeof item.value !== 'string' || item.value.trim().length === 0) {
+          return { code: 'headerValue', index };
+        }
+        break;
+    }
+  }
+  return null;
 }

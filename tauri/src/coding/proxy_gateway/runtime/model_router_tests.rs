@@ -22,8 +22,8 @@ use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
 use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
 use crate::plugins::model_router::{
-    set_model_route_enabled, upsert_model_route, ModelRouteTargetInput, PluginModelRouteRecord,
-    PluginModelRouteUpsertInput,
+    set_model_route_enabled, upsert_model_route, ModelRouteTargetInput, ModelRouteTargetWhen,
+    PluginModelRouteRecord, PluginModelRouteUpsertInput,
 };
 
 type TestSenderResult = Result<DebugHttpResponse, (String, GatewayFailureKind)>;
@@ -130,6 +130,29 @@ fn target_with_id(
         id: Some(id.to_string()),
         ..target(provider_id, weight, priority)
     }
+}
+
+fn when(condition: Value) -> ModelRouteTargetWhen {
+    ModelRouteTargetWhen {
+        enabled: true,
+        condition: Some(serde_json::from_value(condition).expect("condition json")),
+    }
+}
+
+fn target_with_when(
+    provider_id: &str,
+    weight: u32,
+    priority: i32,
+    when: ModelRouteTargetWhen,
+) -> ModelRouteTargetInput {
+    ModelRouteTargetInput {
+        when: Some(when),
+        ..target(provider_id, weight, priority)
+    }
+}
+
+fn chat_body(value: Value) -> Vec<u8> {
+    serde_json::to_vec(&value).expect("chat body")
 }
 
 fn install_route(
@@ -1238,4 +1261,505 @@ fn model_router_preserves_each_targets_protocol_url_and_vendor_model_id() {
             "{provider_id}"
         );
     }
+}
+
+#[test]
+fn model_router_conditions_split_targets_by_estimated_prompt_tokens() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-short"),
+        provider_row("channel-long"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-short",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "prompt_tokens",
+                    "operator": "lt",
+                    "value": 10,
+                })),
+            ),
+            target_with_when(
+                "channel-long",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "prompt_tokens",
+                    "operator": "gte",
+                    "value": 10,
+                })),
+            ),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let short = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(short.status_code, 200);
+    assert_eq!(short.provider_id.as_deref(), Some("channel-short"));
+
+    let long_body = chat_body(json!({
+        "model": "smart-model",
+        "messages": [{ "role": "user", "content": "a".repeat(400) }],
+    }));
+    let long = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            &long_body,
+        ),
+        &context,
+    ));
+    assert_eq!(long.status_code, 200);
+    assert_eq!(long.provider_id.as_deref(), Some("channel-long"));
+}
+
+#[test]
+fn model_router_conditions_match_multimodal_content() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-text"),
+        provider_row("channel-image"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-text",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "has_image",
+                    "operator": "eq",
+                    "value": false,
+                })),
+            ),
+            target_with_when(
+                "channel-image",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "has_image",
+                    "operator": "eq",
+                    "value": true,
+                })),
+            ),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let text = send_chat(&context, None);
+    assert_eq!(text.status_code, 200);
+    assert_eq!(text.provider_id.as_deref(), Some("channel-text"));
+
+    let image_body = chat_body(json!({
+        "model": "smart-model",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "describe this" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+            ],
+        }],
+    }));
+    let image = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            &image_body,
+        ),
+        &context,
+    ));
+    assert_eq!(image.status_code, 200);
+    assert_eq!(image.provider_id.as_deref(), Some("channel-image"));
+}
+
+#[test]
+fn model_router_conditions_match_the_stream_flag() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-plain"),
+        provider_row("channel-stream"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-plain",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "stream",
+                    "operator": "eq",
+                    "value": false,
+                })),
+            ),
+            target_with_when(
+                "channel-stream",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "stream",
+                    "operator": "eq",
+                    "value": true,
+                })),
+            ),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let plain = send_chat(&context, None);
+    assert_eq!(plain.status_code, 200);
+    assert_eq!(plain.provider_id.as_deref(), Some("channel-plain"));
+
+    let stream_body = chat_body(json!({
+        "model": "smart-model",
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    let stream = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            &stream_body,
+        ),
+        &context,
+    ));
+    assert_eq!(stream.status_code, 200);
+    assert_eq!(stream.provider_id.as_deref(), Some("channel-stream"));
+}
+
+#[test]
+fn model_router_conditions_match_the_request_format() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-chat"),
+        provider_row("channel-responses"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-chat",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "request_format",
+                    "operator": "eq",
+                    "value": "openai/chat_completions",
+                })),
+            ),
+            target_with_when(
+                "channel-responses",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "request_format",
+                    "operator": "eq",
+                    "value": "openai/responses",
+                })),
+            ),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let chat = send_chat(&context, None);
+    assert_eq!(chat.status_code, 200);
+    assert_eq!(chat.provider_id.as_deref(), Some("channel-chat"));
+
+    let responses = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/responses",
+            br#"{"model":"smart-model","input":"hello"}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(responses.status_code, 200);
+    assert_eq!(responses.provider_id.as_deref(), Some("channel-responses"));
+}
+
+#[test]
+fn model_router_conditions_match_reasoning_effort() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-low"),
+        provider_row("channel-high"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-low",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "reasoning_effort",
+                    "operator": "eq",
+                    "value": "low",
+                })),
+            ),
+            target_with_when(
+                "channel-high",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "reasoning_effort",
+                    "operator": "eq",
+                    "value": "high",
+                })),
+            ),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let low_body = chat_body(json!({
+        "model": "smart-model",
+        "reasoning_effort": "LOW",
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    let low = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            &low_body,
+        ),
+        &context,
+    ));
+    assert_eq!(low.status_code, 200);
+    assert_eq!(low.provider_id.as_deref(), Some("channel-low"));
+
+    let high_body = chat_body(json!({
+        "model": "smart-model",
+        "reasoning": { "effort": " high " },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    let high = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            &high_body,
+        ),
+        &context,
+    ));
+    assert_eq!(high.status_code, 200);
+    assert_eq!(high.provider_id.as_deref(), Some("channel-high"));
+}
+
+#[test]
+fn model_router_conditions_match_request_headers() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-default"),
+        provider_row("channel-premium"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-premium",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "request_header.x-magpie-tier",
+                    "operator": "eq",
+                    "value": "premium",
+                })),
+            ),
+            // A lower priority target without conditions serves every other
+            // request.
+            target("channel-default", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let default = send_chat(&context, None);
+    assert_eq!(default.status_code, 200);
+    assert_eq!(default.provider_id.as_deref(), Some("channel-default"));
+
+    let mut premium_request = chat_request(None);
+    premium_request
+        .headers
+        .push(("X-Magpie-Tier".to_string(), "premium".to_string()));
+    let premium = tauri::async_runtime::block_on(route_request(&premium_request, &context));
+    assert_eq!(premium.status_code, 200);
+    assert_eq!(premium.provider_id.as_deref(), Some("channel-premium"));
+}
+
+#[test]
+fn model_router_sticky_session_moves_when_conditions_stop_matching() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-text"),
+        provider_row("channel-image"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-text",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "has_image",
+                    "operator": "eq",
+                    "value": false,
+                })),
+            ),
+            target_with_when(
+                "channel-image",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "has_image",
+                    "operator": "eq",
+                    "value": true,
+                })),
+            ),
+        ],
+    );
+
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    // Bind the session to the text-only channel.
+    let first = send_chat(&context, Some("conditional-session"));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-text"));
+
+    // The same session now sends an image request: the sticky channel no
+    // longer matches, so the router must fall through to the image channel.
+    let image_body = chat_body(json!({
+        "model": "smart-model",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+            ],
+        }],
+    }));
+    let mut image_request = debug_request(
+        "POST",
+        "/plugin/model-router/v1/chat/completions",
+        &image_body,
+    );
+    image_request
+        .headers
+        .push(("x-session-id".to_string(), "conditional-session".to_string()));
+    let image = tauri::async_runtime::block_on(route_request(&image_request, &context));
+    assert_eq!(image.status_code, 200);
+    assert_eq!(image.provider_id.as_deref(), Some("channel-image"));
+    assert_eq!(image.attempt_count, 1);
+}
+
+#[test]
+fn model_router_returns_503_when_no_enabled_target_matches_conditions() {
+    let (_dir, db, context) = setup(vec![
+        provider_row("channel-image"),
+        provider_row("channel-stream"),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_when(
+                "channel-image",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "has_image",
+                    "operator": "eq",
+                    "value": true,
+                })),
+            ),
+            target_with_when(
+                "channel-stream",
+                100,
+                0,
+                when(json!({
+                    "type": "condition",
+                    "field": "stream",
+                    "operator": "eq",
+                    "value": true,
+                })),
+            ),
+        ],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 503);
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("model_router_no_matching_targets")
+    );
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "model_router_no_matching_targets");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

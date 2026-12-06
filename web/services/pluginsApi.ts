@@ -579,6 +579,57 @@ export type ModelRouterDefaultStickyMode =
   | 'disabled'
   | 'prefer_previous_channel';
 
+/** How the conditions under one upstream rule combine. */
+export type ModelRouteConditionLogic = 'and' | 'or';
+
+/** Built-in request properties a model-route condition can inspect. */
+export type ModelRouteBuiltinConditionField =
+  | 'prompt_tokens'
+  | 'stream'
+  | 'has_image'
+  | 'has_video'
+  | 'has_document'
+  | 'has_audio'
+  | 'request_format'
+  | 'reasoning_effort'
+  | 'daily_time';
+
+/** Condition field; request headers are stored as `request_header.<Name>`. */
+export type ModelRouteConditionField =
+  | ModelRouteBuiltinConditionField
+  | `request_header.${string}`;
+
+/** Comparison an upstream condition applies to its field and value. */
+export type ModelRouteConditionOperator =
+  | 'lt'
+  | 'lte'
+  | 'gt'
+  | 'gte'
+  | 'eq'
+  | 'ne'
+  | 'within'
+  | 'not_within'
+  | 'contains'
+  | 'not_contains'
+  | 'start_with'
+  | 'end_with';
+
+/** One condition tree node: a leaf comparison or a nested group. */
+export interface ModelRouteCondition {
+  type: 'condition' | 'group';
+  logic?: ModelRouteConditionLogic;
+  conditions?: ModelRouteCondition[];
+  field?: string;
+  operator?: ModelRouteConditionOperator | string;
+  value?: string | number | boolean;
+}
+
+/** Optional request-condition gate attached to one upstream rule. */
+export interface ModelRouteTargetWhen {
+  enabled: boolean;
+  condition?: ModelRouteCondition | null;
+}
+
 /** One upstream channel rule under a routed model. */
 export interface ModelRouteTarget {
   id: string;
@@ -588,6 +639,8 @@ export interface ModelRouteTarget {
   priority: number;
   weight: number;
   enabled: boolean;
+  /** Optional request-condition gate; absent on older stored rules. */
+  when?: ModelRouteTargetWhen | null;
 }
 
 /** One upstream rule as written by the editor; `id` is absent for new rules. */
@@ -599,6 +652,8 @@ export interface ModelRouteTargetInput {
   priority?: number;
   weight?: number;
   enabled?: boolean;
+  /** `null` clears a previously stored condition gate. */
+  when?: ModelRouteTargetWhen | null;
 }
 
 /** Kind of model a route exposes; mirrors the Rust whitelist. */

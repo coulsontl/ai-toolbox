@@ -1097,6 +1097,34 @@ fn run_route(cli: &Cli, command: &RouteCommand) -> Result<Value, Failure> {
                 .request(Method::Post, "/v1/plugins/model-routes/import", Some(&body))?
                 .body)
         }
+        RouteCommand::SetWhen {
+            id,
+            target,
+            enabled,
+            logic,
+            conditions,
+            clear,
+            json_body,
+        } => {
+            let body = route_set_when_body(
+                *enabled,
+                logic.as_deref(),
+                conditions,
+                *clear,
+                json_body.as_deref(),
+            )?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!(
+                        "/v1/plugins/model-routes/{}/targets/{}/when",
+                        encode_segment(id),
+                        encode_segment(target)
+                    ),
+                    Some(&body),
+                )?
+                .body)
+        }
         RouteCommand::Settings {
             strategy,
             sticky_mode,
@@ -1567,6 +1595,145 @@ fn route_import_body(parsed: Value, merge_existing: bool) -> Result<Value, Failu
             "--json-body must contain a JSON array or object".to_string(),
         )),
     }
+}
+
+fn route_set_when_body(
+    enabled: Option<bool>,
+    logic: Option<&str>,
+    conditions: &[String],
+    clear: bool,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    let parsed_body = match json_body {
+        Some(source) => Some(parse_route_when_json(source)?),
+        None => None,
+    };
+    build_route_set_when_body(parsed_body, enabled, logic, conditions, clear)
+}
+
+fn parse_route_when_json(source: &str) -> Result<Value, Failure> {
+    let text = read_source(source)?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|error| Failure::Usage(format!("--json-body is not valid JSON: {error}")))?;
+    if !parsed.is_object() {
+        return Err(Failure::Usage(
+            "--json-body must contain a JSON object".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Builds `{ "when": ... }` for `route set-when`.
+///
+/// `--json-body` accepts either a full `{ "when": {...} }` wrapper or a bare
+/// `when` object; `--enabled` overrides `when.enabled` in both forms.
+fn build_route_set_when_body(
+    parsed_body: Option<Value>,
+    enabled: Option<bool>,
+    logic: Option<&str>,
+    conditions: &[String],
+    clear: bool,
+) -> Result<Value, Failure> {
+    if clear {
+        return Ok(json!({ "when": null }));
+    }
+    if let Some(parsed) = parsed_body {
+        let object = parsed.as_object().expect("parse_route_when_json checked");
+        let when = object.get("when").cloned().unwrap_or(parsed);
+        let when = apply_when_enabled_override(when, enabled)?;
+        return Ok(json!({ "when": when }));
+    }
+    if conditions.is_empty() {
+        return Err(Failure::Usage(
+            "route set-when needs --clear, --json-body or at least one --cond".to_string(),
+        ));
+    }
+    let mut leaves = Vec::with_capacity(conditions.len());
+    for raw in conditions {
+        leaves.push(parse_route_condition(raw)?);
+    }
+    Ok(json!({
+        "when": {
+            "enabled": enabled.unwrap_or(true),
+            "condition": {
+                "type": "group",
+                "logic": logic.unwrap_or("and"),
+                "conditions": leaves,
+            },
+        }
+    }))
+}
+
+fn apply_when_enabled_override(when: Value, enabled: Option<bool>) -> Result<Value, Failure> {
+    match when {
+        Value::Object(mut object) => {
+            if let Some(enabled) = enabled {
+                object.insert("enabled".to_string(), Value::Bool(enabled));
+            }
+            Ok(Value::Object(object))
+        }
+        Value::Null => match enabled {
+            Some(enabled) => Ok(json!({ "enabled": enabled })),
+            None => Ok(Value::Null),
+        },
+        _ => Err(Failure::Usage(
+            "--json-body 'when' must be a JSON object or null".to_string(),
+        )),
+    }
+}
+
+/// Parses one repeatable `--cond <field>:<op>:<value>` leaf.
+///
+/// `splitn(3, ':')` keeps colons inside the value, which is required for
+/// `daily_time:within:22:00-06:00` and header values such as `claude/1.0`.
+fn parse_route_condition(raw: &str) -> Result<Value, Failure> {
+    let mut parts = raw.splitn(3, ':');
+    let field = parts.next().unwrap_or_default().trim();
+    let operator = parts.next().unwrap_or_default().trim();
+    let raw_value = parts.next().unwrap_or_default();
+    if field.is_empty() || operator.is_empty() || raw_value.trim().is_empty() {
+        return Err(Failure::Usage(format!(
+            "--cond '{raw}' must use <field>:<operator>:<value>"
+        )));
+    }
+    let field_lower = field.to_ascii_lowercase();
+    let canonical_field = if let Some(rest) = field_lower
+        .starts_with("request_header.")
+        .then(|| &field["request_header.".len()..])
+    {
+        format!("request_header.{rest}")
+    } else {
+        field_lower.clone()
+    };
+    let value = match field_lower.as_str() {
+        "prompt_tokens" => {
+            let number: u64 = raw_value.trim().parse().map_err(|_| {
+                Failure::Usage(format!(
+                    "--cond '{raw}' prompt_tokens value must be a non-negative integer"
+                ))
+            })?;
+            json!(number)
+        }
+        "stream" | "has_image" | "has_video" | "has_document" | "has_audio" => {
+            let flag = match raw_value.trim().to_ascii_lowercase().as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(Failure::Usage(format!(
+                        "--cond '{raw}' {field_lower} value must be true or false"
+                    )))
+                }
+            };
+            json!(flag)
+        }
+        _ => json!(raw_value),
+    };
+    Ok(json!({
+        "type": "condition",
+        "field": canonical_field,
+        "operator": operator,
+        "value": value,
+    }))
 }
 
 fn route_settings_patch(
@@ -2247,12 +2414,27 @@ fn summarize_model_route(object: &Map<String, Value>) -> String {
         Some(false) => "  [disabled]",
         _ => "  [enabled]",
     });
-    let targets = object
-        .get("targets")
-        .and_then(Value::as_array)
-        .map(Vec::len)
+    let target_list = object.get("targets").and_then(Value::as_array);
+    let targets = target_list.map(Vec::len).unwrap_or(0);
+    let conditional = target_list
+        .map(|targets| {
+            targets
+                .iter()
+                .filter(|target| {
+                    target
+                        .get("when")
+                        .and_then(|when| when.get("enabled"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count()
+        })
         .unwrap_or(0);
-    line.push_str(&format!("  targets={targets}"));
+    if conditional > 0 {
+        line.push_str(&format!("  targets={targets} ({conditional} conditional)"));
+    } else {
+        line.push_str(&format!("  targets={targets}"));
+    }
     let strategy = object
         .get("loadBalancerStrategy")
         .and_then(Value::as_str)
@@ -2813,6 +2995,162 @@ mod tests {
     }
 
     #[test]
+    fn route_set_when_body_builds_typed_condition_leaves() {
+        let body = build_route_set_when_body(
+            None,
+            Some(false),
+            Some("or"),
+            &[
+                "prompt_tokens:lt:4000".to_string(),
+                "has_image:eq:TRUE".to_string(),
+                "stream:eq:false".to_string(),
+                "daily_time:within:22:00-06:00".to_string(),
+                "request_header.User-Agent:contains:claude/1.0".to_string(),
+                "request_format:eq:openai/chat_completions".to_string(),
+                "reasoning_effort:ne:HIGH".to_string(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "when": {
+                    "enabled": false,
+                    "condition": {
+                        "type": "group",
+                        "logic": "or",
+                        "conditions": [
+                            {
+                                "type": "condition",
+                                "field": "prompt_tokens",
+                                "operator": "lt",
+                                "value": 4000,
+                            },
+                            {
+                                "type": "condition",
+                                "field": "has_image",
+                                "operator": "eq",
+                                "value": true,
+                            },
+                            {
+                                "type": "condition",
+                                "field": "stream",
+                                "operator": "eq",
+                                "value": false,
+                            },
+                            {
+                                "type": "condition",
+                                "field": "daily_time",
+                                "operator": "within",
+                                "value": "22:00-06:00",
+                            },
+                            {
+                                "type": "condition",
+                                "field": "request_header.User-Agent",
+                                "operator": "contains",
+                                "value": "claude/1.0",
+                            },
+                            {
+                                "type": "condition",
+                                "field": "request_format",
+                                "operator": "eq",
+                                "value": "openai/chat_completions",
+                            },
+                            {
+                                "type": "condition",
+                                "field": "reasoning_effort",
+                                "operator": "ne",
+                                "value": "HIGH",
+                            }
+                        ],
+                    },
+                }
+            })
+        );
+
+        // Conditions default to enabled=true and logic=and.
+        let body = build_route_set_when_body(
+            None,
+            None,
+            None,
+            &["prompt_tokens:gte:1".to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(body["when"]["enabled"], true);
+        assert_eq!(body["when"]["condition"]["logic"], "and");
+    }
+
+    #[test]
+    fn route_set_when_body_supports_clear_and_both_json_body_shapes() {
+        assert_eq!(
+            build_route_set_when_body(None, None, None, &[], true).unwrap(),
+            json!({"when": null})
+        );
+
+        let leaf = json!({
+            "type": "condition",
+            "field": "stream",
+            "operator": "eq",
+            "value": true,
+        });
+        let wrapper = json!({"when": {"enabled": true, "condition": leaf}});
+        assert_eq!(
+            build_route_set_when_body(Some(wrapper.clone()), None, None, &[], false).unwrap(),
+            json!({"when": {"enabled": true, "condition": leaf}})
+        );
+        assert_eq!(
+            build_route_set_when_body(
+                Some(json!({"enabled": true, "condition": leaf})),
+                None,
+                None,
+                &[],
+                false,
+            )
+            .unwrap(),
+            json!({"when": {"enabled": true, "condition": leaf}})
+        );
+        // --enabled overrides the wrapper's enabled flag.
+        let overridden =
+            build_route_set_when_body(Some(wrapper), Some(false), None, &[], false).unwrap();
+        assert_eq!(overridden["when"]["enabled"], false);
+        // A null `when` plus --enabled becomes an explicit object; the server
+        // then validates it (enabled without a condition is a 400).
+        assert_eq!(
+            build_route_set_when_body(Some(json!({"when": null})), Some(true), None, &[], false)
+                .unwrap(),
+            json!({"when": {"enabled": true}})
+        );
+        assert!(
+            build_route_set_when_body(Some(json!({"when": "nope"})), None, None, &[], false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn route_cond_parser_rejects_invalid_input_and_missing_sources() {
+        for raw in [
+            "prompt_tokens",
+            "prompt_tokens:lt",
+            ":lt:1",
+            "stream::true",
+            "prompt_tokens:lt:",
+            "prompt_tokens:lt:abc",
+            "has_video:eq:yes",
+        ] {
+            let error =
+                build_route_set_when_body(None, None, None, &[raw.to_string()], false).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{raw}");
+        }
+
+        for (enabled, logic) in [(None, None), (Some(true), None), (None, Some("or"))] {
+            let error = build_route_set_when_body(None, enabled, logic, &[], false).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
+
+    #[test]
     fn channel_body_reads_the_api_key_from_the_environment() {
         std::env::set_var("AITOOLBOX_TEST_CHANNEL_KEY", "sk-channel-test");
         let fields = ChannelFields {
@@ -2891,6 +3229,21 @@ mod tests {
                 "targets": [],
             })),
             "draft-model  [disabled]  targets=0"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "route-3",
+                "modelId": "gated-model",
+                "displayName": "",
+                "enabled": true,
+                "loadBalancerStrategy": "default",
+                "targets": [
+                    {"providerId": "a", "when": {"enabled": true, "condition": {}}},
+                    {"providerId": "b", "when": {"enabled": false, "condition": {}}},
+                    {"providerId": "c"},
+                ],
+            })),
+            "gated-model  [enabled]  targets=3 (1 conditional)"
         );
         assert_eq!(
             summarize_item(&json!({

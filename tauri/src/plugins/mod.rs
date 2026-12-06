@@ -26,6 +26,7 @@ pub mod installer;
 pub mod market;
 pub mod middleware_rt;
 pub mod model_router;
+pub mod model_router_conditions;
 pub mod page_bridge;
 pub mod page_server;
 pub mod page_storage;
