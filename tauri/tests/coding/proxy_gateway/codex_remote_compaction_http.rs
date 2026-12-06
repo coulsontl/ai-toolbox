@@ -344,7 +344,9 @@ async fn a_replayed_capsule_becomes_readable_context_upstream() {
         let body = read_mock_request(&mut socket, "/v1/responses ").await;
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[0]["type"], "message", "{body}");
-        assert_eq!(input[0]["role"], "assistant", "{body}");
+        // The send-before expansion and the opaque-state rectifier share one
+        // message constructor, so the replay arrives as user input.
+        assert_eq!(input[0]["role"], "user", "{body}");
         let text = input[0]["content"][0]["text"].as_str().unwrap();
         assert!(
             text.starts_with(COMPACTED_CONTEXT_HEADING),

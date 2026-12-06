@@ -38,6 +38,7 @@ use super::providers::{
     resolve_aggregate_route_with_selection, AggregateRoute, GatewayProviderSelection,
     ProviderAuthStrategy, UpstreamModelMapping, UpstreamProvider,
 };
+use super::rectifier::*;
 use super::routes::{
     build_target_url, match_agent_route, match_gateway_route, match_plugin_route,
     split_request_target, AgentRoute, AgentRouteKind, GatewayRoute, PluginRoute, PluginRouteKind,
@@ -144,21 +145,21 @@ const MAX_PLUGIN_CAPTURE_BODY_BYTES: usize = 256 * 1024;
 /// gateway built. Both paths store raw values here; redaction happens when the
 /// JSONL detail is written (`runtime/observability.rs`).
 #[derive(Clone, Debug, Default)]
-struct CapturedUpstreamRequest {
+pub(super) struct CapturedUpstreamRequest {
     /// Redacted URL the plugin reported; `None` keeps the gateway-built URL.
-    upstream_url_override: Option<String>,
+    pub(super) upstream_url_override: Option<String>,
     /// Headers actually sent upstream, when header storage is enabled.
-    request_headers: Option<Vec<(String, String)>>,
+    pub(super) request_headers: Option<Vec<(String, String)>>,
     /// Plugin-sent body, only when it differs from the gateway body.
-    plugin_body: Option<Vec<u8>>,
+    pub(super) plugin_body: Option<Vec<u8>>,
     /// Original (pre-truncation) plugin body length.
-    plugin_body_bytes: u64,
+    pub(super) plugin_body_bytes: u64,
     /// The plugin host's 256 KiB capture cap cut `plugin_body`, so the stored
     /// bytes are only a prefix of the body the plugin really sent.
-    plugin_body_truncated: bool,
+    pub(super) plugin_body_truncated: bool,
     /// The plugin changed the URL, headers, or body beyond what the gateway
     /// itself built.
-    plugin_rewrote: bool,
+    pub(super) plugin_rewrote: bool,
 }
 
 /// Capture switches derived from the log settings.
@@ -317,16 +318,16 @@ impl Default for GatewayRequestOptions {
 }
 
 #[derive(Debug)]
-struct GatewayForwardError {
-    message: String,
-    kind: GatewayFailureKind,
-    upstream_request_body: Option<Vec<u8>>,
-    upstream_response_body: Option<Vec<u8>>,
-    upstream_response_body_bytes: u64,
+pub(super) struct GatewayForwardError {
+    pub(super) message: String,
+    pub(super) kind: GatewayFailureKind,
+    pub(super) upstream_request_body: Option<Vec<u8>>,
+    pub(super) upstream_response_body: Option<Vec<u8>>,
+    pub(super) upstream_response_body_bytes: u64,
 }
 
 impl GatewayForwardError {
-    fn new(message: impl Into<String>, kind: GatewayFailureKind) -> Self {
+    pub(super) fn new(message: impl Into<String>, kind: GatewayFailureKind) -> Self {
         Self {
             message: message.into(),
             kind,
@@ -2130,35 +2131,106 @@ async fn route_to_target_is_safe(
     context: &GatewayRuntimeContext,
 ) -> bool {
     match context.load_candidate_providers(db, route.cli_key).await {
-        Ok(candidates) => route_to_candidates_are_safe(target, candidates),
+        Ok(candidates) => route_to_candidates_are_safe(db, target, candidates).await,
         Err(_) => false,
     }
 }
 
-fn route_to_candidates_are_safe(target: &str, candidates: ProviderCandidates) -> bool {
+async fn route_to_candidates_are_safe(
+    db: &SqliteDbState,
+    target: &str,
+    candidates: ProviderCandidates,
+) -> bool {
     if candidates.providers.is_empty() {
         return false;
     }
-    // A model router is itself a routing layer: its targets cannot be proven
-    // statically, so a router candidate always makes the target unsafe.
-    if candidates
+    let (router_providers, providers): (Vec<_>, Vec<_>) = candidates
         .providers
-        .iter()
-        .any(is_model_router_upstream_provider)
-    {
+        .into_iter()
+        .partition(is_model_router_upstream_provider);
+    // A model router forwards to its own channels, so each enabled target of
+    // the route for `target` must be provably unmasked. An unknown route (or
+    // one without enabled targets) cannot be proven safe.
+    let router_is_safe = router_providers.is_empty()
+        || model_router_targets_are_safe(db, target, &router_providers).await;
+    if !router_is_safe {
         return false;
     }
     let providers = match candidates.selection {
         Some(selection) if selection.mode == GatewayProxyMode::Aggregate => {
-            match resolve_aggregate_request_candidates(target, &selection, candidates.providers, true)
-            {
+            match resolve_aggregate_request_candidates(target, &selection, providers, true) {
                 Ok(aggregate) => aggregate.providers,
                 Err(_) => return false,
             }
         }
-        _ => candidates.providers,
+        // Outside aggregate mode a CLI provider only ever sees the request when
+        // it declares the target model. Providers with no declared catalog stay
+        // candidates because their applicability cannot be ruled out.
+        _ => providers
+            .into_iter()
+            .filter(|provider| {
+                provider.meta.declared_models.is_empty()
+                    || provider
+                        .meta
+                        .declared_models
+                        .iter()
+                        .any(|model| model == target)
+            })
+            .collect(),
     };
-    !providers.is_empty() && providers.iter().all(|provider| provider.meta.skip_privacy)
+    if providers.is_empty() {
+        // The router expansion above is the only attempt path left, and it
+        // already required every target to opt out of masking.
+        return !router_providers.is_empty();
+    }
+    providers.iter().all(|provider| provider.meta.skip_privacy)
+}
+
+/// Expand the model router route serving `target` and require every enabled
+/// target channel to opt out of privacy masking explicitly.
+///
+/// Custom channels are stored separately from CLI providers, so their record
+/// must exist and be enabled before its provider metadata is consulted. Plugin
+/// channels carry no privacy opt-out by default; one only counts when its
+/// provider metadata (the CLI row backing the channel) says `skip_privacy`.
+async fn model_router_targets_are_safe(
+    db: &SqliteDbState,
+    target: &str,
+    candidates: &[UpstreamProvider],
+) -> bool {
+    let Ok(Some(route)) = model_router::get_model_route_by_model_id(db, target) else {
+        return false;
+    };
+    if !route.enabled {
+        return false;
+    }
+    let enabled_targets: Vec<_> = route.targets.iter().filter(|target| target.enabled).collect();
+    if enabled_targets.is_empty() {
+        return false;
+    }
+    for channel_target in enabled_targets {
+        if !model_router_target_channel_is_safe(db, channel_target, candidates) {
+            return false;
+        }
+    }
+    true
+}
+
+fn model_router_target_channel_is_safe(
+    db: &SqliteDbState,
+    target: &ModelRouteTarget,
+    candidates: &[UpstreamProvider],
+) -> bool {
+    if custom_channels::is_custom_provider(&target.provider_id, Some(&target.plugin_spec)) {
+        match custom_channels::get_custom_channel_record(db, &target.provider_id) {
+            Ok(Some(record)) if record.enabled => {}
+            _ => return false,
+        }
+    }
+    candidates
+        .iter()
+        .find(|provider| provider.id == target.provider_id)
+        .is_some_and(|provider| provider.meta.skip_privacy)
 }
 
 /// Answer `/mcp/plugins` (and its Magpie alias) in-process. The plugin tools
@@ -2696,16 +2768,20 @@ async fn send_resolved_endpoint_request(
         provider,
         requested_model,
         upstream_model_id,
-        settings.thinking_rectifier_enabled,
-        settings.responses_encrypted_content_rectifier_enabled,
-        settings.thinking_budget_rectifier_enabled,
-        settings.cache_injection_enabled,
-        settings.codex_compaction_native_passthrough_enabled,
-        None,
-        app_config.non_streaming_timeout_secs,
-        app_config.streaming_idle_timeout_secs,
-        upstream_response_snapshot_limit,
-        privacy,
+UpstreamAttemptConfig {
+            thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
+            responses_encrypted_content_rectifier_enabled: settings
+                .responses_encrypted_content_rectifier_enabled,
+            thinking_budget_rectifier_enabled: settings.thinking_budget_rectifier_enabled,
+            cache_injection_enabled: settings.cache_injection_enabled,
+            codex_compaction_native_passthrough_enabled: settings
+                .codex_compaction_native_passthrough_enabled,
+            force_strip_responses_opaque_state: None,
+            non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
+            streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
+            upstream_response_snapshot_limit,
+            privacy: privacy,
+        },
         middleware_state,
         custom_channel_keys,
     )
@@ -3609,16 +3685,20 @@ async fn send_model_router_target_request(
         provider,
         requested_model,
         upstream_model_id,
-        settings.thinking_rectifier_enabled,
-        settings.responses_encrypted_content_rectifier_enabled,
-        settings.thinking_budget_rectifier_enabled,
-        settings.cache_injection_enabled,
-        settings.codex_compaction_native_passthrough_enabled,
-        None,
-        app_config.non_streaming_timeout_secs,
-        app_config.streaming_idle_timeout_secs,
-        upstream_response_snapshot_limit,
-        privacy,
+UpstreamAttemptConfig {
+            thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
+            responses_encrypted_content_rectifier_enabled: settings
+                .responses_encrypted_content_rectifier_enabled,
+            thinking_budget_rectifier_enabled: settings.thinking_budget_rectifier_enabled,
+            cache_injection_enabled: settings.cache_injection_enabled,
+            codex_compaction_native_passthrough_enabled: settings
+                .codex_compaction_native_passthrough_enabled,
+            force_strip_responses_opaque_state: None,
+            non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
+            streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
+            upstream_response_snapshot_limit,
+            privacy: privacy,
+        },
         middleware_state,
         custom_channel_keys,
     )
@@ -3850,7 +3930,7 @@ fn gateway_hook_origin(request: &DebugHttpRequest, is_loopback_peer: bool) -> &'
 
 /// Magpie's `kind`: subagent traffic is identified by Claude Code's agent id
 /// or Codex's `collab_spawn` subagent marker; everything else is `""`.
-fn gateway_hook_kind(request: &DebugHttpRequest) -> &'static str {
+pub(super) fn gateway_hook_kind(request: &DebugHttpRequest) -> &'static str {
     let header = |name: &str| {
         request
             .headers
@@ -5765,16 +5845,20 @@ async fn forward_to_upstream(
                 &mut provider,
                 &requested_model,
                 &upstream_model_id,
-                settings.thinking_rectifier_enabled,
-                settings.responses_encrypted_content_rectifier_enabled,
-                settings.thinking_budget_rectifier_enabled,
-                settings.cache_injection_enabled,
-                settings.codex_compaction_native_passthrough_enabled,
-                force_strip_responses_opaque_state.clone(),
-                app_config.non_streaming_timeout_secs,
-                app_config.streaming_idle_timeout_secs,
-                upstream_response_snapshot_limit,
-                attempt_privacy,
+UpstreamAttemptConfig {
+                    thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
+                    responses_encrypted_content_rectifier_enabled: settings
+                        .responses_encrypted_content_rectifier_enabled,
+                    thinking_budget_rectifier_enabled: settings.thinking_budget_rectifier_enabled,
+                    cache_injection_enabled: settings.cache_injection_enabled,
+                    codex_compaction_native_passthrough_enabled: settings
+                        .codex_compaction_native_passthrough_enabled,
+                    force_strip_responses_opaque_state: force_strip_responses_opaque_state.clone(),
+                    non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
+                    streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
+                    upstream_response_snapshot_limit,
+                    privacy: attempt_privacy,
+                },
                 middleware_state,
                 None,
             )
@@ -5822,8 +5906,8 @@ async fn forward_to_upstream(
                                 // (e.g. Azure foreign resource, invalid encrypted_content,
                                 // or foreign item id prefix): strip opaque state and retry
                                 // once on the same provider without cooling health.
+                                let mut unreadable_agent_task = false;
                                 if is_2xx_sse_protocol_error
-                                    && force_strip_responses_opaque_state.is_none()
                                     && settings.responses_encrypted_content_rectifier_enabled
                                     && provider.target_protocol == AiProtocol::OpenAiResponses
                                     && !route_is_openai_responses_compact(route)
@@ -5864,21 +5948,64 @@ async fn forward_to_upstream(
                                                             .unwrap_or_default(),
                                                     );
                                             }
-                                            if build_responses_encrypted_content_rectified_body(
-                                                sent_body,
-                                                &opaque_err,
-                                            )
-                                            .ok()
-                                            .flatten()
-                                            .is_some()
-                                            {
-                                                force_strip_responses_opaque_state =
-                                                    Some(opaque_err.clone());
-                                                is_opaque_state_rectifier_retry = true;
-                                                continue;
+                                            if force_strip_responses_opaque_state.is_some() {
+                                                // RECT-023: the reasoning was already
+                                                // stripped once and the upstream still
+                                                // rejects the same opaque state. If the
+                                                // turn's own input is an encrypted
+                                                // sub-agent task, nothing retryable is
+                                                // left; answer the explicit terminal 400.
+                                                unreadable_agent_task =
+                                                    current_input_is_encrypted_agent_task(
+                                                        sent_body,
+                                                    );
+                                            } else {
+                                                match build_responses_encrypted_content_rectified_body(
+                                                    sent_body,
+                                                    &opaque_err,
+                                                ) {
+                                                    Ok(Some(_)) => {
+                                                        force_strip_responses_opaque_state =
+                                                            Some(opaque_err.clone());
+                                                        is_opaque_state_rectifier_retry = true;
+                                                        continue;
+                                                    }
+                                                    Ok(None) => {
+                                                        // Only the sub-agent task is left
+                                                        // unreadable: no retry or failover
+                                                        // can change the answer, so answer
+                                                        // locally like the 4xx / 2xx paths.
+                                                        unreadable_agent_task =
+                                                            current_input_is_encrypted_agent_task(
+                                                                sent_body,
+                                                            );
+                                                    }
+                                                    Err(_) => {}
+                                                }
                                             }
                                         }
                                     }
+                                }
+                                if unreadable_agent_task {
+                                    save_health_registry_if_needed(context, health_changed);
+                                    let terminal =
+                                        unreadable_agent_task_terminal_from_stream(
+                                            route,
+                                            &provider,
+                                            response,
+                                            error.upstream_response_body.clone(),
+                                        );
+                                    provider_attempts.push(provider_attempt_log(
+                                        &terminal,
+                                        AttemptTiming::finish(
+                                            attempt_started_at,
+                                            attempt_started,
+                                            attempt_retry_wait,
+                                        ),
+                                    ));
+                                    let mut terminal = terminal;
+                                    terminal.provider_attempts = provider_attempts;
+                                    return terminal;
                                 }
                                 if !options.disable_health_mutation && !is_2xx_sse_protocol_error {
                                     health_changed |=
@@ -6463,14 +6590,13 @@ fn with_plugin_account(
     response
 }
 
-async fn send_upstream_request(
-    context: &GatewayRuntimeContext,
-    request: &DebugHttpRequest,
-    db: &SqliteDbState,
-    route: &GatewayRoute,
-    provider: &mut UpstreamProvider,
-    requested_model: &str,
-    upstream_model_id: &str,
+/// The per-attempt switches, timeouts and privacy handle that shape one
+/// upstream send.
+///
+/// Grouped so `send_upstream_request` and every rectifier retry read them from
+/// one value instead of threading a long positional list through each call.
+#[derive(Clone)]
+struct UpstreamAttemptConfig<'a> {
     thinking_rectifier_enabled: bool,
     responses_encrypted_content_rectifier_enabled: bool,
     thinking_budget_rectifier_enabled: bool,
@@ -6480,10 +6606,36 @@ async fn send_upstream_request(
     non_streaming_timeout_secs: u64,
     streaming_idle_timeout_secs: u64,
     upstream_response_snapshot_limit: Option<usize>,
-    privacy: Option<&PrivacyRequest>,
+    privacy: Option<&'a PrivacyRequest>,
+}
+
+async fn send_upstream_request(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    route: &GatewayRoute,
+    provider: &mut UpstreamProvider,
+    requested_model: &str,
+    upstream_model_id: &str,
+    attempt: UpstreamAttemptConfig<'_>,
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
+    // Keep `attempt` intact for the rectifier retries below; copy out only the
+    // values this body reads directly.
+    let thinking_rectifier_enabled = attempt.thinking_rectifier_enabled;
+    let responses_encrypted_content_rectifier_enabled =
+        attempt.responses_encrypted_content_rectifier_enabled;
+    let thinking_budget_rectifier_enabled = attempt.thinking_budget_rectifier_enabled;
+    let cache_injection_enabled = attempt.cache_injection_enabled;
+    let codex_compaction_native_passthrough_enabled =
+        attempt.codex_compaction_native_passthrough_enabled;
+    let force_strip_responses_opaque_state =
+        attempt.force_strip_responses_opaque_state.clone();
+    let non_streaming_timeout_secs = attempt.non_streaming_timeout_secs;
+    let streaming_idle_timeout_secs = attempt.streaming_idle_timeout_secs;
+    let upstream_response_snapshot_limit = attempt.upstream_response_snapshot_limit;
+    let privacy = attempt.privacy;
     let aux_task = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
         .then(|| classify_codex_aux_task(request))
         .flatten();
@@ -7028,6 +7180,30 @@ async fn send_upstream_request(
 
     let status = response.status();
 
+    // Everything a rectifier retry needs is fixed for this attempt: the same
+    // endpoint, method, headers and logging context. The transport groups those
+    // facts so each retry below only supplies the rebuilt body and its
+    // conversion metadata.
+    let retry_transport = RectifiedRetryTransport {
+        context,
+        request,
+        route,
+        plugin_endpoint: plugin_endpoint.as_ref(),
+        plugin_account: plugin_account.as_ref(),
+        plugin_session_key: plugin_session_key.as_deref(),
+        account_guard: &plugin_account_guard,
+        client: &client,
+        method: &method,
+        upstream_model_id,
+        upstream_url: &upstream_url,
+        header_preserving_proxy: &header_preserving_proxy,
+        conversion_route,
+        compact_compat,
+        remote_compaction,
+        xai_namespace_restore_map: &xai_namespace_restore_map,
+        upstream_body_snapshot: &upstream_body_snapshot,
+    };
+
     // Codex remote compaction v2 is served natively first and summarized only
     // when the upstream refuses it.
     //
@@ -7293,36 +7469,29 @@ async fn send_upstream_request(
                 final_captured_attempt = retry_captured_attempt;
             }
         }
-        let response = build_gateway_response(
-            request,
-            route,
-            provider,
-            final_response,
-            final_body,
-            upstream_url.to_string(),
-            conversion_route,
-            Some(retried.conversion_context),
-            retried.lossy_warnings,
-            retried.pipeline,
-            retried.pipeline_context,
-            upstream_response_snapshot_limit,
-            non_streaming_timeout_secs.max(1),
-            Some(context),
-            compact_compat,
+        let retry = RectifiedRetryBody {
+            headers: &retried_headers,
+            body: final_body,
+            conversion_context: Some(retried.conversion_context),
+            lossy_warnings: retried.lossy_warnings,
+            pipeline: retried.pipeline,
+            pipeline_context: retried.pipeline_context,
+            observations: retried.observations,
             // The summarization happened only because the trigger was refused,
             // which is what separates this turn from a provider that could
             // never have served it natively.
-            RemoteCompactionCompat::Fallback,
-            xai_namespace_restore_map.clone(),
-            retried.observations,
+            remote_compaction: Some(RemoteCompactionCompat::Fallback),
+        };
+        return finish_rectified_retry(
+            &retry_transport,
+            provider,
+            &attempt,
+            retry,
+            final_response,
             final_captured_attempt,
-            privacy,
+            false,
         )
-        .await?;
-        return Ok(with_plugin_account(
-            response,
-            plugin_account_guard.selected(plugin_account.as_ref()),
-        ));
+        .await;
     }
 
     let should_attempt_thinking_signature_rectifier = should_attempt_thinking_signature_rectifier(
@@ -7463,65 +7632,23 @@ async fn send_upstream_request(
                     }
                     None => rectified_body,
                 };
-                let rectified_context = rectified.conversion_context;
-                let rectified_lossy_warnings = rectified.lossy_warnings;
-                let rectified_pipeline = rectified.pipeline;
-                let rectified_pipeline_context = rectified.pipeline_context;
-                let rectified_observations = rectified.observations;
                 let rectified_headers = headers_with_middleware_mutations(
                     &base_headers,
                     middleware_state,
                     rectified_header_mutations,
                 );
-                let (response, captured_attempt) = send_retry_attempt(
-                    context,
-                    provider,
-                    plugin_endpoint.as_ref(),
-                    plugin_account.as_deref(),
-                    plugin_session_key.as_deref(),
-                    &plugin_account_guard,
-                    &client,
-                    &method,
-                    upstream_model_id,
-                    &upstream_url,
-                    &rectified_headers,
-                    &rectified_body,
-                    non_streaming_timeout_secs,
-                    streaming_idle_timeout_secs,
-                    &header_preserving_proxy,
-                )
-                .await
-                .map_err(|mut error| {
-                    error.upstream_request_body = Some(rectified_body.clone());
-                    error
-                })?;
-                let response = build_gateway_response(
-                    request,
-                    route,
-                    provider,
-                    response,
-                    rectified_body,
-                    upstream_url.to_string(),
-                    conversion_route,
-                    Some(rectified_context),
-                    rectified_lossy_warnings,
-                    rectified_pipeline,
-                    rectified_pipeline_context,
-                    upstream_response_snapshot_limit,
-                    non_streaming_timeout_secs.max(1),
-                    Some(context),
-                    compact_compat,
-                    remote_compaction,
-                    xai_namespace_restore_map.clone(),
-                    rectified_observations,
-                    captured_attempt,
-                    privacy,
-                )
-                .await?;
-                return Ok(with_plugin_account(
-                    response,
-                    plugin_account_guard.selected(plugin_account.as_ref()),
-                ));
+                let retry = RectifiedRetryBody {
+                    headers: &rectified_headers,
+                    body: rectified_body,
+                    conversion_context: Some(rectified.conversion_context),
+                    lossy_warnings: rectified.lossy_warnings,
+                    pipeline: rectified.pipeline,
+                    pipeline_context: rectified.pipeline_context,
+                    observations: rectified.observations,
+                    remote_compaction: None,
+                };
+                return execute_rectified_retry(&retry_transport, provider, &attempt, retry, false)
+                    .await;
             }
         }
 
@@ -7586,55 +7713,25 @@ async fn send_upstream_request(
                     &upstream_body_snapshot,
                     &encrypted_content_error,
                 )? {
-                    let (response, captured_attempt) = send_retry_attempt(
-                        context,
-                        provider,
-                        plugin_endpoint.as_ref(),
-                        plugin_account.as_deref(),
-                        plugin_session_key.as_deref(),
-                        &plugin_account_guard,
-                        &client,
-                        &method,
-                        upstream_model_id,
-                        &upstream_url,
-                        &request_scoped_headers,
-                        &rectified_body,
-                        non_streaming_timeout_secs,
-                        streaming_idle_timeout_secs,
-                        &header_preserving_proxy,
-                    )
-                    .await
-                    .map_err(|mut error| {
-                        error.upstream_request_body = Some(rectified_body.clone());
-                        error
-                    })?;
-                    let response = build_gateway_response(
-                        request,
-                        route,
-                        provider,
-                        response,
-                        rectified_body,
-                        upstream_url.to_string(),
-                        conversion_route,
-                        Some(conversion_context.clone()),
-                        lossy_warnings.clone(),
-                        pipeline.clone(),
-                        pipeline_context.clone(),
-                        upstream_response_snapshot_limit,
-                        non_streaming_timeout_secs.max(1),
-                        Some(context),
-                        compact_compat,
-                        remote_compaction,
-                        xai_namespace_restore_map.clone(),
-                        observations.clone(),
-                        captured_attempt,
-                        privacy,
-                    )
-                    .await?;
-                    return Ok(with_plugin_account(
-                        response,
-                        plugin_account_guard.selected(plugin_account.as_ref()),
-                    ));
+                    // Expanding this Gateway's compaction capsule turns
+                    // ciphertext back into the plaintext summary. The first
+                    // attempt was masked before it left, so the rebuilt body
+                    // must be masked again or the retry would hand the
+                    // upstream values the privacy policy removed.
+                    let rectified_body =
+                        prepare_rectified_retry_body(privacy, &provider.id, rectified_body)?;
+                    let retry = RectifiedRetryBody {
+                        headers: &request_scoped_headers,
+                        body: rectified_body,
+                        conversion_context: Some(conversion_context.clone()),
+                        lossy_warnings: lossy_warnings.clone(),
+                        pipeline: pipeline.clone(),
+                        pipeline_context: pipeline_context.clone(),
+                        observations: observations.clone(),
+                        remote_compaction: None,
+                    };
+                    return execute_rectified_retry(&retry_transport, provider, &attempt, retry, true)
+                        .await;
                 } else if current_input_is_encrypted_agent_task(&upstream_body_snapshot) {
                     // The only opaque state left is the task itself. Codex
                     // must see why the sub-agent cannot run; a 400 with an
@@ -7665,55 +7762,18 @@ async fn send_upstream_request(
                     None
                 };
             if let Some(rectified_body) = rectified_body {
-                let (response, captured_attempt) = send_retry_attempt(
-                    context,
-                    provider,
-                    plugin_endpoint.as_ref(),
-                    plugin_account.as_deref(),
-                    plugin_session_key.as_deref(),
-                    &plugin_account_guard,
-                    &client,
-                    &method,
-                    upstream_model_id,
-                    &upstream_url,
-                    &request_scoped_headers,
-                    &rectified_body,
-                    non_streaming_timeout_secs,
-                    streaming_idle_timeout_secs,
-                    &header_preserving_proxy,
-                )
-                .await
-                .map_err(|mut error| {
-                    error.upstream_request_body = Some(rectified_body.clone());
-                    error
-                })?;
-                let response = build_gateway_response(
-                    request,
-                    route,
-                    provider,
-                    response,
-                    rectified_body,
-                    upstream_url.to_string(),
-                    conversion_route,
-                    Some(conversion_context.clone()),
-                    lossy_warnings.clone(),
-                    pipeline.clone(),
-                    pipeline_context.clone(),
-                    upstream_response_snapshot_limit,
-                    non_streaming_timeout_secs.max(1),
-                    Some(context),
-                    compact_compat,
-                    remote_compaction,
-                    xai_namespace_restore_map.clone(),
-                    observations.clone(),
-                    captured_attempt,
-                    privacy,
-                )
-                .await?;
-                return Ok(with_plugin_account(
-                    response,
-                    plugin_account_guard.selected(plugin_account.as_ref()),
-                ));
+                let retry = RectifiedRetryBody {
+                    headers: &request_scoped_headers,
+                    body: rectified_body,
+                    conversion_context: Some(conversion_context.clone()),
+                    lossy_warnings: lossy_warnings.clone(),
+                    pipeline: pipeline.clone(),
+                    pipeline_context: pipeline_context.clone(),
+                    observations: observations.clone(),
+                    remote_compaction: None,
+                };
+                return execute_rectified_retry(&retry_transport, provider, &attempt, retry, false)
+                    .await;
             }
         }
 
@@ -7723,55 +7783,18 @@ async fn send_upstream_request(
             if let Some(rectified_body) =
                 build_unsupported_media_rectified_body(&upstream_body_snapshot)?
             {
-                let (response, captured_attempt) = send_retry_attempt(
-                    context,
-                    provider,
-                    plugin_endpoint.as_ref(),
-                    plugin_account.as_deref(),
-                    plugin_session_key.as_deref(),
-                    &plugin_account_guard,
-                    &client,
-                    &method,
-                    upstream_model_id,
-                    &upstream_url,
-                    &request_scoped_headers,
-                    &rectified_body,
-                    non_streaming_timeout_secs,
-                    streaming_idle_timeout_secs,
-                    &header_preserving_proxy,
-                )
-                .await
-                .map_err(|mut error| {
-                    error.upstream_request_body = Some(rectified_body.clone());
-                    error
-                })?;
-                let response = build_gateway_response(
-                    request,
-                    route,
-                    provider,
-                    response,
-                    rectified_body,
-                    upstream_url.to_string(),
-                    conversion_route,
-                    Some(conversion_context.clone()),
-                    lossy_warnings.clone(),
-                    pipeline.clone(),
-                    pipeline_context.clone(),
-                    upstream_response_snapshot_limit,
-                    non_streaming_timeout_secs.max(1),
-                    Some(context),
-                    compact_compat,
-                    remote_compaction,
-                    xai_namespace_restore_map.clone(),
-                    observations.clone(),
-                    captured_attempt,
-                    privacy,
-                )
-                .await?;
-                return Ok(with_plugin_account(
-                    response,
-                    plugin_account_guard.selected(plugin_account.as_ref()),
-                ));
+                let retry = RectifiedRetryBody {
+                    headers: &request_scoped_headers,
+                    body: rectified_body,
+                    conversion_context: Some(conversion_context.clone()),
+                    lossy_warnings: lossy_warnings.clone(),
+                    pipeline: pipeline.clone(),
+                    pipeline_context: pipeline_context.clone(),
+                    observations: observations.clone(),
+                    remote_compaction: None,
+                };
+                return execute_rectified_retry(&retry_transport, provider, &attempt, retry, false)
+                    .await;
             }
         }
 
@@ -7783,55 +7806,18 @@ async fn send_upstream_request(
             if let Some(rectified_body) =
                 build_compaction_tool_choice_retry_body(&upstream_body_snapshot)?
             {
-                let (response, captured_attempt) = send_retry_attempt(
-                    context,
-                    provider,
-                    plugin_endpoint.as_ref(),
-                    plugin_account.as_deref(),
-                    plugin_session_key.as_deref(),
-                    &plugin_account_guard,
-                    &client,
-                    &method,
-                    upstream_model_id,
-                    &upstream_url,
-                    &request_scoped_headers,
-                    &rectified_body,
-                    non_streaming_timeout_secs,
-                    streaming_idle_timeout_secs,
-                    &header_preserving_proxy,
-                )
-                .await
-                .map_err(|mut error| {
-                    error.upstream_request_body = Some(rectified_body.clone());
-                    error
-                })?;
-                let response = build_gateway_response(
-                    request,
-                    route,
-                    provider,
-                    response,
-                    rectified_body,
-                    upstream_url.to_string(),
-                    conversion_route,
-                    Some(conversion_context.clone()),
-                    lossy_warnings.clone(),
-                    pipeline.clone(),
-                    pipeline_context.clone(),
-                    upstream_response_snapshot_limit,
-                    non_streaming_timeout_secs.max(1),
-                    Some(context),
-                    compact_compat,
-                    remote_compaction,
-                    xai_namespace_restore_map.clone(),
-                    observations.clone(),
-                    captured_attempt,
-                    privacy,
-                )
-                .await?;
-                return Ok(with_plugin_account(
-                    response,
-                    plugin_account_guard.selected(plugin_account.as_ref()),
-                ));
+                let retry = RectifiedRetryBody {
+                    headers: &request_scoped_headers,
+                    body: rectified_body,
+                    conversion_context: Some(conversion_context.clone()),
+                    lossy_warnings: lossy_warnings.clone(),
+                    pipeline: pipeline.clone(),
+                    pipeline_context: pipeline_context.clone(),
+                    observations: observations.clone(),
+                    remote_compaction: None,
+                };
+                return execute_rectified_retry(&retry_transport, provider, &attempt, retry, false)
+                    .await;
             }
         }
         let upstream_response_body = body.clone();
@@ -7883,7 +7869,12 @@ async fn send_upstream_request(
         && !response_is_ndjson(response.headers())
     {
         let buffered_status = response.status();
-        let buffered_headers = response.headers().clone();
+        let mut buffered_headers = response.headers().clone();
+        // A relay may answer 200 with a compressed failure envelope. Decode it
+        // exactly like the 4xx rectifier path: the detector reads JSON, and a
+        // body handed back to `UpstreamResponse::Buffered` must not advertise
+        // an encoding that has already been removed.
+        let buffered_encoding = get_content_encoding_from_header_map(&buffered_headers);
         let buffered_body = response
             .bytes_with_timeout(Some(Duration::from_secs(
                 non_streaming_timeout_secs.max(1),
@@ -7893,6 +7884,29 @@ async fn send_upstream_request(
                 error.upstream_request_body = Some(upstream_body_snapshot.clone());
                 error
             })?;
+        let buffered_body = match maybe_decompress_encoded_body(
+            buffered_encoding.as_deref(),
+            buffered_body,
+            MAX_DECOMPRESSED_BODY_BYTES,
+        ) {
+            Ok((body, true)) => {
+                buffered_headers.remove(CONTENT_ENCODING);
+                buffered_headers.remove(CONTENT_LENGTH);
+                buffered_headers.remove("etag");
+                buffered_headers.remove("content-md5");
+                body
+            }
+            Ok((body, false)) => body,
+            Err(error) => {
+                return Err(GatewayForwardError {
+                    message: format!("Failed to decompress upstream response body: {error}"),
+                    kind: GatewayFailureKind::GatewayParse,
+                    upstream_request_body: Some(upstream_body_snapshot.clone()),
+                    upstream_response_body: None,
+                    upstream_response_body_bytes: 0,
+                });
+            }
+        };
         let mut rejection = detect_success_envelope_opaque_error(&buffered_body);
         if let Some(rejection) = rejection.as_mut() {
             if ProviderBodyCompat::from_provider_meta(
@@ -7917,55 +7931,23 @@ async fn send_upstream_request(
                 &upstream_body_snapshot,
                 &rejection,
             )? {
-                let (response, captured_attempt) = send_retry_attempt(
-                    context,
-                    provider,
-                    plugin_endpoint.as_ref(),
-                    plugin_account.as_deref(),
-                    plugin_session_key.as_deref(),
-                    &plugin_account_guard,
-                    &client,
-                    &method,
-                    upstream_model_id,
-                    &upstream_url,
-                    &request_scoped_headers,
-                    &rectified_body,
-                    non_streaming_timeout_secs,
-                    streaming_idle_timeout_secs,
-                    &header_preserving_proxy,
-                )
-                .await
-                .map_err(|mut error| {
-                    error.upstream_request_body = Some(rectified_body.clone());
-                    error
-                })?;
-                let response = build_gateway_response(
-                    request,
-                    route,
-                    provider,
-                    response,
-                    rectified_body,
-                    upstream_url.to_string(),
-                    conversion_route,
-                    Some(conversion_context.clone()),
-                    lossy_warnings.clone(),
-                    pipeline.clone(),
-                    pipeline_context.clone(),
-                    upstream_response_snapshot_limit,
-                    non_streaming_timeout_secs.max(1),
-                    Some(context),
-                    compact_compat,
-                    remote_compaction,
-                    xai_namespace_restore_map.clone(),
-                    observations.clone(),
-                    captured_attempt,
-                    privacy,
-                )
-                .await?;
-                return Ok(with_plugin_account(
-                    response,
-                    plugin_account_guard.selected(plugin_account.as_ref()),
-                ));
+                // Same reason as the 4xx path: a decoded compaction capsule is
+                // plaintext and must pass through `privacy.prepare` again
+                // before it is retried upstream.
+                let rectified_body =
+                    prepare_rectified_retry_body(privacy, &provider.id, rectified_body)?;
+                let retry = RectifiedRetryBody {
+                    headers: &request_scoped_headers,
+                    body: rectified_body,
+                    conversion_context: Some(conversion_context.clone()),
+                    lossy_warnings: lossy_warnings.clone(),
+                    pipeline: pipeline.clone(),
+                    pipeline_context: pipeline_context.clone(),
+                    observations: observations.clone(),
+                    remote_compaction: None,
+                };
+                return execute_rectified_retry(&retry_transport, provider, &attempt, retry, true)
+                    .await;
             } else if current_input_is_encrypted_agent_task(&upstream_body_snapshot) {
                 // Same terminal answer as the 4xx path: a 2xx failure envelope
                 // whose only unreadable state is the sub-agent task itself.
@@ -8176,16 +8158,20 @@ pub(super) async fn run_websocket_aux_http(
         &mut provider,
         requested_model,
         upstream_model_id,
-        settings.thinking_rectifier_enabled,
-        settings.responses_encrypted_content_rectifier_enabled,
-        settings.thinking_budget_rectifier_enabled,
-        settings.cache_injection_enabled,
-        settings.codex_compaction_native_passthrough_enabled,
-        None,
-        app_config.non_streaming_timeout_secs,
-        app_config.streaming_idle_timeout_secs,
-        upstream_response_snapshot_limit,
-        privacy,
+UpstreamAttemptConfig {
+            thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
+            responses_encrypted_content_rectifier_enabled: settings
+                .responses_encrypted_content_rectifier_enabled,
+            thinking_budget_rectifier_enabled: settings.thinking_budget_rectifier_enabled,
+            cache_injection_enabled: settings.cache_injection_enabled,
+            codex_compaction_native_passthrough_enabled: settings
+                .codex_compaction_native_passthrough_enabled,
+            force_strip_responses_opaque_state: None,
+            non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
+            streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
+            upstream_response_snapshot_limit,
+            privacy: privacy,
+        },
         &middleware_state,
         None,
     )
@@ -8326,6 +8312,143 @@ pub(super) async fn run_websocket_aux_http(
         error_message: None,
         failure_kind: None,
     }
+}
+
+/// Transport facts shared by every rectifier retry in one attempt.
+struct RectifiedRetryTransport<'a> {
+    context: &'a GatewayRuntimeContext,
+    request: &'a DebugHttpRequest,
+    route: &'a GatewayRoute,
+    plugin_endpoint: Option<&'a gateway_bridge::PluginProviderEndpoint>,
+    plugin_account: Option<&'a String>,
+    plugin_session_key: Option<&'a str>,
+    account_guard: &'a PluginAccountGuard,
+    client: &'a reqwest::Client,
+    method: &'a reqwest::Method,
+    upstream_model_id: &'a str,
+    upstream_url: &'a reqwest::Url,
+    header_preserving_proxy: &'a Option<Option<String>>,
+    conversion_route: Option<ConversionRoute>,
+    compact_compat: CodexResponsesCompactCompat,
+    remote_compaction: RemoteCompactionCompat,
+    xai_namespace_restore_map: &'a HashMap<String, NamespacedName>,
+    /// The masked body the first attempt actually sent. A second opaque
+    /// rejection is judged against the input it carried, not the rebuilt one.
+    upstream_body_snapshot: &'a [u8],
+}
+
+/// The rebuilt request and the conversion metadata that describes it.
+struct RectifiedRetryBody<'a> {
+    headers: &'a UpstreamHeaders,
+    body: Vec<u8>,
+    conversion_context: Option<ConversionContext>,
+    lossy_warnings: Vec<String>,
+    pipeline: Pipeline,
+    pipeline_context: PipelineContext,
+    observations: super::observations::RequestObservations,
+    /// Overrides the attempt's compaction label (the Codex fallback turn is the
+    /// one retry that must report itself as summarized).
+    remote_compaction: Option<RemoteCompactionCompat>,
+}
+
+/// Sends one rebuilt body and finishes the turn with it.
+async fn execute_rectified_retry(
+    transport: &RectifiedRetryTransport<'_>,
+    provider: &mut UpstreamProvider,
+    attempt: &UpstreamAttemptConfig<'_>,
+    retry: RectifiedRetryBody<'_>,
+    check_unreadable_agent_task: bool,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    let (response, captured_attempt) = send_retry_attempt(
+        transport.context,
+        provider,
+        transport.plugin_endpoint,
+        transport.plugin_account.map(String::as_str),
+        transport.plugin_session_key,
+        transport.account_guard,
+        transport.client,
+        transport.method,
+        transport.upstream_model_id,
+        transport.upstream_url,
+        retry.headers,
+        &retry.body,
+        attempt.non_streaming_timeout_secs,
+        attempt.streaming_idle_timeout_secs,
+        transport.header_preserving_proxy,
+    )
+    .await
+    .map_err(|mut error| {
+        error.upstream_request_body = Some(retry.body.clone());
+        error
+    })?;
+    finish_rectified_retry(
+        transport,
+        provider,
+        attempt,
+        retry,
+        response,
+        captured_attempt,
+        check_unreadable_agent_task,
+    )
+    .await
+}
+
+/// Builds the response for a rebuilt body that has already been sent.
+#[allow(clippy::too_many_arguments)]
+async fn finish_rectified_retry(
+    transport: &RectifiedRetryTransport<'_>,
+    provider: &UpstreamProvider,
+    attempt: &UpstreamAttemptConfig<'_>,
+    retry: RectifiedRetryBody<'_>,
+    response: UpstreamResponse,
+    captured_attempt: CapturedUpstreamRequest,
+    check_unreadable_agent_task: bool,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    let retry_captured_for_terminal = captured_attempt.clone();
+    let response = build_gateway_response(
+        transport.request,
+        transport.route,
+        provider,
+        response,
+        retry.body,
+        transport.upstream_url.to_string(),
+        transport.conversion_route,
+        retry.conversion_context,
+        retry.lossy_warnings,
+        retry.pipeline,
+        retry.pipeline_context,
+        attempt.upstream_response_snapshot_limit,
+        attempt.non_streaming_timeout_secs.max(1),
+        Some(transport.context),
+        transport.compact_compat,
+        retry
+            .remote_compaction
+            .unwrap_or(transport.remote_compaction),
+        transport.xai_namespace_restore_map.clone(),
+        retry.observations,
+        captured_attempt,
+        attempt.privacy,
+    )
+    .await?;
+    if check_unreadable_agent_task {
+        if let Some(terminal) = unreadable_agent_task_after_retry(
+            provider,
+            transport.route,
+            transport.upstream_body_snapshot,
+            &response,
+            transport.upstream_url.as_str(),
+            &retry_captured_for_terminal,
+        ) {
+            return Ok(with_plugin_account(
+                terminal,
+                transport.account_guard.selected(transport.plugin_account),
+            ));
+        }
+    }
+    Ok(with_plugin_account(
+        response,
+        transport.account_guard.selected(transport.plugin_account),
+    ))
 }
 
 /// One retry attempt. Plugin providers must go back through the host: the
@@ -11744,7 +11867,7 @@ fn record_side_store_response(
     }
 }
 
-fn buffered_gateway_response(
+pub(super) fn buffered_gateway_response(
     status_code: u16,
     status_text: String,
     headers: Vec<(String, String)>,
@@ -11831,64 +11954,6 @@ fn buffered_gateway_response(
             provider.id, provider.name
         ),
     }
-}
-
-/// The explicit 400 returned when this turn's only unreadable state is the
-/// sub-agent task itself. The original upstream rejection is kept for the
-/// request log so the provider's own wording is still diagnosable.
-fn unreadable_agent_task_response(
-    provider: &UpstreamProvider,
-    route: &GatewayRoute,
-    upstream_body_snapshot: &[u8],
-    upstream_response_body: Option<Vec<u8>>,
-    upstream_url: String,
-    observations: super::observations::RequestObservations,
-    captured_request: CapturedUpstreamRequest,
-) -> DebugHttpResponse {
-    buffered_gateway_response(
-        400,
-        "Bad Request".to_string(),
-        vec![("content-type".to_string(), "application/json".to_string())],
-        json!({
-            "error": {
-                "type": "invalid_request_error",
-                "code": UNREADABLE_AGENT_TASK_CODE,
-                "message": UNREADABLE_AGENT_TASK_MESSAGE,
-            }
-        })
-        .to_string()
-        .into_bytes(),
-        provider,
-        route,
-        upstream_body_snapshot.to_vec(),
-        upstream_response_body,
-        upstream_url,
-        None,
-        observations,
-        captured_request,
-    )
-}
-
-/// Whether this response is the Gateway's own terminal `unreadable`
-/// `agent_message` answer rather than an upstream failure. It is a local
-/// compatibility verdict: retrying or failing over cannot change it, and it
-/// must not cool the provider.
-fn is_unreadable_agent_task_response(response: &DebugHttpResponse) -> bool {
-    response.status_code == 400
-        && response.body_stream.is_none()
-        && body_declares_unreadable_agent_task(&response.body)
-}
-
-fn body_declares_unreadable_agent_task(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .is_some_and(|code| code == UNREADABLE_AGENT_TASK_CODE)
 }
 
 fn streaming_first_chunk_failure_response(
@@ -12207,50 +12272,6 @@ fn should_attempt_responses_encrypted_content_rectifier(
         && ((400..500).contains(&status_code) || status_code == 502)
 }
 
-/// Some third-party Responses gateways reject a summarization turn's
-/// `tool_choice: "none"` with a bare HTTP 400 ("Invalid request"). Dropping the
-/// field and retrying once is what cc-switch does
-/// (`compaction_retry_without_tool_choice`, measured against Kimi For Coding);
-/// the tool inventory itself must stay for the replayed call history.
-fn should_attempt_compaction_tool_choice_rectifier(
-    remote_compaction: RemoteCompactionCompat,
-    provider: &UpstreamProvider,
-    status_code: u16,
-) -> bool {
-    remote_compaction.is_summarize()
-        && provider.target_protocol == AiProtocol::OpenAiResponses
-        && ProviderBodyCompat::from_provider_meta(Some(&provider.meta), provider.target_protocol)
-            != Some(ProviderBodyCompat::CodexOfficial)
-        && status_code == 400
-}
-
-/// The retry body for a summary turn whose `tool_choice: "none"` was rejected.
-/// Only that field is removed: the tool inventory stays, and the summary
-/// instructions are already in place.
-fn build_compaction_tool_choice_retry_body(
-    body: &[u8],
-) -> Result<Option<Vec<u8>>, GatewayForwardError> {
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-        return Ok(None);
-    };
-    let Some(object) = value.as_object_mut() else {
-        return Ok(None);
-    };
-    if object.get("tool_choice").and_then(Value::as_str) != Some("none") {
-        return Ok(None);
-    }
-    object.remove("tool_choice");
-    serde_json::to_vec(&value)
-        .map(Some)
-        .map_err(|error| GatewayForwardError {
-            message: format!("Failed to serialize compaction tool_choice retry body: {error}"),
-            kind: GatewayFailureKind::GatewayParse,
-            upstream_request_body: None,
-            upstream_response_body: None,
-            upstream_response_body_bytes: 0,
-        })
-}
-
 /// Renders a sealed compaction item as the SSE lifecycle a streaming client waits on.
 ///
 /// The summary has to be complete before anything can be emitted, so the item is
@@ -12383,711 +12404,6 @@ pub(super) fn should_attempt_native_remote_compaction(
         .has_native_compaction_rejection(provider_config_identity(provider))
 }
 
-fn should_filter_known_invalid_responses_ciphers(
-    enabled: bool,
-    target_protocol: AiProtocol,
-    compact_compat: CodexResponsesCompactCompat,
-) -> bool {
-    enabled && target_protocol == AiProtocol::OpenAiResponses && !compact_compat.is_compact()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResponsesEncryptedContentError {
-    message: Option<String>,
-    /// True when replayed reasoning items should be removed. Self-identified
-    /// rejections always remove them; the third-party compaction-only fallback
-    /// keeps this provider's own reasoning chain (cc-switch `reasoning: false`).
-    strip_reasoning: bool,
-    /// True when the upstream rejected every item id because it belongs to a
-    /// different Azure resource, so the retry must strip all non-`item_reference`
-    /// top-level `id` fields and `previous_response_id`. Prefix-only rejections
-    /// (`invalid_id_prefix`, `Expected an ID that begins with`) keep the
-    /// conversation reference and drop only the mismatched ids.
-    strip_item_ids: bool,
-    /// True only when the error indicates rejected encrypted reasoning/cipher
-    /// state that should be cached in `InvalidResponsesCipherStore`.
-    should_cache_cipher: bool,
-    /// True for `array_above_max_length` on reasoning content. The detector runs
-    /// on the error body alone, so callers must also confirm that the request
-    /// actually carries plaintext reasoning before treating it as a rejection
-    /// (same request-side gate as cc-switch `carries_plaintext_reasoning`).
-    requires_plaintext_reasoning: bool,
-    /// True when opaque compaction items must be replaced with readable text
-    /// (or dropped when they carry no payload). Set for self-identified
-    /// rejections that name compaction, and always for third-party Responses
-    /// targets, whose upstreams may reject an item type they do not implement.
-    replace_compaction: bool,
-}
-
-/// Fixed wording the ChatGPT backend uses when a function output carries an
-/// encrypted fragment it cannot decode (HTTP 502). No other 502 is evidence
-/// that the request's opaque state is at fault.
-const ENCRYPTED_FUNCTION_OUTPUT_REJECTION: &str =
-    "encrypted function output content could not be decrypted or decoded";
-
-/// Error returned when the turn's own sub-agent task is encrypted by another
-/// provider. Dropping it would leave the sub-agent with no task, so the retry
-/// is refused explicitly instead of silently sending an empty conversation.
-const UNREADABLE_AGENT_TASK_CODE: &str = "unreadable_encrypted_agent_task";
-const UNREADABLE_AGENT_TASK_MESSAGE: &str = "The sub-agent task was encrypted by the main agent's provider and this provider cannot read it. Use a provider shared by the main and sub agents.";
-
-fn detect_responses_encrypted_content_error(
-    status_code: u16,
-    body: &[u8],
-) -> Option<ResponsesEncryptedContentError> {
-    if status_code == 502 {
-        // A generic 502 says the upstream failed, not that the replayed state
-        // was rejected; only the pinned wording licenses a rectifier retry.
-        let message = extract_error_message_from_body(body)?;
-        return message
-            .to_ascii_lowercase()
-            .contains(ENCRYPTED_FUNCTION_OUTPUT_REJECTION)
-            .then_some(ResponsesEncryptedContentError {
-                message: Some(message),
-                strip_reasoning: true,
-                strip_item_ids: false,
-                should_cache_cipher: false,
-                requires_plaintext_reasoning: false,
-                replace_compaction: false,
-            });
-    }
-    if !(400..500).contains(&status_code) {
-        return None;
-    }
-    detect_responses_opaque_state_error_body(body)
-}
-
-fn detect_responses_opaque_state_error_body(body: &[u8]) -> Option<ResponsesEncryptedContentError> {
-    let mut rejection = detect_responses_opaque_state_error_body_inner(body)?;
-    // A rejection that names compaction means the opaque item itself is the
-    // problem; replace it even on the official target. Third-party targets get
-    // this set by their caller regardless (their upstream may not implement
-    // the item type at all, without naming it).
-    rejection.replace_compaction = rejection
-        .message
-        .as_deref()
-        .is_some_and(|message| message.to_ascii_lowercase().contains("compaction"));
-    Some(rejection)
-}
-
-fn detect_responses_opaque_state_error_body_inner(
-    body: &[u8],
-) -> Option<ResponsesEncryptedContentError> {
-    let parsed_body = serde_json::from_slice::<Value>(body).ok();
-    let message = parsed_body
-        .as_ref()
-        .and_then(extract_error_message_from_value)
-        .or_else(|| extract_error_message_from_body(body));
-    let error_code = parsed_body
-        .as_ref()
-        .and_then(|value| string_at_error_or_top_level(value, "code"));
-    let error_param = parsed_body
-        .as_ref()
-        .and_then(|value| string_at_error_or_top_level(value, "param"));
-    if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_encrypted_content")) {
-        return Some(ResponsesEncryptedContentError {
-            message,
-            strip_reasoning: true,
-            strip_item_ids: false,
-            should_cache_cipher: true,
-            requires_plaintext_reasoning: false,
-            replace_compaction: false,
-        });
-    }
-    if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid-argument")) {
-        // xAI Responses reports unreadable state as
-        // {"code":"invalid-argument","error":"Could not decode the compaction
-        // blob ..."} or "...provided encrypted_content...". A generic
-        // invalid-argument is not evidence that the replayed state was
-        // rejected, so the pinned wording is required (cc-switch
-        // `is_coded_rejection`).
-        let reported_unreadable = message.as_deref().is_some_and(|message| {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("could not decode the compaction blob")
-                || lower.contains("could not decrypt the provided encrypted_content")
-        });
-        if reported_unreadable {
-            return Some(ResponsesEncryptedContentError {
-                message,
-                strip_reasoning: true,
-                strip_item_ids: false,
-                should_cache_cipher: false,
-                requires_plaintext_reasoning: false,
-                replace_compaction: false,
-            });
-        }
-    }
-    if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_id_prefix")) {
-        // A prefix rejection names malformed ids, not resource ownership:
-        // keep `previous_response_id` and drop only the ids whose prefix does
-        // not match their item type.
-        return Some(ResponsesEncryptedContentError {
-            message,
-            strip_reasoning: true,
-            strip_item_ids: false,
-            should_cache_cipher: false,
-            requires_plaintext_reasoning: false,
-            replace_compaction: false,
-        });
-    }
-    if error_code.is_some_and(|code| code.eq_ignore_ascii_case("array_above_max_length")) {
-        let targets_input = error_param
-            .is_some_and(|param| param.to_ascii_lowercase().contains("input"))
-            || message.as_deref().is_some_and(|msg| {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("input") || lower.contains("encrypted")
-            });
-        if targets_input {
-            return Some(ResponsesEncryptedContentError {
-                message,
-                // The rejection is about reasoning.content, not about foreign
-                // item ids: keep ids and `previous_response_id` so the retry
-                // does not silently drop server-side conversation state.
-                strip_reasoning: true,
-                strip_item_ids: false,
-                should_cache_cipher: false,
-                requires_plaintext_reasoning: true,
-                replace_compaction: false,
-            });
-        }
-    }
-    if error_param.is_some_and(|param| param.eq_ignore_ascii_case("encrypted_content")) {
-        return Some(ResponsesEncryptedContentError {
-            message,
-            strip_reasoning: true,
-            strip_item_ids: false,
-            should_cache_cipher: true,
-            requires_plaintext_reasoning: false,
-            replace_compaction: false,
-        });
-    }
-
-    let message = message?;
-    let lower = message.to_ascii_lowercase();
-    // Some relays echo the structured code in the message but omit the `code`
-    // field (or send a generic `invalid_request_error`). Match the same shape
-    // cc-switch uses so the original array rejection still triggers.
-    if lower.contains("invalid 'input[")
-        && lower.contains(".content': array too long")
-        && lower.contains("maximum length 0")
-    {
-        return Some(ResponsesEncryptedContentError {
-            message: Some(message),
-            strip_reasoning: true,
-            strip_item_ids: false,
-            should_cache_cipher: false,
-            requires_plaintext_reasoning: true,
-            replace_compaction: false,
-        });
-    }
-    if lower.contains("different azure openai resource")
-        || (lower.contains("created under a different") && lower.contains("resource"))
-    {
-        return Some(ResponsesEncryptedContentError {
-            message: Some(message),
-            strip_reasoning: true,
-            strip_item_ids: true,
-            should_cache_cipher: true,
-            requires_plaintext_reasoning: false,
-            replace_compaction: false,
-        });
-    }
-    if lower.contains("expected an id that begins with") {
-        return Some(ResponsesEncryptedContentError {
-            message: Some(message),
-            strip_reasoning: true,
-            strip_item_ids: false,
-            should_cache_cipher: false,
-            requires_plaintext_reasoning: false,
-            replace_compaction: false,
-        });
-    }
-    message_reports_unreadable_encrypted_state(&lower).then_some(ResponsesEncryptedContentError {
-        message: Some(message),
-        strip_reasoning: true,
-        strip_item_ids: false,
-        should_cache_cipher: true,
-        requires_plaintext_reasoning: false,
-        replace_compaction: false,
-    })
-}
-
-/// Self-evident wording that the upstream could not read the encrypted
-/// reasoning/compaction state carried by the request. Shared by the Responses
-/// cipher detector and the Anthropic thinking-signature rectifier, because a
-/// Responses->Anthropic bridge reports the same failure in Anthropic terms.
-fn message_reports_unreadable_encrypted_state(lower: &str) -> bool {
-    let mentions_encrypted_content = lower.contains("encrypted content")
-        || lower.contains("encrypted_content")
-        || lower.contains("encrypted reasoning")
-        || lower.contains("encrypted function output content");
-    let verification_failed = lower.contains("could not be verified");
-    let decryption_failed = lower.contains("could not be decrypted");
-    (mentions_encrypted_content && (verification_failed || decryption_failed))
-        // OpenAI rejects state signed for another caller. The wording names
-        // `encrypted_content`/`reasoning` but not a verification failure.
-        || (lower.contains("was not issued to this caller")
-            && (lower.contains("encrypted_content") || lower.contains("reasoning")))
-        // `store:false` item lookup: the reasoning item was never persisted.
-        || (lower.contains("not found")
-            && lower.contains("items are not persisted when"))
-}
-
-/// Whether the final upstream body carries a `reasoning` item with a non-empty
-/// `content` array. `array_above_max_length` on `input[N].content` is only
-/// evidence that the upstream rejects plaintext reasoning when such an item is
-/// actually present; the same generic error string can come from an unrelated
-/// input field (cc-switch `carries_plaintext_reasoning`, same gate).
-fn body_carries_plaintext_reasoning(body: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    value
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("type").and_then(Value::as_str) == Some("reasoning")
-                    && item
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|content| !content.is_empty())
-            })
-        })
-}
-
-/// Whether a detected opaque-state rejection may be repaired for this request.
-///
-/// `array_above_max_length` is a generic param-shaped error; only a request
-/// that actually replays plaintext reasoning is evidence that the upstream is
-/// rejecting that state. A missing request snapshot cannot satisfy the request
-/// side of the check, so the retry is skipped rather than guessing.
-fn opaque_state_retry_allows_request(
-    rejection: &ResponsesEncryptedContentError,
-    request_body: Option<&[u8]>,
-) -> bool {
-    !rejection.requires_plaintext_reasoning
-        || request_body.is_some_and(body_carries_plaintext_reasoning)
-}
-
-fn detect_responses_opaque_state_error_in_sse(
-    sse_bytes: &[u8],
-) -> Option<ResponsesEncryptedContentError> {
-    let text = std::str::from_utf8(sse_bytes).ok()?;
-    let check_payload = |raw: &str| -> Option<ResponsesEncryptedContentError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
-            return None;
-        }
-        let value = serde_json::from_str::<Value>(trimmed).ok()?;
-        let candidate = value
-            .pointer("/response/error")
-            .filter(|v| !v.is_null())
-            .or_else(|| value.get("error").filter(|v| !v.is_null()))
-            .unwrap_or(&value);
-        let bytes = serde_json::to_vec(candidate).ok()?;
-        detect_responses_opaque_state_error_body(&bytes)
-    };
-
-    let mut remaining = text.to_string();
-    let mut saw_block = false;
-    while let Some(block) =
-        crate::coding::proxy_gateway::transformer::take_sse_block(&mut remaining)
-    {
-        saw_block = true;
-        let data_lines: Vec<&str> = block
-            .lines()
-            .filter_map(|line| strip_sse_field(line.trim(), "data"))
-            .collect();
-        if !data_lines.is_empty() {
-            if let Some(found) = check_payload(&data_lines.join("\n")) {
-                return Some(found);
-            }
-        }
-    }
-    if !remaining.trim().is_empty() {
-        let data_lines: Vec<&str> = remaining
-            .lines()
-            .filter_map(|line| strip_sse_field(line.trim(), "data"))
-            .collect();
-        if !data_lines.is_empty() {
-            if let Some(found) = check_payload(&data_lines.join("\n")) {
-                return Some(found);
-            }
-        }
-        if !saw_block {
-            let mut found = None;
-            for_each_flattened_sse_field(&remaining, |_event_name, data| {
-                if let Some(err) = check_payload(data) {
-                    found = Some(err);
-                    return true;
-                }
-                false
-            });
-            if found.is_some() {
-                return found;
-            }
-        }
-    }
-    None
-}
-
-/// A 2xx Responses body that is really a failure envelope.
-///
-/// `status: failed` (or `cancelled`) and an `error` object are the shapes
-/// ChatGPT-compatible gateways use when they answered with 200 but could not
-/// run the turn. Only the opaque-state subset is a rectifier candidate; other
-/// envelopes keep their existing handling.
-fn detect_success_envelope_opaque_error(body: &[u8]) -> Option<ResponsesEncryptedContentError> {
-    let value = serde_json::from_slice::<Value>(body).ok()?;
-    let response = value.get("response").unwrap_or(&value);
-    let status = response.get("status").and_then(Value::as_str);
-    let has_error = response.get("error").is_some_and(|error| !error.is_null());
-    if !matches!(status, Some("failed" | "cancelled")) && !has_error {
-        return None;
-    }
-    let error = response
-        .get("error")
-        .filter(|error| !error.is_null())
-        .unwrap_or(response);
-    let bytes = serde_json::to_vec(error).ok()?;
-    detect_responses_opaque_state_error_body(&bytes)
-}
-
-fn string_at_error_or_top_level<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
-    value
-        .get("error")
-        .and_then(|error| error.get(field))
-        .or_else(|| value.get(field))
-        .and_then(Value::as_str)
-}
-
-#[cfg(test)]
-fn should_rectify_responses_encrypted_content(status_code: u16, body: &[u8]) -> bool {
-    detect_responses_encrypted_content_error(status_code, body).is_some()
-}
-
-#[cfg(test)]
-fn test_rectifier_rejection(
-    strip_reasoning: bool,
-    strip_item_ids: bool,
-    replace_compaction: bool,
-) -> ResponsesEncryptedContentError {
-    ResponsesEncryptedContentError {
-        message: None,
-        strip_reasoning,
-        strip_item_ids,
-        should_cache_cipher: false,
-        requires_plaintext_reasoning: false,
-        replace_compaction,
-    }
-}
-
-/// Replaces encrypted fragments nested in a function output with readable text.
-const ENCRYPTED_PART_PLACEHOLDER: &str = "[encrypted content omitted]";
-
-fn replace_encrypted_content_parts(parts: Option<&mut Vec<Value>>) -> bool {
-    let Some(parts) = parts else {
-        return false;
-    };
-    let mut replaced = false;
-    for part in parts {
-        let is_encrypted = part.get("type").and_then(Value::as_str) == Some("encrypted_content")
-            && part
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_some_and(|content| !content.is_empty());
-        if is_encrypted {
-            *part = json!({
-                "type": "input_text",
-                "text": ENCRYPTED_PART_PLACEHOLDER,
-            });
-            replaced = true;
-        }
-    }
-    replaced
-}
-
-/// The id prefix OpenAI's Responses backend expects for each known item type.
-fn expected_responses_item_id_prefix(item_type: &str) -> Option<&'static str> {
-    Some(match item_type {
-        "message" => "msg_",
-        "agent_message" => "amsg_",
-        "reasoning" => "rs_",
-        "function_call" => "fc_",
-        "custom_tool_call" => "ctc_",
-        "tool_search_call" => "tsc_",
-        "web_search_call" => "ws_",
-        _ => return None,
-    })
-}
-
-/// Drops an id whose prefix does not match the item type (ids minted by a
-/// converter or another provider). The id is optional on input; calls and
-/// their outputs pair through `call_id`, so nothing else needs rewriting.
-fn strip_mismatched_responses_item_id(
-    item_obj: &mut serde_json::Map<String, Value>,
-    item_type: &str,
-) -> bool {
-    let Some(prefix) = expected_responses_item_id_prefix(item_type) else {
-        return false;
-    };
-    let Some(id) = item_obj.get("id") else {
-        return false;
-    };
-    let mismatched = match id.as_str() {
-        Some(id) => id.is_empty() || !id.starts_with(prefix),
-        // A non-string id is not something the Responses backend can match.
-        None => true,
-    };
-    mismatched && item_obj.remove("id").is_some()
-}
-
-/// Whether an input item type is one Codex replays as an opaque compaction
-/// envelope. `compaction_summary` and `context_compaction` are aliases seen in
-/// replayed histories; the official backend may reject them, and third-party
-/// providers generally do not implement them at all.
-fn is_compaction_item_type(item_type: &str) -> bool {
-    matches!(
-        item_type,
-        "compaction" | "compaction_summary" | "context_compaction"
-    )
-}
-
-/// The last item is the turn's new input; Codex appends control items after it.
-fn current_input_index(items: &[Value]) -> Option<usize> {
-    items.iter().rposition(|item| {
-        !matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("compaction_trigger" | "additional_tools")
-        )
-    })
-}
-
-fn is_encrypted_content_part(part: &Value) -> bool {
-    part.get("type").and_then(Value::as_str) == Some("encrypted_content")
-        && part
-            .get("encrypted_content")
-            .and_then(Value::as_str)
-            .is_some_and(|content| !content.trim().is_empty())
-}
-
-/// Text to replay for a compaction item. This Gateway's capsule is decoded;
-/// any other provider's ciphertext becomes an explanatory note. A marker with
-/// no payload has nothing to replay and returns `None`.
-fn compaction_item_replay_text(item: &Value) -> Option<String> {
-    let encrypted_content = item
-        .get("encrypted_content")
-        .and_then(Value::as_str)
-        .filter(|content| !content.trim().is_empty())?;
-    Some(
-        match codex_remote_compaction::open_compaction_summary(encrypted_content) {
-            Some(summary) => format!(
-                "{}\n{summary}",
-                codex_remote_compaction::COMPACTED_CONTEXT_HEADING
-            ),
-            None => codex_remote_compaction::OPAQUE_COMPACTION_NOTE.to_string(),
-        },
-    )
-}
-
-fn user_message_item(text: &str) -> Value {
-    json!({
-        "type": "message",
-        "role": "user",
-        "content": [{ "type": "input_text", "text": text }],
-    })
-}
-
-/// Whether the turn's own new input is a sub-agent task whose content is
-/// encrypted by another provider. Replacing it would leave the sub-agent with
-/// an empty task, so the retry cannot be repaired.
-fn current_input_is_encrypted_agent_task(body: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    let Some(items) = value.get("input").and_then(Value::as_array) else {
-        return false;
-    };
-    current_input_index(items).is_some_and(|index| {
-        items.get(index).is_some_and(|item| {
-            item.get("type").and_then(Value::as_str) == Some("agent_message")
-                && item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| parts.iter().any(is_encrypted_content_part))
-        })
-    })
-}
-
-/// Whether a replayed compaction item belongs to another provider or carries
-/// no payload at all, i.e. this Gateway cannot decode it.
-fn is_unrecognized_compaction_item(item: &Value) -> bool {
-    is_compaction_item_type(item.get("type").and_then(Value::as_str).unwrap_or_default())
-        && item
-            .get("encrypted_content")
-            .and_then(Value::as_str)
-            .and_then(codex_remote_compaction::open_compaction_summary)
-            .is_none()
-}
-
-fn request_has_unrecognized_compaction(body: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    value
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(|items| items.iter().any(is_unrecognized_compaction_item))
-}
-
-fn build_responses_encrypted_content_rectified_body(
-    body: &[u8],
-    rejection: &ResponsesEncryptedContentError,
-) -> Result<Option<Vec<u8>>, GatewayForwardError> {
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-        return Ok(None);
-    };
-    let mut changed = false;
-    if rejection.strip_item_ids {
-        if let Some(obj) = value.as_object_mut() {
-            changed |= obj.remove("previous_response_id").is_some();
-        }
-    }
-    if let Some(input) = value.get_mut("input").and_then(Value::as_array_mut) {
-        let current_input = current_input_index(input);
-        let mut rectified = Vec::with_capacity(input.len());
-        for (index, mut item) in std::mem::take(input).into_iter().enumerate() {
-            let item_type = item
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            // Drop the whole reasoning item, not only the field named in the
-            // error. Two upstream families reject different parts of the same
-            // item (`array_above_max_length` on plaintext `content`, Responses
-            // ciphers on `encrypted_content`), and a retry that keeps the item
-            // can still be refused for its id or summary. cc-switch's
-            // rectifier uses the same all-or-nothing rule, which also keeps
-            // the replayed prefix stable across retries.
-            if rejection.strip_reasoning && item_type == "reasoning" {
-                changed = true;
-                continue;
-            }
-            // A compaction item is the only carrier of the earlier
-            // conversation. When the target cannot read its envelope, replay
-            // it as text (our own capsule) or an explanatory note (a foreign
-            // ciphertext); a payload-less marker has nothing to replay.
-            if rejection.replace_compaction && is_compaction_item_type(&item_type) {
-                changed = true;
-                if let Some(text) = compaction_item_replay_text(&item) {
-                    rectified.push(user_message_item(&text));
-                }
-                continue;
-            }
-            if let Some(item_obj) = item.as_object_mut() {
-                let is_item_reference = item_type == "item_reference";
-                let is_compaction = is_compaction_item_type(&item_type);
-                let has_non_empty_encrypted_content = item_obj
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                // The compaction-only fallback deliberately keeps the
-                // provider's own reasoning chain, including its ciphertext.
-                if rejection.strip_reasoning && !is_compaction && has_non_empty_encrypted_content {
-                    changed |= item_obj.remove("encrypted_content").is_some();
-                }
-                // These repairs belong to the same rejection family as
-                // reasoning: only touch them when the caller asked to clear
-                // replayed reasoning state. The compaction-only fallback keeps
-                // the provider's own tool output and ids intact.
-                if rejection.strip_reasoning {
-                    changed |= item_obj.remove("encrypted_function_args").is_some();
-                    if matches!(
-                        item_type.as_str(),
-                        "function_call_output" | "custom_tool_call_output"
-                    ) {
-                        changed |= replace_encrypted_content_parts(
-                            item_obj.get_mut("output").and_then(Value::as_array_mut),
-                        );
-                    }
-                    // The trailing agent_message is this turn's sub-agent task;
-                    // replacing its ciphertext would erase the task. Older
-                    // agent_messages are history and can be rewritten.
-                    if item_type == "agent_message" && Some(index) != current_input {
-                        changed |= replace_encrypted_content_parts(
-                            item_obj.get_mut("content").and_then(Value::as_array_mut),
-                        );
-                    }
-                }
-                if !is_item_reference {
-                    if rejection.strip_item_ids {
-                        // Keep `call_id` intact so function_call / function_call_output pairing survives.
-                        changed |= item_obj.remove("id").is_some();
-                    } else if rejection.strip_reasoning {
-                        changed |= strip_mismatched_responses_item_id(item_obj, &item_type);
-                    }
-                }
-            }
-            rectified.push(item);
-        }
-        *input = rectified;
-    }
-    if !changed {
-        return Ok(None);
-    }
-
-    serde_json::to_vec(&value)
-        .map(Some)
-        .map_err(|error| GatewayForwardError {
-            message: format!(
-                "Failed to serialize Responses encrypted-content rectified body: {error}"
-            ),
-            kind: GatewayFailureKind::GatewayParse,
-            upstream_request_body: None,
-            upstream_response_body: None,
-            upstream_response_body_bytes: 0,
-        })
-}
-
-fn strip_known_invalid_responses_ciphers(
-    context: &GatewayRuntimeContext,
-    provider: &UpstreamProvider,
-    body: &mut Vec<u8>,
-) -> Result<usize, GatewayForwardError> {
-    let provider_config_identity = provider_config_identity(provider);
-    if !context
-        .side_stores
-        .has_known_invalid_responses_ciphers(provider_config_identity)
-    {
-        return Ok(0);
-    }
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-        return Ok(0);
-    };
-    let removed = context
-        .side_stores
-        .strip_known_invalid_responses_ciphers(provider_config_identity, &mut value);
-    if removed == 0 {
-        return Ok(0);
-    }
-    *body = serde_json::to_vec(&value).map_err(|error| GatewayForwardError {
-        message: format!(
-            "Failed to serialize Responses body after filtering known invalid encrypted content: {error}"
-        ),
-        kind: GatewayFailureKind::GatewayParse,
-        upstream_request_body: None,
-        upstream_response_body: None,
-        upstream_response_body_bytes: 0,
-    })?;
-    Ok(removed)
-}
-
-/// Identifies "the same upstream, as the user has configured it".
-///
-/// Every volatile side-store memory that must be invalidated by a configuration
-/// change keys on this: rewriting the base URL, rotating the API key, switching
-/// the profile or the provider id all produce a different digest, so a stale
 /// conclusion cannot outlive the configuration that produced it.
 pub(super) fn provider_config_identity(provider: &UpstreamProvider) -> [u8; 32] {
     fn update_component(hasher: &mut Sha256, value: &str) {
@@ -13458,49 +12774,6 @@ fn gemini_part_is_image(part: Option<&Value>) -> bool {
                 .and_then(Value::as_str)
         })
         .is_some_and(|mime_type| mime_type.to_ascii_lowercase().starts_with("image/"))
-}
-
-fn extract_error_message_from_body(body: &[u8]) -> Option<String> {
-    if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        return extract_error_message_from_value(&value)
-            .or_else(|| Some(value.to_string()))
-            .filter(|message| !message.trim().is_empty());
-    }
-
-    std::str::from_utf8(body)
-        .ok()
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .map(ToString::to_string)
-}
-
-fn extract_error_message_from_value(value: &Value) -> Option<String> {
-    if let Some(message) = value.as_str().filter(|message| !message.trim().is_empty()) {
-        return Some(message.to_string());
-    }
-
-    for pointer in [
-        "/error/message",
-        "/message",
-        "/detail",
-        "/msg",
-        "/status_msg",
-        "/base_resp/status_msg",
-    ] {
-        if let Some(message) = value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .filter(|message| !message.trim().is_empty())
-        {
-            return Some(message.to_string());
-        }
-    }
-
-    value
-        .get("error")
-        .and_then(Value::as_str)
-        .filter(|message| !message.trim().is_empty())
-        .map(ToString::to_string)
 }
 
 fn should_attempt_thinking_signature_rectifier(
@@ -28839,6 +28112,64 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert!(!value.to_string().contains("gAAAA-foreign"));
     }
 
+    /// P0: decoding this Gateway's own compaction capsule restores the
+    /// summary verbatim. The retry path must run `privacy.prepare` again, or
+    /// a value the policy removed from the first attempt would reach the
+    /// upstream in the retry body.
+    #[test]
+    fn rectified_compaction_capsule_is_masked_again_before_the_retry() {
+        use crate::coding::proxy_gateway::privacy::{
+            CompiledPolicy, PrivacyRuntime, PrivacySettings, TOKEN_PREFIX,
+        };
+
+        let sensitive_email = "alice@example.com";
+        let own_capsule = codex_remote_compaction::build_compaction_item(
+            &format!("handoff notes for {sensitive_email}"),
+            "fixture-model",
+        )
+        .unwrap()["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "inspect"}]},
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": own_capsule}
+            ]
+        }))
+        .unwrap();
+
+        let rectified = build_responses_encrypted_content_rectified_body(
+            &body,
+            &test_rectifier_rejection(true, false, true),
+        )
+        .unwrap()
+        .expect("compaction item should be replaced");
+        assert!(
+            String::from_utf8_lossy(&rectified).contains(sensitive_email),
+            "the capsule summary must be decoded as plaintext first"
+        );
+
+        let runtime = PrivacyRuntime::new(None, None);
+        let mut settings = PrivacySettings::default();
+        settings.enabled = true;
+        settings.rules.builtins.push("email".into());
+        runtime.publish(CompiledPolicy::compile(&settings).unwrap());
+        let privacy = runtime.begin("codex", &[], b"{}", None).unwrap().unwrap();
+
+        let prepared = prepare_rectified_retry_body(Some(&privacy), "p1", rectified).unwrap();
+        let prepared_text = String::from_utf8(prepared).unwrap();
+        assert!(
+            !prepared_text.contains(sensitive_email),
+            "the retry body leaked the plaintext value: {prepared_text}"
+        );
+        assert!(
+            prepared_text.contains(TOKEN_PREFIX),
+            "the retry body must carry a privacy placeholder: {prepared_text}"
+        );
+    }
+
     #[test]
     fn responses_encrypted_content_rectifier_keeps_the_current_agent_task() {
         let body = br#"{
@@ -34128,29 +33459,37 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         .is_none());
     }
 
-    #[test]
-    fn route_to_candidates_require_every_candidate_to_skip_privacy() {
+    #[tokio::test]
+    async fn route_to_candidates_require_every_candidate_to_skip_privacy() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
         let skip_a = skip_privacy_provider("a");
         let skip_b = skip_privacy_provider("b");
         assert!(route_to_candidates_are_safe(
+            &db,
             "target-model",
             route_to_candidates(None, vec![skip_a.clone(), skip_b.clone()]),
-        ));
+        )
+        .await);
 
         let mut masked_b = skip_b;
         masked_b.meta.skip_privacy = false;
         assert!(!route_to_candidates_are_safe(
+            &db,
             "target-model",
             route_to_candidates(None, vec![skip_a, masked_b]),
-        ));
+        )
+        .await);
         assert!(!route_to_candidates_are_safe(
+            &db,
             "target-model",
             route_to_candidates(None, Vec::new()),
-        ));
+        )
+        .await);
     }
 
-    #[test]
-    fn route_to_aggregate_resolution_governs_the_skip_check() {
+    #[tokio::test]
+    async fn route_to_aggregate_resolution_governs_the_skip_check() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
         let mut site_a = declaring_codex_site("site-a", "Site A", &["gpt-5.6-terra"]);
         site_a.meta.skip_privacy = true;
         let mut site_b = declaring_codex_site("site-b", "Site B", &["gpt-5.6-terra"]);
@@ -34159,33 +33498,38 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         // An explicit target site keeps only that site as the attempt provider.
         assert!(route_to_candidates_are_safe(
+            &db,
             "site-a.gpt-5.6-terra",
             route_to_candidates(
                 Some(selection.clone()),
                 vec![site_a.clone(), site_b.clone()],
             ),
-        ));
+        )
+        .await);
 
         // A bare unknown model resolves to no site.
         assert!(!route_to_candidates_are_safe(
+            &db,
             "ghost-model",
             route_to_candidates(
                 Some(selection.clone()),
                 vec![site_a.clone(), site_b.clone()],
             ),
-        ));
+        )
+        .await);
 
         // The resolved target site must itself skip privacy.
         let mut masked_site = site_a;
         masked_site.meta.skip_privacy = false;
         assert!(!route_to_candidates_are_safe(
+            &db,
             "site-a.gpt-5.6-terra",
             route_to_candidates(Some(selection), vec![masked_site]),
-        ));
+        )
+        .await);
     }
 
-    #[test]
-    fn route_to_rejects_model_router_candidates() {
+    fn model_router_candidate() -> UpstreamProvider {
         let mut router = skip_privacy_provider("router");
         router.plugin_provider = Some(PluginProviderRef {
             plugin_spec: crate::plugins::model_router::MODEL_ROUTER_PLUGIN_SPEC.to_string(),
@@ -34193,13 +33537,105 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             account_key: None,
             account_strategy: PluginAccountStrategy::AutoRotate,
         });
+        router
+    }
+
+    fn route_to_custom_channel(db: &SqliteDbState, model_id: &str) -> String {
+        custom_channels::create_custom_channel(
+            db,
+            custom_channels::CustomChannelCreateInput {
+                name: "Router Target".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                models: vec![custom_channels::CustomChannelModel {
+                    id: model_id.to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id
+    }
+
+    fn route_to_router_route(db: &SqliteDbState, model_id: &str, target_ids: &[&str]) {
+        model_router::upsert_model_route(
+            db,
+            model_router::PluginModelRouteUpsertInput {
+                model_id: model_id.to_string(),
+                enabled: Some(true),
+                targets: Some(
+                    target_ids
+                        .iter()
+                        .map(|provider_id| model_router::ModelRouteTargetInput {
+                            provider_id: (*provider_id).to_string(),
+                            target_model: model_id.to_string(),
+                            ..model_router::ModelRouteTargetInput::default()
+                        })
+                        .collect(),
+                ),
+                ..model_router::PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("upsert model route");
+    }
+
+    #[tokio::test]
+    async fn route_to_rejects_a_model_router_without_a_route() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
         assert!(!route_to_candidates_are_safe(
+            &db,
             "target-model",
-            route_to_candidates(
-                None,
-                vec![skip_privacy_provider("normal"), router],
-            ),
-        ));
+            route_to_candidates(None, vec![model_router_candidate()]),
+        )
+        .await);
+    }
+
+    #[tokio::test]
+    async fn route_to_allows_a_model_router_whose_targets_all_skip_privacy() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let first = route_to_custom_channel(&db, "target-model");
+        let second = route_to_custom_channel(&db, "target-model");
+        route_to_router_route(&db, "target-model", &[&first, &second]);
+
+        let mut first_target = skip_privacy_provider(&first);
+        first_target.meta.skip_privacy = true;
+        let mut second_target = skip_privacy_provider(&second);
+        second_target.meta.skip_privacy = true;
+        assert!(route_to_candidates_are_safe(
+            &db,
+            "target-model",
+            route_to_candidates(None, vec![first_target, second_target]),
+        )
+        .await);
+    }
+
+    #[tokio::test]
+    async fn route_to_rejects_a_model_router_with_any_masked_target() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let first = route_to_custom_channel(&db, "target-model");
+        let second = route_to_custom_channel(&db, "target-model");
+        route_to_router_route(&db, "target-model", &[&first, &second]);
+
+        let mut first_target = skip_privacy_provider(&first);
+        first_target.meta.skip_privacy = true;
+        let mut second_target = skip_privacy_provider(&second);
+        second_target.meta.skip_privacy = false;
+        assert!(!route_to_candidates_are_safe(
+            &db,
+            "target-model",
+            route_to_candidates(None, vec![first_target, second_target]),
+        )
+        .await);
     }
 
     fn insert_route_to_provider(db: &SqliteDbState, skip_privacy: bool, sort_index: i64) {
