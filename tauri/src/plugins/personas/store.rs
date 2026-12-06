@@ -174,15 +174,51 @@ pub fn validate_persona_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Split a leading YAML frontmatter block from the document.
+///
+/// A block counts as frontmatter only when all three hold:
+/// 1. the first line is exactly `---` (a trailing `\r` is ignored);
+/// 2. the closing line is exactly `---` (never `----` or `---not-a-close`);
+/// 3. the block parses to a non-empty YAML mapping.
+///
+/// Otherwise the whole document is ordinary Markdown: the body is returned
+/// unchanged (trimmed), so a plain `---` rule never truncates the text.
+pub fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
+    let Some((first_line, rest)) = raw.split_once('\n') else {
+        return (None, raw.trim());
+    };
+    if first_line.trim_end_matches('\r') != "---" {
+        return (None, raw.trim());
+    }
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        let content = line.trim_end_matches('\n').trim_end_matches('\r');
+        if content == "---" {
+            let head = &rest[..offset];
+            if is_yaml_mapping(head) {
+                return (Some(head), rest[offset + line.len()..].trim());
+            }
+            return (None, raw.trim());
+        }
+        offset += line.len();
+    }
+    (None, raw.trim())
+}
+
+fn is_yaml_mapping(head: &str) -> bool {
+    matches!(
+        serde_yaml::from_str::<serde_yaml::Value>(head),
+        Ok(serde_yaml::Value::Mapping(mapping)) if !mapping.is_empty()
+    )
+}
+
 /// Strip a leading YAML frontmatter block and trim the result.
 pub fn strip_frontmatter(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n");
-    if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            return rest[end + 4..].trim().to_string();
-        }
-    }
-    normalized.trim().to_string()
+    split_frontmatter(raw)
+        .1
+        .replace("\r\n", "\n")
+        .trim()
+        .to_string()
 }
 
 fn normalize_glob_list(items: &[String]) -> Vec<String> {

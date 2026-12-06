@@ -2149,10 +2149,12 @@ async fn route_to_candidates_are_safe(
         .into_iter()
         .partition(is_model_router_upstream_provider);
     // A model router forwards to its own channels, so each enabled target of
-    // the route for `target` must be provably unmasked. An unknown route (or
-    // one without enabled targets) cannot be proven safe.
-    let router_is_safe = router_providers.is_empty()
-        || model_router_targets_are_safe(db, target, &router_providers).await;
+    // the route for `target` must be provably unmasked. The backing provider
+    // rows live among the non-router candidates (their CLI ids may be
+    // `plugin-<channel id>`); an unknown route (or one without enabled
+    // targets) cannot be proven safe.
+    let router_is_safe =
+        router_providers.is_empty() || model_router_targets_are_safe(db, target, &providers).await;
     if !router_is_safe {
         return false;
     }
@@ -2229,8 +2231,26 @@ fn model_router_target_channel_is_safe(
     }
     candidates
         .iter()
-        .find(|provider| provider.id == target.provider_id)
+        .find(|provider| provider_backs_model_route_target(provider, target))
         .is_some_and(|provider| provider.meta.skip_privacy)
+}
+
+/// Match the CLI provider row that backs a model-route target. Custom and
+/// plugin channel rows are stored under `plugin-<channel id>`, while the route
+/// target names the channel itself, so both the row id and the plugin
+/// provider reference count. Router rows themselves never back a target.
+fn provider_backs_model_route_target(
+    provider: &UpstreamProvider,
+    target: &ModelRouteTarget,
+) -> bool {
+    if is_model_router_upstream_provider(provider) {
+        return false;
+    }
+    provider.id == target.provider_id
+        || provider
+            .plugin_provider
+            .as_ref()
+            .is_some_and(|reference| reference.provider_id == target.provider_id)
 }
 
 /// Answer `/mcp/plugins` (and its Magpie alias) in-process. The plugin tools
@@ -33600,6 +33620,19 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         .await);
     }
 
+    /// A CLI row backing a plugin/custom channel: its record id is
+    /// `plugin-<channel id>` and the plugin reference names the channel.
+    fn plugin_backed_candidate(channel_id: &str) -> UpstreamProvider {
+        let mut provider = skip_privacy_provider(&format!("plugin-{channel_id}"));
+        provider.plugin_provider = Some(PluginProviderRef {
+            plugin_spec: custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC.to_string(),
+            provider_id: channel_id.to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        });
+        provider
+    }
+
     #[tokio::test]
     async fn route_to_allows_a_model_router_whose_targets_all_skip_privacy() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -33607,16 +33640,22 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let second = route_to_custom_channel(&db, "target-model");
         route_to_router_route(&db, "target-model", &[&first, &second]);
 
-        let mut first_target = skip_privacy_provider(&first);
-        first_target.meta.skip_privacy = true;
+        // The plugin-backed row carries `plugin-<channel id>` while the route
+        // target names the channel; the plain-id row covers the direct shape.
+        let first_target = plugin_backed_candidate(&first);
         let mut second_target = skip_privacy_provider(&second);
         second_target.meta.skip_privacy = true;
-        assert!(route_to_candidates_are_safe(
-            &db,
-            "target-model",
-            route_to_candidates(None, vec![first_target, second_target]),
-        )
-        .await);
+        assert!(
+            route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(
+                    None,
+                    vec![model_router_candidate(), first_target, second_target],
+                ),
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -33626,16 +33665,38 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let second = route_to_custom_channel(&db, "target-model");
         route_to_router_route(&db, "target-model", &[&first, &second]);
 
-        let mut first_target = skip_privacy_provider(&first);
-        first_target.meta.skip_privacy = true;
+        let first_target = plugin_backed_candidate(&first);
         let mut second_target = skip_privacy_provider(&second);
         second_target.meta.skip_privacy = false;
-        assert!(!route_to_candidates_are_safe(
-            &db,
-            "target-model",
-            route_to_candidates(None, vec![first_target, second_target]),
-        )
-        .await);
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(
+                    None,
+                    vec![model_router_candidate(), first_target, second_target],
+                ),
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn route_to_rejects_a_model_router_without_backing_providers() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let first = route_to_custom_channel(&db, "target-model");
+        route_to_router_route(&db, "target-model", &[&first]);
+
+        // The enabled route exists, but no candidate row proves that its
+        // channel skips privacy.
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(None, vec![model_router_candidate()]),
+            )
+            .await
+        );
     }
 
     fn insert_route_to_provider(db: &SqliteDbState, skip_privacy: bool, sort_index: i64) {

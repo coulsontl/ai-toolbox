@@ -105,6 +105,9 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   const [busySettingKey, setBusySettingKey] = React.useState<string | null>(null);
   const [formError, setFormError] = React.useState<string | null>(null);
   const [frontmatterHint, setFrontmatterHint] = React.useState<PersonaFrontmatter | null>(null);
+  // Dismissing the hint suppresses re-detection until this editing session
+  // ends, so typing or pasting more of the same body never reopens the bar.
+  const [frontmatterIgnored, setFrontmatterIgnored] = React.useState(false);
   const [scopeOpen, setScopeOpen] = React.useState(false);
   const [importOpen, setImportOpen] = React.useState(false);
   const [pushOpen, setPushOpen] = React.useState(false);
@@ -118,6 +121,11 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   // snapshot when it resolves after the write; this is what made the active
   // persona appear to jump back to the previous value.
   const localWriteSeqRef = React.useRef(0);
+
+  const resetFrontmatterHint = React.useCallback(() => {
+    setFrontmatterHint(null);
+    setFrontmatterIgnored(false);
+  }, []);
 
   const selectedRecord = React.useMemo(
     () => personas.find((persona) => persona.id === selectedId) ?? null,
@@ -356,7 +364,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       setIsNew(false);
       setSelectedId(record.id);
       setDraft(personaDraftFromRecord(record));
-      setFrontmatterHint(null);
+      resetFrontmatterHint();
       setFormError(null);
       setEditorOpen(true);
     });
@@ -378,7 +386,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     if (!dirty && !isNew) {
       setSelectedId(persona.id);
       setDraft(personaDraftFromRecord(persona));
-      setFrontmatterHint(null);
+      resetFrontmatterHint();
       setFormError(null);
     }
     void handleSetActive(persona);
@@ -389,7 +397,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       setIsNew(true);
       setSelectedId(null);
       setDraft(EMPTY_PERSONA_DRAFT);
-      setFrontmatterHint(null);
+      resetFrontmatterHint();
       setFormError(null);
       setEditorOpen(true);
     });
@@ -404,7 +412,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       setIsNew(false);
       setSelectedId(null);
       setDraft(EMPTY_PERSONA_DRAFT);
-      setFrontmatterHint(null);
+      resetFrontmatterHint();
       setFormError(null);
     });
   };
@@ -607,7 +615,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setIsNew(false);
     setSelectedId(saved.id);
     setDraft(personaDraftFromRecord(saved));
-    setFrontmatterHint(null);
+    resetFrontmatterHint();
     setEditorOpen(false);
     const listResult = await listPersonas().catch(() => null);
     if (listResult) {
@@ -702,7 +710,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
           setSelectedId(null);
           setIsNew(false);
           setDraft(EMPTY_PERSONA_DRAFT);
-          setFrontmatterHint(null);
+          resetFrontmatterHint();
           setEditorOpen(false);
           message.success(t('plugins.personas.editor.deleteSuccess'));
         } catch (error) {
@@ -720,7 +728,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setDraft((current) => ({ ...current, body: nextValue }));
     // Same affordance the old paste handler had, now also covering
     // frontmatter typed or pasted into the editor.
-    if (nextValue.trimStart().startsWith('---')) {
+    if (!frontmatterIgnored && nextValue.trimStart().startsWith('---')) {
       const parsed = parsePersonaFrontmatter(nextValue);
       if (parsed.hasFrontmatter) {
         setFrontmatterHint((current) => current ?? parsed);
@@ -754,7 +762,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     ) {
       setAdvancedOpen(true);
     }
-    setFrontmatterHint(null);
+    resetFrontmatterHint();
     message.success(t('plugins.personas.editor.frontmatterApplied'));
   };
 
@@ -1076,7 +1084,10 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
             onAdvancedOpenChange={setAdvancedOpen}
             onBodyChange={handleBodyChange}
             onApplyFrontmatter={applyFrontmatter}
-            onIgnoreFrontmatter={() => setFrontmatterHint(null)}
+            onIgnoreFrontmatter={() => {
+              setFrontmatterHint(null);
+              setFrontmatterIgnored(true);
+            }}
           />
         </div>
       )}

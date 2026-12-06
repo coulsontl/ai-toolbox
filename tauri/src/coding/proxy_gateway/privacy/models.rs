@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
@@ -42,6 +42,9 @@ pub(crate) const STRICT_SCAN_BUDGET: Duration = Duration::from_secs(15);
 /// model cannot pile up requests.
 pub(crate) const BEHIND_SCAN_BUDGET: Duration = Duration::from_secs(2);
 pub(crate) const BEHIND_DURATION: Duration = Duration::from_secs(60);
+/// Bound on queued scan jobs. A full queue is busy pressure, not a broken
+/// model: further texts report `timed_out` instead of growing memory.
+const MAX_PENDING_MODEL_JOBS: usize = 256;
 /// Conservative budget for unit tests that exercise the store directly.
 #[cfg(test)]
 pub(crate) const DEFAULT_SCAN_BUDGET: Duration = BEHIND_SCAN_BUDGET;
@@ -235,9 +238,10 @@ struct Inner {
     root: PathBuf,
     model_dir: PathBuf,
     cache: Arc<ModelCache>,
-    /// `std::sync::mpsc::Sender` is `Send` but not `Sync`, so it lives behind a
-    /// mutex. `None` until the first scan: app startup spawns no privacy thread.
-    jobs: Mutex<Option<Sender<Job>>>,
+    /// Bounded worker queue. `SyncSender` is `Send` but not `Sync`, so it lives
+    /// behind a mutex. `None` until the first scan: app startup spawns no
+    /// privacy thread.
+    jobs: Mutex<Option<SyncSender<Job>>>,
     db: Option<crate::db::SqliteDbState>,
     downloading: AtomicBool,
     progress: AtomicU64,
@@ -408,25 +412,33 @@ impl PrivacyModelStore {
         let sender = self.ensure_worker()?;
         // Enqueue every miss first. A caller that runs out of budget still
         // leaves the remaining texts with the worker, which finishes and caches
-        // each one for the next request.
+        // each one for the next request. A full queue is busy pressure: mark
+        // the text `timed_out` instead of blocking or growing memory.
         let mut replies = Vec::with_capacity(pending.len());
         for (index, text) in pending {
             let (reply, response) = mpsc::channel();
-            if sender
-                .send(Job {
-                    text: text.to_string(),
-                    min_score,
-                    budget,
-                    reply,
-                })
-                .is_err()
-            {
-                self.reset_worker();
-                return Err(PrivacyModelError::Inference(
-                    "privacy model worker is unavailable".into(),
-                ));
+            match sender.try_send(Job {
+                text: text.to_string(),
+                min_score,
+                budget,
+                reply,
+            }) {
+                Ok(()) => replies.push((index, response)),
+                Err(TrySendError::Full(_)) => {
+                    note_scan_timeout();
+                    results[index] = Some(ModelScan {
+                        spans: Vec::new(),
+                        timed_out: true,
+                        truncated: false,
+                    });
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.reset_worker();
+                    return Err(PrivacyModelError::Inference(
+                        "privacy model worker is unavailable".into(),
+                    ));
+                }
             }
-            replies.push((index, response));
         }
         for (index, response) in replies {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -461,7 +473,7 @@ impl PrivacyModelStore {
             .collect())
     }
 
-    fn ensure_worker(&self) -> Result<Sender<Job>, PrivacyModelError> {
+    fn ensure_worker(&self) -> Result<SyncSender<Job>, PrivacyModelError> {
         let mut jobs = self
             .inner
             .jobs
@@ -470,7 +482,7 @@ impl PrivacyModelStore {
         if let Some(sender) = jobs.as_ref() {
             return Ok(sender.clone());
         }
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_MODEL_JOBS);
         let model_dir = self.inner.model_dir.clone();
         let runtime_root = self.inner.root.clone();
         let cache = self.inner.cache.clone();
@@ -1303,6 +1315,67 @@ mod tests {
         assert_eq!(
             store.scan_with_budget("hello", DEFAULT_MIN_SCORE, Duration::from_millis(1)),
             Err(PrivacyModelError::NotDownloaded)
+        );
+    }
+
+    fn store_with_model_files(directory: &Path) -> PrivacyModelStore {
+        let store = PrivacyModelStore::new(directory);
+        let model_dir = directory.join(MODEL_NAME);
+        fs::create_dir_all(&model_dir).expect("model directory");
+        for file in &MODEL_FILES {
+            write_sized_file(&model_dir.join(file.name), file.bytes);
+        }
+        store
+    }
+
+    #[test]
+    fn full_model_worker_queue_reports_busy_scans_instead_of_blocking() {
+        reset_scan_pressure_for_tests();
+        let directory = tempfile::tempdir().expect("temp directory");
+        let store = store_with_model_files(directory.path());
+
+        // Fill a one-slot queue and keep the receiver alive so `try_send`
+        // reports `Full`, exercising the bounded-backpressure path without
+        // spawning the real worker.
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (reply, _response) = mpsc::channel();
+        sender
+            .send(Job {
+                text: "already queued".to_string(),
+                min_score: DEFAULT_MIN_SCORE,
+                budget: Duration::from_millis(1),
+                reply,
+            })
+            .expect("fill the queue");
+        *store.inner.jobs.lock().unwrap() = Some(sender);
+
+        let scans = store
+            .scan_batch_with_budget(&["first", "second"], DEFAULT_MIN_SCORE, DEFAULT_SCAN_BUDGET)
+            .expect("a full queue must not fail the scan");
+        assert_eq!(scans.len(), 2);
+        assert!(scans
+            .iter()
+            .all(|scan| scan.timed_out && scan.spans.is_empty() && !scan.truncated));
+
+        reset_scan_pressure_for_tests();
+        drop(receiver);
+    }
+
+    #[test]
+    fn disconnected_model_worker_queue_reports_a_broken_scan() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let store = store_with_model_files(directory.path());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        *store.inner.jobs.lock().unwrap() = Some(sender);
+
+        assert!(matches!(
+            store.scan_batch_with_budget(&["first"], DEFAULT_MIN_SCORE, DEFAULT_SCAN_BUDGET),
+            Err(PrivacyModelError::Inference(_))
+        ));
+        assert!(
+            store.inner.jobs.lock().unwrap().is_none(),
+            "a dead worker must be reset so the next scan can respawn it"
         );
     }
 

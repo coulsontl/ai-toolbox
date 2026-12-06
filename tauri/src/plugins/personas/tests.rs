@@ -103,6 +103,45 @@ fn frontmatter_is_stripped_before_saving() {
 }
 
 #[test]
+fn ordinary_markdown_rules_are_not_frontmatter() {
+    // Plain `---` separators (no YAML mapping) must survive verbatim, both on
+    // save and on import: truncating them silently dropped the first section.
+    for raw in [
+        "---\n第一节\n---\n第二节",
+        "---\n第一节\n----\n第二节",
+        "---\nid: x\n---not-a-close\nbody",
+    ] {
+        assert_eq!(strip_frontmatter(raw), raw.trim(), "{raw:?}");
+    }
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let saved = upsert_persona(
+        &db,
+        sample_persona("rules", "Rules", "---\n第一节\n---\n第二节"),
+    )
+    .unwrap();
+    assert_eq!(saved.body, "---\n第一节\n---\n第二节");
+
+    // CRLF frontmatter still strips, and a valid YAML block still parses.
+    assert_eq!(
+        strip_frontmatter("---\r\nid: crlf\r\n---\r\n Body "),
+        "Body"
+    );
+    let parsed = parse_persona_markdown(
+        "---\r\nid: imported\r\nname: Imported\r\n---\r\nBody",
+        "fallback",
+    );
+    assert_eq!(parsed.id, "imported");
+    assert_eq!(parsed.name, "Imported");
+    assert_eq!(parsed.body, "Body");
+
+    // A delimiter block without fields stays part of the body.
+    let plain = parse_persona_markdown("---\n第一节\n---\n第二节", "fallback");
+    assert_eq!(plain.id, "fallback");
+    assert_eq!(plain.body, "---\n第一节\n---\n第二节");
+}
+
+#[test]
 fn an_empty_database_seeds_neutral_and_terse() {
     let db = SqliteDbState::in_memory_for_test().unwrap();
     let personas = list_personas(&db).unwrap();
@@ -1127,6 +1166,7 @@ fn builtin_prompt_targets_disclose_file_layer_and_limits() {
         .all(|target| !target.note.trim().is_empty()));
 }
 
+#[derive(Clone)]
 struct FakePromptView {
     id: &'static str,
     name: &'static str,
@@ -1150,17 +1190,54 @@ impl PromptPresetView for FakePromptView {
 }
 
 #[test]
-fn local_backup_is_created_only_for_a_handwritten_first_prompt() {
+fn local_backup_follows_the_applied_preset_not_the_preset_list() {
+    let bodies = std::collections::HashSet::new();
     let local = FakePromptView {
         id: "__local__",
         name: "default",
         content: "  handwritten rules  ",
         applied: true,
     };
-    let bodies = std::collections::HashSet::new();
+    let managed = FakePromptView {
+        id: "preset-1",
+        name: "Team rules",
+        content: "Rules",
+        applied: false,
+    };
+    // An unapplied DB preset must not stop a backup of the live local prompt.
     assert_eq!(
-        local_backup_content(&[local], &bodies),
+        local_backup_content(&[managed.clone(), local.clone()], &bodies),
         Some("handwritten rules".to_string())
+    );
+
+    // When a DB preset is the applied one, the local prompt is not live.
+    let applied_managed = FakePromptView {
+        id: "preset-1",
+        name: "Team rules",
+        content: "Rules",
+        applied: true,
+    };
+    let unapplied_local = FakePromptView {
+        id: "__local__",
+        name: "default",
+        content: "handwritten",
+        applied: false,
+    };
+    assert_eq!(
+        local_backup_content(&[applied_managed, unapplied_local.clone()], &bodies),
+        None
+    );
+
+    // An existing backup preset is never duplicated.
+    let backup = FakePromptView {
+        id: "preset-2",
+        name: "Original Local Backup",
+        content: "older copy",
+        applied: false,
+    };
+    assert_eq!(
+        local_backup_content(&[backup, unapplied_local], &bodies),
+        None
     );
 
     let persona_local = FakePromptView {
@@ -1172,20 +1249,6 @@ fn local_backup_is_created_only_for_a_handwritten_first_prompt() {
     let mut bodies = std::collections::HashSet::new();
     bodies.insert("Persona: Scout".to_string());
     assert_eq!(local_backup_content(&[persona_local], &bodies), None);
-
-    let managed = FakePromptView {
-        id: "preset-1",
-        name: "Team rules",
-        content: "Rules",
-        applied: false,
-    };
-    let local = FakePromptView {
-        id: "__local__",
-        name: "default",
-        content: "handwritten",
-        applied: false,
-    };
-    assert_eq!(local_backup_content(&[managed, local], &bodies), None);
 }
 
 #[test]

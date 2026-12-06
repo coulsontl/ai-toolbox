@@ -58,10 +58,46 @@ const unquoteFrontmatterValue = (value: string): string =>
   value.trim().replace(/^['"]|['"]$/g, '');
 
 /**
+ * Whether a candidate frontmatter block contains at least one field.
+ *
+ * A plain Markdown rule pair (`---\n第一节\n---\n第二节`) must not look like
+ * YAML metadata. Accept `key: value` lines and block sequences (`key:` then
+ * `- item`), mirroring the Rust importer's non-empty-mapping requirement.
+ */
+const hasFrontmatterFields = (head: string): boolean => {
+  let pendingListKey = false;
+  for (const line of head.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (pendingListKey && trimmed.startsWith('- ')) {
+      return true;
+    }
+    pendingListKey = false;
+    const separator = line.indexOf(':');
+    if (separator <= 0) {
+      continue;
+    }
+    const key = line.slice(0, separator).trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(key)) {
+      continue;
+    }
+    const value = line.slice(separator + 1).trim();
+    if (value) {
+      return true;
+    }
+    pendingListKey = true;
+  }
+  return false;
+};
+
+/**
  * Split a markdown document into its leading YAML frontmatter block and body.
  *
- * Mirrors `parse_persona_markdown` in the Rust importer: only a block that
- * starts at byte zero and closes on a `---` line is treated as frontmatter.
+ * Mirrors `split_frontmatter` in the Rust store: the block must start at byte
+ * zero, close on a complete `---` line, and contain at least one field.
+ * Anything else is ordinary Markdown and is returned unchanged.
  */
 const splitFrontmatter = (raw: string): { head: string; body: string; found: boolean } => {
   const normalized = raw.replace(/\r\n/g, '\n');
@@ -76,8 +112,12 @@ const splitFrontmatter = (raw: string): { head: string; body: string; found: boo
   if (!close) {
     return { head: '', body: normalized.trim(), found: false };
   }
+  const head = rest.slice(0, close.index).trim();
+  if (!hasFrontmatterFields(head)) {
+    return { head: '', body: normalized.trim(), found: false };
+  }
   return {
-    head: rest.slice(0, close.index).trim(),
+    head,
     body: rest.slice(close.index + close[0].length).trim(),
     found: true,
   };
