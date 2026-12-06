@@ -862,6 +862,9 @@ struct PendingTurn {
     /// sharing the pinned upstream WebSocket, so they must not be judged by the
     /// WebSocket first-byte/idle timers. The HTTP request has its own timeout.
     aux_http_in_flight: bool,
+    /// Name of the built-in persona that rewrote this turn's prompt, carried
+    /// until the response's request-side observations are final.
+    persona_rewrite: Option<String>,
 }
 
 struct AuxHttpCompletion {
@@ -1178,6 +1181,44 @@ fn is_websocket_hop_header(name: &str) -> bool {
             | "sec-websocket-protocol"
             | "sec-websocket-accept"
     )
+}
+
+/// Applies the built-in prompt persona to one inbound `response.create` frame.
+///
+/// The frame is a bare Responses body, so the protocol is fixed. The rewrite
+/// runs before `privacy.begin` sees the body; a disabled engine costs a single
+/// atomic load and never parses or copies the frame.
+fn apply_websocket_persona_rewrite(
+    context: &GatewayRuntimeContext,
+    route: &GatewayRoute,
+    request: &mut DebugHttpRequest,
+    value: &mut Value,
+) -> Option<String> {
+    let manager = context.plugin_manager.as_ref()?;
+    if !manager.personas().is_enabled() {
+        return None;
+    }
+    let target_key = route.persona_target_key(request);
+    let is_subagent = upstream::gateway_hook_kind(request) == "subagent";
+    let requested_model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let result = manager.personas().apply_gateway_persona_rewrite(
+        &target_key,
+        is_subagent,
+        AiProtocol::OpenAiResponses,
+        &requested_model,
+        &request.body,
+    )?;
+    request.body = result.body;
+    // Auxiliary turns rebuild their HTTP body from `value`, so the parsed frame
+    // must describe the same prompt that will be forwarded over the WebSocket.
+    if let Ok(rewritten) = serde_json::from_slice::<Value>(&request.body) {
+        *value = rewritten;
+    }
+    Some(result.persona_name)
 }
 
 /// Turn one downstream `response.create` into the one-shot HTTP body the
@@ -1804,6 +1845,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     turn.response.headers = headers;
                 }
                 turn.response.served_service_tier = served_service_tier;
+                let mut observations = observations;
+                observations.merge_persona_rewrite(turn.persona_rewrite.as_deref());
                 turn.response.observations = observations;
                 if let Some(auxiliary) = turn.response.auxiliary.as_mut() {
                     auxiliary.shaped = auxiliary_shaped;
@@ -1972,13 +2015,20 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         if !warmup {
                             context.record_request_arrival(GatewayCliKey::Codex);
                         }
-                        let request = DebugHttpRequest {
+                        let mut request = DebugHttpRequest {
                             id: NEXT_REQUEST_ID.fetch_add(1, Ordering::SeqCst),
                             method: "WS".to_string(),
                             path: handshake.path.clone(),
                             headers: handshake.headers.clone(),
                             body: text.as_bytes().to_vec(),
                         };
+                        let mut value = value;
+                        let persona_rewrite = apply_websocket_persona_rewrite(
+                            context,
+                            &route,
+                            &mut request,
+                            &mut value,
+                        );
                         let connection_scope = format!("{}:{}", connection_id, value.get("stream_id").and_then(Value::as_str).unwrap_or_default());
                         let privacy_active = context.privacy.enabled();
                         let privacy = context
@@ -2115,6 +2165,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 privacy_restorer: None,
                                 compaction: None,
                                 aux_http_in_flight: true,
+                                persona_rewrite,
                             };
                             // Failures have no upstream response body to take an
                             // id from. Give the turn one now so the synthetic
@@ -2260,6 +2311,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 None
                             },
                             aux_http_in_flight: false,
+                            persona_rewrite,
                         };
                         let prepared = prepared.and_then(|(body, model, map, observations)| {
                             if pending.full(turn.request.body.len().saturating_add(body.len())) {
@@ -2275,6 +2327,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 // Request-side markers (what was declared and
                                 // what survived the rewrite) travel with the turn
                                 // so its JSONL detail can report them.
+                                let mut observations = observations;
+                                observations.merge_persona_rewrite(turn.persona_rewrite.as_deref());
                                 turn.response.observations = observations;
                                 if send_message(
                                     &mut upstream_socket,

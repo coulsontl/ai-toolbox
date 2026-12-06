@@ -70,6 +70,7 @@ impl RunningGateway {
         configure: impl FnOnce(&mut ProxyGatewaySettings),
     ) -> Self {
         Self::start(
+            FixtureCli::Codex,
             upstream_url,
             provider_type,
             logging,
@@ -89,6 +90,7 @@ impl RunningGateway {
         api_format: &str,
     ) -> Self {
         Self::start(
+            FixtureCli::Codex,
             upstream_url,
             provider_type,
             logging,
@@ -101,7 +103,33 @@ impl RunningGateway {
         )
     }
 
+    /// A gateway with one Grok provider that speaks OpenAI Responses, served
+    /// at `/grok/v1/responses`.
+    ///
+    /// Unlike Codex, the Grok route does not run Codex remote-compaction
+    /// capsule expansion, so a replayed capsule reaches the upstream body
+    /// as-is — the only HTTP path that exercises the rectifier's own
+    /// capsule decoding.
+    pub(super) fn new_for_grok_responses_with_privacy(
+        upstream_url: &str,
+        logging: BodyLogging,
+    ) -> Self {
+        Self::start(
+            FixtureCli::Grok,
+            upstream_url,
+            "custom",
+            logging,
+            "openai_responses",
+            |_| {},
+            Some(json!({
+                "enabled": true,
+                "rules": {"builtins": ["email"], "custom": [], "allowlist": []}
+            })),
+        )
+    }
+
     fn start(
+        cli: FixtureCli,
         upstream_url: &str,
         provider_type: &str,
         logging: BodyLogging,
@@ -135,18 +163,37 @@ impl RunningGateway {
                     privacy_settings,
                 )?;
             }
-            db_create(
-                connection,
-                DbTable::CliProvider(Cli::Codex),
-                &json!({
-                    "name": "Parallel tool fixture", "category": "custom",
-                    "is_applied": true, "is_disabled": false,
-                    "settings_config": json!({
-                        "config": config, "auth": {"OPENAI_API_KEY": "fixture-key"}
-                    }).to_string(),
-                    "meta": {"apiFormat": api_format, "providerType": provider_type}
-                }),
-            )
+            match cli {
+                FixtureCli::Codex => db_create(
+                    connection,
+                    DbTable::CliProvider(Cli::Codex),
+                    &json!({
+                        "name": "Parallel tool fixture", "category": "custom",
+                        "is_applied": true, "is_disabled": false,
+                        "settings_config": json!({
+                            "config": config, "auth": {"OPENAI_API_KEY": "fixture-key"}
+                        }).to_string(),
+                        "meta": {"apiFormat": api_format, "providerType": provider_type}
+                    }),
+                ),
+                FixtureCli::Grok => db_create(
+                    connection,
+                    DbTable::CliProvider(Cli::Grok),
+                    &json!({
+                        "name": "Grok fixture", "category": "custom",
+                        "is_applied": true, "is_disabled": false,
+                        "settings_config": json!({
+                            "config": format!(
+                                "[models]\ndefault = \"fixture\"\n\n[model.fixture]\n\
+                                 model = \"grok-4\"\nbase_url = \"{upstream_url}/v1\"\n\
+                                 api_backend = \"{api_format}\"\n"
+                            ),
+                            "auth": {"API_KEY": "fixture-key"}
+                        }).to_string(),
+                        "meta": {"apiFormat": api_format, "providerType": provider_type}
+                    }),
+                ),
+            }
         })
         .unwrap();
         let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -182,16 +229,26 @@ impl RunningGateway {
                 ProxyGatewayPaths::new(directory.path()),
             )
             .unwrap();
+        let url_path = match cli {
+            FixtureCli::Codex => "/openai/v1/responses",
+            FixtureCli::Grok => "/grok/v1/responses",
+        };
         Self {
             state,
             db,
             url: format!(
-                "http://127.0.0.1:{}/openai/v1/responses",
+                "http://127.0.0.1:{}{url_path}",
                 status.listen_port.expect("bound gateway port")
             ),
             _directory: directory,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum FixtureCli {
+    Codex,
+    Grok,
 }
 
 impl Drop for RunningGateway {
