@@ -93,6 +93,12 @@ pub struct PrivacyModelEntry {
     pub error: Option<String>,
 }
 
+/// Whether `id` names a plugin-provided model. The dispatch layer asks this
+/// instead of repeating the prefix in `mod.rs`.
+pub(crate) fn is_plugin_model_id(id: &str) -> bool {
+    id.starts_with(PLUGIN_MODEL_PREFIX)
+}
+
 /// A model ID is either the built-in model or an opaque plugin ID. Empty
 /// plugin IDs and IDs containing whitespace/control characters are rejected;
 /// the plugin/model separator is deliberately not parsed.
