@@ -55,6 +55,9 @@ pub async fn proxy_gateway_start_if_enabled_on_startup(
         .manager
         .lock()
         .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
+    if let Ok(store) = gateway_state.privacy_models() {
+        manager.set_privacy_model_store(store);
+    }
     manager
         .start_with_context_and_app(settings, db_state.db().clone(), paths, app.clone())
         .map(Some)
@@ -232,6 +235,9 @@ pub async fn proxy_gateway_start(
             .manager
             .lock()
             .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
+        if let Ok(store) = gateway_state.privacy_models() {
+            manager.set_privacy_model_store(store);
+        }
         manager.start_with_context_and_app(
             settings.clone(),
             db_state.db().clone(),
@@ -321,6 +327,9 @@ pub async fn proxy_gateway_restart(app: tauri::AppHandle) -> Result<ProxyGateway
                 )
             }
         };
+        if let Ok(store) = gateway_state.privacy_models() {
+            manager.set_privacy_model_store(store);
+        }
         match manager.restart_with_context_and_app(db, paths, app_for_task.clone()) {
             Ok(status) => {
                 let running = status.running;

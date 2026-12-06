@@ -281,13 +281,13 @@ pub provider_skipped: Option<String>,
 
 ### M4b：插件模型进程与 pf-serve 推理（已完成，2026-12-04）
 
-**目标**：选中插件模型且插件就绪时，请求路径能用它补充命中；失败/超时/插件崩溃只降级到规则，不阻断请求。
+**目标**：选中插件模型且插件就绪时，请求路径能用它补充命中；broken（加载失败/崩溃/协议错误）严格阻断，超时与截断保留已扫描 span 并继续，不降级为“完全只用规则”。
 
 **改动**：
 
 - `privacy/plugin_models.rs` 增加进程管理：
   - 解析 launcher：绝对 command；相对且含分隔符的 command 必须在插件目录内（canonicalize + starts_with）；裸 command 走 PATH；`args + [weights]`；cwd 为插件目录；不经过 shell。
-  - worker 线程 + 单进程；状态 `idle/loading/ready/error`；hello 加载超时（建议 120 秒，状态可查）；扫描超时沿用请求预算（2 秒），超时杀进程并返回 `Timeout`。
+  - worker 线程 + 单进程；状态 `idle/loading/ready/error`；hello 加载超时（建议 120 秒，状态可查）；扫描使用请求剩余预算（正常 15s，behind 窗口 2s），超时杀进程并按 busy 返回每文本 `timed_out`。
   - 空闲 10 分钟卸载；进程退出/协议错误后进入冷却（建议 30 秒），冷却期内请求直接 `unavailable`，避免每个请求重启。
   - stderr 只保留有界尾部且不返回原文；请求错误统一为通用文本，避免插件把请求文本带进错误。
 - 二进制协议：
@@ -296,7 +296,7 @@ pub provider_skipped: Option<String>,
 - `privacy/mod.rs`：
   - `CompiledModel.name` 从 `&'static str` 改为 `String`；`rule_id` 用 `model:<selected_id>`。
   - `PrivacyRuntime` 的 detector 解析：`astrlink-guard` → 内置 store；`plugin:...` → 插件管理器；不可用 → `None` 并记录 `model_failed=unavailable`。
-  - 复用现有 2 秒预算、按文本缓存、规则优先/模型补充、actions/block 链路。
+  - 复用请求级预算与跨请求缓存、规则优先/模型补充、actions/block 链路；batch 未命中的文本一次发送。
 - 网关停止/设置切换时停止插件进程；`ProxyGatewayState` 与运行时共享同一个插件管理器（或由运行时持有、命令查询运行态；二选一，优先共享，避免双进程）。
 - 前端状态轮询增加 `loading`；插件模型显示“加载中/就绪/不可用”，提供重试/刷新入口（可选）。
 
@@ -307,7 +307,7 @@ pub provider_skipped: Option<String>,
 - 集成：临时插件目录 + 临时 options + 假 provider，走真实 HTTP 请求，验证插件模型命中进入 `PrivacyDetail.hits`、`model_used`，规则优先/重叠、阈值、超时降级；真实插件不可用时规则仍生效。
 - 修复现有模型测试对 `rule_id=model:astrlink-guard` 的断言，新增插件模型 ID 断言。
 
-**验收**：真实插件 launcher 或 stub 能完成 hello+扫描；插件失败绝不阻断请求；内置 AstrLink 行为不变。
+**验收**：真实插件 launcher 或 stub 能完成 hello+扫描；broken 失败严格阻断，timeout/truncated 保留 span 并继续；内置 AstrLink 行为一致。
 
 **完成记录（M4b-1 + M4b-2，2026-12-04）**：
 
@@ -317,6 +317,7 @@ pub provider_skipped: Option<String>,
 - 验收：`cargo test --lib privacy --jobs 2` 199 通过（2 ignored）、`cargo test --lib coding::proxy_gateway:: --jobs 2` 2097 通过（11 ignored）、`cargo check` 0、`pnpm exec tsc --noEmit` 0、`pnpm run test:web` 1329/1329、`pnpm run i18n:check` 0、`git diff --check` 0（仅既有 CRLF 提示）。真实 HTTP 端到端覆盖成功扫描与响应还原、`loaderror` 降级到规则、JSONL 不含原文、catalog ready/stop 切换、网关启动/停止 manager 生命周期。
 - 遗留：首次请求需在 2 秒预算内拉起进程，超预算记录 `timeout` 但进程继续后台加载，后续请求可复用；`PluginModelManager::stop` 仅测试/显式释放调用（运行态关闭靠 `Drop`），保留最小 `dead_code` allow；未做预热命令。
 - M4b-3（Review 修复）：插件 `minScore` 不再只校验而丢弃，目录返回 `minScore`，请求链路在用户未保存分数时使用插件声明值（缺省/0 → 0.5），保存分数优先；合法 `privacyModels` launcher 从 `unsupported_features` 移除，仅非法声明保留；WebSocket 完成轮次接入与 HTTP 相同的 `notify_masked` 入口。
+- M4b-4（2026-12-06，工作包 B）：`ScanRequest`/worker 改为真正批量，`encode_scan_requests` 写 `u32 count + (u32 len + bytes)`，`decode_scan_responses` 按 count 分组返回；`PrivacyModelDispatcher` 统一内置/插件，删除 `PluginDetector`。请求先用一次 `scan_batch` 预取（最多 128 条），跨请求缓存 `privacy/model_cache.rs` 按完整 model id + 权重 revision（路径/长度/mtime）落到 `<privacy_models_dir>/plugins/found-*.bin`，每个文本完成即写缓存（含空结果），命中跳过 IPC。超时返回每文本 `timed_out` 并杀进程/冷却，但不阻断请求；单文本 >512 KiB 记 `truncated`，同样不阻断；协议错误/加载失败/崩溃仍为 `inference`/`load` 并阻断。空闲监控改为首次启动进程时才创建。
 
 ### M4c：Provider 级不脱敏与 attempt 级隐私（已完成，2026-12-04）
 
@@ -408,7 +409,7 @@ pub provider_skipped: Option<String>,
 
 1. 插件 launcher/权重路径只来自安装记录和插件 options；禁止前端命令参数、禁止 shell、相对 launcher 必须落在插件目录内。
 2. 插件进程错误不携带请求文本；stderr 不进入请求错误/日志；状态只显示通用原因。
-3. 插件模型失败/超时/崩溃只降级到规则，不阻断请求、不放行本该由规则遮罩的原文。
+3. 插件模型 broken（加载失败/崩溃/协议错误）严格阻断请求，不放行本该遮罩的原文；超时/截断保留已扫描 span、由规则覆盖其余文本后继续。
 4. `skip_privacy`/`route_to` 是有意跳过：必须用 `privacy_skip` 标记，观测层不能把它们判成 fail-closed；但日志详情不保存原文，只保存元数据。
 5. `route_to` 目标必须“所有可能路由都 skip”；任一不确定（候选加载失败、模型无法解析、改写失败、部分 provider skip）一律不路由。
 6. block 的优先级需要明确（见第 7 节）；未确认前建议 block 始终优先，避免“为了走本地模型绕过拦截”。

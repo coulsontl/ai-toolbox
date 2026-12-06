@@ -45,10 +45,12 @@ provenance and license notes — see
 ## ONNX Runtime
 
 - **Source**: [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) v1.31.0
-- **Local path**: `tauri/resources/onnxruntime/onnxruntime.dll`
+- **Distribution**: official Microsoft PyPI wheels (`onnxruntime==1.31.0`),
+  downloaded at the user's request and stored under the app data directory.
+  The library is **not** bundled with the application.
 - **License**: MIT — full text: [`licenses/MIT-ONNX-Runtime.txt`](MIT-ONNX-Runtime.txt)
 - Used only by the optional local privacy model; loaded dynamically at runtime.
-  Provenance and SHA-256 are recorded in
+  Pinned wheels, sizes and SHA-256 values are recorded in
   [`resources/onnxruntime/README.md`](../resources/onnxruntime/README.md).
 
 ---
