@@ -132,7 +132,13 @@ const PersonaEditorDrawer: React.FC<PersonaEditorDrawerProps> = ({
       size={820}
       onClose={onClose}
       rootClassName={styles.drawerRoot}
-      styles={{ body: { padding: 16 } }}
+      styles={{
+        body: {
+          padding: 16,
+          display: 'flex',
+          flexDirection: 'column',
+        },
+      }}
       title={(
         <div className={styles.editorHeader}>
           <div className={styles.editorHeading}>
@@ -356,10 +362,7 @@ const PersonaEditorDrawer: React.FC<PersonaEditorDrawerProps> = ({
         <MarkdownEditor
           key={isNew ? '__new__' : (selectedId ?? '__none__')}
           value={draft.body}
-          height={380}
-          minHeight={260}
-          maxHeight={680}
-          resizable
+          fillHeight
           placeholder={t('plugins.personas.editor.bodyPlaceholder')}
           className={styles.bodyEditor}
           onChange={onBodyChange}

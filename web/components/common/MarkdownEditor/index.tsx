@@ -15,6 +15,13 @@ export interface MarkdownEditorProps {
   minHeight?: number;
   maxHeight?: number;
   resizable?: boolean;
+  /**
+   * Stretch the editor and preview to the remaining height of a
+   * height-constrained flex parent instead of using a fixed pixel height.
+   * Fill mode ignores `height` / `minHeight` / `maxHeight` and hides the
+   * resize handle.
+   */
+  fillHeight?: boolean;
   className?: string;
   placeholder?: string;
 }
@@ -28,6 +35,7 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   minHeight = 150,
   maxHeight = 800,
   resizable = true,
+  fillHeight = false,
   className,
   placeholder,
 }) => {
@@ -60,7 +68,7 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   }, [currentHeight]);
 
   useEffect(() => {
-    if (!resizable) {
+    if (!resizable || fillHeight) {
       return undefined;
     }
 
@@ -89,7 +97,7 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [maxHeight, minHeight, resizable]);
+  }, [fillHeight, maxHeight, minHeight, resizable]);
 
   const handleEditorDidMount = useCallback((editorInstance: editor.IStandaloneCodeEditor) => {
     editorRef.current = editorInstance;
@@ -123,12 +131,29 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     }
   }, [editorContent, normalizedValue]);
 
+  const wrapperStyle: React.CSSProperties | undefined = fillHeight
+    ? {
+      display: 'flex',
+      flex: '1 1 auto',
+      flexDirection: 'column',
+      minHeight: 0,
+    }
+    : undefined;
+
   const containerStyle: React.CSSProperties = {
     position: 'relative',
     border: '1px solid var(--color-border)',
     borderRadius: 8,
     overflow: 'hidden',
     background: 'var(--color-bg-container)',
+    ...(fillHeight
+      ? {
+        display: 'flex',
+        flex: '1 1 auto',
+        flexDirection: 'column',
+        minHeight: 0,
+      }
+      : {}),
   };
 
   const FONT_SIZE = 13;
@@ -162,8 +187,9 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   };
 
   const previewStyle: React.CSSProperties = {
-    minHeight: currentHeight,
-    maxHeight: currentHeight,
+    ...(fillHeight
+      ? { flex: '1 1 auto', minHeight: 0 }
+      : { minHeight: currentHeight, maxHeight: currentHeight }),
     overflowY: 'auto',
     padding: '8px 12px',
     background: 'var(--color-bg-container)',
@@ -195,8 +221,21 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     lineDecorationsWidth: LINE_DECORATIONS_WIDTH,
   };
 
+  const editorNode = (
+    <MonacoEditor
+      width="100%"
+      height={fillHeight ? '100%' : currentHeight}
+      language="markdown"
+      theme={resolvedTheme === 'dark' ? 'vs-dark' : 'vs'}
+      value={editorContent}
+      onChange={handleChange}
+      editorDidMount={handleEditorDidMount}
+      options={options}
+    />
+  );
+
   return (
-    <div className={className}>
+    <div className={className} style={wrapperStyle}>
       <div style={containerStyle}>
         <div style={switchBarStyle}>
           <Space size={2}>
@@ -232,20 +271,13 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           <div style={placeholderStyle}>{placeholder}</div>
         )}
         {viewMode === 'edit' ? (
-          <MonacoEditor
-            width="100%"
-            height={currentHeight}
-            language="markdown"
-            theme={resolvedTheme === 'dark' ? 'vs-dark' : 'vs'}
-            value={editorContent}
-            onChange={handleChange}
-            editorDidMount={handleEditorDidMount}
-            options={options}
-          />
+          fillHeight ? (
+            <div style={{ flex: '1 1 auto', minHeight: 0 }}>{editorNode}</div>
+          ) : editorNode
         ) : (
           <MarkdownPreview content={editorContent || ''} style={previewStyle} />
         )}
-        {resizable && (
+        {resizable && !fillHeight && (
           <div
             onMouseDown={handleMouseDown}
             style={{

@@ -790,13 +790,14 @@
 .bodyField {
   display: flex;
   min-width: 0;
-  flex: 0 0 auto;
+  min-height: 240px;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 6px;
 }
 
-// `MarkdownEditor` owns the frame, height and resize handle; this class only
-// keeps the shared component flush with the panel width.
+// `MarkdownEditor` owns the frame; fill mode makes it stretch into the
+// remaining drawer height, so this class only keeps it flush with the width.
 .bodyEditor {
   width: 100%;
   min-width: 0;
