@@ -1917,6 +1917,95 @@
       }
     },
     {
+      "id": "martllm",
+      "providerType": "martllm",
+      "label": "MartLLM",
+      "category": "aggregator",
+      "aliases": ["martllm", "mart-llm"],
+      "tools": {
+        "claude": {
+          "defaultEndpointId": "anthropic",
+          "endpoints": [
+            {
+              "id": "anthropic",
+              "label": "Anthropic",
+              "apiFormat": "anthropic",
+              "baseUrl": "https://api.martllm.com",
+              "models": {
+                "primary": "anthropic/claude-sonnet-5.5",
+                "haiku": "anthropic/claude-haiku-5.5",
+                "sonnet": "anthropic/claude-sonnet-5.5",
+                "opus": "anthropic/claude-opus-5.5"
+              }
+            },
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://api.martllm.com/v1",
+              "model": "anthropic/claude-sonnet-5.5"
+            }
+          ]
+        },
+        "claude_desktop": {
+          "defaultEndpointId": "anthropic",
+          "endpoints": [
+            {
+              "id": "anthropic",
+              "label": "Anthropic",
+              "apiFormat": "anthropic",
+              "baseUrl": "https://api.martllm.com",
+              "models": {
+                "primary": "anthropic/claude-sonnet-5.5",
+                "haiku": "anthropic/claude-haiku-5.5",
+                "sonnet": "anthropic/claude-sonnet-5.5",
+                "opus": "anthropic/claude-opus-5.5"
+              }
+            }
+          ]
+        },
+        "codex": {
+          "defaultEndpointId": "openai_chat",
+          "endpoints": [
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://api.martllm.com/v1",
+              "configProviderId": "martllm",
+              "model": "deepseek/deepseek-v4.1-flash"
+            }
+          ]
+        },
+        "gemini": {
+          "defaultEndpointId": "openai_chat",
+          "endpoints": [
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://api.martllm.com/v1",
+              "configProviderId": "martllm",
+              "model": "deepseek/deepseek-v4.1-flash"
+            }
+          ]
+        },
+        "grok": {
+          "defaultEndpointId": "openai_chat",
+          "endpoints": [
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://api.martllm.com/v1",
+              "configProviderId": "martllm",
+              "model": "deepseek/deepseek-v4.1-flash"
+            }
+          ]
+        }
+      }
+    },
+    {
       "id": "siliconflow_cn",
       "providerType": "siliconflow",
       "label": "SiliconFlow",
