@@ -418,7 +418,9 @@ pub(super) fn carries_gateway_compaction_capsule(body: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|items| {
             items.iter().any(|item| {
-                item.get("type").and_then(Value::as_str) == Some("compaction")
+                item.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_compaction_item_type)
                     && item
                         .get("encrypted_content")
                         .and_then(Value::as_str)
@@ -504,11 +506,60 @@ pub(in crate::coding::proxy_gateway::runtime) fn build_compaction_summary_reques
     Some(summary_request)
 }
 
-/// Replaces this Gateway's capsules with readable assistant context.
+/// Whether an input item type is one Codex replays as an opaque compaction
+/// envelope. `compaction_summary` and `context_compaction` are aliases seen in
+/// replayed histories; the official backend may reject them, and third-party
+/// providers generally do not implement them at all.
+///
+/// This is the single recognition rule shared by the send-before-capsule
+/// expansion and the opaque-state rectifier. Keeping two copies made the
+/// aliases expandable only after an upstream rejected them.
+pub(in crate::coding::proxy_gateway::runtime) fn is_compaction_item_type(
+    item_type: &str,
+) -> bool {
+    matches!(
+        item_type,
+        "compaction" | "compaction_summary" | "context_compaction"
+    )
+}
+
+/// The user message both capsule replay paths use. A summary is background
+/// context for the next model, not a prior assistant turn it produced, so it
+/// is replayed as `user` / `input_text` (matching cc-switch's
+/// `own_compaction_message`).
+pub(in crate::coding::proxy_gateway::runtime) fn compaction_context_message(text: &str) -> Value {
+    serde_json::json!({
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": text }],
+    })
+}
+
+/// Text to replay for a compaction item. This Gateway's capsule is decoded;
+/// any other provider's ciphertext becomes an explanatory note. A marker with
+/// no payload has nothing to replay and returns `None`.
+pub(in crate::coding::proxy_gateway::runtime) fn compaction_item_replay_text(
+    item: &Value,
+) -> Option<String> {
+    let encrypted_content = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|content| !content.trim().is_empty())?;
+    Some(match open_compaction_summary(encrypted_content) {
+        Some(summary) => format!("{COMPACTED_CONTEXT_HEADING}\n{summary}"),
+        None => OPAQUE_COMPACTION_NOTE.to_string(),
+    })
+}
+
+/// Replaces this Gateway's capsules with readable context.
 ///
 /// Applied to the upstream body of an ordinary turn that replays a previous
 /// compaction item. Items this Gateway did not write are left untouched, so a
 /// real OpenAI item still flows through to an upstream that understands it.
+///
+/// Every compaction alias is recognized: once a turn is marked as a capsule
+/// replay, an alias containing this Gateway's capsule must be expanded before
+/// it is sent, because no upstream can open the ciphertext.
 ///
 /// Returns the number of capsules expanded.
 pub(in crate::coding::proxy_gateway::runtime) fn expand_compaction_capsules(
@@ -520,7 +571,8 @@ pub(in crate::coding::proxy_gateway::runtime) fn expand_compaction_capsules(
 
     let mut expanded = 0;
     for item in input.iter_mut() {
-        if item.get("type").and_then(Value::as_str) != Some("compaction") {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if !is_compaction_item_type(item_type) {
             continue;
         }
         let Some(summary) = item
@@ -530,14 +582,7 @@ pub(in crate::coding::proxy_gateway::runtime) fn expand_compaction_capsules(
         else {
             continue;
         };
-        *item = serde_json::json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "output_text",
-                "text": format!("{COMPACTED_CONTEXT_HEADING}\n{summary}"),
-            }],
-        });
+        *item = compaction_context_message(&format!("{COMPACTED_CONTEXT_HEADING}\n{summary}"));
         expanded += 1;
     }
     expanded
@@ -1360,9 +1405,12 @@ mod tests {
         assert_eq!(expand_compaction_capsules(&mut body), 1);
 
         let input = body.get("input").and_then(Value::as_array).unwrap();
+        // The summary is background context, not a prior assistant turn:
+        // both capsule replay paths use the same `user` / `input_text` shape.
+        assert_eq!(input[0].get("role").and_then(Value::as_str), Some("user"));
         assert_eq!(
-            input[0].get("role").and_then(Value::as_str),
-            Some("assistant")
+            input[0].pointer("/content/0/type").and_then(Value::as_str),
+            Some("input_text")
         );
         let text = input[0]
             .pointer("/content/0/text")
@@ -1371,6 +1419,32 @@ mod tests {
         assert!(text.starts_with(COMPACTED_CONTEXT_HEADING));
         assert!(text.contains("Goal: fix auto compact"));
         assert_eq!(input[1].get("role").and_then(Value::as_str), Some("user"));
+    }
+
+    /// Every compaction alias must be recognized at send time, not only by the
+    /// rectifier after an upstream rejection: the capsule is ciphertext no
+    /// upstream can open.
+    #[test]
+    fn compaction_aliases_expand_into_readable_context() {
+        for alias in ["compaction", "compaction_summary", "context_compaction"] {
+            let item = build_compaction_item("Alias summary", "m").unwrap();
+            let mut aliased = item.clone();
+            aliased["type"] = Value::String(alias.to_string());
+            let mut body = serde_json::json!({
+                "input": [aliased, { "type": "message", "role": "user", "content": "Continue" }]
+            });
+            assert!(carries_gateway_compaction_capsule(&body), "{alias}");
+            assert_eq!(expand_compaction_capsules(&mut body), 1, "{alias}");
+            assert_eq!(
+                body.pointer("/input/0/role").and_then(Value::as_str),
+                Some("user"),
+                "{alias}"
+            );
+            assert!(body
+                .pointer("/input/0/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Alias summary")));
+        }
     }
 
     /// A real OpenAI item must survive untouched for an upstream that can read

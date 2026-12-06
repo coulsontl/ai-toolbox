@@ -11,6 +11,7 @@ mod observations;
 mod pipeline;
 mod privacy_notify;
 mod providers;
+mod rectifier;
 pub(crate) use providers::codex_base_url_from_config;
 #[cfg(test)]
 pub(crate) use providers::provider_from_record_for_test;
