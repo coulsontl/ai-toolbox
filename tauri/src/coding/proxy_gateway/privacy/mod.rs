@@ -265,7 +265,7 @@ impl PrivacyModelDispatcher {
         builtin: Option<Arc<dyn ModelDetector>>,
         plugin_manager: Option<Arc<plugin_models::PluginModelManager>>,
     ) -> Result<Self, models::PrivacyModelError> {
-        if model.name.starts_with(plugin_models::PLUGIN_MODEL_PREFIX) {
+        if plugin_models::is_plugin_model_id(&model.name) {
             let manager = plugin_manager.ok_or_else(|| {
                 models::PrivacyModelError::RuntimeUnavailable(
                     "plugin model manager is unavailable".into(),
