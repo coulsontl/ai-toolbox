@@ -118,13 +118,13 @@ pub struct ProxyGatewayState {
 }
 
 impl ProxyGatewayState {
-    pub(crate) fn with_model_store(root: PathBuf) -> Self {
+    pub(crate) fn with_model_store(root: PathBuf, db: Option<SqliteDbState>) -> Self {
         Self {
             manager: Mutex::new(ProxyGatewayManager::default()),
             provider_switch_lock: tokio::sync::Mutex::new(()),
-            privacy_models: Some(Arc::new(super::privacy::models::PrivacyModelStore::new(
-                root,
-            ))),
+            privacy_models: Some(Arc::new(
+                super::privacy::models::PrivacyModelStore::with_db(root, db),
+            )),
         }
     }
 
@@ -149,6 +149,10 @@ pub struct ProxyGatewayManager {
     runtime: Option<ProxyGatewayRuntime>,
     last_settings: ProxyGatewaySettings,
     last_error: Option<String>,
+    /// The same lazy store exposed by `ProxyGatewayState`; attaching it keeps
+    /// one worker and one cross-request cache for management commands and live
+    /// requests.
+    privacy_model_store: Option<Arc<super::privacy::models::PrivacyModelStore>>,
 }
 
 impl Default for ProxyGatewayManager {
@@ -157,11 +161,28 @@ impl Default for ProxyGatewayManager {
             runtime: None,
             last_settings: ProxyGatewaySettings::default(),
             last_error: None,
+            privacy_model_store: None,
         }
     }
 }
 
 impl ProxyGatewayManager {
+    pub(crate) fn set_privacy_model_store(
+        &mut self,
+        store: Arc<super::privacy::models::PrivacyModelStore>,
+    ) {
+        self.privacy_model_store = Some(store);
+    }
+
+    fn attach_privacy_model_store(
+        &self,
+        mut context: GatewayRuntimeContext,
+    ) -> GatewayRuntimeContext {
+        if let Some(store) = self.privacy_model_store.clone() {
+            context = context.with_privacy_model_store(store);
+        }
+        context
+    }
     pub fn start(&mut self, settings: ProxyGatewaySettings) -> Result<ProxyGatewayStatus, String> {
         self.start_internal(
             settings.clone(),
@@ -287,6 +308,7 @@ impl ProxyGatewayManager {
         if let Some(app_handle) = app_handle {
             context = context.with_app_handle(app_handle);
         }
+        context = self.attach_privacy_model_store(context);
 
         match ProxyGatewayRuntime::spawn(bound, context) {
             Ok(runtime) => {
@@ -334,6 +356,7 @@ impl ProxyGatewayManager {
             }
         };
 
+        let context = self.attach_privacy_model_store(context);
         let runtime = ProxyGatewayRuntime::spawn(bound, context)?;
         self.last_settings = ProxyGatewaySettings {
             listen_host: runtime.listen_host.clone(),
@@ -675,6 +698,20 @@ impl GatewayRuntimeContext {
         self.listen_addr.read().ok().and_then(|guard| *guard)
     }
 
+    /// Rebuild the privacy runtime around the management store handle. Called
+    /// before the listener starts, so in-flight requests never observe a swap.
+    fn with_privacy_model_store(
+        mut self,
+        store: Arc<super::privacy::models::PrivacyModelStore>,
+    ) -> Self {
+        self.privacy = super::privacy::PrivacyRuntime::new_with_model_store(
+            self.db.as_ref(),
+            self.paths.as_ref(),
+            Some(store),
+        );
+        self
+    }
+
     fn with_app_handle(mut self, app_handle: AppHandle) -> Self {
         // The plugin manager is registered as managed state before the gateway
         // can start, so every app-driven construction picks it up here without
@@ -854,11 +891,7 @@ impl GatewayRuntimeContext {
         let mut supports_failover = false;
         if let Some(manager) = self.plugin_manager.as_ref() {
             if let Ok(discovery) = crate::plugins::agent_rt::discovery_for_manager(manager) {
-                if let Some(agent) = discovery
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == agent_id)
-                {
+                if let Some(agent) = discovery.agents.iter().find(|agent| agent.id == agent_id) {
                     takeover_scope = agent.takeover_scope().to_string();
                     provider_scope = agent.provider_scope();
                     supports_failover = agent.ui.supports_failover;
@@ -4494,7 +4527,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         assert!(ProxyGatewayState::default().privacy_models().is_err());
 
         let directory = tempfile::tempdir().expect("temp directory");
-        let state = ProxyGatewayState::with_model_store(directory.path().join("model"));
+        let state = ProxyGatewayState::with_model_store(directory.path().join("model"), None);
         let first = state.privacy_models().expect("model store");
         let second = state.privacy_models().expect("model store");
         assert!(Arc::ptr_eq(&first, &second));
