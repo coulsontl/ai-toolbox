@@ -8,6 +8,7 @@ use ai_toolbox_lib::db::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use ai_toolbox_lib::db::schema::{Cli};
@@ -314,25 +315,29 @@ pub(super) async fn write_mock_reply_with_headers(
         headers.push_str(&format!("{name}: {value}\r\n"));
     }
     if streaming {
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\n{headers}\
+        if !write_mock_upstream_bytes(
+            socket,
+            format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\n{headers}\
              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                )
-                .as_bytes(),
             )
-            .await
-            .unwrap();
-        for chunk in body.chunks(37) {
-            socket
-                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-                .await
-                .unwrap();
-            socket.write_all(chunk).await.unwrap();
-            socket.write_all(b"\r\n").await.unwrap();
+            .as_bytes(),
+        )
+        .await
+        {
+            return;
         }
-        socket.write_all(b"0\r\n\r\n").await.unwrap();
+        for chunk in body.chunks(37) {
+            if !write_mock_upstream_bytes(socket, format!("{:x}\r\n", chunk.len()).as_bytes()).await
+                || !write_mock_upstream_bytes(socket, chunk).await
+                || !write_mock_upstream_bytes(socket, b"\r\n").await
+            {
+                return;
+            }
+        }
+        if !write_mock_upstream_bytes(socket, b"0\r\n\r\n").await {
+            return;
+        }
     } else {
         socket
             .write_all(
@@ -348,6 +353,27 @@ pub(super) async fn write_mock_reply_with_headers(
         socket.write_all(body).await.unwrap();
     }
     socket.shutdown().await.unwrap();
+}
+
+/// Writes one chunk to the mock upstream socket.
+///
+/// Streaming fixtures intentionally make the gateway reject a response before
+/// the body is drained. The gateway then closes the connection, so the next
+/// write fails with `BrokenPipe` or `ConnectionReset`; that is the expected end
+/// of the fixture, not a test failure. Any other write error still panics.
+async fn write_mock_upstream_bytes(socket: &mut TcpStream, bytes: &[u8]) -> bool {
+    match socket.write_all(bytes).await {
+        Ok(()) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            ) =>
+        {
+            false
+        }
+        Err(error) => panic!("mock upstream write failed: {error}"),
+    }
 }
 
 pub(super) fn function_call(call_id: &str, name: &str, arguments: Value) -> Value {
