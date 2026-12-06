@@ -114,6 +114,7 @@ fn builtin_status() -> models::PrivacyModelStatus {
         total_bytes: 0,
         error: None,
         runtime_available: true,
+        runtime_download_supported: true,
     }
 }
 

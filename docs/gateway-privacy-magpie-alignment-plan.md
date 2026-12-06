@@ -49,7 +49,7 @@
 
 - 不改变「只覆盖经过本机网关的请求」这一边界；不修改 CLI 原始文件。
 - 原值不落库、不落日志；warn/记录只保存类型、长度、kind-aware 前缀预览和占位符（个人信息保留首字符，密钥保留非随机 head，永不保留尾部）。
-- 本地模型未启用时只跑规则；模型显式启用后，模型不可用、加载失败、推理超时或结果截断都会在发上游前严格失败并阻断请求（预览/日志副本仍只跑规则）；任何路径都不把原文发出去，规则本身仍按现有 fail-closed 语义工作。
+- 本地模型未启用时只跑规则；模型显式启用后，模型/运行时缺失、加载失败、推理错误属于 broken，会在发上游前严格失败并阻断请求。超时与结果截断属于 busy/partial：保留已扫描 span、规则覆盖其余文本、请求继续，只记录 `detail.model_failed`；超时后进程级 `behind` 窗口内改用 2 秒短预算，完整扫描成功后恢复。预览/日志副本仍只跑规则；任何路径都不把原文发出去，规则本身仍按现有 fail-closed 语义工作。
 - 插件模型只允许包清单声明 launcher + 插件 options 声明绝对权重路径；宿主不下载插件权重，不信任前端传入路径。
 - 保留密钥格式不能破坏确定性：同一原值仍生成同一 token；外层前缀只来自原值本身且经过白名单字符校验。
 
@@ -143,22 +143,20 @@ pub struct PrivacyHit {
 
 ### 4.3 本地模型
 
-新增 `tauri/src/coding/proxy_gateway/privacy/models/`：
+初始设计是 `privacy/models/` 子模块；实际实现收敛为 `privacy/models.rs`（内置模型运行时、懒启动 worker、共享 store）、`privacy/plugin_models.rs`（插件 manager、批处理协议、目录）、`privacy/onnx_runtime.rs`（跨平台运行库解析/下载）和 `privacy/model_cache.rs`（跨请求 span 缓存）：
 
-- `mod.rs`：`PrivacyModelManager`（全局单例、模型注册表、懒加载、空闲卸载、失败退避、阈值）。
-- `detector.rs`：`PrivacyDetector` trait，`scan(texts) -> Vec<Vec<Span>>`。
-- `astrlink.rs`：AstrLink Guard 下载、sha256 校验、缓存目录、`ort` session、tokenizer。
-- `plugin.rs`：插件 launcher 管理，按 pf-serve stdin/stdout 协议调用。
-- `filter.rs`：模型 span 后置过滤（阈值、短值、纯数字、路径、占位符、白名单）。
+- `ModelDetector` trait 提供 `scan` 与默认 `scan_batch`；内置与插件统一由 `PrivacyModelDispatcher` 选择，不再有单独的 `PluginDetector`。
+- 模型 span 后置过滤（阈值、短值、占位符、白名单）在 `select_matches` 中完成，规则/已有占位符优先。
+- 内置模型状态与下载由 `PrivacyModelStore` 承担；状态包含 `absent/downloading/runtime_missing/ready/error`，`runtime_missing` 表示模型文件齐全但运行库缺失，不能报 `ready`。
 
-技术选型：
+技术选型与运行时：
 
-- `ort`（ONNX Runtime Rust binding）+ `tokenizers`。本机已完成可行性验证：`ort = { default-features = false, features = ["std", "load-dynamic", "api-31"] }` 配合官方 ONNX Runtime 1.31.0 动态库可以加载模型并得到与 Python `onnxruntime` 完全一致的 span；默认的静态库在 MSVC 14.42 下会因 ONNX Runtime 预编译库使用更新 STL 符号而链接失败，因此必须走 `load-dynamic`，并且只能用 `ort::init_from(<我们提供的绝对路径>)`，不能调用 `ort::init()`（会命中系统 PATH 上版本不兼容的 `onnxruntime.dll`）。Windows DLL 约 17 MB，后续决定随包内嵌或首用下载；macOS/Linux 需各自平台库。
-- Windows x64 的官方 `onnxruntime.dll`（17,253,176 B，sha256 `0c42dc4e…1cf4c`）已放入 `tauri/resources/onnxruntime/`，由 `include_bytes!` 编译期嵌入并在首次加载时写到模型目录，避免打包资源路径和运行时下载两条失败路径；macOS/Linux 运行时库尚未随包，缺失时状态显示 runtime unavailable；模型启用时实时请求严格失败（`privacy_model_failed: unavailable`），模型未启用时规则脱敏照常。
-- 只启用 CPU EP，首版不做 CoreML/NPU；模型 37 MB，进程内加载，空闲 10 分钟卸载。
-- 模型文件放 `<cache>/privacy-models/astrlink-guard/`（阶段 1 的 `PrivacyModelStore` 由调用方给根目录；版本化子目录待多模型时再加），可由 `model_dir` 覆盖；迁移命令先复制、校验 sha、再删旧目录。
-- 推理在 `spawn_blocking` 中执行，请求最多等待 `model_timeout_ms`（默认 2000），超时只用规则结果；模型失败计数并退避，不阻断请求。
-- 下载 URL、sha256、文件名固定在代码中；不接受用户或插件提供的下载地址。
+- `ort`（ONNX Runtime Rust binding）+ `tokenizers`。`ort = { default-features = false, features = ["std", "load-dynamic", "api-31"] }` 配合官方 ONNX Runtime 1.31.0 动态库可以加载模型并得到与 Python `onnxruntime` 完全一致的 span；默认的静态库在 MSVC 14.42 下会因 ONNX Runtime 预编译库使用更新 STL 符号而链接失败，因此必须走 `load-dynamic`，并且只能用 `ort::init_from(<绝对路径>)`，不能调用 `ort::init()`（会命中系统 PATH 上版本不兼容的 `onnxruntime.dll`）。
+- ONNX Runtime **不随包内嵌，也不再提交 DLL 到仓库**。`privacy/onnx_runtime.rs` 在用户下载模型时按平台从 Microsoft PyPI 拉取固定版本 wheel（Windows x64/aarch64、macOS aarch64、Linux x64/aarch64），校验精确大小与 SHA-256 后解压到 `<privacy_models_dir>/runtime/`，并写 `<library>.sha256` marker；解析顺序是 `AI_TOOLBOX_ONNXRUNTIME_PATH` 指向的有效文件 → marker 匹配的托管副本。其他平台没有托管下载，只能手动指定 env 路径。下载走 `crate::http_client` 的代理配置（30s 连接 / 600s 总超时）。
+- 只启用 CPU EP，首版不做 CoreML/NPU；模型 37 MB，进程内加载，首次扫描时懒启动 worker，空闲 10 分钟卸载。
+- 模型文件放 `<privacy_models_dir>/astrlink-guard/`；缓存文件在 `<privacy_models_dir>/found-*.bin`；插件缓存放 `<privacy_models_dir>/plugins/`。根目录由 `ProxyGatewayPaths::privacy_models_dir()` 提供，`ProxyGatewayState` 与 runtime 共享同一个 `Arc<PrivacyModelStore>`。
+- 扫描预算正常 15 秒；超时写入 60 秒进程级 `behind`，窗口内降为 2 秒，完整成功即清除。超时不阻断，worker 继续完成当前文本并写跨请求缓存；文本超过 512 KiB / token 上限只扫前缀并标记 `truncated`，同样不阻断。
+- 下载 URL、大小、sha256、wheel 内条目固定在代码中；不接受用户或插件提供的下载地址。
 
 已验证的模型事实（revision `7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4`，v0.1.3）：
 
@@ -213,6 +211,8 @@ pub struct PrivacyHit {
 - 验收结果：隐私测试 103、网关测试 1986（9 ignored）、`cargo check` 0、`tsc` 0、`pnpm test` 1315、`i18n:check` 0；日志在最终输出处剥离已知 head，裸 `sk-` 前缀也有独立回归。遗留：无法识别为 known head 的自定义前缀仍可能留在脱敏日志副本中，但不影响占位符与还原。
 
 ### M2：本地模型 AstrLink Guard
+
+> 2026-12-06 的工作包 B 已把运行时改为按需下载、15s/2s 预算、跨请求缓存与 broken/busy 语义；以下 M2 记录保留当时的实施状态，最新实现与错误契约见 §4.3、§9.3 和 §10。
 
 - `ort` + `tokenizers` 接入、模型下载/校验/缓存、阈值、模型 span 合并、超时降级、设置 UI。
 - 验证：模型文件校验失败、下载中断、推理超时、阈值边界、规则+模型合并、真实 HTTP 往返（模型可用与不可用两态）；跨平台构建至少 Windows x64 + macOS arm64 + Linux x64。
@@ -440,16 +440,16 @@ sequenceDiagram
 `tauri/src/coding/proxy_gateway/privacy/mod.rs`：
 
 1. `model_spans_for_text` 改为返回 `Result<Vec<models::ModelSpan>, String>`，并接收 `RedactMode`（或等价的 `strict` 参数）：
-   - `RedactMode::Request`：`policy.model = Some` 时，模型 manager/detector 缺失、扫描失败、缓存已失败都返回 `Err("privacy_model_failed: <code>")`；
-   - `RedactMode::Preview` / `RedactMode::Log`：直接返回 `Ok(Vec::new())`，不进入模型分支；
+   - `RedactMode::Request`：`policy.model = Some` 时，模型 manager/detector 缺失、加载/推理失败等 broken 结果返回 `Err("privacy_model_failed: <code>")`；`timeout`/`truncated` 返回已收集 span；
+   - `RedactMode::Preview`：直接返回 `Ok(Vec::new())`，不进入模型分支；日志副本走独立的轻量策略函数；
    - `credential = true` 或文本过短仍返回 `Ok(Vec::new())`（这些文本本来就不参与模型扫描）。
-2. `scan_text_with_cache` 的失败仍写入 `cache.failed`；严格模式在调用后读取 `cache.failed` 并转成错误。`truncated` 也视为失败（模型结果不完整）。
+2. `scan_text_with_cache` 的失败仍写入 `cache.failed`；严格模式在调用后读取 `cache.failed`，只有非 busy code 转成错误；`timeout`/`truncated` 保留 span 并继续。
 3. 所有请求模式调用点传播 `?`：
    - `RouteScan::redact`；
    - `BlockScan` → `first_blocked_text`；
    - `RequestOps` → `redact_text` → `redact_text_inner`；
    - `first_blocked_value` / `begin`。
-4. `redact_text_inner` 显式让 Preview/Log 跳过模型（不再依赖“预览 runtime 没有 detector”这一隐式事实），避免未来接线后预览意外调用模型。
+4. `redact_text_inner` 显式让 Preview 跳过模型（不再依赖“预览 runtime 没有 detector”这一隐式事实），避免未来接线后预览意外调用模型。
 5. 失败信息只包含稳定 code，不包含请求文本、模型输出或插件 stderr。严格失败发生在 `redact_text_inner` 的 state 锁之前，因此实现时要在返回 Err 前把 code 写入 `state.detail.model_failed`（或提供等价的记录 helper），保证 `prepare` 阶段失败仍能在请求详情看到原因；`begin` 阶段失败没有可返回的 `PrivacyDetail`，以响应 message 为准。
 
 `tauri/src/coding/proxy_gateway/runtime/upstream.rs`：
@@ -472,16 +472,17 @@ sequenceDiagram
 
 | 失败来源 | `model_failed` / 错误 code | 请求结果 |
 |---|---|---|
-| 模型未下载、平台缺少运行时、下载失败、插件 manager 缺失 | `unavailable` | 400 `privacy_request_blocked`，message `privacy_model_failed: unavailable`，不发上游 |
-| ONNX session / 插件进程加载失败 | `load` | 同上 |
-| 推理错误、插件崩溃 | `inference` | 同上 |
-| 单请求 2 秒模型预算耗尽 | `timeout` | 同上 |
-| 模型输出被截断 | `truncated` | 同上 |
+| **Broken**：模型未下载、运行时缺失、下载失败、插件 manager 缺失 | `unavailable` | 400 `privacy_request_blocked`，message `privacy_model_failed: unavailable`，不发上游 |
+| **Broken**：ONNX session / 插件进程加载失败 | `load` | 同上 |
+| **Broken**：推理错误、插件崩溃/协议错误 | `inference` | 同上 |
+| **Busy**：扫描超过预算（正常 15s；behind 窗口内 2s） | `timeout` | 不阻断；保留已扫描 span，规则覆盖其余文本，请求继续，`detail.model_failed=timeout` |
+| **Partial**：文本超过 512 KiB 或 token 上限 | `truncated` | 不阻断；保留前缀 span，规则覆盖其余文本，请求继续，`detail.model_failed=truncated` |
 
-- 协议层错误 code 统一为 `privacy_request_blocked`（沿用现有隐私失败契约）；可读 message 以 `privacy_model_failed:` 开头，便于用户和日志区分。
+- 协议层错误 code 统一为 `privacy_request_blocked`（沿用现有隐私失败契约）；可读 message 以 `privacy_model_failed:` 开头，便于用户和日志区分。只有 broken 结果产生这个错误。
 - `error_category` 为 `privacy_request_blocked`；不触发 failover，不触发同 provider 重试。
 - `begin` 阶段失败时还没有 `PrivacyRequest` 可挂 `PrivacyDetail`；响应仍是 400，请求详情按现有隐私失败路径记录。
 - `prepare` 阶段失败时 `privacy.fail()` 已调用，详情标记失败；上游请求未发出。
+- 超时写入进程级 `behind` 60 秒窗口；窗口内新请求用 2 秒预算，任一完整扫描成功后立即恢复 15 秒。后台 worker 不受请求 deadline 影响，会完成当前文本并写入跨请求缓存。
 
 #### 影响面
 
@@ -497,7 +498,7 @@ sequenceDiagram
 
 #### 测试
 
-- 单元：`model_spans_for_text` 在 Request 模式下对 `unavailable/load/inference/timeout/truncated` 返回错误；Preview/Log 返回空且不写 `model_failed`。
+- 单元：`model_spans_for_text` 在 Request 模式下对 broken 的 `unavailable/load/inference` 返回错误；`timeout/truncated` 返回已收集的 span 并记录 busy code；Preview/Log 返回空且不写 `model_failed`。
 - 单元：`begin` 有 block 动作时模型失败直接 `Err`；无 block 动作时 `begin` 成功、`prepare` 返回 `Err`（显式 `skip_privacy` 不调用 `prepare`，属于 unmasked 例外）。
 - 单元：模型未启用 / 隐私关闭时，即使 detector 会失败也不产生错误（detector 不应被调用）。
 - HTTP 端到端：模型启用 + stub/真实模型加载失败 → 上游 0 次请求、客户端 400、错误 message 前缀正确、`error_category=privacy_request_blocked`。
@@ -506,14 +507,15 @@ sequenceDiagram
 - 更新现有“降级到规则”的测试断言（`model_tests.rs`、`plugin_runtime_tests.rs`），保留预览“不降级也不报错”的断言。
 - UI/i18n：`tsc`、`pnpm test`、`pnpm run i18n:check`。
 
-#### 实施记录（已完成，2026-12-05）
+#### 实施记录（已完成，2026-12-05；2026-12-06 按 Magpie broken/busy 修订）
 
-- `privacy/mod.rs`：`model_spans_for_text(text, credential, mode)` 改为返回 `Result<Vec<ModelSpan>, String>`。Request 模式下插件 manager 或内置 detector 缺失返回 `unavailable`；`scan_text_with_cache` 之后统一检查 `ModelRequestCache.failed`（含 `truncated`，即使已经返回 span）并转为 `privacy_model_failed: <code>`。Preview/Log 在函数入口直接返回空，不读 detector、不启动插件进程。`RouteScan::redact`、`first_blocked_text`、`redact_text_inner` 均用 `?` 传播；`redact_text_inner` 在 state 锁之前把 code 写入 `detail.model_failed`，因此 `prepare` 阶段失败仍能在请求详情看到原因。`route_to_would_mask` 仍把预扫描错误折叠为 `false`，随后正式 `prepare` 必然失败，原文不会被发送。
+- 2026-12-05 初版把 `timeout`/`truncated` 也视为严格失败；2026-12-06 起按 Magpie 语义改为 busy/partial，只有 broken code 阻断。详见 §10。
+- `privacy/mod.rs`：`model_spans_for_text(text, credential, mode)` 改为返回 `Result<Vec<ModelSpan>, String>`。Request 模式下插件 manager 或内置 detector 缺失返回 `unavailable`；`scan_text_with_cache` 之后统一检查 `ModelRequestCache.failed`，broken code 转为 `privacy_model_failed: <code>`，`timeout`/`truncated` 保留 span 继续。Preview/Log 在函数入口直接返回空，不读 detector、不启动插件进程。`RouteScan::redact`、`first_blocked_text`、`redact_text_inner` 均用 `?` 传播；`redact_text_inner` 在 state 锁之前把 code 写入 `detail.model_failed`，因此 `prepare` 阶段失败仍能在请求详情看到原因。`route_to_would_mask` 仍把预扫描错误折叠为 `false`，随后正式 `prepare` 必然失败，原文不会被发送。
 - `plugin_models.rs` 与 `runtime/websocket/plugin_model_tests.rs`：同步注释和端到端断言；插件加载失败由原来的 200 + 规则降级改为 400 `privacy_model_failed: load`，上游零请求。
 - i18n 中英文与 `docs/gateway-data-redaction.md`：改为“模型启用但未就绪时请求会被阻断；请下载/加载模型或关闭模型”的文案与文档说明。
 - 关闭路径不变：`privacy.enabled=false` 时 `begin` 仍在解析 body 前返回 `Ok(None)`；`model.enabled=false` 时 `policy.model` 为 `None`，不扫描模型，也没有新增早退副作用。
 - 边界：provider `skip_privacy` 按 M4c 设计不调用 `prepare`，模型本来就不会运行；无 block 动作时该请求按原文转发，与 Magpie 的 unmasked-route 顺序一致。有 block 动作时 `begin` 预扫描仍会先严格失败，skip 不能绕过 block。
-- 回归覆盖：unavailable/load/inference/timeout/truncated 五类 code；`begin` 有 block 动作时直接失败、无 block 动作时由 `prepare` 失败；预览/日志只跑规则且不写 `model_failed`；隐私关闭与模型关闭时 detector 零调用。另加 HTTP 回归 `privacy_http_provider_skip_does_not_require_a_ready_model`，锁定显式 skip 的 unmasked 路由不因模型未就绪而阻断。
+- 回归覆盖：broken 的 `unavailable/load/inference` 阻断，`timeout/truncated` 保留 span 且不阻断；`begin` 有 block 动作时 broken 直接失败、无 block 动作时由 `prepare` 失败；预览/日志只跑规则且不写 `model_failed`；隐私关闭与模型关闭时 detector 零调用。另加 HTTP 回归 `privacy_http_provider_skip_does_not_require_a_ready_model`，锁定显式 skip 的 unmasked 路由不因模型未就绪而阻断。
 
 ### 9.4 P1-3：provider skip / route_to 的 response ID 续接
 
@@ -674,3 +676,49 @@ sequenceDiagram
 - [ ] SSE 观察器逐字节透传，任何解析/缓冲异常都不改变流、不返回错误。
 - [ ] skip/route_to 请求仍不保存 body/headers；response ID 不落盘、不进日志。
 - [ ] 关闭路径专项回归全部通过，且与改动前的请求/响应/日志行为一致。
+
+## 10. 工作包 B 实施记录：broken/busy 与本地模型工程化（已完成，2026-12-06）
+
+### 10.1 broken vs busy
+
+- **Broken → 400 阻断**：`NotDownloaded`、`RuntimeUnavailable`、`Download`/`DownloadBusy` → `unavailable`；`Load` → `load`；`Inference`/崩溃/坏帧 → `inference`；插件 manager 缺失同样 `unavailable`。`begin` 有 block 动作时直接失败，否则由 `prepare` 失败；只输出 `privacy_model_failed: <code>`。
+- **Busy → 不阻断**：正常 `STRICT_SCAN_BUDGET=15s`；超时写进程级 `behind=now+60s`，窗口内 `BEHIND_SCAN_BUDGET=2s`；任一完整扫描成功清除 `behind`。超时保留已扫描 span、规则覆盖其余文本、`detail.model_failed=timeout`；worker 继续完成当前文本并写缓存。
+- **Truncated → 不阻断**：超过 512 KiB 或 token 上限时只扫描前缀、保留 span、规则覆盖其余文本、`detail.model_failed=truncated`。
+- 预览/日志副本只跑规则，且日志改走轻量 `redact_log_with_policy`，不再构造完整 `PrivacyRequest`；`RedactMode::Log` 已删除。
+
+### 10.2 跨请求缓存与批量扫描
+
+- 新增 `privacy/model_cache.rs`：进程内 LRU 20,000 条，key `(model_id_hash, sha256(text))`，value 保留原始 score 的 span，不存明文；2 秒防抖原子写 `<privacy_models_dir>/found-<model_slug>-<rev>.bin`（temp + `sync_all` + rename，magic/version/model hash），损坏或模型不符时静默为空；阈值变化不重扫。
+- `ModelDetector` 新增 `scan_batch(texts, min_score, budget)`；`PrivacyRequest` 先用 `BusinessTextCollector` 一次遍历收集全部业务文本，一次 batch 填充 `ModelRequestCache`，`transform_value`/`first_blocked_value`/`route_to_would_mask` 后续只查请求缓存（上限 128 条）。
+- `pf-serve` 协议真正批量：`encode_scan_requests` 写 `u32 count` + 每文本 `(u32 len + bytes)`，`decode_scan_responses` 按 count 分组读取；单文本 helper 保留兼容/测试。插件缓存使用完整 model id + 权重路径 revision；每个文本完成即写缓存，即使外层请求已超时。
+
+### 10.3 跨平台按需 ONNX Runtime
+
+- 删除仓库内 17.25 MB `tauri/resources/onnxruntime/onnxruntime.dll`，移除 `include_bytes!`；新增 `privacy/onnx_runtime.rs`。
+- 平台 wheel 固定为 Microsoft PyPI `onnxruntime==1.31.0` cp312：Windows x64/aarch64、macOS aarch64、Linux x64/aarch64；记录精确 archive 大小、sha256 与 zip 内条目，校验后解压到 `<privacy_models_dir>/runtime/` 并写 `.sha256` marker。
+- 解析顺序：`AI_TOOLBOX_ONNXRUNTIME_PATH` 有效文件 → marker 匹配的托管副本；不支持平台返回 `RuntimeUnavailable`，手动 env 仍可用。始终 `ort::init_from(绝对路径)`，禁止 `ort::init()`。
+- `PrivacyModelStore::download` 同时下载运行时与三个模型文件，进度合并；模型齐全但运行时缺失时状态为 `runtime_missing`，不报 `ready`。下载使用 `crate::http_client`（30s 连接 / 600s 总超时，带代理），禁止裸 `reqwest::Client::new()`。
+
+### 10.4 工程化清理
+
+- `PrivacyModelStore::new` 不再启动 worker，首次扫描时懒启动；`ProxyGatewayState` 与 `PrivacyRuntime` 共享同一个 `Arc<PrivacyModelStore>`（保留 `PrivacyRuntime::new` 供单元测试）。
+- 插件空闲监控在首次 `spawn_running_process` 时启动（`AtomicBool` 保证一次）。
+- 内置/插件模型统一走 `PrivacyModelDispatcher`，移除 `mod.rs` 的 `plugin:` 前缀硬分支。
+- `PrivacyUsageTracker` 封装 `usage_provider_type`、`usage_input_from_delta`、`usage_start_input_authoritative`、`usage_gateway_generated`、`usage`。
+- `PrivacySettingsUpdate` 加 `#[serde(deny_unknown_fields)]`，移除 `PRIVACY_SETTING_FIELDS` 白名单；保留 `{}` 与未知字段 400 的契约。
+- 新增 `scan_route_to_hits(body) -> Option<Vec<PrivacyHit>>` 作为 route_to 预扫描摘要（不生成占位符/不写生产映射），`route_to_would_mask` 委托它；`PrivacyHit.placeholder` 为空，preview 仍不含原值。
+
+### 10.5 验证
+
+工作包完成时执行并通过：
+
+```bash
+cd tauri && cargo test --lib coding::proxy_gateway::privacy --jobs 2
+cargo test --lib control_api::routes_settings --jobs 2
+cargo check --lib
+wsl -d Debian -e bash -lc 'cd /mnt/d/GitHub/ai-toolbox/.claude/worktrees/fix-privacy-architecture/tauri && cargo check --lib'
+cd .. && pnpm exec tsc --noEmit
+pnpm run i18n:check
+pnpm run test:web
+git diff --check
+```

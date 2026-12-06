@@ -2,8 +2,15 @@
 //!
 //! Model files are downloaded from one pinned revision and verified against the
 //! exact sizes and SHA-256 values below. Inference runs on a dedicated worker
-//! thread with a bounded time budget; scanned text never leaves the process and
-//! errors never carry scanned text or model URLs.
+//! thread that is started lazily on the first scan; scanned text never leaves
+//! the process and errors never carry scanned text or model URLs.
+//!
+//! Request policy (see `docs/gateway-data-redaction.md`): a missing runtime or
+//! model, a load failure, and an inference error are "broken" and block a live
+//! request, while a scan that merely exceeds its budget is "busy": the request
+//! keeps the spans it already has and continues with rule-based masking. The
+//! worker always finishes the text it started and writes complete results to
+//! the cross-request cache so the next turn can reuse them.
 //!
 //! The request path and the management commands share this module.
 
@@ -21,11 +28,68 @@ use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 use tokio::io::AsyncWriteExt as _;
 
+use super::model_cache::ModelCache;
+use super::onnx_runtime;
+
 pub(crate) const MODEL_NAME: &str = "astrlink-guard";
 pub(crate) const MODEL_REVISION: &str = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
 pub(crate) const DEFAULT_MIN_SCORE: f32 = 0.8;
 pub(crate) const MIN_SCORE_FLOOR: f32 = 0.5;
-pub(crate) const DEFAULT_SCAN_BUDGET: Duration = Duration::from_secs(2);
+/// Wait budget while the model is responsive. The user explicitly enabled the
+/// model, so a long conversation may spend this much on a full scan.
+pub(crate) const STRICT_SCAN_BUDGET: Duration = Duration::from_secs(15);
+/// Wait budget inside the `BEHIND_DURATION` window after a timeout, so a slow
+/// model cannot pile up requests.
+pub(crate) const BEHIND_SCAN_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const BEHIND_DURATION: Duration = Duration::from_secs(60);
+/// Conservative budget for unit tests that exercise the store directly.
+#[cfg(test)]
+pub(crate) const DEFAULT_SCAN_BUDGET: Duration = BEHIND_SCAN_BUDGET;
+
+static BEHIND_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Record that a scan exceeded its budget. The next scans use the short budget
+/// until a full scan succeeds again (Magpie `masking.go` behavior).
+pub(crate) fn note_scan_timeout() {
+    let mut behind = BEHIND_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *behind = Some(Instant::now() + BEHIND_DURATION);
+}
+
+/// A complete scan (even one with zero spans) proves the model is responsive.
+pub(crate) fn note_scan_success() {
+    let mut behind = BEHIND_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *behind = None;
+}
+
+/// Budget for the next scan, downgraded while the process is behind.
+pub(crate) fn current_scan_budget() -> Duration {
+    let mut behind = BEHIND_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    next_scan_budget(&mut behind, Instant::now())
+}
+
+fn next_scan_budget(behind: &mut Option<Instant>, now: Instant) -> Duration {
+    match *behind {
+        Some(until) if until > now => BEHIND_SCAN_BUDGET,
+        _ => {
+            *behind = None;
+            STRICT_SCAN_BUDGET
+        }
+    }
+}
+
+/// Test-only reset; the behind marker is process-wide by design.
+#[cfg(test)]
+pub(crate) fn reset_scan_pressure_for_tests() {
+    *BEHIND_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
 
 const MODEL_URL_BASE: &str =
     "https://huggingface.co/QuantumNous/astrlink-guard/resolve/7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4/int8";
@@ -37,6 +101,9 @@ const TOKENIZER_FILE_NAME: &str = "tokenizer.json";
 const TOTAL_MODEL_BYTES: u64 = 38_958_270;
 
 const MAX_SCAN_TOKENS: usize = 131_072;
+/// Longest byte prefix sent through the tokenizer. Larger texts keep the
+/// spans found in the prefix and are reported as truncated.
+const MAX_SCAN_TEXT_BYTES: usize = 512 * 1024;
 const MAX_WINDOW_CONTENT_TOKENS: usize = 510;
 const WINDOW_OVERLAP_TOKENS: usize = 128;
 const WINDOW_STEP_TOKENS: usize = MAX_WINDOW_CONTENT_TOKENS - WINDOW_OVERLAP_TOKENS;
@@ -94,10 +161,13 @@ const MODEL_FILES: [ModelFileSpec; 3] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PrivacyModelState {
     Absent,
     Downloading,
+    /// Model files are present but the ONNX Runtime library is missing. One
+    /// download fills both, so the UI offers the same action.
+    RuntimeMissing,
     Ready,
     Error,
 }
@@ -112,6 +182,10 @@ pub struct PrivacyModelStatus {
     pub total_bytes: u64,
     pub error: Option<String>,
     pub runtime_available: bool,
+    /// Whether this platform has a pinned managed runtime download. When
+    /// `false`, a missing runtime can only be supplied through
+    /// `AI_TOOLBOX_ONNXRUNTIME_PATH` or a manually placed library.
+    pub runtime_download_supported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,10 +230,15 @@ struct Job {
 }
 
 struct Inner {
+    /// `<privacy_models_dir>`: model files live in `model_dir`, the runtime in
+    /// `runtime/`, and the cross-request cache snapshot in this directory.
     root: PathBuf,
+    model_dir: PathBuf,
+    cache: Arc<ModelCache>,
     /// `std::sync::mpsc::Sender` is `Send` but not `Sync`, so it lives behind a
-    /// mutex; the worker thread never holds this `Arc`.
-    jobs: Mutex<Sender<Job>>,
+    /// mutex. `None` until the first scan: app startup spawns no privacy thread.
+    jobs: Mutex<Option<Sender<Job>>>,
+    db: Option<crate::db::SqliteDbState>,
     downloading: AtomicBool,
     progress: AtomicU64,
     error: Mutex<Option<String>>,
@@ -172,20 +251,26 @@ pub(crate) struct PrivacyModelStore {
 }
 
 impl PrivacyModelStore {
+    /// `root` is the privacy models directory: model files are kept under
+    /// `<root>/astrlink-guard`, the runtime under `<root>/runtime`, and the
+    /// scan cache under `<root>/found-*.bin`.
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_db(root, None)
+    }
+
+    /// The shared gateway store carries the database so downloads honor the
+    /// application proxy configuration.
+    pub(crate) fn with_db(root: impl Into<PathBuf>, db: Option<crate::db::SqliteDbState>) -> Self {
         let root = root.into();
-        let (sender, receiver) = mpsc::channel();
-        let worker_root = root.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("privacy-model".into())
-            .spawn(move || worker_loop(receiver, worker_root))
-        {
-            log::warn!("Failed to start the privacy model worker: {error}");
-        }
+        let model_dir = root.join(MODEL_NAME);
+        let cache = ModelCache::new(&root, MODEL_NAME, MODEL_REVISION);
         Self {
             inner: Arc::new(Inner {
                 root,
-                jobs: Mutex::new(sender),
+                model_dir,
+                cache,
+                jobs: Mutex::new(None),
+                db,
                 downloading: AtomicBool::new(false),
                 progress: AtomicU64::new(0),
                 error: Mutex::new(None),
@@ -201,32 +286,42 @@ impl PrivacyModelStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let model_ready = files_ready(&self.inner.model_dir);
+        let runtime_ready = onnx_runtime::runtime_available(&self.inner.root);
         let state = if downloading {
             PrivacyModelState::Downloading
         } else if error.is_some() {
             PrivacyModelState::Error
-        } else if files_ready(&self.inner.root) {
+        } else if model_ready && runtime_ready {
             PrivacyModelState::Ready
+        } else if model_ready {
+            // The files exist but the model cannot load; the download action
+            // fills the runtime as well, so do not claim "ready".
+            PrivacyModelState::RuntimeMissing
         } else {
             PrivacyModelState::Absent
         };
+        let runtime_total = onnx_runtime::runtime_archive_total(&self.inner.root);
         let downloaded_bytes = if downloading {
             self.inner.progress.load(Ordering::Relaxed)
         } else {
-            completed_file_bytes(&self.inner.root)
+            completed_file_bytes(&self.inner.model_dir)
+                + onnx_runtime::runtime_archive_completed(&self.inner.root)
         };
         PrivacyModelStatus {
             model: MODEL_NAME.to_string(),
             revision: MODEL_REVISION.to_string(),
             state,
             downloaded_bytes,
-            total_bytes: TOTAL_MODEL_BYTES,
+            total_bytes: TOTAL_MODEL_BYTES + runtime_total,
             error,
-            runtime_available: runtime_available(&self.inner.root),
+            runtime_available: runtime_ready,
+            runtime_download_supported: onnx_runtime::runtime_download_supported(),
         }
     }
 
-    /// Download the pinned model files if they are missing.
+    /// Download the pinned model files and, when the platform supports a
+    /// managed runtime, the ONNX Runtime wheel.
     pub(crate) async fn download(&self) -> Result<(), PrivacyModelError> {
         if self
             .inner
@@ -236,9 +331,11 @@ impl PrivacyModelStore {
         {
             return Err(PrivacyModelError::DownloadBusy);
         }
-        self.inner
-            .progress
-            .store(completed_file_bytes(&self.inner.root), Ordering::Relaxed);
+        self.inner.progress.store(
+            completed_file_bytes(&self.inner.model_dir)
+                + onnx_runtime::runtime_archive_completed(&self.inner.root),
+            Ordering::Relaxed,
+        );
         *self
             .inner
             .error
@@ -255,9 +352,10 @@ impl PrivacyModelStore {
         match &result {
             Ok(()) => {
                 *error = None;
-                self.inner
-                    .progress
-                    .store(TOTAL_MODEL_BYTES, Ordering::Relaxed);
+                self.inner.progress.store(
+                    TOTAL_MODEL_BYTES + onnx_runtime::runtime_archive_total(&self.inner.root),
+                    Ordering::Relaxed,
+                );
             }
             Err(failure) => *error = Some(failure.to_string()),
         }
@@ -270,54 +368,172 @@ impl PrivacyModelStore {
         min_score: f32,
         budget: Duration,
     ) -> Result<ModelScan, PrivacyModelError> {
-        if !files_ready(&self.inner.root) {
+        let mut scans = self.scan_batch_with_budget(&[text], min_score, budget)?;
+        Ok(scans.remove(0))
+    }
+
+    /// Scan several texts under one deadline. Cross-request cache hits skip the
+    /// worker entirely; a text that does not answer in time reports
+    /// `timed_out` while the worker keeps scanning it and fills the cache for
+    /// the next turn.
+    pub(crate) fn scan_batch_with_budget(
+        &self,
+        texts: &[&str],
+        min_score: f32,
+        budget: Duration,
+    ) -> Result<Vec<ModelScan>, PrivacyModelError> {
+        if !files_ready(&self.inner.model_dir) {
             return Err(PrivacyModelError::NotDownloaded);
         }
-        let (reply, response) = mpsc::channel();
-        let sender = self
+        let deadline = Instant::now() + budget;
+        let mut results: Vec<Option<ModelScan>> = (0..texts.len()).map(|_| None).collect();
+        let mut pending = Vec::new();
+        for (index, text) in texts.iter().enumerate() {
+            if let Some(spans) = self.inner.cache.get(text) {
+                results[index] = Some(ModelScan {
+                    spans: threshold_spans(spans, min_score),
+                    timed_out: false,
+                    truncated: false,
+                });
+            } else {
+                pending.push((index, *text));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(results
+                .into_iter()
+                .map(|scan| scan.expect("every text was resolved"))
+                .collect());
+        }
+        let sender = self.ensure_worker()?;
+        // Enqueue every miss first. A caller that runs out of budget still
+        // leaves the remaining texts with the worker, which finishes and caches
+        // each one for the next request.
+        let mut replies = Vec::with_capacity(pending.len());
+        for (index, text) in pending {
+            let (reply, response) = mpsc::channel();
+            if sender
+                .send(Job {
+                    text: text.to_string(),
+                    min_score,
+                    budget,
+                    reply,
+                })
+                .is_err()
+            {
+                self.reset_worker();
+                return Err(PrivacyModelError::Inference(
+                    "privacy model worker is unavailable".into(),
+                ));
+            }
+            replies.push((index, response));
+        }
+        for (index, response) in replies {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                results[index] = Some(ModelScan {
+                    spans: Vec::new(),
+                    timed_out: true,
+                    truncated: false,
+                });
+                continue;
+            }
+            match response.recv_timeout(remaining.saturating_add(REPLY_GRACE)) {
+                Ok(result) => results[index] = Some(result?),
+                Err(RecvTimeoutError::Timeout) => {
+                    results[index] = Some(ModelScan {
+                        spans: Vec::new(),
+                        timed_out: true,
+                        truncated: false,
+                    })
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.reset_worker();
+                    return Err(PrivacyModelError::Inference(
+                        "privacy model worker stopped".into(),
+                    ));
+                }
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|scan| scan.expect("every text was resolved"))
+            .collect())
+    }
+
+    fn ensure_worker(&self) -> Result<Sender<Job>, PrivacyModelError> {
+        let mut jobs = self
             .inner
             .jobs
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        sender
-            .send(Job {
-                text: text.to_string(),
-                min_score,
-                budget,
-                reply,
-            })
-            .map_err(|_| {
-                PrivacyModelError::Inference("privacy model worker is unavailable".into())
-            })?;
-        match response.recv_timeout(budget.saturating_add(REPLY_GRACE)) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(PrivacyModelError::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(PrivacyModelError::Inference(
-                "privacy model worker stopped".into(),
-            )),
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sender) = jobs.as_ref() {
+            return Ok(sender.clone());
         }
+        let (sender, receiver) = mpsc::channel();
+        let model_dir = self.inner.model_dir.clone();
+        let runtime_root = self.inner.root.clone();
+        let cache = self.inner.cache.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("privacy-model".into())
+            .spawn(move || worker_loop(receiver, model_dir, runtime_root, cache))
+        {
+            log::warn!("Failed to start the privacy model worker: {error}");
+            return Err(PrivacyModelError::Inference(
+                "privacy model worker is unavailable".into(),
+            ));
+        }
+        *jobs = Some(sender.clone());
+        Ok(sender)
+    }
+
+    fn reset_worker(&self) {
+        *self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     async fn download_files(&self) -> Result<(), PrivacyModelError> {
-        let root = self.inner.root.clone();
-        fs::create_dir_all(&root).map_err(|error| {
+        let model_dir = self.inner.model_dir.clone();
+        fs::create_dir_all(&model_dir).map_err(|error| {
             PrivacyModelError::Download(format!("could not create the model directory: {error}"))
         })?;
-        let client = reqwest::Client::new();
-        let mut completed = 0_u64;
+        let client = download_client(self.inner.db.as_ref()).await?;
+        let mut completed = completed_file_bytes(&model_dir)
+            + onnx_runtime::runtime_archive_completed(&self.inner.root);
+        completed += onnx_runtime::ensure_downloaded(
+            &self.inner.root,
+            self.inner.db.as_ref(),
+            &self.inner.progress,
+            completed,
+        )
+        .await?;
         for file in &MODEL_FILES {
-            let destination = root.join(file.name);
+            let destination = model_dir.join(file.name);
             if file_size_matches(&destination, file.bytes) {
                 completed += file.bytes;
                 self.inner.progress.store(completed, Ordering::Relaxed);
                 continue;
             }
-            download_file(&client, &root, file, completed, &self.inner.progress).await?;
+            download_file(&client, &model_dir, file, completed, &self.inner.progress).await?;
             completed += file.bytes;
             self.inner.progress.store(completed, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+async fn download_client(
+    db: Option<&crate::db::SqliteDbState>,
+) -> Result<reqwest::Client, PrivacyModelError> {
+    match db {
+        Some(db) => crate::http_client::client_with_connect_and_total_timeout(db, 30, 600)
+            .await
+            .map_err(PrivacyModelError::Download),
+        None => crate::http_client::create_client_with_env_proxy_and_connect_timeout(30, 600)
+            .map_err(PrivacyModelError::Download),
     }
 }
 
@@ -441,7 +657,12 @@ fn files_ready(root: &Path) -> bool {
     completed_file_bytes(root) == TOTAL_MODEL_BYTES
 }
 
-fn worker_loop(receiver: Receiver<Job>, root: PathBuf) {
+fn worker_loop(
+    receiver: Receiver<Job>,
+    model_dir: PathBuf,
+    runtime_root: PathBuf,
+    cache: Arc<ModelCache>,
+) {
     let mut runtime: Option<ModelRuntime> = None;
     let mut consecutive_errors = 0_u32;
     loop {
@@ -461,7 +682,7 @@ fn worker_loop(receiver: Receiver<Job>, root: PathBuf) {
             }
         };
         if runtime.is_none() {
-            match ModelRuntime::load(&root) {
+            match ModelRuntime::load(&model_dir, &runtime_root) {
                 Ok(loaded) => runtime = Some(loaded),
                 Err(error) => {
                     let _ = job.reply.send(Err(error));
@@ -469,13 +690,31 @@ fn worker_loop(receiver: Receiver<Job>, root: PathBuf) {
                 }
             }
         }
-        let scan = runtime.as_mut().expect("runtime was just loaded").scan(
-            &job.text,
-            job.min_score,
-            job.budget,
-        );
+        // The worker always finishes the text it started: a caller that ran
+        // out of budget receives `timed_out`, while the complete result is
+        // persisted for the next turn.
+        let mut byte_truncated = false;
+        let mut text = job.text.as_str();
+        if text.len() > MAX_SCAN_TEXT_BYTES {
+            let mut end = MAX_SCAN_TEXT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text = &text[..end];
+            byte_truncated = true;
+        }
+        let scan = runtime
+            .as_mut()
+            .expect("runtime was just loaded")
+            .scan(text, job.budget);
         match &scan {
-            Ok(_) => consecutive_errors = 0,
+            Ok(result) => {
+                consecutive_errors = 0;
+                // Partial results are never cached under the full-text hash.
+                if !result.truncated && !byte_truncated {
+                    cache.remember(&job.text, &result.spans);
+                }
+            }
             Err(_) => {
                 consecutive_errors += 1;
                 if consecutive_errors >= MAX_CONSECUTIVE_INFERENCE_ERRORS {
@@ -484,7 +723,12 @@ fn worker_loop(receiver: Receiver<Job>, root: PathBuf) {
                 }
             }
         }
-        let _ = job.reply.send(scan);
+        let reply = scan.map(|result| ModelScan {
+            spans: threshold_spans(result.spans, job.min_score),
+            timed_out: result.timed_out,
+            truncated: result.truncated || byte_truncated,
+        });
+        let _ = job.reply.send(reply);
     }
 }
 
@@ -496,11 +740,12 @@ struct ModelRuntime {
 }
 
 impl ModelRuntime {
-    fn load(root: &Path) -> Result<Self, PrivacyModelError> {
-        let environment = shared_environment(root)?;
-        let tokenizer = Tokenizer::from_file(root.join(TOKENIZER_FILE_NAME)).map_err(|error| {
-            PrivacyModelError::Load(format!("could not load the tokenizer: {error}"))
-        })?;
+    fn load(model_dir: &Path, runtime_root: &Path) -> Result<Self, PrivacyModelError> {
+        let environment = shared_environment(runtime_root)?;
+        let tokenizer =
+            Tokenizer::from_file(model_dir.join(TOKENIZER_FILE_NAME)).map_err(|error| {
+                PrivacyModelError::Load(format!("could not load the tokenizer: {error}"))
+            })?;
         let start_token_id = tokenizer
             .token_to_id("<s>")
             .ok_or_else(|| PrivacyModelError::Load("the tokenizer has no <s> token".into()))?;
@@ -511,7 +756,7 @@ impl ModelRuntime {
             .map_err(|error| {
                 PrivacyModelError::Load(format!("could not create a session: {error}"))
             })?
-            .commit_from_file(root.join(MODEL_FILE_NAME))
+            .commit_from_file(model_dir.join(MODEL_FILE_NAME))
             .map_err(|error| {
                 PrivacyModelError::Load(format!("could not load the model: {error}"))
             })?;
@@ -523,12 +768,9 @@ impl ModelRuntime {
         })
     }
 
-    fn scan(
-        &mut self,
-        text: &str,
-        min_score: f32,
-        budget: Duration,
-    ) -> Result<ModelScan, PrivacyModelError> {
+    /// Return raw (unthresholded and unmerged-by-kind-only) spans so the
+    /// worker can persist them before applying the request threshold.
+    fn scan(&mut self, text: &str, budget: Duration) -> Result<ModelScan, PrivacyModelError> {
         let encoding = self.tokenizer.encode(text, false).map_err(|error| {
             PrivacyModelError::Inference(format!("could not tokenize the text: {error}"))
         })?;
@@ -553,22 +795,19 @@ impl ModelRuntime {
 
         let started = Instant::now();
         let mut raw_spans = Vec::new();
-        let mut timed_out = false;
-        for (index, (start, end)) in window_ranges(token_ids.len()).into_iter().enumerate() {
-            if index > 0 && started.elapsed() >= budget {
-                timed_out = true;
-                break;
-            }
+        // The worker never abandons windows mid-text: finishing the current
+        // text is what warms the cross-request cache for the next turn.
+        for (start, end) in window_ranges(token_ids.len()) {
             raw_spans.extend(self.run_window(&token_ids[start..end], &offsets[start..end])?);
         }
         let spans = raw_spans
             .iter()
             .filter_map(map_raw_span)
             .collect::<Vec<_>>();
-        let spans = threshold_spans(merge_spans(spans), min_score);
+        let spans = merge_spans(spans);
         Ok(ModelScan {
             spans,
-            timed_out,
+            timed_out: started.elapsed() >= budget,
             truncated,
         })
     }
@@ -629,7 +868,7 @@ fn inference_error(error: ort::Error) -> PrivacyModelError {
 
 /// The session environment may only be built once per process. Cache it on
 /// first success; a failed attempt is retried on the next job.
-fn shared_environment(root: &Path) -> Result<Environment, PrivacyModelError> {
+fn shared_environment(runtime_root: &Path) -> Result<Environment, PrivacyModelError> {
     static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
     let mut cached = ENVIRONMENT
         .lock()
@@ -637,121 +876,13 @@ fn shared_environment(root: &Path) -> Result<Environment, PrivacyModelError> {
     if let Some(environment) = cached.as_ref() {
         return Ok(environment.clone());
     }
-    let library = runtime_library_path(root)?;
+    let library = onnx_runtime::runtime_library_path(runtime_root)?;
     let environment = ort::init_from(&library)
         .map_err(|error| PrivacyModelError::RuntimeUnavailable(error.to_string()))?
         .build()
         .map_err(|error| PrivacyModelError::RuntimeUnavailable(error.to_string()))?;
     *cached = Some(environment.clone());
     Ok(environment)
-}
-
-#[cfg(target_os = "windows")]
-fn runtime_available(_root: &Path) -> bool {
-    // The official DLL is embedded at compile time.
-    true
-}
-
-#[cfg(target_os = "macos")]
-fn runtime_available(root: &Path) -> bool {
-    root.join("runtime").join("libonnxruntime.dylib").is_file()
-}
-
-#[cfg(target_os = "linux")]
-fn runtime_available(root: &Path) -> bool {
-    root.join("runtime").join("libonnxruntime.so").is_file()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn runtime_available(_root: &Path) -> bool {
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn runtime_library_path(root: &Path) -> Result<PathBuf, PrivacyModelError> {
-    const ONNX_RUNTIME_DLL: &[u8] =
-        include_bytes!("../../../../resources/onnxruntime/onnxruntime.dll");
-    let directory = root.join("runtime");
-    fs::create_dir_all(&directory).map_err(|error| {
-        PrivacyModelError::RuntimeUnavailable(format!(
-            "could not create the runtime directory: {error}"
-        ))
-    })?;
-    let path = directory.join("onnxruntime.dll");
-    if !file_size_matches(&path, ONNX_RUNTIME_DLL.len() as u64) {
-        let part = directory.join("onnxruntime.dll.part");
-        let written = (|| -> std::io::Result<()> {
-            use std::io::Write as _;
-            let mut file = std::fs::File::create(&part)?;
-            file.write_all(ONNX_RUNTIME_DLL)?;
-            file.sync_all()
-        })();
-        if let Err(error) = written {
-            let _ = fs::remove_file(&part);
-            return Err(PrivacyModelError::RuntimeUnavailable(format!(
-                "could not write the bundled ONNX Runtime: {error}"
-            )));
-        }
-        if path.exists() {
-            fs::remove_file(&path).map_err(|error| {
-                PrivacyModelError::RuntimeUnavailable(format!(
-                    "could not replace the extracted ONNX Runtime: {error}"
-                ))
-            })?;
-        }
-        fs::rename(&part, &path).map_err(|error| {
-            PrivacyModelError::RuntimeUnavailable(format!(
-                "could not finalize the extracted ONNX Runtime: {error}"
-            ))
-        })?;
-    }
-    absolute_path(path)
-}
-
-#[cfg(target_os = "macos")]
-fn runtime_library_path(root: &Path) -> Result<PathBuf, PrivacyModelError> {
-    runtime_library_or_unavailable(
-        root.join("runtime").join("libonnxruntime.dylib"),
-        "libonnxruntime.dylib",
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn runtime_library_path(root: &Path) -> Result<PathBuf, PrivacyModelError> {
-    runtime_library_or_unavailable(
-        root.join("runtime").join("libonnxruntime.so"),
-        "libonnxruntime.so",
-    )
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn runtime_library_or_unavailable(path: PathBuf, name: &str) -> Result<PathBuf, PrivacyModelError> {
-    if path.is_file() {
-        absolute_path(path)
-    } else {
-        Err(PrivacyModelError::RuntimeUnavailable(format!(
-            "{name} is missing from the privacy model runtime directory"
-        )))
-    }
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn runtime_library_path(_root: &Path) -> Result<PathBuf, PrivacyModelError> {
-    Err(PrivacyModelError::RuntimeUnavailable(
-        "this platform has no bundled ONNX Runtime".into(),
-    ))
-}
-
-fn absolute_path(path: PathBuf) -> Result<PathBuf, PrivacyModelError> {
-    if path.is_absolute() {
-        return Ok(path);
-    }
-    let directory = std::env::current_dir().map_err(|error| {
-        PrivacyModelError::RuntimeUnavailable(format!(
-            "could not resolve the ONNX Runtime path: {error}"
-        ))
-    })?;
-    Ok(directory.join(path))
 }
 
 /// Content windows of at most 510 tokens with 128 tokens of overlap.
@@ -943,6 +1074,33 @@ mod tests {
     }
 
     #[test]
+    fn behind_window_uses_the_short_budget_until_it_expires() {
+        reset_scan_pressure_for_tests();
+        let now = Instant::now();
+        let mut behind = None;
+        assert_eq!(next_scan_budget(&mut behind, now), STRICT_SCAN_BUDGET);
+
+        behind = Some(now + BEHIND_DURATION);
+        assert_eq!(
+            next_scan_budget(&mut behind, now + Duration::from_secs(30)),
+            BEHIND_SCAN_BUDGET
+        );
+
+        // The window expires into the strict budget and clears itself.
+        assert_eq!(
+            next_scan_budget(&mut behind, now + BEHIND_DURATION),
+            STRICT_SCAN_BUDGET
+        );
+        assert!(behind.is_none());
+
+        // A complete scan clears any recorded pressure. The marker is
+        // process-wide, so a parallel test may legitimately record a new
+        // timeout right after; only the clearing behavior is asserted here.
+        note_scan_success();
+        reset_scan_pressure_for_tests();
+    }
+
+    #[test]
     fn window_ranges_cover_every_token_with_bounded_overlap() {
         assert!(window_ranges(0).is_empty());
         assert_eq!(window_ranges(1), vec![(0, 1)]);
@@ -1108,22 +1266,29 @@ mod tests {
     }
 
     #[test]
-    fn status_tracks_model_file_sizes() {
+    fn status_tracks_model_file_sizes_and_runtime_presence() {
         let directory = tempfile::tempdir().expect("temp directory");
         let store = PrivacyModelStore::new(directory.path());
         assert_eq!(store.status().state, PrivacyModelState::Absent);
 
+        let model_dir = directory.path().join(MODEL_NAME);
+        fs::create_dir_all(&model_dir).expect("model directory");
         for file in &MODEL_FILES {
-            write_sized_file(&directory.path().join(file.name), file.bytes);
+            write_sized_file(&model_dir.join(file.name), file.bytes);
         }
         let status = store.status();
-        assert_eq!(status.state, PrivacyModelState::Ready);
-        assert_eq!(status.downloaded_bytes, TOTAL_MODEL_BYTES);
-        assert_eq!(status.total_bytes, TOTAL_MODEL_BYTES);
+        // A missing managed runtime must not be reported as Ready.
+        if status.runtime_available {
+            assert_eq!(status.state, PrivacyModelState::Ready);
+        } else {
+            assert_eq!(status.state, PrivacyModelState::RuntimeMissing);
+        }
+        assert!(status.downloaded_bytes >= TOTAL_MODEL_BYTES);
+        assert!(status.total_bytes >= TOTAL_MODEL_BYTES);
         assert_eq!(status.model, MODEL_NAME);
         assert_eq!(status.revision, MODEL_REVISION);
 
-        fs::remove_file(directory.path().join(MODEL_FILES[0].name)).expect("remove model file");
+        fs::remove_file(model_dir.join(MODEL_FILES[0].name)).expect("remove model file");
         assert_eq!(store.status().state, PrivacyModelState::Absent);
     }
 
@@ -1151,17 +1316,20 @@ mod tests {
             total_bytes: TOTAL_MODEL_BYTES,
             error: None,
             runtime_available: false,
+            runtime_download_supported: true,
         };
         let value = serde_json::to_value(&status).expect("serialize status");
         assert_eq!(value["state"], "downloading");
         assert_eq!(value["downloadedBytes"], 7_u64);
         assert_eq!(value["totalBytes"], TOTAL_MODEL_BYTES);
         assert_eq!(value["runtimeAvailable"], false);
+        assert_eq!(value["runtimeDownloadSupported"], true);
         assert!(value.get("downloaded_bytes").is_none());
 
         for (state, expected) in [
             (PrivacyModelState::Absent, "absent"),
             (PrivacyModelState::Downloading, "downloading"),
+            (PrivacyModelState::RuntimeMissing, "runtime_missing"),
             (PrivacyModelState::Ready, "ready"),
             (PrivacyModelState::Error, "error"),
         ] {

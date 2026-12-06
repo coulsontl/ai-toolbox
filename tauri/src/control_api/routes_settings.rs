@@ -28,22 +28,6 @@ use crate::db::SqliteDbState;
 use crate::settings::commands as settings_commands;
 use crate::settings::types::AppSettings;
 
-/// Fields `PrivacySettingsUpdate` understands. Used to reject typos instead of
-/// accepting a body that silently updates nothing.
-const PRIVACY_SETTING_FIELDS: &[&str] = &[
-    "enabled",
-    "rules",
-    "actions",
-    "words",
-    "words_any_case",
-    "words_whole",
-    "keep_key_shape",
-    "notify_masked",
-    "route_to",
-    "model",
-    "model_scores",
-];
-
 pub async fn dispatch_app_settings(
     context: &ServerContext,
     method: &Method,
@@ -133,11 +117,10 @@ pub async fn dispatch_privacy(
     }
     match method {
         &Method::GET => {
-            let settings = gateway_commands::proxy_gateway_get_privacy_settings(
-                sqlite_state(context),
-            )
-            .await
-            .map_err(ApiError::from)?;
+            let settings =
+                gateway_commands::proxy_gateway_get_privacy_settings(sqlite_state(context))
+                    .await
+                    .map_err(ApiError::from)?;
             // Deliberately NOT redacted: `words` / `rules` are the user's own
             // masking configuration, not credentials.
             Ok(serde_json::to_value(settings)?)
@@ -170,18 +153,13 @@ fn parse_privacy_update(body: &Value) -> ApiResult<PrivacySettingsUpdate> {
     let object = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
-    for key in object.keys() {
-        if !PRIVACY_SETTING_FIELDS.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown privacy settings field '{key}'"
-            )));
-        }
-    }
     if object.is_empty() {
         return Err(ApiError::bad_request(
             "Provide at least one privacy settings field",
         ));
     }
+    // `PrivacySettingsUpdate` denies unknown fields at the serde boundary, so
+    // this parser does not maintain a second whitelist that can drift.
     serde_json::from_value(body.clone())
         .map_err(|error| ApiError::bad_request(format!("Invalid privacy settings patch: {error}")))
 }
@@ -223,8 +201,7 @@ mod tests {
         settings.webdav.password = "hunter2".to_string();
         settings.s3.access_key = "AKIAEXAMPLE".to_string();
         settings.s3.secret_key = "short-s3-secret".to_string();
-        settings.s3.endpoint_url =
-            "https://minio-user:minio-pass@minio.example.test".to_string();
+        settings.s3.endpoint_url = "https://minio-user:minio-pass@minio.example.test".to_string();
         settings.proxy_url = "http://proxy-user:proxy-pass@proxy.test:8080".to_string();
         settings
     }
@@ -235,8 +212,14 @@ mod tests {
         assert_eq!(value["webdav"]["password"], "***");
         assert_eq!(value["s3"]["access_key"], "***");
         assert_eq!(value["s3"]["secret_key"], "***");
-        assert_eq!(value["webdav"]["url"], "https://***@dav.example.test/remote");
-        assert_eq!(value["s3"]["endpoint_url"], "https://***@minio.example.test");
+        assert_eq!(
+            value["webdav"]["url"],
+            "https://***@dav.example.test/remote"
+        );
+        assert_eq!(
+            value["s3"]["endpoint_url"],
+            "https://***@minio.example.test"
+        );
         assert_eq!(value["proxy_url"], "http://***@proxy.test:8080");
         let text = value.to_string();
         for secret in [
@@ -302,12 +285,9 @@ mod tests {
     #[test]
     fn app_settings_patch_can_clear_a_secret_with_an_empty_string() {
         let current = settings_with_credentials();
-        let merged = merge_settings_patch(
-            &current,
-            &json!({"webdav": {"password": ""}}),
-            "settings",
-        )
-        .unwrap();
+        let merged =
+            merge_settings_patch(&current, &json!({"webdav": {"password": ""}}), "settings")
+                .unwrap();
         assert_eq!(merged.webdav.password, "");
     }
 
@@ -329,7 +309,11 @@ mod tests {
 
         let error = parse_privacy_update(&json!({"bogus": 1})).unwrap_err();
         assert_eq!(error.status, 400);
-        assert!(error.message.contains("Unknown privacy settings field"));
+        assert!(
+            error.message.contains("unknown field"),
+            "unexpected message: {}",
+            error.message
+        );
 
         assert_eq!(parse_privacy_update(&json!({})).unwrap_err().status, 400);
         assert_eq!(parse_privacy_update(&json!([])).unwrap_err().status, 400);

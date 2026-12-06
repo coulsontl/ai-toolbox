@@ -1275,6 +1275,7 @@ pub fn run() {
                 ));
                 info!("Agent Control API 状态已注册到应用");
 
+                let gateway_privacy_db = db_state.clone();
                 app.manage(db_state);
                 info!("SQLite 主数据库状态已注册到应用");
 
@@ -1313,10 +1314,10 @@ pub fn run() {
                 let privacy_model_root = coding::proxy_gateway::paths::ProxyGatewayPaths::new(
                     app_data_dir.clone(),
                 )
-                .privacy_models_dir()
-                .join(coding::proxy_gateway::privacy::models::MODEL_NAME);
+                .privacy_models_dir();
                 app.manage(coding::proxy_gateway::ProxyGatewayState::with_model_store(
                     privacy_model_root,
+                    Some(gateway_privacy_db),
                 ));
                 info!("网关状态已注册到应用");
 

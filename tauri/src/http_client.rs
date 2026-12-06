@@ -103,6 +103,60 @@ pub async fn client_with_timeout(
     build_client(proxy_mode, &proxy_url, Some(timeout_secs), false)
 }
 
+/// Create an HTTP client with separate connect and total timeouts while
+/// honoring the user's proxy settings. Used by large asset downloads (for
+/// example the optional ONNX Runtime) where a long but healthy transfer must
+/// not be aborted by the default request timeout.
+pub async fn client_with_connect_and_total_timeout(
+    db_state: &SqliteDbState,
+    connect_timeout_secs: u64,
+    timeout_secs: u64,
+) -> Result<Client, String> {
+    let (proxy_mode, proxy_url) = get_proxy_from_settings(db_state).await?;
+    build_client_with_connect_and_total_timeout(
+        proxy_mode,
+        &proxy_url,
+        connect_timeout_secs,
+        timeout_secs,
+    )
+}
+
+fn build_client_with_connect_and_total_timeout(
+    proxy_mode: ProxyMode,
+    proxy_url: &str,
+    connect_timeout_secs: u64,
+    timeout_secs: u64,
+) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .http1_title_case_headers()
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
+        .timeout(Duration::from_secs(timeout_secs))
+        // Downloads are verified byte-for-byte against a pinned SHA-256; a
+        // transformed (decompressed) body would never match.
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate();
+    match proxy_mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Custom => {
+            if proxy_url.is_empty() {
+                return Err("Custom proxy mode requires a proxy URL".to_string());
+            }
+            if let Some(proxy) = build_proxy(proxy_url)? {
+                builder = builder.proxy(proxy);
+            }
+        }
+        ProxyMode::System => {}
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
 /// Create an HTTP client with custom timeout and disabled automatic response decompression.
 ///
 /// Use this for compatibility workarounds when an upstream gateway mishandles
@@ -277,6 +331,25 @@ pub fn create_client_with_env_proxy(timeout_secs: u64) -> Result<Client, String>
     Client::builder()
         .use_rustls_tls()
         .http1_title_case_headers()
+        .timeout(Duration::from_secs(timeout_secs))
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
+/// Environment-proxy variant of [`create_client_with_connect_and_total_timeout`],
+/// used when a download runs before the database state is available.
+pub fn create_client_with_env_proxy_and_connect_timeout(
+    connect_timeout_secs: u64,
+    timeout_secs: u64,
+) -> Result<Client, String> {
+    Client::builder()
+        .use_rustls_tls()
+        .http1_title_case_headers()
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
         .timeout(Duration::from_secs(timeout_secs))
         .no_gzip()
         .no_brotli()

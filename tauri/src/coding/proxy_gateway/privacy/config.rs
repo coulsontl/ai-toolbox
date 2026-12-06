@@ -120,7 +120,10 @@ pub enum PrivacyRuleKind {
 }
 
 /// Partial updates keep an open rule editor from overwriting a newer toggle.
+/// Unknown fields are rejected so a typo cannot silently update nothing; the
+/// Control API relies on this instead of maintaining a second field whitelist.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrivacySettingsUpdate {
     pub enabled: Option<bool>,
     pub rules: Option<PrivacyRules>,
