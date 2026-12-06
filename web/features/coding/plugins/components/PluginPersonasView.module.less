@@ -714,7 +714,8 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  margin: 8px 0 12px;
 }
 
 .advancedToggle {
@@ -723,6 +724,9 @@
   min-height: 28px;
   align-items: center;
   gap: 5px;
+  // Keep the chevron flush with the form fields while preserving the
+  // padded hover background.
+  margin-left: -8px;
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--pl-radius-control);
@@ -767,8 +771,8 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px;
+  gap: 10px;
+  padding: 12px;
   border: 1px dashed var(--pl-border);
   border-radius: var(--pl-radius-control);
   background: var(--pl-surface-raised);
