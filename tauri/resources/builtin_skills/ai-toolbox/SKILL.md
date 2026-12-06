@@ -39,6 +39,7 @@ aitoolbox cli list --json
 - 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
+- 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
 - 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
 - 每次写操作后做一次只读核对，不要只相信退出码。
@@ -72,6 +73,7 @@ aitoolbox cli list --json
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
 | 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`，并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
+| 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
 | 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖与模型发现/测试 | 插件中心的自定义渠道，或 `aitoolbox channel` |
 | 人设 | 保存可编辑的系统提示词，启用后在网关请求中替换/追加（replace/strict/append/off），可从 GitHub / 本地目录 / agent-purge 导入并推送到各 CLI 的提示词方案 | 插件中心的人设页面，或 `aitoolbox persona` |
 | 本地控制 API | 让本机 Agent 通过 `127.0.0.1` + Bearer Token 调用同一套配置能力，写操作默认弹窗授权 | `Settings` → Agent 集成 |
@@ -99,6 +101,16 @@ aitoolbox channel fetch-models <id>  # 用已存凭据拉取上游模型（L0）
 ```
 
 删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。
+
+全局模型定价速览（`model_pricing` 是全系统唯一价格事实源；模型路由 `modelCard` 不存价格副本）：
+
+```bash
+aitoolbox pricing list [--query <text>]  # 全局价格表（L0）
+aitoolbox pricing resolve <modelId>      # 命中行与 exact/fallback（L0）
+aitoolbox pricing set --model-id <modelId> --input <USD> --output <USD>  # 新增/修改（L1）
+aitoolbox pricing delete <modelId>       # 删除一行（L2）
+aitoolbox pricing sync                   # 增量补齐官方价格，不覆盖已有行（L1）
+```
 
 安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；这是明确提示，不是静默失效。开发细节见 `references/plugins.md`。
 

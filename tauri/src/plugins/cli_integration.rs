@@ -24,6 +24,7 @@ use crate::coding::preset_models::{find_preset_model_for_id_with_npms, PresetMod
 use crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{GatewayCliKey, ProxyGatewaySettings};
+use crate::coding::proxy_gateway::usage_stats::{self, ResolvedModelPricingPerMillion};
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::coding::workbuddy_family::models_json::{
     build_model_entry, entry_id, normalize_channel_base_url, ModelEntryInput, ModelsDocument,
@@ -122,7 +123,6 @@ fn is_unconfigured_route_card(card: &PluginModelRouteCard) -> bool {
         && card.input_modalities.is_empty()
         && card.output_modalities.is_empty()
         && card.reasoning_efforts.is_empty()
-        && card.cost.is_none()
 }
 
 fn modality_list_has_image(modalities: &[String]) -> bool {
@@ -143,16 +143,53 @@ fn image_capable(profile: &ResolvedCliModelProfile) -> bool {
         .unwrap_or_else(|| has_image_input(profile))
 }
 
+/// Convert the pricing table's per-million prices into a CLI cost block.
+///
+/// The table only holds non-negative decimals, so this filter is a guard
+/// against corrupt rows rather than a normal path. `-0.0` becomes `0.0`.
+fn preset_cost_from_pricing(pricing: &ResolvedModelPricingPerMillion) -> Option<PresetModelCost> {
+    fn normalize(value: f64) -> Option<f64> {
+        value
+            .is_finite()
+            .then_some(value)
+            .filter(|price| *price >= 0.0)
+            .map(|price| if price == 0.0 { 0.0 } else { price })
+    }
+    let cost = PresetModelCost {
+        input: normalize(pricing.input),
+        output: normalize(pricing.output),
+        cache_read: normalize(pricing.cache_read),
+        cache_write: normalize(pricing.cache_write),
+    };
+    (cost.input.is_some()
+        || cost.output.is_some()
+        || cost.cache_read.is_some()
+        || cost.cache_write.is_some())
+    .then_some(cost)
+}
+
 /// Resolve every model once so all CLI writers share the same precedence:
 /// explicit model-router card > preset catalogue > the CLI's own defaults.
 ///
-/// Preset matching never rewrites `profile.id`; the upstream id keeps the
-/// provider's casing.
+/// Token prices are the exception: they always come from the gateway
+/// `model_pricing` table when `db` is available, with the preset cost only
+/// filling fields the table cannot price. Preset matching never rewrites
+/// `profile.id`; the upstream id keeps the provider's casing.
 fn resolve_cli_model_profiles(
+    db: Option<&SqliteDbState>,
     models: &[PluginModelInfo],
     route_records: Option<&[PluginModelRouteRecord]>,
     preferred_npms: &[&str],
 ) -> Vec<ResolvedCliModelProfile> {
+    // Resolve every model's table price in one database snapshot; the loop
+    // below then only reads the map instead of acquiring the lock per model.
+    let pricing_by_model = match db {
+        Some(db) => {
+            let model_ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+            usage_stats::find_model_pricing_for_models(db, &model_ids).unwrap_or_default()
+        }
+        None => std::collections::HashMap::new(),
+    };
     models
         .iter()
         .map(|model| {
@@ -264,17 +301,21 @@ fn resolve_cli_model_profiles(
                         }
                         profile.variants = Some(variants);
                     }
-                    // Card prices override preset prices per field; fields the
-                    // card leaves empty keep the preset's value.
-                    if let Some(route_cost) = card.cost.as_ref() {
-                        let preset_cost = profile.cost.take().unwrap_or_default();
-                        profile.cost = Some(PresetModelCost {
-                            input: route_cost.input.or(preset_cost.input),
-                            output: route_cost.output.or(preset_cost.output),
-                            cache_read: route_cost.cache_read.or(preset_cost.cache_read),
-                            cache_write: route_cost.cache_write.or(preset_cost.cache_write),
-                        });
-                    }
+                }
+            }
+            // The gateway pricing table is the single source of truth for
+            // token prices. Use the batch lookup above (route-backed or a
+            // plain plugin/custom channel) and let the preset cost fill the
+            // fields the table cannot price. A failed lookup keeps the preset.
+            if let Some(pricing) = pricing_by_model.get(model.id.trim()) {
+                if let Some(db_cost) = preset_cost_from_pricing(pricing) {
+                    let preset_cost = profile.cost.take().unwrap_or_default();
+                    profile.cost = Some(PresetModelCost {
+                        input: db_cost.input.or(preset_cost.input),
+                        output: db_cost.output.or(preset_cost.output),
+                        cache_read: db_cost.cache_read.or(preset_cost.cache_read),
+                        cache_write: db_cost.cache_write.or(preset_cost.cache_write),
+                    });
                 }
             }
             profile
@@ -470,10 +511,11 @@ fn require_enabled_agent(
 }
 
 fn agent_models_from_plugin(
+    db: Option<&SqliteDbState>,
     models: &[PluginModelInfo],
     routes: Option<&[PluginModelRouteRecord]>,
 ) -> Vec<AgentModelRecord> {
-    resolve_cli_model_profiles(models, routes, AGENT_PRESET_NPMS)
+    resolve_cli_model_profiles(db, models, routes, AGENT_PRESET_NPMS)
         .into_iter()
         .map(|profile| {
             let supports_images = image_capable(&profile);
@@ -1957,7 +1999,7 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
             &row.id,
             &display_name,
             &endpoint,
-            agent_models_from_plugin(&models, route_records.as_deref()),
+            agent_models_from_plugin(Some(db.inner()), &models, route_records.as_deref()),
         )?;
         let _ = app.emit("config-changed", "window");
         return Ok(AddPluginProviderToCliResult {
@@ -1974,6 +2016,7 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     let mode = if let Some(cli) = takeover_cli(&cli_key) {
         let protocol = plugin_protocol(row);
         let profiles = resolve_cli_model_profiles(
+            Some(db.inner()),
             &models,
             route_records.as_deref(),
             takeover_preset_npms(&cli_key),
@@ -1987,6 +2030,7 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
         let cli = file_cli(&cli_key)
             .ok_or_else(|| format!("'{cli_key}' has no plugin integration path"))?;
         let profiles = resolve_cli_model_profiles(
+            Some(db.inner()),
             &models,
             route_records.as_deref(),
             file_cli_preset_npms(cli),
@@ -2499,7 +2543,7 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
             &row.id,
             &name,
             &endpoint,
-            agent_models_from_plugin(&models, route_records.as_deref()),
+            agent_models_from_plugin(Some(db.inner()), &models, route_records.as_deref()),
         )?;
         let _ = app.emit("config-changed", "window");
         let (added, updated) = count_model_changes(&old, &models);
@@ -2533,6 +2577,7 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
         };
         let models = gateway_bridge::models_for_cli(row, strategy, account_key.as_deref());
         let profiles = resolve_cli_model_profiles(
+            Some(db.inner()),
             &models,
             route_records.as_deref(),
             takeover_preset_npms(&cli_key),
@@ -2544,6 +2589,7 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
             .ok_or_else(|| format!("'{cli_key}' has no plugin integration path"))?;
         let models = gateway_bridge::models_for_cli(row, PluginAccountStrategy::AutoRotate, None);
         let profiles = resolve_cli_model_profiles(
+            Some(db.inner()),
             &models,
             route_records.as_deref(),
             file_cli_preset_npms(cli),
@@ -3069,7 +3115,7 @@ mod tests {
             name: String::new(),
             ..PluginModelInfo::default()
         }];
-        let records = agent_models_from_plugin(&models, None);
+        let records = agent_models_from_plugin(None, &models, None);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, "claude-sonnet");
         assert_eq!(records[0].name, "claude-sonnet");
@@ -3227,7 +3273,7 @@ mod tests {
     }
 
     fn sample_profiles() -> Vec<ResolvedCliModelProfile> {
-        resolve_cli_model_profiles(&sample_models(), None, OPENAI_COMPATIBLE_PRESET_NPMS)
+        resolve_cli_model_profiles(None, &sample_models(), None, OPENAI_COMPATIBLE_PRESET_NPMS)
     }
 
     #[test]
@@ -3635,7 +3681,7 @@ mod tests {
     }
 
     fn profiles_for(model_id: &str, npms: &[&str]) -> Vec<ResolvedCliModelProfile> {
-        resolve_cli_model_profiles(&model_info(model_id), None, npms)
+        resolve_cli_model_profiles(None, &model_info(model_id), None, npms)
     }
 
     #[test]
@@ -3728,7 +3774,7 @@ mod tests {
         assert_eq!(hermes[model_id]["reasoning"], true);
 
         // Agent CLI records carry both limits and both capability flags.
-        let agent_records = agent_models_from_plugin(&model_info(model_id), None);
+        let agent_records = agent_models_from_plugin(None, &model_info(model_id), None);
         assert_eq!(agent_records[0].name, "Claude Sonnet 5.5");
         assert_eq!(agent_records[0].max_context_tokens, Some(1_000_000));
         assert_eq!(agent_records[0].max_output_tokens, Some(128_000));
@@ -3872,6 +3918,7 @@ mod tests {
         }))
         .expect("route record");
         let profiles = resolve_cli_model_profiles(
+            None,
             &model_info("Claude-Sonnet-5-5"),
             Some(&[route]),
             OPENAI_COMPATIBLE_PRESET_NPMS,
@@ -3916,6 +3963,7 @@ mod tests {
         }))
         .expect("empty-card route record");
         let profiles = resolve_cli_model_profiles(
+            None,
             &model_info("Claude-Sonnet-5-5"),
             Some(&[empty_route]),
             OPENAI_COMPATIBLE_PRESET_NPMS,
@@ -3929,33 +3977,71 @@ mod tests {
         assert_eq!(profile.attachment, Some(true));
     }
 
+    fn seed_model_pricing(
+        db: &SqliteDbState,
+        model_id: &str,
+        input: &str,
+        output: &str,
+        cache_read: &str,
+        cache_write: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                ) VALUES (?1, ?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(model_id) DO UPDATE SET
+                    input_cost_per_million = excluded.input_cost_per_million,
+                    output_cost_per_million = excluded.output_cost_per_million,
+                    cache_read_cost_per_million = excluded.cache_read_cost_per_million,
+                    cache_creation_cost_per_million = excluded.cache_creation_cost_per_million",
+                rusqlite::params![model_id, input, output, cache_read, cache_write],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("seed model pricing");
+    }
+
     #[test]
-    fn route_card_cost_flows_into_pi_omp_omo_native_and_openclaw() {
-        // Only the cost block is set: the card still counts as configured, so
-        // its default capability booleans replace the preset's.
+    fn model_pricing_table_fills_pi_omp_omo_native_and_openclaw_costs() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        seed_model_pricing(&db, "priced-plugin-model", "1.5", "6", "0.15", "1.875");
+        seed_model_pricing(&db, "route-priced-model", "2.0", "8", "0.2", "2.5");
+
+        // Old databases may still carry a card-level `cost` block. It must be
+        // ignored: the gateway pricing table is the only price source.
         let route: PluginModelRouteRecord = serde_json::from_value(json!({
-            "id": "route-cost",
-            "modelId": "claude-sonnet-5-5",
+            "id": "route-priced",
+            "modelId": "route-priced-model",
             "enabled": true,
             "modelCard": {
-                "cost": {
-                    "input": 1.5,
-                    "output": 6.0,
-                    "cacheRead": 0.15,
-                    "cacheWrite": 1.875
-                }
+                "cost": { "input": 99.0, "output": 99.0 }
             }
         }))
-        .expect("route record with cost");
+        .expect("route record with legacy cost");
+
+        // One plain plugin/custom-channel model and one model-router model:
+        // both take their prices from the table.
+        let models = vec![
+            PluginModelInfo {
+                id: "priced-plugin-model".to_string(),
+                ..PluginModelInfo::default()
+            },
+            PluginModelInfo {
+                id: "route-priced-model".to_string(),
+                ..PluginModelInfo::default()
+            },
+        ];
         let profiles = resolve_cli_model_profiles(
-            &model_info("claude-sonnet-5-5"),
+            Some(&db),
+            &models,
             Some(&[route]),
             OPENAI_COMPATIBLE_PRESET_NPMS,
         );
-        let profile = &profiles[0];
-        assert!(profile.matched_preset, "the bundled preset still matches");
         assert_eq!(
-            profile.cost,
+            profiles[0].cost,
             Some(PresetModelCost {
                 input: Some(1.5),
                 output: Some(6.0),
@@ -3964,23 +4050,35 @@ mod tests {
             })
         );
         assert_eq!(
-            profile.tool_call,
-            Some(false),
-            "a cost-only card counts as configured and overrides preset booleans"
+            profiles[1].cost,
+            Some(PresetModelCost {
+                input: Some(2.0),
+                output: Some(8.0),
+                cache_read: Some(0.2),
+                cache_write: Some(2.5),
+            }),
+            "the table price wins over the legacy card cost"
         );
 
-        let expected_cost = json!({
+        let expected_plugin_cost = json!({
             "input": 1.5,
             "output": 6.0,
             "cacheRead": 0.15,
             "cacheWrite": 1.875,
+        });
+        let expected_route_cost = json!({
+            "input": 2.0,
+            "output": 8.0,
+            "cacheRead": 0.2,
+            "cacheWrite": 2.5,
         });
         for entries in [
             pi_model_entries(&profiles),
             omp_model_entries(&profiles),
             openclaw_model_entries(&profiles),
         ] {
-            assert_eq!(entries[0]["cost"], expected_cost);
+            assert_eq!(entries[0]["cost"], expected_plugin_cost);
+            assert_eq!(entries[1]["cost"], expected_route_cost);
         }
     }
 
@@ -3996,6 +4094,7 @@ mod tests {
         }))
         .expect("route record with reasoning efforts");
         let profiles = resolve_cli_model_profiles(
+            None,
             &model_info("gemini-4-neon"),
             Some(&[route]),
             OPENAI_COMPATIBLE_PRESET_NPMS,

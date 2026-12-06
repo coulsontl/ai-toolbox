@@ -1,6 +1,6 @@
 import React from 'react';
 import { App, Checkbox, Input, InputNumber, Modal, Select, Tooltip } from 'antd';
-import { Save, Sparkles } from 'lucide-react';
+import { Save, Sparkles, Undo2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
@@ -11,26 +11,33 @@ import {
   type PresetModel,
 } from '@/constants/presetModels';
 import {
+  deleteModelPricing,
   resolvePluginModelRouteCost,
+  upsertModelPricing,
   upsertPluginModelRoute,
   type ModelRouteModelType,
   type PluginModelRouteCard,
-  type PluginModelRouteCost,
   type PluginModelRouteRecord,
+  type PluginModelRouteResolvedPricing,
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   collectPresetModelsForDeveloper,
+  decideGlobalPricingMutation,
   DEFAULT_MODEL_ROUTE_CARD,
+  EMPTY_MODEL_ROUTE_PRICING_DRAFT,
   isBuiltinModelRouteDeveloper,
-  mergeModelRouteCost,
   MODEL_DEVELOPER_BRAND,
   MODEL_ROUTE_DEVELOPER_ORDER,
   MODEL_ROUTE_REASONING_EFFORTS,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
-  normalizeModelRouteCost,
+  normalizePricingDraftValue,
   presetModelToRouteFields,
+  pricingDraftFromResolved,
+  pricingDraftsEqual,
+  type ModelRoutePricingDraft,
+  type ModelRoutePricingField,
   type ModelRouteReasoningEffort,
 } from '../utils/modelRouteHelpers';
 import PluginIcon from './PluginIcon';
@@ -64,8 +71,8 @@ const formatTokenCount = (value: number): string => {
 
 const MODEL_TYPE_OPTIONS: ModelRouteModelType[] = ['chat', 'embedding', 'rerank', 'image'];
 
-/** Editable pricing columns, matching {@link PluginModelRouteCost}. */
-type ModelRouteCostField = 'input' | 'output' | 'cacheRead' | 'cacheWrite';
+/** How long a hand-edited model ID waits before its pricing lookup runs. */
+const PRICING_LOOKUP_DEBOUNCE_MS = 250;
 
 const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
   open,
@@ -79,7 +86,10 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
   const lastInitRef = React.useRef<string | null>(null);
   // Invalidates in-flight pricing lookups when the dialog closes or resets.
   const pricingRequestSeqRef = React.useRef(0);
+  // Model ID whose lookup was last requested; suppresses duplicate debounces.
+  const requestedPricingModelIdRef = React.useRef<string | null>(null);
   const openRef = React.useRef(open);
+  const pricingDirtyRef = React.useRef(false);
 
   const [developer, setDeveloper] = React.useState('');
   const [modelId, setModelId] = React.useState('');
@@ -91,12 +101,83 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
   );
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
+  const [resolvedPricing, setResolvedPricing] =
+    React.useState<PluginModelRouteResolvedPricing | null>(null);
+  // Model ID whose resolved pricing is stored in state.
+  const [resolvedPricingModelId, setResolvedPricingModelId] =
+    React.useState<string | null>(null);
+  const [initialPricingDraft, setInitialPricingDraft] =
+    React.useState<ModelRoutePricingDraft>({ ...EMPTY_MODEL_ROUTE_PRICING_DRAFT });
+  const [pricingDraft, setPricingDraft] =
+    React.useState<ModelRoutePricingDraft>({ ...EMPTY_MODEL_ROUTE_PRICING_DRAFT });
+  const [pricingDirty, setPricingDirty] = React.useState(false);
+  const [pricingLoading, setPricingLoading] = React.useState(false);
+
+  pricingDirtyRef.current = pricingDirty;
 
   const presetModelsVersion = React.useSyncExternalStore(
     subscribePresetModels,
     getPresetModelsVersion,
     getPresetModelsVersion,
   );
+
+  /**
+   * Resolve the global pricing row for one model ID.
+   *
+   * The resolved metadata and the revert baseline always refresh; the draft
+   * itself is only overwritten when `resetDraft` is set, so a user-modified
+   * draft survives a background lookup. Stale responses lose to the sequence.
+   */
+  const performPricingLookup = async (
+    targetModelId: string,
+    options: { resetDraft: boolean },
+  ) => {
+    const trimmedModelId = targetModelId.trim();
+    requestedPricingModelIdRef.current = trimmedModelId;
+    const requestSeq = pricingRequestSeqRef.current + 1;
+    pricingRequestSeqRef.current = requestSeq;
+    setPricingLoading(true);
+    if (options.resetDraft) {
+      // A reset-type lookup (open, preset, refill) drops local edits right
+      // away so saving mid-flight cannot write the previous draft.
+      pricingDirtyRef.current = false;
+      setPricingDirty(false);
+    }
+    try {
+      const resolved = trimmedModelId
+        ? await resolvePluginModelRouteCost(trimmedModelId)
+        : null;
+      if (pricingRequestSeqRef.current !== requestSeq || !openRef.current) {
+        return;
+      }
+      setResolvedPricing(resolved);
+      setResolvedPricingModelId(trimmedModelId);
+      const baseline = pricingDraftFromResolved(resolved);
+      setInitialPricingDraft(baseline);
+      // A user who typed during the lookup wins; the baseline still moved.
+      if (options.resetDraft && !pricingDirtyRef.current) {
+        setPricingDraft({ ...baseline });
+        setPricingDirty(false);
+      }
+    } catch {
+      // A pricing miss or transport error only means "no global source"; the
+      // editor keeps working with an empty baseline.
+      if (pricingRequestSeqRef.current !== requestSeq || !openRef.current) {
+        return;
+      }
+      setResolvedPricing(null);
+      setResolvedPricingModelId(trimmedModelId);
+      setInitialPricingDraft({ ...EMPTY_MODEL_ROUTE_PRICING_DRAFT });
+      if (options.resetDraft && !pricingDirtyRef.current) {
+        setPricingDraft({ ...EMPTY_MODEL_ROUTE_PRICING_DRAFT });
+        setPricingDirty(false);
+      }
+    } finally {
+      if (pricingRequestSeqRef.current === requestSeq) {
+        setPricingLoading(false);
+      }
+    }
+  };
 
   React.useEffect(() => {
     openRef.current = open;
@@ -111,6 +192,13 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     }
     lastInitRef.current = initKey;
     pricingRequestSeqRef.current += 1;
+    requestedPricingModelIdRef.current = null;
+    setResolvedPricing(null);
+    setResolvedPricingModelId(null);
+    setInitialPricingDraft({ ...EMPTY_MODEL_ROUTE_PRICING_DRAFT });
+    setPricingDraft({ ...EMPTY_MODEL_ROUTE_PRICING_DRAFT });
+    setPricingDirty(false);
+    setPricingLoading(false);
 
     if (route) {
       setDeveloper(route.developer ?? '');
@@ -119,6 +207,8 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
       setModelType(route.modelType ?? 'chat');
       setRemark(route.remark ?? '');
       setModelCard(normalizeModelRouteCard(route.modelCard));
+      // Resolve the existing row immediately, not after the typing debounce.
+      void performPricingLookup(route.modelId, { resetDraft: true });
     } else {
       setDeveloper('');
       setModelId('');
@@ -130,6 +220,39 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     setSaving(false);
     setFormError(null);
   }, [open, route]);
+
+  /**
+   * Follow hand-edited model IDs after a short pause.
+   *
+   * A clean draft adopts the resolved prices; a dirty draft keeps the user's
+   * input while the source metadata and revert baseline refresh in the
+   * background.
+   */
+  React.useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const trimmedModelId = modelId.trim();
+    if (!trimmedModelId) {
+      if (!pricingDirtyRef.current) {
+        pricingRequestSeqRef.current += 1;
+        requestedPricingModelIdRef.current = null;
+        setResolvedPricing(null);
+        setResolvedPricingModelId(null);
+        setPricingLoading(false);
+      }
+      return;
+    }
+    if (requestedPricingModelIdRef.current === trimmedModelId) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void performPricingLookup(trimmedModelId, {
+        resetDraft: !pricingDirtyRef.current,
+      });
+    }, PRICING_LOOKUP_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [open, modelId]);
 
   const developerOptions = React.useMemo(
     () => MODEL_ROUTE_DEVELOPER_ORDER.map((key) => ({
@@ -172,36 +295,6 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
 
   const modelIdChanged = route !== null && modelId.trim() !== route.modelId;
 
-  /**
-   * Fill cost from the gateway's pricing table in the background.
-   *
-   * The preset-derived cost stays visible immediately; the response only
-   * refines it when it is still the latest lookup for this dialog.
-   */
-  const resolvePresetPricing = async (
-    targetModelId: string,
-    fallbackCost: PluginModelRouteCost | null | undefined,
-  ) => {
-    const requestSeq = pricingRequestSeqRef.current + 1;
-    pricingRequestSeqRef.current = requestSeq;
-    try {
-      const resolvedPricing = await resolvePluginModelRouteCost(targetModelId);
-      if (
-        !resolvedPricing
-        || pricingRequestSeqRef.current !== requestSeq
-        || !openRef.current
-      ) {
-        return;
-      }
-      setModelCard((current) => ({
-        ...current,
-        cost: mergeModelRouteCost(resolvedPricing, fallbackCost),
-      }));
-    } catch {
-      // Pricing is best-effort; a miss must not interrupt editing.
-    }
-  };
-
   const applyPresetFields = (preset: PresetModel) => {
     const fields = presetModelToRouteFields(preset, developer);
     setModelId(fields.modelId);
@@ -211,7 +304,8 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     }
     setModelType(fields.modelType);
     setModelCard(fields.modelCard);
-    void resolvePresetPricing(fields.modelId, fields.modelCard.cost);
+    // Picking a preset adopts the global price of the chosen model ID.
+    void performPricingLookup(fields.modelId, { resetDraft: true });
   };
 
   const handleModelIdSelect = (value: string) => {
@@ -227,20 +321,57 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     }
     const fields = presetModelToRouteFields(matchedPreset, developer);
     setModelCard(fields.modelCard);
-    void resolvePresetPricing(fields.modelId, fields.modelCard.cost);
+    void performPricingLookup(fields.modelId, { resetDraft: true });
   };
 
   const patchCard = (patch: Partial<PluginModelRouteCard>) => {
     setModelCard((current) => ({ ...current, ...patch }));
   };
 
-  const patchCost = (field: ModelRouteCostField, value: number | null) => {
-    pricingRequestSeqRef.current += 1;
-    setModelCard((current) => ({
-      ...current,
-      cost: normalizeModelRouteCost({ ...(current.cost ?? {}), [field]: value }),
-    }));
+  const patchPricingDraft = (field: ModelRoutePricingField, value: number | null) => {
+    const nextDraft = {
+      ...pricingDraft,
+      [field]: normalizePricingDraftValue(value),
+    };
+    const nextDirty = !pricingDraftsEqual(nextDraft, initialPricingDraft);
+    pricingDirtyRef.current = nextDirty;
+    setPricingDraft(nextDraft);
+    setPricingDirty(nextDirty);
   };
+
+  const handleRevertPricing = () => {
+    pricingDirtyRef.current = false;
+    setPricingDraft({ ...initialPricingDraft });
+    setPricingDirty(false);
+  };
+
+  const trimmedModelId = modelId.trim();
+  const resolvedPricingForCurrentModel = resolvedPricingModelId === trimmedModelId
+    ? resolvedPricing
+    : null;
+  const pricingLookupPending = Boolean(trimmedModelId)
+    && resolvedPricingModelId !== trimmedModelId;
+
+  let pricingStatusText: string;
+  let pricingStatusClassName: string;
+  if (pricingDirty) {
+    pricingStatusText = t('plugins.routes.editor.globalPricingDirty');
+    pricingStatusClassName = styles.pricingStatusDirty;
+  } else if (pricingLoading || pricingLookupPending) {
+    pricingStatusText = t('plugins.routes.editor.globalPricingLoading');
+    pricingStatusClassName = styles.pricingStatusLoading;
+  } else if (resolvedPricingForCurrentModel?.matchKind === 'exact') {
+    pricingStatusText = t('plugins.routes.editor.globalPricingExact');
+    pricingStatusClassName = styles.pricingStatusExact;
+  } else if (resolvedPricingForCurrentModel?.matchKind === 'fallback') {
+    pricingStatusText = t('plugins.routes.editor.globalPricingFallback', {
+      model: resolvedPricingForCurrentModel.matchedModelId,
+    });
+    pricingStatusClassName = styles.pricingStatusFallback;
+  } else {
+    pricingStatusText = t('plugins.routes.editor.globalPricingMissing');
+    pricingStatusClassName = styles.pricingStatusMissing;
+  }
 
   const toggleInputModality = (modality: string, checked: boolean) => {
     setModelCard((current) => {
@@ -338,10 +469,37 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
         // an existing route keeps whatever the row switch last persisted.
         ...(route ? {} : { enabled: true }),
       });
-      message.success(route
-        ? t('plugins.routes.editor.saveSuccess')
-        : t('plugins.routes.editor.addSuccess'));
-      onSaved(saved);
+      const pricingMutation = decideGlobalPricingMutation(
+        trimmedModelId,
+        displayName,
+        pricingDraft,
+        initialPricingDraft,
+        resolvedPricingForCurrentModel,
+        pricingDirty,
+      );
+      let pricingSyncError: unknown = null;
+      try {
+        if (pricingMutation.kind === 'upsert') {
+          await upsertModelPricing(pricingMutation.pricing);
+        } else if (pricingMutation.kind === 'delete') {
+          await deleteModelPricing(pricingMutation.modelId);
+        }
+      } catch (error) {
+        pricingSyncError = error;
+      }
+      if (pricingSyncError !== null) {
+        // The route itself is saved; still hand it to the list, and never
+        // swallow the pricing failure behind the generic success toast.
+        onSaved(saved);
+        message.error(t('plugins.routes.editor.globalPricingSyncFailed', {
+          error: formatPluginError(pricingSyncError),
+        }));
+      } else {
+        message.success(route
+          ? t('plugins.routes.editor.saveSuccess')
+          : t('plugins.routes.editor.addSuccess'));
+        onSaved(saved);
+      }
     } catch (error) {
       setFormError(
         t('plugins.routes.editor.saveFailed', { error: formatPluginError(error) }),
@@ -690,6 +848,29 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
               </div>
 
               <div className={styles.editorGroup}>
+                <div className={styles.costHeaderRow}>
+                  <div className={styles.costHeaderMain}>
+                    <span className={styles.cardFieldLabel}>
+                      {t('plugins.routes.editor.globalPricing')}
+                    </span>
+                    <span
+                      className={`${styles.pricingStatus} ${pricingStatusClassName}`}
+                      title={pricingStatusText}
+                    >
+                      {pricingStatusText}
+                    </span>
+                  </div>
+                  {pricingDirty ? (
+                    <button
+                      type="button"
+                      className={modalStyles.textButton}
+                      onClick={handleRevertPricing}
+                    >
+                      <Undo2 size={13} aria-hidden="true" />
+                      <span>{t('plugins.routes.editor.globalPricingRevert')}</span>
+                    </button>
+                  ) : null}
+                </div>
                 <div className={styles.costGrid}>
                   <div className={styles.costField}>
                     <span className={styles.cardFieldLabel}>
@@ -699,10 +880,10 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                       className={styles.limitInput}
                       min={0}
                       step={0.01}
-                      value={modelCard.cost?.input ?? null}
+                      value={pricingDraft.input}
                       placeholder="0.00"
                       aria-label={t('plugins.routes.editor.costInput')}
-                      onChange={(value) => patchCost(
+                      onChange={(value) => patchPricingDraft(
                         'input',
                         typeof value === 'number' ? value : null,
                       )}
@@ -716,10 +897,10 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                       className={styles.limitInput}
                       min={0}
                       step={0.01}
-                      value={modelCard.cost?.output ?? null}
+                      value={pricingDraft.output}
                       placeholder="0.00"
                       aria-label={t('plugins.routes.editor.costOutput')}
-                      onChange={(value) => patchCost(
+                      onChange={(value) => patchPricingDraft(
                         'output',
                         typeof value === 'number' ? value : null,
                       )}
@@ -733,10 +914,10 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                       className={styles.limitInput}
                       min={0}
                       step={0.01}
-                      value={modelCard.cost?.cacheRead ?? null}
+                      value={pricingDraft.cacheRead}
                       placeholder="0.00"
                       aria-label={t('plugins.routes.editor.costCacheRead')}
-                      onChange={(value) => patchCost(
+                      onChange={(value) => patchPricingDraft(
                         'cacheRead',
                         typeof value === 'number' ? value : null,
                       )}
@@ -750,16 +931,19 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                       className={styles.limitInput}
                       min={0}
                       step={0.01}
-                      value={modelCard.cost?.cacheWrite ?? null}
+                      value={pricingDraft.cacheWrite}
                       placeholder="0.00"
                       aria-label={t('plugins.routes.editor.costCacheWrite')}
-                      onChange={(value) => patchCost(
+                      onChange={(value) => patchPricingDraft(
                         'cacheWrite',
                         typeof value === 'number' ? value : null,
                       )}
                     />
                   </div>
                 </div>
+                <p className={styles.costHint}>
+                  {t('plugins.routes.editor.globalPricingHint')}
+                </p>
               </div>
             </div>
           </div>

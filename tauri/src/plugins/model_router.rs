@@ -113,22 +113,20 @@ pub struct ModelRouteTarget {
     pub enabled: bool,
 }
 
-/// Per-million token prices shown on the model-center card, in USD.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Resolved per-million token prices for one model id, in USD.
+///
+/// Prices always come from the gateway's `model_pricing` table; this DTO only
+/// adds which row matched so the editor can explain a prefix/alias hit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PluginModelRouteCost {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<f64>,
-    #[serde(default, alias = "cache_read", skip_serializing_if = "Option::is_none")]
-    pub cache_read: Option<f64>,
-    #[serde(
-        default,
-        alias = "cache_write",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cache_write: Option<f64>,
+pub struct PluginModelRouteResolvedPricing {
+    pub matched_model_id: String,
+    /// `"exact"` or `"fallback"`.
+    pub match_kind: String,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
 }
 
 /// Capability metadata shown on the model-center card.
@@ -156,10 +154,6 @@ pub struct PluginModelRouteCard {
     /// reasoning configuration; older records deserialize as empty.
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
-    /// Per-million token prices. Older records deserialize as `None`; a card
-    /// with only prices set still counts as configured for CLI integration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<PluginModelRouteCost>,
 }
 
 /// One persisted model route.
@@ -455,57 +449,48 @@ fn normalize_model_card(mut card: PluginModelRouteCard) -> PluginModelRouteCard 
     // Same trim / lowercase / allowed-value / first-seen dedupe as modalities.
     card.reasoning_efforts =
         normalize_modalities(card.reasoning_efforts, ALLOWED_REASONING_EFFORTS);
-    card.cost = card.cost.and_then(normalize_route_cost);
     card
 }
 
 /// Keep only finite non-negative prices. `0.0` is a real (free) price and must
 /// survive; `-0.0` is normalized to its positive zero.
-fn normalize_route_price(value: Option<f64>) -> Option<f64> {
+fn normalize_route_price(value: f64) -> Option<f64> {
     value
-        .filter(|price| price.is_finite() && *price >= 0.0)
+        .is_finite()
+        .then_some(value)
+        .filter(|price| *price >= 0.0)
         .map(|price| if price == 0.0 { 0.0 } else { price })
 }
 
-/// A cost whose every field is invalid collapses to `None`, so "no price" is
-/// one representation instead of four empty options.
-fn normalize_route_cost(cost: PluginModelRouteCost) -> Option<PluginModelRouteCost> {
-    let normalized = PluginModelRouteCost {
-        input: normalize_route_price(cost.input),
-        output: normalize_route_price(cost.output),
-        cache_read: normalize_route_price(cost.cache_read),
-        cache_write: normalize_route_price(cost.cache_write),
-    };
-    (normalized.input.is_some()
-        || normalized.output.is_some()
-        || normalized.cache_read.is_some()
-        || normalized.cache_write.is_some())
-    .then_some(normalized)
-}
-
-/// Resolve the gateway pricing table's per-million prices for one model id.
+/// Resolve the pricing table's per-million prices for one model id.
 ///
-/// Reuses the gateway's single pricing matcher (exact id, then prefix, then
-/// aliases). An empty id, an unpriced model, or a price that is not a finite
-/// non-negative number yields `None`.
+/// Reuses the gateway's single pricing matcher and reports the matched row and
+/// match kind. An empty id, an unpriced model, or prices that are all invalid
+/// yield `None`; a single unusable field falls back to `0.0` so one corrupt
+/// cell cannot hide the other three.
 pub fn resolve_model_route_cost(
     db: &SqliteDbState,
     model_id: &str,
-) -> Result<Option<PluginModelRouteCost>, String> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        return Ok(None);
-    }
-    let Some(pricing) =
-        crate::coding::proxy_gateway::usage_stats::find_model_pricing_for_model(db, model_id)?
+) -> Result<Option<PluginModelRouteResolvedPricing>, String> {
+    let Some(lookup) =
+        crate::coding::proxy_gateway::usage_stats::find_model_pricing_lookup(db, model_id)?
     else {
         return Ok(None);
     };
-    Ok(normalize_route_cost(PluginModelRouteCost {
-        input: Some(pricing.input),
-        output: Some(pricing.output),
-        cache_read: Some(pricing.cache_read),
-        cache_write: Some(pricing.cache_write),
+    let input = normalize_route_price(lookup.input);
+    let output = normalize_route_price(lookup.output);
+    let cache_read = normalize_route_price(lookup.cache_read);
+    let cache_write = normalize_route_price(lookup.cache_write);
+    if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(PluginModelRouteResolvedPricing {
+        matched_model_id: lookup.matched_model_id,
+        match_kind: lookup.match_kind.as_str().to_string(),
+        input: input.unwrap_or(0.0),
+        output: output.unwrap_or(0.0),
+        cache_read: cache_read.unwrap_or(0.0),
+        cache_write: cache_write.unwrap_or(0.0),
     }))
 }
 
@@ -1373,7 +1358,7 @@ pub fn plugins_model_routes_import(
 pub fn plugins_model_routes_resolve_cost(
     db: State<'_, SqliteDbState>,
     model_id: String,
-) -> Result<Option<PluginModelRouteCost>, String> {
+) -> Result<Option<PluginModelRouteResolvedPricing>, String> {
     resolve_model_route_cost(db.inner(), &model_id)
 }
 
@@ -1702,7 +1687,6 @@ mod tests {
             input_modalities: vec!["text".to_string(), "image".to_string()],
             output_modalities: vec!["text".to_string()],
             reasoning_efforts: Vec::new(),
-            cost: None,
         });
         let created = upsert_model_route(&db, create).unwrap();
 
@@ -1834,61 +1818,38 @@ mod tests {
     }
 
     #[test]
-    fn route_card_cost_normalizes_prices_and_legacy_records_default_to_none() {
-        let normalized = normalize_model_card(PluginModelRouteCard {
-            cost: Some(PluginModelRouteCost {
-                input: Some(1.5),
-                output: Some(0.0),
-                cache_read: Some(-0.0),
-                cache_write: Some(-2.0),
-            }),
-            ..PluginModelRouteCard::default()
-        });
-        let cost = normalized.cost.expect("a partial cost survives");
-        assert_eq!(cost.input, Some(1.5));
-        assert_eq!(cost.output, Some(0.0), "zero is a real free price");
-        let cache_read = cost.cache_read.expect("negative zero is kept as zero");
-        assert_eq!(cache_read, 0.0);
-        assert!(
-            !cache_read.is_sign_negative(),
-            "-0.0 must normalize to +0.0"
-        );
-        assert_eq!(cost.cache_write, None, "negative prices are dropped");
-
-        let invalid = normalize_model_card(PluginModelRouteCard {
-            cost: Some(PluginModelRouteCost {
-                input: Some(f64::NAN),
-                output: Some(f64::INFINITY),
-                cache_read: Some(f64::NEG_INFINITY),
-                cache_write: Some(-1.0),
-            }),
-            ..PluginModelRouteCard::default()
-        });
-        assert_eq!(invalid.cost, None, "an all-invalid cost collapses to none");
-
-        let stored = serde_json::to_value(normalize_model_card(PluginModelRouteCard {
-            cost: Some(PluginModelRouteCost {
-                input: Some(2.0),
-                output: None,
-                cache_read: Some(0.5),
-                cache_write: None,
-            }),
-            ..PluginModelRouteCard::default()
+    fn route_card_ignores_legacy_cost_records_and_never_serializes_it() {
+        // Records written while the card owned a `cost` block still decode:
+        // the unknown field is ignored, and the card is no longer considered
+        // configured just because a price was stored.
+        let legacy: PluginModelRouteCard = serde_json::from_value(serde_json::json!({
+            "contextLimit": 1000,
+            "cost": { "input": 1.5, "output": 6.0 }
         }))
-        .unwrap();
-        assert_eq!(
-            stored["cost"],
-            serde_json::json!({ "input": 2.0, "cacheRead": 0.5 })
-        );
+        .expect("legacy card with cost");
+        assert_eq!(legacy.context_limit, Some(1000));
 
-        // Records written before the field existed decode as an absent cost.
-        let legacy: PluginModelRouteCard =
-            serde_json::from_value(serde_json::json!({ "contextLimit": 1000 })).unwrap();
-        assert_eq!(legacy.cost, None);
+        let stored = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            stored.get("cost").is_none(),
+            "the card must never write a price back to the database"
+        );
     }
 
     #[test]
-    fn resolve_model_route_cost_uses_the_gateway_pricing_matcher() {
+    fn route_price_normalization_keeps_free_prices_and_drops_invalid_ones() {
+        assert_eq!(normalize_route_price(0.0), Some(0.0));
+        let negative_zero = normalize_route_price(-0.0).expect("negative zero is kept");
+        assert_eq!(negative_zero, 0.0);
+        assert!(!negative_zero.is_sign_negative());
+        assert_eq!(normalize_route_price(-2.0), None);
+        assert_eq!(normalize_route_price(f64::NAN), None);
+        assert_eq!(normalize_route_price(f64::INFINITY), None);
+        assert_eq!(normalize_route_price(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn resolve_model_route_cost_reports_the_matched_row_and_kind() {
         let db = test_db();
         seed_model_pricing_for_cost(&db, "cost-exact-model", "0.14", "0.28");
         seed_model_pricing_for_cost(&db, "deepseek-testone-alpha-0731", "3", "4");
@@ -1897,28 +1858,37 @@ mod tests {
         let exact = resolve_model_route_cost(&db, "  cost-exact-model  ")
             .unwrap()
             .expect("exact pricing");
-        assert!((exact.input.unwrap() - 0.14).abs() < 1e-9);
-        assert!((exact.output.unwrap() - 0.28).abs() < 1e-9);
+        assert_eq!(exact.matched_model_id, "cost-exact-model");
+        assert_eq!(exact.match_kind, "exact");
+        assert!((exact.input - 0.14).abs() < 1e-9);
+        assert!((exact.output - 0.28).abs() < 1e-9);
 
-        // A provider namespace prefix is stripped before matching.
+        // A provider namespace prefix is stripped before matching, so the
+        // lookup is a fallback over the real table row.
         let namespaced = resolve_model_route_cost(&db, "anthropic/cost-exact-model")
             .unwrap()
             .expect("namespaced pricing");
+        assert_eq!(namespaced.match_kind, "fallback");
+        assert_eq!(namespaced.matched_model_id, "cost-exact-model");
         assert_eq!(namespaced.input, exact.input);
 
         // A shorter family id matches the seeded variant by prefix.
         let prefix = resolve_model_route_cost(&db, "deepseek-testone-alpha")
             .unwrap()
             .expect("prefix pricing");
-        assert_eq!(prefix.input, Some(3.0));
-        assert_eq!(prefix.output, Some(4.0));
+        assert_eq!(prefix.match_kind, "fallback");
+        assert_eq!(prefix.matched_model_id, "deepseek-testone-alpha-0731");
+        assert_eq!(prefix.input, 3.0);
+        assert_eq!(prefix.output, 4.0);
 
         // Legacy `-thinking` aliases resolve to the base model.
         let alias = resolve_model_route_cost(&db, "claude-cost-alias-thinking")
             .unwrap()
             .expect("alias pricing");
-        assert_eq!(alias.input, Some(5.0));
-        assert_eq!(alias.output, Some(25.0));
+        assert_eq!(alias.match_kind, "fallback");
+        assert_eq!(alias.matched_model_id, "claude-cost-alias");
+        assert_eq!(alias.input, 5.0);
+        assert_eq!(alias.output, 25.0);
 
         assert_eq!(
             resolve_model_route_cost(&db, "unpriced-model-zz").unwrap(),
@@ -2451,7 +2421,7 @@ mod tests {
                     priority: 0,
                     weight: 200,
                     enabled: true,
-                },
+                        },
                 ModelRouteTarget {
                     id: "t-light".to_string(),
                     plugin_spec: String::new(),
@@ -2460,7 +2430,7 @@ mod tests {
                     priority: 0,
                     weight: 100,
                     enabled: true,
-                },
+                        },
                 ModelRouteTarget {
                     id: "t-cooling".to_string(),
                     plugin_spec: String::new(),
@@ -2469,7 +2439,7 @@ mod tests {
                     priority: 0,
                     weight: 100,
                     enabled: true,
-                },
+                        },
             ],
             sort_order: None,
             created_at: String::new(),

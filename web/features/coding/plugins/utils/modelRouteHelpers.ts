@@ -9,10 +9,11 @@
 import type { TFunction } from 'i18next';
 import type { PresetModel } from '@/constants/presetModels';
 import type {
+  ModelPricing,
   ModelRouteModelType,
   ModelRouteTarget,
   PluginModelRouteCard,
-  PluginModelRouteCost,
+  PluginModelRouteResolvedPricing,
   PluginProviderModel,
 } from '@/services';
 
@@ -571,86 +572,177 @@ export function countAvailableRouteChannels(
   return reachable.size;
 }
 
-// ---- model card -------------------------------------------------------------
-
-/** Raw pricing shape accepted from presets, gateway lookups and stored cards. */
-export interface ModelRouteCostInput {
-  input?: number | null;
-  output?: number | null;
-  cacheRead?: number | null;
-  cacheWrite?: number | null;
-  /** Snake_case spelling some gateway payloads use. */
-  cache_read?: number | null;
-  cache_write?: number | null;
-}
-
-/** A non-negative finite token price; `0` stays `0`. */
-const normalizeCostAmount = (value: number | null | undefined): number | undefined => {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-    return undefined;
-  }
-  return Object.is(value, -0) ? 0 : value;
-};
+// ---- global pricing draft ---------------------------------------------------
 
 /**
- * Normalize advertised token pricing.
+ * Four editable per-million token prices of the global `model_pricing` row.
  *
- * Negative, NaN, infinite and missing values are dropped; `0` is a real price
- * (a free tier) and survives. When no field remains the whole cost is `null`,
- * so clearing every input round-trips as "unset" instead of `{}`.
+ * `null` means the input is blank. A blank draft does not describe a price; it
+ * is the signal that saving may remove an exact row.
  */
-export function normalizeModelRouteCost(
-  cost?: ModelRouteCostInput | null,
-): PluginModelRouteCost | null {
-  if (!cost) {
+export interface ModelRoutePricingDraft {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+}
+
+/** Blank draft used when no global price row backs the model ID. */
+export const EMPTY_MODEL_ROUTE_PRICING_DRAFT: ModelRoutePricingDraft = {
+  input: null,
+  output: null,
+  cacheRead: null,
+  cacheWrite: null,
+};
+
+/** One editable price column. */
+export type ModelRoutePricingField = keyof ModelRoutePricingDraft;
+
+/** Keep a finite non-negative price; `-0` normalizes to `0`. */
+export function normalizePricingDraftValue(
+  value: number | null | undefined,
+): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return null;
   }
-  const normalized: PluginModelRouteCost = {};
-  const input = normalizeCostAmount(cost.input);
-  const output = normalizeCostAmount(cost.output);
-  const cacheRead = normalizeCostAmount(cost.cacheRead ?? cost.cache_read);
-  const cacheWrite = normalizeCostAmount(cost.cacheWrite ?? cost.cache_write);
-  if (input !== undefined) normalized.input = input;
-  if (output !== undefined) normalized.output = output;
-  if (cacheRead !== undefined) normalized.cacheRead = cacheRead;
-  if (cacheWrite !== undefined) normalized.cacheWrite = cacheWrite;
-  return Object.keys(normalized).length > 0 ? normalized : null;
+  return Object.is(value, -0) ? 0 : value;
 }
 
-/** Read one canonical field, accepting the snake_case cache spellings. */
-const readCostField = (
-  cost: ModelRouteCostInput | null | undefined,
-  field: keyof PluginModelRouteCost,
-): number | null | undefined => {
-  switch (field) {
-    case 'input':
-      return cost?.input;
-    case 'output':
-      return cost?.output;
-    case 'cacheRead':
-      return cost?.cacheRead ?? cost?.cache_read;
-    default:
-      return cost?.cacheWrite ?? cost?.cache_write;
+/** Fill a draft from a resolved pricing row; a missing row stays blank. */
+export function pricingDraftFromResolved(
+  resolved: PluginModelRouteResolvedPricing | null,
+): ModelRoutePricingDraft {
+  return {
+    input: normalizePricingDraftValue(resolved?.input),
+    output: normalizePricingDraftValue(resolved?.output),
+    cacheRead: normalizePricingDraftValue(resolved?.cacheRead),
+    cacheWrite: normalizePricingDraftValue(resolved?.cacheWrite),
+  };
+}
+
+/** True when all four prices are blank. */
+export function isPricingDraftEmpty(draft: ModelRoutePricingDraft): boolean {
+  return draft.input === null
+    && draft.output === null
+    && draft.cacheRead === null
+    && draft.cacheWrite === null;
+}
+
+/** Field-by-field comparison; drafts are normalized on every write. */
+export function pricingDraftsEqual(
+  left: ModelRoutePricingDraft,
+  right: ModelRoutePricingDraft,
+): boolean {
+  return left.input === right.input
+    && left.output === right.output
+    && left.cacheRead === right.cacheRead
+    && left.cacheWrite === right.cacheWrite;
+}
+
+/** Expand `1e-7`-style exponential text into plain decimal digits. */
+function expandExponentialDecimal(text: string): string {
+  const match = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/i.exec(text);
+  if (!match) {
+    return text;
   }
-};
+  const [, sign, integerPart, fractionPart = '', exponentText] = match;
+  const digits = `${integerPart}${fractionPart}`;
+  const pointIndex = integerPart.length + Number(exponentText);
+  if (pointIndex <= 0) {
+    return `${sign}0.${'0'.repeat(-pointIndex)}${digits}`;
+  }
+  if (pointIndex >= digits.length) {
+    return `${sign}${digits}${'0'.repeat(pointIndex - digits.length)}`;
+  }
+  return `${sign}${digits.slice(0, pointIndex)}.${digits.slice(pointIndex)}`;
+}
+
+/** Drop trailing fraction zeros while keeping at least one integer digit. */
+function trimTrailingDecimalZeros(text: string): string {
+  if (!text.includes('.')) {
+    return text;
+  }
+  return text.replace(/0+$/, '').replace(/\.$/, '');
+}
 
 /**
- * Layer gateway-resolved pricing over preset-derived pricing field by field.
+ * Render a price as the plain decimal string the backend stores.
  *
- * The primary value wins whenever it is present; `0` is a present value, so a
- * free gateway price overrides a non-zero preset fallback.
+ * A blank input becomes `"0"` (an explicit free price). JavaScript's
+ * exponential spelling (`1e-7`) is expanded first so a tiny price never leaves
+ * the editor as scientific notation; trailing fraction zeros are then dropped.
  */
-export function mergeModelRouteCost(
-  primary?: ModelRouteCostInput | null,
-  fallback?: ModelRouteCostInput | null,
-): PluginModelRouteCost | null {
-  return normalizeModelRouteCost({
-    input: readCostField(primary, 'input') ?? readCostField(fallback, 'input'),
-    output: readCostField(primary, 'output') ?? readCostField(fallback, 'output'),
-    cacheRead: readCostField(primary, 'cacheRead') ?? readCostField(fallback, 'cacheRead'),
-    cacheWrite: readCostField(primary, 'cacheWrite') ?? readCostField(fallback, 'cacheWrite'),
-  });
+export function formatPricingDecimal(value: number | null): string {
+  const normalized = normalizePricingDraftValue(value) ?? 0;
+  const text = expandExponentialDecimal(String(normalized));
+  return trimTrailingDecimalZeros(text);
 }
+
+/**
+ * Build the global `model_pricing` row for a saved route.
+ *
+ * Blank fields are written as `"0"`; the display name falls back to the model
+ * ID so the pricing table never gets an empty label.
+ */
+export function buildGlobalPricingUpsert(
+  modelId: string,
+  displayName: string,
+  draft: ModelRoutePricingDraft,
+): ModelPricing {
+  const trimmedModelId = modelId.trim();
+  return {
+    model_id: trimmedModelId,
+    display_name: displayName.trim() || trimmedModelId,
+    input_cost_per_million: formatPricingDecimal(draft.input),
+    output_cost_per_million: formatPricingDecimal(draft.output),
+    cache_read_cost_per_million: formatPricingDecimal(draft.cacheRead),
+    cache_creation_cost_per_million: formatPricingDecimal(draft.cacheWrite),
+  };
+}
+
+/** What saving a route should do to the global `model_pricing` table. */
+export type ModelRoutePricingMutation =
+  | { kind: 'noop' }
+  | { kind: 'upsert'; pricing: ModelPricing }
+  | { kind: 'delete'; modelId: string };
+
+/**
+ * Decide whether saving the editor must write, delete or ignore a global price.
+ *
+ * Nothing dirty (or a draft back at its initial values) is a no-op. Clearing
+ * all four prices removes an exact row so the gateway matcher can take over;
+ * clearing an inherited fallback row would delete another model's pricing, so
+ * it stays a no-op. A non-blank edit upserts the exact row that matched (which
+ * may differ from the route's id only by case) so editing never clones a
+ * duplicate row; otherwise it upserts under the current model ID.
+ */
+export function decideGlobalPricingMutation(
+  modelId: string,
+  displayName: string,
+  draft: ModelRoutePricingDraft,
+  initialDraft: ModelRoutePricingDraft,
+  resolvedPricing: PluginModelRouteResolvedPricing | null,
+  pricingDirty: boolean,
+): ModelRoutePricingMutation {
+  if (!pricingDirty || pricingDraftsEqual(draft, initialDraft)) {
+    return { kind: 'noop' };
+  }
+  if (isPricingDraftEmpty(draft)) {
+    if (resolvedPricing?.matchKind === 'exact') {
+      return { kind: 'delete', modelId: resolvedPricing.matchedModelId };
+    }
+    return { kind: 'noop' };
+  }
+  const targetModelId = resolvedPricing?.matchKind === 'exact'
+    ? resolvedPricing.matchedModelId
+    : modelId;
+  return {
+    kind: 'upsert',
+    pricing: buildGlobalPricingUpsert(targetModelId, displayName, draft),
+  };
+}
+
+// ---- model card -------------------------------------------------------------
 
 /** Thinking levels the model router can advertise for a route. */
 export const MODEL_ROUTE_REASONING_EFFORTS = [
@@ -678,7 +770,6 @@ export const DEFAULT_MODEL_ROUTE_CARD: PluginModelRouteCard = {
   temperature: true,
   inputModalities: ['text'],
   outputModalities: ['text'],
-  cost: null,
 };
 
 /** Keep only supported levels, de-duplicated and in canonical order. */
@@ -739,17 +830,14 @@ const uniqueNormalized = (values: readonly string[] | undefined): string[] => {
   return normalized;
 };
 
-/** Loose stored card shape; pricing may arrive with snake_case cache keys. */
-export interface ModelRouteCardInput extends Omit<Partial<PluginModelRouteCard>, 'cost'> {
-  cost?: ModelRouteCostInput | null;
-}
-
 /**
  * Fill in a stored card. Image input always implies vision; a stored vision
  * flag is otherwise preserved as-is so preset capability data round-trips.
+ * Legacy records may still carry `cost`; it is ignored because pricing lives
+ * in the global `model_pricing` table.
  */
 export function normalizeModelRouteCard(
-  card?: ModelRouteCardInput | null,
+  card?: Partial<PluginModelRouteCard> | null,
 ): PluginModelRouteCard {
   const inputModalities = uniqueNormalized(card?.inputModalities);
   const outputModalities = uniqueNormalized(card?.outputModalities);
@@ -764,7 +852,6 @@ export function normalizeModelRouteCard(
     temperature: card?.temperature !== false,
     inputModalities: resolvedInputs,
     outputModalities: outputModalities.length > 0 ? outputModalities : ['text'],
-    cost: normalizeModelRouteCost(card?.cost),
   };
 }
 
@@ -868,7 +955,6 @@ export function presetModelToRouteFields(
       temperature: preset.temperature !== false,
       inputModalities,
       outputModalities,
-      cost: normalizeModelRouteCost(preset.cost),
     },
   };
 }

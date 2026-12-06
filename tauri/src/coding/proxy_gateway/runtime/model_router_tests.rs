@@ -14,7 +14,9 @@ use super::upstream::{route_request, set_model_router_test_sender};
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
-use crate::coding::proxy_gateway::types::ProxyGatewaySettings;
+use crate::coding::proxy_gateway::types::{
+    AppProxyConfig, GatewayCliKey, ProxyGatewaySettings,
+};
 use crate::db::helpers::{db_create, db_put};
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
@@ -148,6 +150,13 @@ fn install_route(
 fn setup(
     rows: Vec<PluginProviderRow>,
 ) -> (tempfile::TempDir, SqliteDbState, GatewayRuntimeContext) {
+    setup_with_settings(rows, |_| {})
+}
+
+fn setup_with_settings(
+    rows: Vec<PluginProviderRow>,
+    configure: impl FnOnce(&mut ProxyGatewaySettings),
+) -> (tempfile::TempDir, SqliteDbState, GatewayRuntimeContext) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
     db.with_conn(|conn| {
@@ -161,16 +170,14 @@ fn setup(
     .expect("save app settings");
     let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
     manager.gateway().seed_provider_rows_for_test(rows);
-    let context = GatewayRuntimeContext::new(
-        ProxyGatewaySettings {
-            request_log_enabled: false,
-            metrics_enabled: false,
-            ..ProxyGatewaySettings::default()
-        },
-        Some(db.clone()),
-        None,
-    )
-    .with_plugin_manager(manager);
+    let mut settings = ProxyGatewaySettings {
+        request_log_enabled: false,
+        metrics_enabled: false,
+        ..ProxyGatewaySettings::default()
+    };
+    configure(&mut settings);
+    let context = GatewayRuntimeContext::new(settings, Some(db.clone()), None)
+        .with_plugin_manager(manager);
     (dir, db, context)
 }
 
@@ -182,6 +189,38 @@ fn insert_plugin_provider_record(
     plugin_provider_id: &str,
     plugin_spec: &str,
 ) {
+    insert_plugin_provider_record_with_meta(
+        db,
+        cli,
+        name,
+        sort_index,
+        plugin_provider_id,
+        plugin_spec,
+        json!({}),
+    );
+}
+
+fn insert_plugin_provider_record_with_meta(
+    db: &SqliteDbState,
+    cli: Cli,
+    name: &str,
+    sort_index: i64,
+    plugin_provider_id: &str,
+    plugin_spec: &str,
+    extra_meta: Value,
+) {
+    let mut meta = json!({
+        "pluginProvider": {
+            "pluginSpec": plugin_spec,
+            "providerId": plugin_provider_id,
+            "accountStrategy": "auto_rotate"
+        }
+    });
+    if let (Some(meta_object), Some(extra)) = (meta.as_object_mut(), extra_meta.as_object()) {
+        for (key, value) in extra {
+            meta_object.insert(key.clone(), value.clone());
+        }
+    }
     db.with_conn(|conn| {
         db_create(
             conn,
@@ -194,13 +233,7 @@ fn insert_plugin_provider_record(
                 "is_applied": true,
                 "is_disabled": false,
                 "sort_index": sort_index,
-                "meta": {
-                    "pluginProvider": {
-                        "pluginSpec": plugin_spec,
-                        "providerId": plugin_provider_id,
-                        "accountStrategy": "auto_rotate"
-                    }
-                }
+                "meta": meta
             }),
         )
     })
@@ -464,6 +497,16 @@ fn model_router_reports_the_last_failure_with_the_real_attempt_count() {
     assert_eq!(response.attempt_count, 2);
     assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
     assert!(response.failover, "a cross-channel retry is a failover");
+    // A transport failure must log with the same billing metadata a success
+    // response would carry, otherwise failed attempts price differently.
+    assert_eq!(
+        response.cost_multiplier.as_deref(),
+        Some("1.0"),
+        "the 502 branch keeps the gateway billing multiplier"
+    );
+    assert_eq!(response.pricing_model_source.as_deref(), Some("upstream"));
+    assert_eq!(response.fast_cost_multiplier, None);
+    assert_eq!(response.ultrafast_cost_multiplier, None);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
@@ -613,6 +656,112 @@ fn model_router_takeover_cli_routes_through_the_router_chain() {
         *seen.lock().unwrap(),
         vec![("channel-a".to_string(), "vendor-model".to_string())]
     );
+}
+
+#[test]
+fn direct_model_router_requests_inherit_cli_billing_defaults() {
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        // `/plugin/<id>/v1/chat/completions` borrows the Kimi conversion
+        // pipeline, so its per-CLI app config is the billing default.
+        settings.app_configs.insert(
+            GatewayCliKey::Kimi,
+            AppProxyConfig {
+                cost_multiplier: Some("2.5".to_string()),
+                pricing_model_source: Some("request".to_string()),
+                ..AppProxyConfig::default()
+            },
+        );
+    });
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(&chat_request(None), &context));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(
+        response.cost_multiplier.as_deref(),
+        Some("2.5"),
+        "a direct model-router route inherits the CLI's app-config multiplier"
+    );
+    assert_eq!(
+        response.pricing_model_source.as_deref(),
+        Some("requested"),
+        "a direct model-router route inherits the CLI's pricing source"
+    );
+    assert_eq!(response.fast_cost_multiplier, None);
+    assert_eq!(response.ultrafast_cost_multiplier, None);
+}
+
+#[test]
+fn model_router_takeover_inherits_provider_billing_metadata() {
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        // Distinct defaults prove the router does not fall back to them when
+        // the takeover provider declares its own billing configuration.
+        settings.app_configs.insert(
+            GatewayCliKey::Claude,
+            AppProxyConfig {
+                cost_multiplier: Some("1.0".to_string()),
+                pricing_model_source: Some("upstream".to_string()),
+                ..AppProxyConfig::default()
+            },
+        );
+    });
+    insert_plugin_provider_record_with_meta(
+        &db,
+        Cli::Claude,
+        "模型路由",
+        0,
+        "model-router",
+        "builtin:model-router",
+        json!({
+            "costMultiplier": "2.5",
+            "pricingModelSource": "request",
+            "fastCostMultiplier": "2",
+            "ultrafastCostMultiplier": "4"
+        }),
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &debug_request(
+            "POST",
+            "/anthropic/v1/messages",
+            br#"{"model":"smart-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(
+        response.cost_multiplier.as_deref(),
+        Some("2.5"),
+        "the takeover provider's multiplier wins over the CLI default"
+    );
+    assert_eq!(response.pricing_model_source.as_deref(), Some("requested"));
+    assert_eq!(
+        response.fast_cost_multiplier.as_deref(),
+        Some("2"),
+        "tier multipliers are part of the inherited billing metadata"
+    );
+    assert_eq!(response.ultrafast_cost_multiplier.as_deref(), Some("4"));
 }
 
 #[test]

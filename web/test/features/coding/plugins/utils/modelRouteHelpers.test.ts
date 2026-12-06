@@ -4,23 +4,29 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  buildGlobalPricingUpsert,
   collectPresetModelsForDeveloper,
   collectPresetReasoningEfforts,
   computePriorityWeightPreview,
   countAvailableRouteChannels,
+  decideGlobalPricingMutation,
   DEFAULT_MODEL_ROUTE_CARD,
   deriveModelRouterEndpoints,
+  EMPTY_MODEL_ROUTE_PRICING_DRAFT,
   filterModelRoutePreviewGroups,
   filterModelRoutes,
+  formatPricingDecimal,
   groupModelRoutesByFamily,
   inferImportedModelDeveloper,
   inferModelFamily,
   inferPluginProtocolLabel,
-  mergeModelRouteCost,
+  isPricingDraftEmpty,
   MODEL_ROUTE_REASONING_EFFORTS,
   normalizeModelRouteCard,
-  normalizeModelRouteCost,
+  normalizePricingDraftValue,
   presetModelToRouteFields,
+  pricingDraftFromResolved,
+  pricingDraftsEqual,
   resolveModelRouteDeveloper,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
 
@@ -453,14 +459,6 @@ const presetFixture = (patch: {
   temperature?: boolean;
   modalities?: { input: string[]; output: string[] };
   variants?: Record<string, { disabled?: boolean }>;
-  cost?: {
-    input?: number;
-    output?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-    cache_read?: number;
-    cache_write?: number;
-  };
 }) => ({
   id: patch.id,
   name: patch.name ?? patch.id,
@@ -472,7 +470,6 @@ const presetFixture = (patch: {
   temperature: patch.temperature,
   modalities: patch.modalities,
   variants: patch.variants,
-  cost: patch.cost,
 });
 
 test('collectPresetModelsForDeveloper flattens, filters and dedupes in JSON order', () => {
@@ -649,68 +646,215 @@ test('normalizeModelRouteCard filters, dedupes and orders reasoning efforts', ()
   );
 });
 
-test('normalizeModelRouteCost keeps non-negative finite prices and drops the rest', () => {
-  assert.equal(normalizeModelRouteCost(null), null);
-  assert.equal(normalizeModelRouteCost(undefined), null);
-  assert.equal(normalizeModelRouteCost({}), null);
+test('model cards no longer carry route-local pricing', () => {
+  assert.equal('cost' in DEFAULT_MODEL_ROUTE_CARD, false);
+  assert.equal('cost' in normalizeModelRouteCard(null), false);
+  const fields = presetModelToRouteFields(presetFixture({ id: 'gpt-test' }));
+  assert.equal('cost' in fields.modelCard, false);
+});
+
+test('normalizePricingDraftValue keeps finite non-negative prices and drops the rest', () => {
+  assert.equal(normalizePricingDraftValue(1.25), 1.25);
+  assert.equal(normalizePricingDraftValue(0), 0);
+  assert.equal(normalizePricingDraftValue(-0), 0);
+  assert.equal(normalizePricingDraftValue(-1), null);
+  assert.equal(normalizePricingDraftValue(Number.NaN), null);
+  assert.equal(normalizePricingDraftValue(Infinity), null);
+  assert.equal(normalizePricingDraftValue(null), null);
+  assert.equal(normalizePricingDraftValue(undefined), null);
+});
+
+test('pricingDraftFromResolved fills the draft and keeps zero prices', () => {
+  assert.deepEqual(pricingDraftFromResolved(null), EMPTY_MODEL_ROUTE_PRICING_DRAFT);
+  assert.deepEqual(
+    pricingDraftFromResolved({
+      matchedModelId: 'gpt-test',
+      matchKind: 'exact',
+      input: 1.5,
+      output: 0,
+      cacheRead: 0.15,
+      cacheWrite: -1,
+    }),
+    { input: 1.5, output: 0, cacheRead: 0.15, cacheWrite: null },
+  );
+});
+
+test('isPricingDraftEmpty only treats four blank prices as empty', () => {
+  assert.equal(isPricingDraftEmpty(EMPTY_MODEL_ROUTE_PRICING_DRAFT), true);
   assert.equal(
-    normalizeModelRouteCost({ input: -1, output: Number.NaN, cacheRead: Infinity }),
-    null,
+    isPricingDraftEmpty({ input: 0, output: null, cacheRead: null, cacheWrite: null }),
+    false,
   );
-  assert.deepEqual(
-    normalizeModelRouteCost({ input: 1.25, output: 0, cacheRead: 0.1 }),
-    { input: 1.25, output: 0, cacheRead: 0.1 },
-  );
-  // `0` is a real price and must survive; `-0` normalizes to `0`.
-  assert.deepEqual(normalizeModelRouteCost({ input: 0 }), { input: 0 });
-  assert.deepEqual(normalizeModelRouteCost({ input: -0 }), { input: 0 });
-  // Snake_case cache spellings from gateway payloads are accepted.
-  assert.deepEqual(
-    normalizeModelRouteCost({ cache_read: 0.03, cache_write: 0.15 }),
-    { cacheRead: 0.03, cacheWrite: 0.15 },
+  assert.equal(
+    isPricingDraftEmpty({ input: null, output: null, cacheRead: null, cacheWrite: 0 }),
+    false,
   );
 });
 
-test('mergeModelRouteCost lets a primary zero win and falls back per field', () => {
+test('pricingDraftsEqual compares every price field', () => {
+  const draft = { input: 1, output: 2, cacheRead: 0, cacheWrite: null };
+  assert.equal(pricingDraftsEqual(draft, { ...draft }), true);
+  assert.equal(pricingDraftsEqual(draft, { ...draft, output: 3 }), false);
+  assert.equal(
+    pricingDraftsEqual(EMPTY_MODEL_ROUTE_PRICING_DRAFT, { ...EMPTY_MODEL_ROUTE_PRICING_DRAFT }),
+    true,
+  );
+});
+
+test('formatPricingDecimal writes plain decimals without scientific notation', () => {
+  assert.equal(formatPricingDecimal(null), '0');
+  assert.equal(formatPricingDecimal(0), '0');
+  assert.equal(formatPricingDecimal(2.5), '2.5');
+  assert.equal(formatPricingDecimal(2), '2');
+  assert.equal(formatPricingDecimal(0.1), '0.1');
+  assert.equal(formatPricingDecimal(1e-7), '0.0000001');
+  assert.equal(formatPricingDecimal(1.5e-7), '0.00000015');
+  assert.equal(formatPricingDecimal(1e21), '1000000000000000000000');
+  assert.equal(formatPricingDecimal(-1), '0');
+});
+
+test('buildGlobalPricingUpsert pads blank prices and falls back to the model ID', () => {
   assert.deepEqual(
-    mergeModelRouteCost(
-      { input: 0, output: 2 },
-      { input: 5, output: 10, cacheRead: 0.5 },
+    buildGlobalPricingUpsert(' gpt-5 ', '  ', {
+      input: 1.5,
+      output: 0,
+      cacheRead: null,
+      cacheWrite: 1e-7,
+    }),
+    {
+      model_id: 'gpt-5',
+      display_name: 'gpt-5',
+      input_cost_per_million: '1.5',
+      output_cost_per_million: '0',
+      cache_read_cost_per_million: '0',
+      cache_creation_cost_per_million: '0.0000001',
+    },
+  );
+  assert.equal(
+    buildGlobalPricingUpsert('gpt-5', ' GPT Five ', EMPTY_MODEL_ROUTE_PRICING_DRAFT).display_name,
+    'GPT Five',
+  );
+});
+
+const exactResolvedPricing = {
+  matchedModelId: 'gpt-5',
+  matchKind: 'exact' as const,
+  input: 1,
+  output: 2,
+  cacheRead: 0,
+  cacheWrite: 0,
+};
+
+const fallbackResolvedPricing = {
+  matchedModelId: 'gpt-5-mini',
+  matchKind: 'fallback' as const,
+  input: 0.5,
+  output: 1,
+  cacheRead: 0,
+  cacheWrite: 0,
+};
+
+test('decideGlobalPricingMutation ignores clean or unchanged drafts', () => {
+  const draft = { input: 1, output: 2, cacheRead: 0, cacheWrite: null };
+  assert.deepEqual(
+    decideGlobalPricingMutation('gpt-5', 'GPT Five', draft, draft, exactResolvedPricing, false),
+    { kind: 'noop' },
+  );
+  assert.deepEqual(
+    decideGlobalPricingMutation('gpt-5', 'GPT Five', draft, { ...draft }, exactResolvedPricing, true),
+    { kind: 'noop' },
+  );
+});
+
+test('decideGlobalPricingMutation upserts any non-blank dirty draft', () => {
+  assert.deepEqual(
+    decideGlobalPricingMutation(
+      'gpt-5',
+      'GPT Five',
+      { input: 1, output: 2, cacheRead: null, cacheWrite: null },
+      EMPTY_MODEL_ROUTE_PRICING_DRAFT,
+      null,
+      true,
     ),
-    { input: 0, output: 2, cacheRead: 0.5 },
+    {
+      kind: 'upsert',
+      pricing: {
+        model_id: 'gpt-5',
+        display_name: 'GPT Five',
+        input_cost_per_million: '1',
+        output_cost_per_million: '2',
+        cache_read_cost_per_million: '0',
+        cache_creation_cost_per_million: '0',
+      },
+    },
   );
-  assert.deepEqual(
-    mergeModelRouteCost({ cache_read: 0.2 }, null),
-    { cacheRead: 0.2 },
-  );
-  assert.deepEqual(
-    mergeModelRouteCost(null, { cacheWrite: 0 }),
-    { cacheWrite: 0 },
-  );
-  assert.equal(mergeModelRouteCost(null, null), null);
 });
 
-test('presetModelToRouteFields maps preset cost and normalizeModelRouteCard preserves it', () => {
-  assert.equal(DEFAULT_MODEL_ROUTE_CARD.cost, null);
-
-  const fields = presetModelToRouteFields(presetFixture({
-    id: 'cost-test',
-    cost: { input: 1.5, output: 6, cache_read: 0.15, cacheWrite: 0.75 },
-  }));
-  assert.deepEqual(fields.modelCard.cost, {
-    input: 1.5,
-    output: 6,
-    cacheRead: 0.15,
-    cacheWrite: 0.75,
-  });
-
-  assert.equal(normalizeModelRouteCard(null).cost, null);
+test('decideGlobalPricingMutation reuses the matched exact row id when casing differs', () => {
+  const caseDifferentExact = {
+    matchedModelId: 'GPT-5',
+    matchKind: 'exact' as const,
+    input: 1,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+  };
   assert.deepEqual(
-    normalizeModelRouteCard({ cost: { input: 0, output: -1 } }).cost,
-    { input: 0 },
+    decideGlobalPricingMutation(
+      'gpt-5',
+      'GPT Five',
+      { input: 3, output: 4, cacheRead: null, cacheWrite: null },
+      { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+      caseDifferentExact,
+      true,
+    ),
+    {
+      kind: 'upsert',
+      pricing: {
+        model_id: 'GPT-5',
+        display_name: 'GPT Five',
+        input_cost_per_million: '3',
+        output_cost_per_million: '4',
+        cache_read_cost_per_million: '0',
+        cache_creation_cost_per_million: '0',
+      },
+    },
+  );
+});
+
+test('decideGlobalPricingMutation deletes only an exact row cleared to blank', () => {
+  assert.deepEqual(
+    decideGlobalPricingMutation(
+      'gpt-5',
+      'GPT Five',
+      { ...EMPTY_MODEL_ROUTE_PRICING_DRAFT },
+      { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+      exactResolvedPricing,
+      true,
+    ),
+    { kind: 'delete', modelId: 'gpt-5' },
+  );
+  // Clearing an inherited fallback must never delete the other model's row.
+  assert.deepEqual(
+    decideGlobalPricingMutation(
+      'gpt-5',
+      'GPT Five',
+      { ...EMPTY_MODEL_ROUTE_PRICING_DRAFT },
+      { input: 0.5, output: 1, cacheRead: 0, cacheWrite: 0 },
+      fallbackResolvedPricing,
+      true,
+    ),
+    { kind: 'noop' },
   );
   assert.deepEqual(
-    normalizeModelRouteCard({ cost: { cache_write: 0 } }).cost,
-    { cacheWrite: 0 },
+    decideGlobalPricingMutation(
+      'gpt-5',
+      'GPT Five',
+      { ...EMPTY_MODEL_ROUTE_PRICING_DRAFT },
+      EMPTY_MODEL_ROUTE_PRICING_DRAFT,
+      null,
+      true,
+    ),
+    { kind: 'noop' },
   );
 });
