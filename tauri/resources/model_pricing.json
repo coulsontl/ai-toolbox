@@ -2038,5 +2038,13 @@
     "output_cost_per_million": "2.80",
     "cache_read_cost_per_million": "0.10",
     "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "deepseek-v4.1-flash-1017",
+    "display_name": "DeepSeek V4.1 Flash 1017",
+    "input_cost_per_million": "0.3",
+    "output_cost_per_million": "1.2",
+    "cache_read_cost_per_million": "0.006",
+    "cache_creation_cost_per_million": "0"
   }
 ]
