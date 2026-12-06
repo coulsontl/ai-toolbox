@@ -1,23 +1,16 @@
 import React from 'react';
-import { App, Drawer, Input, InputNumber, Select, Spin, Switch, Tooltip } from 'antd';
+import { App, Input, Select, Spin, Switch, Tooltip } from 'antd';
 import { listen } from '@tauri-apps/api/event';
 import {
   Check,
-  ChevronRight,
   CircleAlert,
-  Eye,
   Plus,
   RefreshCw,
-  Save,
   Search,
-  Send,
   SlidersHorizontal,
-  Trash2,
-  TriangleAlert,
   Upload,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import MarkdownEditor from '@/components/common/MarkdownEditor';
 import {
   deletePersona,
   getPersonaSettings,
@@ -46,6 +39,11 @@ import {
   type PersonaFrontmatter,
 } from '../utils/personaHelpers';
 import ImportPersonaModal from './ImportPersonaModal';
+import PersonaEditorDrawer, {
+  EMPTY_PERSONA_DRAFT,
+  personaDraftFromRecord,
+  type PersonaDraft,
+} from './PersonaEditorDrawer';
 import PersonaPreviewModal from './PersonaPreviewModal';
 import PersonaPushToCliModal from './PersonaPushToCliModal';
 import PersonaScopeDrawer from './PersonaScopeDrawer';
@@ -66,37 +64,6 @@ const PERSONA_MODES: PersonaMode[] = ['replace', 'strict', 'append', 'off'];
 
 const PERSONA_APPLY_TARGETS: PersonaApplyTarget[] = ['gateway_only', 'gateway_and_prompts'];
 
-interface PersonaDraft {
-  id: string;
-  name: string;
-  description: string;
-  body: string;
-  source: string;
-  sortOrder: number | null;
-  /** Comma-separated tool globs; kept as text so commas can be typed freely. */
-  harnessText: string;
-  /** Comma-separated model globs; kept as text for the same reason. */
-  modelText: string;
-  /** Unknown frontmatter keys, passed through untouched on save. */
-  extraMeta: Record<string, unknown> | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-const EMPTY_DRAFT: PersonaDraft = {
-  id: '',
-  name: '',
-  description: '',
-  body: '',
-  source: '',
-  sortOrder: null,
-  harnessText: '',
-  modelText: '',
-  extraMeta: null,
-  createdAt: '',
-  updatedAt: '',
-};
-
 /**
  * Keep the persona-apply choice when the backend reply predates those fields.
  *
@@ -112,20 +79,6 @@ const mergePersonaApplySettings = (
   ...saved,
   applyTarget: saved.applyTarget ?? previous.applyTarget,
   syncPromptClis: saved.syncPromptClis ?? previous.syncPromptClis,
-});
-
-const draftFromRecord = (record: PersonaRecord): PersonaDraft => ({
-  id: record.id,
-  name: record.name,
-  description: record.description,
-  body: record.body,
-  source: record.source,
-  sortOrder: record.sortOrder ?? null,
-  harnessText: formatGlobListInput(record.harness),
-  modelText: formatGlobListInput(record.model),
-  extraMeta: record.extraMeta ?? null,
-  createdAt: record.createdAt,
-  updatedAt: record.updatedAt,
 });
 
 const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
@@ -144,7 +97,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   const [searchInput, setSearchInput] = React.useState('');
   const [search, setSearch] = React.useState('');
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
-  const [draft, setDraft] = React.useState<PersonaDraft>(EMPTY_DRAFT);
+  const [draft, setDraft] = React.useState<PersonaDraft>(EMPTY_PERSONA_DRAFT);
   const [isNew, setIsNew] = React.useState(false);
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -361,7 +314,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     const initial = personas.find((persona) => persona.id === settings?.activePersonaId)
       ?? personas[0];
     setSelectedId(initial.id);
-    setDraft(draftFromRecord(initial));
+    setDraft(personaDraftFromRecord(initial));
   }, [isNew, personas, selectedId, settings?.activePersonaId]);
 
   // Drop a selection whose record disappeared in another window.
@@ -371,7 +324,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     }
     setSelectedId(null);
     setIsNew(false);
-    setDraft(EMPTY_DRAFT);
+    setDraft(EMPTY_PERSONA_DRAFT);
   }, [personas, selectedId]);
 
   const filteredPersonas = React.useMemo(
@@ -402,7 +355,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     confirmDiscard(() => {
       setIsNew(false);
       setSelectedId(record.id);
-      setDraft(draftFromRecord(record));
+      setDraft(personaDraftFromRecord(record));
       setFrontmatterHint(null);
       setFormError(null);
       setEditorOpen(true);
@@ -424,7 +377,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     }
     if (!dirty && !isNew) {
       setSelectedId(persona.id);
-      setDraft(draftFromRecord(persona));
+      setDraft(personaDraftFromRecord(persona));
       setFrontmatterHint(null);
       setFormError(null);
     }
@@ -435,7 +388,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     confirmDiscard(() => {
       setIsNew(true);
       setSelectedId(null);
-      setDraft(EMPTY_DRAFT);
+      setDraft(EMPTY_PERSONA_DRAFT);
       setFrontmatterHint(null);
       setFormError(null);
       setEditorOpen(true);
@@ -450,7 +403,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       setEditorOpen(false);
       setIsNew(false);
       setSelectedId(null);
-      setDraft(EMPTY_DRAFT);
+      setDraft(EMPTY_PERSONA_DRAFT);
       setFrontmatterHint(null);
       setFormError(null);
     });
@@ -653,7 +606,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
 
     setIsNew(false);
     setSelectedId(saved.id);
-    setDraft(draftFromRecord(saved));
+    setDraft(personaDraftFromRecord(saved));
     setFrontmatterHint(null);
     setEditorOpen(false);
     const listResult = await listPersonas().catch(() => null);
@@ -748,7 +701,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
           }
           setSelectedId(null);
           setIsNew(false);
-          setDraft(EMPTY_DRAFT);
+          setDraft(EMPTY_PERSONA_DRAFT);
           setFrontmatterHint(null);
           setEditorOpen(false);
           message.success(t('plugins.personas.editor.deleteSuccess'));
@@ -761,6 +714,18 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
         }
       },
     });
+  };
+
+  const handleBodyChange = (nextValue: string) => {
+    setDraft((current) => ({ ...current, body: nextValue }));
+    // Same affordance the old paste handler had, now also covering
+    // frontmatter typed or pasted into the editor.
+    if (nextValue.trimStart().startsWith('---')) {
+      const parsed = parsePersonaFrontmatter(nextValue);
+      if (parsed.hasFrontmatter) {
+        setFrontmatterHint((current) => current ?? parsed);
+      }
+    }
   };
 
   const applyFrontmatter = () => {
@@ -809,10 +774,6 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setPushOpen(true);
   };
 
-  const advancedConfiguredCount =
-    (draft.sortOrder !== null ? 1 : 0)
-    + (draft.harnessText.trim() ? 1 : 0)
-    + (draft.modelText.trim() ? 1 : 0);
   const scopeSummary = settings
     ? formatPersonaScopeSummary(settings, t)
     : t('plugins.personas.scope.summaryAll');
@@ -1093,279 +1054,30 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
             </div>
           </div>
 
-          <Drawer
+          <PersonaEditorDrawer
             open={editorOpen}
-            size={820}
+            isNew={isNew}
+            dirty={dirty}
+            draft={draft}
+            saving={saving}
+            deleting={deleting}
+            personaCount={personas.length}
+            selectedRecord={selectedRecord}
+            selectedId={selectedId}
+            advancedOpen={advancedOpen}
+            frontmatterHint={frontmatterHint}
+            formError={formError}
             onClose={handleEditorClose}
-            rootClassName={styles.drawerRoot}
-            styles={{ body: { padding: 16 } }}
-            title={(
-              <div className={styles.editorHeader}>
-                <div className={styles.editorHeading}>
-                  <h3 className={styles.editorTitle}>
-                    {isNew
-                      ? t('plugins.personas.editor.createTitle')
-                      : t('plugins.personas.editor.editTitle')}
-                  </h3>
-                  <span
-                    className={dirty || isNew ? styles.dirtyBadge : styles.savedBadge}
-                  >
-                    {dirty || isNew
-                      ? t('plugins.personas.editor.dirty')
-                      : t('plugins.personas.editor.saved')}
-                  </span>
-                </div>
-                <span className={styles.editorCharCount}>
-                  {t('plugins.personas.editor.charCount', { count: draft.body.length })}
-                </span>
-              </div>
-            )}
-            footer={(
-              <div className={styles.editorFooter}>
-                <div className={styles.footerDanger}>
-                  <Tooltip
-                    title={personas.length <= 1
-                      ? t('plugins.personas.editor.deleteLastGuard')
-                      : undefined}
-                  >
-                    <span className={styles.deleteGuardWrap}>
-                      <button
-                        type="button"
-                        className={styles.dangerButton}
-                        disabled={isNew || saving || deleting || personas.length <= 1}
-                        onClick={handleDelete}
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                        <span>{t('plugins.personas.editor.delete')}</span>
-                      </button>
-                    </span>
-                  </Tooltip>
-                </div>
-                <div className={styles.footerActions}>
-                  <button
-                    type="button"
-                    className={styles.actionButton}
-                    disabled={isNew || !selectedRecord || saving}
-                    onClick={handlePush}
-                  >
-                    <Send size={14} aria-hidden="true" />
-                    <span>{t('plugins.personas.editor.push')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.actionButton}
-                    disabled={!draft.body.trim() || saving}
-                    onClick={handlePreview}
-                  >
-                    <Eye size={14} aria-hidden="true" />
-                    <span>{t('plugins.personas.editor.preview')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.actionButton}
-                    disabled={saving}
-                    onClick={() => void saveDraft(false)}
-                  >
-                    <Save size={14} aria-hidden="true" />
-                    <span>{t('plugins.personas.editor.save')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-                    disabled={saving}
-                    onClick={() => void saveDraft(true)}
-                  >
-                    <Check size={14} aria-hidden="true" />
-                    <span>{t('plugins.personas.editor.saveAndActivate')}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          >
-            <div className={styles.formRow}>
-                  <label className={styles.fieldGroup}>
-                    <span className={styles.fieldLabel}>
-                      {t('plugins.personas.editor.idLabel')}
-                    </span>
-                    <Input
-                      value={draft.id}
-                      disabled={!isNew}
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder={t('plugins.personas.editor.idPlaceholder')}
-                      className={styles.fieldInput}
-                      onChange={(event) => setDraft((current) => ({
-                        ...current,
-                        id: event.target.value,
-                      }))}
-                    />
-                  </label>
-                  <label className={styles.fieldGroup}>
-                    <span className={styles.fieldLabel}>
-                      {t('plugins.personas.editor.nameLabel')}
-                    </span>
-                    <Input
-                      value={draft.name}
-                      autoComplete="off"
-                      placeholder={t('plugins.personas.editor.namePlaceholder')}
-                      className={styles.fieldInput}
-                      onChange={(event) => setDraft((current) => ({
-                        ...current,
-                        name: event.target.value,
-                      }))}
-                    />
-                  </label>
-                  <label className={`${styles.fieldGroup} ${styles.fieldGroupWide}`}>
-                    <span className={styles.fieldLabel}>
-                      {t('plugins.personas.editor.descriptionLabel')}
-                    </span>
-                    <Input
-                      value={draft.description}
-                      autoComplete="off"
-                      placeholder={t('plugins.personas.editor.descriptionPlaceholder')}
-                      className={styles.fieldInput}
-                      onChange={(event) => setDraft((current) => ({
-                        ...current,
-                        description: event.target.value,
-                      }))}
-                    />
-                  </label>
-                </div>
-                {!isNew ? (
-                  <span className={styles.fieldHint}>
-                    {t('plugins.personas.editor.idReadonlyHint')}
-                  </span>
-                ) : null}
-
-                <div className={styles.advancedSection}>
-                  <button
-                    type="button"
-                    className={styles.advancedToggle}
-                    aria-expanded={advancedOpen}
-                    onClick={() => setAdvancedOpen((open) => !open)}
-                  >
-                    <ChevronRight
-                      size={13}
-                      className={`${styles.chevronIcon} ${
-                        advancedOpen ? styles.chevronOpen : ''
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span>{t('plugins.personas.editor.advancedTitle')}</span>
-                    {advancedConfiguredCount > 0 ? (
-                      <span className={styles.advancedBadge}>{advancedConfiguredCount}</span>
-                    ) : null}
-                  </button>
-                  {advancedOpen ? (
-                    <div className={styles.advancedBody}>
-                      <div className={styles.formRow}>
-                        <label className={`${styles.fieldGroup} ${styles.fieldGroupNarrow}`}>
-                          <span className={styles.fieldLabel}>
-                            {t('plugins.personas.editor.sortOrderLabel')}
-                          </span>
-                          <InputNumber
-                            className={styles.fieldInput}
-                            value={draft.sortOrder ?? undefined}
-                            precision={0}
-                            step={1}
-                            placeholder={t('plugins.personas.editor.sortOrderPlaceholder')}
-                            onChange={(value) => setDraft((current) => ({
-                              ...current,
-                              sortOrder: typeof value === 'number' ? value : null,
-                            }))}
-                          />
-                        </label>
-                        <label className={styles.fieldGroup}>
-                          <span className={styles.fieldLabel}>
-                            {t('plugins.personas.editor.harnessLabel')}
-                          </span>
-                          <Input
-                            value={draft.harnessText}
-                            autoComplete="off"
-                            spellCheck={false}
-                            placeholder={t('plugins.personas.editor.harnessPlaceholder')}
-                            className={styles.fieldInput}
-                            onChange={(event) => setDraft((current) => ({
-                              ...current,
-                              harnessText: event.target.value,
-                            }))}
-                          />
-                        </label>
-                        <label className={styles.fieldGroup}>
-                          <span className={styles.fieldLabel}>
-                            {t('plugins.personas.editor.modelLabel')}
-                          </span>
-                          <Input
-                            value={draft.modelText}
-                            autoComplete="off"
-                            spellCheck={false}
-                            placeholder={t('plugins.personas.editor.modelPlaceholder')}
-                            className={styles.fieldInput}
-                            onChange={(event) => setDraft((current) => ({
-                              ...current,
-                              modelText: event.target.value,
-                            }))}
-                          />
-                        </label>
-                      </div>
-                      <span className={styles.fieldHint}>
-                        {t('plugins.personas.editor.advancedHint')}
-                      </span>
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className={styles.bodyField}>
-                  <span className={styles.fieldLabel}>
-                    {t('plugins.personas.editor.bodyLabel')}
-                  </span>
-                  <MarkdownEditor
-                    key={isNew ? '__new__' : (selectedId ?? '__none__')}
-                    value={draft.body}
-                    height={380}
-                    minHeight={260}
-                    maxHeight={680}
-                    resizable
-                    placeholder={t('plugins.personas.editor.bodyPlaceholder')}
-                    className={styles.bodyEditor}
-                    onChange={(nextValue) => {
-                      setDraft((current) => ({ ...current, body: nextValue }));
-                      // Same affordance the old paste handler had, now also
-                      // covering frontmatter typed or pasted into the editor.
-                      if (nextValue.trimStart().startsWith('---')) {
-                        const parsed = parsePersonaFrontmatter(nextValue);
-                        if (parsed.hasFrontmatter) {
-                          setFrontmatterHint((current) => current ?? parsed);
-                        }
-                      }
-                    }}
-                  />
-                  {frontmatterHint ? (
-                    <div className={styles.frontmatterBar}>
-                      <TriangleAlert size={14} aria-hidden="true" />
-                      <span className={styles.frontmatterText}>
-                        {t('plugins.personas.editor.frontmatterDetected')}
-                      </span>
-                      <button
-                        type="button"
-                        className={styles.textButton}
-                        onClick={applyFrontmatter}
-                      >
-                        {t('plugins.personas.editor.frontmatterApply')}
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.textButton}
-                        onClick={() => setFrontmatterHint(null)}
-                      >
-                        {t('plugins.personas.editor.frontmatterIgnore')}
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-
-                {formError ? <div className={styles.formError}>{formError}</div> : null}
-          </Drawer>
+            onDelete={handleDelete}
+            onPush={handlePush}
+            onPreview={handlePreview}
+            onSave={(activate) => void saveDraft(activate)}
+            onDraftChange={setDraft}
+            onAdvancedOpenChange={setAdvancedOpen}
+            onBodyChange={handleBodyChange}
+            onApplyFrontmatter={applyFrontmatter}
+            onIgnoreFrontmatter={() => setFrontmatterHint(null)}
+          />
         </div>
       )}
 
