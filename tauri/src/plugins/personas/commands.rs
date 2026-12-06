@@ -361,11 +361,13 @@ pub async fn plugins_persona_upsert(
     input: PersonaRecord,
     allow_overwrite: Option<bool>,
 ) -> Result<PersonaRecord, String> {
+    // Hold the same lock as settings saves for the whole read-modify-sync
+    // flow: a persona write must never race a stale settings snapshot.
+    let _sync_guard = manager.personas().lock_sync().await;
     let saved = upsert_persona_with_options(manager.db(), input, allow_overwrite.unwrap_or(true))?;
     refresh_persona_runtime(&manager);
     let settings = get_persona_settings(manager.db())?;
     if settings.active_persona_id.as_deref() == Some(saved.id.as_str()) {
-        let _sync_guard = manager.personas().lock_sync().await;
         sync_active_persona_to_prompts_if_enabled(&app, &settings).await;
     }
     emit_persona_changed(&app);
@@ -378,6 +380,7 @@ pub async fn plugins_persona_delete(
     app: tauri::AppHandle,
     id: String,
 ) -> Result<(), String> {
+    let _sync_guard = manager.personas().lock_sync().await;
     let previous_settings = get_persona_settings(manager.db())?;
     delete_persona(manager.db(), &id)?;
     refresh_persona_runtime(&manager);
@@ -385,7 +388,6 @@ pub async fn plugins_persona_delete(
         // Deleting the active persona falls back to another one; mirror that
         // fallback into the synced CLI prompts.
         let settings = get_persona_settings(manager.db())?;
-        let _sync_guard = manager.personas().lock_sync().await;
         sync_active_persona_to_prompts_if_enabled(&app, &settings).await;
     }
     emit_persona_changed(&app);
@@ -483,6 +485,9 @@ pub async fn plugins_persona_import(
     app: tauri::AppHandle,
     input: PersonaImportInput,
 ) -> Result<PersonaImportResult, String> {
+    // Import writes personas and may persist the GitHub mirror; share the
+    // settings lock so a concurrent save cannot interleave a stale snapshot.
+    let _sync_guard = manager.personas().lock_sync().await;
     let overwrite = input.overwrite.unwrap_or(true);
     let result = match input.kind.trim().to_ascii_lowercase().as_str() {
         "markdown" => import_from_markdown(
@@ -528,7 +533,6 @@ pub async fn plugins_persona_import(
     if let Some(active_id) = settings.active_persona_id.as_deref() {
         let overwrote_active = result.imported.iter().any(|entry| entry.id == active_id);
         if overwrote_active {
-            let _sync_guard = manager.personas().lock_sync().await;
             sync_active_persona_to_prompts_if_enabled(&app, &settings).await;
         }
     }

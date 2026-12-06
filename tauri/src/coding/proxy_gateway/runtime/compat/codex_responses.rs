@@ -139,7 +139,8 @@ pub(crate) fn strip_codex_openai_only_request_fields(body: &mut Value) -> bool {
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let keeps_encrypted_content = matches!(item_type, "reasoning" | "compaction");
+            let keeps_encrypted_content = item_type == "reasoning"
+                || super::codex_remote_compaction::is_compaction_item_type(item_type);
             let is_function_call = item_type == "function_call";
             if !keeps_encrypted_content {
                 changed |= item_obj.remove("encrypted_content").is_some();
@@ -1291,6 +1292,8 @@ mod tests {
                 {"type": "configuration_update", "reasoning": {"effort": "high"}},
                 {"type": "reasoning", "encrypted_content": "keep-reasoning", "internal_chat_message_metadata_passthrough": {"x": 1}},
                 {"type": "compaction", "encrypted_content": "keep-compaction"},
+                {"type": "compaction_summary", "encrypted_content": "keep-compaction-summary"},
+                {"type": "context_compaction", "encrypted_content": "keep-context-compaction"},
                 {"type": "message", "role": "assistant", "encrypted_content": "drop-me", "content": [{"type": "output_text", "text": "ok"}]},
                 {"type": "function_call", "call_id": "c1", "name": "run", "arguments": "{}", "encrypted_function_args": "secret", "encrypted_content": "drop"}
             ]
@@ -1301,13 +1304,15 @@ mod tests {
         assert!(body.get("stream_options").is_none());
         assert!(body.get("access_programs").is_none());
         let input = body["input"].as_array().unwrap();
-        assert_eq!(input.len(), 4);
+        assert_eq!(input.len(), 6);
         assert_eq!(input[0]["encrypted_content"], "keep-reasoning");
         assert!(input[0].get("internal_chat_message_metadata_passthrough").is_none());
         assert_eq!(input[1]["encrypted_content"], "keep-compaction");
-        assert!(input[2].get("encrypted_content").is_none());
-        assert!(input[3].get("encrypted_function_args").is_none());
-        assert!(input[3].get("encrypted_content").is_none());
+        assert_eq!(input[2]["encrypted_content"], "keep-compaction-summary");
+        assert_eq!(input[3]["encrypted_content"], "keep-context-compaction");
+        assert!(input[4].get("encrypted_content").is_none());
+        assert!(input[5].get("encrypted_function_args").is_none());
+        assert!(input[5].get("encrypted_content").is_none());
     }
 
     #[test]

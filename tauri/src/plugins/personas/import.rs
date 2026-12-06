@@ -12,7 +12,7 @@ use crate::db::SqliteDbState;
 use crate::plugins::PluginManagerState;
 
 use super::store::{
-    get_persona, get_persona_settings, persist_github_mirror, upsert_persona,
+    get_persona, get_persona_settings, persist_github_mirror, split_frontmatter, upsert_persona,
 };
 use super::types::{
     AgentPurgeDetection, ParsedPersona, PersonaImportEntry, PersonaImportError,
@@ -37,6 +37,9 @@ const IGNORED_PERSONA_FILES: &[&str] = &[
 pub(super) const MAX_GITHUB_PERSONA_FILES: usize = 100;
 /// A single imported markdown file is capped at 512 KiB.
 pub(super) const MAX_GITHUB_PERSONA_FILE_BYTES: usize = 512 * 1024;
+/// Base64 blob JSON carries the file plus envelope overhead; 1 MiB still
+/// bounds it without rejecting a valid 512 KiB document.
+const MAX_GITHUB_PERSONA_BLOB_BYTES: usize = 1024 * 1024;
 
 fn is_ignored_persona_file(lower_name: &str) -> bool {
     IGNORED_PERSONA_FILES.contains(&lower_name)
@@ -197,15 +200,8 @@ fn sanitize_persona_id(raw_id: &str, fallback_name: &str) -> String {
 /// Parse a persona markdown document: YAML frontmatter plus body.
 pub fn parse_persona_markdown(raw: &str, fallback_id: &str) -> ParsedPersona {
     let normalized = raw.replace("\r\n", "\n");
-    let mut metadata = HashMap::new();
-    let mut body = normalized.as_str();
-
-    if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            metadata = parse_frontmatter(rest[..end].trim());
-            body = rest[end + 4..].trim_start_matches('\n');
-        }
-    }
+    let (head, body) = split_frontmatter(&normalized);
+    let metadata = head.map(parse_frontmatter).unwrap_or_default();
 
     let raw_id = metadata
         .get("id")
@@ -895,6 +891,38 @@ enum GithubFileFetch {
     Unavailable,
 }
 
+enum CappedBodyError {
+    TooLarge,
+    Unavailable,
+}
+
+/// Read a response body chunk by chunk, aborting as soon as it exceeds
+/// `max_bytes`. `content_length` is only a fast path: a missing or lying
+/// header cannot make the read unbounded.
+async fn read_response_bytes_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CappedBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(CappedBodyError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| CappedBodyError::Unavailable)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CappedBodyError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn fetch_github_text(
     client: &reqwest::Client,
     url: &str,
@@ -912,21 +940,13 @@ async fn fetch_github_text(
     if !response.status().is_success() {
         return GithubFileFetch::Unavailable;
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_GITHUB_PERSONA_FILE_BYTES as u64)
-    {
-        return GithubFileFetch::TooLarge;
-    }
-    let Ok(bytes) = response.bytes().await else {
-        return GithubFileFetch::Unavailable;
-    };
-    if bytes.len() > MAX_GITHUB_PERSONA_FILE_BYTES {
-        return GithubFileFetch::TooLarge;
-    }
-    match String::from_utf8(bytes.to_vec()) {
-        Ok(text) => GithubFileFetch::Loaded(text),
-        Err(_) => GithubFileFetch::Unavailable,
+    match read_response_bytes_capped(response, MAX_GITHUB_PERSONA_FILE_BYTES).await {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => GithubFileFetch::Loaded(text),
+            Err(_) => GithubFileFetch::Unavailable,
+        },
+        Err(CappedBodyError::TooLarge) => GithubFileFetch::TooLarge,
+        Err(CappedBodyError::Unavailable) => GithubFileFetch::Unavailable,
     }
 }
 
@@ -1070,30 +1090,35 @@ pub async fn import_from_github(
         if content.is_none() && file_error.is_none() {
             if let Some(git_url) = item.get("git_url").and_then(Value::as_str) {
                 let url = apply_github_mirror(git_url, &effective_mirror);
-                if let Ok(blob_response) = client.get(&url).headers(headers.clone()).send().await
-                {
+                if let Ok(blob_response) = client.get(&url).headers(headers.clone()).send().await {
                     if blob_response.status().is_success() {
-                        if blob_response
-                            .content_length()
-                            .is_some_and(|length| {
-                                length > (MAX_GITHUB_PERSONA_FILE_BYTES as u64).saturating_mul(2)
-                            })
+                        match read_response_bytes_capped(
+                            blob_response,
+                            MAX_GITHUB_PERSONA_BLOB_BYTES,
+                        )
+                        .await
                         {
-                            file_error = Some(format!(
-                                "File exceeds the {} KiB per-file limit",
-                                MAX_GITHUB_PERSONA_FILE_BYTES / 1024
-                            ));
-                        } else if let Ok(blob) = blob_response.json::<Value>().await {
-                            if let Some(decoded) = decode_github_blob(&blob) {
-                                if decoded.len() > MAX_GITHUB_PERSONA_FILE_BYTES {
-                                    file_error = Some(format!(
-                                        "File exceeds the {} KiB per-file limit",
-                                        MAX_GITHUB_PERSONA_FILE_BYTES / 1024
-                                    ));
-                                } else {
-                                    content = Some(decoded);
+                            Ok(bytes) => {
+                                if let Ok(blob) = serde_json::from_slice::<Value>(&bytes) {
+                                    if let Some(decoded) = decode_github_blob(&blob) {
+                                        if decoded.len() > MAX_GITHUB_PERSONA_FILE_BYTES {
+                                            file_error = Some(format!(
+                                                "File exceeds the {} KiB per-file limit",
+                                                MAX_GITHUB_PERSONA_FILE_BYTES / 1024
+                                            ));
+                                        } else {
+                                            content = Some(decoded);
+                                        }
+                                    }
                                 }
                             }
+                            Err(CappedBodyError::TooLarge) => {
+                                file_error = Some(format!(
+                                    "File exceeds the {} KiB per-file limit",
+                                    MAX_GITHUB_PERSONA_FILE_BYTES / 1024
+                                ));
+                            }
+                            Err(CappedBodyError::Unavailable) => {}
                         }
                     }
                 }

@@ -1262,7 +1262,9 @@ fn weights_revision(path: &Path) -> String {
         hasher.update(metadata.len().to_le_bytes());
         if let Ok(modified) = metadata.modified() {
             if let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) {
-                hasher.update(age.as_secs().to_le_bytes());
+                // Nanosecond mtime so a same-second weight replacement still
+                // invalidates the cross-request cache.
+                hasher.update(age.as_nanos().to_le_bytes());
             }
         }
     }

@@ -93,6 +93,20 @@ test('stripPersonaFrontmatter only closes on a complete --- line', () => {
   );
 });
 
+test('plain --- rules are ordinary markdown, not frontmatter', () => {
+  const raw = '---\n第一节\n---\n第二节';
+  assert.equal(stripPersonaFrontmatter(raw), raw);
+  const parsed = parsePersonaFrontmatter(raw);
+  assert.equal(parsed.hasFrontmatter, false);
+  assert.equal(parsed.body, raw);
+  assert.equal(parsed.name, '');
+
+  // A delimiter block with only a list still counts as metadata.
+  const listed = parsePersonaFrontmatter('---\nharness:\n  - codex\n---\n正文');
+  assert.equal(listed.hasFrontmatter, true);
+  assert.deepEqual(listed.harness, ['codex']);
+});
+
 test('parsePersonaFrontmatter extracts id, name, description and order', () => {
   const parsed = parsePersonaFrontmatter([
     '---',

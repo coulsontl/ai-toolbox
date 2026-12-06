@@ -760,6 +760,62 @@ fn truncated_model_scan_keeps_its_spans_and_does_not_block() {
     assert_eq!(detail.model_failed.as_deref(), Some("truncated"));
 }
 
+/// A batch that only reports truncation stays enabled, so texts outside the
+/// prefetched batch are scanned one by one later. A broken result there must
+/// still fail the request closed even though `truncated` was recorded first.
+struct TruncatedThenBrokenDetector;
+
+impl ModelDetector for TruncatedThenBrokenDetector {
+    fn scan(
+        &self,
+        _text: &str,
+        _min_score: f32,
+        _budget: Duration,
+    ) -> Result<models::ModelScan, models::PrivacyModelError> {
+        Err(models::PrivacyModelError::Inference("boom".into()))
+    }
+
+    fn scan_batch(
+        &self,
+        texts: &[&str],
+        _min_score: f32,
+        _budget: Duration,
+    ) -> Result<Vec<models::ModelScan>, models::PrivacyModelError> {
+        Ok(texts
+            .iter()
+            .map(|_| models::ModelScan {
+                spans: Vec::new(),
+                timed_out: false,
+                truncated: true,
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn broken_model_scan_after_truncation_fails_closed_with_the_real_code() {
+    let detector: Arc<dyn ModelDetector> = Arc::new(TruncatedThenBrokenDetector);
+    let runtime = runtime_with_model(model_settings(), detector);
+    let request = request(&runtime, "truncated-then-broken");
+    // One text more than the prefetch batch cap forces a per-text scan after
+    // the batch has recorded `truncated`.
+    let messages: Vec<Value> = (0..=MAX_MODEL_CACHE_TEXTS)
+        .map(|index| {
+            json!({
+                "role": "user",
+                "content": format!("message {index} alice@example.com"),
+            })
+        })
+        .collect();
+    let body = serde_json::to_vec(&json!({ "messages": messages })).unwrap();
+
+    let error = request
+        .prepare(&body, "p")
+        .expect_err("a broken scan must fail closed even after truncation");
+    assert_eq!(error, "privacy_model_failed: inference");
+    assert_eq!(request.detail().model_failed.as_deref(), Some("inference"));
+}
+
 #[test]
 fn model_timeout_keeps_rule_matches_and_does_not_block() {
     let mut settings = model_settings();

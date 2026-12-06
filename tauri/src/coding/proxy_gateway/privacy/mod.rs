@@ -358,7 +358,12 @@ struct ModelRequestCache {
     started: Option<Instant>,
     disabled: bool,
     used: Option<String>,
-    failed: Option<String>,
+    /// A broken outcome (unavailable/load/inference) that must fail the
+    /// request closed. Kept separately from `busy` so an earlier truncation or
+    /// timeout can never mask a later broken error.
+    broken: Option<String>,
+    /// A busy outcome (timeout/truncated) that leaves the request usable.
+    busy: Option<String>,
     spans: HashMap<[u8; 32], Vec<models::ModelSpan>>,
 }
 
@@ -369,13 +374,35 @@ impl ModelRequestCache {
             started: None,
             disabled: false,
             used: None,
-            failed: None,
+            broken: None,
+            busy: None,
             spans: HashMap::new(),
         }
     }
 
     fn summary(&self) -> (Option<String>, Option<String>) {
-        (self.used.clone(), self.failed.clone())
+        // Broken outcomes win: the detail must report the real failing code
+        // even when an earlier truncated/timeout result is also recorded.
+        (
+            self.used.clone(),
+            self.broken.clone().or_else(|| self.busy.clone()),
+        )
+    }
+
+    fn record_broken(&mut self, code: &str) {
+        self.disabled = true;
+        if self.broken.is_none() {
+            self.broken = Some(code.to_string());
+        }
+    }
+
+    fn record_busy(&mut self, code: &str) {
+        if code == "timeout" {
+            self.disabled = true;
+        }
+        if self.busy.is_none() || code == "timeout" {
+            self.busy = Some(code.to_string());
+        }
     }
 
     /// Remaining request budget, or `None` once the budget is exhausted. An
@@ -384,10 +411,7 @@ impl ModelRequestCache {
         let started = *self.started.get_or_insert_with(Instant::now);
         let elapsed = started.elapsed();
         if elapsed >= self.budget {
-            self.disabled = true;
-            if self.failed.is_none() {
-                self.failed = Some("timeout".into());
-            }
+            self.record_busy("timeout");
             return None;
         }
         Some(self.budget - elapsed)
@@ -431,9 +455,9 @@ fn is_busy_model_failure(code: &str) -> bool {
     matches!(code, "timeout" | "truncated")
 }
 
-/// Store one scan result and record request-level pressure. Broken errors leave
-/// `failed` set so the request-mode caller can fail closed; timeout and
-/// truncated results remain usable.
+/// Store one scan result and record request-level pressure. Broken errors are
+/// recorded independently of busy outcomes so the request-mode caller always
+/// fails closed, even when a truncation or timeout was seen first.
 fn apply_model_scan(
     cache: &Mutex<ModelRequestCache>,
     model_name: &str,
@@ -451,10 +475,9 @@ fn apply_model_scan(
                 cache.used = Some(model_name.to_string());
                 cache.insert(key, scan.spans.clone());
                 if timed_out {
-                    cache.disabled = true;
-                    cache.failed = Some("timeout".into());
-                } else if truncated && cache.failed.is_none() {
-                    cache.failed = Some("truncated".into());
+                    cache.record_busy("timeout");
+                } else if truncated {
+                    cache.record_busy("truncated");
                 }
             }
             if timed_out {
@@ -465,25 +488,19 @@ fn apply_model_scan(
             scan.spans
         }
         Err(error) => {
-            let code = model_error_code(&error).to_string();
+            let code = model_error_code(&error);
             let mut cache = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // A timeout is busy, not broken: keep the spans collected so far
             // and let the rules cover the remainder. Any other detector error
-            // is recorded for the strict request-mode check.
+            // is broken and unconditionally wins over a busy outcome.
             if code == "timeout" {
-                cache.disabled = true;
-                if cache.failed.is_none() {
-                    cache.failed = Some(code.clone());
-                }
+                cache.record_busy(code);
                 drop(cache);
                 models::note_scan_timeout();
             } else {
-                cache.disabled = true;
-                if cache.failed.is_none() {
-                    cache.failed = Some(code);
-                }
+                cache.record_broken(code);
             }
             Vec::new()
         }
@@ -2216,37 +2233,22 @@ impl PrivacyRuntime {
 
 /// Pre-scan for `route_to`: reports whether a real request pass would mask a
 /// value without producing placeholders, writing mappings or recording request
-/// detail. Model spans come from the prefetched request cache, so the later
-/// real redaction does not scan the same text twice.
+/// detail. It deliberately records no hits: the documented `route_to` contract
+/// keeps `PrivacyDetail.hits` empty. Model spans come from the prefetched
+/// request cache, so the later real redaction does not scan the same text twice.
 struct RouteScan<'a> {
     request: &'a PrivacyRequest,
     masked: bool,
     blocked: bool,
-    hits: Vec<PrivacyHit>,
-    seen: HashSet<String>,
 }
 
 impl RouteScan<'_> {
-    fn record(&mut self, text: &str, found: &SelectedMatch) {
-        let action = self.request.policy.action_for(&found.kind);
-        match action {
+    fn record(&mut self, found: &SelectedMatch) {
+        match self.request.policy.action_for(&found.kind) {
             PrivacyAction::Mask => self.masked = true,
             PrivacyAction::Block => self.blocked = true,
             PrivacyAction::Warn => {}
         }
-        let original = &text[found.start..found.end];
-        if self.hits.len() >= MAX_HITS || !self.seen.insert(original.to_string()) {
-            return;
-        }
-        self.hits.push(PrivacyHit {
-            placeholder: String::new(),
-            kind: found.kind.clone(),
-            rule_id: found.rule_id.clone(),
-            by: found.by.to_string(),
-            action: action_name(action).to_string(),
-            preview: preview_of(&found.kind, original),
-            original_len: original.chars().count(),
-        });
     }
 }
 
@@ -2268,7 +2270,7 @@ impl payload::TextOps for RouteScan<'_> {
             .select_matches(text, credential, &mapping, &model_spans)?;
         drop(mapping);
         for found in &selected {
-            self.record(text, found);
+            self.record(found);
             if self.blocked {
                 break;
             }
@@ -2280,32 +2282,9 @@ impl payload::TextOps for RouteScan<'_> {
         if self.blocked {
             return Ok(text.to_string());
         }
-        let known = {
-            let mapping = self
-                .request
-                .mappings
-                .lock()
-                .map_err(|_| "privacy_state_unavailable")?;
-            mapping.known_spans(text, &placeholder_ranges(text))
-        };
         let remapped = self.request.remap_known_values(text)?;
         if remapped != text {
             self.masked = true;
-            for (_start, _end, original, kind) in known {
-                if self.hits.len() >= MAX_HITS || !self.seen.insert(original.clone()) {
-                    continue;
-                }
-                let preview = preview_of(&kind, &original);
-                self.hits.push(PrivacyHit {
-                    placeholder: String::new(),
-                    kind,
-                    rule_id: "known_values".to_string(),
-                    by: "known".to_string(),
-                    action: "mask".to_string(),
-                    preview,
-                    original_len: original.chars().count(),
-                });
-            }
         }
         Ok(remapped)
     }
@@ -2591,20 +2570,19 @@ impl PrivacyRequest {
         // A pass that already failed must not scan again: broken errors keep
         // failing closed, and a timed-out pass keeps its partial results.
         // Truncation leaves the cache enabled so other texts can still scan.
-        let (previous_failure, disabled) = {
+        let (previous_broken, previous_busy, disabled) = {
             let cache = self
                 .model_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cache.failed.clone(), cache.disabled)
+            (cache.broken.clone(), cache.busy.clone(), cache.disabled)
         };
-        if let Some(code) = previous_failure {
-            if is_busy_model_failure(&code) {
-                if disabled {
-                    return Ok(());
-                }
-            } else {
-                return Err(self.record_model_failure(&code));
+        if let Some(code) = previous_broken {
+            return Err(self.record_model_failure(&code));
+        }
+        if let Some(code) = previous_busy {
+            if is_busy_model_failure(&code) && disabled {
+                return Ok(());
             }
         }
         let remaining = {
@@ -2640,10 +2618,9 @@ impl PrivacyRequest {
                         cache.insert(text_digest(text), scan.spans);
                     }
                     if timed_out {
-                        cache.disabled = true;
-                        cache.failed = Some("timeout".into());
-                    } else if truncated && cache.failed.is_none() {
-                        cache.failed = Some("truncated".into());
+                        cache.record_busy("timeout");
+                    } else if truncated {
+                        cache.record_busy("truncated");
                     }
                 }
                 if timed_out {
@@ -2663,10 +2640,7 @@ impl PrivacyRequest {
                         .model_cache
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.disabled = code == "timeout";
-                    if cache.failed.is_none() {
-                        cache.failed = Some(code.to_string());
-                    }
+                    cache.record_busy(code);
                     Ok(())
                 } else {
                     Err(self.record_model_failure(code))
@@ -2678,20 +2652,20 @@ impl PrivacyRequest {
     /// Record `code` once and return the only error text the request path may
     /// expose: no request text, model output or plugin stderr ever appears.
     fn record_model_failure(&self, code: &str) -> String {
-        if let Ok(mut state) = self.state.lock() {
-            if state.detail.model_failed.is_none() {
-                state.detail.model_failed = Some(code.to_string());
-            }
-        }
         let mut cache = self
             .model_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache.failed.is_none() {
-            cache.disabled = true;
-            cache.failed = Some(code.to_string());
+        cache.record_broken(code);
+        // The first broken outcome wins, so the error and the request detail
+        // always name the same stable code.
+        let code = cache.broken.clone().unwrap_or_else(|| code.to_string());
+        drop(cache);
+        if let Ok(mut state) = self.state.lock() {
+            if state.detail.model_failed.is_none() {
+                state.detail.model_failed = Some(code.clone());
+            }
         }
-        let code = cache.failed.clone().unwrap_or_else(|| code.to_string());
         format!("privacy_model_failed: {code}")
     }
 
@@ -2703,17 +2677,15 @@ impl PrivacyRequest {
         &self,
         spans: Vec<models::ModelSpan>,
     ) -> Result<Vec<models::ModelSpan>, String> {
-        let failed = self
+        let broken = self
             .model_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .failed
+            .broken
             .clone();
-        match failed {
-            Some(code) if !is_busy_model_failure(&code) => {
-                Err(format!("privacy_model_failed: {code}"))
-            }
-            _ => Ok(spans),
+        match broken {
+            Some(code) => Err(format!("privacy_model_failed: {code}")),
+            None => Ok(spans),
         }
     }
 
@@ -2805,41 +2777,28 @@ impl PrivacyRequest {
     /// `route_to` can never bypass a blocked value.
     pub(crate) fn route_to_would_mask(&self, body: &[u8]) -> Result<bool, String> {
         // A broken model is folded into "would not mask" here; the later
-        // `prepare` runs the same scan and fails the request closed.
-        Ok(self.scan_route_to_hits(body).unwrap_or(None).is_some())
+        // `prepare` runs the same scan and fails the request closed. The
+        // pre-scan never records hits, so `PrivacyDetail.hits` stays empty.
+        Ok(self.scan_route_to_would_mask(body).unwrap_or(false))
     }
 
-    /// Pre-scan summary for observability. Returns `Some(hits)` only when the
-    /// request would mask at least one value and no block action fired; the
-    /// hits are deduplicated by original value and carry no placeholders. The
-    /// request stays routed away from redaction, so `PrivacyDetail.hits` can
-    /// still explain why.
-    pub(crate) fn scan_route_to_hits(
-        &self,
-        body: &[u8],
-    ) -> Result<Option<Vec<PrivacyHit>>, String> {
+    fn scan_route_to_would_mask(&self, body: &[u8]) -> Result<bool, String> {
         let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-            return Ok(None);
+            return Ok(false);
         };
         if !value.is_object() {
-            return Ok(None);
+            return Ok(false);
         }
         self.prefetch_model_spans(&mut value)?;
         let mut scan = RouteScan {
             request: self,
             masked: false,
             blocked: false,
-            hits: Vec::new(),
-            seen: HashSet::new(),
         };
         if payload::transform(&mut value, &mut scan, false).is_err() {
-            return Ok(None);
+            return Ok(false);
         }
-        if scan.masked && !scan.blocked {
-            Ok(Some(scan.hits))
-        } else {
-            Ok(None)
-        }
+        Ok(scan.masked && !scan.blocked)
     }
 
     fn first_blocked_value(&self, value: &mut Value) -> Result<Option<(String, String)>, String> {

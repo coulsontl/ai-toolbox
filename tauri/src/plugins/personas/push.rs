@@ -571,26 +571,29 @@ impl NativePromptAdapter for AgentPromptAdapter {
 
 /// Preserve a hand-written live prompt before it is replaced: create a backup
 /// preset but do not apply it, so the user can restore the original later.
+///
+/// The backup is only needed while the local `__local__` preset is the one in
+/// use. Other stored DB presets are irrelevant: an unapplied preset must not
+/// stop a backup of the hand-written prompt the user is actually running.
 pub(super) fn local_backup_content<V: PromptPresetView>(
     configs: &[V],
     persona_bodies: &HashSet<String>,
 ) -> Option<String> {
-    let has_db_preset = configs
+    if configs
         .iter()
-        .any(|config| config.preset_id() != LOCAL_CONFIG_ID);
-    if has_db_preset {
+        .any(|config| config.preset_name() == ORIGINAL_LOCAL_BACKUP_NAME)
+    {
         return None;
     }
-    configs
-        .iter()
-        .find(|config| config.preset_id() == LOCAL_CONFIG_ID)
-        .and_then(|config| {
-            let content = config.preset_content().trim();
-            let already_persona = config.preset_name().starts_with(PERSONA_PRESET_PREFIX)
-                || config.preset_name() == ORIGINAL_LOCAL_BACKUP_NAME
-                || persona_bodies.contains(content);
-            (!content.is_empty() && !already_persona).then(|| content.to_string())
-        })
+    let applied = configs.iter().find(|config| config.preset_is_applied())?;
+    if applied.preset_id() != LOCAL_CONFIG_ID {
+        return None;
+    }
+    let content = applied.preset_content().trim();
+    let already_persona = applied.preset_name().starts_with(PERSONA_PRESET_PREFIX)
+        || applied.preset_name() == ORIGINAL_LOCAL_BACKUP_NAME
+        || persona_bodies.contains(content);
+    (!content.is_empty() && !already_persona).then(|| content.to_string())
 }
 
 async fn push_native_with_adapter<A: NativePromptAdapter>(
