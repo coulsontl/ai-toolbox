@@ -471,7 +471,6 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 | `longcat` | `longcat` | Chat content array | Claude `anthropic*`/`openai_responses`；Codex/Gemini/Grok `openai_responses*`/`anthropic_messages` |
 | `mimo` / `mimo_token_plan` | `mimo` | Anthropic tool thinking | Claude `anthropic*`/`openai_responses`；Codex/Gemini/Grok `openai_responses*`/`anthropic_messages` |
 | `openrouter` | `openrouter` | reasoning object/field | Claude/Codex/Gemini/Grok 都是 `openai_chat*` |
-| `martllm` | `martllm` | — | Claude `anthropic*`/`openai_chat`；Codex/Gemini/Grok `openai_chat*` |
 | `siliconflow_cn` / `siliconflow_en` | `siliconflow` | Codex Chat `enable_thinking` | Codex/Gemini/Grok `openai_chat*` |
 | `stepfun_cn` / `stepfun_ai` | `stepfun` | Codex Chat low/high effort | Codex/Gemini/Grok `openai_chat*` |
 | `minimax_cn` / `minimax_global` | `minimax` | Codex Chat `reasoning_split` | Claude `anthropic*`/`openai_chat`；Codex/Gemini/Grok `openai_chat*`/`anthropic_messages` |
