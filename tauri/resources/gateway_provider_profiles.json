@@ -2006,6 +2006,95 @@
       }
     },
     {
+      "id": "worldrouter",
+      "providerType": "worldrouter",
+      "label": "WorldRouter",
+      "category": "aggregator",
+      "aliases": ["worldrouter", "world-router"],
+      "tools": {
+        "claude": {
+          "defaultEndpointId": "anthropic",
+          "endpoints": [
+            {
+              "id": "anthropic",
+              "label": "Anthropic",
+              "apiFormat": "anthropic",
+              "baseUrl": "https://inference-api.worldrouter.ai",
+              "models": {
+                "primary": "claude-sonnet-4-6:value-lite",
+                "haiku": "claude-haiku-5-5:value-lite",
+                "sonnet": "claude-sonnet-4-6:value-lite",
+                "opus": "claude-opus-5-5:value-lite"
+              }
+            },
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://inference-api.worldrouter.ai/v1",
+              "model": "claude-sonnet-4-6:value-lite"
+            }
+          ]
+        },
+        "claude_desktop": {
+          "defaultEndpointId": "anthropic",
+          "endpoints": [
+            {
+              "id": "anthropic",
+              "label": "Anthropic",
+              "apiFormat": "anthropic",
+              "baseUrl": "https://inference-api.worldrouter.ai",
+              "models": {
+                "primary": "claude-sonnet-4-6:value-lite",
+                "haiku": "claude-haiku-5-5:value-lite",
+                "sonnet": "claude-sonnet-4-6:value-lite",
+                "opus": "claude-opus-5-5:value-lite"
+              }
+            }
+          ]
+        },
+        "codex": {
+          "defaultEndpointId": "openai_chat",
+          "endpoints": [
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://inference-api.worldrouter.ai/v1",
+              "configProviderId": "worldrouter",
+              "model": "deepseek-v4-flash"
+            }
+          ]
+        },
+        "gemini": {
+          "defaultEndpointId": "openai_chat",
+          "endpoints": [
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://inference-api.worldrouter.ai/v1",
+              "configProviderId": "worldrouter",
+              "model": "deepseek-v4-flash"
+            }
+          ]
+        },
+        "grok": {
+          "defaultEndpointId": "openai_chat",
+          "endpoints": [
+            {
+              "id": "openai_chat",
+              "label": "OpenAI Chat",
+              "apiFormat": "openai_chat",
+              "baseUrl": "https://inference-api.worldrouter.ai/v1",
+              "configProviderId": "worldrouter",
+              "model": "deepseek-v4-flash"
+            }
+          ]
+        }
+      }
+    },
+    {
       "id": "siliconflow_cn",
       "providerType": "siliconflow",
       "label": "SiliconFlow",
