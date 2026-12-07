@@ -17,6 +17,7 @@ use super::commands::{
     apply_config_internal, get_codex_root_dir_from_db_async, get_codex_root_dir_without_db,
 };
 use super::constants::CODEX_LOCAL_PROVIDER_ID;
+use super::login_stash;
 use super::types::{CodexCredits, CodexOfficialAccount, CodexOfficialAccountContent, CodexProvider};
 use crate::coding::db_id::db_new_id;
 use crate::db::helpers::{
@@ -48,6 +49,8 @@ static OAUTH_REFRESH_CACHE: LazyLock<
     AsyncMutex<HashMap<String, (std::time::Instant, OAuthTokenResponse)>>,
 > = LazyLock::new(|| AsyncMutex::new(HashMap::new()));
 static DEVICE_AUTH_SESSIONS: LazyLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static BROWSER_OAUTH_SESSIONS: LazyLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Test-only endpoint override so the OAuth exchange and usage request can be
@@ -143,6 +146,14 @@ pub struct CodexDeviceAuthStartResult {
     pub user_code: String,
     pub expires_at: i64,
     pub poll_interval_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexBrowserOAuthStartResult {
+    pub session_id: String,
+    pub authorize_url: String,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,11 +302,6 @@ fn build_codex_authorize_url(redirect_uri: &str, state: &str, code_challenge: &s
     authorize_url
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
-    tauri_plugin_opener::open_url(url, None::<&str>)
-        .map_err(|error| format!("Failed to open OAuth login page: {error}"))
-}
-
 fn bind_oauth_listener() -> Result<(TcpListener, u16), String> {
     let listener = TcpListener::bind(("127.0.0.1", CODEX_OAUTH_DEFAULT_PORT))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
@@ -307,14 +313,20 @@ fn bind_oauth_listener() -> Result<(TcpListener, u16), String> {
     Ok((listener, port))
 }
 
-fn wait_for_oauth_callback(listener: TcpListener, state: &str) -> Result<String, String> {
-    wait_for_oauth_callback_with_timeout(listener, state, Duration::from_secs(300))
-}
-
-fn wait_for_oauth_callback_with_timeout(
+fn wait_for_oauth_callback_with_cancel(
     listener: TcpListener,
     state: &str,
     timeout: Duration,
+    cancel_receiver: watch::Receiver<bool>,
+) -> Result<String, String> {
+    wait_for_oauth_callback_inner(listener, state, timeout, Some(cancel_receiver))
+}
+
+fn wait_for_oauth_callback_inner(
+    listener: TcpListener,
+    state: &str,
+    timeout: Duration,
+    cancel_receiver: Option<watch::Receiver<bool>>,
 ) -> Result<String, String> {
     listener
         .set_nonblocking(true)
@@ -324,11 +336,19 @@ fn wait_for_oauth_callback_with_timeout(
         .map_err(|error| format!("Failed to configure OAuth listener ttl: {error}"))?;
     let start = std::time::Instant::now();
     let (mut stream, _) = loop {
+        // Polling every 100ms keeps cancellation responsive while still
+        // dropping the listener (and releasing its port) immediately.
+        if cancel_receiver
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow())
+        {
+            return Err("cancelled".to_string());
+        }
         match listener.accept() {
             Ok(connection) => break connection,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if start.elapsed() >= timeout {
-                    return Err("Timed out waiting for OAuth callback".to_string());
+                    return Err("expired".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -839,6 +859,61 @@ fn stored_auth_from_account(account: &CodexOfficialAccount) -> Result<Value, Str
     auth_json_from_snapshot(snapshot)
 }
 
+/// Protect the live official login before `auth.json` is overwritten.
+///
+/// Two cases, in this order:
+/// 1. The live login belongs to a managed account: persist its rotated
+///    credential back into SQLite, but only when it provably outlives the
+///    stored one (`runtime_credential_is_newer`). A managed login never goes
+///    into the local stash.
+/// 2. Nobody manages this login yet: when `stash_unmanaged` is true, copy it
+///    to the local-only stash. A corrupt or unwritable stash aborts the switch
+///    before `auth.json` is touched.
+pub(crate) async fn protect_live_official_auth_before_overwrite(
+    db: &SqliteDbState,
+    stash_path: &std::path::Path,
+    live_auth: &Value,
+    stash_unmanaged: bool,
+) -> Result<(), String> {
+    if !auth_has_official_runtime(live_auth) {
+        return Ok(());
+    }
+
+    let accounts = db.with_conn(|conn| {
+        Ok(db_list(conn, DbTable::CliOfficialAccount(Cli::Codex), None)?
+            .into_iter()
+            .map(adapter::from_db_value_official_account)
+            .collect::<Vec<_>>())
+    })?;
+    let managed = accounts
+        .iter()
+        .find(|account| official_account_identity_matches_auth(account, live_auth));
+
+    if let Some(account) = managed {
+        match stored_auth_from_account(account) {
+            Ok(stored) => {
+                if runtime_credential_is_newer(live_auth, &stored) {
+                    persist_refreshed_account_snapshot(db, account, live_auth).await?;
+                }
+            }
+            Err(error) => {
+                // Never put a managed login into the stash just because its
+                // snapshot is broken; the row itself still owns the identity.
+                log::warn!(
+                    "Codex official account '{}' has no usable snapshot: {error}",
+                    account.id
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if stash_unmanaged {
+        login_stash::stash_put(stash_path, live_auth)?;
+    }
+    Ok(())
+}
+
 /// Writes a rotated credential into the runtime `auth.json`, but only while
 /// this account is still the applied one and the file still holds the same
 /// login. A concurrent account switch therefore never gets overwritten.
@@ -920,6 +995,25 @@ async fn codex_auth_root(db: Option<&crate::db::SqliteDbState>) -> Result<std::p
         Some(db) => get_codex_root_dir_from_db_async(db).await,
         None => get_codex_root_dir_without_db(),
     }
+}
+
+/// Test-only stash path override, mirroring [`TEST_AUTH_ROOT`]. Unit tests
+/// that exercise production call sites must set this so they never read or
+/// write the real app data directory.
+#[cfg(test)]
+static TEST_STASH_PATH: LazyLock<Mutex<Option<std::path::PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub(crate) fn codex_login_stash_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_STASH_PATH
+        .lock()
+        .expect("test stash path lock")
+        .clone()
+    {
+        return path;
+    }
+    login_stash::default_stash_path()
 }
 
 async fn read_auth_json_from_disk(db: Option<&crate::db::SqliteDbState>) -> Result<Value, String> {
@@ -2247,6 +2341,7 @@ async fn poll_codex_device_auth(
                     None,
                 )?;
                 let account = save_official_account(db, &content).await?;
+                login_stash::stash_forget(&codex_login_stash_path(), &auth_snapshot);
                 return Ok(account.id);
             }
             if status.as_u16() != 403 && status.as_u16() != 404 {
@@ -2305,7 +2400,7 @@ pub async fn start_codex_official_account_oauth(
     state: tauri::State<'_, SqliteDbState>,
     app: tauri::AppHandle,
     provider_id: String,
-) -> Result<CodexOfficialAccount, String> {
+) -> Result<CodexBrowserOAuthStartResult, String> {
     let db = state.db();
     ensure_persisted_provider_id(&provider_id)?;
     let provider = query_provider(&db, &provider_id).await?;
@@ -2313,42 +2408,149 @@ pub async fn start_codex_official_account_oauth(
         return Err("Only official Codex providers can add official accounts".to_string());
     }
 
-    let existing_auth = read_auth_json_from_disk(Some(&db)).await?;
+    // Only one browser session may own the callback listener. An abandoned
+    // session would otherwise keep stealing the OAuth redirect (and its
+    // listener can pin port 1455 for the whole timeout).
+    let previous_senders: Vec<_> = BROWSER_OAUTH_SESSIONS
+        .lock()
+        .map_err(|_| "Codex browser OAuth session lock is poisoned".to_string())?
+        .drain()
+        .map(|(_, sender)| sender)
+        .collect();
+    let had_previous_session = !previous_senders.is_empty();
+    for cancel_sender in previous_senders {
+        let _ = cancel_sender.send(true);
+    }
+    if had_previous_session {
+        // Give the blocking accept loop one polling cycle to drop the old
+        // listener before trying the default port again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
     let oauth_state = generate_random_urlsafe(32);
     let (code_verifier, code_challenge) = generate_pkce_pair();
     let (oauth_listener, callback_port) = bind_oauth_listener()?;
     let redirect_uri = build_oauth_redirect_uri(callback_port);
     let authorize_url = build_codex_authorize_url(&redirect_uri, &oauth_state, &code_challenge);
+    let session_id = db_new_id();
+    let expires_at = chrono::Utc::now().timestamp() + 300;
+    let (cancel_sender, cancel_receiver) = watch::channel(false);
+    BROWSER_OAUTH_SESSIONS
+        .lock()
+        .map_err(|_| "Codex browser OAuth session lock is poisoned".to_string())?
+        .insert(session_id.clone(), cancel_sender);
 
-    open_browser(&authorize_url)?;
-    let authorization_code =
-        tokio::task::spawn_blocking(move || wait_for_oauth_callback(oauth_listener, &oauth_state))
-            .await
-            .map_err(|error| format!("OAuth callback task failed: {error}"))??;
-    let token_response =
-        exchange_authorization_code(&db, &authorization_code, &redirect_uri, &code_verifier)
-            .await?;
-    let auth_snapshot = build_auth_snapshot(&token_response, Some(&existing_auth))?;
-    let plan_type = usage_plan_type_from_auth(&auth_snapshot);
-    let usage_account_id = usage_account_id_from_auth(&auth_snapshot);
-    let usage_snapshot = fetch_usage_snapshot(
-        &db,
-        &token_response.access_token,
-        usage_account_id.as_deref(),
-        plan_type.as_deref(),
-    )
-    .await
-    .ok();
-    let content = build_account_content_from_auth_snapshot(
-        &provider_id,
-        &auth_snapshot,
-        usage_snapshot.as_ref(),
-        None,
-    )?;
-    let account = save_official_account(&db, &content).await?;
+    // The front end offers "open browser" and "copy authorization link"; the
+    // backend must not force a popup (incognito / multi-profile windows).
+    emit_codex_auth_status(&app, &session_id, "waiting_for_user", None, None);
 
-    let _ = app.emit("config-changed", "window");
-    Ok(account)
+    let flow_session_id = session_id.clone();
+    tauri::async_runtime::spawn(async move {
+        run_codex_browser_oauth(
+            app,
+            flow_session_id,
+            provider_id,
+            oauth_state,
+            code_verifier,
+            redirect_uri,
+            oauth_listener,
+            expires_at,
+            cancel_receiver,
+        )
+        .await;
+    });
+
+    Ok(CodexBrowserOAuthStartResult {
+        session_id,
+        authorize_url,
+        expires_at,
+    })
+}
+
+#[tauri::command]
+pub fn cancel_codex_official_account_oauth(session_id: String) -> Result<(), String> {
+    if let Some(cancel_sender) = BROWSER_OAUTH_SESSIONS
+        .lock()
+        .map_err(|_| "Codex browser OAuth session lock is poisoned".to_string())?
+        .remove(&session_id)
+    {
+        let _ = cancel_sender.send(true);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_codex_browser_oauth(
+    app: tauri::AppHandle,
+    session_id: String,
+    provider_id: String,
+    oauth_state: String,
+    code_verifier: String,
+    redirect_uri: String,
+    oauth_listener: TcpListener,
+    expires_at: i64,
+    cancel_receiver: watch::Receiver<bool>,
+) {
+    let remaining_seconds = (expires_at - chrono::Utc::now().timestamp()).max(0) as u64;
+    let result: Result<String, String> = async {
+        let db_state = app.state::<SqliteDbState>();
+        let db = db_state.db();
+        let authorization_code = tokio::task::spawn_blocking(move || {
+            wait_for_oauth_callback_with_cancel(
+                oauth_listener,
+                &oauth_state,
+                Duration::from_secs(remaining_seconds),
+                cancel_receiver,
+            )
+        })
+        .await
+        .map_err(|error| format!("OAuth callback task failed: {error}"))??;
+
+        let existing_auth = read_auth_json_from_disk(Some(&db)).await?;
+        let token_response = exchange_authorization_code(
+            &db,
+            &authorization_code,
+            &redirect_uri,
+            &code_verifier,
+        )
+        .await?;
+        let auth_snapshot = build_auth_snapshot(&token_response, Some(&existing_auth))?;
+        let plan_type = usage_plan_type_from_auth(&auth_snapshot);
+        let usage_account_id = usage_account_id_from_auth(&auth_snapshot);
+        let usage_snapshot = fetch_usage_snapshot(
+            &db,
+            &token_response.access_token,
+            usage_account_id.as_deref(),
+            plan_type.as_deref(),
+        )
+        .await
+        .ok();
+        let content = build_account_content_from_auth_snapshot(
+            &provider_id,
+            &auth_snapshot,
+            usage_snapshot.as_ref(),
+            None,
+        )?;
+        let account = save_official_account(&db, &content).await?;
+        login_stash::stash_forget(&codex_login_stash_path(), &auth_snapshot);
+        Ok(account.id)
+    }
+    .await;
+
+    let _ = BROWSER_OAUTH_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut sessions| sessions.remove(&session_id));
+    match result {
+        Ok(account_id) => {
+            emit_codex_auth_status(&app, &session_id, "authorized", None, Some(account_id));
+            let _ = app.emit("config-changed", "window");
+        }
+        Err(error) if error == "cancelled" || error == "expired" => {
+            emit_codex_auth_status(&app, &session_id, &error, None, None);
+        }
+        Err(error) => emit_codex_auth_status(&app, &session_id, "error", Some(error), None),
+    }
 }
 
 #[tauri::command]
@@ -2375,6 +2577,7 @@ pub async fn save_codex_official_local_account(
         if provider.is_applied {
             update_official_account_apply_status(&db, Some(&existing_account.id)).await?;
         }
+        login_stash::stash_forget(&codex_login_stash_path(), &local_auth);
         let _ = app.emit("config-changed", "window");
         return load_official_account(&db, &existing_account.id).await;
     }
@@ -2413,6 +2616,7 @@ pub async fn save_codex_official_local_account(
     if provider.is_applied {
         update_official_account_apply_status(&db, Some(&account.id)).await?;
     }
+    login_stash::stash_forget(&codex_login_stash_path(), &local_auth);
 
     let _ = app.emit("config-changed", "window");
     load_official_account(&db, &account.id).await
@@ -2435,6 +2639,7 @@ pub async fn import_codex_official_account_auth_json(
     let auth = parse_imported_auth_json(&auth_json)?;
     if let Some(existing_account) = find_matching_official_account(&db, &provider_id, &auth).await?
     {
+        login_stash::stash_forget(&codex_login_stash_path(), &auth);
         let _ = app.emit("config-changed", "window");
         return load_official_account(&db, &existing_account.id).await;
     }
@@ -2467,6 +2672,7 @@ pub async fn import_codex_official_account_auth_json(
         None,
     )?;
     let account = save_official_account(&db, &content).await?;
+    login_stash::stash_forget(&codex_login_stash_path(), &auth);
     let _ = app.emit("config-changed", "window");
     Ok(account)
 }
@@ -2504,16 +2710,26 @@ pub async fn apply_codex_official_account(
         write_auth_json_to_disk(&db, &merged_auth).await?;
         update_official_account_apply_status(&db, None).await?;
     } else {
-        let account = load_official_account(&db, &account_id).await?;
+        let mut account = load_official_account(&db, &account_id).await?;
         if account.provider_id != provider_id {
             return Err("Official account does not belong to the selected provider".to_string());
         }
         let current_auth = read_auth_json_from_disk(Some(&db)).await?;
-        let snapshot = account
-            .auth_snapshot
-            .as_deref()
-            .ok_or_else(|| "Official account snapshot is missing".to_string())?;
-        let snapshot_auth = auth_json_from_snapshot(snapshot)?;
+        // Recycle a runtime-rotated credential into SQLite (or stash an
+        // unmanaged local login) before this switch overwrites auth.json.
+        protect_live_official_auth_before_overwrite(
+            &db,
+            &codex_login_stash_path(),
+            &current_auth,
+            true,
+        )
+        .await?;
+        if official_account_identity_matches_auth(&account, &current_auth) {
+            // The live login was just written back into this row. Reload so
+            // the stale in-memory snapshot cannot overwrite the new token.
+            account = load_official_account(&db, &account_id).await?;
+        }
+        let snapshot_auth = stored_auth_from_account(&account)?;
         let refreshed_snapshot = ensure_fresh_official_runtime_auth(&db, &snapshot_auth).await?;
         if refreshed_snapshot != snapshot_auth {
             let _ = persist_refreshed_account_snapshot(&db, &account, &refreshed_snapshot).await?;
@@ -3217,8 +3433,14 @@ mod tests {
     fn browser_oauth_callback_rejects_invalid_state() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind callback listener");
         let address = listener.local_addr().expect("callback address");
-        let callback_thread =
-            std::thread::spawn(move || wait_for_oauth_callback(listener, "expected-state"));
+        let callback_thread = std::thread::spawn(move || {
+            wait_for_oauth_callback_inner(
+                listener,
+                "expected-state",
+                Duration::from_secs(300),
+                None,
+            )
+        });
 
         let mut stream = std::net::TcpStream::connect(address).expect("connect callback");
         stream
@@ -3236,13 +3458,58 @@ mod tests {
     #[test]
     fn browser_oauth_callback_times_out_without_connection() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind callback listener");
-        let error = wait_for_oauth_callback_with_timeout(
+        let error = wait_for_oauth_callback_inner(
             listener,
             "expected-state",
             Duration::from_millis(10),
+            None,
         )
         .expect_err("callback must time out");
-        assert!(error.contains("Timed out"));
+        assert!(error.contains("expired"), "{error}");
+    }
+
+    #[test]
+    fn browser_oauth_callback_cancel_releases_the_listener() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind callback listener");
+        let address = listener.local_addr().expect("callback address");
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        let callback_thread = std::thread::spawn(move || {
+            wait_for_oauth_callback_with_cancel(
+                listener,
+                "expected-state",
+                Duration::from_secs(300),
+                cancel_receiver,
+            )
+        });
+
+        // Let the accept loop enter its 100ms polling cycle first.
+        std::thread::sleep(Duration::from_millis(150));
+        cancel_sender.send(true).expect("signal cancel");
+        let error = callback_thread
+            .join()
+            .expect("callback thread")
+            .expect_err("cancelled callback must fail");
+        assert!(error.contains("cancelled"), "{error}");
+        // Dropping the listener inside the callback thread must free the port.
+        TcpListener::bind(address).expect("the callback listener must be released");
+    }
+
+    #[test]
+    fn browser_oauth_cancel_signals_and_removes_session() {
+        let session_id = format!("test-browser-session-{}", uuid::Uuid::new_v4());
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        BROWSER_OAUTH_SESSIONS
+            .lock()
+            .expect("browser session lock")
+            .insert(session_id.clone(), cancel_sender);
+
+        cancel_codex_official_account_oauth(session_id.clone()).expect("cancel browser oauth");
+
+        assert!(*cancel_receiver.borrow());
+        assert!(!BROWSER_OAUTH_SESSIONS
+            .lock()
+            .expect("browser session lock")
+            .contains_key(&session_id));
     }
 
     #[test]
@@ -4055,6 +4322,8 @@ mod usage_credential_tests {
         fn new() -> Self {
             let root = tempfile::tempdir().expect("temp codex root");
             *TEST_AUTH_ROOT.lock().expect("test auth root lock") = Some(root.path().to_path_buf());
+            *TEST_STASH_PATH.lock().expect("test stash path lock") =
+                Some(root.path().join("codex-login-stash.json"));
             let db = SqliteDbState::in_memory_for_test().expect("in-memory db");
             // A direct proxy keeps reqwest from picking up env proxies for the
             // loopback mock server.
@@ -4125,6 +4394,7 @@ mod usage_credential_tests {
     impl Drop for TestEnv {
         fn drop(&mut self) {
             *TEST_AUTH_ROOT.lock().expect("test auth root lock") = None;
+            *TEST_STASH_PATH.lock().expect("test stash path lock") = None;
             clear_test_endpoints();
             // The 30s refresh cache is keyed by refresh token and process-wide;
             // a leftover entry would let a later test skip its OAuth exchange.
@@ -4731,5 +5001,166 @@ mod usage_credential_tests {
         assert_eq!(stored.last_limits_fetched_at, first_fetched_at);
         // Credits are the exception: the cached balance is invalidated.
         assert_eq!(stored.credits, None);
+    }
+
+    fn stash_path() -> std::path::PathBuf {
+        codex_login_stash_path()
+    }
+
+    /// A managed account adopts a provably newer runtime credential and never
+    /// goes into the local stash.
+    #[tokio::test]
+    async fn overwrite_protection_recycles_a_newer_runtime_credential() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let account = env
+            .save_account(
+                &auth_with(&token("access-stored", -3600), "refresh-stored", "account-a"),
+                false,
+            )
+            .await;
+        let runtime = auth_with(
+            &token("access-runtime", 30 * 24 * 60 * 60),
+            "refresh-runtime",
+            "account-a",
+        );
+        let stash_path = stash_path();
+
+        protect_live_official_auth_before_overwrite(&env.db, &stash_path, &runtime, true)
+            .await
+            .expect("protect live auth");
+
+        let stored = env.stored_snapshot(&account.id).await;
+        assert_eq!(stored["tokens"]["access_token"], runtime["tokens"]["access_token"]);
+        assert_eq!(stored["tokens"]["refresh_token"], "refresh-runtime");
+        assert!(!stash_path.exists(), "managed logins never enter the stash");
+    }
+
+    /// An older runtime credential must not roll the stored row backwards.
+    #[tokio::test]
+    async fn overwrite_protection_keeps_the_stored_credential_when_runtime_is_older() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let account = env
+            .save_account(
+                &auth_with(
+                    &token("access-stored", 30 * 24 * 60 * 60),
+                    "refresh-stored",
+                    "account-a",
+                ),
+                false,
+            )
+            .await;
+        let runtime = auth_with(
+            &token("access-runtime", 10 * 24 * 60 * 60),
+            "refresh-runtime",
+            "account-a",
+        );
+        let stash_path = stash_path();
+
+        protect_live_official_auth_before_overwrite(&env.db, &stash_path, &runtime, true)
+            .await
+            .expect("protect live auth");
+
+        let stored = env.stored_snapshot(&account.id).await;
+        assert_eq!(stored["tokens"]["refresh_token"], "refresh-stored");
+        assert!(!stash_path.exists());
+    }
+
+    /// An unmanaged local login is stashed verbatim while `stash_unmanaged`
+    /// is true, without touching any managed row.
+    #[tokio::test]
+    async fn overwrite_protection_stashes_an_unmanaged_login() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let managed = env
+            .save_account(
+                &auth_with(
+                    &token("access-managed", 20 * 24 * 60 * 60),
+                    "refresh-managed",
+                    "account-a",
+                ),
+                false,
+            )
+            .await;
+        let unmanaged = auth_with(
+            &token("access-local", 20 * 24 * 60 * 60),
+            "refresh-local",
+            "account-b",
+        );
+        let stash_path = stash_path();
+
+        protect_live_official_auth_before_overwrite(&env.db, &stash_path, &unmanaged, true)
+            .await
+            .expect("protect live auth");
+
+        let stash = login_stash::read_stash(&stash_path).expect("read stash");
+        let key = login_stash::stash_identity_key(&unmanaged);
+        assert_eq!(stash.logins.get(&key), Some(&unmanaged));
+        assert_eq!(stash.last.as_deref(), Some(key.as_str()));
+        assert_eq!(
+            env.stored_snapshot(&managed.id).await["tokens"]["refresh_token"],
+            "refresh-managed",
+            "an unrelated managed row is left alone"
+        );
+    }
+
+    /// A corrupt stash blocks the switch instead of silently losing logins.
+    #[tokio::test]
+    async fn overwrite_protection_refuses_a_corrupt_stash() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let unmanaged = auth_with(
+            &token("access-local", 20 * 24 * 60 * 60),
+            "refresh-local",
+            "account-b",
+        );
+        let stash_path = stash_path();
+        std::fs::write(&stash_path, b"{not json").expect("write corrupt stash");
+
+        let error =
+            protect_live_official_auth_before_overwrite(&env.db, &stash_path, &unmanaged, true)
+                .await
+                .expect_err("corrupt stash must abort");
+        assert!(error.contains("cannot be parsed"), "{error}");
+        assert_eq!(std::fs::read(&stash_path).unwrap(), b"{not json");
+    }
+
+    /// Without the stash permission the unmanaged login is simply left alone.
+    #[tokio::test]
+    async fn overwrite_protection_does_not_stash_when_disabled() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let unmanaged = auth_with(
+            &token("access-local", 20 * 24 * 60 * 60),
+            "refresh-local",
+            "account-b",
+        );
+        let stash_path = stash_path();
+
+        protect_live_official_auth_before_overwrite(&env.db, &stash_path, &unmanaged, false)
+            .await
+            .expect("protect live auth");
+
+        assert!(!stash_path.exists());
+    }
+
+    /// A non-official live auth (API key mode) is never stashed.
+    #[tokio::test]
+    async fn overwrite_protection_ignores_non_official_runtime_auth() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let stash_path = stash_path();
+
+        protect_live_official_auth_before_overwrite(
+            &env.db,
+            &stash_path,
+            &serde_json::json!({"OPENAI_API_KEY": "sk-test", "auth_mode": "apikey"}),
+            true,
+        )
+        .await
+        .expect("protect live auth");
+
+        assert!(!stash_path.exists());
     }
 }

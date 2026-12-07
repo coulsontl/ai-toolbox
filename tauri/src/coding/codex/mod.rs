@@ -4,6 +4,7 @@ pub mod commands;
 pub(crate) mod constants;
 pub mod daemon_status;
 pub mod history_sync;
+pub(crate) mod login_stash;
 pub mod memories;
 pub mod official_accounts;
 pub mod plugin_ops;

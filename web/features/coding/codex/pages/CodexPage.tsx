@@ -43,6 +43,7 @@ import {
   listCodexProviders,
   listCodexOfficialAccounts,
   startCodexOfficialAccountOauth,
+  type CodexBrowserOAuthStartResult,
   startCodexOfficialAccountDeviceAuth,
   type CodexDeviceAuthStartResult,
   saveCodexOfficialLocalAccount,
@@ -66,6 +67,7 @@ import {
   getCodexHistoryLegacyHint,
 } from '@/services/codexApi';
 import { codexPromptApi } from '@/services/codexPromptApi';
+import CodexBrowserOAuthModal from '../components/CodexBrowserOAuthModal';
 import CodexDeviceAuthModal from '../components/CodexDeviceAuthModal';
 import { refreshTrayMenu, hasAllApiHubExtension } from '@/services/appApi';
 import { formatQuotaResetRemainingText, formatOfficialAccountCredits } from '../utils/codexQuotaDisplay';
@@ -483,6 +485,9 @@ const CodexPage: React.FC = () => {
   const [savingOfficialAccountId, setSavingOfficialAccountId] = React.useState<string | null>(null);
   const [codexDeviceAuthSession, setCodexDeviceAuthSession] = React.useState<
     CodexDeviceAuthStartResult | null
+  >(null);
+  const [codexBrowserOAuthSession, setCodexBrowserOAuthSession] = React.useState<
+    CodexBrowserOAuthStartResult | null
   >(null);
   const [officialAccountDetails, setOfficialAccountDetails] = React.useState<{
     provider: CodexProvider;
@@ -933,10 +938,8 @@ const CodexPage: React.FC = () => {
 
   const startBrowserOfficialAccountOauth = async (provider: CodexProvider) => {
     try {
-      await startCodexOfficialAccountOauth(provider.id);
-      message.success(t('codex.provider.officialAccountOauthSuccess'));
-      await loadConfig();
-      await refreshTrayMenu();
+      const session = await startCodexOfficialAccountOauth(provider.id);
+      setCodexBrowserOAuthSession(session);
     } catch (error) {
       console.error('Failed to start Codex official account OAuth:', error);
       const errorMsg = error instanceof Error ? error.message : String(error);
@@ -3292,6 +3295,15 @@ const CodexPage: React.FC = () => {
           onClose={() => setCodexDeviceAuthSession(null)}
           onCompleted={async () => {
             setCodexDeviceAuthSession(null);
+            await loadConfig();
+            await refreshTrayMenu();
+          }}
+        />
+        <CodexBrowserOAuthModal
+          authSession={codexBrowserOAuthSession}
+          onClose={() => setCodexBrowserOAuthSession(null)}
+          onCompleted={async () => {
+            setCodexBrowserOAuthSession(null);
             await loadConfig();
             await refreshTrayMenu();
           }}

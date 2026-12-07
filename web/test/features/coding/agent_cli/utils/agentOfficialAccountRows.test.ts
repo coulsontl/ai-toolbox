@@ -88,3 +88,43 @@ test('runtime state and last error pass through unchanged', () => {
   assert.equal(row.isApplied, true);
   assert.equal(row.lastError, 'refresh failed');
 });
+
+test('a note is the first meta line and keeps the email as the label', () => {
+  const [row] = buildAgentOfficialAccountRows(
+    [buildAccount({ email: 'user@example.com', note: '  备用号  ' })],
+    translate,
+  );
+
+  assert.equal(row.label, 'user@example.com');
+  assert.deepEqual(row.metaLines, ['agentCli.officialAccounts.note: 备用号']);
+});
+
+test('an expired window adds the estimated-reset suffix', () => {
+  const [row] = buildAgentOfficialAccountRows([
+    buildAccount({
+      quotaBuckets: [
+        {
+          id: 'gemini-5h',
+          label: 'Gemini',
+          family: 'gemini',
+          window: '5h',
+          remainingPercent: 0,
+          resetAt: '2020-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'gemini-weekly',
+          label: 'Gemini',
+          family: 'gemini',
+          window: 'weekly',
+          remainingPercent: 50,
+          resetAt: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+    }),
+  ], translate);
+
+  assert.deepEqual(row.metaLines, [
+    '5h: Gemini 100% (agentCli.officialAccounts.estimatedReset)',
+    'Weekly: Gemini 50%',
+  ]);
+});

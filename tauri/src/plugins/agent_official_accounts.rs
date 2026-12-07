@@ -45,6 +45,33 @@ use crate::plugins::agent_rt::sandbox;
 use crate::plugins::agent_rt::{self, AgentManifest, store};
 use crate::plugins::PluginManagerState;
 
+/// One quota window as reported by the official `agy usage` output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOfficialQuotaBucketDto {
+    pub id: String,
+    pub label: String,
+    pub family: String,
+    pub window: String,
+    pub remaining_percent: i32,
+    pub reset_at: Option<String>,
+}
+
+impl AgentOfficialQuotaBucketDto {
+    fn from_antigravity(
+        bucket: crate::plugins::antigravity_accounts::AntigravityQuotaBucket,
+    ) -> Self {
+        Self {
+            id: bucket.id,
+            label: bucket.label,
+            family: bucket.family,
+            window: bucket.window,
+            remaining_percent: bucket.remaining_percent,
+            reset_at: bucket.reset_at,
+        }
+    }
+}
+
 /// Frontend account row, independent of any one CLI.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +81,7 @@ pub struct AgentOfficialAccountDto {
     pub email: Option<String>,
     pub project_id: Option<String>,
     pub plan_type: Option<String>,
+    pub note: Option<String>,
     pub is_applied: bool,
     pub is_virtual: bool,
     pub can_refresh: bool,
@@ -63,11 +91,31 @@ pub struct AgentOfficialAccountDto {
     pub limit_weekly_text: Option<String>,
     pub limit_weekly_reset_at: Option<String>,
     pub limit_short_label: Option<String>,
+    pub quota_buckets: Option<Vec<AgentOfficialQuotaBucketDto>>,
+    pub last_limits_fetched_at: Option<String>,
     pub last_error: Option<String>,
     pub access_token_preview: Option<String>,
     pub refresh_token_preview: Option<String>,
     pub token_expires_at: Option<String>,
     pub updated_at: Option<String>,
+}
+
+/// Result of switching the live credential to an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOfficialApplyResultDto {
+    pub desktop_running: bool,
+}
+
+/// Reply to a sign-in start request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOfficialLoginStartDto {
+    pub flow_id: String,
+    pub surface: String,
+    pub auth_url: Option<String>,
+    pub expires_in: u64,
+    pub already_signed_in: bool,
 }
 
 impl AgentOfficialAccountDto {
@@ -78,6 +126,7 @@ impl AgentOfficialAccountDto {
             email: record.email.clone(),
             project_id: None,
             plan_type: record.plan_type.clone(),
+            note: None,
             is_applied: record.is_applied,
             is_virtual: false,
             can_refresh: true,
@@ -87,6 +136,8 @@ impl AgentOfficialAccountDto {
             limit_weekly_text: None,
             limit_weekly_reset_at: None,
             limit_short_label: None,
+            quota_buckets: None,
+            last_limits_fetched_at: None,
             last_error: None,
             access_token_preview: None,
             refresh_token_preview: None,
@@ -105,6 +156,7 @@ fn from_antigravity_account(
         email: account.email,
         project_id: account.project_id,
         plan_type: account.plan_type,
+        note: account.note,
         is_applied: account.is_applied,
         is_virtual: account.is_virtual,
         can_refresh: true,
@@ -114,6 +166,13 @@ fn from_antigravity_account(
         limit_weekly_text: account.limit_weekly_text,
         limit_weekly_reset_at: account.limit_weekly_reset_at.map(|value| value.to_string()),
         limit_short_label: account.limit_short_label,
+        quota_buckets: account.quota_buckets.map(|buckets| {
+            buckets
+                .into_iter()
+                .map(AgentOfficialQuotaBucketDto::from_antigravity)
+                .collect()
+        }),
+        last_limits_fetched_at: account.last_limits_fetched_at,
         last_error: account.last_error,
         access_token_preview: account.access_token_preview,
         refresh_token_preview: account.refresh_token_preview,
@@ -345,6 +404,7 @@ fn virtual_local_account(
         email: inspect.and_then(|inspect| inspect.email.clone()),
         project_id: None,
         plan_type: inspect.and_then(|inspect| inspect.plan_type.clone()),
+        note: None,
         is_applied,
         is_virtual: true,
         can_refresh: true,
@@ -356,6 +416,8 @@ fn virtual_local_account(
         limit_weekly_text: None,
         limit_weekly_reset_at: None,
         limit_short_label: None,
+        quota_buckets: None,
+        last_limits_fetched_at: None,
         last_error: None,
         access_token_preview: None,
         refresh_token_preview: None,
@@ -689,6 +751,13 @@ pub async fn plugins_cli_official_accounts_list(
     }
 }
 
+fn file_login_unsupported(agent: &AgentManifest, action: &str) -> String {
+    format!(
+        "Agent CLI '{}' signs in through its own client; sign in there and save the local account (unsupported: {action})",
+        agent.id
+    )
+}
+
 #[tauri::command]
 pub async fn plugins_cli_official_accounts_save_local(
     app: tauri::AppHandle,
@@ -702,6 +771,7 @@ pub async fn plugins_cli_official_accounts_save_local(
             crate::plugins::antigravity_accounts::save_local_official_account(
                 manager.db(),
                 &agent.official_account_scope(),
+                manager.paths().app_data_dir(),
             )
             .await?,
         ),
@@ -717,24 +787,31 @@ pub async fn plugins_cli_official_accounts_apply(
     gateway_state: tauri::State<'_, ProxyGatewayState>,
     agent_id: String,
     account_id: String,
-) -> Result<(), String> {
+) -> Result<AgentOfficialApplyResultDto, String> {
     let agent = find_agent(&manager, &agent_id)?;
-    match resolve_driver(&agent, true)? {
+    let result = match resolve_driver(&agent, true)? {
         OfficialAccountDriver::File(_) => {
             apply_file_account(&agent, manager.db(), &account_id)?;
+            AgentOfficialApplyResultDto {
+                desktop_running: false,
+            }
         }
         OfficialAccountDriver::Antigravity => {
-            crate::plugins::antigravity_accounts::apply_official_account(
+            let result = crate::plugins::antigravity_accounts::apply_official_account(
                 manager.db(),
                 &agent.official_account_scope(),
+                manager.paths().app_data_dir(),
                 &account_id,
             )
             .await?;
+            AgentOfficialApplyResultDto {
+                desktop_running: result.desktop_running,
+            }
         }
-    }
+    };
     clear_gateway_conflict_takeover(&manager, &gateway_state, &agent)?;
     emit_config_changed(&app);
-    Ok(())
+    Ok(result)
 }
 
 #[tauri::command]
@@ -766,6 +843,7 @@ pub async fn plugins_cli_official_accounts_refresh(
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
+    force: Option<bool>,
 ) -> Result<AgentOfficialAccountDto, String> {
     let agent = find_agent(&manager, &agent_id)?;
     match resolve_driver(&agent, true)? {
@@ -776,6 +854,7 @@ pub async fn plugins_cli_official_accounts_refresh(
                     manager.db(),
                     &agent.official_account_scope(),
                     &account_id,
+                    force.unwrap_or(false),
                 )
                 .await?,
             ))
@@ -784,27 +863,146 @@ pub async fn plugins_cli_official_accounts_refresh(
 }
 
 #[tauri::command]
-pub async fn plugins_cli_official_accounts_login(
+pub async fn plugins_cli_official_accounts_login_start(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+) -> Result<AgentOfficialLoginStartDto, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => Err(file_login_unsupported(&agent, "login_start")),
+        OfficialAccountDriver::Antigravity => {
+            let start = crate::plugins::antigravity_accounts::login_flow::start_login(
+                manager.db(),
+                &agent.official_account_scope(),
+                manager.paths().app_data_dir(),
+            )
+            .await?;
+            Ok(AgentOfficialLoginStartDto {
+                flow_id: start.flow_id,
+                surface: start.surface.to_string(),
+                auth_url: start.auth_url,
+                expires_in: start.expires_in,
+                already_signed_in: start.already_signed_in,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_login_poll(
     app: tauri::AppHandle,
     manager: tauri::State<'_, PluginManagerState>,
     agent_id: String,
-) -> Result<AgentOfficialAccountDto, String> {
+    flow_id: String,
+) -> Result<Option<AgentOfficialAccountDto>, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    let account = match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => return Err(file_login_unsupported(&agent, "login_poll")),
+        OfficialAccountDriver::Antigravity => crate::plugins::antigravity_accounts::login_flow::poll_login(
+            manager.db(),
+            &agent.official_account_scope(),
+            manager.paths().app_data_dir(),
+            &flow_id,
+        )
+        .await?
+        .map(from_antigravity_account),
+    };
+    if account.is_some() {
+        emit_config_changed(&app);
+    }
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_login_submit(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    flow_id: String,
+    value: String,
+) -> Result<(), String> {
     let agent = find_agent(&manager, &agent_id)?;
     match resolve_driver(&agent, true)? {
-        OfficialAccountDriver::File(_) => Err(format!(
-            "Agent CLI '{}' signs in through its own client; sign in there and save the local account",
-            agent.id
-        )),
+        OfficialAccountDriver::File(_) => Err(file_login_unsupported(&agent, "login_submit")),
         OfficialAccountDriver::Antigravity => {
-            let account = crate::plugins::antigravity_accounts::start_official_account_oauth(
-                manager.db(),
-                &agent.official_account_scope(),
-            )
-            .await?;
-            emit_config_changed(&app);
-            Ok(from_antigravity_account(account))
+            crate::plugins::antigravity_accounts::login_flow::submit_paste(&flow_id, &value).await
         }
     }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_login_cancel(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    flow_id: String,
+) -> Result<bool, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => Err(file_login_unsupported(&agent, "login_cancel")),
+        OfficialAccountDriver::Antigravity => {
+            crate::plugins::antigravity_accounts::login_flow::cancel_login(&flow_id).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_login_reopen(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    flow_id: String,
+) -> Result<(), String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => Err(file_login_unsupported(&agent, "login_reopen")),
+        OfficialAccountDriver::Antigravity => {
+            crate::plugins::antigravity_accounts::login_flow::reopen_login(&flow_id).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_login_detect_clipboard(
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    flow_id: String,
+) -> Result<Option<String>, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => {
+            Err(file_login_unsupported(&agent, "login_detect_clipboard"))
+        }
+        OfficialAccountDriver::Antigravity => {
+            crate::plugins::antigravity_accounts::login_flow::detect_clipboard_for_flow(&flow_id)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugins_cli_official_accounts_update_meta(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PluginManagerState>,
+    agent_id: String,
+    account_id: String,
+    note: Option<String>,
+    plan_type: Option<String>,
+) -> Result<AgentOfficialAccountDto, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    let account = match resolve_driver(&agent, true)? {
+        OfficialAccountDriver::File(_) => Err(format!(
+            "Agent CLI '{}' snapshots have no editable note or plan; only the live local metadata is inspected",
+            agent.id
+        ))?,
+        OfficialAccountDriver::Antigravity => from_antigravity_account(
+            crate::plugins::antigravity_accounts::update_official_account_meta(
+                manager.db(),
+                &agent.official_account_scope(),
+                &account_id,
+                note,
+                plan_type,
+            )?,
+        ),
+    };
+    emit_config_changed(&app);
+    Ok(account)
 }
 
 #[tauri::command]

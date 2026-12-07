@@ -3,22 +3,35 @@ import { App } from 'antd';
 import { useTranslation } from 'react-i18next';
 import {
   applyAgentOfficialAccount,
+  cancelAgentOfficialAccountLogin,
   copyAgentOfficialAccountToken,
   deleteAgentOfficialAccount,
+  detectAgentOfficialAccountLoginClipboard,
   getAgentOfficialAccountsStatus,
   listAgentOfficialAccounts,
-  loginAgentOfficialAccount,
+  pollAgentOfficialAccountLogin,
   refreshAgentOfficialAccount,
+  reopenAgentOfficialAccountLogin,
   saveAgentOfficialLocalAccount,
+  startAgentOfficialAccountLogin,
+  submitAgentOfficialAccountLogin,
+  updateAgentOfficialAccountMeta,
   type AgentCliInfo,
   type AgentOfficialAccount,
   type AgentOfficialAccountsStatus,
+  type AgentOfficialLoginStart,
 } from '@/services/pluginAgentsApi';
 import type { OfficialAccountPendingAction } from '@/features/coding/shared/officialAccounts';
 
 export interface UseAgentOfficialAccountsOptions {
   agentId: string;
   agent: AgentCliInfo | null;
+}
+
+/** The start DTO plus the local deadline the countdown is derived from. */
+interface OfficialLoginSessionState {
+  start: AgentOfficialLoginStart;
+  expiresAtMs: number;
 }
 
 /**
@@ -127,6 +140,19 @@ export function useAgentOfficialAccounts({
   const [officialOauthPending, setOfficialOauthPending] = React.useState(false);
   const [officialDetails, setOfficialDetails] = React.useState<AgentOfficialAccount | null>(null);
 
+  // ---- official login flow ------------------------------------------------
+  const [officialLoginSession, setOfficialLoginSession] =
+    React.useState<OfficialLoginSessionState | null>(null);
+  const [officialLoginOpen, setOfficialLoginOpen] = React.useState(false);
+  const [officialLoginRemainingSeconds, setOfficialLoginRemainingSeconds] = React.useState(0);
+  const [officialLoginSubmitting, setOfficialLoginSubmitting] = React.useState(false);
+  const [officialLoginError, setOfficialLoginError] = React.useState<string | null>(null);
+  const [officialLoginStopped, setOfficialLoginStopped] = React.useState(false);
+  const [officialMetaSaving, setOfficialMetaSaving] = React.useState(false);
+  /** The live flow, readable from callbacks without stale state closures. */
+  const loginSessionRef = React.useRef<OfficialLoginSessionState | null>(null);
+  const loginPollInFlightRef = React.useRef(false);
+
   /**
    * A failure stays inside the account card: the provider list is still usable.
    * Another agent's account list must not leak into this one, so a non-managed
@@ -180,27 +206,216 @@ export function useAgentOfficialAccounts({
       || (officialAccounts.length === 0
         && Boolean(agent?.capabilities?.officialAccounts?.tool)));
 
-  const handleOfficialLogin = async () => {
-    setOfficialOauthPending(true);
-    message.loading({
-      content: t('agentCli.officialLoginPending'),
-      key: 'agent-official-oauth',
-      duration: 0,
-    });
+  /** Clear the active flow locally; the backend flow is left untouched. */
+  const clearOfficialLoginSession = React.useCallback(() => {
+    loginSessionRef.current = null;
+    setOfficialLoginSession(null);
+    setOfficialLoginOpen(false);
+    setOfficialLoginError(null);
+    setOfficialLoginStopped(false);
+    setOfficialLoginRemainingSeconds(0);
+    setOfficialLoginSubmitting(false);
+  }, []);
+
+  const finishOfficialLogin = React.useCallback(async () => {
+    clearOfficialLoginSession();
+    message.success(t('agentCli.officialAccounts.loginSuccess'));
+    await loadManagedOfficialAccounts(agent);
+  }, [agent, clearOfficialLoginSession, loadManagedOfficialAccounts, message, t]);
+
+  /**
+   * ACP flows complete through the callback; terminal/desktop flows complete
+   * when the external client writes the credential. Polling is the single
+   * completion path for all three.
+   */
+  const pollOfficialLogin = React.useCallback(async (flowId: string) => {
+    if (loginPollInFlightRef.current) {
+      return;
+    }
+    if (loginSessionRef.current?.start.flowId !== flowId) {
+      return;
+    }
+    loginPollInFlightRef.current = true;
     try {
-      await loginAgentOfficialAccount(agentId);
-      await loadManagedOfficialAccounts(agent);
-      message.success({
-        content: t('agentCli.officialLoginSuccess'),
-        key: 'agent-official-oauth',
-      });
+      const account = await pollAgentOfficialAccountLogin(agentId, flowId);
+      if (!mountedRef.current || loginSessionRef.current?.start.flowId !== flowId) {
+        return;
+      }
+      if (account) {
+        await finishOfficialLogin();
+      }
     } catch (error) {
-      message.error({
-        content: (error instanceof Error ? error.message : String(error)) || t('common.error'),
-        key: 'agent-official-oauth',
-      });
+      if (!mountedRef.current || loginSessionRef.current?.start.flowId !== flowId) {
+        return;
+      }
+      // Backend poll errors mean the flow has ended/timed out/been interrupted;
+      // stop polling so we do not hammer a dead flowId every second.
+      setOfficialLoginStopped(true);
+      setOfficialLoginError(
+        (error instanceof Error ? error.message : String(error)) || t('common.error'),
+      );
     } finally {
-      setOfficialOauthPending(false);
+      loginPollInFlightRef.current = false;
+    }
+  }, [agentId, finishOfficialLogin, t]);
+
+  // Poll the backend flow while the dialog is open. ACP completes as soon as
+  // the browser callback is submitted, so it gets the tighter interval.
+  React.useEffect(() => {
+    if (!officialLoginOpen || !officialLoginSession || officialLoginStopped) {
+      return;
+    }
+    const flowId = officialLoginSession.start.flowId;
+    if (
+      officialLoginSession.start.surface === 'desktop'
+      && officialLoginSession.start.alreadySignedIn
+    ) {
+      // The user may already have signed in before opening the flow; still
+      // collect it immediately instead of making them wait the first interval.
+      void pollOfficialLogin(flowId);
+    }
+    const intervalMs = officialLoginSession.start.surface === 'acp' ? 1000 : 2000;
+    const timer = window.setInterval(() => {
+      void pollOfficialLogin(flowId);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [officialLoginOpen, officialLoginSession, officialLoginStopped, pollOfficialLogin]);
+
+  React.useEffect(() => {
+    if (!officialLoginOpen || !officialLoginSession) {
+      setOfficialLoginRemainingSeconds(0);
+      return;
+    }
+    const updateRemainingSeconds = () => {
+      setOfficialLoginRemainingSeconds(
+        Math.max(0, Math.ceil((officialLoginSession.expiresAtMs - Date.now()) / 1000)),
+      );
+    };
+    updateRemainingSeconds();
+    const timer = window.setInterval(updateRemainingSeconds, 1000);
+    return () => window.clearInterval(timer);
+  }, [officialLoginOpen, officialLoginSession]);
+
+  // The Body remounts on agent switches; an abandoned flow must not keep
+  // running against the previous agent.
+  React.useEffect(() => () => {
+    const active = loginSessionRef.current;
+    loginSessionRef.current = null;
+    if (active) {
+      void cancelAgentOfficialAccountLogin(agentId, active.start.flowId).catch(() => undefined);
+    }
+  }, [agentId]);
+
+  const handleOfficialLogin = async () => {
+    if (loginSessionRef.current) {
+      setOfficialLoginOpen(true);
+      return;
+    }
+    setOfficialOauthPending(true);
+    setOfficialLoginError(null);
+    setOfficialLoginStopped(false);
+    try {
+      const started = await startAgentOfficialAccountLogin(agentId);
+      if (!mountedRef.current) {
+        void cancelAgentOfficialAccountLogin(agentId, started.flowId).catch(() => undefined);
+        return;
+      }
+      const nextSession: OfficialLoginSessionState = {
+        start: started,
+        expiresAtMs: Date.now() + Math.max(0, started.expiresIn) * 1000,
+      };
+      loginSessionRef.current = nextSession;
+      setOfficialLoginSession(nextSession);
+      // Seed the countdown so the first paint shows the wait state, not
+      // "expired" while the first effect tick is still pending.
+      setOfficialLoginRemainingSeconds(Math.max(0, started.expiresIn));
+      setOfficialLoginOpen(true);
+    } catch (error) {
+      if (mountedRef.current) {
+        message.error(t('agentCli.officialAccounts.loginStartFailed', {
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setOfficialOauthPending(false);
+      }
+    }
+  };
+
+  const handleOfficialLoginCancel = React.useCallback(() => {
+    const active = loginSessionRef.current;
+    clearOfficialLoginSession();
+    if (active) {
+      // Closing the dialog restores the previous sign-in in terminal/desktop
+      // flows; in ACP it simply abandons the pending callback.
+      void cancelAgentOfficialAccountLogin(agentId, active.start.flowId).catch(() => undefined);
+    }
+  }, [agentId, clearOfficialLoginSession]);
+
+  const handleOfficialLoginSubmit = async (value: string) => {
+    const active = loginSessionRef.current;
+    if (!active) {
+      return;
+    }
+    setOfficialLoginSubmitting(true);
+    setOfficialLoginError(null);
+    try {
+      await submitAgentOfficialAccountLogin(agentId, active.start.flowId, value);
+      if (
+        !mountedRef.current
+        || loginSessionRef.current?.start.flowId !== active.start.flowId
+      ) {
+        return;
+      }
+      // The submit may complete the flow synchronously; check once right away
+      // instead of waiting for the next interval tick.
+      await pollOfficialLogin(active.start.flowId);
+    } catch (error) {
+      if (
+        mountedRef.current
+        && loginSessionRef.current?.start.flowId === active.start.flowId
+      ) {
+        setOfficialLoginError(
+          (error instanceof Error ? error.message : String(error)) || t('common.error'),
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setOfficialLoginSubmitting(false);
+      }
+    }
+  };
+
+  const handleOfficialLoginReopen = async () => {
+    const active = loginSessionRef.current;
+    if (!active) {
+      return;
+    }
+    try {
+      await reopenAgentOfficialAccountLogin(agentId, active.start.flowId);
+    } catch (error) {
+      if (
+        mountedRef.current
+        && loginSessionRef.current?.start.flowId === active.start.flowId
+      ) {
+        setOfficialLoginError(
+          (error instanceof Error ? error.message : String(error)) || t('common.error'),
+        );
+      }
+    }
+  };
+
+  const handleOfficialLoginDetectClipboard = async (): Promise<string | null> => {
+    const active = loginSessionRef.current;
+    if (!active) {
+      return null;
+    }
+    try {
+      return await detectAgentOfficialAccountLoginClipboard(agentId, active.start.flowId);
+    } catch {
+      // Detection is an optional convenience; the manual input stays usable.
+      return null;
     }
   };
 
@@ -224,13 +439,71 @@ export function useAgentOfficialAccounts({
   const handleOfficialApply = async (account: AgentOfficialAccount) => {
     setOfficialPending({ accountId: account.id, action: 'apply' });
     try {
-      await applyAgentOfficialAccount(agentId, account.id);
-      message.success(t('common.success'));
+      const result = await applyAgentOfficialAccount(agentId, account.id);
+      if (!mountedRef.current) {
+        return;
+      }
+      message.success(
+        result.desktopRunning
+          ? t('agentCli.officialAccounts.switchSuccessRestartDesktop')
+          : t('common.success'),
+      );
+      await loadManagedOfficialAccounts(agent);
+      // A quota refresh is a best-effort follow-up: the switch already
+      // succeeded, so a slow or failed refresh must not turn it into an error.
+      void refreshAgentOfficialAccount(agentId, account.id, false)
+        .then((refreshed) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          setOfficialAccounts((previous) => previous.map((item) => (
+            item.id === refreshed.id ? refreshed : item
+          )));
+          setOfficialDetails((current) => (
+            current && current.id === refreshed.id ? refreshed : current
+          ));
+        })
+        .catch(() => undefined);
+    } catch (error) {
+      if (mountedRef.current) {
+        message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setOfficialPending(null);
+      }
+    }
+  };
+
+  const handleOfficialUpdateMeta = async (
+    account: AgentOfficialAccount,
+    note: string,
+    planType: string | null,
+  ) => {
+    setOfficialMetaSaving(true);
+    try {
+      const updated = await updateAgentOfficialAccountMeta(
+        agentId,
+        account.id,
+        note.trim() || null,
+        planType?.trim() || null,
+      );
+      if (!mountedRef.current) {
+        return;
+      }
+      message.success(t('agentCli.officialAccounts.metaSaved'));
+      setOfficialDetails((current) => (
+        current && current.id === updated.id ? updated : current
+      ));
       await loadManagedOfficialAccounts(agent);
     } catch (error) {
-      message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+      if (mountedRef.current) {
+        message.error((error instanceof Error ? error.message : String(error)) || t('common.error'));
+      }
     } finally {
-      setOfficialPending(null);
+      if (mountedRef.current) {
+        setOfficialMetaSaving(false);
+      }
     }
   };
 
@@ -340,10 +613,21 @@ export function useAgentOfficialAccounts({
     officialOauthPending,
     officialDetails,
     setOfficialDetails,
+    officialMetaSaving,
     loadManagedOfficialAccounts,
     handleOfficialLogin,
+    handleOfficialLoginCancel,
+    handleOfficialLoginSubmit,
+    handleOfficialLoginReopen,
+    handleOfficialLoginDetectClipboard,
+    officialLoginOpen,
+    officialLoginSession: officialLoginSession?.start ?? null,
+    officialLoginRemainingSeconds,
+    officialLoginSubmitting,
+    officialLoginError,
     handleOfficialSaveCurrent,
     handleOfficialApply,
+    handleOfficialUpdateMeta,
     handleOfficialDelete,
     handleOfficialRefresh,
     handleOfficialViewDetails,

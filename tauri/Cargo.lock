@@ -136,6 +136,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rusty-leveldb",
+ "secret-service",
  "serde",
  "serde_json",
  "serde_yaml",

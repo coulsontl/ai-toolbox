@@ -211,10 +211,25 @@ export const listCodexOfficialAccounts = async (providerId: string): Promise<Cod
   return await invoke<CodexOfficialAccount[]>('list_codex_official_accounts', { providerId });
 };
 
+export interface CodexBrowserOAuthStartResult {
+  sessionId: string;
+  authorizeUrl: string;
+  /** Unix seconds. */
+  expiresAt: number;
+}
+
 export const startCodexOfficialAccountOauth = async (
   providerId: string,
-): Promise<CodexOfficialAccount> => {
-  return await invoke<CodexOfficialAccount>('start_codex_official_account_oauth', { providerId });
+): Promise<CodexBrowserOAuthStartResult> => {
+  return await invoke<CodexBrowserOAuthStartResult>('start_codex_official_account_oauth', {
+    providerId,
+  });
+};
+
+export const cancelCodexOfficialAccountOauth = async (
+  sessionId: string,
+): Promise<void> => {
+  await invoke('cancel_codex_official_account_oauth', { sessionId });
 };
 
 export interface CodexDeviceAuthStartResult {

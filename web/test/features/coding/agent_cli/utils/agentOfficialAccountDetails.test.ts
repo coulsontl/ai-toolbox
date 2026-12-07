@@ -89,3 +89,39 @@ test('timestamp formatting accepts epoch seconds and keeps unparseable text', ()
   );
   assert.equal(formatAgentAccountTimestamp('not-a-timestamp'), 'not-a-timestamp');
 });
+
+test('the last quota refresh time follows the existing fields', () => {
+  const fields = getAgentOfficialAccountDetailFields(buildAccount({
+    lastLimitsFetchedAt: '1700003600',
+  }));
+
+  assert.deepEqual(fields.map((field) => field.key), ['lastLimitsFetchedAt']);
+  assert.equal(fields[0].value, new Date(1700003600 * 1000).toLocaleString());
+});
+
+test('structured quota buckets format the limit rows', () => {
+  const fields = getAgentOfficialAccountDetailFields(buildAccount({
+    quotaBuckets: [
+      {
+        id: 'gemini-5h',
+        label: 'Gemini',
+        family: 'gemini',
+        window: '5h',
+        remainingPercent: 80,
+        resetAt: null,
+      },
+      {
+        id: 'gemini-weekly',
+        label: 'Gemini',
+        family: 'gemini',
+        window: 'weekly',
+        remainingPercent: 50,
+        resetAt: null,
+      },
+    ],
+  }));
+
+  assert.deepEqual(fields.map((field) => field.key), ['limit5h', 'limitWeekly']);
+  assert.equal(fields[0].value, 'Gemini 80%');
+  assert.equal(fields[1].value, 'Gemini 50%');
+});

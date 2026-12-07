@@ -25,7 +25,6 @@ pub enum OfficialAuthTool {
     Grok,
     Codex,
     GeminiCli,
-    Antigravity,
     Kimi,
     /// Plugin accounts: background OAuth renewal plus the optional daily
     /// check-in each account opted into.
@@ -42,11 +41,10 @@ pub struct AuthRefreshConfig {
 }
 
 impl OfficialAuthTool {
-    pub const ALL: [OfficialAuthTool; 6] = [
+    pub const ALL: [OfficialAuthTool; 5] = [
         OfficialAuthTool::Grok,
         OfficialAuthTool::Codex,
         OfficialAuthTool::GeminiCli,
-        OfficialAuthTool::Antigravity,
         OfficialAuthTool::Kimi,
         OfficialAuthTool::Plugins,
     ];
@@ -69,11 +67,6 @@ impl OfficialAuthTool {
             // ~hour tokens with 5m lead on ensure_fresh.
             OfficialAuthTool::GeminiCli => AuthRefreshConfig {
                 tool_id: "gemini_cli",
-                run_on_startup: true,
-                interval: Some(Duration::from_secs(15 * 60)),
-            },
-            OfficialAuthTool::Antigravity => AuthRefreshConfig {
-                tool_id: "antigravity",
                 run_on_startup: true,
                 interval: Some(Duration::from_secs(15 * 60)),
             },
@@ -102,9 +95,6 @@ impl OfficialAuthTool {
             OfficialAuthTool::Codex => providers::codex_refresh_applied_pass(db, app).await,
             OfficialAuthTool::GeminiCli => {
                 providers::gemini_cli_refresh_applied_pass(db, app).await
-            }
-            OfficialAuthTool::Antigravity => {
-                providers::antigravity_refresh_applied_pass(db, app).await
             }
             OfficialAuthTool::Kimi => providers::kimi_refresh_applied_pass(db, app).await,
             OfficialAuthTool::Plugins => providers::plugins_background_pass(db, app).await,
@@ -204,7 +194,6 @@ mod tests {
                 "grok",
                 "codex",
                 "gemini_cli",
-                "antigravity",
                 "kimi",
                 "plugins"
             ]

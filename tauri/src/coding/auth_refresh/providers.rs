@@ -33,14 +33,6 @@ pub(super) async fn kimi_refresh_applied_pass(
     crate::coding::kimi::refresh_applied_kimi_accounts_if_needed(db, app).await
 }
 
-pub(super) async fn antigravity_refresh_applied_pass(
-    db: &SqliteDbState,
-    app: &AppHandle,
-) -> Result<(), String> {
-    crate::plugins::antigravity_accounts::refresh_applied_antigravity_accounts_if_needed(db, app)
-        .await
-}
-
 pub(super) async fn plugins_background_pass(
     _db: &SqliteDbState,
     app: &AppHandle,

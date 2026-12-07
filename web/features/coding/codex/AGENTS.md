@@ -46,6 +46,7 @@ sequenceDiagram
 - 获取模型后的浏览入口必须独立于当前 `model` 输入的过滤条件；未知的手填模型不能让已获取列表看起来为空。获取本身不改模型/TOML，只有显式选择才走 `handleModelChange`；关闭、切换供应商/连接和重复获取时，过期响应不得更新结果、加载态或通知。回归见 `web/test/features/coding/codex/components/CodexFetchedModels.test.ts`（Node 合约测试，不代替浏览器键盘和布局验收）。
 - 官方账号额度窗口由后端解析并投影；页面只展示返回的 `5h`、weekly、monthly 明细，不根据套餐、字段顺序或文案自行推断。
 - 页面粘贴导入 `auth.json` 时只把内容提交给后端保存为账号快照；运行时 `auth.json` 只有在用户点击“应用”后才会更新。
+- 浏览器 OAuth 不再阻塞等待回调：`start_codex_official_account_oauth` 立即返回 `{ sessionId, authorizeUrl, expiresAt }`，由 `CodexBrowserOAuthModal` 展示授权链接并监听 `codex-auth-status`（必须按 `sessionId` 过滤）。弹窗不强制打开默认浏览器，允许复制链接到无痕窗口或其他浏览器配置文件；取消/关闭或组件卸载时，若会话尚未进入终态，必须调用 `cancel_codex_official_account_oauth` 释放本地回调监听端口；`authorized` 只提示成功并触发页面重新加载配置与托盘，`expired`/`error` 才提示错误，`cancelled` 静默。
 - 额外 credits 与周额度、重置卡分开展示，不做货币兑换。`unlimited` 优先；有效余额（含零/负数）原样展示，`hasCredits=false` 时同时显示无可用积分提示；只有标志可用而余额未知时明确标未知。余额按「计数」格式化（固定小数位、不做千分位、不出现浮点误差或科学计数法），不要直接 `String(f64)`。刷新结果必须同时匹配 provider、账号及本地登录身份，旧根目录/旧列表请求和已关闭详情不应被晚到结果覆盖。
 - **刷新失败只做标记，不回退数据、不进缓存**：失败结果只写到当前屏幕上的那一行（清 `credits`、记 `lastError`），额度窗口与上次成功时间保持不动，也不能写进 `officialAccountUsageResults` —— 否则点击时的旧快照会盖掉期间列表已拉到的新值，virtual 行还会把失败反复重放到后续每次 reload。缓存里只允许存在成功结果。
 - **重授权错误单独本地化**：后端把不可恢复的凭证问题统一带上 `codex_reauth_required:` 前缀。前端只在展示层用 `formatCodexOfficialAccountError` 换成 `codex.provider.officialAccountReauthRequired`，**行内 `lastError` 与缓存里保存的仍是原始字符串**（reload 后仍可识别，不会被本地化文案覆盖掉标记）。其它错误（429 / 5xx / 超时 / 解析失败）保持原文，不要为它们也编一套文案。

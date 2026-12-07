@@ -1,5 +1,6 @@
 import type { OfficialAccountRowView } from '@/features/coding/shared/officialAccounts';
 import type { AgentOfficialAccount } from '@/services/pluginAgentsApi';
+import { resolveEffectiveOfficialAccountQuota } from './agentOfficialAccountQuota.ts';
 
 /**
  * Generic managed official account -> shared row view.
@@ -29,12 +30,25 @@ export function buildAgentOfficialAccountRows(
 
   return accounts.map((account) => {
     const metaLines: string[] = [];
-    if (account.limit5hText) {
-      metaLines.push(`5h: ${account.limit5hText}`);
+    // The note is the user's own way to tell a main account from a backup;
+    // put it first so it stays readable even when quota lines wrap.
+    const note = account.note?.trim();
+    if (note) {
+      metaLines.push(`${t('agentCli.officialAccounts.note')}: ${note}`);
     }
-    if (account.limitWeeklyText) {
-      metaLines.push(`Weekly: ${account.limitWeeklyText}`);
-    } else if (!account.limit5hText && account.limitShortLabel) {
+
+    const quota = resolveEffectiveOfficialAccountQuota(account);
+    const estimatedReset = t('agentCli.officialAccounts.estimatedReset');
+    if (quota.limit5hDisplay) {
+      metaLines.push(
+        `5h: ${quota.limit5hDisplay}${quota.hasLocallyRestored5h ? ` (${estimatedReset})` : ''}`,
+      );
+    }
+    if (quota.limitWeeklyDisplay) {
+      metaLines.push(
+        `Weekly: ${quota.limitWeeklyDisplay}${quota.hasLocallyRestoredWeekly ? ` (${estimatedReset})` : ''}`,
+      );
+    } else if (!quota.limit5hDisplay && account.limitShortLabel) {
       metaLines.push(account.limitShortLabel);
     }
 

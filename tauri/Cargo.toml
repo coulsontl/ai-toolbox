@@ -121,6 +121,7 @@ winreg = "0.55"
 # click. Already in the tree via tray-icon/muda.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Credentials",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -132,6 +133,11 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Secret Service entries use the `gemini:antigravity` label/attribute pair.
 zbus-secret-service-keyring-store = "1"
+# Direct collection access so `agy`'s `login` collection and the desktop app's
+# default collection can both be read and updated.
+secret-service = { version = "5.2.0", default-features = false, features = [
+    "rt-async-io-crypto-rust",
+] }
 libc = "0.2"
 
 [dev-dependencies]

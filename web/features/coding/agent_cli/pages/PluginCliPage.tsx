@@ -8,6 +8,7 @@ import AgentCommonConfigModal from '@/features/coding/agent_cli/components/Agent
 import AgentDetectOfficialAccountCard from '@/features/coding/agent_cli/components/AgentDetectOfficialAccountCard';
 import AgentOfficialAccountCard from '@/features/coding/agent_cli/components/AgentOfficialAccountCard';
 import AgentOfficialAccountDetailsModal from '@/features/coding/agent_cli/components/AgentOfficialAccountDetailsModal';
+import AgentOfficialLoginModal from '@/features/coding/agent_cli/components/AgentOfficialLoginModal';
 import AgentPageNotices from '@/features/coding/agent_cli/components/AgentPageNotices';
 import AgentProviderCollection from '@/features/coding/agent_cli/components/AgentProviderCollection';
 import AgentProviderFormModal from '@/features/coding/agent_cli/components/AgentProviderFormModal';
@@ -529,6 +530,24 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
             void official.handleOfficialCopyToken(official.officialDetails, kind);
           }
         }}
+        onUpdateMeta={(note, planType) => {
+          if (official.officialDetails) {
+            void official.handleOfficialUpdateMeta(official.officialDetails, note, planType);
+          }
+        }}
+        savingMeta={official.officialMetaSaving}
+      />
+
+      <AgentOfficialLoginModal
+        open={official.officialLoginOpen}
+        session={official.officialLoginSession}
+        remainingSeconds={official.officialLoginRemainingSeconds}
+        submitting={official.officialLoginSubmitting}
+        error={official.officialLoginError}
+        onCancel={official.handleOfficialLoginCancel}
+        onSubmit={(value) => void official.handleOfficialLoginSubmit(value)}
+        onReopen={() => void official.handleOfficialLoginReopen()}
+        onDetectClipboard={official.handleOfficialLoginDetectClipboard}
       />
 
       <AgentCommonConfigModal

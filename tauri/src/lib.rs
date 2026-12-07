@@ -2686,6 +2686,7 @@ pub fn run() {
             coding::codex::list_codex_providers,
             coding::codex::list_codex_official_accounts,
             coding::codex::start_codex_official_account_oauth,
+            coding::codex::cancel_codex_official_account_oauth,
             coding::codex::start_codex_official_account_device_auth,
             coding::codex::cancel_codex_official_account_device_auth,
             coding::codex::save_codex_official_local_account,
@@ -3283,6 +3284,9 @@ pub fn run() {
                 // before the process disappears, so a restart never reads a
                 // token that no listener serves.
                 tauri::RunEvent::Exit => {
+                    // A terminal/ACP Antigravity sign-in may have temporarily
+                    // removed the credential; never leave it empty on quit.
+                    crate::plugins::antigravity_accounts::abandon_pending_logins_blocking();
                     control_api::shutdown_on_exit(app_handle);
                 }
 

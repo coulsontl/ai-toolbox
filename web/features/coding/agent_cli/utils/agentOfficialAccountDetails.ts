@@ -1,4 +1,5 @@
 import type { AgentOfficialAccount } from '@/services/pluginAgentsApi';
+import { resolveEffectiveOfficialAccountQuota } from './agentOfficialAccountQuota.ts';
 
 /** Optional driver metadata the details modal can render, in display order. */
 export type AgentOfficialAccountDetailFieldKey =
@@ -8,7 +9,8 @@ export type AgentOfficialAccountDetailFieldKey =
   | 'limit5hResetAt'
   | 'limitWeekly'
   | 'limitWeeklyResetAt'
-  | 'tokenExpiresAt';
+  | 'tokenExpiresAt'
+  | 'lastLimitsFetchedAt';
 
 export interface AgentOfficialAccountDetailField {
   key: AgentOfficialAccountDetailFieldKey;
@@ -65,13 +67,22 @@ export function getAgentOfficialAccountDetailFields(
     }
   };
 
+  // Structured buckets carry no legacy text: let the resolver format them.
+  // Accounts that still publish only the text fields keep showing those raw
+  // values here, so the details modal stays a snapshot rather than a second
+  // place where reset inference changes the numbers.
+  const quota = account.quotaBuckets?.length
+    ? resolveEffectiveOfficialAccountQuota(account)
+    : undefined;
+
   pushText('projectId', account.projectId);
   pushText('planType', account.planType);
-  pushText('limit5h', account.limit5hText);
+  pushText('limit5h', quota?.limit5hDisplay ?? account.limit5hText);
   pushTimestamp('limit5hResetAt', account.limit5hResetAt);
-  pushText('limitWeekly', account.limitWeeklyText);
+  pushText('limitWeekly', quota?.limitWeeklyDisplay ?? account.limitWeeklyText);
   pushTimestamp('limitWeeklyResetAt', account.limitWeeklyResetAt);
   pushTimestamp('tokenExpiresAt', account.tokenExpiresAt);
+  pushTimestamp('lastLimitsFetchedAt', account.lastLimitsFetchedAt);
 
   return fields;
 }

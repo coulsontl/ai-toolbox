@@ -121,6 +121,16 @@ export interface AgentOfficialAccountsCapability {
   conflictWithGateway?: boolean;
 }
 
+/** One quota window of an official account, as published by the driver. */
+export interface AgentOfficialQuotaBucket {
+  id: string;
+  label: string;
+  family: string;
+  window: '5h' | 'weekly' | 'other' | string;
+  remainingPercent: number;
+  resetAt?: string | null;
+}
+
 /** One managed official account row, independent of any one CLI. */
 export interface AgentOfficialAccount {
   id: string;
@@ -132,6 +142,12 @@ export interface AgentOfficialAccount {
   isVirtual: boolean;
   canRefresh: boolean;
   canLogin: boolean;
+  /** Free-form user note (main / backup / region); display only. */
+  note?: string | null;
+  /** Structured quota windows; preferred over the legacy text fields. */
+  quotaBuckets?: AgentOfficialQuotaBucket[] | null;
+  /** When the quota snapshot was last fetched from the official service. */
+  lastLimitsFetchedAt?: string | null;
   limit5hText?: string | null;
   limit5hResetAt?: string | null;
   limitWeeklyText?: string | null;
@@ -142,6 +158,21 @@ export interface AgentOfficialAccount {
   refreshTokenPreview?: string | null;
   tokenExpiresAt?: string | null;
   updatedAt?: string | null;
+}
+
+/** Result of switching the live sign-in to a saved account. */
+export interface AgentOfficialApplyResult {
+  /** The Antigravity desktop app is running and needs a restart to pick it up. */
+  desktopRunning?: boolean;
+}
+
+/** Official login flow opened by the backend. */
+export interface AgentOfficialLoginStart {
+  flowId: string;
+  surface: 'acp' | 'terminal' | 'desktop';
+  authUrl?: string | null;
+  expiresIn: number;
+  alreadySignedIn: boolean;
 }
 
 /** Declared session roots summary. Full roots stay in the backend. */
@@ -464,8 +495,8 @@ export const saveAgentOfficialLocalAccount = (
 export const applyAgentOfficialAccount = (
   agentId: string,
   accountId: string,
-): Promise<void> =>
-  invoke<void>('plugins_cli_official_accounts_apply', { agentId, accountId });
+): Promise<AgentOfficialApplyResult> =>
+  invoke<AgentOfficialApplyResult>('plugins_cli_official_accounts_apply', { agentId, accountId });
 
 export const deleteAgentOfficialAccount = (
   agentId: string,
@@ -476,14 +507,71 @@ export const deleteAgentOfficialAccount = (
 export const refreshAgentOfficialAccount = (
   agentId: string,
   accountId: string,
+  force = true,
 ): Promise<AgentOfficialAccount> =>
-  invoke<AgentOfficialAccount>('plugins_cli_official_accounts_refresh', { agentId, accountId });
+  invoke<AgentOfficialAccount>('plugins_cli_official_accounts_refresh', {
+    agentId,
+    accountId,
+    force,
+  });
 
-/** Start the CLI's OAuth login (only drivers that support it). */
-export const loginAgentOfficialAccount = (
+/** Start the CLI's official login flow (only drivers that support it). */
+export const startAgentOfficialAccountLogin = (
   agentId: string,
+): Promise<AgentOfficialLoginStart> =>
+  invoke<AgentOfficialLoginStart>('plugins_cli_official_accounts_login_start', { agentId });
+
+export const pollAgentOfficialAccountLogin = (
+  agentId: string,
+  flowId: string,
+): Promise<AgentOfficialAccount | null> =>
+  invoke<AgentOfficialAccount | null>('plugins_cli_official_accounts_login_poll', {
+    agentId,
+    flowId,
+  });
+
+export const submitAgentOfficialAccountLogin = (
+  agentId: string,
+  flowId: string,
+  value: string,
+): Promise<void> =>
+  invoke<void>('plugins_cli_official_accounts_login_submit', { agentId, flowId, value });
+
+export const cancelAgentOfficialAccountLogin = (
+  agentId: string,
+  flowId: string,
+): Promise<boolean> =>
+  invoke<boolean>('plugins_cli_official_accounts_login_cancel', { agentId, flowId });
+
+export const reopenAgentOfficialAccountLogin = (
+  agentId: string,
+  flowId: string,
+): Promise<void> =>
+  invoke<void>('plugins_cli_official_accounts_login_reopen', { agentId, flowId });
+
+/** Match a pasted authorization callback against the running login flow. */
+export const detectAgentOfficialAccountLoginClipboard = (
+  agentId: string,
+  flowId: string,
+): Promise<string | null> =>
+  invoke<string | null>('plugins_cli_official_accounts_login_detect_clipboard', {
+    agentId,
+    flowId,
+  });
+
+/** Persist the user-maintained note / plan label; `null` clears the field. */
+export const updateAgentOfficialAccountMeta = (
+  agentId: string,
+  accountId: string,
+  note: string | null,
+  planType: string | null,
 ): Promise<AgentOfficialAccount> =>
-  invoke<AgentOfficialAccount>('plugins_cli_official_accounts_login', { agentId });
+  invoke<AgentOfficialAccount>('plugins_cli_official_accounts_update_meta', {
+    agentId,
+    accountId,
+    note,
+    planType,
+  });
 
 /** Backend clipboard copy; the token value never reaches this page. */
 export const copyAgentOfficialAccountToken = (

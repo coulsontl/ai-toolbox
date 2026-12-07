@@ -1,0 +1,33 @@
+# Antigravity 官方账号驱动（`plugins::antigravity_accounts`）
+
+## 一句话职责
+
+- 为内置 Antigravity App 与 Antigravity CLI 共用的 `officialAccountScope = "antigravity"` 提供**零网络、零冒充客户端**的官方账号管理、安全切号、官方登录委托与沙盒额度查询。
+
+## Source of Truth
+
+- 托管账号记录存在 SQLite `cli_config` 动态 scope `official_account:antigravity` / kind `oauth_account`；内部切换状态机元数据存在同 scope 下的 `__meta__` 记录（列表查询必须过滤）。
+- 实时登录事实源永远只有 OS 凭据库条目 `gemini:antigravity`（Windows Credential Manager / macOS Keychain `security` / Linux Secret Service `login` + `default` collection）。两份回退文件（`~/.gemini/jetski-standalone-oauth-token` 与 `<cli_root>/antigravity-oauth-token`）**只写不读**，且仅在已存在时同步。
+- 未托管/未知格式凭据的防丢暂存存在 `<app_data>/plugins/antigravity-login-stash.json`（`0600` 原子写，不进 SQLite 云备份/同步）。
+
+## 核心设计决策（Why）
+
+- **零冒充红线**：本模块严禁持有或使用 Antigravity 官方 OAuth `client_id` / `client_secret`，严禁调用 `oauth2.googleapis.com`、`googleapis.com/oauth2/userinfo` 或 `daily-cloudcode-pa.googleapis.com`，严禁接入 `coding/auth_refresh` 后台定时刷新。
+- **官方登录委托（`login_flow.rs`）**：按优先级走 ① `agy acp --login`（屏蔽 `agy` 自弹浏览器、严格校验 `https://accounts.google.com/o/oauth2/auth` 与 `redirect_uri=https://antigravity.google/oauth-callback`、剪贴板自动检测仅回传匹配当前 `state` 的完整回调 URL）→ ② 旧版 `agy` 终端登录（先回收/暂存再临时清钥匙串，取消/超时/App 退出自动写回）→ ③ Antigravity Desktop 观察模式。
+- **沙盒查任意账号额度（`cli_quota.rs`）**：每次查询创建 `0700` 临时 HOME，把目标账号凭据写入 `<temp_home>/.gemini/antigravity-cli/antigravity-oauth-token`，通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` + 独立 `HOME`/`USERPROFILE`/`GEMINI_HOME` 运行官方 `agy usage --json`（`< 1.5.22` 回退 `agy --print /usage --output-format json`）。完全不碰全局系统钥匙串，不干扰正在运行的 `agy`/Desktop；查询后校验 `cli.log` 身份防串号，并回收官方 `agy` 顺手续期的新 token。
+- **切号安全状态机（`mod.rs`）**：切号前先停止在途登录、回收已托管账号的新凭据或把未托管登录写入 `stash.rs`（stash 损坏直接中止切号）→ 落盘 `switch_incomplete = true` → 写钥匙串 → 最多重读 2 次核验 `refresh_token` → 同步已存在回退文件 + 清理 Desktop `credential-user-scope` 缓存 + 清理 `settings.json` → 清除 `switch_incomplete` 并返回 `desktop_running`。
+
+## Gotchas
+
+- **Windows 2560B 凭据上限**：超限时只移除 `id_token` 并在缺失时把解出的邮箱补进 `id_token_email`（保留全部未知字段，兼容 `agy 1.5+`）。
+- **`agy 1.5 /logout` 残留元信息**：只含 `writer_id`/`auth_method` 而无 token 的 JSON 必须按未登录处理，不能当成有效登录入库或暂存。
+- **macOS Keychain 授权弹窗**：通过 `/usr/bin/security -i` 的 `add-generic-password -U` 原地更新（stdin 传值不进 argv，不传 `-A`/`-T`），保留 `go-keyring` 原有 ACL 避免弹系统授权框。
+- **Linux 双 Collection**：CLI（`go-keyring`）用 `login` collection，Desktop 用 `default` collection，读写删均需覆盖两处；非切号读取不触发解锁弹窗。
+- **App 退出保护**：`lib.rs` 的 `RunEvent::Exit` 必须调用 `abandon_pending_logins_blocking()`，避免终端登录中途退出导致系统钥匙串停留在清空状态。
+
+## 最小验证
+
+- `cd tauri && cargo test --lib plugins::antigravity_accounts --jobs 2`
+- `cd tauri && cargo test --lib plugins::agent_official_accounts --jobs 2`
+- `cd tauri && cargo test --lib coding::auth_refresh --jobs 2`
+- WSL Linux 交叉编译：`wsl -d Debian bash -lc 'export PATH="$HOME/.cargo/bin:$PATH"; cd /mnt/d/GitHub/ai-toolbox/tauri && cargo check --lib --jobs 2'`

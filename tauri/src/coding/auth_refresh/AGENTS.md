@@ -2,12 +2,13 @@
 
 ## One-line role
 
-- Schedules **startup** and **interval** OAuth token freshness passes for official CLI accounts (Grok / Codex / Gemini CLI / Kimi / Antigravity) and for gateway plugin accounts (background OAuth renewal + optional daily check-in).
+- Schedules **startup** and **interval** OAuth token freshness passes for official CLI accounts (Grok / Codex / Gemini CLI / Kimi) and for gateway plugin accounts (background OAuth renewal + optional daily check-in).
 - Does **not** own OAuth HTTP, auth file schemas, or quota/limits APIs.
+- Antigravity is intentionally absent: the host never refreshes Google tokens itself. `agy` owns renewal, and quota is read by running the official CLI in a sandbox (see `plugins::antigravity_accounts`).
 
 ## Source of Truth
 
-- Per-tool lead windows and refresh HTTP live in each tool's `official_accounts.rs`; Antigravity now lives in `plugins::antigravity_accounts`.
+- Per-tool lead windows and refresh HTTP live in each tool's `official_accounts.rs`.
 - This module only decides **when** to call each tool's `refresh_applied_*_accounts_if_needed`.
 - On-demand paths (apply / refresh limits / force refresh) still call tool-local `ensure_fresh` directly and do not go through this loop.
 
@@ -31,12 +32,12 @@
 | Gemini CLI | yes | 15m | Lead 5m inside Gemini ensure_fresh |
 | Codex | yes | 12h | Lead 3d inside Codex ensure_fresh |
 | Kimi | yes | 15m | Lead inside Kimi ensure_fresh |
-| Antigravity | yes | 15m | Lead 5m inside `plugins::antigravity_accounts::ensure_fresh_auth_snapshot`; refresh takes the shared account-operation lock, re-reads the row, and only rewrites `gemini:antigravity` when that account is applied |
 | Plugins | yes | 15m | Delegates to `plugins::background_tasks::run_plugin_background_pass`: renews plugin OAuth tokens only when one is within 15 minutes of expiry (or expired with a refresh token), runs due daily check-ins, then runs due npm plugin auto-updates. Reads SQLite / `plugin-auth.json` first; never starts Bun without a candidate; auto-updates are skipped entirely when disabled, not due, or no candidate exists |
 
 ## Gotchas
 
 - Do not put billing/limits/model-catalog refresh into this module.
+- Never add Antigravity here: scheduling a host-side refresh would recreate the removed Google OAuth direct-connection path.
 - Do not share one OAuth lock across tools; locks stay tool-local.
 - Startup is still `ensure_fresh(force=false)`: not near expiry ⇒ no HTTP refresh.
 - Failures are isolated per account / per tool (debug log only).

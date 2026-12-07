@@ -9,7 +9,8 @@ use super::constants::{AI_TOOLBOX_CODEX_MODEL_CATALOG_FILENAME, CODEX_LOCAL_PROV
 use super::history_sync;
 use super::official_accounts::{
     auth_has_official_runtime, clear_all_codex_official_account_apply_status,
-    codex_provider_has_official_accounts, ensure_codex_provider_has_no_official_accounts,
+    codex_login_stash_path, codex_provider_has_official_accounts,
+    ensure_codex_provider_has_no_official_accounts, protect_live_official_auth_before_overwrite,
     sync_codex_official_account_apply_status,
 };
 use super::plugin_ops;
@@ -5556,6 +5557,35 @@ pub async fn apply_config_to_file_public(
     apply_config_to_file_with_previous_managed_config(db, provider_id, None).await
 }
 
+/// Protect the live official `auth.json` login before a third-party provider
+/// rewrites it. Managed rotations are recycled into SQLite; when login
+/// preservation is off, an unmanaged local login is copied to the local stash
+/// first. A corrupt stash aborts before `auth.json` changes.
+async fn protect_live_codex_official_auth_for_switch(
+    db: &crate::db::SqliteDbState,
+    preserve_official_auth: bool,
+) -> Result<(), String> {
+    let config_dir = get_codex_config_dir_from_db_async(db).await?;
+    let auth_path = config_dir.join("auth.json");
+    if !auth_path.exists() {
+        return Ok(());
+    }
+    let existing_auth_content = fs::read_to_string(&auth_path)
+        .map_err(|error| format!("Failed to read auth.json: {error}"))?;
+    let existing_auth: Value = serde_json::from_str(&existing_auth_content)
+        .map_err(|error| format!("Failed to parse auth.json: {error}"))?;
+    if !auth_has_official_runtime(&existing_auth) {
+        return Ok(());
+    }
+    protect_live_official_auth_before_overwrite(
+        db,
+        &codex_login_stash_path(),
+        &existing_auth,
+        !preserve_official_auth,
+    )
+    .await
+}
+
 async fn apply_config_to_file_with_previous_managed_config(
     db: &crate::db::SqliteDbState,
     provider_id: &str,
@@ -5607,6 +5637,10 @@ async fn apply_config_to_file_with_previous_managed_config(
     )?;
     if provider.category == "official" && load_codex_unified_session_history_enabled(db)? {
         final_config = unified_history::inject_unified_session_history_config(&final_config)?;
+    }
+
+    if provider.category != "official" {
+        protect_live_codex_official_auth_for_switch(db, preserve_official_auth).await?;
     }
 
     write_codex_config_files(

@@ -1,14 +1,25 @@
 import React from 'react';
-import { Button, Descriptions, Modal, Typography } from 'antd';
+import { Button, Descriptions, Input, Modal, Typography } from 'antd';
 import { CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import type { AgentOfficialAccount } from '@/services/pluginAgentsApi';
 import {
   getAgentOfficialAccountDetailFields,
   type AgentOfficialAccountDetailFieldKey,
 } from '../utils/agentOfficialAccountDetails';
+import styles from './AgentOfficialAccountDetailsModal.module.less';
 
 const { Text } = Typography;
+
+/** `agy usage` never returns a plan tier, so the user supplies one here. */
+const PLAN_TYPE_OPTIONS = [
+  'FREE',
+  'PRO',
+  'ULTRA',
+  'ULTRA 5X',
+  'ULTRA 20X',
+].map((value) => ({ value, label: value }));
 
 function renderTokenPreview(previewValue: string, onCopy: () => void): React.ReactNode {
   return (
@@ -43,6 +54,9 @@ export interface AgentOfficialAccountDetailsModalProps {
   onClose: () => void;
   /** 复制动作走后端命令；本组件永远不读取、打印或持有 token 明文。 */
   onCopyToken: (kind: 'access' | 'refresh') => void;
+  /** Persist the user-maintained note and plan label; `null` clears a field. */
+  onUpdateMeta: (note: string, planType: string | null) => void;
+  savingMeta: boolean;
 }
 
 /**
@@ -57,8 +71,19 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
   account,
   onClose,
   onCopyToken,
+  onUpdateMeta,
+  savingMeta,
 }) => {
   const { t } = useTranslation();
+  const [draftNote, setDraftNote] = React.useState('');
+  const [draftPlanType, setDraftPlanType] = React.useState('');
+
+  // Refresh the drafts whenever the modal opens on another account or the
+  // backend returns normalized values after a save.
+  React.useEffect(() => {
+    setDraftNote(account?.note ?? '');
+    setDraftPlanType(account?.planType ?? '');
+  }, [account?.id, account?.note, account?.planType, open]);
 
   const detailFieldLabels: Record<AgentOfficialAccountDetailFieldKey, string> = {
     projectId: t('agentCli.officialAccounts.projectId'),
@@ -68,6 +93,7 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
     limitWeekly: t('agentCli.officialAccounts.limitWeekly'),
     limitWeeklyResetAt: t('agentCli.officialAccounts.limitWeeklyResetAt'),
     tokenExpiresAt: t('agentCli.officialAccounts.tokenExpiresAt'),
+    lastLimitsFetchedAt: t('agentCli.officialAccounts.lastLimitsFetchedAt'),
   };
   const detailFields = account ? getAgentOfficialAccountDetailFields(account) : [];
 
@@ -119,6 +145,38 @@ const AgentOfficialAccountDetailsModal: React.FC<AgentOfficialAccountDetailsModa
             </Descriptions.Item>
           ) : null}
         </Descriptions>
+      )}
+      {account && !account.isVirtual && (
+        <div className={styles.metaEditor}>
+          <div className={styles.formFieldRow}>
+            <Text className={styles.fieldLabel}>{t('agentCli.officialAccounts.note')}</Text>
+            <Input
+              value={draftNote}
+              maxLength={80}
+              placeholder={t('agentCli.officialAccounts.notePlaceholder')}
+              onChange={(event) => setDraftNote(event.target.value)}
+            />
+          </div>
+          <div className={styles.formFieldRow}>
+            <Text className={styles.fieldLabel}>{t('agentCli.officialAccounts.planTag')}</Text>
+            <ImeSafeAutoComplete<string>
+              value={draftPlanType}
+              options={PLAN_TYPE_OPTIONS}
+              allowClear
+              placeholder={t('agentCli.officialAccounts.planTagPlaceholder')}
+              onChange={(value) => setDraftPlanType(value ?? '')}
+            />
+          </div>
+          <div className={styles.metaActions}>
+            <Button
+              type="primary"
+              loading={savingMeta}
+              onClick={() => onUpdateMeta(draftNote, draftPlanType.trim() || null)}
+            >
+              {t('common.save')}
+            </Button>
+          </div>
+        </div>
       )}
     </Modal>
   );
