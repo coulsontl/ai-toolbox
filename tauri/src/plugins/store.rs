@@ -21,8 +21,9 @@ use crate::db::SqliteDbState;
 use super::market::{BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL};
 use super::paths::PluginPaths;
 use super::types::{
-    InstalledPluginRecord, MarketSourceRecord, PluginAccountMetaRecord, PluginProviderOptionValue,
-    PluginSettings, ReaderBindingRecord,
+    normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
+    normalize_reader_max_file_size_mb, InstalledPluginRecord, MarketSourceRecord,
+    PluginAccountMetaRecord, PluginProviderOptionValue, PluginSettings, ReaderBindingRecord,
 };
 
 const SETTINGS_RECORD_ID: &str = "settings";
@@ -343,6 +344,15 @@ pub fn save_plugin_settings(
         next.model_router_sticky_mode = existing.model_router_sticky_mode;
         next.model_router_sticky_ttl_secs = existing.model_router_sticky_ttl_secs.clamp(60, 86400);
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
+        // Reader limits are part of the runtime settings form. Normalize them
+        // here so every writer (desktop, Control API, import) persists the same
+        // documented ranges; `0` keeps its "unlimited" meaning.
+        next.reader_max_file_size_mb =
+            normalize_reader_max_file_size_mb(next.reader_max_file_size_mb);
+        next.reader_job_timeout_secs =
+            normalize_reader_job_timeout_secs(next.reader_job_timeout_secs);
+        next.reader_idle_timeout_secs =
+            normalize_reader_idle_timeout_secs(next.reader_idle_timeout_secs);
         // Reader runtime overrides are owned by the runtime settings form;
         // normalize them so stale or misspelled keys never reach the worker
         // launcher.

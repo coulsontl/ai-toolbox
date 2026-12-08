@@ -144,6 +144,31 @@ pub struct PluginReaderManifest {
     pub supports: Vec<PluginReaderSupport>,
 }
 
+impl PluginReaderManifest {
+    /// Whether this reader declares one host `(toolKey, sourceKind)` target.
+    ///
+    /// An empty `tools` list covers every tool under that source kind. Both
+    /// selectors are persisted normalized; comparing case-insensitively keeps
+    /// manifests written by hand from creating a silent mismatch. Dynamic
+    /// agent targets (`agent:<id>`) additionally accept the `agent:*` and `*`
+    /// wildcards so one reader can declare every plugin-agent CLI.
+    pub fn supports_target(&self, tool_key: &str, source_kind: &str) -> bool {
+        let tool_key = tool_key.trim();
+        let source_kind = source_kind.trim();
+        let agent_target = tool_key.to_ascii_lowercase().starts_with("agent:");
+        self.supports.iter().any(|support| {
+            support.source_kind.eq_ignore_ascii_case(source_kind)
+                && (support.tools.is_empty()
+                    || support.tools.iter().any(|tool| {
+                        let tool = tool.trim();
+                        tool.eq_ignore_ascii_case(tool_key)
+                            || (agent_target
+                                && (tool == "*" || tool.eq_ignore_ascii_case("agent:*")))
+                    }))
+        })
+    }
+}
+
 /// One action of an enabled plugin, ready for the host's menus.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +288,20 @@ pub struct ReaderProbeResult {
     pub root_paths: Vec<String>,
     pub discovered_count: usize,
     pub sample_entries: Vec<ReaderProbeEntry>,
+}
+
+/// One runtime-path probe result for the settings page.
+///
+/// `source` is `manual` for a typed path, `system` for a PATH-resolved Node.js
+/// or Bun, and `managed` for the app-managed Bun download.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderRuntimePathProbe {
+    pub ok: bool,
+    pub version: Option<String>,
+    pub resolved_path: Option<String>,
+    pub source: Option<String>,
+    pub error: Option<String>,
 }
 
 /// One asynchronous gateway hook's aggregate diagnostics, as the Bun host
@@ -538,6 +577,52 @@ pub struct MarketPluginListing {
     pub builtin_agent_id: Option<String>,
 }
 
+/// Default per-file limit for reader workers, in MiB.
+pub const READER_MAX_FILE_SIZE_MB_DEFAULT: u64 = 256;
+/// Smallest configurable non-zero per-file limit, in MiB.
+pub const READER_MAX_FILE_SIZE_MB_MIN: u64 = 16;
+/// Largest configurable per-file limit, in MiB.
+pub const READER_MAX_FILE_SIZE_MB_MAX: u64 = 4096;
+/// Default total job budget for one reader worker, in seconds.
+pub const READER_JOB_TIMEOUT_SECS_DEFAULT: u64 = 1800;
+/// Smallest configurable non-zero job budget, in seconds.
+pub const READER_JOB_TIMEOUT_SECS_MIN: u64 = 60;
+/// Largest configurable job budget, in seconds.
+pub const READER_JOB_TIMEOUT_SECS_MAX: u64 = 7200;
+/// Default inter-frame silence budget for reader workers, in seconds.
+pub const READER_IDLE_TIMEOUT_SECS_DEFAULT: u64 = 60;
+/// Smallest inter-frame silence budget, in seconds. Zero is not allowed: the
+/// idle timeout is the only guard left when the job budget is unlimited.
+pub const READER_IDLE_TIMEOUT_SECS_MIN: u64 = 10;
+/// Largest inter-frame silence budget, in seconds.
+pub const READER_IDLE_TIMEOUT_SECS_MAX: u64 = 600;
+
+/// Normalize a persisted reader file-size limit. `0` stays "unlimited";
+/// every other value is clamped into the documented range.
+pub fn normalize_reader_max_file_size_mb(value: u64) -> u64 {
+    if value == 0 {
+        0
+    } else {
+        value.clamp(READER_MAX_FILE_SIZE_MB_MIN, READER_MAX_FILE_SIZE_MB_MAX)
+    }
+}
+
+/// Normalize a persisted reader job timeout. `0` stays "unlimited"; every
+/// other value is clamped into the documented range.
+pub fn normalize_reader_job_timeout_secs(value: u64) -> u64 {
+    if value == 0 {
+        0
+    } else {
+        value.clamp(READER_JOB_TIMEOUT_SECS_MIN, READER_JOB_TIMEOUT_SECS_MAX)
+    }
+}
+
+/// Normalize a persisted reader idle timeout. Unlike the other two limits it
+/// must stay positive, because it is the hang guard of last resort.
+pub fn normalize_reader_idle_timeout_secs(value: u64) -> u64 {
+    value.clamp(READER_IDLE_TIMEOUT_SECS_MIN, READER_IDLE_TIMEOUT_SECS_MAX)
+}
+
 /// The singleton plugin settings record (`plugin_entity` / `settings`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -549,6 +634,16 @@ pub struct PluginSettings {
     /// (`node` / `bun` / `binary`). Empty values fall back to auto-detection.
     #[serde(default)]
     pub reader_runtimes: HashMap<String, String>,
+    /// Largest file a reader `read` may open, in MiB. `0` disables the limit.
+    #[serde(default = "default_reader_max_file_size_mb")]
+    pub reader_max_file_size_mb: u64,
+    /// Total time budget of one reader job, in seconds. `0` disables it; the
+    /// idle timeout still reclaims a hung worker.
+    #[serde(default = "default_reader_job_timeout_secs")]
+    pub reader_job_timeout_secs: u64,
+    /// Maximum silence between worker frames, in seconds. Never zero.
+    #[serde(default = "default_reader_idle_timeout_secs")]
+    pub reader_idle_timeout_secs: u64,
     #[serde(default = "default_npm_registry")]
     pub npm_registry: String,
     /// Whether market/npm requests and the plugin host's vendor calls go
@@ -595,6 +690,9 @@ impl Default for PluginSettings {
         Self {
             bun_manual_path: String::new(),
             reader_runtimes: HashMap::new(),
+            reader_max_file_size_mb: default_reader_max_file_size_mb(),
+            reader_job_timeout_secs: default_reader_job_timeout_secs(),
+            reader_idle_timeout_secs: default_reader_idle_timeout_secs(),
             npm_registry: default_npm_registry(),
             follow_app_proxy: true,
             provider_auto_checkin: HashMap::new(),
@@ -699,6 +797,18 @@ fn default_npm_registry() -> String {
 
 fn default_auto_update_interval_hours() -> u32 {
     24
+}
+
+fn default_reader_max_file_size_mb() -> u64 {
+    READER_MAX_FILE_SIZE_MB_DEFAULT
+}
+
+fn default_reader_job_timeout_secs() -> u64 {
+    READER_JOB_TIMEOUT_SECS_DEFAULT
+}
+
+fn default_reader_idle_timeout_secs() -> u64 {
+    READER_IDLE_TIMEOUT_SECS_DEFAULT
 }
 
 fn default_model_router_load_balancer_strategy() -> String {
@@ -971,6 +1081,9 @@ mod tests {
         assert_eq!(settings.npm_registry, "https://registry.npmjs.org");
         assert!(settings.follow_app_proxy);
         assert!(settings.bun_manual_path.is_empty());
+        assert_eq!(settings.reader_max_file_size_mb, 256);
+        assert_eq!(settings.reader_job_timeout_secs, 1800);
+        assert_eq!(settings.reader_idle_timeout_secs, 60);
         assert!(!settings.auto_update_enabled);
         assert_eq!(settings.auto_update_interval_hours, 24);
         assert!(settings.last_auto_update_check_at.is_none());
@@ -981,6 +1094,9 @@ mod tests {
         let parsed: PluginSettings = serde_json::from_value(json!({})).unwrap();
         assert_eq!(parsed.npm_registry, settings.npm_registry);
         assert!(parsed.follow_app_proxy);
+        assert_eq!(parsed.reader_max_file_size_mb, 256);
+        assert_eq!(parsed.reader_job_timeout_secs, 1800);
+        assert_eq!(parsed.reader_idle_timeout_secs, 60);
         assert!(!parsed.auto_update_enabled);
         assert_eq!(parsed.auto_update_interval_hours, 24);
         assert!(parsed.last_auto_update_check_at.is_none());

@@ -177,6 +177,12 @@ export interface PluginSettings {
   bunManualPath: string;
   /** Manual reader runtime overrides keyed by runtime (`node`, `bun`, `binary`). */
   readerRuntimes?: Record<string, string>;
+  /** Largest file a reader may read, in MiB. `0` means unlimited. */
+  readerMaxFileSizeMb?: number;
+  /** Total budget for one reader job, in seconds. `0` means unlimited. */
+  readerJobTimeoutSecs?: number;
+  /** Reader inter-frame silence timeout in seconds; never zero. */
+  readerIdleTimeoutSecs?: number;
   npmRegistry: string;
   followAppProxy: boolean;
   /** Explicit per-channel auto check-in switches keyed by provider id. */
@@ -229,6 +235,16 @@ export interface BunRuntimeStatus {
 export interface BunPathProbe {
   ok: boolean;
   version?: string | null;
+  error?: string | null;
+}
+
+/** Result of probing one reader runtime executable with `--version`. */
+export interface ReaderRuntimePathProbe {
+  ok: boolean;
+  version?: string | null;
+  resolvedPath?: string | null;
+  /** `manual` | `system` | `managed` (when resolved). */
+  source?: string | null;
   error?: string | null;
 }
 
@@ -1081,6 +1097,13 @@ export const clearPluginReaderBinding = (
 /** Run the reader's initialize + optional discovery sample without persisting. */
 export const probePluginReader = (input: ReaderProbeInput): Promise<ReaderProbeResult> =>
   invoke<ReaderProbeResult>('plugins_probe_reader', { input });
+
+/** Validate a Node.js/Bun executable without saving it or starting a worker. */
+export const probePluginReaderRuntimePath = (
+  runtime: 'node' | 'bun',
+  path: string,
+): Promise<ReaderRuntimePathProbe> =>
+  invoke<ReaderRuntimePathProbe>('plugins_probe_reader_runtime_path', { runtime, path });
 
 // ---- providers and accounts ------------------------------------------------
 

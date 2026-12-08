@@ -305,17 +305,21 @@ const GatewayPage: React.FC = () => {
 
   React.useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void listen('usage-log-recorded', scheduleUsageRefresh).then((dispose) => {
-      if (disposed) {
-        dispose();
-        return;
-      }
-      unlisten = dispose;
-    });
+    const unlisteners: Array<() => void> = [];
+    for (const eventName of ['usage-log-recorded', 'plugins-changed'] as const) {
+      void listen(eventName, scheduleUsageRefresh).then((dispose) => {
+        if (disposed) {
+          dispose();
+          return;
+        }
+        unlisteners.push(dispose);
+      });
+    }
     return () => {
       disposed = true;
-      unlisten?.();
+      for (const dispose of unlisteners) {
+        dispose();
+      }
     };
   }, [scheduleUsageRefresh]);
 

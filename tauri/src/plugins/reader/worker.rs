@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::coding::cli_resolver::{apply_create_no_window, resolve_local_cli_by_name};
+use crate::coding::cli_resolver::{
+    apply_create_no_window, apply_create_no_window_tokio, resolve_local_cli_by_name,
+};
 use crate::db::SqliteDbState;
 
 use super::native::validate_roots;
@@ -42,8 +44,9 @@ use crate::plugins::installer;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::store;
 use crate::plugins::types::{
-    InstalledPluginRecord, ReaderProbeEntry, ReaderProbeInput, ReaderProbeResult,
-    RegisteredPluginReader,
+    normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
+    normalize_reader_max_file_size_mb, InstalledPluginRecord, PluginSettings, ReaderProbeEntry,
+    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe, RegisteredPluginReader,
 };
 
 /// Where worker stderr messages go. The plugin manager wires this to
@@ -71,7 +74,9 @@ const PASSTHROUGH_ENV: [&str; 9] = [
 pub struct ReaderTimeouts {
     pub handshake: Duration,
     pub idle: Duration,
-    pub job: Duration,
+    /// `None` disables the total job budget. The idle timeout still reclaims a
+    /// worker that stops answering, so a job can never hang forever.
+    pub job: Option<Duration>,
     pub terminate: Duration,
 }
 
@@ -79,12 +84,59 @@ impl Default for ReaderTimeouts {
     fn default() -> Self {
         Self {
             handshake: Duration::from_secs(5),
-            idle: Duration::from_secs(30),
-            job: Duration::from_secs(5 * 60),
+            idle: Duration::from_secs(60),
+            job: Some(Duration::from_secs(1800)),
             terminate: Duration::from_secs(2),
         }
     }
 }
+
+/// The effective limits of one reader session: resolved from
+/// `PluginSettings` right before every launch, or pinned by a test helper.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReaderLimits {
+    pub timeouts: ReaderTimeouts,
+    /// `None` means "unlimited", which maps to the v1 wire sentinel.
+    pub max_file_bytes: Option<u64>,
+}
+
+impl ReaderLimits {
+    pub(crate) fn from_settings(settings: &PluginSettings) -> Self {
+        let defaults = ReaderTimeouts::default();
+        // Normalize again at the read boundary: a hand-edited or legacy row
+        // must never turn the idle guard into an instant timeout.
+        let job_timeout_secs = normalize_reader_job_timeout_secs(settings.reader_job_timeout_secs);
+        let max_file_size_mb = normalize_reader_max_file_size_mb(settings.reader_max_file_size_mb);
+        Self {
+            timeouts: ReaderTimeouts {
+                handshake: defaults.handshake,
+                idle: Duration::from_secs(normalize_reader_idle_timeout_secs(
+                    settings.reader_idle_timeout_secs,
+                )),
+                job: (job_timeout_secs != 0).then(|| Duration::from_secs(job_timeout_secs)),
+                terminate: defaults.terminate,
+            },
+            max_file_bytes: (max_file_size_mb != 0)
+                .then(|| max_file_size_mb.saturating_mul(1024 * 1024)),
+        }
+    }
+}
+
+impl Default for ReaderLimits {
+    fn default() -> Self {
+        Self {
+            timeouts: ReaderTimeouts::default(),
+            max_file_bytes: Some(super::DEFAULT_MAX_FILE_BYTES),
+        }
+    }
+}
+
+/// A runtime probe only prints `--version`; five seconds is ample even on a
+/// cold antivirus scan while keeping the settings button responsive.
+const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cap the stderr excerpt echoed to the settings strip.
+const RUNTIME_PROBE_STDERR_LIMIT: usize = 300;
 
 /// A resolved executable for a reader worker.
 #[derive(Clone, Debug)]
@@ -184,7 +236,13 @@ pub struct ReaderManager {
     paths: PluginPaths,
     bun: Arc<BunRuntime>,
     log_sink: ReaderLogSink,
+    /// Grace period used by shutdown/drop. Tests may override it; a production
+    /// instance always uses the default.
     timeouts: ReaderTimeouts,
+    /// `Some` pins every session to these limits (tests). `None` re-reads
+    /// `PluginSettings` before each launch so a saved change applies to the
+    /// next sync/probe without restarting the app.
+    limits_override: Option<ReaderLimits>,
     registry: Arc<WorkerRegistry>,
     next_job_id: AtomicU64,
 }
@@ -196,9 +254,19 @@ impl ReaderManager {
         bun: Arc<BunRuntime>,
         log_sink: ReaderLogSink,
     ) -> Self {
-        Self::new_with_timeouts(db, paths, bun, log_sink, ReaderTimeouts::default())
+        Self {
+            db,
+            paths,
+            bun,
+            log_sink,
+            timeouts: ReaderTimeouts::default(),
+            limits_override: None,
+            registry: Arc::new(WorkerRegistry::default()),
+            next_job_id: AtomicU64::new(1),
+        }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new_with_timeouts(
         db: SqliteDbState,
         paths: PluginPaths,
@@ -206,14 +274,58 @@ impl ReaderManager {
         log_sink: ReaderLogSink,
         timeouts: ReaderTimeouts,
     ) -> Self {
+        Self::new_with_limits(
+            db,
+            paths,
+            bun,
+            log_sink,
+            timeouts,
+            Some(super::DEFAULT_MAX_FILE_BYTES),
+        )
+    }
+
+    /// Test helper that also pins the per-file limit. `max_file_bytes: None`
+    /// exercises the "unlimited" path.
+    #[allow(dead_code)]
+    pub(crate) fn new_with_limits(
+        db: SqliteDbState,
+        paths: PluginPaths,
+        bun: Arc<BunRuntime>,
+        log_sink: ReaderLogSink,
+        timeouts: ReaderTimeouts,
+        max_file_bytes: Option<u64>,
+    ) -> Self {
         Self {
             db,
             paths,
             bun,
             log_sink,
             timeouts,
+            limits_override: Some(ReaderLimits {
+                timeouts,
+                max_file_bytes,
+            }),
             registry: Arc::new(WorkerRegistry::default()),
             next_job_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Resolve the limits for the next session. Production instances read the
+    /// saved settings every time, so the runtime page's save button takes
+    /// effect on the next sync/probe; a failed read falls back to defaults
+    /// instead of blocking the sync.
+    fn effective_limits(&self) -> ReaderLimits {
+        if let Some(limits) = self.limits_override {
+            return limits;
+        }
+        match store::get_plugin_settings(&self.db) {
+            Ok(settings) => ReaderLimits::from_settings(&settings),
+            Err(error) => {
+                log::warn!(
+                    "Failed to read plugin settings for reader limits; using defaults: {error}"
+                );
+                ReaderLimits::default()
+            }
         }
     }
 
@@ -265,6 +377,67 @@ impl ReaderManager {
             other => Err(ReaderError::unsupported(format!(
                 "Unsupported reader runtime '{other}'"
             ))),
+        }
+    }
+
+    /// Probe one runtime executable for the settings page.
+    ///
+    /// This is deliberately independent from the persisted settings: the UI
+    /// must be able to validate a path before it is saved. An empty `path`
+    /// resolves what a reader would use right now — the system Node.js, or the
+    /// manual/managed/system Bun chain — without downloading anything.
+    pub async fn probe_runtime_path(
+        &self,
+        runtime: &str,
+        path: &str,
+    ) -> ReaderRuntimePathProbe {
+        let runtime = runtime.trim().to_ascii_lowercase();
+        if runtime != "node" && runtime != "bun" {
+            return runtime_probe_failure(format!("Unsupported reader runtime '{runtime}'"));
+        }
+
+        let path = path.trim();
+        let (resolved_path, source) = if !path.is_empty() {
+            let candidate = PathBuf::from(path);
+            if !candidate.is_file() {
+                return runtime_probe_failure(format!(
+                    "'{}' does not exist",
+                    candidate.display()
+                ));
+            }
+            (candidate, "manual".to_string())
+        } else if runtime == "node" {
+            match resolve_local_cli_by_name("node") {
+                Some(program) if program.path.is_file() => {
+                    (program.path, "system".to_string())
+                }
+                _ => {
+                    return runtime_probe_failure(
+                        "Node.js not found on PATH; enter a Node.js executable path"
+                            .to_string(),
+                    )
+                }
+            }
+        } else {
+            match self.resolve_runtime("bun").await {
+                Ok(resolved) => (resolved.path, resolved.source),
+                Err(_) => {
+                    return runtime_probe_failure(
+                        "Bun is not available; enter a Bun executable path".to_string(),
+                    )
+                }
+            }
+        };
+
+        match probe_runtime_executable(&resolved_path).await {
+            Ok(version) => ReaderRuntimePathProbe {
+                ok: true,
+                version: Some(version),
+                resolved_path: Some(resolved_path.to_string_lossy().to_string()),
+                source: Some(source),
+                error: None,
+            },
+            Err(error) => runtime_probe_failure(error),
         }
     }
 
@@ -367,6 +540,7 @@ impl ReaderManager {
             (runtime.path, runtime.source, true)
         };
 
+        let limits = self.effective_limits();
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let transport = WorkerTransport::spawn(
             job_id,
@@ -376,9 +550,16 @@ impl ReaderManager {
             &package_root,
             Arc::clone(&self.registry),
             Arc::clone(&self.log_sink),
-            self.timeouts,
+            limits.timeouts,
         )?;
-        match PluginSourceReader::initialize(transport, roots, program, source, self.timeouts) {
+        match PluginSourceReader::initialize(
+            transport,
+            roots,
+            program,
+            source,
+            limits.timeouts,
+            limits.max_file_bytes,
+        ) {
             Ok(session) => Ok(session),
             Err(error) => Err(error),
         }
@@ -426,6 +607,7 @@ impl ReaderManager {
             (runtime.path, runtime.source, true)
         };
 
+        let limits = self.effective_limits();
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let transport = WorkerTransport::spawn(
             job_id,
@@ -435,9 +617,16 @@ impl ReaderManager {
             &package_root,
             Arc::clone(&self.registry),
             Arc::clone(&self.log_sink),
-            self.timeouts,
+            limits.timeouts,
         )?;
-        PluginSourceReader::initialize(transport, roots, program, source, self.timeouts)
+        PluginSourceReader::initialize(
+            transport,
+            roots,
+            program,
+            source,
+            limits.timeouts,
+            limits.max_file_bytes,
+        )
     }
 
     /// Resolve `node` / `bun` using only paths that already exist on disk.
@@ -542,12 +731,29 @@ impl ReaderManager {
 
     /// Explicit, read-only probe. No database write and no usage ledger entry.
     pub async fn probe_reader(&self, input: &ReaderProbeInput) -> ReaderProbeResult {
+        self.probe_reader_with_roots(input, None).await
+    }
+
+    /// [`Self::probe_reader`] with caller-resolved roots.
+    ///
+    /// Dynamic `agent:<id>` targets resolve their directory roots from the
+    /// active agent manifest, which lives outside the reader manager. The
+    /// override keeps the probe and the real session on the exact same roots,
+    /// and `None` preserves the built-in `(toolKey, sourceKind)` resolver.
+    pub async fn probe_reader_with_roots(
+        &self,
+        input: &ReaderProbeInput,
+        roots_override: Option<(Vec<ReaderRootSpec>, Vec<&'static str>)>,
+    ) -> ReaderProbeResult {
         let started = Instant::now();
         let mut result = ReaderProbeResult {
             stage: "plugin".to_string(),
             ..ReaderProbeResult::default()
         };
-        match self.probe_reader_inner(input, &mut result).await {
+        match self
+            .probe_reader_inner(input, &mut result, roots_override)
+            .await
+        {
             Ok(()) => {
                 result.ok = true;
                 result.stage = "complete".to_string();
@@ -566,6 +772,7 @@ impl ReaderManager {
         &self,
         input: &ReaderProbeInput,
         result: &mut ReaderProbeResult,
+        roots_override: Option<(Vec<ReaderRootSpec>, Vec<&'static str>)>,
     ) -> Result<(), ReaderError> {
         let record = store::get_installed_plugin(&self.db, input.plugin_id.trim())
             .map_err(|error| ReaderError::not_found(error.to_string()))?
@@ -614,14 +821,35 @@ impl ReaderManager {
                         "sourceKind is required when toolKey is provided",
                     )
                 })?;
-            // One shared resolver keeps a probe and a real import from
-            // disagreeing about where a CLI keeps its transcripts.
-            let (resolved_roots, resolved_extensions) =
-                crate::coding::proxy_gateway::session_import::resolve_reader_roots(
-                    &self.db, tool_key, source_kind,
-                )?;
-            roots = resolved_roots;
-            extensions = resolved_extensions;
+            // The plugin must declare the same target the host can resolve;
+            // otherwise the probe would report a healthy worker for a binding
+            // the importer will never accept.
+            if !reader.supports_target(tool_key, source_kind) {
+                return Err(ReaderError::unsupported(format!(
+                    "Reader '{}/{}' does not support {}/{}",
+                    record.id, reader.id, tool_key, source_kind
+                )));
+            }
+            if let Some((override_roots, override_extensions)) = roots_override {
+                // Dynamic `agent:<id>` targets resolve their roots from the
+                // active agent manifest; the host matrix and the built-in
+                // source resolver do not know those ids.
+                roots = override_roots;
+                extensions = override_extensions;
+            } else {
+                crate::coding::proxy_gateway::session_import::validate_reader_target(
+                    tool_key, source_kind,
+                )
+                .map_err(ReaderError::unsupported)?;
+                // One shared resolver keeps a probe and a real import from
+                // disagreeing about where a CLI keeps its transcripts.
+                let (resolved_roots, resolved_extensions) =
+                    crate::coding::proxy_gateway::session_import::resolve_reader_roots(
+                        &self.db, tool_key, source_kind,
+                    )?;
+                roots = resolved_roots;
+                extensions = resolved_extensions;
+            }
             result.root_paths = roots
                 .iter()
                 .map(|root| root.path.to_string_lossy().to_string())
@@ -660,10 +888,20 @@ impl ReaderManager {
         }
         .await;
 
-        result.stage = "shutdown".to_string();
+        // A discover failure must keep the stage it failed in; only a probe
+        // that reached shutdown may report that stage.
+        let probe_stage = result.stage.clone();
+        if probe_result.is_ok() {
+            result.stage = "shutdown".to_string();
+        }
         let shutdown = session.shutdown();
-        probe_result?;
-        shutdown?;
+        match probe_result {
+            Ok(()) => shutdown?,
+            Err(error) => {
+                result.stage = probe_stage;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 }
@@ -813,18 +1051,20 @@ impl WorkerTransport {
         Ok(id)
     }
 
-    fn response_deadline(&self, idle: Duration) -> Instant {
-        let idle_deadline = Instant::now() + idle;
-        let job_deadline = self.job_started + self.timeouts.job;
-        idle_deadline.min(job_deadline)
-    }
-
     fn recv_response(
         &self,
         expected_id: u64,
         idle: Duration,
     ) -> Result<super::protocol::WireResponse, ReaderError> {
-        let deadline = self.response_deadline(idle);
+        let idle_deadline = Instant::now() + idle;
+        // `None` disables only the total budget: the idle deadline alone still
+        // reclaims a silent worker, and the 100 ms slices below keep checking
+        // the cancellation flag.
+        let job_deadline = self
+            .timeouts
+            .job
+            .map(|job| self.job_started + job);
+        let deadline = job_deadline.map_or(idle_deadline, |job| idle_deadline.min(job));
         let lines = self
             .lines
             .as_ref()
@@ -832,10 +1072,10 @@ impl WorkerTransport {
         loop {
             self.check_cancelled()?;
             let now = Instant::now();
-            if now >= deadline {
-                if self.job_started + self.timeouts.job <= now {
-                    return Err(ReaderError::timeout("The reader job exceeded its time budget"));
-                }
+            if job_deadline.is_some_and(|job| now >= job) {
+                return Err(ReaderError::timeout("The reader job exceeded its time budget"));
+            }
+            if now >= idle_deadline {
                 return Err(ReaderError::timeout(
                     "The reader worker did not answer in time",
                 ));
@@ -956,6 +1196,8 @@ pub struct PluginSourceReader {
     runtime_path: PathBuf,
     runtime_source: String,
     timeouts: ReaderTimeouts,
+    /// `None` disables the per-file limit for this session.
+    max_file_bytes: Option<u64>,
 }
 
 impl PluginSourceReader {
@@ -965,6 +1207,7 @@ impl PluginSourceReader {
         runtime_path: PathBuf,
         runtime_source: String,
         timeouts: ReaderTimeouts,
+        max_file_bytes: Option<u64>,
     ) -> Result<Self, ReaderError> {
         let root_payload = roots
             .iter()
@@ -1010,6 +1253,7 @@ impl PluginSourceReader {
             runtime_path,
             runtime_source,
             timeouts,
+            max_file_bytes,
         })
     }
 
@@ -1192,12 +1436,19 @@ impl SourceReaderSession for PluginSourceReader {
                 .ok_or_else(|| {
                     ReaderError::worker_crashed("The reader session is no longer active")
                 })?;
+            // A v1 worker keeps its own `size > params.maxBytes` guard. When
+            // the user disabled the limit, pass `Number.MAX_SAFE_INTEGER` so
+            // that guard passes inside JS integer precision without a protocol
+            // change.
+            let max_bytes_param = self
+                .max_file_bytes
+                .unwrap_or(super::UNLIMITED_WIRE_MAX_FILE_BYTES);
             let expected_id = transport.send_request(
                 "read",
                 json!({
                     "rootId": root_id,
                     "relPath": rel_path,
-                    "maxBytes": super::DEFAULT_MAX_FILE_BYTES,
+                    "maxBytes": max_bytes_param,
                 }),
             )?;
             let start = transport.recv_response(expected_id, timeouts.idle)?;
@@ -1228,15 +1479,15 @@ impl SourceReaderSession for PluginSourceReader {
             };
             (expected_id, size, meta)
         };
-        if size > super::DEFAULT_MAX_FILE_BYTES {
-            // The worker already began streaming. Stop it instead of leaving
-            // unread chunk frames in front of the next request.
-            slot.take();
-            return Err(ReaderError::resource_limit(format!(
-                "File '{}' is {size} bytes; the reader limit is {}",
-                rel_path,
-                super::DEFAULT_MAX_FILE_BYTES
-            )));
+        if let Some(limit) = self.max_file_bytes {
+            if size > limit {
+                // The worker already began streaming. Stop it instead of
+                // leaving unread chunk frames in front of the next request.
+                slot.take();
+                return Err(ReaderError::resource_limit(format!(
+                    "File '{rel_path}' is {size} bytes; the configured reader limit is {limit}"
+                )));
+            }
         }
         let transport = slot
             .take()
@@ -1256,11 +1507,18 @@ impl SourceReaderSession for PluginSourceReader {
             finished: false,
             timeouts,
             root_id: root.root_id,
+            max_file_bytes: self.max_file_bytes,
         };
         Ok(ReaderStream {
             meta,
             reader: Box::new(BufReader::new(reader)),
         })
+    }
+
+    fn shutdown(&mut self) -> Result<(), ReaderError> {
+        // Call the inherent method explicitly: the trait method would resolve
+        // back to this implementation.
+        PluginSourceReader::shutdown(self)
     }
 }
 
@@ -1332,6 +1590,10 @@ struct WorkerChunkReader {
     finished: bool,
     timeouts: ReaderTimeouts,
     root_id: String,
+    /// Redundant with `expected_size` (which already passed the host check),
+    /// but keeps a misbehaving worker from ever streaming past the configured
+    /// limit if a future change relaxes the `read_start` check.
+    max_file_bytes: Option<u64>,
 }
 
 impl Drop for WorkerChunkReader {
@@ -1427,6 +1689,13 @@ impl WorkerChunkReader {
                         "read_chunk exceeds the declared size {}",
                         self.expected_size
                     ))));
+                }
+                if let Some(limit) = self.max_file_bytes {
+                    if end > limit {
+                        return Err(Self::io_error(ReaderError::resource_limit(format!(
+                            "The reader stream exceeded the configured file limit of {limit} bytes"
+                        ))));
+                    }
                 }
                 self.hasher.update(&bytes);
                 self.bytes_read += bytes.len() as u64;
@@ -1616,6 +1885,78 @@ fn read_limited_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Opti
 }
 
 // ---- helpers ----------------------------------------------------------------
+
+fn runtime_probe_failure(error: String) -> ReaderRuntimePathProbe {
+    ReaderRuntimePathProbe {
+        ok: false,
+        version: None,
+        resolved_path: None,
+        source: None,
+        error: Some(error),
+    }
+}
+
+/// Run `<path> --version` with a clean environment and a hard deadline.
+async fn probe_runtime_executable(path: &Path) -> Result<String, String> {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("BUN_OPTIONS")
+        .env_remove("LD_PRELOAD")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .env("DO_NOT_TRACK", "1");
+    apply_create_no_window_tokio(&mut command);
+
+    let output = match tokio::time::timeout(RUNTIME_PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Err(format!(
+                "failed to run '{} --version': {error}",
+                path.display()
+            ))
+        }
+        Err(_) => return Err(format!("'{} --version' timed out", path.display())),
+    };
+    if !output.status.success() {
+        let stderr = runtime_probe_stderr(&output.stderr);
+        if stderr.is_empty() {
+            return Err(format!(
+                "'{} --version' exited with {}",
+                path.display(),
+                output.status
+            ));
+        }
+        return Err(format!(
+            "'{} --version' exited with {}: {stderr}",
+            path.display(),
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("'{} --version' printed nothing", path.display()))
+}
+
+/// A failed probe is user input, not a log: redact credentials and keep the
+/// echoed stderr short enough for the settings strip.
+fn runtime_probe_stderr(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let redacted = redact_secrets(text.trim());
+    redacted
+        .trim()
+        .chars()
+        .take(RUNTIME_PROBE_STDERR_LIMIT)
+        .collect()
+}
 
 fn lock_child(child: &Mutex<Child>) -> std::sync::MutexGuard<'_, Child> {
     child

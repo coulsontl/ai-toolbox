@@ -36,9 +36,10 @@ aitoolbox cli list --json
 - 网关：`gateway status` / `gateway clis` → `engage` 或 `switch` → `gateway logs --only-failed`；停止前先 `restore`。
 - 已被网关接管的 CLI 不要手工 `restore` 再改供应商：直接 `provider update` / `provider apply` / `model add`，后端会恢复直连、写入、再按原模式重新接管。
 - 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。
-- 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。
+- 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔、Reader 单文件上限/任务总超时/单步静默超时）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。Reader 限额用 `--reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置：文件上限与任务总超时的 `0` 表示不限制（idle 超时仍兜底），idle 只接受 10–600 秒；保存后下一次同步或探测立即生效。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
-- 数据源读取器：`aitoolbox reader list|bindings|bind|unbind|probe` 管理 `aiToolbox.readers` 声明的只读 sidecar worker。绑定按 `(toolKey, sourceKind)` 保存；绑定后导入与费用核查都走该 reader，启动失败不会回退内置读取器，恢复内置读取必须 `reader unbind`。`reader probe` 会握手并可选抽样 `discover`，失败常以 `ok:false` + `errorCode` 返回；Node 路径用 `plugin settings --node-path <PATH>` / `--clear-node-path` 设置。
+- CLI Agent 插件（`magpie.agent`）：用 `sessions.roots` + `sessions.usage`（导出 `collectSessionUsage`）把全新 CLI 的会话浏览与用量采集接入；动态 CLI 键为 `agent:<id>`，Gateway 统计/明细会按插件名称独立展示，可用 `aitoolbox gateway logs --cli agent:<id>` 精确筛选，卸载插件不删历史账本。日志加密或为专有格式时，可声明 `aiToolbox.readers` 并绑定 `(agent:<id>, transcript)`，一次打通会话浏览与用量采集（`supports[].tools` 支持精确 id、`"agent:*"` 或 `"*"`）；绑定后 reader 出错不会回退原生磁盘。开发与字段细节见 `references/plugins.md` §7.5。
+- 数据源读取器：`aitoolbox reader list|bindings|bind|unbind|probe|runtime-probe` 管理 `aiToolbox.readers` 声明的只读 sidecar worker。绑定按 `(toolKey, sourceKind)` 保存；除内置支持的工具外，`--tool agent:<id> --source-kind transcript` 可绑定声明了目录会话根的动态插件 CLI。绑定后导入与费用核查都走该 reader，启动失败不会回退内置读取器，恢复内置读取必须 `reader unbind`。`reader probe` 会握手并可选抽样 `discover`，失败常以 `ok:false` + `errorCode` 返回；`reader runtime-probe node|bun [--path <PATH>]` 在保存前验证运行时可执行文件（5 秒内执行 `--version`），失败同样以 `ok:false` 返回。Node 路径用 `plugin settings --node-path <PATH>` / `--clear-node-path` 设置。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
@@ -69,10 +70,10 @@ aitoolbox cli list --json
 | 数据脱敏 | 在请求发往上游前把密钥、个人信息和自定义词替换为确定性占位符，响应再还原；支持内置规则、字面量/正则/前缀规则、脱敏词、本地模型、插件模型、Provider 跳过与 `route_to` | `Gateway` → 设置 → 数据脱敏，或 `aitoolbox privacy settings` |
 | Skills 中央仓库 | 从 Git 仓库或本地目录安装 Skill，保存在中央仓库，再按工具同步；支持 Universal 公共目录、自动发现、分组、标签和批量操作 | `Skills` Tab |
 | MCP 管理 | 集中维护 MCP Server，导入导出、分组、收藏，并同步到多个支持 MCP 的工具 | `MCP` Tab |
-| 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录 | 各 CLI Tab 的会话区或 `Session` 入口 |
+| 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录；插件 Agent（`agent:<id>`）通过 `magpie.agent` 的 `sessions` 提供只读浏览，动态 CLI 会出现在筛选列表 | 各 CLI Tab 的会话区或 `Session` 入口 |
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
-| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、只读数据源读取器（`aiToolbox.readers`），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
+| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、只读数据源读取器（`aiToolbox.readers`，可为动态 `agent:<id>` 提供加密/专有日志桥接），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
 | 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
 | 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖与模型发现/测试 | 插件中心的自定义渠道，或 `aitoolbox channel` |
@@ -93,7 +94,12 @@ aitoolbox plugin reorder <id>... # 设置插件/中间件执行顺序（L1，#1 
 aitoolbox reader list            # 插件声明的只读数据源读取器（L0）
 aitoolbox reader bind --tool qodercli --source-kind transcript --plugin-id <id> --reader-id <reader>  # 绑定（L1）
 aitoolbox reader probe --plugin-id <id> --reader-id <reader> --tool qodercli --source-kind transcript  # 只读探测（L1）
+aitoolbox reader runtime-probe node --path <PATH>  # 保存前验证 Node.js 可执行文件（L0）
+aitoolbox reader bind --tool agent:<id> --source-kind transcript --plugin-id <id> --reader-id <reader>  # 动态 Agent 的目录会话根桥接（L1）
+aitoolbox gateway logs --cli agent:<id>  # 按单个插件 Agent 筛选请求明细
 ```
+
+`magpie.agent` 插件把新 CLI 变成动态 `agent:<id>`：`sessions.roots` 声明可读的 `sqlite` / `dir` 根，`listSessions` / `loadSessionMessages` / `searchSessions` 提供会话浏览，`sessions.usage.enabled = true` + `collectSessionUsage` 把用量导入 Gateway 账本。Gateway 统计、请求明细和 `gateway logs` 按每个插件 CLI 独立展示与筛选；卸载插件保留历史用量。日志加密或专有格式时，声明 `aiToolbox.readers` 并绑定 `(agent:<id>, transcript)`，`host.listFiles` / `host.readFileText` 会透明转到 reader。完整清单、宿主原语、字段表与最小可运行示例见 `references/plugins.md` §7 与 §7.5。
 
 模型路由与自定义渠道速览：
 
@@ -325,4 +331,4 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 ## 6. 参考文档
 
 - `references/control-cli.md`：`aitoolbox` 完整命令树、`cliKey`/scope 枚举、授权风险等级、退出码与安全红线。
-- `references/plugins.md`：插件类型、清单、Bridge API、中间件沙箱、Provider 宿主、市场 `registry.json` 与本地热调试闭环。
+- `references/plugins.md`：插件类型、清单、Bridge API、中间件沙箱、Provider 宿主、市场 `registry.json` 与本地热调试闭环。自定义插件开发手册见 §7（数据源读取器）与 §7.5（`magpie.agent` CLI Agent：会话浏览、用量采集与 Reader 桥接）。

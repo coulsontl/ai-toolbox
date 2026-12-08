@@ -25,11 +25,14 @@ import {
   exportProxyGatewayRequestLogDetail,
   getProxyGatewayRequestLogDetail,
   getProxyGatewaySessionRebuildProgress,
+  getProxyGatewayUsageTools,
   importProxyGatewaySessionUsage,
   startProxyGatewaySessionRebuild,
   listProxyGatewayRequestLogs,
+  type GatewayDynamicUsageTool,
   type GatewaySessionRebuildProgress,
   type GatewayUsageTool,
+  type GatewayUsageToolFilter,
   type GatewayAuxTaskKind,
   GATEWAY_USAGE_TOOLS,
   type GatewayRequestLogDetail,
@@ -37,6 +40,7 @@ import {
   type GatewayRequestLogItem,
 } from '@/services';
 import {
+  buildGatewayCliFilterOptions,
   calculateCacheHitRate,
   deriveGatewayRequestDisplay,
   formatCompactInteger,
@@ -44,6 +48,7 @@ import {
   formatDuration,
   formatCacheHitRate,
   formatGatewayError,
+  formatGatewayUsageToolLabel,
   gatewayTransportBadgeKey,
   gatewayWebSocketStatusKey,
   formatInteger,
@@ -73,7 +78,7 @@ import styles from './GatewayRequestsView.module.less';
 const { RangePicker } = DatePicker;
 
 type RequestDetailTabKey = 'record' | 'body' | 'headers' | 'response';
-type GatewayCliFilter = 'all' | GatewayUsageTool;
+type GatewayCliFilter = 'all' | GatewayUsageToolFilter;
 
 const REQUEST_DETAIL_TABS: RequestDetailTabKey[] = ['record', 'body', 'headers', 'response'];
 const COLLAPSED_LINE_LIMIT = 10;
@@ -214,10 +219,13 @@ const providerDisplayName = (
 
 const providerDisplayMeta = (
   t: ReturnType<typeof useTranslation>['t'],
+  language: string,
   cliKey: GatewayUsageTool,
+  appType: string | null | undefined,
+  dynamicToolsByKey: ReadonlyMap<string, GatewayDynamicUsageTool> | null,
   providerId?: string | null,
 ) => {
-  const cliLabel = t(`settings.gateway.cli.${cliKey}`);
+  const cliLabel = formatGatewayUsageToolLabel(t, language, cliKey, appType, dynamicToolsByKey);
   if (!providerId || providerId === 'unknown' || providerId === 'session') {
     return cliLabel;
   }
@@ -333,7 +341,8 @@ const CollapsiblePre: React.FC<CollapsiblePreProps> = ({ content, fallback }) =>
 };
 
 const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 0 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const [dynamicTools, setDynamicTools] = React.useState<GatewayDynamicUsageTool[]>([]);
   const [draft, setDraft] = React.useState<RequestFilterDraft>(defaultDraft);
   const [appliedRange, setAppliedRange] = React.useState(defaultDraft.range);
   const [filters, setFilters] = React.useState<GatewayRequestLogFilters>(() => ({
@@ -363,6 +372,36 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
   const detailRevisionRef = React.useRef(0);
   const selectedTraceIdRef = React.useRef<string | null>(null);
   const exportNoticeTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const dynamicToolsByKey = React.useMemo(
+    () => new Map(dynamicTools.map((tool) => [tool.key, tool])),
+    [dynamicTools],
+  );
+  const cliFilterOptions = React.useMemo(
+    () => buildGatewayCliFilterOptions(t, i18n.language, dynamicTools, GATEWAY_USAGE_TOOLS)
+      .map((option) => (
+        option.value === 'all'
+          ? { ...option, label: t('gateway.page.requests.filters.allCli') }
+          : option
+      )),
+    [t, i18n.language, dynamicTools],
+  );
+
+  // Plugin CLIs are discovered from the usage store. A failed read keeps the
+  // built-in options only and never blocks the request list.
+  React.useEffect(() => {
+    let disposed = false;
+    void getProxyGatewayUsageTools()
+      .then((tools) => {
+        if (!disposed) setDynamicTools(tools);
+      })
+      .catch(() => {
+        if (!disposed) setDynamicTools([]);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [refreshKey]);
 
   const clearExportNoticeTimer = React.useCallback(() => {
     if (exportNoticeTimerRef.current) {
@@ -1112,7 +1151,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         return (
           <div className={styles.tableMainCell}>
             <strong title={providerDisplayName(t, record.provider_id, record.provider_name, record.usage_metadata?.native_provider)}>{providerDisplayName(t, record.provider_id, record.provider_name, record.usage_metadata?.native_provider)}</strong>
-            <small>{record.request_kind === 'websocket_warmup' ? `${t('gateway.page.requests.websocket.warmup')} · ` : ''}{providerDisplayMeta(t, record.cli_key, record.provider_id)}</small>
+            <small>{record.request_kind === 'websocket_warmup' ? `${t('gateway.page.requests.websocket.warmup')} · ` : ''}{providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey, record.provider_id)}</small>
           </div>
         );
       },
@@ -1356,11 +1395,8 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
             value={draft.cliKey}
             className={styles.cliSelect}
             popupMatchSelectWidth={false}
-            options={[
-              { value: 'all', label: t('gateway.page.requests.filters.allCli') },
-              ...GATEWAY_USAGE_TOOLS.map((tool) => ({ value: tool, label: t(`settings.gateway.cli.${tool}`) })),
-            ]}
-            onChange={(value) => applyDraft({ cliKey: value })}
+            options={cliFilterOptions}
+            onChange={(value) => applyDraft({ cliKey: value as GatewayCliFilter })}
           />
         </div>
         <div className={styles.filterDivider} />

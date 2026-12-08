@@ -1,5 +1,5 @@
 use super::*;
-use crate::coding::proxy_gateway::types::GatewayCliKey;
+use crate::coding::proxy_gateway::types::{GatewayCliKey, GatewayUsageToolFilter};
 use crate::coding::proxy_gateway::{
     pricing,
     types::{GatewayRequestLogFilters, ModelPricing},
@@ -16,6 +16,9 @@ mod websocket_tests;
 
 #[path = "reader_tests.rs"]
 mod reader_tests;
+
+#[path = "plugin_agent_tests.rs"]
+mod plugin_agent_tests;
 
 const NOW: i64 = 1_800_000_100;
 const THEN: i64 = NOW - 60;
@@ -155,7 +158,9 @@ fn claude_zero_token_responses_are_counted_once_and_can_receive_final_usage() {
         &db,
         Some(THEN - 1),
         Some(NOW),
-        Some(GatewayCliKey::Claude.into()),
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(
+            GatewayCliKey::Claude,
+        ))),
         true,
     )
     .unwrap();
@@ -1491,6 +1496,7 @@ fn exact_envelope_match_finds_bare_and_scoped_proxy_ids() {
         request_id: String::new(),
         legacy_request_ids: Vec::new(),
         cli_key,
+        app_type_override: None,
         model: "usage-test-model".into(),
         usage: TokenUsage {
             envelope_id: Some(envelope.into()),
@@ -2592,7 +2598,7 @@ fn prime_agent_reads_model_changes_and_deduplicates_shared_events() {
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::PrimeAgent),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::PrimeAgent)),
             ..Default::default()
         },
         0,
@@ -2636,7 +2642,7 @@ fn musecode_reads_completed_model_events_and_folds_reasoning_into_output() {
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Musecode),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Musecode)),
             ..Default::default()
         },
         0,
@@ -2687,7 +2693,7 @@ fn cmdcode_reads_both_usage_locations_and_skips_checkpoints() {
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Cmdcode),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Cmdcode)),
             ..Default::default()
         },
         0,
@@ -2723,7 +2729,7 @@ fn workbuddy_selects_one_usage_source_and_respects_inclusive_totals() {
     assert_eq!(result.failed_files, 0);
     assert_eq!(result.inserted_records, 2);
     let summary =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Workbuddy), true)
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)), true)
             .unwrap();
     assert_eq!(summary.total_input_tokens, 600 + 10);
     assert_eq!(summary.total_output_tokens, 102);
@@ -2760,7 +2766,7 @@ fn workbuddy_uses_the_transcript_timestamp_not_the_file_mtime() {
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Workbuddy),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)),
             ..Default::default()
         },
         0,
@@ -2830,7 +2836,7 @@ fn a_gateway_served_workbuddy_call_is_not_imported_a_second_time() {
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Workbuddy),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)),
             ..Default::default()
         },
         0,
@@ -2871,7 +2877,7 @@ fn qwencode_merges_per_request_files_with_the_session_rollup_remainder() {
     assert_eq!(result.failed_files, 0);
     assert_eq!(result.inserted_records, 2);
     let summary =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Qwencode), true)
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Qwencode)), true)
             .unwrap();
     // Requests: 600 fresh + 400 cached + 60 out; the rollup adds 500 more prompt.
     assert_eq!(summary.total_input_tokens, 600 + 500);
@@ -2923,7 +2929,7 @@ fn project_stats_group_usage_by_the_recorded_working_directory() {
 
     // The CLI filter narrows the same aggregation.
     assert!(
-        usage_stats::project_stats(&db, None, None, Some(GatewayUsageTool::Codex), true)
+        usage_stats::project_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Codex)), true)
             .unwrap()
             .is_empty()
     );
@@ -3053,11 +3059,11 @@ fn qoder_cn_transcripts_stay_separate_from_the_international_cli() {
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayUsageTool::QoderCliCn, root.path());
     let summary =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::QoderCli), true)
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)), true)
             .unwrap();
     assert_eq!(summary.total_requests, 0, "the two editions never merge");
     let summary =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::QoderCliCn), true)
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCliCn)), true)
             .unwrap();
     assert_eq!(summary.total_requests, 1);
 }
@@ -3104,7 +3110,7 @@ fn qoder_ide_subtracts_the_cached_prompt_and_files_each_edition_apart() {
     );
 
     // The CN edition is a different key, so an international read never sees it.
-    let cn = usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::QoderIdeCn), true)
+    let cn = usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIdeCn)), true)
         .unwrap();
     assert_eq!(cn.total_requests, 0);
 }
@@ -3569,7 +3575,7 @@ fn native_sources_record_their_own_durations() {
     let rows = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Zcode),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Zcode)),
             ..Default::default()
         },
         0,
@@ -3596,7 +3602,7 @@ fn native_sources_record_their_own_durations() {
     let rows = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Grok),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Grok)),
             ..Default::default()
         },
         0,
@@ -3625,7 +3631,7 @@ fn native_sources_record_their_own_durations() {
     let rows = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Musecode),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Musecode)),
             ..Default::default()
         },
         0,
@@ -3652,7 +3658,7 @@ fn native_sources_record_their_own_durations() {
     let rows = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Qwencode),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Qwencode)),
             ..Default::default()
         },
         0,

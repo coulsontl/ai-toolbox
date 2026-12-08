@@ -286,7 +286,7 @@ export interface ProxyGatewayRequestLogListInput {
 
 export interface GatewayRequestLogFilters {
   data_source?: 'proxy' | 'session' | null;
-  cli_key?: GatewayUsageTool | null;
+  cli_key?: GatewayUsageToolFilter | null;
   provider_name?: string | null;
   model?: string | null;
   status_code?: number | null;
@@ -326,6 +326,8 @@ export interface GatewayRequestLogItem {
   trace_id: string;
   data_source: string;
   cli_key: GatewayUsageTool;
+  /** `agent:<id>` for plugin CLIs, else absent. */
+  app_type?: string | null;
   /** Codex auxiliary task this request serves; absent on ordinary turns. */
   aux_task?: GatewayAuxTaskKind | null;
   /** `explicit` / `main` / `auto_kept` / `auto_fallback` / `none`. */
@@ -378,6 +380,8 @@ export interface GatewayUsageSummary {
 
 export interface GatewayUsageSummaryByCli {
   cli_key: GatewayUsageTool;
+  /** `agent:<id>` for plugin CLIs, else absent. */
+  app_type?: string | null;
   summary: GatewayUsageSummary;
 }
 
@@ -394,6 +398,8 @@ export interface GatewayUsageTrendPoint {
 
 export interface GatewayProviderStats {
   cli_key: GatewayUsageTool;
+  /** `agent:<id>` for plugin CLIs, else absent. */
+  app_type?: string | null;
   provider_id: string;
   provider_name: string | null;
   request_count: number;
@@ -417,11 +423,19 @@ export interface GatewayProjectStats {
   total_cost_usd: string;
   top_model: string | null;
   cli_keys: GatewayUsageTool[];
+  /**
+   * Every CLI that worked in this project, deduped and sorted by the backend.
+   * Built-in tools use `cli_key.as_str()`; plugin CLIs use `agent:<id>`.
+   * Absent on older backends; fall back to `cli_keys`.
+   */
+  app_types?: string[];
   last_active: string | null;
 }
 
 export interface GatewayModelStats {
   cli_key: GatewayUsageTool;
+  /** `agent:<id>` for plugin CLIs, else absent. */
+  app_type?: string | null;
   model: string;
   request_count: number;
   total_tokens: number;
@@ -610,7 +624,7 @@ export interface GatewaySessionUsageImportResult {
 }
 
 export interface DataSourceBreakdownInput {
-  cli_key?: GatewayUsageTool | null;
+  cli_key?: GatewayUsageToolFilter | null;
   start_unix_secs?: number | null;
   end_unix_secs?: number | null;
 }
@@ -901,7 +915,7 @@ export const exportProxyGatewayRequestLogDetail = async (
 export const getProxyGatewayUsageSummary = async (
   startDate?: number,
   endDate?: number,
-  cliKey?: GatewayUsageTool
+  cliKey?: GatewayUsageToolFilter
 ): Promise<GatewayUsageSummary> => {
   return invoke<GatewayUsageSummary>('proxy_gateway_usage_summary', {
     startDate: startDate ?? null,
@@ -923,7 +937,7 @@ export const getProxyGatewayUsageSummaryByCli = async (
 export const getProxyGatewayUsageTrends = async (
   startDate?: number,
   endDate?: number,
-  cliKey?: GatewayUsageTool
+  cliKey?: GatewayUsageToolFilter
 ): Promise<GatewayUsageTrendPoint[]> => {
   return invoke<GatewayUsageTrendPoint[]>('proxy_gateway_usage_trends', {
     startDate: startDate ?? null,
@@ -935,7 +949,7 @@ export const getProxyGatewayUsageTrends = async (
 export const getProxyGatewayProviderStats = async (
   startDate?: number,
   endDate?: number,
-  cliKey?: GatewayUsageTool
+  cliKey?: GatewayUsageToolFilter
 ): Promise<GatewayProviderStats[]> => {
   return invoke<GatewayProviderStats[]>('proxy_gateway_provider_stats', {
     startDate: startDate ?? null,
@@ -947,7 +961,7 @@ export const getProxyGatewayProviderStats = async (
 export const getProxyGatewayProjectStats = async (
   startDate?: number,
   endDate?: number,
-  cliKey?: GatewayUsageTool
+  cliKey?: GatewayUsageToolFilter
 ): Promise<GatewayProjectStats[]> => {
   return invoke<GatewayProjectStats[]>('proxy_gateway_project_stats', {
     startDate: startDate ?? null,
@@ -959,13 +973,22 @@ export const getProxyGatewayProjectStats = async (
 export const getProxyGatewayModelStats = async (
   startDate?: number,
   endDate?: number,
-  cliKey?: GatewayUsageTool
+  cliKey?: GatewayUsageToolFilter
 ): Promise<GatewayModelStats[]> => {
   return invoke<GatewayModelStats[]>('proxy_gateway_model_stats', {
     startDate: startDate ?? null,
     endDate: endDate ?? null,
     cliKey: cliKey ?? null,
   });
+};
+
+/**
+ * Plugin CLIs that recorded usage, in their display order (installed first).
+ * Uninstalled plugins with history are still returned so their rows stay
+ * filterable and named by their agent id.
+ */
+export const getProxyGatewayUsageTools = async (): Promise<GatewayDynamicUsageTool[]> => {
+  return invoke<GatewayDynamicUsageTool[]>('proxy_gateway_usage_tools');
 };
 
 export const importProxyGatewaySessionUsage = async (
@@ -1073,6 +1096,24 @@ export type GatewayUsageTool =
   | 'qodercli_cn'
   /** Plugin CLI agents without a manifest `usageGroup` (`app_type = agent:<id>`). */
   | 'agent';
+
+/**
+ * A CLI filter value: a built-in usage tool or the exact plugin key
+ * `agent:<id>`. Plugin keys are free-form here because the backend accepts any
+ * key the usage store recorded, not just the ones currently installed.
+ */
+export type GatewayUsageToolFilter = GatewayUsageTool | `agent:${string}`;
+
+/** One plugin CLI the usage store knows about, installed or not. */
+export interface GatewayDynamicUsageTool {
+  key: string;
+  agent_id: string;
+  name: string;
+  zh_name?: string | null;
+  en_name?: string | null;
+  installed: boolean;
+  has_usage: boolean;
+}
 
 export const GATEWAY_USAGE_TOOLS: readonly GatewayUsageTool[] = [
   'claude', 'claude_desktop', 'codex', 'grok', 'kimi', 'gemini', 'antigravity', 'opencode',

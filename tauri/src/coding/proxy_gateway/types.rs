@@ -265,6 +265,74 @@ impl From<GatewayCliKey> for GatewayUsageTool {
     }
 }
 
+/// A usage filter that can name either a built-in tool or one exact plugin CLI
+/// agent (`agent:<id>`).
+///
+/// `GatewayUsageTool::Agent` stays the grouping bucket for every `agent:%`
+/// row; this filter is what lets a single plugin be selected without
+/// conflating all the others. Serialization is the raw `app_type` spelling, so
+/// existing frontend values (`claude`, `codex`, …) keep working and an agent
+/// key round-trips as `agent:<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GatewayUsageToolFilter {
+    BuiltIn(GatewayUsageTool),
+    /// Exact plugin agent key `agent:<id>`; `<id>` must pass `is_valid_agent_id`.
+    Agent(String),
+}
+
+impl GatewayUsageToolFilter {
+    /// The `app_type` value this filter selects.
+    pub fn as_app_type(&self) -> String {
+        match self {
+            Self::BuiltIn(tool) => tool.as_str().to_string(),
+            Self::Agent(id) => format!("agent:{id}"),
+        }
+    }
+
+    /// The plugin agent id when this filter names one.
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            Self::Agent(id) => Some(id.as_str()),
+            Self::BuiltIn(_) => None,
+        }
+    }
+}
+
+impl From<GatewayUsageTool> for GatewayUsageToolFilter {
+    fn from(tool: GatewayUsageTool) -> Self {
+        Self::BuiltIn(tool)
+    }
+}
+
+impl Serialize for GatewayUsageToolFilter {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.as_app_type())
+    }
+}
+
+impl<'de> Deserialize<'de> for GatewayUsageToolFilter {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        if let Some(agent_id) = raw.strip_prefix("agent:") {
+            if crate::plugins::agent_rt::is_valid_agent_id(agent_id) {
+                return Ok(Self::Agent(agent_id.to_string()));
+            }
+            return Err(serde::de::Error::custom(format!(
+                "Invalid gateway agent usage tool '{raw}'"
+            )));
+        }
+        serde_json::from_value::<GatewayUsageTool>(serde_json::Value::String(raw.clone()))
+            .map(Self::BuiltIn)
+            .map_err(|_| serde::de::Error::custom(format!("Unknown gateway usage tool '{raw}'")))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionUsageGranularity {
@@ -1273,7 +1341,7 @@ pub struct ProxyGatewayRequestLogListInput {
 #[serde(rename_all = "snake_case")]
 pub struct GatewayRequestLogFilters {
     pub data_source: Option<String>,
-    pub cli_key: Option<GatewayUsageTool>,
+    pub cli_key: Option<GatewayUsageToolFilter>,
     pub provider_name: Option<String>,
     pub model: Option<String>,
     pub status_code: Option<u16>,
@@ -1327,7 +1395,12 @@ pub struct GatewayRequestLogItem {
     pub extra_tokens: u64,
     pub trace_id: String,
     pub data_source: String,
+    /// Grouping tool (`GatewayUsageTool::Agent` for every plugin agent).
     pub cli_key: GatewayUsageTool,
+    /// Raw, normalized `app_type` column value (`agent:<id>` for a plugin
+    /// agent, otherwise `cli_key.as_str()`), so the UI can show the exact tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_type: Option<String>,
     pub route_name: Option<String>,
     pub method: Option<String>,
     pub path: Option<String>,
@@ -1376,7 +1449,33 @@ pub struct GatewayUsageSummary {
 #[serde(rename_all = "snake_case")]
 pub struct GatewayUsageSummaryByCli {
     pub cli_key: GatewayUsageTool,
+    /// Exact `app_type` this row summarizes (`agent:<id>` for a single plugin
+    /// agent); absent on responses written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_type: Option<String>,
     pub summary: GatewayUsageSummary,
+}
+
+/// One plugin CLI agent offered by the usage filters.
+///
+/// The list covers both installed agents (named from their manifest) and agent
+/// ids that only exist in historical usage (the plugin was uninstalled, but its
+/// statistics must keep showing under the raw id).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GatewayDynamicUsageTool {
+    /// Full `app_type` key, i.e. `agent:<id>`.
+    pub key: String,
+    pub agent_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zh_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub en_name: Option<String>,
+    /// Agent is currently discovered and enabled.
+    pub installed: bool,
+    /// At least one usage row in `proxy_request_logs` / `usage_daily_rollups`.
+    pub has_usage: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1396,6 +1495,9 @@ pub struct GatewayUsageTrendPoint {
 #[serde(rename_all = "snake_case")]
 pub struct GatewayProviderStats {
     pub cli_key: GatewayUsageTool,
+    /// Exact `app_type` of the grouped rows (`agent:<id>` for one plugin agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_type: Option<String>,
     pub provider_id: String,
     pub provider_name: Option<String>,
     pub request_count: u64,
@@ -1411,6 +1513,9 @@ pub struct GatewayProviderStats {
 #[serde(rename_all = "snake_case")]
 pub struct GatewayModelStats {
     pub cli_key: GatewayUsageTool,
+    /// Exact `app_type` of the grouped rows (`agent:<id>` for one plugin agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_type: Option<String>,
     pub model: String,
     pub request_count: u64,
     pub total_tokens: u64,
@@ -1459,6 +1564,10 @@ pub struct GatewayProjectStats {
     pub top_model: Option<String>,
     /// CLI keys that reported usage in this project, sorted for a stable order.
     pub cli_keys: Vec<GatewayUsageTool>,
+    /// Exact normalized tool keys that reported usage here: `cli_key.as_str()`
+    /// for built-in tools and `agent:<id>` for plugin agents. Sorted, deduped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_types: Vec<String>,
     /// Local date (`YYYY-MM-DD`) of the most recent recorded usage.
     pub last_active: Option<String>,
 }
@@ -1959,7 +2068,7 @@ impl Default for GatewaySessionUsageImportInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct DataSourceBreakdownInput {
-    pub cli_key: Option<GatewayUsageTool>,
+    pub cli_key: Option<GatewayUsageToolFilter>,
     pub start_unix_secs: Option<i64>,
     pub end_unix_secs: Option<i64>,
 }

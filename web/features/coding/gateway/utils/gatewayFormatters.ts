@@ -1,10 +1,72 @@
-import type { GatewayCliKey, GatewayModelStats, GatewayRequestLogFilters, GatewayUsageTool, ProxyGatewaySettings, ProxyGatewayStatus } from '@/services';
+import type { GatewayCliKey, GatewayDynamicUsageTool, GatewayModelStats, GatewayRequestLogFilters, GatewayUsageTool, GatewayUsageToolFilter, ProxyGatewaySettings, ProxyGatewayStatus } from '@/services';
 
 export const joinClassNames = (...classNames: Array<string | false | null | undefined>) =>
   classNames.filter(Boolean).join(' ');
 
 export const formatGatewayError = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+
+/** i18next's translator type, referenced inline so this module has no runtime imports. */
+type GatewayTranslator = import('i18next').TFunction;
+
+/**
+ * Display name for a plugin CLI: the current manifest's localized name when
+ * present, otherwise the backend-provided raw name (which is the agent id once
+ * the plugin is uninstalled). The label never hides an uninstalled entry.
+ */
+export const dynamicGatewayUsageToolLabel = (
+  tool: GatewayDynamicUsageTool,
+  language: string,
+): string => {
+  const zh = tool.zh_name?.trim();
+  const en = tool.en_name?.trim();
+  return language.toLowerCase().startsWith('zh') ? (zh || tool.name) : (en || tool.name);
+};
+
+/**
+ * Resolve one CLI label. Plugin rows carry `app_type = agent:<id>`; built-in
+ * rows use the i18n key for their usage tool.
+ */
+export const formatGatewayUsageToolLabel = (
+  t: GatewayTranslator,
+  language: string,
+  cliKey: GatewayUsageTool,
+  appType?: string | null,
+  dynamicToolsByKey?: ReadonlyMap<string, GatewayDynamicUsageTool> | null,
+): string => {
+  if (appType?.startsWith('agent:')) {
+    const tool = dynamicToolsByKey?.get(appType);
+    return tool ? dynamicGatewayUsageToolLabel(tool, language) : appType.slice('agent:'.length);
+  }
+  return t(`settings.gateway.cli.${cliKey}`);
+};
+
+export interface GatewayCliFilterOption {
+  value: 'all' | GatewayUsageToolFilter;
+  label: string;
+}
+
+/**
+ * CLI filter entries: "all", the built-in tools (minus the umbrella `agent`
+ * entry), then the dynamic plugin tools in backend order. `builtInTools` is
+ * passed in because this module is loaded directly by the alias-free Node test
+ * runner and cannot import the service constant at runtime.
+ */
+export const buildGatewayCliFilterOptions = (
+  t: GatewayTranslator,
+  language: string,
+  dynamicTools: readonly GatewayDynamicUsageTool[],
+  builtInTools: readonly GatewayUsageTool[],
+): GatewayCliFilterOption[] => [
+  { value: 'all', label: t('gateway.page.statistics.filters.all') },
+  ...builtInTools
+    .filter((tool) => tool !== 'agent')
+    .map((tool) => ({ value: tool, label: t(`settings.gateway.cli.${tool}`) })),
+  ...dynamicTools.map((tool) => ({
+    value: tool.key as GatewayUsageToolFilter,
+    label: dynamicGatewayUsageToolLabel(tool, language),
+  })),
+];
 
 export const deriveRequestLogLevel = (settings: ProxyGatewaySettings | null) => {
   if (!settings?.request_log_enabled) {
@@ -299,7 +361,7 @@ const TAKEOVER_SPELLING_BY_USAGE_TOOL: Partial<Record<GatewayUsageTool, GatewayC
 
 export const getGatewayRequestsPerMinute = (
   status: Pick<ProxyGatewayStatus, 'requests_per_minute' | 'requests_per_minute_by_cli'> | null | undefined,
-  cliKey?: GatewayUsageTool,
+  cliKey?: GatewayUsageToolFilter,
 ): number | null => {
   if (!status) {
     return null;
@@ -307,12 +369,23 @@ export const getGatewayRequestsPerMinute = (
   if (!cliKey) {
     return status.requests_per_minute;
   }
+  // Plugin CLIs report under their exact `agent:<id>` key. A missing key means
+  // the gateway never observed this CLI, so the rate is unknown (`-`) rather
+  // than a confident 0; a real 0 entry still renders as 0.
+  if (cliKey.startsWith('agent:')) {
+    const rates = status.requests_per_minute_by_cli as Record<string, number> | null | undefined;
+    if (rates == null) {
+      return null;
+    }
+    return rates[cliKey] ?? null;
+  }
+  const builtInCliKey = cliKey as GatewayUsageTool;
   // Usage-only tools are never routed by the gateway, so they have no
   // request rate at all; `null` renders as `-`, while 0 would claim silence.
-  if (USAGE_ONLY_TOOLS.includes(cliKey)) {
+  if (USAGE_ONLY_TOOLS.includes(builtInCliKey)) {
     return null;
   }
-  const rateKey = TAKEOVER_SPELLING_BY_USAGE_TOOL[cliKey] ?? (cliKey as GatewayCliKey);
+  const rateKey = TAKEOVER_SPELLING_BY_USAGE_TOOL[builtInCliKey] ?? (builtInCliKey as GatewayCliKey);
   return status.requests_per_minute_by_cli == null
     ? null
     : status.requests_per_minute_by_cli[rateKey] ?? 0;

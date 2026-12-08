@@ -18,8 +18,10 @@ use super::routes::{
 };
 use super::ServerContext;
 use crate::coding::proxy_gateway::commands as gateway_commands;
+#[cfg(test)]
+use crate::coding::proxy_gateway::types::GatewayUsageTool;
 use crate::coding::proxy_gateway::types::{
-    GatewayCliKey, GatewayRequestLogFilters, GatewayUsageTool, ModelPricing,
+    GatewayCliKey, GatewayRequestLogFilters, GatewayUsageToolFilter, ModelPricing,
 };
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::db::SqliteDbState;
@@ -138,7 +140,7 @@ pub async fn dispatch(
             filters.model = query.get("model").cloned();
             filters.status_code = query.get("statusCode").and_then(|value| value.parse().ok());
             if let Some(cli_key) = query.get("cliKey") {
-                filters.cli_key = Some(gateway_usage_tool(cli_key)?);
+                filters.cli_key = Some(gateway_usage_tool_filter(cli_key)?);
             }
             filters.only_failed = query
                 .get("onlyFailed")
@@ -778,15 +780,16 @@ fn pricing_route_error(method: &Method, segments: &[String]) -> ApiError {
 }
 
 /// `aitoolbox gateway logs --cli claudecode` uses the coding-tab spelling; usage
-/// statistics and the log filter use the gateway tool spelling.
-fn gateway_usage_tool(cli_key: &str) -> ApiResult<GatewayUsageTool> {
+/// statistics and the log filter use the gateway tool spelling. A plugin agent
+/// passes its exact `agent:<id>` key through unchanged.
+fn gateway_usage_tool_filter(cli_key: &str) -> ApiResult<GatewayUsageToolFilter> {
     let canonical = match cli_key {
         "claudecode" | "claude_code" => "claude",
         "claudedesktop" | "claude_desktop" => "claude_desktop",
         "geminicli" | "gemini_cli" => "gemini",
         other => other,
     };
-    serde_json::from_value::<GatewayUsageTool>(Value::String(canonical.to_string()))
+    serde_json::from_value::<GatewayUsageToolFilter>(Value::String(canonical.to_string()))
         .map_err(|_| ApiError::bad_request(format!("Unknown gateway usage tool '{cli_key}'")))
 }
 
@@ -993,22 +996,35 @@ mod tests {
     #[test]
     fn gateway_logs_cli_keys_map_to_the_usage_tool_spelling() {
         assert_eq!(
-            gateway_usage_tool("claudecode").unwrap(),
-            GatewayUsageTool::Claude
+            gateway_usage_tool_filter("claudecode").unwrap(),
+            GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Claude)
         );
         assert_eq!(
-            gateway_usage_tool("claudedesktop").unwrap(),
-            GatewayUsageTool::ClaudeDesktop
+            gateway_usage_tool_filter("claudedesktop").unwrap(),
+            GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::ClaudeDesktop)
         );
         assert_eq!(
-            gateway_usage_tool("geminicli").unwrap(),
-            GatewayUsageTool::Gemini
+            gateway_usage_tool_filter("geminicli").unwrap(),
+            GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Gemini)
         );
         assert_eq!(
-            gateway_usage_tool("codex").unwrap(),
-            GatewayUsageTool::Codex
+            gateway_usage_tool_filter("codex").unwrap(),
+            GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Codex)
         );
-        assert_eq!(gateway_usage_tool("not-a-cli").unwrap_err().status, 400);
+        assert_eq!(gateway_usage_tool_filter("not-a-cli").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn gateway_logs_accept_exact_plugin_agent_keys_only() {
+        assert_eq!(
+            gateway_usage_tool_filter("agent:alpha").unwrap(),
+            GatewayUsageToolFilter::Agent("alpha".to_string())
+        );
+        assert_eq!(
+            gateway_usage_tool_filter("agent:../x").unwrap_err().status,
+            400
+        );
+        assert_eq!(gateway_usage_tool_filter("agent:").unwrap_err().status, 400);
     }
 
     fn pricing_row(model_id: &str, display_name: &str) -> ModelPricing {

@@ -12,6 +12,10 @@
 //! the shared commands reject delete / export / import / rename for plugin
 //! agents.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,14 +23,29 @@ use crate::coding::session_manager::{
     assign_missing_message_ids, SessionMessage, SessionMessageBlock, SessionMessageUsage,
     SessionMeta,
 };
-use crate::plugins::agent_rt::sandbox::{self, SessionHostRoot};
+use crate::plugins::agent_rt::sandbox::{
+    self, ReaderSessionHandle, SessionHostRoot, USAGE_CALL_LIMIT,
+};
 use crate::plugins::agent_rt::AgentManifest;
+use crate::plugins::reader::{
+    PluginSourceReader, ReaderRootMode, ReaderRootSpec, SourceReaderSession,
+};
+use crate::plugins::{store, PluginManagerState};
 
 const MAX_SESSIONS_PER_CALL: usize = 2000;
 const MAX_SEARCH_RESULTS: usize = 200;
 /// Hard cap for one `loadSessionMessages` reply. A long conversation with a
 /// broken plugin must not be allowed to materialize unbounded JSON.
 const MAX_SESSION_MESSAGES: usize = 5000;
+/// Hard cap for one `collectSessionUsage` reply. The collector re-reads rows
+/// anyway, so truncation only costs one extra incremental pass.
+pub const MAX_USAGE_RECORDS_PER_CALL: usize = 5000;
+const MAX_USAGE_RECORD_ID_CHARS: usize = 256;
+const MAX_USAGE_SESSION_ID_CHARS: usize = 256;
+const MAX_USAGE_MODEL_CHARS: usize = 256;
+const MAX_USAGE_ENVELOPE_ID_CHARS: usize = 256;
+const MAX_USAGE_PROVIDER_CHARS: usize = 128;
+const MAX_USAGE_PROJECT_PATH_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -39,6 +58,59 @@ struct AgentSessionMetaRecord {
     last_active_at: Option<i64>,
     source_path: String,
     resume_command: Option<String>,
+}
+
+/// One raw row returned by `collectSessionUsage`. Every field is optional so a
+/// plugin that reports only part of the usage does not fail the whole call;
+/// the host cleans and validates each row individually.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AgentSessionUsageRecord {
+    record_id: String,
+    session_id: String,
+    model: String,
+    /// Unix seconds or milliseconds; values `>= 1_000_000_000_000` are
+    /// treated as milliseconds and divided by 1000.
+    created_at: i64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+    reported_total_tokens: Option<u64>,
+    /// JSON string or finite non-negative number; normalized to a string.
+    reported_cost_usd: Option<Value>,
+    /// `request` (default) / `turn` / `session`.
+    granularity: Option<String>,
+    call_count: Option<u64>,
+    native_provider: Option<String>,
+    project_path: Option<String>,
+    duration_ms: Option<u64>,
+    first_token_ms: Option<u64>,
+    /// Envelope id used for exact proxy-row deduplication.
+    envelope_id: Option<String>,
+}
+
+/// One validated usage row ready for the Gateway session ledger.
+#[derive(Clone, Debug, Default)]
+pub struct NormalizedAgentUsageRecord {
+    pub record_id: String,
+    pub session_id: String,
+    pub model: String,
+    /// Always Unix seconds.
+    pub created_at: i64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub reported_total_tokens: Option<u64>,
+    pub reported_cost_usd: Option<String>,
+    pub granularity: String,
+    pub call_count: Option<u64>,
+    pub native_provider: Option<String>,
+    pub project_path: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub first_token_ms: Option<u64>,
+    pub envelope_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -90,6 +162,105 @@ fn host_roots(agent: &AgentManifest) -> Vec<SessionHostRoot> {
             extensions: root.extensions,
         })
         .collect()
+}
+
+/// Directory session roots a bound reader worker is asked to serve.
+///
+/// Root ids are reused verbatim so the plugin's `host.listFiles(rootId, ...)`
+/// calls line up one-to-one with its manifest. SQLite roots stay host-side.
+pub fn agent_dir_reader_roots(agent: &AgentManifest) -> Vec<ReaderRootSpec> {
+    agent
+        .session_roots()
+        .into_iter()
+        .filter(|root| root.kind == "dir")
+        .map(|root| ReaderRootSpec {
+            root_id: root.id,
+            path: root.path,
+            mode: ReaderRootMode::Dir,
+        })
+        .collect()
+}
+
+/// Open the reader bound to this agent's transcripts, if any.
+///
+/// No manager, no binding, or a disabled binding keeps the native sandbox file
+/// reads (older tests and standalone callers). An enabled binding must open:
+/// falling back to native disk reads would silently bypass the isolation the
+/// binding asks for, so an open failure is an error.
+fn open_agent_reader_session(
+    plugins: Option<&PluginManagerState>,
+    agent: &AgentManifest,
+) -> Result<Option<PluginSourceReader>, String> {
+    let Some(plugins) = plugins else {
+        return Ok(None);
+    };
+    let Some(binding) =
+        store::get_reader_binding(plugins.db(), &agent.cli_key(), "transcript")?
+    else {
+        return Ok(None);
+    };
+    if !binding.enabled {
+        return Ok(None);
+    }
+    let roots = agent_dir_reader_roots(agent);
+    if roots.is_empty() {
+        return Err(format!(
+            "Agent CLI '{}' binds a transcript reader but declares no directory session roots",
+            agent.id
+        ));
+    }
+    plugins
+        .readers()
+        .open_plugin_session_blocking(&binding.plugin_id, &binding.reader_id, &roots)
+        .map(Some)
+        .map_err(|error| {
+            format!(
+                "Reader plugin '{}' could not open transcripts for '{}' ({}); no native fallback: \
+                 {error}",
+                binding.plugin_id,
+                agent.cli_key(),
+                binding.reader_id
+            )
+        })
+}
+
+/// Run one plugin session function, routing `host.listFiles` /
+/// `host.readFileText` through the bound reader when one exists.
+fn call_session_function(
+    agent: &AgentManifest,
+    plugins: Option<&PluginManagerState>,
+    fn_name: &str,
+    input: &Value,
+    limit: Duration,
+) -> Result<Option<Value>, String> {
+    let Some(reader) = open_agent_reader_session(plugins, agent)? else {
+        return sandbox::call_session_function_with_limit(
+            &agent.entry,
+            &host_roots(agent),
+            fn_name,
+            input,
+            limit,
+        );
+    };
+    let handle: ReaderSessionHandle =
+        Rc::new(RefCell::new(Box::new(reader) as Box<dyn SourceReaderSession>));
+    let result = sandbox::call_session_function_with_reader(
+        &agent.entry,
+        &host_roots(agent),
+        Some(handle.clone()),
+        fn_name,
+        input,
+        limit,
+    );
+    // The JS runtime has been dropped, so this is the last handle. Release the
+    // sidecar even when the plugin call itself failed.
+    if let Err(error) = handle.borrow_mut().shutdown() {
+        log::warn!(
+            "Agent CLI '{}' reader shutdown failed after {fn_name}: {error}",
+            agent.id
+        );
+    }
+    result
 }
 
 fn provider_id(agent: &AgentManifest) -> String {
@@ -174,13 +345,24 @@ pub fn scan_agent_sessions(
     limit: usize,
     query: Option<&str>,
 ) -> Result<Vec<SessionMeta>, String> {
+    scan_agent_sessions_with_plugins(agent, limit, query, None)
+}
+
+/// [`scan_agent_sessions`] with an optional plugin manager so a bound
+/// `SourceReader` serves the agent's directory roots.
+pub fn scan_agent_sessions_with_plugins(
+    agent: &AgentManifest,
+    limit: usize,
+    query: Option<&str>,
+    plugins: Option<&PluginManagerState>,
+) -> Result<Vec<SessionMeta>, String> {
     require_sessions(agent)?;
-    let roots = host_roots(agent);
     let input = json!({
         "limit": limit.clamp(1, MAX_SESSIONS_PER_CALL),
         "query": query.unwrap_or("").trim(),
     });
-    let Some(value) = sandbox::call_session_function(&agent.entry, &roots, "listSessions", &input)?
+    let Some(value) =
+        call_session_function(agent, plugins, "listSessions", &input, sandbox::CALL_LIMIT)?
     else {
         return Err(format!(
             "Agent CLI '{}' declares sessions but does not export listSessions",
@@ -198,11 +380,19 @@ pub fn search_agent_session_matches(
     agent: &AgentManifest,
     query: &str,
 ) -> Result<Vec<SessionMeta>, String> {
+    search_agent_session_matches_with_plugins(agent, query, None)
+}
+
+/// [`search_agent_session_matches`] with the optional plugin manager.
+pub fn search_agent_session_matches_with_plugins(
+    agent: &AgentManifest,
+    query: &str,
+    plugins: Option<&PluginManagerState>,
+) -> Result<Vec<SessionMeta>, String> {
     require_sessions(agent)?;
-    let roots = host_roots(agent);
     let input = json!({ "query": query.trim() });
     if let Some(value) =
-        sandbox::call_session_function(&agent.entry, &roots, "searchSessions", &input)?
+        call_session_function(agent, plugins, "searchSessions", &input, sandbox::CALL_LIMIT)?
     {
         let records: Vec<AgentSessionMetaRecord> = serde_json::from_value(value)
             .map_err(|error| format!("Agent CLI searchSessions returned invalid JSON: {error}"))?;
@@ -210,7 +400,8 @@ pub fn search_agent_session_matches(
         sessions.truncate(MAX_SEARCH_RESULTS);
         return Ok(sessions);
     }
-    let mut sessions = scan_agent_sessions(agent, MAX_SEARCH_RESULTS, Some(query))?;
+    let mut sessions =
+        scan_agent_sessions_with_plugins(agent, MAX_SEARCH_RESULTS, Some(query), plugins)?;
     sessions.truncate(MAX_SEARCH_RESULTS);
     Ok(sessions)
 }
@@ -220,11 +411,24 @@ pub fn load_agent_session_messages(
     agent: &AgentManifest,
     source_path: &str,
 ) -> Result<Vec<SessionMessage>, String> {
+    load_agent_session_messages_with_plugins(agent, source_path, None)
+}
+
+/// [`load_agent_session_messages`] with the optional plugin manager.
+pub fn load_agent_session_messages_with_plugins(
+    agent: &AgentManifest,
+    source_path: &str,
+    plugins: Option<&PluginManagerState>,
+) -> Result<Vec<SessionMessage>, String> {
     require_sessions(agent)?;
-    let roots = host_roots(agent);
     let input = json!({ "sourcePath": source_path });
-    let Some(value) =
-        sandbox::call_session_function(&agent.entry, &roots, "loadSessionMessages", &input)?
+    let Some(value) = call_session_function(
+        agent,
+        plugins,
+        "loadSessionMessages",
+        &input,
+        sandbox::CALL_LIMIT,
+    )?
     else {
         return Err(format!(
             "Agent CLI '{}' declares sessions but does not export loadSessionMessages",
@@ -242,13 +446,204 @@ pub fn load_agent_session_messages(
     Ok(messages)
 }
 
+/// Collect the plugin's own usage records through the same read-only sandbox.
+///
+/// `since_ms` is the previous high-water mark in Unix milliseconds; a plugin
+/// may ignore it and return everything, because the host ledger deduplicates
+/// by record identity and fingerprint.
+pub fn collect_agent_session_usage(
+    agent: &AgentManifest,
+    since_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<Vec<NormalizedAgentUsageRecord>, String> {
+    collect_agent_session_usage_with_plugins(agent, since_ms, now_ms, None)
+}
+
+/// [`collect_agent_session_usage`] with the optional plugin manager.
+pub fn collect_agent_session_usage_with_plugins(
+    agent: &AgentManifest,
+    since_ms: Option<i64>,
+    now_ms: i64,
+    plugins: Option<&PluginManagerState>,
+) -> Result<Vec<NormalizedAgentUsageRecord>, String> {
+    if !agent.session_usage_enabled() {
+        return Err(format!(
+            "Agent CLI '{}' does not declare enabled sessions.usage",
+            agent.id
+        ));
+    }
+    let root_descriptors: Vec<Value> = host_roots(agent)
+        .iter()
+        .map(|root| json!({ "id": root.id, "kind": root.kind }))
+        .collect();
+    let input = json!({
+        "roots": root_descriptors,
+        "sinceMs": since_ms,
+        "parserRevision": agent.session_usage_parser_revision(),
+        "nowMs": now_ms,
+    });
+    let Some(value) = call_session_function(
+        agent,
+        plugins,
+        "collectSessionUsage",
+        &input,
+        USAGE_CALL_LIMIT,
+    )?
+    else {
+        return Err(format!(
+            "Agent CLI '{}' declares sessions.usage but does not export collectSessionUsage",
+            agent.id
+        ));
+    };
+    let Value::Array(mut raw_items) = value else {
+        return Err("Agent CLI collectSessionUsage must return a JSON array".to_string());
+    };
+    if raw_items.len() > MAX_USAGE_RECORDS_PER_CALL {
+        log::warn!(
+            "Agent CLI '{}' returned {} usage records; truncating to {}",
+            agent.id,
+            raw_items.len(),
+            MAX_USAGE_RECORDS_PER_CALL
+        );
+        raw_items.truncate(MAX_USAGE_RECORDS_PER_CALL);
+    }
+    let mut normalized = Vec::with_capacity(raw_items.len());
+    let mut skipped_malformed = 0usize;
+    for item in raw_items {
+        match serde_json::from_value::<AgentSessionUsageRecord>(item) {
+            Ok(record) => {
+                if let Some(clean) = normalize_usage_record(record) {
+                    normalized.push(clean);
+                }
+            }
+            Err(_) => {
+                skipped_malformed += 1;
+            }
+        }
+    }
+    if skipped_malformed > 0 {
+        log::warn!(
+            "Agent CLI '{}' returned {} malformed usage record(s); skipped them",
+            agent.id,
+            skipped_malformed
+        );
+    }
+    Ok(normalized)
+}
+
+fn clean_usage_identifier(raw: &str, max_chars: usize) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.chars().count() > max_chars
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn clean_usage_text(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let value = raw?.trim().to_string();
+    (!value.is_empty() && value.chars().count() <= max_chars).then_some(value)
+}
+
+/// Accept a JSON string or number and normalize to a finite, non-negative
+/// decimal string. `null`, booleans, negative values and non-numeric strings
+/// become `None` (the Gateway then prices the row from `model_pricing`).
+fn normalize_reported_cost(value: Option<Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let parsed: f64 = text.parse().ok()?;
+            (parsed.is_finite() && parsed >= 0.0).then(|| text.to_string())
+        }
+        Value::Number(number) => {
+            let parsed = number.as_f64()?;
+            (parsed.is_finite() && parsed >= 0.0).then(|| number.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn normalize_usage_granularity(value: Option<String>) -> String {
+    match value.as_deref().map(str::trim).map(str::to_ascii_lowercase) {
+        Some(granularity) if granularity == "turn" => "turn".to_string(),
+        Some(granularity) if granularity == "session" => "session".to_string(),
+        _ => "request".to_string(),
+    }
+}
+
+fn normalize_usage_record(record: AgentSessionUsageRecord) -> Option<NormalizedAgentUsageRecord> {
+    let record_id = clean_usage_identifier(&record.record_id, MAX_USAGE_RECORD_ID_CHARS)?;
+    let created_at = if record.created_at >= 1_000_000_000_000 {
+        record.created_at / 1000
+    } else {
+        record.created_at
+    };
+    if created_at <= 0 {
+        return None;
+    }
+    let session_id = clean_usage_identifier(&record.session_id, MAX_USAGE_SESSION_ID_CHARS)
+        .unwrap_or_else(|| record_id.clone());
+    let model = clean_usage_identifier(&record.model, MAX_USAGE_MODEL_CHARS)
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut duration_ms = record.duration_ms;
+    let mut first_token_ms = record.first_token_ms;
+    if let (Some(duration), Some(first)) = (duration_ms, first_token_ms) {
+        if first > duration {
+            first_token_ms = None;
+        }
+    }
+    if duration_ms == Some(0) {
+        // A zero duration means the plugin did not actually measure the call;
+        // the first-token mark alone has no interval to belong to.
+        duration_ms = None;
+        first_token_ms = None;
+    }
+    Some(NormalizedAgentUsageRecord {
+        record_id,
+        session_id,
+        model,
+        created_at,
+        input_tokens: record.input_tokens,
+        output_tokens: record.output_tokens,
+        cache_read_tokens: record.cache_read_tokens,
+        cache_creation_tokens: record.cache_creation_tokens,
+        reported_total_tokens: record.reported_total_tokens,
+        reported_cost_usd: normalize_reported_cost(record.reported_cost_usd),
+        granularity: normalize_usage_granularity(record.granularity),
+        call_count: record.call_count,
+        native_provider: clean_usage_text(record.native_provider, MAX_USAGE_PROVIDER_CHARS),
+        project_path: clean_usage_text(record.project_path, MAX_USAGE_PROJECT_PATH_CHARS),
+        duration_ms,
+        first_token_ms,
+        envelope_id: clean_usage_identifier(
+            record.envelope_id.as_deref().unwrap_or_default(),
+            MAX_USAGE_ENVELOPE_ID_CHARS,
+        ),
+    })
+}
+
 /// Find the list row that owns `source_path`, or synthesize a minimal one when
 /// the plugin's list no longer contains it (the detail page must still open).
 pub fn agent_session_meta_for_source(
     agent: &AgentManifest,
     source_path: &str,
 ) -> Result<SessionMeta, String> {
-    let sessions = scan_agent_sessions(agent, MAX_SESSIONS_PER_CALL, None)?;
+    agent_session_meta_for_source_with_plugins(agent, source_path, None)
+}
+
+/// [`agent_session_meta_for_source`] with the optional plugin manager.
+pub fn agent_session_meta_for_source_with_plugins(
+    agent: &AgentManifest,
+    source_path: &str,
+    plugins: Option<&PluginManagerState>,
+) -> Result<SessionMeta, String> {
+    let sessions =
+        scan_agent_sessions_with_plugins(agent, MAX_SESSIONS_PER_CALL, None, plugins)?;
     if let Some(session) = sessions
         .into_iter()
         .find(|session| session.source_path == source_path)
@@ -273,6 +668,7 @@ pub fn agent_session_meta_for_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::SqliteDbState;
     use crate::plugins::agent_rt::{self, AgentSource};
     use std::path::{Path, PathBuf};
 
@@ -356,6 +752,221 @@ mod tests {
           return { text: host.readFileText("logs", "missing.jsonl", 100) };
         }
     "#;
+
+    /// Usage rows come from both root kinds: a SQLite table and JSONL files.
+    const USAGE_PLUGIN_JS: &str = r#"
+        export function collectSessionUsage({ roots, sinceMs, parserRevision, nowMs }) {
+          const rows = host.sqliteQuery(
+            "db",
+            "SELECT id, session_id, model, created_at, input_tokens, output_tokens, cost FROM usage ORDER BY id",
+            [],
+          );
+          const files = host.listFiles("logs", "", 100);
+          const fromFiles = [];
+          for (const file of files) {
+            const text = host.readFileText("logs", file.relPath, 1048576);
+            for (const line of String(text).split("\n")) {
+              if (!line.trim()) continue;
+              fromFiles.push(JSON.parse(line));
+            }
+          }
+          const sqlite = rows.map((row) => ({
+            recordId: "db-" + row.id,
+            sessionId: row.session_id,
+            model: row.model,
+            createdAt: row.created_at,
+            inputTokens: row.input_tokens,
+            outputTokens: row.output_tokens,
+            reportedCostUsd: row.cost,
+          }));
+          const since = sinceMs === null || sinceMs === undefined ? "none" : sinceMs;
+          return sqlite.concat(fromFiles).map((row) => ({
+            ...row,
+            nativeProvider:
+              "rev-" + parserRevision + "-roots-" + roots.length +
+              "-since-" + since + "-now-" + nowMs,
+          }));
+        }
+    "#;
+
+    const USAGE_BULK_PLUGIN_JS: &str = r#"
+        export function collectSessionUsage() {
+          const out = [];
+          for (let index = 0; index < 5005; index += 1) {
+            out.push({
+              recordId: "bulk-" + index,
+              sessionId: "bulk-session",
+              model: "bulk-model",
+              createdAt: 1700000000,
+              inputTokens: 1,
+              outputTokens: 1,
+            });
+          }
+          return out;
+        }
+    "#;
+
+    fn usage_agent(
+        home: &Path,
+        entry_source: &str,
+        parser_revision: u32,
+    ) -> AgentManifest {
+        let package = home.join("usage-package");
+        std::fs::create_dir_all(&package).unwrap();
+        let entry = package.join("agent.js");
+        std::fs::write(&entry, entry_source).unwrap();
+        let value = serde_json::json!({
+            "id": "demo_usage",
+            "name": "Demo Usage",
+            "config": "~/.demo-usage/config.json",
+            "sessions": {
+                "readOnly": true,
+                "roots": [
+                    { "id": "db", "kind": "sqlite", "path": "~/.demo-usage/sessions.db" },
+                    {
+                        "id": "logs",
+                        "kind": "dir",
+                        "path": "~/.demo-usage/logs",
+                        "extensions": ["jsonl"]
+                    }
+                ],
+                "usage": { "enabled": true, "parserRevision": parser_revision }
+            }
+        });
+        agent_rt::manifest_from_agent_value(
+            &package,
+            &entry,
+            &value,
+            home,
+            AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .expect("usage agent manifest")
+    }
+
+    fn usage_fixture_home(home: &Path) {
+        let root = home.join(".demo-usage");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        {
+            let connection = rusqlite::Connection::open(root.join("sessions.db")).unwrap();
+            connection
+                .execute_batch("CREATE TABLE usage (id TEXT PRIMARY KEY, session_id TEXT, model TEXT, created_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, cost REAL);")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO usage VALUES ('1', 's1', 'db-model', 1700000000000, 100, 50, 0.25)",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO usage VALUES ('2', 's2', '', 1700000100, 10, 5, NULL)",
+                    [],
+                )
+                .unwrap();
+        }
+        let long_id = "x".repeat(300);
+        let rows = [
+            r#"{"recordId":"dir-1","sessionId":"","model":"","createdAt":1700000200,"reportedCostUsd":"0.5","granularity":"turn","envelopeId":"env-1","durationMs":1000,"firstTokenMs":400}"#.to_string(),
+            r#"{"recordId":"","createdAt":1700000300}"#.to_string(),
+            format!(r#"{{"recordId":"{long_id}","createdAt":1700000301}}"#),
+            "{\"recordId\":\"bad\\u0001id\",\"createdAt\":1700000302}".to_string(),
+            r#"{"recordId":"dir-bad-time","createdAt":0}"#.to_string(),
+            r#"{"recordId":"dir-negative-time","createdAt":-5}"#.to_string(),
+            r#"{"recordId":"dir-cost-bad","createdAt":1700000400,"reportedCostUsd":"abc"}"#.to_string(),
+            r#"{"recordId":"dir-cost-neg","createdAt":1700000401,"reportedCostUsd":-2}"#.to_string(),
+            r#"{"recordId":"dir-granularity","createdAt":1700000500,"granularity":"bogus","durationMs":1000,"firstTokenMs":2000}"#.to_string(),
+        ];
+        std::fs::write(root.join("logs/usage.jsonl"), rows.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn collect_session_usage_normalizes_sqlite_and_directory_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        usage_fixture_home(home);
+        let agent = usage_agent(home, USAGE_PLUGIN_JS, 3);
+        assert!(agent.sessions_info().unwrap().usage_enabled);
+
+        let now_ms = 1_800_000_100_000;
+        let records = collect_agent_session_usage(&agent, None, now_ms).unwrap();
+        assert_eq!(records.len(), 6);
+
+        let by_id = |id: &str| records.iter().find(|record| record.record_id == id).unwrap();
+
+        let sqlite = by_id("db-1");
+        assert_eq!(sqlite.created_at, 1_700_000_000, "milliseconds normalize to seconds");
+        assert_eq!(sqlite.session_id, "s1");
+        assert_eq!(sqlite.model, "db-model");
+        assert_eq!(sqlite.input_tokens, Some(100));
+        assert_eq!(sqlite.output_tokens, Some(50));
+        assert_eq!(sqlite.reported_cost_usd.as_deref(), Some("0.25"));
+        assert_eq!(sqlite.granularity, "request");
+        assert_eq!(
+            sqlite.native_provider.as_deref(),
+            Some("rev-3-roots-2-since-none-now-1800000100000")
+        );
+
+        let seconds = by_id("db-2");
+        assert_eq!(seconds.created_at, 1_700_000_100, "seconds stay seconds");
+        assert_eq!(seconds.model, "unknown");
+        assert_eq!(seconds.reported_cost_usd, None);
+
+        let directory = by_id("dir-1");
+        assert_eq!(directory.created_at, 1_700_000_200);
+        assert_eq!(directory.session_id, "dir-1", "empty sessionId falls back to recordId");
+        assert_eq!(directory.model, "unknown");
+        assert_eq!(directory.reported_cost_usd.as_deref(), Some("0.5"));
+        assert_eq!(directory.granularity, "turn");
+        assert_eq!(directory.envelope_id.as_deref(), Some("env-1"));
+        assert_eq!(directory.duration_ms, Some(1000));
+        assert_eq!(directory.first_token_ms, Some(400));
+
+        // Invalid record ids and timestamps never reach the ledger.
+        assert!(records.iter().all(|record| record.record_id != "dir-bad-time"));
+        assert!(records.iter().all(|record| record.record_id != "dir-negative-time"));
+        let useless_cost = by_id("dir-cost-bad");
+        assert_eq!(useless_cost.reported_cost_usd, None);
+        assert_eq!(by_id("dir-cost-neg").reported_cost_usd, None);
+
+        let normalized_granularity = by_id("dir-granularity");
+        assert_eq!(normalized_granularity.granularity, "request");
+        assert_eq!(
+            normalized_granularity.first_token_ms, None,
+            "first token later than the whole call is discarded"
+        );
+
+        // The incremental watermark and parser revision reach the plugin.
+        let next = collect_agent_session_usage(&agent, Some(1_700_000_000_000), now_ms + 5000)
+            .unwrap();
+        assert!(next.iter().all(|record| record
+            .native_provider
+            .as_deref()
+            .unwrap_or_default()
+            .contains("since-1700000000000-now-1800000105000")));
+    }
+
+    #[test]
+    fn collect_session_usage_truncates_oversized_replies() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        usage_fixture_home(home);
+        let agent = usage_agent(home, USAGE_BULK_PLUGIN_JS, 1);
+        let records = collect_agent_session_usage(&agent, None, 1_800_000_100_000).unwrap();
+        assert_eq!(records.len(), MAX_USAGE_RECORDS_PER_CALL);
+        assert_eq!(records[0].record_id, "bulk-0");
+    }
+
+    #[test]
+    fn collect_session_usage_requires_the_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fixture_home(home);
+        let agent = fixture_agent(home, SESSION_PLUGIN_JS);
+        assert!(!agent.sessions_info().unwrap().usage_enabled);
+        let error = collect_agent_session_usage(&agent, None, 1_800_000_100_000).unwrap_err();
+        assert!(error.contains("sessions.usage"), "{error}");
+    }
 
     fn fixture_agent(home: &Path, entry_source: &str) -> AgentManifest {
         let package = home.join("package");
@@ -685,5 +1296,469 @@ mod tests {
 
         let meta = agent_session_meta_for_source(&agent, "jsonl:a.jsonl").unwrap();
         assert_eq!(meta.session_id, "a");
+    }
+
+    // ---- bound SourceReader end-to-end --------------------------------------
+
+    /// The plugin only touches the `dir` root, so every directory call proves
+    /// whether the host routed it through the reader or read the disk.
+    const READER_PLUGIN_JS: &str = r#"
+        export function listSessions({ limit }) {
+          return host.listFiles("logs", "", 20).slice(0, limit).map((file) => ({
+            sessionId: file.relPath.replace(/\.jsonl$/, ""),
+            title: "reader:" + file.relPath,
+            sourcePath: "log:" + file.relPath,
+            lastActiveAt: 1700000000000,
+          }));
+        }
+
+        export function loadSessionMessages({ sourcePath }) {
+          const relPath = String(sourcePath).slice("log:".length);
+          const text = String(host.readFileText("logs", relPath, 1048576));
+          return text
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line));
+        }
+
+        export function searchSessions({ query }) {
+          return listSessions({ limit: 20 }).filter(
+            (session) => session.title.indexOf(String(query)) >= 0,
+          );
+        }
+
+        export function collectSessionUsage() {
+          const out = [];
+          for (const file of host.listFiles("logs", "", 20)) {
+            const text = String(host.readFileText("logs", file.relPath, 1048576));
+            for (const line of text.split("\n")) {
+              if (!line.trim()) continue;
+              const row = JSON.parse(line);
+              if (row.recordId) out.push(row);
+            }
+          }
+          return out;
+        }
+    "#;
+
+    /// Synthetic worker content. `reader-session.jsonl` is a transcript and
+    /// `reader-usage.jsonl` carries usage rows; neither exists on disk.
+    const READER_WORKER_JS: &str = r#"#!/usr/bin/env node
+'use strict';
+const crypto = require('crypto');
+const readline = require('readline');
+
+const MODE = "__MODE__";
+const FILES = {
+  "reader-session.jsonl": [
+    '{"role":"user","content":"from reader"}',
+    '{"role":"assistant","content":"reader reply"}',
+  ].join("\n"),
+  "reader-usage.jsonl": [
+    '{"recordId":"reader-usage-1","sessionId":"reader-session","model":"reader-model","createdAt":1700000000000,"inputTokens":10,"outputTokens":5}',
+  ].join("\n"),
+};
+
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function sendError(id, code, message) { send({ v: 1, id, error: { code, message } }); }
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  let request;
+  try { request = JSON.parse(line); } catch (error) { return; }
+  const { id, op, params } = request;
+
+  if (op === "initialize") {
+    send({ v: 1, id, event: "initialize", protocolVersion: 1, capabilities: ["discover", "stat", "read"] });
+    return;
+  }
+  if (op === "discover") {
+    if (MODE === "permission") { sendError(id, "permission_denied", "mock denied"); return; }
+    const entries = Object.keys(FILES).map((relPath) => ({
+      relPath,
+      size: Buffer.byteLength(FILES[relPath]),
+      mtimeNanos: 1700000000000000000,
+    }));
+    send({ v: 1, id, event: "discover", entries, nextCursor: null, complete: true });
+    return;
+  }
+  if (op === "read") {
+    const text = FILES[params.relPath];
+    if (text === undefined) { sendError(id, "not_found", "mock missing"); return; }
+    const data = Buffer.from(text, "utf8");
+    send({ v: 1, id, event: "read_start", size: data.length, mtimeNanos: 1700000000000000000 });
+    let seq = 0;
+    for (let offset = 0; offset < data.length; offset += 1024) {
+      const chunk = data.subarray(offset, Math.min(offset + 1024, data.length));
+      send({ v: 1, id, event: "read_chunk", seq, offset, b64: chunk.toString("base64") });
+      seq += 1;
+    }
+    send({
+      v: 1,
+      id,
+      event: "read_end",
+      totalBytes: data.length,
+      sha256: crypto.createHash("sha256").update(data).digest("hex"),
+    });
+    return;
+  }
+  if (op === "shutdown") {
+    send({ v: 1, id, event: "shutdown" });
+    setTimeout(() => process.exit(0), 5);
+  }
+});
+"#;
+
+    fn node_program() -> PathBuf {
+        crate::coding::cli_resolver::resolve_local_cli_by_name("node")
+            .map(|program| program.path)
+            .expect("reader tests require Node.js on PATH")
+    }
+
+    struct ReaderFixture {
+        _home: tempfile::TempDir,
+        _app: tempfile::TempDir,
+        agent: AgentManifest,
+        manager: crate::plugins::PluginManagerState,
+        plugin_id: String,
+    }
+
+    fn reader_fixture(mode: &str) -> ReaderFixture {
+        use crate::plugins::types::{
+            InstalledPluginRecord, PluginKind, PluginReaderManifest, PluginReaderSupport,
+            PluginSettings,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+
+        // A real transcript on disk. It must never be served once a reader is
+        // bound, so every assertion below would fail if the host fell back.
+        let disk_logs = home.path().join(".demo-reader/logs");
+        std::fs::create_dir_all(&disk_logs).unwrap();
+        std::fs::write(
+            disk_logs.join("disk.jsonl"),
+            "{\"role\":\"user\",\"content\":\"from disk\"}\n",
+        )
+        .unwrap();
+
+        let package = home.path().join("agent-package");
+        std::fs::create_dir_all(&package).unwrap();
+        let entry = package.join("agent.js");
+        std::fs::write(&entry, READER_PLUGIN_JS).unwrap();
+        let value = serde_json::json!({
+            "id": "demo_reader",
+            "name": "Demo Reader",
+            "config": "~/.demo-reader/config.json",
+            "sessions": {
+                "readOnly": true,
+                "roots": [{
+                    "id": "logs",
+                    "kind": "dir",
+                    "path": "~/.demo-reader/logs",
+                    "extensions": ["jsonl"]
+                }],
+                "usage": { "enabled": true, "parserRevision": 1 }
+            }
+        });
+        let agent = agent_rt::manifest_from_agent_value(
+            &package,
+            &entry,
+            &value,
+            home.path(),
+            AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .expect("reader agent manifest");
+
+        let reader_package = app.path().join("reader-package");
+        std::fs::create_dir_all(&reader_package).unwrap();
+        std::fs::write(
+            reader_package.join("worker.js"),
+            READER_WORKER_JS.replace("__MODE__", mode),
+        )
+        .unwrap();
+        std::fs::write(
+            reader_package.join("package.json"),
+            r#"{"name":"reader-test","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut settings = PluginSettings::default();
+        settings
+            .reader_runtimes
+            .insert("node".to_string(), node_program().to_string_lossy().to_string());
+        store::save_plugin_settings(&db, &settings).unwrap();
+
+        let plugin_id = "reader-test".to_string();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: plugin_id.clone(),
+                spec: plugin_id.clone(),
+                package_name: "reader-test".to_string(),
+                display_name: "Reader Test".to_string(),
+                version: "1.0.0".to_string(),
+                kind: PluginKind::Reader,
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: reader_package.to_string_lossy().to_string(),
+                readers: vec![PluginReaderManifest {
+                    id: "mock".to_string(),
+                    protocol_version: 1,
+                    runtime: "node".to_string(),
+                    entry: "worker.js".to_string(),
+                    capabilities: vec!["discover".to_string()],
+                    supports: vec![PluginReaderSupport {
+                        source_kind: "transcript".to_string(),
+                        tools: vec!["agent:*".to_string()],
+                    }],
+                }],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        let manager = crate::plugins::PluginManager::new(db, app.path().join("appdata"));
+        ReaderFixture {
+            _home: home,
+            _app: app,
+            agent,
+            manager,
+            plugin_id,
+        }
+    }
+
+    fn bind_reader(fixture: &ReaderFixture) {
+        store::upsert_reader_binding(
+            fixture.manager.db(),
+            &crate::plugins::types::ReaderBindingRecord {
+                id: String::new(),
+                tool_key: fixture.agent.cli_key(),
+                source_kind: "transcript".to_string(),
+                plugin_id: fixture.plugin_id.clone(),
+                reader_id: "mock".to_string(),
+                enabled: true,
+                bound_plugin_version: String::new(),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bound_reader_serves_listing_messages_search_and_usage() {
+        let fixture = reader_fixture("normal");
+        bind_reader(&fixture);
+
+        let sessions = scan_agent_sessions_with_plugins(
+            &fixture.agent,
+            50,
+            None,
+            Some(&fixture.manager),
+        )
+        .unwrap();
+        let paths: Vec<&str> = sessions
+            .iter()
+            .map(|session| session.source_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["log:reader-session.jsonl", "log:reader-usage.jsonl"],
+            "reader discovery replaces the disk listing"
+        );
+        assert!(
+            sessions.iter().all(|session| session.source_path != "log:disk.jsonl"),
+            "the native disk file must never appear"
+        );
+        assert_eq!(sessions[0].last_active_at, Some(1_700_000_000_000));
+
+        let messages = load_agent_session_messages_with_plugins(
+            &fixture.agent,
+            "log:reader-session.jsonl",
+            Some(&fixture.manager),
+        )
+        .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, "from reader");
+        assert_eq!(messages[1].content, "reader reply");
+
+        let matches = search_agent_session_matches_with_plugins(
+            &fixture.agent,
+            "reader-session",
+            Some(&fixture.manager),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].source_path, "log:reader-session.jsonl");
+
+        let meta = agent_session_meta_for_source_with_plugins(
+            &fixture.agent,
+            "log:reader-session.jsonl",
+            Some(&fixture.manager),
+        )
+        .unwrap();
+        assert_eq!(meta.session_id, "reader-session");
+
+        let records = collect_agent_session_usage_with_plugins(
+            &fixture.agent,
+            None,
+            1_800_000_000_000,
+            Some(&fixture.manager),
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].record_id, "reader-usage-1");
+        assert_eq!(records[0].model, "reader-model");
+        assert_eq!(records[0].input_tokens, Some(10));
+
+        // Sessions are released when the call ends; no worker stays behind.
+        assert_eq!(fixture.manager.readers().active_job_count(), 0);
+    }
+
+    #[test]
+    fn bound_reader_errors_fail_the_call_and_never_read_native_files() {
+        let fixture = reader_fixture("permission");
+        bind_reader(&fixture);
+
+        let error = scan_agent_sessions_with_plugins(
+            &fixture.agent,
+            50,
+            None,
+            Some(&fixture.manager),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("permission_denied"),
+            "reader failures must propagate: {error}"
+        );
+
+        let error = collect_agent_session_usage_with_plugins(
+            &fixture.agent,
+            None,
+            1_800_000_000_000,
+            Some(&fixture.manager),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("permission_denied"),
+            "usage collection must not fall back: {error}"
+        );
+    }
+
+    #[test]
+    fn enabled_binding_without_directory_roots_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let package = home.path().join("sqlite-package");
+        std::fs::create_dir_all(&package).unwrap();
+        let entry = package.join("agent.js");
+        std::fs::write(&entry, SESSION_PLUGIN_JS).unwrap();
+        let value = serde_json::json!({
+            "id": "sqlite_only",
+            "name": "SQLite Only",
+            "config": "~/.sqlite-only/config.json",
+            "sessions": {
+                "readOnly": true,
+                "roots": [{
+                    "id": "db",
+                    "kind": "sqlite",
+                    "path": "~/.sqlite-only/sessions.db"
+                }]
+            }
+        });
+        let agent = agent_rt::manifest_from_agent_value(
+            &package,
+            &entry,
+            &value,
+            home.path(),
+            AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .expect("sqlite agent manifest");
+        let manager =
+            crate::plugins::PluginManager::new(SqliteDbState::in_memory_for_test().unwrap(), app.path().join("appdata"));
+        store::upsert_reader_binding(
+            manager.db(),
+            &crate::plugins::types::ReaderBindingRecord {
+                id: String::new(),
+                tool_key: agent.cli_key(),
+                source_kind: "transcript".to_string(),
+                plugin_id: "missing-plugin".to_string(),
+                reader_id: "missing-reader".to_string(),
+                enabled: true,
+                bound_plugin_version: String::new(),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+
+        let error = scan_agent_sessions_with_plugins(&agent, 10, None, Some(&manager)).unwrap_err();
+        assert!(
+            error.contains("no directory session roots"),
+            "an enabled binding must not silently fall back: {error}"
+        );
+    }
+
+    #[test]
+    fn collect_usage_skips_malformed_rows_and_cleans_session_and_model_controls() {
+        let home = tempfile::tempdir().unwrap();
+        let package = home.path().join("dirty-usage");
+        std::fs::create_dir_all(&package).unwrap();
+        let entry = package.join("agent.js");
+        std::fs::write(
+            &entry,
+            r#"
+            export function collectSessionUsage() {
+              return [
+                { recordId: "bad-tokens", createdAt: 1700000000, inputTokens: -5 },
+                { recordId: "bad-ts", createdAt: "not-a-number", inputTokens: 10 },
+                {
+                  recordId: "good-1",
+                  sessionId: "bad\u0007session",
+                  model: "bad\nmodel",
+                  createdAt: 1700000001000,
+                  inputTokens: 12,
+                  outputTokens: 8
+                }
+              ];
+            }
+            "#,
+        )
+        .unwrap();
+        let value = serde_json::json!({
+            "id": "dirty_usage",
+            "name": "Dirty Usage",
+            "config": "~/.dirty/config.json",
+            "sessions": {
+                "readOnly": true,
+                "roots": [{
+                    "id": "logs",
+                    "kind": "dir",
+                    "path": "~/.dirty/logs",
+                    "extensions": ["jsonl"]
+                }],
+                "usage": { "enabled": true, "parserRevision": 1 }
+            }
+        });
+        let agent = agent_rt::manifest_from_agent_value(
+            &package,
+            &entry,
+            &value,
+            home.path(),
+            AgentSource::Builtin,
+            "1.0.0".to_string(),
+        )
+        .expect("agent manifest");
+
+        let rows = collect_agent_session_usage(&agent, None, 1_800_000_000_000).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].record_id, "good-1");
+        assert_eq!(rows[0].session_id, "good-1");
+        assert_eq!(rows[0].model, "unknown");
+        assert_eq!(rows[0].input_tokens, Some(12));
+        assert_eq!(rows[0].output_tokens, Some(8));
     }
 }

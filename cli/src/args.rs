@@ -293,6 +293,15 @@ pub struct PluginSettingsFields {
     /// Auto-update interval in hours (clamped to 1..=720 by the backend)
     #[arg(long, value_name = "HOURS")]
     pub auto_update_interval: Option<u32>,
+    /// Largest file a reader may read, in MiB (0 = unlimited, or 16..=4096)
+    #[arg(long, value_name = "MB")]
+    pub reader_max_file_mb: Option<u64>,
+    /// Total budget for one reader job, in seconds (0 = unlimited, or 60..=7200)
+    #[arg(long, value_name = "SECS")]
+    pub reader_job_timeout_secs: Option<u64>,
+    /// Reader inter-frame silence timeout in seconds (10..=600)
+    #[arg(long, value_name = "SECS")]
+    pub reader_idle_timeout_secs: Option<u64>,
     /// Full settings patch JSON (file path or - for stdin)
     #[arg(long, value_name = "PATH|-")]
     pub json_body: Option<String>,
@@ -338,6 +347,14 @@ pub enum ReaderCommand {
         /// Maximum sample entries returned by the probe
         #[arg(long)]
         limit: Option<usize>,
+    },
+    /// Probe a reader runtime executable with `--version` (read-only)
+    RuntimeProbe {
+        /// Runtime to probe (`node` or `bun`)
+        runtime: String,
+        /// Explicit executable path; omit to resolve the system/managed runtime
+        #[arg(long)]
+        path: Option<String>,
     },
 }
 
@@ -1184,6 +1201,12 @@ mod tests {
             "true",
             "--auto-update-interval",
             "6",
+            "--reader-max-file-mb",
+            "512",
+            "--reader-job-timeout-secs",
+            "0",
+            "--reader-idle-timeout-secs",
+            "30",
         ])
         .unwrap();
         let Command::Plugin {
@@ -1199,6 +1222,9 @@ mod tests {
                             follow_app_proxy,
                             auto_update,
                             auto_update_interval,
+                            reader_max_file_mb,
+                            reader_job_timeout_secs,
+                            reader_idle_timeout_secs,
                             ..
                         },
                 },
@@ -1214,6 +1240,9 @@ mod tests {
         assert_eq!(follow_app_proxy, Some(false));
         assert_eq!(auto_update, Some(true));
         assert_eq!(auto_update_interval, Some(6));
+        assert_eq!(reader_max_file_mb, Some(512));
+        assert_eq!(reader_job_timeout_secs, Some(0));
+        assert_eq!(reader_idle_timeout_secs, Some(30));
 
         let parsed = Cli::try_parse_from(["aitoolbox", "plugin", "settings"]).unwrap();
         assert!(matches!(
@@ -1422,6 +1451,42 @@ mod tests {
                 }
             }
         ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "reader",
+            "runtime-probe",
+            "node",
+            "--path",
+            "/opt/node/bin/node",
+        ])
+        .unwrap();
+        let Command::Reader {
+            command: ReaderCommand::RuntimeProbe { runtime, path },
+        } = parsed.command
+        else {
+            panic!("expected `reader runtime-probe`");
+        };
+        assert_eq!(runtime, "node");
+        assert_eq!(path.as_deref(), Some("/opt/node/bin/node"));
+
+        // The path is optional: an omitted path is the auto-detect case.
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "reader", "runtime-probe", "bun"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Reader {
+                command: ReaderCommand::RuntimeProbe {
+                    ref runtime,
+                    path: None,
+                }
+            } if runtime == "bun"
+        ));
+
+        // The runtime is a required positional argument.
+        assert!(
+            Cli::try_parse_from(["aitoolbox", "reader", "runtime-probe"]).is_err()
+        );
 
         // Required selectors are enforced by clap.
         for argv in [

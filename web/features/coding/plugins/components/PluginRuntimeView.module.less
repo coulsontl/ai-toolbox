@@ -282,6 +282,15 @@
   white-space: nowrap;
 }
 
+// Descriptions that explain a concrete path/format must stay readable at the
+// default 1200px window instead of truncating to a single line.
+.settingDescWrap {
+  overflow: visible;
+  line-height: 1.45;
+  text-overflow: clip;
+  white-space: normal;
+}
+
 .settingControl {
   display: flex;
   flex: 0 0 auto;
@@ -321,6 +330,32 @@
   color: var(--pl-text-muted);
   font-size: 11.5px;
   line-height: 1.45;
+}
+
+// Reader limits are three compact number fields on one row; they stay inside
+// the 520px setting column at the default window and stack below 760px.
+.readerLimitGrid {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.readerLimitField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.readerLimitLabel {
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.readerLimitInput {
+  width: 100%;
 }
 
 .probeResult {
@@ -987,6 +1022,10 @@
 
   .settingField {
     max-width: none;
+  }
+
+  .readerLimitGrid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .hostRestartButton {

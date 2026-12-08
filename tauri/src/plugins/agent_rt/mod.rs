@@ -551,6 +551,8 @@ pub struct AgentSessionsConfig {
     /// Writes (delete / export / import / rename) are rejected when true.
     pub read_only: bool,
     pub roots: Vec<AgentSessionRootSpec>,
+    /// Opt-in usage collection through `collectSessionUsage`.
+    pub usage: Option<AgentSessionUsageConfig>,
 }
 
 impl Default for AgentSessionsConfig {
@@ -558,6 +560,28 @@ impl Default for AgentSessionsConfig {
         Self {
             read_only: true,
             roots: Vec::new(),
+            usage: None,
+        }
+    }
+}
+
+/// Declarative opt-in for importing the agent's own usage records into the
+/// Gateway session ledger. The plugin's `collectSessionUsage` runs in the same
+/// read-only sandbox as the session listing functions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentSessionUsageConfig {
+    pub enabled: bool,
+    /// Bumping this tells the host to ignore stale `usage_session_state`
+    /// entries and re-import records with the updated plugin parser.
+    pub parser_revision: u32,
+}
+
+impl Default for AgentSessionUsageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            parser_revision: 1,
         }
     }
 }
@@ -597,6 +621,10 @@ pub struct AgentSessionRoot {
 pub struct AgentSessionsInfo {
     pub read_only: bool,
     pub has_roots: bool,
+    /// `sessions.usage.enabled` with at least one resolved root. The page only
+    /// uses it as a diagnostic hint; the collector re-checks the manifest.
+    #[serde(default)]
+    pub usage_enabled: bool,
 }
 
 /// Existence-only status of one declared official-account credential file.
@@ -753,7 +781,52 @@ impl AgentManifest {
             has_roots: config.roots.iter().any(|root| {
                 resolve_session_root(root, &self.home).is_ok()
             }),
+            usage_enabled: self.session_usage_enabled(),
         })
+    }
+
+    /// `sessions.usage` is opt-in and only meaningful when at least one root
+    /// survived validation.
+    pub fn session_usage_enabled(&self) -> bool {
+        let enabled = self
+            .sessions
+            .as_ref()
+            .and_then(|config| config.usage.as_ref())
+            .is_some_and(|usage| usage.enabled);
+        enabled && self.sessions.is_some() && !self.session_roots().is_empty()
+    }
+
+    /// Parser revision the plugin declares for its usage records. A bump makes
+    /// the host ignore stale ledger state and re-import with the new parser.
+    pub fn session_usage_parser_revision(&self) -> u32 {
+        self.sessions
+            .as_ref()
+            .and_then(|config| config.usage.as_ref())
+            .map(|usage| usage.parser_revision)
+            .unwrap_or(1)
+    }
+
+    /// `app_type` the plugin's usage rows are filed under.
+    ///
+    /// A `gateway.usageGroup` that names a known built-in usage tool (for
+    /// example `antigravity`) keeps that shared bucket so the plugin's usage
+    /// lands beside the native collector's rows. Everything else uses the
+    /// dynamic `agent:<id>` namespace.
+    pub fn usage_app_type(&self) -> String {
+        if let Some(group) = self.gateway.usage_group.as_deref() {
+            // `cli_key_from_app_type` accepts both the native usage spelling
+            // (`workbuddy`) and the takeover spelling (`workbuddy_desktop`);
+            // the wildcard `Agent` bucket is not a real built-in app type.
+            let known_builtin =
+                crate::coding::proxy_gateway::usage_stats::cli_key_from_app_type(group)
+                    .is_some_and(|tool| {
+                        tool != crate::coding::proxy_gateway::types::GatewayUsageTool::Agent
+                    });
+            if known_builtin {
+                return group.to_string();
+            }
+        }
+        self.cli_key()
     }
 
     /// `storage.rootDirEnv` (when non-empty) takes precedence over
@@ -1635,6 +1708,9 @@ fn normalize_sessions_config(mut config: AgentSessionsConfig, home: &Path) -> Ag
             Some(root)
         })
         .collect();
+    if let Some(usage) = config.usage.as_mut() {
+        usage.parser_revision = usage.parser_revision.max(1);
+    }
     config
 }
 
@@ -2149,6 +2225,95 @@ mod tests {
         let info = manifest.sessions_info().expect("sessions info");
         assert!(info.read_only);
         assert!(info.has_roots);
+    }
+
+    #[test]
+    fn sessions_usage_is_opt_in_and_controls_the_app_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let usage_sessions = json!({
+            "roots": [{ "id": "logs", "kind": "dir", "path": "~/.usage-agent/logs" }],
+            "usage": { "enabled": true, "parserRevision": 0 }
+        });
+        let manifest = parse(
+            json!({
+                "id": "usage_agent",
+                "config": "~/.usage-agent/config.json",
+                "sessions": usage_sessions,
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(manifest.session_usage_enabled());
+        // Normalization clamps the revision to at least 1.
+        assert_eq!(manifest.session_usage_parser_revision(), 1);
+        assert_eq!(manifest.usage_app_type(), "agent:usage_agent");
+        assert!(manifest.sessions_info().unwrap().usage_enabled);
+
+        // A known built-in group keeps that shared usage bucket.
+        let grouped = parse(
+            json!({
+                "id": "grouped_agent",
+                "config": "~/.grouped/config.json",
+                "gateway": { "usageGroup": "antigravity" },
+                "sessions": {
+                    "roots": [{ "id": "logs", "kind": "dir", "path": "~/.grouped/logs" }],
+                    "usage": { "enabled": true, "parserRevision": 4 }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(grouped.usage_app_type(), "antigravity");
+        assert_eq!(grouped.session_usage_parser_revision(), 4);
+
+        // Takeover-spelling groups are recognized as the same reported tool.
+        let takeover_group = parse(
+            json!({
+                "id": "takeover_group",
+                "config": "~/.takeover/config.json",
+                "gateway": { "usageGroup": "workbuddy_desktop" },
+                "sessions": {
+                    "roots": [{ "id": "logs", "kind": "dir", "path": "~/.takeover/logs" }],
+                    "usage": { "enabled": true }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(takeover_group.usage_app_type(), "workbuddy_desktop");
+
+        // Unknown groups do not invent a new native bucket.
+        let unknown = parse(
+            json!({
+                "id": "unknown_group",
+                "config": "~/.unknown/config.json",
+                "gateway": { "usageGroup": "made-up" },
+                "sessions": {
+                    "roots": [{ "id": "logs", "kind": "dir", "path": "~/.unknown/logs" }],
+                    "usage": { "enabled": true }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(unknown.usage_app_type(), "agent:unknown_group");
+
+        // Declaring roots without the usage opt-in never collects.
+        let disabled = parse(
+            json!({
+                "id": "disabled_agent",
+                "config": "~/.disabled/config.json",
+                "sessions": {
+                    "roots": [{ "id": "logs", "kind": "dir", "path": "~/.disabled/logs" }]
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+        assert!(!disabled.session_usage_enabled());
+        assert_eq!(disabled.session_usage_parser_revision(), 1);
+        assert!(!disabled.sessions_info().unwrap().usage_enabled);
     }
 
     #[test]

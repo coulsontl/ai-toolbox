@@ -68,7 +68,7 @@ pub(crate) fn gateway_paths(manager: &PluginManagerState) -> ProxyGatewayPaths {
 /// Every agent the user currently has active. Built-in agents must be both
 /// installed and enabled; marketplace agents only need the enable switch,
 /// because discovery already drops disabled plugin packages.
-fn active_agents(manager: &PluginManagerState) -> Result<Vec<AgentManifest>, String> {
+pub(crate) fn active_agents(manager: &PluginManagerState) -> Result<Vec<AgentManifest>, String> {
     let (agents, _errors) = discover(manager)?;
     let enabled = store::load_agent_enabled_map(manager.db())?;
     let mut active = Vec::new();

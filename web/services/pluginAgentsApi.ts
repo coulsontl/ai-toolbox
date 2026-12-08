@@ -179,6 +179,8 @@ export interface AgentOfficialLoginStart {
 export interface AgentSessionsInfo {
   readOnly: boolean;
   hasRoots: boolean;
+  /** `sessions.usage.enabled` with at least one resolved root. */
+  usageEnabled?: boolean;
 }
 
 export interface AgentProviderListCapability {

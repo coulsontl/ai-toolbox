@@ -364,9 +364,11 @@ pub(super) fn parse_file_with_dynamic_labels(
 /// Parse one transcript from a stream a `SourceReaderSession` supplied.
 ///
 /// Only the parsers that work from the transcript bytes alone are accepted.
-/// Codex needs its companion lineage files and the dedicated adapters read
-/// extra side files, so they fail explicitly: a bound plugin reader must never
-/// silently fall back to a host-process disk read.
+/// The guard and [`super::supports_transcript_reader`] are the same predicate,
+/// so the binding UI, the probe and the importer can never disagree about
+/// which tool is reader-backed. Codex needs its companion lineage files and
+/// the dedicated adapters read extra side files, so they fail explicitly: a
+/// bound plugin reader must never silently fall back to a host-process read.
 pub(super) fn parse_file_from_reader(
     cli_key: GatewayUsageTool,
     path: &Path,
@@ -374,6 +376,12 @@ pub(super) fn parse_file_from_reader(
     dynamic_labels: Option<&HashMap<String, String>>,
     fallback_timestamp: i64,
 ) -> Result<ParsedSession, String> {
+    if !super::supports_transcript_reader(cli_key) {
+        return Err(format!(
+            "{} transcripts cannot be parsed from a reader stream",
+            cli_key.as_str()
+        ));
+    }
     match cli_key {
         GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => {
             let empty = HashMap::new();
@@ -385,41 +393,16 @@ pub(super) fn parse_file_from_reader(
                 fallback_timestamp,
             )
         }
-        // Special parsers that need companion files or a database.
-        GatewayUsageTool::Codex
-        | GatewayUsageTool::Pi
-        | GatewayUsageTool::OhMyPi
-        | GatewayUsageTool::OmoNative
-        | GatewayUsageTool::Dsh
-        | GatewayUsageTool::Grok
-        | GatewayUsageTool::ClaudeDesktop
-        | GatewayUsageTool::Kimi
-        | GatewayUsageTool::KimiCli
-        | GatewayUsageTool::OpenClaw
-        | GatewayUsageTool::Zcode
-        | GatewayUsageTool::Antigravity
-        | GatewayUsageTool::PrimeAgent
-        | GatewayUsageTool::Musecode
-        | GatewayUsageTool::Cmdcode
-        | GatewayUsageTool::Qwencode
-        | GatewayUsageTool::Workbuddy
-        | GatewayUsageTool::WorkbuddyAi
-        | GatewayUsageTool::Codebuddy
-        | GatewayUsageTool::Hermes
-        | GatewayUsageTool::Agent
-        | GatewayUsageTool::OpenCode
-        | GatewayUsageTool::Mimocode
-        | GatewayUsageTool::Devin
-        | GatewayUsageTool::Minimax
-        | GatewayUsageTool::QoderIde
-        | GatewayUsageTool::QoderIdeCn => Err(format!(
-            "{} transcripts cannot be parsed from a reader stream",
-            cli_key.as_str()
-        )),
-        // `parse_file` sends these to `parse_generic_file`.
+        // `parse_file` sends these to `parse_generic_file`. The reader variant
+        // must not open side files: Gemini's project label reader is disabled.
         GatewayUsageTool::Claude | GatewayUsageTool::Gemini => {
-            parse_generic_from_reader(cli_key, path, reader, fallback_timestamp)
+            parse_generic_from_reader(cli_key, path, reader, fallback_timestamp, false)
         }
+        // `supports_transcript_reader` rejected every other tool above.
+        other => Err(format!(
+            "{} transcripts cannot be parsed from a reader stream",
+            other.as_str()
+        )),
     }
 }
 
@@ -585,19 +568,27 @@ pub(super) fn parse_generic_file(
         path,
         Box::new(BufReader::new(file)),
         fallback_timestamp,
+        true,
     )
 }
 
 /// [`parse_generic_file`] over an already-open stream.
+///
+/// `read_project_side_file` must be `false` for a plugin-reader stream: the
+/// host is not allowed to touch the disk on that path, so Gemini's
+/// `.project_root` companion is skipped and its project label stays unknown.
 fn parse_generic_from_reader(
     cli_key: GatewayUsageTool,
     path: &Path,
     reader: Box<dyn BufRead>,
     fallback_timestamp: i64,
+    read_project_side_file: bool,
 ) -> Result<ParsedSession, String> {
     let mut records = BTreeMap::new();
     let mut session_id = source_identity(cli_key, path);
-    let file_project = file_project(cli_key, path);
+    let file_project = read_project_side_file
+        .then(|| file_project(cli_key, path))
+        .flatten();
     let is_claude_family = matches!(
         cli_key,
         GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop
@@ -1106,6 +1097,7 @@ pub(super) fn parse_value_with_project(
         request_id,
         legacy_request_ids: Vec::new(),
         cli_key,
+        app_type_override: None,
         model,
         usage,
         created_at,
@@ -1581,6 +1573,7 @@ fn parse_codex_lines(
                         request_id: request_id.clone(),
                         legacy_request_ids: Vec::new(),
                         cli_key: GatewayUsageTool::Codex,
+                        app_type_override: None,
                         model: model.clone(),
                         usage,
                         created_at,
@@ -1675,6 +1668,7 @@ fn parse_codex_lines(
                     request_id,
                     legacy_request_ids: Vec::new(),
                     cli_key: GatewayUsageTool::Codex,
+                    app_type_override: None,
                     model: model.clone(),
                     usage,
                     created_at,
@@ -1935,6 +1929,7 @@ pub(super) fn native_record(
         request_id: format!("SESSION:{}:{session}:{identity}", tool.as_str()),
         legacy_request_ids: Vec::new(),
         cli_key: tool,
+        app_type_override: None,
         model: model.unwrap_or_else(|| "unknown".into()),
         usage,
         created_at,

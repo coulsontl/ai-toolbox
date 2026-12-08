@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, Select, Switch } from 'antd';
+import { App, Input, InputNumber, Select, Switch } from 'antd';
 import {
   Activity,
   ArrowDown,
@@ -29,6 +29,7 @@ import {
   listPluginReaders,
   probePluginBunPath,
   probePluginReader,
+  probePluginReaderRuntimePath,
   reorderPlugins,
   restartPluginHost,
   savePluginSettings,
@@ -43,9 +44,11 @@ import {
   type PluginUpdateSummary,
   type ReaderBindingRecord,
   type ReaderProbeResult,
+  type ReaderRuntimePathProbe,
   type RegisteredPluginPanel,
   type RegisteredPluginReader,
 } from '@/services';
+import { listPluginAgents, type AgentCliInfo } from '@/services/pluginAgentsApi';
 import {
   formatMicroseconds,
   formatPluginError,
@@ -77,9 +80,23 @@ interface PluginRuntimeViewProps {
   onPluginsReordered?: (plugins: InstalledPluginRecord[]) => void;
 }
 
+/**
+ * Fallbacks for the configurable reader limits. They mirror the Rust defaults
+ * and the persisted normalization ranges; `0` is the "unlimited" value for the
+ * file-size and job budgets.
+ */
+const READER_LIMIT_DEFAULTS = {
+  maxFileSizeMb: 256,
+  jobTimeoutSecs: 1800,
+  idleTimeoutSecs: 60,
+} as const;
+
 const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   bunManualPath: '',
   readerRuntimes: {},
+  readerMaxFileSizeMb: READER_LIMIT_DEFAULTS.maxFileSizeMb,
+  readerJobTimeoutSecs: READER_LIMIT_DEFAULTS.jobTimeoutSecs,
+  readerIdleTimeoutSecs: READER_LIMIT_DEFAULTS.idleTimeoutSecs,
   npmRegistry: 'https://registry.npmjs.org',
   followAppProxy: true,
   providerAutoCheckin: {},
@@ -88,34 +105,102 @@ const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   lastAutoUpdateCheckAt: null,
 };
 
+/**
+ * A cleared (null) InputNumber falls back to the saved default instead of
+ * sending `0` (which means "unlimited" for two of the three fields).
+ */
+const normalizeReaderLimit = (
+  value: number | null | undefined,
+  fallback: number,
+): number => (
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : fallback
+);
+
+const readerLimitOrDefault = (
+  value: number | undefined,
+  fallback: number,
+): number => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+
 /** The presets offered by the interval picker; a custom backend value is added on top. */
 const UPDATE_INTERVAL_PRESETS = [6, 12, 24, 72, 168];
 
-/** Tools the reader binding form offers, mirroring the coding tabs users read. */
-const READER_TOOL_KEYS = [
-  'qodercli',
-  'qodercli_cn',
-  'claude',
-  'codex',
-  'grok',
-  'kimi',
-  'kimi_cli',
-  'gemini',
-  'pi',
-  'oh_my_pi',
-  'omo_native',
-  'dsh',
-  'workbuddy',
-  'workbuddy_ai',
-  'codebuddy',
-  'cmdcode',
-  'musecode',
-  'qwencode',
-  'prime_agent',
-] as const;
-
 /** Stable source kinds a reader binding can target. */
 const READER_SOURCE_KINDS = ['transcript', 'dynamic_model_labels'] as const;
+
+type ReaderSourceKind = (typeof READER_SOURCE_KINDS)[number];
+
+/**
+ * Tools the host can actually resolve for each source kind. This mirrors
+ * `session_import::validate_reader_target`; offering a tool the importer
+ * cannot serve would let the UI submit a binding the backend rejects.
+ */
+const READER_HOST_TARGETS: Record<ReaderSourceKind, readonly string[]> = {
+  transcript: ['qodercli', 'qodercli_cn', 'claude', 'gemini'],
+  dynamic_model_labels: ['qodercli', 'qodercli_cn'],
+};
+
+/** Built-in host targets plus the active plugin agents allowed on each kind. */
+type ReaderHostTargets = Record<ReaderSourceKind, readonly string[]>;
+
+/**
+ * Whether a reader's manifest covers one host target.
+ *
+ * Selectors are persisted lower-case; comparing case-insensitively keeps
+ * hand-written manifests from silently disappearing from the picker. Dynamic
+ * `agent:<id>` targets also accept the `agent:*` and `*` wildcards, matching
+ * the backend `PluginReaderManifest::supports_target`.
+ */
+const readerSupportsTarget = (
+  reader: RegisteredPluginReader,
+  sourceKind: string,
+  toolKey: string,
+): boolean => {
+  const normalizedSourceKind = sourceKind.trim().toLowerCase();
+  const normalizedToolKey = toolKey.trim().toLowerCase();
+  const agentTarget = normalizedToolKey.startsWith('agent:');
+  return reader.supports.some((support) => {
+    if (support.sourceKind.trim().toLowerCase() !== normalizedSourceKind) {
+      return false;
+    }
+    const tools = support.tools ?? [];
+    if (!tools.length) {
+      return true;
+    }
+    return tools.some((tool) => {
+      const normalized = tool.trim().toLowerCase();
+      return normalized === normalizedToolKey
+        || (agentTarget && (normalized === '*' || normalized === 'agent:*'));
+    });
+  });
+};
+
+/** Source kinds the selected reader can serve; all host kinds when none is picked. */
+const readerSourceKindOptions = (
+  reader: RegisteredPluginReader | null,
+  hostTargets: ReaderHostTargets,
+): ReaderSourceKind[] => {
+  if (!reader) {
+    return [...READER_SOURCE_KINDS];
+  }
+  return READER_SOURCE_KINDS.filter((sourceKind) =>
+    hostTargets[sourceKind].some((toolKey) =>
+      readerSupportsTarget(reader, sourceKind, toolKey),
+    ));
+};
+
+/** Tools the selected reader can serve for one source kind. */
+const readerToolKeyOptions = (
+  reader: RegisteredPluginReader | null,
+  sourceKind: ReaderSourceKind,
+  hostTargets: ReaderHostTargets,
+): readonly string[] => {
+  const hostTools = hostTargets[sourceKind];
+  return reader
+    ? hostTools.filter((toolKey) => readerSupportsTarget(reader, sourceKind, toolKey))
+    : hostTools;
+};
 
 /** Files sampled by the runtime page's explicit probe. */
 const READER_PROBE_LIMIT = 5;
@@ -179,15 +264,22 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const [ensureBusy, setEnsureBusy] = React.useState(false);
   const [probeBusy, setProbeBusy] = React.useState(false);
   const [probeResult, setProbeResult] = React.useState<BunPathProbe | null>(null);
+  const [nodeProbeBusy, setNodeProbeBusy] = React.useState(false);
+  const [nodeProbeResult, setNodeProbeResult] = React.useState<ReaderRuntimePathProbe | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [hostBusy, setHostBusy] = React.useState(false);
   const [reorderBusy, setReorderBusy] = React.useState(false);
   const [registeredReaders, setRegisteredReaders] = React.useState<RegisteredPluginReader[]>([]);
+  const [pluginAgents, setPluginAgents] = React.useState<AgentCliInfo[]>([]);
   const [readerBindings, setReaderBindings] = React.useState<ReaderBindingRecord[]>([]);
   const [readersLoading, setReadersLoading] = React.useState(true);
   const [readersError, setReadersError] = React.useState<string | null>(null);
-  const [readerToolKey, setReaderToolKey] = React.useState<string>(READER_TOOL_KEYS[0]);
-  const [readerSourceKind, setReaderSourceKind] = React.useState<string>(READER_SOURCE_KINDS[0]);
+  const [readerToolKey, setReaderToolKey] = React.useState<string>(
+    READER_HOST_TARGETS.transcript[0],
+  );
+  const [readerSourceKind, setReaderSourceKind] = React.useState<ReaderSourceKind>(
+    READER_SOURCE_KINDS[0],
+  );
   const [readerSelectionKey, setReaderSelectionKey] = React.useState<string | null>(null);
   const [readerBindBusy, setReaderBindBusy] = React.useState(false);
   const [readerClearKey, setReaderClearKey] = React.useState<string | null>(null);
@@ -224,6 +316,9 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       setSettings(settingsResult.value);
       if (!settingsDirtyRef.current) {
         setDraft(settingsResult.value);
+        // The draft was reset to the saved settings, so any Node probe verdict
+        // belongs to a path that is no longer on screen.
+        setNodeProbeResult(null);
       }
     } else if (!firstError) {
       firstError = formatPluginError(settingsResult.reason);
@@ -249,9 +344,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   // notice and never blocks the runtime card or middleware tables.
   const loadReaders = React.useCallback(async () => {
     setReadersLoading(true);
-    const [readersResult, bindingsResult] = await Promise.allSettled([
+    const [readersResult, bindingsResult, agentsResult] = await Promise.allSettled([
       listPluginReaders(),
       listPluginReaderBindings(),
+      listPluginAgents(),
     ]);
     let firstError: string | null = null;
     if (readersResult.status === 'fulfilled') {
@@ -264,6 +360,11 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     } else if (!firstError) {
       firstError = formatPluginError(bindingsResult.reason);
     }
+    // Dynamic agent targets only widen the selector. A failure keeps the
+    // built-in targets instead of reporting the whole reader section broken.
+    setPluginAgents(
+      agentsResult.status === 'fulfilled' ? agentsResult.value.agents : [],
+    );
     setReadersError(firstError);
     setReadersLoading(false);
   }, []);
@@ -276,6 +377,32 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     () => registeredReaders.filter((reader) => reader.pluginEnabled),
     [registeredReaders],
   );
+
+  // Active agents that declare session roots become extra transcript targets.
+  // The backend still checks installation and directory roots when a binding
+  // is saved, so this list is a convenience, never the authority.
+  const agentReaderTargets = React.useMemo(
+    () => pluginAgents
+      .filter((agent) => agent.enabled && agent.sessions?.hasRoots)
+      .map((agent) => ({
+        toolKey: `agent:${agent.id}`,
+        label: `${agent.name} (agent:${agent.id})`,
+      })),
+    [pluginAgents],
+  );
+
+  const agentReaderTargetLabels = React.useMemo(
+    () => new Map(agentReaderTargets.map((target) => [target.toolKey, target.label])),
+    [agentReaderTargets],
+  );
+
+  const readerHostTargets = React.useMemo<ReaderHostTargets>(() => ({
+    transcript: [
+      ...READER_HOST_TARGETS.transcript,
+      ...agentReaderTargets.map((target) => target.toolKey),
+    ],
+    dynamic_model_labels: READER_HOST_TARGETS.dynamic_model_labels,
+  }), [agentReaderTargets]);
 
   React.useEffect(() => {
     setReaderSelectionKey((current) => {
@@ -300,6 +427,38 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     ) ?? null,
     [enabledReaders, readerSelectionKey],
   );
+
+  // The form only offers host-supported targets that the selected reader also
+  // declares. Derive the effective values for render/bind, then sync the state
+  // so the selects never keep a value the new reader cannot serve.
+  const availableReaderSourceKinds = React.useMemo(
+    () => readerSourceKindOptions(selectedReader, readerHostTargets),
+    [selectedReader, readerHostTargets],
+  );
+  const effectiveReaderSourceKind = availableReaderSourceKinds.includes(readerSourceKind)
+    ? readerSourceKind
+    : (availableReaderSourceKinds[0] ?? READER_SOURCE_KINDS[0]);
+  const availableReaderToolKeys = React.useMemo(
+    () => readerToolKeyOptions(selectedReader, effectiveReaderSourceKind, readerHostTargets),
+    [selectedReader, effectiveReaderSourceKind, readerHostTargets],
+  );
+  const effectiveReaderToolKey = availableReaderToolKeys.includes(readerToolKey)
+    ? readerToolKey
+    : (availableReaderToolKeys[0] ?? '');
+
+  React.useEffect(() => {
+    if (readerSourceKind !== effectiveReaderSourceKind) {
+      setReaderSourceKind(effectiveReaderSourceKind);
+    }
+    if (effectiveReaderToolKey && readerToolKey !== effectiveReaderToolKey) {
+      setReaderToolKey(effectiveReaderToolKey);
+    }
+  }, [
+    effectiveReaderSourceKind,
+    effectiveReaderToolKey,
+    readerSourceKind,
+    readerToolKey,
+  ]);
 
   // The page-level mirror switch and update checks write settings immediately;
   // keep this page in step without overwriting fields the reader is editing.
@@ -333,6 +492,39 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           };
           changed = true;
         }
+        const readerMaxFileSizeMb = readerLimitOrDefault(
+          pluginSettings.readerMaxFileSizeMb,
+          READER_LIMIT_DEFAULTS.maxFileSizeMb,
+        );
+        if (
+          readerLimitOrDefault(current.readerMaxFileSizeMb, READER_LIMIT_DEFAULTS.maxFileSizeMb)
+            !== readerMaxFileSizeMb
+        ) {
+          next.readerMaxFileSizeMb = readerMaxFileSizeMb;
+          changed = true;
+        }
+        const readerJobTimeoutSecs = readerLimitOrDefault(
+          pluginSettings.readerJobTimeoutSecs,
+          READER_LIMIT_DEFAULTS.jobTimeoutSecs,
+        );
+        if (
+          readerLimitOrDefault(current.readerJobTimeoutSecs, READER_LIMIT_DEFAULTS.jobTimeoutSecs)
+            !== readerJobTimeoutSecs
+        ) {
+          next.readerJobTimeoutSecs = readerJobTimeoutSecs;
+          changed = true;
+        }
+        const readerIdleTimeoutSecs = readerLimitOrDefault(
+          pluginSettings.readerIdleTimeoutSecs,
+          READER_LIMIT_DEFAULTS.idleTimeoutSecs,
+        );
+        if (
+          readerLimitOrDefault(current.readerIdleTimeoutSecs, READER_LIMIT_DEFAULTS.idleTimeoutSecs)
+            !== readerIdleTimeoutSecs
+        ) {
+          next.readerIdleTimeoutSecs = readerIdleTimeoutSecs;
+          changed = true;
+        }
       }
       return changed ? next : current;
     });
@@ -349,6 +541,18 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         next.autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? false;
         next.autoUpdateIntervalHours = pluginSettings.autoUpdateIntervalHours ?? 24;
         next.readerRuntimes = { ...(pluginSettings.readerRuntimes ?? {}) };
+        next.readerMaxFileSizeMb = readerLimitOrDefault(
+          pluginSettings.readerMaxFileSizeMb,
+          READER_LIMIT_DEFAULTS.maxFileSizeMb,
+        );
+        next.readerJobTimeoutSecs = readerLimitOrDefault(
+          pluginSettings.readerJobTimeoutSecs,
+          READER_LIMIT_DEFAULTS.jobTimeoutSecs,
+        );
+        next.readerIdleTimeoutSecs = readerLimitOrDefault(
+          pluginSettings.readerIdleTimeoutSecs,
+          READER_LIMIT_DEFAULTS.idleTimeoutSecs,
+        );
       }
       return next;
     });
@@ -400,6 +604,12 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       || (draft.autoUpdateIntervalHours ?? 24) !== (settings.autoUpdateIntervalHours ?? 24)
       || (draft.readerRuntimes?.node ?? '').trim()
         !== (settings.readerRuntimes?.node ?? '').trim()
+      || readerLimitOrDefault(draft.readerMaxFileSizeMb, READER_LIMIT_DEFAULTS.maxFileSizeMb)
+        !== readerLimitOrDefault(settings.readerMaxFileSizeMb, READER_LIMIT_DEFAULTS.maxFileSizeMb)
+      || readerLimitOrDefault(draft.readerJobTimeoutSecs, READER_LIMIT_DEFAULTS.jobTimeoutSecs)
+        !== readerLimitOrDefault(settings.readerJobTimeoutSecs, READER_LIMIT_DEFAULTS.jobTimeoutSecs)
+      || readerLimitOrDefault(draft.readerIdleTimeoutSecs, READER_LIMIT_DEFAULTS.idleTimeoutSecs)
+        !== readerLimitOrDefault(settings.readerIdleTimeoutSecs, READER_LIMIT_DEFAULTS.idleTimeoutSecs)
     ),
   );
   settingsDirtyRef.current = settingsDirty;
@@ -431,6 +641,28 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       ...current,
       readerRuntimes: { ...(current.readerRuntimes ?? {}), node: value },
     }));
+    // The verdict belongs to the previous path; never show it for new input.
+    setNodeProbeResult(null);
+  };
+
+  const handleProbeReaderNodePath = async () => {
+    const path = (draft.readerRuntimes?.node ?? '').trim();
+    setNodeProbeBusy(true);
+    setNodeProbeResult(null);
+    try {
+      const probe = await probePluginReaderRuntimePath('node', path);
+      setNodeProbeResult(probe);
+    } catch (probeError) {
+      setNodeProbeResult({
+        ok: false,
+        version: null,
+        resolvedPath: null,
+        source: null,
+        error: formatPluginError(probeError),
+      });
+    } finally {
+      setNodeProbeBusy(false);
+    }
   };
 
   const handleEnsureBun = async () => {
@@ -492,7 +724,24 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const handleSaveSettings = async () => {
     setSaving(true);
     try {
-      const saved = await savePluginSettings(draft);
+      // An InputNumber cleared mid-edit yields `undefined` in the draft; send
+      // the documented default instead of an accidental 0 ("unlimited").
+      const payload: PluginSettings = {
+        ...draft,
+        readerMaxFileSizeMb: normalizeReaderLimit(
+          draft.readerMaxFileSizeMb,
+          READER_LIMIT_DEFAULTS.maxFileSizeMb,
+        ),
+        readerJobTimeoutSecs: normalizeReaderLimit(
+          draft.readerJobTimeoutSecs,
+          READER_LIMIT_DEFAULTS.jobTimeoutSecs,
+        ),
+        readerIdleTimeoutSecs: normalizeReaderLimit(
+          draft.readerIdleTimeoutSecs,
+          READER_LIMIT_DEFAULTS.idleTimeoutSecs,
+        ),
+      };
+      const saved = await savePluginSettings(payload);
       setSettings(saved);
       setDraft(saved);
       onSettingsSaved(saved);
@@ -641,14 +890,14 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   };
 
   const handleBindReader = async () => {
-    if (!selectedReader) {
+    if (!selectedReader || !effectiveReaderToolKey) {
       return;
     }
     setReaderBindBusy(true);
     try {
       const binding = await setPluginReaderBinding({
-        toolKey: readerToolKey,
-        sourceKind: readerSourceKind,
+        toolKey: effectiveReaderToolKey,
+        sourceKind: effectiveReaderSourceKind,
         pluginId: selectedReader.pluginId,
         readerId: selectedReader.readerId,
         enabled: true,
@@ -770,7 +1019,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         </div>
         <div className={styles.readerProbeDetails}>
           {readerProbe.toolKey ? (
-            <span>{readerProbe.toolKey} / {readerProbe.sourceKind}</span>
+            <span>
+              {agentReaderTargetLabels.get(readerProbe.toolKey)
+                ?? readerProbe.toolKey} / {readerProbe.sourceKind}
+            </span>
           ) : null}
           {result.runtimePath ? (
             <span>
@@ -1206,7 +1458,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
                   className={`${styles.probeResult} ${probeResult.ok ? styles.probeOk : styles.probeError}`}
                 >
                   {probeResult.ok
-                    ? t('plugins.runtime.probeOk', { version: probeResult.version ?? '' })
+                    ? t('plugins.runtime.probeOk', {
+                      runtime: 'Bun',
+                      version: probeResult.version ?? '',
+                    })
                     : t('plugins.runtime.probeFailed', {
                       error: probeResult.error ?? t('common.unknown'),
                     })}
@@ -1218,17 +1473,139 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           <div className={styles.settingRow}>
             <div className={styles.settingInfoNarrow}>
               <span className={styles.settingTitle}>{t('plugins.runtime.readerNodePath')}</span>
-              <span className={styles.settingDesc}>
+              <span
+                className={`${styles.settingDesc} ${styles.settingDescWrap}`}
+                title={t('plugins.runtime.readerNodeHint')}
+              >
                 {t('plugins.runtime.readerNodeHint')}
               </span>
             </div>
             <div className={styles.settingField}>
-              <Input
-                value={draft.readerRuntimes?.node ?? ''}
-                onChange={(event) => handleReaderNodePathChange(event.target.value)}
-                placeholder={t('plugins.runtime.readerNodePlaceholder')}
-                className={styles.settingInput}
-              />
+              <div className={styles.settingFieldRow}>
+                <Input
+                  value={draft.readerRuntimes?.node ?? ''}
+                  onChange={(event) => handleReaderNodePathChange(event.target.value)}
+                  placeholder={t('plugins.runtime.readerNodePlaceholder')}
+                  className={styles.settingInput}
+                />
+                <button
+                  type="button"
+                  className={styles.actionButton}
+                  disabled={nodeProbeBusy}
+                  onClick={() => void handleProbeReaderNodePath()}
+                >
+                  {nodeProbeBusy ? (
+                    <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                  ) : (
+                    <ShieldCheck size={14} aria-hidden="true" />
+                  )}
+                  <span>{t('plugins.runtime.probe')}</span>
+                </button>
+              </div>
+              {nodeProbeResult ? (
+                <div
+                  className={`${styles.probeResult} ${nodeProbeResult.ok ? styles.probeOk : styles.probeError}`}
+                >
+                  {nodeProbeResult.ok
+                    ? nodeProbeResult.source === 'system'
+                      ? t('plugins.runtime.readerNodeProbeSystem', {
+                        version: nodeProbeResult.version ?? '',
+                        path: nodeProbeResult.resolvedPath ?? '',
+                      })
+                      : t('plugins.runtime.probeOk', {
+                        runtime: 'Node.js',
+                        version: nodeProbeResult.version ?? '',
+                      })
+                    : t('plugins.runtime.probeFailed', {
+                      error: nodeProbeResult.error ?? t('common.unknown'),
+                    })}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className={styles.settingRow}>
+            <div className={styles.settingInfoNarrow}>
+              <span className={styles.settingTitle}>{t('plugins.runtime.readerLimitsTitle')}</span>
+              <span
+                className={`${styles.settingDesc} ${styles.settingDescWrap}`}
+                title={t('plugins.runtime.readerLimitsHint')}
+              >
+                {t('plugins.runtime.readerLimitsHint')}
+              </span>
+            </div>
+            <div className={styles.settingField}>
+              <div className={styles.readerLimitGrid}>
+                <label className={styles.readerLimitField}>
+                  <span className={styles.readerLimitLabel}>
+                    {t('plugins.runtime.readerMaxFileSize')}
+                  </span>
+                  <InputNumber
+                    min={0}
+                    max={4096}
+                    step={64}
+                    precision={0}
+                    value={readerLimitOrDefault(
+                      draft.readerMaxFileSizeMb,
+                      READER_LIMIT_DEFAULTS.maxFileSizeMb,
+                    )}
+                    onChange={(value) => updateDraft({
+                      readerMaxFileSizeMb: typeof value === 'number' ? value : undefined,
+                    })}
+                    className={styles.readerLimitInput}
+                    aria-label={t('plugins.runtime.readerMaxFileSize')}
+                  />
+                  <span className={styles.settingNote}>
+                    {t('plugins.runtime.readerMaxFileSizeHint')}
+                  </span>
+                </label>
+                <label className={styles.readerLimitField}>
+                  <span className={styles.readerLimitLabel}>
+                    {t('plugins.runtime.readerJobTimeout')}
+                  </span>
+                  <InputNumber
+                    min={0}
+                    max={7200}
+                    step={60}
+                    precision={0}
+                    value={readerLimitOrDefault(
+                      draft.readerJobTimeoutSecs,
+                      READER_LIMIT_DEFAULTS.jobTimeoutSecs,
+                    )}
+                    onChange={(value) => updateDraft({
+                      readerJobTimeoutSecs: typeof value === 'number' ? value : undefined,
+                    })}
+                    className={styles.readerLimitInput}
+                    aria-label={t('plugins.runtime.readerJobTimeout')}
+                  />
+                  <span className={styles.settingNote}>
+                    {t('plugins.runtime.readerJobTimeoutHint')}
+                  </span>
+                </label>
+                <label className={styles.readerLimitField}>
+                  <span className={styles.readerLimitLabel}>
+                    {t('plugins.runtime.readerIdleTimeout')}
+                  </span>
+                  <InputNumber
+                    min={10}
+                    max={600}
+                    step={10}
+                    precision={0}
+                    value={readerLimitOrDefault(
+                      draft.readerIdleTimeoutSecs,
+                      READER_LIMIT_DEFAULTS.idleTimeoutSecs,
+                    )}
+                    onChange={(value) => updateDraft({
+                      readerIdleTimeoutSecs: typeof value === 'number' ? value : undefined,
+                    })}
+                    className={styles.readerLimitInput}
+                    aria-label={t('plugins.runtime.readerIdleTimeout')}
+                  />
+                  <span className={styles.settingNote}>
+                    {t('plugins.runtime.readerIdleTimeoutHint')}
+                  </span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -1446,11 +1823,15 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
                 {t('plugins.runtime.readerTool')}
               </span>
               <Select
-                value={readerToolKey}
+                value={effectiveReaderToolKey || undefined}
                 className={styles.readerToolSelect}
                 aria-label={t('plugins.runtime.readerTool')}
                 popupMatchSelectWidth={false}
-                options={READER_TOOL_KEYS.map((key) => ({ value: key, label: key }))}
+                disabled={availableReaderToolKeys.length === 0}
+                options={availableReaderToolKeys.map((key) => ({
+                  value: key,
+                  label: agentReaderTargetLabels.get(key) ?? key,
+                }))}
                 onChange={(value) => setReaderToolKey(value)}
               />
             </div>
@@ -1459,12 +1840,13 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
                 {t('plugins.runtime.readerSource')}
               </span>
               <Select
-                value={readerSourceKind}
+                value={effectiveReaderSourceKind}
                 className={styles.readerSourceSelect}
                 aria-label={t('plugins.runtime.readerSource')}
                 popupMatchSelectWidth={false}
-                options={READER_SOURCE_KINDS.map((key) => ({ value: key, label: key }))}
-                onChange={(value) => setReaderSourceKind(value)}
+                disabled={availableReaderSourceKinds.length === 0}
+                options={availableReaderSourceKinds.map((key) => ({ value: key, label: key }))}
+                onChange={(value) => setReaderSourceKind(value as ReaderSourceKind)}
               />
             </div>
             <div className={`${styles.readerField} ${styles.readerFieldGrow}`}>
@@ -1489,7 +1871,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
               <button
                 type="button"
                 className={styles.actionButton}
-                disabled={!selectedReader || readerBindBusy}
+                disabled={!selectedReader || !effectiveReaderToolKey || readerBindBusy}
                 onClick={() => void handleBindReader()}
               >
                 {readerBindBusy ? (
@@ -1502,13 +1884,17 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
               <button
                 type="button"
                 className={styles.actionButton}
-                disabled={!selectedReader || readerProbeBusyKey === READER_FORM_PROBE_KEY}
+                disabled={
+                  !selectedReader
+                  || !effectiveReaderToolKey
+                  || readerProbeBusyKey === READER_FORM_PROBE_KEY
+                }
                 onClick={() => {
-                  if (selectedReader) {
+                  if (selectedReader && effectiveReaderToolKey) {
                     void handleProbeReader(
                       selectedReader,
-                      readerToolKey,
-                      readerSourceKind,
+                      effectiveReaderToolKey,
+                      effectiveReaderSourceKind,
                       READER_FORM_PROBE_KEY,
                     );
                   }

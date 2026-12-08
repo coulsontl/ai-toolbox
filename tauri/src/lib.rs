@@ -2409,6 +2409,7 @@ pub fn run() {
             coding::proxy_gateway::proxy_gateway_provider_stats,
             coding::proxy_gateway::proxy_gateway_model_stats,
             coding::proxy_gateway::proxy_gateway_project_stats,
+            coding::proxy_gateway::proxy_gateway_usage_tools,
             coding::proxy_gateway::proxy_gateway_data_source_breakdown,
             coding::proxy_gateway::proxy_gateway_import_session_usage,
             coding::proxy_gateway::proxy_gateway_rebuild_session_usage,

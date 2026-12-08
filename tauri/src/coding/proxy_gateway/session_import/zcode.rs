@@ -302,7 +302,11 @@ mod tests {
 #[cfg(test)]
 mod end_to_end_tests {
     use super::*;
-    use crate::coding::proxy_gateway::{settings, types::GatewaySessionImportCli, usage_stats};
+    use crate::coding::proxy_gateway::{
+        settings,
+        types::{GatewaySessionImportCli, GatewayUsageToolFilter},
+        usage_stats,
+    };
     use rusqlite::Connection;
 
     /// A ZCode database is one file, so the importer's file cursor is also the
@@ -344,7 +348,7 @@ mod end_to_end_tests {
         assert_eq!(first.inserted_records, 2);
 
         let summary =
-            usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Zcode), true)
+            usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Zcode)), true)
                 .expect("summary");
         assert_eq!(summary.total_requests, 2);
 
@@ -354,7 +358,7 @@ mod end_to_end_tests {
         assert_eq!(second.inserted_records, 0);
         assert_eq!(second.updated_records, 0);
         let summary =
-            usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Zcode), true)
+            usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Zcode)), true)
                 .expect("summary");
         assert_eq!(summary.total_requests, 2);
     }

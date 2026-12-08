@@ -295,6 +295,11 @@ fn database_stamp_and_size(path: &Path) -> Result<(u64, u64), String> {
     Ok((stamp, size))
 }
 
+/// How many databases `sync_databases` would import, deduped by session id.
+pub(super) fn database_count(roots: &[PathBuf]) -> usize {
+    databases(roots).len()
+}
+
 fn databases(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut newest = HashMap::<String, (u64, PathBuf)>::new();
     for root in roots {
@@ -575,6 +580,7 @@ pub(super) fn parse(path: &Path, _fallback: i64) -> Result<ParsedSession, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding::proxy_gateway::types::GatewayUsageToolFilter;
 
     #[test]
     fn is_transcript_matches_only_valid_mirror_files() {
@@ -813,7 +819,7 @@ mod tests {
         let logs = crate::coding::proxy_gateway::usage_stats::request_logs(
             &db,
             &crate::coding::proxy_gateway::types::GatewayRequestLogFilters {
-                cli_key: Some(GatewayUsageTool::Antigravity),
+                cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Antigravity)),
                 ..Default::default()
             },
             0,
@@ -885,7 +891,7 @@ mod tests {
         let logs = crate::coding::proxy_gateway::usage_stats::request_logs(
             &db,
             &crate::coding::proxy_gateway::types::GatewayRequestLogFilters {
-                cli_key: Some(GatewayUsageTool::Antigravity),
+                cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Antigravity)),
                 ..Default::default()
             },
             0,
@@ -974,7 +980,7 @@ mod tests {
         let logs = crate::coding::proxy_gateway::usage_stats::request_logs(
             &db,
             &crate::coding::proxy_gateway::types::GatewayRequestLogFilters {
-                cli_key: Some(GatewayUsageTool::Antigravity),
+                cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Antigravity)),
                 ..Default::default()
             },
             0,

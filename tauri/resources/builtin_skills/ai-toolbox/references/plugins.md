@@ -12,11 +12,12 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 | 自定义页面插件 | `magpie.page` / `magpie.pages` | 本机静态服务 + 沙箱 iframe | 数据看板、分享卡片、工具页、内嵌 Chat |
 | 菜单动作 | `magpie.actions` | 宿主菜单 + 插件页面 Bridge | 从渠道/Agent 菜单打开插件页面并携带动作 |
 | 内嵌面板 | `magpie.panels` | 宿主页面插槽 + 沙箱 iframe | 在渠道或设置页里嵌入轻量信息面板 |
-| 数据源读取器（Reader） | `aiToolbox.readers[]` | 短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 只读枚举与读取 CLI 的本地会话转录、标签目录 |
+| CLI Agent 插件（`magpie.agent`） | `magpie.agent`（包内入口 JS，或单文件 `*.agent.js` / `*.agent.mjs`） | 按需 `rquickjs` 只读沙箱，不依赖 Bun | 把 AI Toolbox 未原生接入的 CLI 接入供应商/模型/网关接管；声明 `sessions` 后还提供会话浏览与用量采集，并可与 `aiToolbox.readers` 组合 |
+| 数据源读取器（Reader） | `aiToolbox.readers[]` | 短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 只读枚举与读取 CLI 的本地会话转录、标签目录；覆盖宿主内置支持的 CLI 与声明了目录会话根的动态 `agent:<id>` |
 | 插件工具（MCP） | Provider 插件入口导出的 `tool` 钩子 | 按需 Bun 宿主 + 网关 MCP 服务端 | 把插件工具通过 Streamable HTTP MCP 提供给任意 Agent |
 | 复合插件 | 上述任意组合 | 按需组合 | Provider + 页面、Provider + 中间件 + 工具等 |
 
-纯页面、纯 panel、纯 Reader（`runtime` 为 `node` / `binary`）和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
+纯页面、纯 panel、纯 Reader（`runtime` 为 `node` / `binary`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
 
 ## 2. 安装、市场与 CLI 接入
 
@@ -815,14 +816,14 @@ export default async function plugin(input) {
 - `initialize`：参数 `{ "roots": [...] }`；响应必须带 `protocolVersion`（必须为 1）与 `capabilities`（字符串数组）。握手预算 5 秒。
 - `discover`：参数 `{ "rootId", "extensions": ["jsonl", ...], "cursor"? }`；`entries[]` 每项至少 `relPath`、`size`、`mtimeNanos`，可选 `rootId`（若给出必须与请求一致）与 `fileId`。每页最多 500 项；`complete=false` 时必须给 `nextCursor`，宿主原样回传，禁止重复游标；单次 `discover` 总计最多 50,000 项。`extensions` 只是提示，最终文件筛选仍由宿主按工具规则执行。
 - `stat`：参数 `{ "rootId", "relPath" }`；响应 `size`、`mtimeNanos`，可选 `fileId`。
-- `read`：参数 `{ "rootId", "relPath", "maxBytes" }`；先回 `read_start`（`size`、`mtimeNanos`、可选 `fileId`），再按顺序回若干 `read_chunk`，最后 `read_end`。`seq` 从 0 递增；`offset` 必须等于此前字节数总和；`b64` 是标准 base64，单块解码后 ≤ 64 KiB；`read_end.totalBytes` 必须等于 `read_start.size`，`sha256` 是整个文件的小写 hex SHA-256。单文件上限 64 MiB；任何不连续、超限或哈希不匹配都会让宿主终止作业。
+- `read`：参数 `{ "rootId", "relPath", "maxBytes" }`；先回 `read_start`（`size`、`mtimeNanos`、可选 `fileId`），再按顺序回若干 `read_chunk`，最后 `read_end`。`seq` 从 0 递增；`offset` 必须等于此前字节数总和；`b64` 是标准 base64，单块解码后 ≤ 64 KiB；`read_end.totalBytes` 必须等于 `read_start.size`，`sha256` 是整个文件的小写 hex SHA-256。单文件上限来自运行时设置 `readerMaxFileSizeMb`（默认 256 MiB，`0` 表示不限制）；不限制时宿主透传 `maxBytes = 9007199254740991`（`Number.MAX_SAFE_INTEGER`），worker 原有 `size > params.maxBytes` 判断可原样保留。任何不连续、超限或哈希不匹配都会让宿主终止作业。
 - `shutdown`：无参数；回 `shutdown` 后 worker 应自行退出，宿主最多等待 2 秒再终止进程。
 
 约束：
 
 - **单作业串行、无多路复用**：同一时刻只有一个未完成请求；`read_chunk` / `read_end` 共用 `read` 请求的 `id`。不要并发读取多个文件，也不存在 credit 窗口。
 - 单行（含换行）≤ 256 KiB；stderr 最多保留 32 KiB 到诊断日志。日志只写 stderr，stdout 只能输出协议帧。
-- 超时：握手 5s、空闲 30s、单作业 5min、退出 2s。超时、崩溃或协议违规会终止 worker，并报 `timeout` / `worker_crashed` / `protocol_error`。
+- 超时：握手 5s、退出 2s 固定；空闲（帧间静默）与单作业总时长来自运行时设置 `readerIdleTimeoutSecs` / `readerJobTimeoutSecs`（默认 60s / 1800s，作业超时 `0` 表示不限制，空闲始终为 10–600s 的挂死兜底）。超时、崩溃或协议违规会终止 worker，并报 `timeout` / `worker_crashed` / `protocol_error`。
 - 环境只透传 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_ALL`；cwd 是插件包根目录。worker 不会继承 API Key、token 或宿主环境变量。
 - 路径边界：`relPath` 必须是正斜杠相对路径，禁止空段、`.`、`..`、绝对路径、盘符、反斜杠、控制字符与超过 1024 字节；worker 不得读取声明根之外的路径。
 - 只读：除读取声明根下的文件外，不要写文件、改数据库或联网。宿主只通过 `discover` / `stat` / `read` 取数据。
@@ -956,10 +957,277 @@ function readFile(id, params) {
 
 - 绑定按 `(toolKey, sourceKind)` 保存，指向 `(pluginId, readerId)`。桌面「插件中心 → 运行环境 → 数据源读取器」或 `aitoolbox reader bind/unbind` 维护；`reader list` 查看已安装 reader 及 `runtimeAvailable`，`reader probe` 做一次只读握手与抽样发现。
 - 未绑定或 `--disabled` 的来源继续使用宿主内置读取器。一旦绑定，导入和费用核查都会通过该 reader 重读；reader 启动失败只会把来源标记为失败并跳过，**绝不回退到宿主进程读取**。要恢复内置读取器必须显式 `reader unbind`。
-- `transcript` 是普通会话转录树，宿主按工具规则（扩展名、文件名、SHA-256 与用量解析）继续处理文件内容；reader 只负责枚举和按字节读取。数据库型来源与需要合并多来源的工具（Hermes / OpenCode / OpenClaw / Qwen Code / Antigravity / 动态 Agent）不使用 transcript reader。
+- `transcript` 是普通会话转录树，宿主按工具规则（扩展名、文件名、SHA-256 与用量解析）继续处理文件内容；reader 只负责枚举和按字节读取。当前宿主支持矩阵：
+  - **内置 `transcript`**：`qodercli`、`qodercli_cn`、`claude`、`gemini`；
+  - **内置 `dynamic_model_labels`**：`qodercli`、`qodercli_cn`；
+  - **动态插件 CLI**：`agent:<id>` 的 `transcript`，前提是该 agent 已安装并启用，且 `sessions.roots` 至少包含一个 `kind: "dir"` 的根；`agent:<id>` 下的其他 `sourceKind` 一律拒绝。数据库型来源与需要合并多来源的工具（Hermes / OpenCode / OpenClaw / Qwen Code / Antigravity 等）仍只走宿主内置读取器。
+- reader 的 `supports[].tools` 对 `agent:<id>` 支持精确 id、通配 `"agent:*"` 或 `"*"`（大小写不敏感），省略或空数组表示该 `sourceKind` 下全部工具。
 - `dynamic_model_labels` 目前只用于 Qoder CLI（`qodercli` / `qodercli_cn`）：reader 需要暴露名为 `dynamic_model_labels` 的文件根，宿主会在每个作业中读取一次 `dynamic-texts.json` 并缓存。未绑定时仍由宿主直接读该文件。
 - 运行时解析绝不自动下载：`node` 依次使用插件设置里的 `readerRuntimes.node` 与本机 `node`；`bun` 使用既有 Bun 运行时（`bunManualPath` / 托管目录 / PATH）；都找不到时报 `runtime_missing`。`binary` 的 `entry` 必须本身可执行。
+- Reader 限额与超时是全局插件运行时设置，通过「插件中心 → 运行环境」页或 `aitoolbox plugin settings` 修改，保存后对下一次同步、重建或探测立即生效，无需重启应用：
+  - `readerMaxFileSizeMb`（`--reader-max-file-mb <MB>`）：单文件上限，默认 256 MiB；`0` 表示不限制，非零只接受 16–4096。不限制时宿主向 v1 worker 透传 `maxBytes = 9007199254740991`（`Number.MAX_SAFE_INTEGER`），worker 可保留原有的 `size > params.maxBytes` 判断。
+  - `readerJobTimeoutSecs`（`--reader-job-timeout-secs <SECS>`）：单次作业总时长，默认 1800 秒；`0` 表示不限制，非零只接受 60–7200。
+  - `readerIdleTimeoutSecs`（`--reader-idle-timeout-secs <SECS>`）：帧间静默超时，默认 60 秒，只接受 10–600，不能为 0；它是作业总时长不限制时唯一的挂死兜底。
+  - 越界值和非整数在授权弹窗前返回 400，不会静默 clamp；人类可读输出把 `0` 标注为 `unlimited`。
+- `aitoolbox reader runtime-probe node|bun [--path <PATH>]` 是 L0 只读：只验证运行时可执行文件，不保存设置、不启动 worker、不写数据库。省略 `--path` 或传空串时按 reader 的真实解析顺序探测（`node` 只看系统 PATH；`bun` 走手动路径 → 应用托管目录 → 系统 PATH），以 5 秒超时执行 `<path> --version`，并清理 `NODE_OPTIONS` / `BUN_OPTIONS` / `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`。返回 `{ ok, version, resolvedPath, source, error }`，失败仍是 200 + `ok:false`。
 - 一个 reader 作业只服务一个调用方；`discover` 与 `read` 返回的文件路径会经过校验和逐段拼接，worker 不能通过 `..`、绝对路径或反斜杠逃出声明根。
+
+### 7.5 自定义 CLI Agent（`magpie.agent`）：接入会话浏览、用量采集与 Reader 桥接
+
+`magpie.agent` 包可以把 AI Toolbox 尚未原生接入的 CLI 变成一个动态 CLI（运行时键 `agent:<id>`）。宿主用进程内 `rquickjs` 只执行 `agent` 定义与会话解析函数，文件读写由 Rust 完成，不依赖 Bun。声明 `sessions` 后，同一个包还能提供：
+
+- 会话浏览：列表、详情、搜索（`listSessions` / `loadSessionMessages` / `searchSessions`）；
+- 会话用量采集：把 CLI 自己记录的 token/费用导入 Gateway 账本（`collectSessionUsage`）；
+- 与 `aiToolbox.readers` 组合：当日志加密或采用专有二进制格式时，用 Reader 接管目录读取。
+
+#### 7.5.1 清单与入口
+
+最小包结构：
+
+```text
+my-cli-agent/
+├── package.json
+└── agent.js
+```
+
+`package.json`：
+
+```json
+{
+  "name": "my-cli-agent",
+  "version": "0.1.0",
+  "type": "module",
+  "magpie": {
+    "name": "My CLI",
+    "agent": "./agent.js"
+  }
+}
+```
+
+- `magpie.agent` 可以是字符串，或 `{ "entry": "..." }` / `{ "path": "..." }`；必须是包内相对路径，禁止绝对路径、反斜杠和 `..`。省略路径（`true` 或空对象）时宿主自动查找 `*.agent.js` / `*.agent.mjs`。
+- 单文件 `*.agent.js` / `*.agent.mjs` 也可以直接安装，本身就是完整包。
+- 只有 `magpie.agent`、没有 provider / middleware / hooks / page / reader 入口的包会被识别为 `PluginKind::Agent`，安装与运行都不启动 Bun。
+- 入口必须导出 `agent` 对象（`export const agent = { ... }`）。`agent.id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；即使只做会话浏览，也必须声明 `agent.config` 或 `agent.files`（可指向一个真实或未来会创建的配置文件），路径必须位于用户 home 内、不含 `..`，且不能指向凭据/Shell 启动文件等受保护位置。
+- 修改本地插件的 `agent.js` / `package.json` 后，可用 `aitoolbox plugin reload <id>` 强制刷新已安装记录；入口文件本身的变化也会通过发现指纹在下次读取时生效。
+
+#### 7.5.2 `agent.sessions` 声明
+
+```json
+{
+  "id": "my_cli",
+  "name": "My CLI",
+  "config": "~/.my-cli/config.json",
+  "sessions": {
+    "readOnly": true,
+    "roots": [
+      {
+        "id": "db",
+        "kind": "sqlite",
+        "path": "~/.my-cli/sessions.db",
+        "displayPath": "~/.my-cli/sessions.db"
+      },
+      {
+        "id": "logs",
+        "kind": "dir",
+        "path": "~/.my-cli/sessions",
+        "displayPath": "~/.my-cli/sessions",
+        "extensions": ["jsonl"]
+      }
+    ],
+    "usage": { "enabled": true, "parserRevision": 1 }
+  }
+}
+```
+
+| 字段 | 约束 |
+| --- | --- |
+| `readOnly` | 默认 `true`。插件 Agent 的删除/导出/导入/重命名一律不支持；`true` 时返回 `Agent CLI sessions are read-only`，`false` 时返回 `Agent CLI session writes are not supported` |
+| `roots[].id` | 必填，包内唯一；就是 `host.sqliteQuery` / `host.listFiles` / `host.readFileText` 的 `rootId` |
+| `roots[].kind` | `sqlite` 或 `dir` |
+| `roots[].path` | 支持 `~`、`$VAR`、`${VAR}`、`%VAR%`；必须在用户 home 内，拒绝 `..`、受保护目录与 symlink 逃逸。解析失败或重复 `id` 的 root 会被静默丢弃 |
+| `roots[].displayPath` | 展示用路径，默认等于 `path` |
+| `roots[].extensions` | 仅 `dir` 使用；会 trim、去前导 `.`、转小写并去重。空表示不按扩展名过滤 |
+| `usage.enabled` | 默认 `false`。只有至少一条 root 通过校验时才真正启用 |
+| `usage.parserRevision` | 默认 `1`，最小归一到 `1`；修改它会让宿主忽略旧 `usage_session_state` 并全量重扫 |
+
+前端只从 `AgentCliInfo.sessions` 读取 `{ readOnly, hasRoots, usageEnabled }` 摘要；完整 roots 留在后端。
+
+#### 7.5.3 只读沙箱与宿主原语
+
+会话函数在按需创建的 `rquickjs` 沙箱内执行，限制与网关中间件一致：
+
+- 内存 `32 MiB`、调用栈 `512 KiB`、模块加载 `1000 ms`；
+- `listSessions` / `loadSessionMessages` / `searchSessions` 每次 `2 秒`；
+- `collectSessionUsage` 每次 `15 秒`；
+- 只能相对 import 包内文件，不支持 `node_modules`（第三方依赖需先打包进入口文件），没有网络、文件系统或宿主 API；`host` 对象只在上述四个会话函数中注入，`connect` / `diagnose` 等入口看不到它。
+
+三个只读原语：
+
+| 原语 | 行为 |
+| --- | --- |
+| `host.sqliteQuery(rootId, sql, params)` | 只接受 `sqlite` root；`sql` 必须是单条 `SELECT`，拒绝 `;` 与 `ATTACH` / `PRAGMA` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `CREATE` / `ALTER` / `VACUUM`。以只读连接 + `PRAGMA query_only` 执行，单次查询 2 秒硬中断，最多 2000 行；单元格最大 2 MiB、整次回复最大 16 MiB；`params` 是字符串/数字/null 数组；BLOB 按 UTF-8 解码（非法字节为 `null`） |
+| `host.listFiles(rootId, relDir, maxEntries)` | 只接受 `dir` root；返回 `{ relPath, size, modifiedMs }[]`，按 `relPath` 排序。原生实现只列 `relDir` 当前层文件（不递归，跳过子目录与 symlink），按 `roots[].extensions` 过滤；`maxEntries` 默认且最大 2000；root 不存在返回 `[]`。绑定 Reader 后改为按 Reader 的递归发现结果做前缀过滤 |
+| `host.readFileText(rootId, relPath, maxBytes)` | 只接受 `dir` root；返回 UTF-8 文本（非法字节按 lossy 替换），文件不存在返回 `null`；`maxBytes` 默认且最大 8 MiB |
+
+`relDir` / `relPath` 必须是相对路径，拒绝绝对路径、盘符、`..` 与根前缀；绑定 Reader 时仍由宿主做同样校验。
+
+#### 7.5.4 导出函数契约
+
+会话浏览：
+
+- `listSessions({ limit, query })`：`limit` 会被夹到 `1–2000`。返回对象数组，字段使用 camelCase：
+
+  | 字段 | 说明 |
+  | --- | --- |
+  | `sessionId` | 会话 id |
+  | `title` / `summary` / `projectDir` | 可选展示字段 |
+  | `createdAt` / `lastActiveAt` | Unix 毫秒 |
+  | `sourcePath` | 必填且非空；详情页会把它原样传回 `loadSessionMessages`。为空的行会被丢弃 |
+  | `resumeCommand` | 可选恢复命令 |
+
+  宿主会再按 `sessionId` / `title` / `summary` / `projectDir` / `sourcePath` 做大小写不敏感包含过滤，按 `lastActiveAt`、`createdAt` 降序排序，并截断到 2000 条；`providerId` 固定为 `agent:<id>`。
+
+- `loadSessionMessages({ sourcePath })`：`sourcePath` 是 `listSessions` 返回的原值。返回共享 `SessionMessage` 形状（camelCase）：`role`、`content` 是展示所需字段（缺失时按空串处理）；可选 `ts`、`id`、`parentId`、`messageType`、`blocks`、`model`、`usage`、`durationMs`、`costUsd`、`isSidechain`、`metadata`。缺失的消息 id 会自动补成 `agent:<id>-message-<6 位序号>`；单次最多 5000 条。
+- `searchSessions({ query })`：可选导出。返回结构同 `listSessions`，宿主截断到 200 条；未导出时宿主用 `listSessions` + 元数据过滤兜底。
+
+会话用量：
+
+```js
+export function collectSessionUsage({ roots, sinceMs, parserRevision, nowMs }) {}
+```
+
+- `roots`：本次声明的根描述数组，每项只有 `{ id, kind }`。
+- `sinceMs`：上一轮水位（Unix 毫秒）或 `null`。首次同步、`parserRevision` 变化或上一轮未沉降时传入 `null`；插件可以忽略它并返回全部记录，宿主账本会按记录身份与指纹去重。
+- `parserRevision` / `nowMs`：声明的解析器版本与当前 Unix 毫秒。
+- 返回对象数组（camelCase），单次最多 5000 条；超出部分截断并写 warning。字段：
+
+  | 字段 | 约束与含义 |
+  | --- | --- |
+  | `recordId` | **必填**；trim 后非空、≤256 字符、不含控制字符，否则整行跳过。它决定账本 `request_id = SESSION:<app_type>:<recordId>`，必须在同一 CLI 内稳定且唯一 |
+  | `sessionId` | 可选；空时回退到 `recordId` |
+  | `model` | 可选；空时回退为 `unknown` |
+  | `createdAt` | **必填**；Unix 秒或毫秒（`>= 1_000_000_000_000` 视为毫秒并除以 1000）；`<= 0` 的行丢弃 |
+  | `inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheCreationTokens` | 可选非负整数 |
+  | `reportedTotalTokens` | 可选；CLI 自己报告的总 token |
+  | `reportedCostUsd` | 可选；JSON 字符串或有限非负数字，归一为字符串。负数、NaN、非数字会被忽略，宿主改用 `model_pricing` 计费 |
+  | `granularity` | `request`（默认）/ `turn` / `session`；未知值按 `request` |
+  | `callCount` | 可选；一条记录覆盖的调用次数 |
+  | `nativeProvider` | 可选，≤128 字符；上游渠道名 |
+  | `projectPath` | 可选，≤4096 字符；工作目录 |
+  | `durationMs` | 可选；整次调用耗时。`0` 视为未测量，并同时清空 `firstTokenMs` |
+  | `firstTokenMs` | 可选；首 token 耗时；大于 `durationMs` 时丢弃 |
+  | `envelopeId` | 可选，≤256 字符；用于与网关代理行精确去重 |
+
+  宿主逐行清洗：非法行被跳过，不会让整次采集失败。
+
+#### 7.5.5 宿主入库与 Gateway 展示
+
+- **`app_type`**：默认 `agent:<id>`。若 `gateway.usageGroup` 指向已知内置工具（例如 `antigravity`、`workbuddy_desktop`），则沿用该共享桶；未知分组回退到 `agent:<id>`，不会冒充新内置工具。
+- **账本身份**：`request_id` 强制为 `SESSION:<app_type>:<recordId>`，账本源 id 为 `<app_type>:agent_usage`。
+- **共享计费与去重**：自动复用 `model_pricing`（未报 `reportedCostUsd` 时按模型价格计费）、增量水位与 `usage_session_state` 跳过已处理记录；与网关代理行按 `envelopeId` / 时间窗双向精确去重，同一次调用只保留一条。
+- **三条采集链路**：60 秒后台同步、手动导入、全量重建都会覆盖「已安装 + 已启用 + `sessions.usage.enabled`」的插件 Agent。
+- **独立展示与筛选**：Gateway 统计页、请求明细页按各插件 CLI 的名称独立展示；`aitoolbox gateway logs --cli agent:<id>` 精确筛选该插件，`--cli agent` 才匹配全部插件 Agent。筛选列表把已安装 Agent 排在前面（名称取 manifest），已卸载/已禁用但有历史用量的 id 排在后面，`installed=false`、名称回退为 `<id>`。
+- **卸载保护**：卸载或禁用插件不会删除历史用量；统计和明细仍保留，可继续按 `<id>` 筛选。全量重建只清理内置工具与当前已启用且声明 `sessions.usage` 的插件的 `app_type`，不会误删已卸载插件的历史行与账本。重建前会先对目标插件执行一次只读采集，任一失败立即中止，不备份、不清库。
+- **开关**：Gateway 设置「日志与统计」里的「本地会话统计」（`session_usage_enabled`，默认开启）关闭时，所有本地会话用量都不进入统计与请求列表；重新开启后会重新扫描（插件侧按水位或全量重新采集）。
+
+#### 7.5.6 与 `SourceReader` 组合：加密或专有日志
+
+当日志被加密、压缩或使用宿主无法直接读取的二进制格式时，在同一个包（或另一个插件）里声明 `aiToolbox.readers`，再把它绑定到动态 Agent：
+
+```bash
+aitoolbox reader bind --tool agent:<id> --source-kind transcript --plugin-id <pluginId> --reader-id <readerId> --json
+```
+
+- 绑定前宿主会校验：agent 已安装并启用、`sessions.roots` 至少有一个 `kind: "dir"` 的根、`sourceKind` 为 `transcript`、reader 的 `supports` 覆盖 `agent:<id>`（精确 id / `"agent:*"` / `"*"`）。不满足时在授权弹窗前返回 400。
+- 绑定生效后，宿主把 `host.listFiles` / `host.readFileText` 透明转发到 reader worker 的 `discover` / `read`；`rootId` 与 `sessions.roots[].id` 1:1 对齐。`host.sqliteQuery` 仍直接读声明的 SQLite 根，不走 reader。
+- 一次绑定同时覆盖会话浏览与用量采集：`listSessions` / `loadSessionMessages` / `searchSessions` / `collectSessionUsage` 都会走同一个桥接。
+- 绑定生效后，reader 的 `permission_denied` / `protocol_error` / `timeout` 等错误会直接抛给插件并让本次调用失败，**绝不回退原生磁盘读取**；`not_found` 在 `listFiles` 中映射为 `[]`、在 `readFileText` 中映射为 `null`。要恢复宿主直接读取，必须显式 `aitoolbox reader unbind --tool agent:<id> --source-kind transcript`。
+- 绑定时会记录插件版本；升级插件后可据此识别过期绑定。
+
+#### 7.5.7 最小可运行示例
+
+`agent.js`：
+
+```js
+export const agent = {
+  id: "my_cli",
+  name: "My CLI",
+  config: "~/.my-cli/config.json",
+  gateway: { protocol: "chat", modelRouting: "passthrough" },
+  sessions: {
+    readOnly: true,
+    roots: [
+      {
+        id: "logs",
+        kind: "dir",
+        path: "~/.my-cli/sessions",
+        displayPath: "~/.my-cli/sessions",
+        extensions: ["jsonl"],
+      },
+    ],
+    usage: { enabled: true, parserRevision: 1 },
+  },
+};
+
+export function listSessions({ limit }) {
+  return host
+    .listFiles("logs", "", 2000)
+    .slice(0, limit)
+    .map((file) => ({
+      sessionId: file.relPath.replace(/\.jsonl$/, ""),
+      title: file.relPath,
+      sourcePath: file.relPath,
+      lastActiveAt: file.modifiedMs,
+    }));
+}
+
+export function loadSessionMessages({ sourcePath }) {
+  const text = host.readFileText("logs", sourcePath, 8 * 1024 * 1024);
+  if (text === null) return [];
+  return String(text)
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => {
+      const row = JSON.parse(line);
+      return {
+        role: row.role,
+        content: row.content,
+        ts: row.ts,
+        model: row.model,
+      };
+    });
+}
+
+export function collectSessionUsage({ sinceMs }) {
+  const since = sinceMs === null || sinceMs === undefined ? 0 : sinceMs;
+  const records = [];
+  for (const file of host.listFiles("logs", "", 2000)) {
+    const text = host.readFileText("logs", file.relPath, 8 * 1024 * 1024);
+    if (text === null) continue;
+    for (const line of String(text).split("\n")) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line);
+      if (row.type !== "usage") continue;
+      const createdAtMs =
+        row.createdAt >= 1_000_000_000_000 ? row.createdAt : row.createdAt * 1000;
+      if (createdAtMs < since) continue;
+      records.push({
+        recordId: row.id,
+        sessionId: row.sessionId,
+        model: row.model,
+        createdAt: row.createdAt,
+        inputTokens: row.inputTokens,
+        outputTokens: row.outputTokens,
+        cacheReadTokens: row.cacheReadTokens ?? null,
+        cacheCreationTokens: row.cacheCreationTokens ?? null,
+      });
+    }
+  }
+  return records;
+}
+```
+
+示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 不递归，需逐层枚举或在声明中拆分根）、解析失败的行，以及用量记录的稳定 `recordId`。
 
 ## 8. 本地调试闭环（Agent 优先用 `aitoolbox`）
 
@@ -1034,7 +1302,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 改 `package.json` 的页面清单、权限、图标、Provider 列表后必须 reload，宿主才会重新探测。
 - 改 Provider / 中间件代码后，reload 会按需重启对应运行时；本地中间件文件也会在约 1 秒内自动热重载。如果模块有顶层缓存，禁用再启用或重启宿主更彻底。需要调整多个中间件的执行先后时用 `aitoolbox plugin reorder <id>...`，不要靠重装顺序。
 - 纯页面插件和纯中间件插件不需要 Bun；页面服务是 `127.0.0.1` 上的按需静态服务。
-- 插件全局设置也可用 CLI 维护：`aitoolbox plugin settings` 读取；`--bun-path` / `--clear-bun-path`、`--npm-registry` / `--china-mirror`、`--follow-app-proxy`、`--auto-update true|false`、`--auto-update-interval <HOURS>` 做局部更新。只想改一个字段时不要先 GET 再整体 PUT，后端会保留未传字段；`lastAutoUpdateCheckAt` 由后端维护，不要手工写。
+- 插件全局设置也可用 CLI 维护：`aitoolbox plugin settings` 读取；`--bun-path` / `--clear-bun-path`、`--node-path` / `--clear-node-path`、`--npm-registry` / `--china-mirror`、`--follow-app-proxy`、`--auto-update true|false`、`--auto-update-interval <HOURS>`、`--reader-max-file-mb <MB>`（0 不限或 16–4096）、`--reader-job-timeout-secs <SECS>`（0 不限或 60–7200）、`--reader-idle-timeout-secs <SECS>`（10–600）做局部更新。只想改一个字段时不要先 GET 再整体 PUT，后端会保留未传字段；`lastAutoUpdateCheckAt` 由后端维护，不要手工写。Reader 限额保存后对下一次同步/重建/探测立即生效。
 - `plugin update --check-only` 只查询版本，不写 `lastAutoUpdateCheckAt`；实际更新会下载并执行新版本代码（L2），并保留原 `spec` / `options` / `enabled` / `installedAt` / `marketId`。锁定版本、本地插件、GitHub check-only 会返回 `skipped`；全量 npm 检查包含已停用插件，更新后仍保持停用。
 - 渠道级每日自动签到用 `aitoolbox plugin provider-auto-checkin <provider> --enabled true|false`；渠道选项用 `aitoolbox plugin provider-options <provider> [--set '<JSON>']`。
 - Bun 宿主需要复位时用 `aitoolbox plugin host-restart`（L1，可逆但有中断）；`aitoolbox plugin bun-probe <path>` 只验证一个可执行文件，不写入设置。
@@ -1067,6 +1335,9 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | `plugin hooks` 返回空表 | 是否有启用插件声明 `magpie.hooks`；Bun 宿主是否正在运行 | 先 `plugin host-status`；必要时触发一次请求或 `plugin host-restart`；不要为诊断强行拉起 Bun |
 | `reader list` 显示 `runtimeAvailable=false` | `runtime` 是否为 `node` / `bun` / `binary`；本机是否有对应运行时 | 安装 Node/Bun，或 `aitoolbox plugin settings --node-path <path>`；`plugin settings --clear-node-path` 恢复自动探测 |
 | `reader probe` 返回 `ok:false` / 导入跳过该来源 | 看 `stage` 与 `errorCode`；`runtime_missing` 是运行时问题，`permission_denied` / `not_found` 是根路径问题，`protocol_error` 是 worker 帧格式问题；绑定失败不会回退内置读取器 | 修正运行时、根路径或 worker 协议；需要恢复内置读取器时执行 `aitoolbox reader unbind` |
+| Reader 读取大文件报 `resource_limit`，或同步/重建长时间无进展后超时 | `aitoolbox plugin settings` 的 `readerMaxFileSizeMb` / `readerJobTimeoutSecs` / `readerIdleTimeoutSecs`；probe 的 `errorCode` | 调大 `aitoolbox plugin settings --reader-max-file-mb <MB>`（16–4096）、`--reader-job-timeout-secs <SECS>`（60–7200）或 `--reader-idle-timeout-secs <SECS>`（10–600）；保存后对下一次同步/重建/探测立即生效 |
+| 绑定 `agent:<id>` 被拒绝 | agent 是否已安装并启用；`sessions.roots` 是否至少有一个 `kind: "dir"`；`sourceKind` 是否为 `transcript`；reader 的 `supports` 是否覆盖该目标 | 修正 manifest 后 `aitoolbox plugin reload`，再执行 `aitoolbox reader bind --tool agent:<id> --source-kind transcript --plugin-id <id> --reader-id <reader>`；必要时先 `aitoolbox reader probe` 验证 |
+| `collectSessionUsage` 没有采集到数据 | `sessions.usage.enabled` 是否为 `true`；是否导出 `collectSessionUsage`；每条记录是否有合法 `recordId` 与正的 `createdAt`；Gateway 设置「日志与统计 → 本地会话统计」是否开启 | 修正 manifest/函数后 reload；确认 `recordId` 非空且唯一、`createdAt` 单位正确（秒/毫秒均可）；打开「本地会话统计」后等待一次 60 秒后台同步或手动同步 |
 
 ### 8.3 安全边界
 

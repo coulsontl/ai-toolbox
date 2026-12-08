@@ -152,6 +152,7 @@ fn session_difference_record(
         request_id: format!("SESSION:{}:{}:aggregate", tool.as_str(), session.id),
         legacy_request_ids: Vec::new(),
         cli_key: tool,
+        app_type_override: None,
         // Native session metadata, never a guess from the current settings.
         model: aggregate
             .model

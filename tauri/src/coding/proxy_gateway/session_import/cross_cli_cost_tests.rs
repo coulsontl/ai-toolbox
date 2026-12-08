@@ -1,7 +1,7 @@
 use super::*;
 
 fn summary_for(db: &SqliteDbState, tool: GatewayUsageTool) -> GatewayUsageSummary {
-    usage_stats::usage_summary(db, None, None, Some(tool), true).unwrap()
+    usage_stats::usage_summary(db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true).unwrap()
 }
 
 fn unpriced_pi_message(id: &str, model: &str, time: i64) -> Value {

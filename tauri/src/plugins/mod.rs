@@ -269,6 +269,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_set_reader_binding,
         commands::plugins_clear_reader_binding,
         commands::plugins_probe_reader,
+        commands::plugins_probe_reader_runtime_path,
         // Bun runtime, host, middleware and provider accounts
         commands::plugins_bun_status,
         commands::plugins_bun_ensure,

@@ -532,3 +532,72 @@ fn the_plugin_reader_ledger_tracks_open_time_metadata_and_picks_up_appends() {
         .expect("one file ledger");
     assert!(state.size > expected_size);
 }
+
+#[test]
+fn a_rebuild_with_a_failing_bound_reader_keeps_the_imported_usage() {
+    let config = tempfile::tempdir().unwrap();
+    write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
+    let projects = config.path().join("projects");
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let native = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(native.inserted_records, 1);
+    assert_eq!(count(&db), 1);
+
+    // The pre-scan opens the bound reader before the backup/clear. A denied
+    // discovery must abort there; otherwise the following sync would skip the
+    // tool after its ledger rows were already deleted.
+    let fixture = reader_fixture(&db, "discover_denied");
+    bind_reader(&db, &fixture, "transcript");
+    let error = rebuild_sources_with_plugins(
+        &db,
+        &[(GatewayUsageTool::QoderCli, projects.clone())],
+        &[GatewayUsageTool::QoderCli],
+        NOW + 60,
+        Some(&fixture.manager),
+    )
+    .unwrap_err();
+
+    assert!(error.contains("could not discover"), "{error}");
+    assert_eq!(
+        count(&db),
+        1,
+        "a failed reader pre-scan must not clear the imported usage"
+    );
+    assert!(
+        worker_ops(&fixture)
+            .iter()
+            .any(|line| line == "discover:root-0"),
+        "the rebuild must scan through the bound reader"
+    );
+}
+
+#[test]
+fn a_rebuild_with_a_healthy_bound_reader_reimports_the_usage() {
+    let config = tempfile::tempdir().unwrap();
+    write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
+    let projects = config.path().join("projects");
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let native = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(native.inserted_records, 1);
+    assert_eq!(count(&db), 1);
+
+    let fixture = reader_fixture(&db, "normal");
+    bind_reader(&db, &fixture, "transcript");
+    let rebuilt = rebuild_sources_with_plugins(
+        &db,
+        &[(GatewayUsageTool::QoderCli, projects.clone())],
+        &[GatewayUsageTool::QoderCli],
+        NOW + 60,
+        Some(&fixture.manager),
+    )
+    .unwrap();
+
+    assert_eq!(rebuilt.failed_files, 0);
+    assert_eq!(rebuilt.inserted_records, 1);
+    assert_eq!(count(&db), 1, "the rebuild replaces instead of duplicating");
+    assert!(worker_ops(&fixture)
+        .iter()
+        .any(|line| line == "read:root-0:demo/session.jsonl"));
+}

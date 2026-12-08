@@ -492,6 +492,13 @@ fn run_reader(cli: &Cli, command: &ReaderCommand) -> Result<Value, Failure> {
                 )),
             )?
             .body),
+        ReaderCommand::RuntimeProbe { runtime, path } => Ok(client
+            .request(
+                Method::Post,
+                "/v1/plugins/readers/runtime-probe",
+                Some(&reader_runtime_probe_body(runtime, path.as_deref())),
+            )?
+            .body),
     }
 }
 
@@ -537,6 +544,15 @@ fn reader_probe_body(
     }
     if let Some(limit) = limit {
         body.insert("limit".to_string(), json!(limit));
+    }
+    Value::Object(body)
+}
+
+fn reader_runtime_probe_body(runtime: &str, path: Option<&str>) -> Value {
+    let mut body = Map::new();
+    body.insert("runtime".to_string(), json!(runtime));
+    if let Some(path) = path {
+        body.insert("path".to_string(), json!(path));
     }
     Value::Object(body)
 }
@@ -2035,6 +2051,15 @@ fn settings_patch(fields: &PluginSettingsFields) -> Result<Value, Failure> {
     if let Some(auto_update_interval) = fields.auto_update_interval {
         patch["autoUpdateIntervalHours"] = json!(auto_update_interval);
     }
+    if let Some(mb) = fields.reader_max_file_mb {
+        patch["readerMaxFileSizeMb"] = json!(mb);
+    }
+    if let Some(secs) = fields.reader_job_timeout_secs {
+        patch["readerJobTimeoutSecs"] = json!(secs);
+    }
+    if let Some(secs) = fields.reader_idle_timeout_secs {
+        patch["readerIdleTimeoutSecs"] = json!(secs);
+    }
     Ok(patch)
 }
 
@@ -2212,6 +2237,15 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        // Runtime-path probes carry `ok` plus the resolved executable fields.
+        // Check them before the generic shapes so a failure still shows its
+        // error instead of collapsing into the generic `ok` arm.
+        if object.contains_key("ok") && object.contains_key("resolvedPath") {
+            for line in format_reader_runtime_probe(object) {
+                println!("{line}");
+            }
+            return;
+        }
         if object.len() == 1 {
             if let Some(removed) = object.get("removed").and_then(Value::as_bool) {
                 println!("removed:        {}", if removed { "yes" } else { "no" });
@@ -2224,6 +2258,12 @@ fn print_human(value: &Value) {
             println!("url:            {}", text(object.get("url")));
             println!("approval mode:  {}", text(object.get("approvalMode")));
             println!("discovery file: {}", text(object.get("discoveryFile")));
+            return;
+        }
+        if object.contains_key("bunManualPath") && object.contains_key("npmRegistry") {
+            for line in format_plugin_settings(object) {
+                println!("{line}");
+            }
             return;
         }
         if object.contains_key("loadBalancerStrategy")
@@ -2373,6 +2413,64 @@ fn print_human(value: &Value) {
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
     );
+}
+
+/// Human output for `plugin settings` (GET and PUT share the same shape).
+///
+/// `0` is the documented "unlimited" value for the file-size and job budgets,
+/// so it must not print as `0 MiB` / `0s`; the idle timeout never accepts 0.
+fn format_plugin_settings(object: &Map<String, Value>) -> Vec<String> {
+    let path_or_auto = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("auto")
+            .to_string()
+    };
+    let node_path = object
+        .get("readerRuntimes")
+        .and_then(Value::as_object)
+        .and_then(|runtimes| runtimes.get("node"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "auto".to_string());
+    let limit_text = |key: &str, unit: &str| match object.get(key).and_then(Value::as_u64) {
+        Some(0) => "unlimited".to_string(),
+        Some(value) => format!("{value} {unit}"),
+        None => "-".to_string(),
+    };
+    let interval = object
+        .get("autoUpdateIntervalHours")
+        .and_then(Value::as_u64)
+        .map(|hours| hours.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    vec![
+        format!("bun path:       {}", path_or_auto("bunManualPath")),
+        format!("node path:      {node_path}"),
+        format!("npm registry:   {}", text(object.get("npmRegistry"))),
+        format!("app proxy:      {}", bool_text(object.get("followAppProxy"))),
+        format!(
+            "auto update:    {} (every {interval}h)",
+            bool_text(object.get("autoUpdateEnabled"))
+        ),
+        format!(
+            "last check:     {}",
+            text(object.get("lastAutoUpdateCheckAt"))
+        ),
+        format!("reader file:    {}", limit_text("readerMaxFileSizeMb", "MiB")),
+        format!(
+            "reader job:     {}",
+            limit_text("readerJobTimeoutSecs", "s")
+        ),
+        format!(
+            "reader idle:    {}",
+            limit_text("readerIdleTimeoutSecs", "s")
+        ),
+    ]
 }
 
 fn format_routing_object_human(value: &Value, object: &Map<String, Value>) -> Option<String> {
@@ -2639,6 +2737,36 @@ fn format_reader_probe(object: &Map<String, Value>) -> Vec<String> {
             text(entry.get("relPath")),
             entry.get("size").and_then(Value::as_u64).unwrap_or(0)
         ));
+    }
+    lines
+}
+
+/// `reader runtime-probe` reports the resolved executable; operational
+/// failures stay in the payload (`ok: false`) instead of becoming a CLI error.
+fn format_reader_runtime_probe(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![format!(
+        "status:         {}",
+        if object.get("ok").and_then(Value::as_bool) == Some(true) {
+            "OK"
+        } else {
+            "FAILED"
+        }
+    )];
+    for (label, key) in [
+        ("version", "version"),
+        ("source", "source"),
+        ("resolved path", "resolvedPath"),
+        ("error", "error"),
+    ] {
+        if let Some(value) = object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let label = format!("{label}:");
+            lines.push(format!("{label:<14}  {value}"));
+        }
     }
     lines
 }
@@ -2912,6 +3040,9 @@ mod tests {
             follow_app_proxy: None,
             auto_update: None,
             auto_update_interval: None,
+            reader_max_file_mb: None,
+            reader_job_timeout_secs: None,
+            reader_idle_timeout_secs: None,
             json_body: None,
         }
     }
@@ -2970,6 +3101,52 @@ mod tests {
         let patch = settings_patch(&fields).unwrap();
         assert_eq!(patch["autoUpdateEnabled"], true);
         assert_eq!(patch["autoUpdateIntervalHours"], 6);
+    }
+
+    #[test]
+    fn settings_human_output_marks_zero_reader_limits_as_unlimited() {
+        let settings = json!({
+            "bunManualPath": "",
+            "readerRuntimes": { "node": "" },
+            "npmRegistry": "https://registry.npmjs.org",
+            "followAppProxy": true,
+            "providerAutoCheckin": {},
+            "autoUpdateEnabled": false,
+            "autoUpdateIntervalHours": 24,
+            "lastAutoUpdateCheckAt": null,
+            "readerMaxFileSizeMb": 0,
+            "readerJobTimeoutSecs": 0,
+            "readerIdleTimeoutSecs": 60
+        });
+        let lines = format_plugin_settings(settings.as_object().unwrap());
+        assert!(lines.contains(&"bun path:       auto".to_string()), "{lines:?}");
+        assert!(lines.contains(&"node path:      auto".to_string()), "{lines:?}");
+        assert!(lines.contains(&"reader file:    unlimited".to_string()), "{lines:?}");
+        assert!(lines.contains(&"reader job:     unlimited".to_string()), "{lines:?}");
+        assert!(lines.contains(&"reader idle:    60 s".to_string()), "{lines:?}");
+
+        let bounded = json!({
+            "readerMaxFileSizeMb": 256,
+            "readerJobTimeoutSecs": 1800,
+            "readerIdleTimeoutSecs": 60
+        });
+        let lines = format_plugin_settings(bounded.as_object().unwrap());
+        assert!(lines.contains(&"reader file:    256 MiB".to_string()), "{lines:?}");
+        assert!(lines.contains(&"reader job:     1800 s".to_string()), "{lines:?}");
+    }
+
+    #[test]
+    fn settings_patch_maps_reader_limits() {
+        let fields = PluginSettingsFields {
+            reader_max_file_mb: Some(0),
+            reader_job_timeout_secs: Some(3600),
+            reader_idle_timeout_secs: Some(30),
+            ..settings_fields()
+        };
+        let patch = settings_patch(&fields).unwrap();
+        assert_eq!(patch["readerMaxFileSizeMb"], 0);
+        assert_eq!(patch["readerJobTimeoutSecs"], 3600);
+        assert_eq!(patch["readerIdleTimeoutSecs"], 30);
     }
 
     #[test]
@@ -3034,6 +3211,52 @@ mod tests {
                 "sourceKind": "transcript",
                 "limit": 5,
             })
+        );
+
+        assert_eq!(
+            reader_runtime_probe_body("node", None),
+            json!({"runtime": "node"})
+        );
+        assert_eq!(
+            reader_runtime_probe_body("bun", Some("/opt/bun/bin/bun")),
+            json!({"runtime": "bun", "path": "/opt/bun/bin/bun"})
+        );
+    }
+
+    #[test]
+    fn runtime_probe_output_shows_the_resolved_executable_or_the_error() {
+        let success = json!({
+            "ok": true,
+            "version": "v22.11.0",
+            "resolvedPath": "/usr/bin/node",
+            "source": "system",
+            "error": null,
+        });
+        let lines = format_reader_runtime_probe(success.as_object().unwrap());
+        assert_eq!(
+            lines,
+            vec![
+                "status:         OK",
+                "version:        v22.11.0",
+                "source:         system",
+                "resolved path:  /usr/bin/node",
+            ]
+        );
+
+        let failure = json!({
+            "ok": false,
+            "version": null,
+            "resolvedPath": null,
+            "source": null,
+            "error": "'/opt/missing' does not exist",
+        });
+        let lines = format_reader_runtime_probe(failure.as_object().unwrap());
+        assert_eq!(
+            lines,
+            vec![
+                "status:         FAILED",
+                "error:          '/opt/missing' does not exist",
+            ]
         );
     }
 

@@ -24,8 +24,15 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// One protocol line (including the newline) may be at most this large.
 pub const MAX_WIRE_LINE_BYTES: usize = 256 * 1024;
-/// A single `read` refuses files larger than this.
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Default per-file limit for one `read`. It mirrors
+/// `PluginSettings::reader_max_file_size_mb` (256 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Wire value sent as `maxBytes` when the user disabled the per-file limit.
+///
+/// This is `Number.MAX_SAFE_INTEGER` (2^53 - 1). A v1 worker's
+/// `size > params.maxBytes` guard still runs inside JS integer precision, so
+/// the check naturally passes for every real file without a protocol change.
+pub const UNLIMITED_WIRE_MAX_FILE_BYTES: u64 = 9_007_199_254_740_991;
 /// Entries per `discover` page (the host enforces this, not the worker).
 pub const DISCOVER_PAGE_LIMIT: usize = 500;
 /// Workers may emit at most this much stderr into the diagnostics log.

@@ -26,6 +26,7 @@ use crate::plugins::PluginManagerState;
 
 const PROBE_FIELDS: [&str; 5] = ["pluginId", "readerId", "toolKey", "sourceKind", "limit"];
 const BINDING_FIELDS: [&str; 5] = ["toolKey", "sourceKind", "pluginId", "readerId", "enabled"];
+const RUNTIME_PROBE_FIELDS: [&str; 2] = ["runtime", "path"];
 
 /// Reserved namespace check used by `routes_plugins.rs` before its plugin-id
 /// arms. Wrong methods still count: the path must never fall through.
@@ -52,6 +53,9 @@ pub async fn dispatch(
     ) {
         (Some("readers"), &Method::GET, 2, _) => list_readers(context).await,
         (Some("readers"), &Method::POST, 3, Some("probe")) => probe(context, body).await,
+        (Some("readers"), &Method::POST, 3, Some("runtime-probe")) => {
+            runtime_probe(context, body).await
+        }
         (Some("reader-bindings"), &Method::GET, 2, _) => list_bindings(context),
         (Some("reader-bindings"), &Method::PUT, 2, _) => set_binding(context, body).await,
         (Some("reader-bindings"), &Method::DELETE, 2, _) => clear_binding(context, query).await,
@@ -74,6 +78,10 @@ fn list_bindings(context: &ServerContext) -> ApiResult<Value> {
 
 async fn probe(context: &ServerContext, body: &Value) -> ApiResult<Value> {
     let input = parse_probe_input(body)?;
+    {
+        let manager = manager_state(context);
+        validate_probe_target(&manager, &input)?;
+    }
     approve_write(
         context,
         RiskLevel::L1,
@@ -92,8 +100,32 @@ async fn probe(context: &ServerContext, body: &Value) -> ApiResult<Value> {
     Ok(redacted(serde_json::to_value(result)?))
 }
 
+/// L0 runtime probe for the settings page and `aitoolbox reader runtime-probe`.
+///
+/// It never persists the path and never starts a worker; it only validates the
+/// request shape and forwards to the existing Tauri command.
+async fn runtime_probe(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let (runtime, path) = parse_runtime_probe_input(body)?;
+    let result = plugin_commands::plugins_probe_reader_runtime_path(
+        manager_state(context),
+        runtime,
+        path,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
 async fn set_binding(context: &ServerContext, body: &Value) -> ApiResult<Value> {
     let input = parse_binding_input(body)?;
+    // Reject invalid selectors and unsupported targets before asking the
+    // desktop user: a binding that the importer can never serve must not
+    // produce an approval prompt.
+    {
+        let manager = manager_state(context);
+        plugin_commands::validate_reader_binding_input(&manager, &input)
+            .map_err(reader_command_error)?;
+    }
     approve_write(
         context,
         RiskLevel::L1,
@@ -120,6 +152,8 @@ async fn clear_binding(
     query: &HashMap<String, String>,
 ) -> ApiResult<Value> {
     let (tool_key, source_kind) = parse_unbind_query(query)?;
+    validate_tool_selector(&tool_key, "toolKey")?;
+    validate_selector(&source_kind, "sourceKind")?;
     approve_write(
         context,
         RiskLevel::L1,
@@ -164,6 +198,29 @@ fn parse_probe_input(body: &Value) -> ApiResult<ReaderProbeInput> {
     })
 }
 
+/// `{ "runtime": "node" | "bun", "path"?: string }`.
+///
+/// The runtime whitelist is enforced here so an unsupported value is rejected
+/// before the command runs; `path` defaults to the empty "auto-detect" string.
+fn parse_runtime_probe_input(body: &Value) -> ApiResult<(String, String)> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Runtime probe body must be a JSON object"))?;
+    reject_unknown_fields(object, &RUNTIME_PROBE_FIELDS, "runtime probe")?;
+    let runtime = required_text(object, "runtime")?.to_ascii_lowercase();
+    if runtime != "node" && runtime != "bun" {
+        return Err(ApiError::bad_request(format!(
+            "Unsupported reader runtime '{runtime}'; expected 'node' or 'bun'"
+        )));
+    }
+    let path = match object.get("path") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(value)) => value.trim().to_string(),
+        Some(_) => return Err(ApiError::bad_request("'path' must be a string")),
+    };
+    Ok((runtime, path))
+}
+
 fn parse_binding_input(body: &Value) -> ApiResult<SetReaderBindingInput> {
     let object = body
         .as_object()
@@ -197,6 +254,46 @@ fn parse_unbind_query(query: &HashMap<String, String>) -> ApiResult<(String, Str
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::bad_request("Query parameter 'sourceKind' is required"))?;
     Ok((tool.to_string(), source_kind.to_string()))
+}
+
+/// Validate one persisted source selector with the same rule as the desktop
+/// command.
+fn validate_selector(value: &str, field: &str) -> ApiResult<()> {
+    plugin_commands::normalize_reader_selector(value, field).map_err(ApiError::bad_request)?;
+    Ok(())
+}
+
+/// Validate one persisted tool selector: built-in CLI keys plus `agent:<id>`.
+fn validate_tool_selector(value: &str, field: &str) -> ApiResult<()> {
+    plugin_commands::normalize_reader_tool_key(value, field).map_err(ApiError::bad_request)?;
+    Ok(())
+}
+
+/// Validate the optional `(toolKey, sourceKind)` of a probe before approval.
+///
+/// Uses the same authoritative host-target gate as the binding command, so a
+/// dynamic `agent:<id>` target also has to be an active agent with directory
+/// session roots.
+fn validate_probe_target(
+    manager: &PluginManagerState,
+    input: &ReaderProbeInput,
+) -> ApiResult<()> {
+    let Some(tool_key) = input.tool_key.as_deref() else {
+        if let Some(source_kind) = input.source_kind.as_deref() {
+            validate_selector(source_kind, "sourceKind")?;
+        }
+        return Ok(());
+    };
+    let tool_key = plugin_commands::normalize_reader_tool_key(tool_key, "toolKey")
+        .map_err(ApiError::bad_request)?;
+    let source_kind = input.source_kind.as_deref().ok_or_else(|| {
+        ApiError::bad_request("'sourceKind' is required when 'toolKey' is provided")
+    })?;
+    let source_kind = plugin_commands::normalize_reader_selector(source_kind, "sourceKind")
+        .map_err(ApiError::bad_request)?;
+    plugin_commands::validate_host_reader_target(manager, &tool_key, &source_kind)
+        .map_err(ApiError::bad_request)?;
+    Ok(())
 }
 
 fn reject_unknown_fields(
@@ -273,7 +370,9 @@ fn reader_command_error(message: String) -> ApiError {
     if lowered.contains("not installed") || lowered.contains("not found") {
         ApiError::not_found(message)
     } else if lowered.contains("invalid")
+        || lowered.contains("unsupported")
         || lowered.contains("does not provide")
+        || lowered.contains("does not support")
         || lowered.contains("is disabled")
     {
         ApiError::bad_request(message)
@@ -288,6 +387,7 @@ fn is_known_reader_path(segments: &[String]) -> bool {
         parts.as_slice(),
         ["plugins", "readers"]
             | ["plugins", "readers", "probe"]
+            | ["plugins", "readers", "runtime-probe"]
             | ["plugins", "reader-bindings"]
     )
 }
@@ -327,11 +427,21 @@ mod tests {
             .collect()
     }
 
+    /// Minimal plugin manager over a test database. The temp dir must stay
+    /// alive for the whole test because the manager points its paths at it.
+    fn test_manager() -> (tempfile::TempDir, PluginManagerState) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, dir.path().join("appdata"));
+        (dir, manager)
+    }
+
     #[test]
     fn reserved_namespaces_never_fall_through_to_plugin_ids() {
         for parts in [
             vec!["plugins", "readers"],
             vec!["plugins", "readers", "probe"],
+            vec!["plugins", "readers", "runtime-probe"],
             vec!["plugins", "reader-bindings"],
         ] {
             assert!(
@@ -360,6 +470,7 @@ mod tests {
         for parts in [
             vec!["plugins", "readers"],
             vec!["plugins", "readers", "probe"],
+            vec!["plugins", "readers", "runtime-probe"],
             vec!["plugins", "reader-bindings"],
         ] {
             let error = reader_route_error(&Method::PATCH, &segments(&parts));
@@ -369,6 +480,7 @@ mod tests {
         for parts in [
             vec!["plugins", "readers", "extra"],
             vec!["plugins", "readers", "probe", "extra"],
+            vec!["plugins", "readers", "runtime-probe", "extra"],
             vec!["plugins", "reader-bindings", "extra"],
         ] {
             let error = reader_route_error(&Method::GET, &segments(&parts));
@@ -525,6 +637,185 @@ mod tests {
         ] {
             let error = parse_unbind_query(&query(&pairs)).unwrap_err();
             assert_eq!(error.status, 400, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_selectors_are_rejected_before_approval() {
+        for (value, field) in [
+            ("Bad Key", "toolKey"),
+            ("qoder cli", "toolKey"),
+            ("", "toolKey"),
+            ("Bad Source", "sourceKind"),
+        ] {
+            let error = validate_selector(value, field).unwrap_err();
+            assert_eq!(error.status, 400, "{field}={value:?}");
+        }
+        assert!(validate_selector("qodercli", "toolKey").is_ok());
+        assert!(validate_selector("dynamic_model_labels", "sourceKind").is_ok());
+        // Unbinding a legacy target stays possible; only the shape is checked.
+        assert!(validate_selector("codex", "toolKey").is_ok());
+    }
+
+    #[test]
+    fn dynamic_agent_tool_selectors_accept_agent_ids_only() {
+        assert!(validate_tool_selector("agent:demo_agent", "toolKey").is_ok());
+        assert!(validate_tool_selector("Agent:Demo_1", "toolKey").is_ok());
+        // A bare `agent` is a syntactically valid built-in selector; the
+        // host-target gate rejects it later as an unknown tool.
+        assert!(validate_tool_selector("agent", "toolKey").is_ok());
+        for bad in ["agent:", "agent:Bad ID", "agent:-x", "Bad Key"] {
+            let error = validate_tool_selector(bad, "toolKey").unwrap_err();
+            assert_eq!(error.status, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn dynamic_agent_probe_targets_are_rejected_before_approval() {
+        let (_dir, manager) = test_manager();
+        let input = ReaderProbeInput {
+            plugin_id: "demo".to_string(),
+            reader_id: "reader-a".to_string(),
+            tool_key: Some("Agent:Missing".to_string()),
+            source_kind: Some("transcript".to_string()),
+            limit: None,
+        };
+        let error = validate_probe_target(&manager, &input).unwrap_err();
+        assert_eq!(error.status, 400);
+
+        // Plugin agents only expose transcripts.
+        let input = ReaderProbeInput {
+            plugin_id: "demo".to_string(),
+            reader_id: "reader-a".to_string(),
+            tool_key: Some("agent:missing".to_string()),
+            source_kind: Some("dynamic_model_labels".to_string()),
+            limit: None,
+        };
+        let error = validate_probe_target(&manager, &input).unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+
+    #[test]
+    fn unsupported_probe_targets_are_rejected_before_approval() {
+        let (_dir, manager) = test_manager();
+        for (tool_key, source_kind) in [
+            ("codex", "transcript"),
+            ("qwencode", "transcript"),
+            ("gemini", "dynamic_model_labels"),
+            ("qodercli", "unknown_source"),
+        ] {
+            let input = ReaderProbeInput {
+                plugin_id: "demo".to_string(),
+                reader_id: "reader-a".to_string(),
+                tool_key: Some(tool_key.to_string()),
+                source_kind: Some(source_kind.to_string()),
+                limit: None,
+            };
+            let error = validate_probe_target(&manager, &input).unwrap_err();
+            assert_eq!(error.status, 400, "{tool_key}/{source_kind}");
+        }
+
+        for (tool_key, source_kind) in [
+            ("qodercli", "transcript"),
+            ("qodercli_cn", "transcript"),
+            ("claude", "transcript"),
+            ("gemini", "transcript"),
+            ("qodercli", "dynamic_model_labels"),
+            ("qodercli_cn", "dynamic_model_labels"),
+        ] {
+            let input = ReaderProbeInput {
+                plugin_id: "demo".to_string(),
+                reader_id: "reader-a".to_string(),
+                tool_key: Some(tool_key.to_string()),
+                source_kind: Some(source_kind.to_string()),
+                limit: None,
+            };
+            assert!(
+                validate_probe_target(&manager, &input).is_ok(),
+                "{tool_key}/{source_kind}"
+            );
+        }
+
+        // A handshake-only probe has no target and needs no target validation.
+        assert!(validate_probe_target(
+            &manager,
+            &ReaderProbeInput {
+                plugin_id: "demo".to_string(),
+                reader_id: "reader-a".to_string(),
+                ..ReaderProbeInput::default()
+            }
+        )
+        .is_ok());
+        // A lone sourceKind is ignored by the probe but must still be a valid
+        // selector, otherwise the request would carry a persisted key shape
+        // the storage layer normalizes differently.
+        assert!(validate_probe_target(
+            &manager,
+            &ReaderProbeInput {
+                plugin_id: "demo".to_string(),
+                reader_id: "reader-a".to_string(),
+                source_kind: Some("Bad Source".to_string()),
+                ..ReaderProbeInput::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn runtime_probe_response_keeps_the_camel_case_contract() {
+        let value = serde_json::to_value(crate::plugins::types::ReaderRuntimePathProbe {
+            ok: true,
+            version: Some("v22.11.0".to_string()),
+            resolved_path: Some("/usr/bin/node".to_string()),
+            source: Some("system".to_string()),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "ok": true,
+                "version": "v22.11.0",
+                "resolvedPath": "/usr/bin/node",
+                "source": "system",
+                "error": null,
+            })
+        );
+    }
+
+    #[test]
+    fn runtime_probe_body_is_strict_and_defaults_the_path() {
+        // Valid bodies: an omitted/null path means "auto-detect" (empty string)
+        // and the runtime is normalized to the command's whitelist.
+        assert_eq!(
+            parse_runtime_probe_input(&json!({"runtime": "node"})).unwrap(),
+            ("node".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_runtime_probe_input(&json!({"runtime": " BUN ", "path": null})).unwrap(),
+            ("bun".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_runtime_probe_input(&json!({
+                "runtime": "node",
+                "path": "  /opt/node/bin/node  ",
+            }))
+            .unwrap(),
+            ("node".to_string(), "/opt/node/bin/node".to_string())
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"runtime": ""}),
+            json!({"runtime": "python"}),
+            json!({"runtime": "binary"}),
+            json!({"runtime": 1}),
+            json!({"runtime": "node", "path": 1}),
+            json!({"runtime": "node", "unknown": true}),
+        ] {
+            let error = parse_runtime_probe_input(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
         }
     }
 }

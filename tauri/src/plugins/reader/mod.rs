@@ -24,7 +24,7 @@ use std::path::PathBuf;
 pub use native::NativeSourceReader;
 pub use protocol::{
     validate_rel_path, DEFAULT_MAX_FILE_BYTES, DISCOVER_PAGE_LIMIT, MAX_CHUNK_BYTES,
-    MAX_STDERR_BYTES, MAX_WIRE_LINE_BYTES, PROTOCOL_VERSION,
+    MAX_STDERR_BYTES, MAX_WIRE_LINE_BYTES, PROTOCOL_VERSION, UNLIMITED_WIRE_MAX_FILE_BYTES,
 };
 pub use worker::{PluginSourceReader, ReaderManager, ReaderResolvedRuntime, ReaderTimeouts};
 
@@ -44,6 +44,20 @@ pub fn normalize_selector(value: &str) -> Option<String> {
                 || matches!(*byte, b'_' | b'-')
         }))
     .then_some(value)
+}
+
+/// Selector validation for `toolKey`.
+///
+/// Besides the built-in CLI shape accepted by [`normalize_selector`], the
+/// dynamic agent targets `agent:<id>` are valid tool keys. The host resolves
+/// them through the active plugin-agent list, so they are persisted verbatim
+/// (lower-case) and matched against `AgentManifest::cli_key()`.
+pub fn normalize_tool_key_selector(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if let Some(agent_id) = value.strip_prefix("agent:") {
+        return crate::plugins::agent_rt::is_valid_agent_id(agent_id).then_some(value);
+    }
+    normalize_selector(&value)
 }
 
 /// Stable, protocol-wide error codes plus a human-readable message.
@@ -257,4 +271,13 @@ pub trait SourceReaderSession: Send {
         root_id: &str,
         rel_path: &str,
     ) -> Result<ReaderStream, ReaderError>;
+
+    /// Release the underlying worker after the session is no longer needed.
+    ///
+    /// In-process sessions have nothing to release and keep the default
+    /// no-op. Worker-backed sessions send the protocol `shutdown` frame and
+    /// kill the sidecar even when the acknowledgement never arrives.
+    fn shutdown(&mut self) -> Result<(), ReaderError> {
+        Ok(())
+    }
 }

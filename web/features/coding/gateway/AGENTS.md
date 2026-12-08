@@ -174,3 +174,12 @@ sequenceDiagram
 - 至少验证：没有草稿时打开聚合表单默认选中当前已应用的供应商；取消勾选最后一个站点被拒绝并提示，`全选` 仍可用。
 - 至少验证：定价弹窗搜索框输入模型 ID 或显示名称时列表即时收窄（大小写不敏感），清空后恢复完整列表；停在第 5 页输入关键词后回到第 1 页，且已选的每页条数保持不变（搜索不重置页大小）；无匹配时显示「未找到匹配的模型」而不是通用空态；关闭再打开弹窗时搜索词与页码都已清空。
 - 至少验证：草稿里存在已删除/已禁用的站点时，打开表单会丢弃它们、提示已移除，并把选择回落到当前已应用的供应商。
+
+## 插件 CLI（动态 usage tools）
+
+- 统计页和请求页的 CLI 筛选必须通过 `proxy_gateway_usage_tools`（`getProxyGatewayUsageTools`）动态补充插件项，不能只依赖静态 `GATEWAY_USAGE_TOOLS`。插件 key 是精确的 `agent:<id>`，直接作为 `cliKey` / `cli_key` 传给后端查询。
+- 插件 label 统一走 `gatewayFormatters.ts::formatGatewayUsageToolLabel`：优先当前 manifest 的 `zh_name` / `en_name`，插件卸载后回退为去掉 `agent:` 前缀的 id；不要在前端自行推断名称或隐藏卸载项（后端会以 `installed=false, has_usage=true` 继续返回它们）。
+- 统计表的 `rowKey` 必须带 `app_type ?? cli_key`（provider 行再加 `provider_id`，模型行再加 `model`），否则不同插件 CLI 拥有相同 `provider_id`（例如 `session`）或相同模型名时会出现 React key 冲突。
+- `buildGatewayCliFilterOptions` 的 `builtInTools` 参数由组件传入，是因为 `gatewayFormatters.ts` 会被不解析 `@/` 别名的 Node 测试直接加载，不能在运行时 import `GATEWAY_USAGE_TOOLS`。该函数固定按「all → 内置（排除笼统的 `agent`）→ dynamicTools 原顺序」产出选项。
+- 插件 CLI 的 RPM 只按 `requests_per_minute_by_cli` 的精确 `agent:<id>` 键读取：键缺失或整个 map 为空都显示 `-`，真实 `0` 才显示 `0`，不得把未观测伪造为 0。
+- 项目统计优先遍历 `GatewayProjectStats.app_types`（内置工具为 `cli_key.as_str()`，插件为 `agent:<id>`，后端已去重排序），字段缺失时回退旧的 `cli_keys`。

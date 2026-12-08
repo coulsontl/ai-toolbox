@@ -766,6 +766,7 @@ fn plugin_agent_write_error(agent: &crate::plugins::agent_rt::AgentManifest) -> 
 /// replaces its rows in one go.
 fn plugin_agent_session_page(
     agent: &crate::plugins::agent_rt::AgentManifest,
+    plugins: Option<&crate::plugins::PluginManagerState>,
     query: Option<String>,
     path_filter: Option<String>,
     page_size: u32,
@@ -773,8 +774,12 @@ fn plugin_agent_session_page(
     now_ms: i64,
 ) -> Result<SessionListPage, String> {
     let mut items = match query.as_deref() {
-        Some(query) => crate::plugins::agent_sessions::search_agent_session_matches(agent, query)?,
-        None => crate::plugins::agent_sessions::scan_agent_sessions(agent, 2000, None)?,
+        Some(query) => crate::plugins::agent_sessions::search_agent_session_matches_with_plugins(
+            agent, query, plugins,
+        )?,
+        None => crate::plugins::agent_sessions::scan_agent_sessions_with_plugins(
+            agent, 2000, None, plugins,
+        )?,
     };
     if let Some(path_filter) = path_filter.as_deref() {
         items.retain(|item| {
@@ -834,9 +839,16 @@ pub async fn list_tool_sessions(
     let now_ms = Utc::now().timestamp_millis();
 
     if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        // A bound `SourceReader` serves the agent's transcript roots without
+        // touching the host file system; the manager is Send + Sync, so the
+        // whole call can move into the blocking pool.
+        let plugins = app
+            .try_state::<crate::plugins::PluginManagerState>()
+            .map(|state| state.inner().clone());
         return tauri::async_runtime::spawn_blocking(move || {
             plugin_agent_session_page(
                 &agent,
+                plugins.as_ref(),
                 query,
                 path_filter,
                 page_size,
@@ -884,12 +896,20 @@ pub async fn list_tool_session_paths(
     let force_refresh = force_refresh.unwrap_or(false);
 
     if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        let plugins = app
+            .try_state::<crate::plugins::PluginManagerState>()
+            .map(|state| state.inner().clone());
         return tauri::async_runtime::spawn_blocking(move || {
             let mut paths: Vec<String> =
-                crate::plugins::agent_sessions::scan_agent_sessions(&agent, 2000, None)?
-                    .into_iter()
-                    .filter_map(|session| session.project_dir)
-                    .collect();
+                crate::plugins::agent_sessions::scan_agent_sessions_with_plugins(
+                    &agent,
+                    2000,
+                    None,
+                    plugins.as_ref(),
+                )?
+                .into_iter()
+                .filter_map(|session| session.project_dir)
+                .collect();
             paths.sort();
             paths.dedup();
             paths.truncate(limit);
@@ -917,13 +937,22 @@ pub async fn get_tool_session_detail(
     source_path: String,
 ) -> Result<SessionDetail, String> {
     if let Some(agent) = plugin_agent_for_tool(&app, tool.trim()) {
+        let plugins = app
+            .try_state::<crate::plugins::PluginManagerState>()
+            .map(|state| state.inner().clone());
         return tauri::async_runtime::spawn_blocking(move || {
             let messages =
-                crate::plugins::agent_sessions::load_agent_session_messages(&agent, &source_path)?;
-            let meta = crate::plugins::agent_sessions::agent_session_meta_for_source(
-                &agent,
-                &source_path,
-            )?;
+                crate::plugins::agent_sessions::load_agent_session_messages_with_plugins(
+                    &agent,
+                    &source_path,
+                    plugins.as_ref(),
+                )?;
+            let meta =
+                crate::plugins::agent_sessions::agent_session_meta_for_source_with_plugins(
+                    &agent,
+                    &source_path,
+                    plugins.as_ref(),
+                )?;
             Ok(SessionDetail { meta, messages })
         })
         .await

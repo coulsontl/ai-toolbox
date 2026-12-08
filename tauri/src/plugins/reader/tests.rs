@@ -12,17 +12,22 @@ use crate::plugins::bun_runtime::BunRuntime;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::store;
 use crate::plugins::types::{
-    InstalledPluginRecord, PluginKind, PluginReaderManifest, PluginReaderSupport, PluginSettings,
-    ReaderProbeInput,
+    normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
+    normalize_reader_max_file_size_mb, InstalledPluginRecord, PluginKind, PluginReaderManifest,
+    PluginReaderSupport, PluginSettings, ReaderProbeInput,
 };
 
 use super::native::NativeSourceReader;
 use super::protocol::{decode_response, encode_request, validate_rel_path};
-use super::worker::{ReaderLogSink, ReaderTimeouts};
+use super::worker::{ReaderLimits, ReaderLogSink, ReaderTimeouts};
 use super::{
     ReaderError, ReaderManager, ReaderRootMode, ReaderRootSpec, SourceReaderSession,
     DEFAULT_MAX_FILE_BYTES, MAX_CHUNK_BYTES, MAX_WIRE_LINE_BYTES, PROTOCOL_VERSION,
+    UNLIMITED_WIRE_MAX_FILE_BYTES,
 };
+
+/// Serializes tests that rewrite `QODER_CONFIG_DIR` for `resolve_reader_roots`.
+static PROBE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 // ---- protocol ---------------------------------------------------------------
 
@@ -96,7 +101,10 @@ fn protocol_requests_and_error_frames_roundtrip() {
     ))
     .is_err());
     assert_eq!(MAX_CHUNK_BYTES, 64 * 1024);
-    assert_eq!(DEFAULT_MAX_FILE_BYTES, 64 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_FILE_BYTES, 256 * 1024 * 1024);
+    // v1 workers compare `size > params.maxBytes` in JS: the sentinel must
+    // stay exactly `Number.MAX_SAFE_INTEGER`.
+    assert_eq!(UNLIMITED_WIRE_MAX_FILE_BYTES, 9_007_199_254_740_991);
 }
 
 // ---- native reader ----------------------------------------------------------
@@ -332,6 +340,12 @@ rl.on("line", (line) => {
   if (op === "read") {
     if (MODE === "read_permission") { sendError(id, "permission_denied", "mock read denied"); return; }
     if (MODE === "read_not_found") { sendError(id, "not_found", "mock read missing"); return; }
+    // Proves the host sent `Number.MAX_SAFE_INTEGER` when the user disabled
+    // the per-file limit; a v1 worker keeps its own maxBytes guard.
+    if (MODE === "require_unlimited_max_bytes" && params.maxBytes !== 9007199254740991) {
+      sendError(id, "resource_limit", "unexpected maxBytes " + params.maxBytes);
+      return;
+    }
     const root = rootFor(params.rootId);
     if (!root) { sendError(id, "not_found", "unknown root"); return; }
     const full = resolveFile(root, params.relPath);
@@ -415,6 +429,50 @@ fn reader_manifest() -> PluginReaderManifest {
 }
 
 fn test_workspace(mode: &str, timeouts: ReaderTimeouts) -> Workspace {
+    build_workspace(mode, None, move |db, paths, bun, log_sink| {
+        Arc::new(ReaderManager::new_with_timeouts(
+            db, paths, bun, log_sink, timeouts,
+        ))
+    })
+}
+
+/// A workspace whose manager resolves its limits from `PluginSettings` (the
+/// production path) so saved reader limits can be exercised end to end.
+fn test_workspace_with_settings(mode: &str, mut settings: PluginSettings) -> Workspace {
+    settings.reader_runtimes.insert(
+        "node".to_string(),
+        node_program().to_string_lossy().to_string(),
+    );
+    build_workspace(mode, Some(settings), |db, paths, bun, log_sink| {
+        Arc::new(ReaderManager::new(db, paths, bun, log_sink))
+    })
+}
+
+/// Pins the per-file limit directly, for byte-sized limits that the MiB-based
+/// settings cannot express.
+fn test_workspace_with_max_file_bytes(mode: &str, max_file_bytes: Option<u64>) -> Workspace {
+    build_workspace(mode, None, move |db, paths, bun, log_sink| {
+        Arc::new(ReaderManager::new_with_limits(
+            db,
+            paths,
+            bun,
+            log_sink,
+            fast_timeouts(),
+            max_file_bytes,
+        ))
+    })
+}
+
+fn build_workspace(
+    mode: &str,
+    settings_override: Option<PluginSettings>,
+    make_manager: impl FnOnce(
+        SqliteDbState,
+        PluginPaths,
+        Arc<BunRuntime>,
+        ReaderLogSink,
+    ) -> Arc<ReaderManager>,
+) -> Workspace {
     let root = tempfile::tempdir().unwrap();
     let app_data = root.path().join("appdata");
     let paths = PluginPaths::new(&app_data);
@@ -430,7 +488,7 @@ fn test_workspace(mode: &str, timeouts: ReaderTimeouts) -> Workspace {
     .unwrap();
 
     let db = SqliteDbState::in_memory_for_test().unwrap();
-    let mut settings = PluginSettings::default();
+    let mut settings = settings_override.unwrap_or_default();
     settings.reader_runtimes.insert(
         "node".to_string(),
         node_program().to_string_lossy().to_string(),
@@ -466,13 +524,7 @@ fn test_workspace(mode: &str, timeouts: ReaderTimeouts) -> Workspace {
                 .push(format!("{source}|{level}|{message}"));
         })
     };
-    let manager = Arc::new(ReaderManager::new_with_timeouts(
-        db.clone(),
-        paths,
-        bun,
-        log_sink,
-        timeouts,
-    ));
+    let manager = make_manager(db.clone(), paths, bun, log_sink);
     Workspace {
         _root: root,
         db,
@@ -497,7 +549,7 @@ fn fast_timeouts() -> ReaderTimeouts {
     ReaderTimeouts {
         handshake: Duration::from_secs(5),
         idle: Duration::from_secs(5),
-        job: Duration::from_secs(20),
+        job: Some(Duration::from_secs(20)),
         terminate: Duration::from_millis(500),
     }
 }
@@ -767,7 +819,7 @@ async fn worker_handshake_and_idle_timeouts_terminate_the_child() {
         ReaderTimeouts {
             handshake: Duration::from_millis(250),
             idle: Duration::from_millis(250),
-            job: Duration::from_secs(5),
+            job: Some(Duration::from_secs(5)),
             terminate: Duration::from_millis(300),
         },
     );
@@ -783,7 +835,7 @@ async fn worker_handshake_and_idle_timeouts_terminate_the_child() {
         ReaderTimeouts {
             handshake: Duration::from_secs(2),
             idle: Duration::from_millis(250),
-            job: Duration::from_secs(5),
+            job: Some(Duration::from_secs(5)),
             terminate: Duration::from_millis(300),
         },
     );
@@ -806,7 +858,7 @@ async fn worker_cancel_for_plugin_reclaims_a_blocked_job() {
         ReaderTimeouts {
             handshake: Duration::from_secs(2),
             idle: Duration::from_secs(30),
-            job: Duration::from_secs(60),
+            job: Some(Duration::from_secs(60)),
             terminate: Duration::from_millis(500),
         },
     );
@@ -880,8 +932,9 @@ async fn probe_reports_missing_plugins_as_a_stable_error_code() {
 
 #[tokio::test]
 async fn probe_resolves_a_qoder_root_and_collects_a_sample() {
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = PROBE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = tempfile::tempdir().unwrap();
     let projects = config.path().join("projects");
     write_file(&projects, "session-1.jsonl", "{}");
@@ -916,6 +969,64 @@ async fn probe_resolves_a_qoder_root_and_collects_a_sample() {
     wait_for_no_jobs(&workspace.manager);
 }
 
+#[tokio::test]
+async fn probe_keeps_the_discover_stage_when_discovery_fails() {
+    let _guard = PROBE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    write_file(&config.path().join("projects"), "session-1.jsonl", "{}");
+    let previous = std::env::var_os("QODER_CONFIG_DIR");
+    std::env::set_var("QODER_CONFIG_DIR", config.path());
+
+    let workspace = test_workspace("permission", fast_timeouts());
+    let result = workspace
+        .manager
+        .probe_reader(&ReaderProbeInput {
+            plugin_id: workspace.plugin_id.clone(),
+            reader_id: "mock".to_string(),
+            tool_key: Some("qodercli".to_string()),
+            source_kind: Some("transcript".to_string()),
+            limit: None,
+        })
+        .await;
+
+    match previous {
+        Some(value) => std::env::set_var("QODER_CONFIG_DIR", value),
+        None => std::env::remove_var("QODER_CONFIG_DIR"),
+    }
+
+    assert!(!result.ok, "{result:?}");
+    assert_eq!(
+        result.stage, "discover",
+        "a failed discover must not be reported as shutdown"
+    );
+    assert_eq!(result.error_code.as_deref(), Some("permission_denied"));
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn probe_rejects_a_target_the_reader_does_not_declare() {
+    let workspace = test_workspace("normal", fast_timeouts());
+    let result = workspace
+        .manager
+        .probe_reader(&ReaderProbeInput {
+            plugin_id: workspace.plugin_id.clone(),
+            reader_id: "mock".to_string(),
+            // Host-supported, but the manifest only declares `qodercli`.
+            tool_key: Some("gemini".to_string()),
+            source_kind: Some("transcript".to_string()),
+            limit: None,
+        })
+        .await;
+
+    assert!(!result.ok, "{result:?}");
+    assert_eq!(result.stage, "roots");
+    assert_eq!(result.error_code.as_deref(), Some("unsupported"));
+    assert!(result.root_paths.is_empty());
+    wait_for_no_jobs(&workspace.manager);
+}
+
 #[test]
 fn list_registered_readers_reports_runtime_readiness() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -946,4 +1057,247 @@ fn list_registered_readers_reports_runtime_readiness() {
         .block_on(open(&workspace, &[]))
         .unwrap_err();
     assert_eq!(error.code(), "unsupported");
+}
+
+#[tokio::test]
+async fn runtime_path_probe_rejects_unknown_runtimes_and_missing_paths() {
+    let workspace = test_workspace("normal", fast_timeouts());
+
+    let unsupported = workspace.manager.probe_runtime_path(" Python ", "").await;
+    assert!(!unsupported.ok, "{unsupported:?}");
+    assert_eq!(
+        unsupported.error.as_deref(),
+        Some("Unsupported reader runtime 'python'")
+    );
+    assert!(unsupported.version.is_none());
+    assert!(unsupported.resolved_path.is_none());
+    assert!(unsupported.source.is_none());
+
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing-node");
+    let result = workspace
+        .manager
+        .probe_runtime_path("node", missing.to_string_lossy().as_ref())
+        .await;
+    assert!(!result.ok, "{result:?}");
+    assert!(result
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("does not exist"));
+    assert!(result.resolved_path.is_none());
+}
+
+#[tokio::test]
+async fn runtime_path_probe_reports_a_real_executable_and_the_system_node() {
+    let workspace = test_workspace("normal", fast_timeouts());
+    let node = node_program();
+
+    let manual = workspace
+        .manager
+        .probe_runtime_path(" Node ", node.to_string_lossy().as_ref())
+        .await;
+    assert!(manual.ok, "{manual:?}");
+    assert_eq!(manual.source.as_deref(), Some("manual"));
+    assert_eq!(
+        manual.resolved_path.as_deref(),
+        Some(node.to_string_lossy().as_ref())
+    );
+    assert!(manual
+        .version
+        .as_deref()
+        .map(|version| !version.trim().is_empty())
+        .unwrap_or(false));
+    assert!(manual.error.is_none());
+
+    // An empty path is the "auto-detect" case and must inspect PATH rather
+    // than the persisted readerRuntimes override.
+    let system = workspace.manager.probe_runtime_path("node", "   ").await;
+    assert!(system.ok, "{system:?}");
+    assert_eq!(system.source.as_deref(), Some("system"));
+    assert!(system
+        .resolved_path
+        .as_deref()
+        .map(|path| Path::new(path).is_file())
+        .unwrap_or(false));
+}
+
+#[tokio::test]
+async fn runtime_path_probe_resolves_an_empty_bun_path_through_the_manual_override() {
+    let workspace = test_workspace("normal", fast_timeouts());
+    let node = node_program();
+    let mut settings = store::get_plugin_settings(&workspace.db).unwrap();
+    settings.bun_manual_path = node.to_string_lossy().to_string();
+    store::save_plugin_settings(&workspace.db, &settings).unwrap();
+
+    // `resolve_runtime("bun")` accepts any executable that answers
+    // `--version`, so Node stands in for Bun without requiring a real install.
+    let result = workspace.manager.probe_runtime_path("bun", "").await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.source.as_deref(), Some("manual"));
+    assert_eq!(
+        result.resolved_path.as_deref(),
+        Some(node.to_string_lossy().as_ref())
+    );
+    assert!(result.error.is_none());
+}
+
+#[tokio::test]
+async fn runtime_path_probe_reports_a_failed_version_command() {
+    let workspace = test_workspace("normal", fast_timeouts());
+    // The harness binary is a real executable, but `--version` is not a
+    // libtest option, so it exits non-zero without starting any test.
+    let current_exe = std::env::current_exe().unwrap();
+    let result = workspace
+        .manager
+        .probe_runtime_path("node", current_exe.to_string_lossy().as_ref())
+        .await;
+
+    assert!(!result.ok, "{result:?}");
+    let error = result.error.unwrap_or_default();
+    assert!(error.contains("--version"), "{error}");
+    assert!(error.contains("exited with"), "{error}");
+}
+
+// ---- configurable limits ----------------------------------------------------
+
+#[test]
+fn reader_limit_settings_normalize_and_upgrade_old_records() {
+    // Non-zero values clamp into the documented ranges; zero stays unlimited.
+    assert_eq!(normalize_reader_max_file_size_mb(0), 0);
+    assert_eq!(normalize_reader_max_file_size_mb(5), 16);
+    assert_eq!(normalize_reader_max_file_size_mb(256), 256);
+    assert_eq!(normalize_reader_max_file_size_mb(5000), 4096);
+    assert_eq!(normalize_reader_job_timeout_secs(0), 0);
+    assert_eq!(normalize_reader_job_timeout_secs(10), 60);
+    assert_eq!(normalize_reader_job_timeout_secs(1800), 1800);
+    assert_eq!(normalize_reader_job_timeout_secs(9000), 7200);
+    // The idle timeout is the hang guard of last resort and never becomes 0.
+    assert_eq!(normalize_reader_idle_timeout_secs(0), 10);
+    assert_eq!(normalize_reader_idle_timeout_secs(60), 60);
+    assert_eq!(normalize_reader_idle_timeout_secs(1000), 600);
+
+    // A record written before these fields existed upgrades to the defaults.
+    let legacy: PluginSettings = serde_json::from_value(serde_json::json!({
+        "bunManualPath": "",
+        "npmRegistry": "https://registry.npmjs.org",
+    }))
+    .unwrap();
+    assert_eq!(legacy.reader_max_file_size_mb, 256);
+    assert_eq!(legacy.reader_job_timeout_secs, 1800);
+    assert_eq!(legacy.reader_idle_timeout_secs, 60);
+
+    // The single writer normalizes instead of persisting a stale value.
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let mut settings = PluginSettings::default();
+    settings.reader_max_file_size_mb = 5000;
+    settings.reader_job_timeout_secs = 10;
+    settings.reader_idle_timeout_secs = 0;
+    let saved = store::save_plugin_settings(&db, &settings).unwrap();
+    assert_eq!(saved.reader_max_file_size_mb, 4096);
+    assert_eq!(saved.reader_job_timeout_secs, 60);
+    assert_eq!(saved.reader_idle_timeout_secs, 10);
+    let stored = store::get_plugin_settings(&db).unwrap();
+    assert_eq!(stored.reader_max_file_size_mb, 4096);
+    assert_eq!(stored.reader_job_timeout_secs, 60);
+    assert_eq!(stored.reader_idle_timeout_secs, 10);
+}
+
+#[test]
+fn reader_limits_map_unlimited_settings_to_none() {
+    let mut settings = PluginSettings::default();
+    settings.reader_max_file_size_mb = 0;
+    settings.reader_job_timeout_secs = 0;
+    let unlimited = ReaderLimits::from_settings(&settings);
+    assert_eq!(unlimited.max_file_bytes, None);
+    assert_eq!(unlimited.timeouts.job, None);
+    // An unlimited job budget must not weaken the idle guard.
+    assert_eq!(unlimited.timeouts.idle, Duration::from_secs(60));
+
+    settings.reader_max_file_size_mb = 16;
+    settings.reader_job_timeout_secs = 120;
+    settings.reader_idle_timeout_secs = 15;
+    let bounded = ReaderLimits::from_settings(&settings);
+    assert_eq!(bounded.max_file_bytes, Some(16 * 1024 * 1024));
+    assert_eq!(bounded.timeouts.job, Some(Duration::from_secs(120)));
+    assert_eq!(bounded.timeouts.idle, Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn unlimited_reader_file_size_sends_the_wire_sentinel() {
+    let mut settings = PluginSettings::default();
+    settings.reader_max_file_size_mb = 0;
+    let workspace = test_workspace_with_settings("require_unlimited_max_bytes", settings);
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "big.jsonl", &"x".repeat(1024));
+    let roots = vec![dir_root("sessions", source_root.path())];
+
+    let mut session = open(&workspace, &roots).await.unwrap();
+    // The mock worker refuses the read unless `maxBytes` is exactly
+    // `Number.MAX_SAFE_INTEGER`, so a successful open proves the sentinel.
+    let stream = session.open_read("sessions", "big.jsonl").unwrap();
+    assert_eq!(stream.meta().size, 1024);
+    drop(stream);
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn configured_reader_file_size_limit_returns_resource_limit() {
+    let mut settings = PluginSettings::default();
+    settings.reader_max_file_size_mb = 16;
+    let workspace = test_workspace_with_settings("normal", settings);
+    let source_root = tempfile::tempdir().unwrap();
+    let oversized = vec![b'x'; 16 * 1024 * 1024 + 1];
+    fs::write(source_root.path().join("too-big.jsonl"), oversized).unwrap();
+    let roots = vec![dir_root("sessions", source_root.path())];
+
+    let mut session = open(&workspace, &roots).await.unwrap();
+    let error = session.open_read("sessions", "too-big.jsonl").unwrap_err();
+    assert_eq!(error.code(), "resource_limit");
+    assert!(
+        error.message().contains("configured reader limit"),
+        "{error}"
+    );
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn pinned_byte_limit_rejects_a_file_that_already_started_streaming() {
+    let workspace = test_workspace_with_max_file_bytes("normal", Some(4));
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "hello reader");
+    let roots = vec![dir_root("sessions", source_root.path())];
+
+    let mut session = open(&workspace, &roots).await.unwrap();
+    let error = session.open_read("sessions", "one.jsonl").unwrap_err();
+    assert_eq!(error.code(), "resource_limit");
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn job_without_a_total_budget_still_hits_the_idle_timeout() {
+    let workspace = test_workspace(
+        "hang_discover",
+        ReaderTimeouts {
+            handshake: Duration::from_secs(2),
+            idle: Duration::from_millis(250),
+            // No total budget: the idle guard is the only reclaim path.
+            job: None,
+            terminate: Duration::from_millis(300),
+        },
+    );
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "x");
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut session = open(&workspace, &roots).await.unwrap();
+
+    let started = Instant::now();
+    let error = session.discover("sessions", &[]).unwrap_err();
+    assert_eq!(error.code(), "timeout");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
 }

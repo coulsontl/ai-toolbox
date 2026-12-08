@@ -1,10 +1,10 @@
 use super::request_log;
 use super::types::{
-    normalize_pricing_model_source, CodexAuxTaskKind, GatewayModelStats, GatewayNativeToolRecord,
-    GatewayPaginatedRequestLogs, GatewayProviderStats, GatewayRequestLogDetail,
-    GatewayRequestLogFilters, GatewayRequestLogItem, GatewayRequestLogSummary,
-    GatewayStreamOutcome, GatewayUsageSummary, GatewayUsageSummaryByCli, GatewayUsageTool,
-    GatewayUsageTrendPoint, ProxyGatewaySettings,
+    normalize_pricing_model_source, CodexAuxTaskKind, GatewayDynamicUsageTool, GatewayModelStats,
+    GatewayNativeToolRecord, GatewayPaginatedRequestLogs, GatewayProviderStats,
+    GatewayRequestLogDetail, GatewayRequestLogFilters, GatewayRequestLogItem,
+    GatewayRequestLogSummary, GatewayStreamOutcome, GatewayUsageSummary, GatewayUsageSummaryByCli,
+    GatewayUsageTool, GatewayUsageToolFilter, GatewayUsageTrendPoint, ProxyGatewaySettings,
 };
 use crate::db::SqliteDbState;
 use chrono::{Duration, Local, TimeZone, Utc};
@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, ToSql};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
@@ -802,6 +802,7 @@ pub fn request_logs(
                     data_source: row.get(22)?,
                     trace_id: row.get(0)?,
                     cli_key,
+                    app_type: Some(app_type.clone()),
                     route_name: row.get(17)?,
                     method: row.get(18)?,
                     path: row.get(19)?,
@@ -904,7 +905,7 @@ pub fn usage_summary(
     db: &SqliteDbState,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<GatewayUsageSummary, String> {
     db.with_conn(|conn| {
@@ -942,22 +943,245 @@ pub fn usage_summary_by_cli(
 ) -> Result<Vec<GatewayUsageSummaryByCli>, String> {
     let mut items = Vec::new();
     for cli_key in GatewayUsageTool::all() {
-        let summary = usage_summary(db, start_date, end_date, Some(cli_key), include_session)?;
-        if summary.total_requests > 0
-            || summary.total_tokens > 0
-            || parse_decimal_or_default(&summary.total_cost_usd, Decimal::ZERO) != Decimal::ZERO
-        {
-            items.push(GatewayUsageSummaryByCli { cli_key, summary });
+        // The agent group is expanded into one row per plugin below; folding
+        // every agent into a single `agent:` row would hide their names.
+        if cli_key == GatewayUsageTool::Agent {
+            continue;
+        }
+        let summary = usage_summary(
+            db,
+            start_date,
+            end_date,
+            Some(&GatewayUsageToolFilter::BuiltIn(cli_key)),
+            include_session,
+        )?;
+        if summary_has_usage(&summary) {
+            items.push(GatewayUsageSummaryByCli {
+                cli_key,
+                app_type: Some(cli_key.as_str().to_string()),
+                summary,
+            });
+        }
+    }
+    for agent_id in collect_agent_usage_ids(db, start_date, end_date, include_session)? {
+        let filter = GatewayUsageToolFilter::Agent(agent_id);
+        let summary = usage_summary(db, start_date, end_date, Some(&filter), include_session)?;
+        if summary_has_usage(&summary) {
+            items.push(GatewayUsageSummaryByCli {
+                cli_key: GatewayUsageTool::Agent,
+                app_type: Some(filter.as_app_type()),
+                summary,
+            });
         }
     }
     Ok(items)
+}
+
+fn summary_has_usage(summary: &GatewayUsageSummary) -> bool {
+    summary.total_requests > 0
+        || summary.total_tokens > 0
+        || parse_decimal_or_default(&summary.total_cost_usd, Decimal::ZERO) != Decimal::ZERO
+}
+
+/// Plugin agent ids that have usage in the request detail or daily rollups.
+///
+/// The caller turns each id into its own summary row; collapsing them into the
+/// wildcard `agent:%` filter would merge unrelated plugins.
+fn collect_agent_usage_ids(
+    db: &SqliteDbState,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    include_session: bool,
+) -> Result<BTreeSet<String>, String> {
+    let keys =
+        db.with_conn(|conn| collect_agent_usage_keys(conn, start_date, end_date, include_session))?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| key.strip_prefix("agent:").map(str::to_string))
+        .collect())
+}
+
+/// `agent:<id>` keys present in either usage table, validated and sorted.
+fn collect_agent_usage_keys(
+    conn: &Connection,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    include_session: bool,
+) -> Result<BTreeSet<String>, String> {
+    let mut keys = BTreeSet::new();
+
+    let mut params = Vec::<Box<dyn ToSql>>::new();
+    let mut conditions = vec!["app_type LIKE 'agent:%'".to_string()];
+    if let Some(start) = start_date {
+        conditions.push(format!("created_at >= ?{}", params.len() + 1));
+        params.push(Box::new(start));
+    }
+    if let Some(end) = end_date {
+        conditions.push(format!("created_at <= ?{}", params.len() + 1));
+        params.push(Box::new(end));
+    }
+    if !include_session {
+        conditions.push("COALESCE(data_source, 'proxy') <> 'session'".to_string());
+    }
+    let detail_sql = format!(
+        "SELECT DISTINCT app_type FROM proxy_request_logs WHERE {}",
+        conditions.join(" AND ")
+    );
+    {
+        let refs = to_param_refs(&params);
+        let mut stmt = conn
+            .prepare(&detail_sql)
+            .map_err(|error| format!("Failed to prepare agent usage key query: {error}"))?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Failed to query agent usage keys: {error}"))?;
+        for row in rows {
+            let app_type =
+                row.map_err(|error| format!("Failed to read agent usage key: {error}"))?;
+            if let Some(key) = normalized_agent_usage_key(&app_type) {
+                keys.insert(key);
+            }
+        }
+    }
+
+    let mut params = Vec::<Box<dyn ToSql>>::new();
+    let mut conditions = vec!["app_type LIKE 'agent:%'".to_string()];
+    if let Some(start) = start_date {
+        conditions.push(format!(
+            "date >= date(?{}, 'unixepoch', 'localtime')",
+            params.len() + 1
+        ));
+        params.push(Box::new(start));
+    }
+    if let Some(end) = end_date {
+        conditions.push(format!(
+            "date <= date(?{}, 'unixepoch', 'localtime')",
+            params.len() + 1
+        ));
+        params.push(Box::new(end));
+    }
+    if !include_session {
+        conditions.push(session_usage_rollup_condition(None));
+    }
+    let rollup_sql = format!(
+        "SELECT DISTINCT app_type FROM usage_daily_rollups WHERE {}",
+        conditions.join(" AND ")
+    );
+    {
+        let refs = to_param_refs(&params);
+        let mut stmt = conn
+            .prepare(&rollup_sql)
+            .map_err(|error| format!("Failed to prepare agent rollup key query: {error}"))?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Failed to query agent rollup keys: {error}"))?;
+        for row in rows {
+            let app_type =
+                row.map_err(|error| format!("Failed to read agent rollup key: {error}"))?;
+            if let Some(key) = normalized_agent_usage_key(&app_type) {
+                keys.insert(key);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// A valid `agent:<id>` app_type, kept verbatim; anything else is ignored.
+fn normalized_agent_usage_key(app_type: &str) -> Option<String> {
+    app_type
+        .strip_prefix("agent:")
+        .filter(|id| crate::plugins::agent_rt::is_valid_agent_id(id))
+        .map(|_| app_type.to_string())
+}
+
+/// Plugin CLI agents the usage UI can offer as filters.
+///
+/// Installed agents come first in registration order, named from their
+/// manifest. Ids that only exist in historical usage follow: the plugin may be
+/// uninstalled, but its statistics must stay visible and selectable under the
+/// raw id (`installed = false`, name falls back to the id). An agent whose
+/// `gateway.usageGroup` routes its rows into a built-in tool (Antigravity, …)
+/// is skipped when it has no `agent:<id>` rows of its own, so it is not also
+/// listed as a separate dynamic tool.
+pub fn list_dynamic_usage_tools(
+    db: &SqliteDbState,
+    agents: &[crate::plugins::agent_rt::AgentManifest],
+    include_session: bool,
+) -> Result<Vec<GatewayDynamicUsageTool>, String> {
+    let usage_keys =
+        db.with_conn(|conn| collect_agent_usage_keys(conn, None, None, include_session))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for agent in agents {
+        if !seen.insert(agent.id.clone()) {
+            continue;
+        }
+        let key = agent.cli_key();
+        if let Some(group) = agent.gateway.usage_group.as_deref() {
+            if let Some(tool) = builtin_usage_tool_from_app_type(group) {
+                if tool != GatewayUsageTool::Agent && !usage_keys.contains(&key) {
+                    continue;
+                }
+            }
+        }
+        let (zh_name, en_name) = localized_agent_names(agent.name_i18n.as_ref());
+        items.push(GatewayDynamicUsageTool {
+            has_usage: usage_keys.contains(&key),
+            key,
+            agent_id: agent.id.clone(),
+            name: agent.name.clone(),
+            zh_name,
+            en_name,
+            installed: true,
+        });
+    }
+    for key in &usage_keys {
+        let Some(agent_id) = key.strip_prefix("agent:") else {
+            continue;
+        };
+        if !seen.insert(agent_id.to_string()) {
+            continue;
+        }
+        items.push(GatewayDynamicUsageTool {
+            key: key.clone(),
+            agent_id: agent_id.to_string(),
+            name: agent_id.to_string(),
+            zh_name: None,
+            en_name: None,
+            installed: false,
+            has_usage: true,
+        });
+    }
+    Ok(items)
+}
+
+fn builtin_usage_tool_from_app_type(app_type: &str) -> Option<GatewayUsageTool> {
+    GatewayUsageTool::all()
+        .into_iter()
+        .find(|tool| tool.as_str() == app_type)
+}
+
+fn localized_agent_names(
+    value: Option<&crate::plugins::agent_rt::AgentLocalizedText>,
+) -> (Option<String>, Option<String>) {
+    match value {
+        Some(crate::plugins::agent_rt::AgentLocalizedText::Localized { zh, en }) => {
+            (non_empty_trimmed(zh), non_empty_trimmed(en))
+        }
+        _ => (None, None),
+    }
+}
+
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn usage_trends(
     db: &SqliteDbState,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<Vec<GatewayUsageTrendPoint>, String> {
     db.with_conn(|conn| {
@@ -1052,7 +1276,7 @@ pub fn provider_stats(
     db: &SqliteDbState,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<Vec<GatewayProviderStats>, String> {
     db.with_conn(|conn| {
@@ -1134,6 +1358,7 @@ pub fn provider_stats(
                 let cli_key = cli_key_from_app_type(&app_type)?;
                 Some(GatewayProviderStats {
                     cli_key,
+                    app_type: Some(app_type.clone()),
                     provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
                         .map(str::to_string),
                     provider_id,
@@ -1155,7 +1380,7 @@ pub fn model_stats(
     db: &SqliteDbState,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<Vec<GatewayModelStats>, String> {
     db.with_conn(|conn| {
@@ -1264,6 +1489,7 @@ pub fn model_stats(
                     });
                 Some(GatewayModelStats {
                     cli_key,
+                    app_type: Some(app_type),
                     model,
                     request_count: item.request_count,
                     total_tokens: item.total_tokens,
@@ -1288,7 +1514,7 @@ pub fn project_stats(
     db: &SqliteDbState,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<Vec<super::types::GatewayProjectStats>, String> {
     if !include_session {
@@ -1364,6 +1590,9 @@ pub fn project_stats(
             if let Some(cli_key) = cli_key_from_app_type(&app_type) {
                 item.cli_keys.insert(cli_key);
             }
+            if let Some(key) = normalized_usage_app_type(&app_type) {
+                item.app_types.insert(key);
+            }
             item.observe_last_active(last_active);
         }
 
@@ -1395,6 +1624,11 @@ pub fn project_stats(
                     keys.sort_by_key(|key| key.as_str());
                     keys
                 },
+                app_types: {
+                    let mut keys = item.app_types.into_iter().collect::<Vec<_>>();
+                    keys.sort();
+                    keys
+                },
                 last_active: item.last_active,
             })
             .collect::<Vec<_>>();
@@ -1416,6 +1650,7 @@ struct ProjectAccumulator {
     total_cost: Decimal,
     models: HashMap<String, u64>,
     cli_keys: std::collections::HashSet<GatewayUsageTool>,
+    app_types: std::collections::HashSet<String>,
     last_active: Option<String>,
 }
 
@@ -1435,7 +1670,7 @@ fn merge_project_rollups(
     accumulators: &mut HashMap<String, ProjectAccumulator>,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
 ) -> Result<(), String> {
     let mut params = Vec::<Box<dyn ToSql>>::new();
     let mut conditions = vec!["r.provider_id = 'session'".to_string()];
@@ -1499,6 +1734,9 @@ fn merge_project_rollups(
         if let Some(cli_key) = cli_key_from_app_type(&app_type) {
             item.cli_keys.insert(cli_key);
         }
+        if let Some(key) = normalized_usage_app_type(&app_type) {
+            item.app_types.insert(key);
+        }
         item.observe_last_active(last_active);
     }
     Ok(())
@@ -1514,7 +1752,7 @@ pub fn data_source_breakdown(
         let where_clause = build_stats_where(
             input.start_unix_secs,
             input.end_unix_secs,
-            input.cli_key,
+            input.cli_key.as_ref(),
             "l",
             include_session,
             &mut params,
@@ -1556,7 +1794,7 @@ fn merge_rollup_trends(
     trend_map: &mut std::collections::BTreeMap<String, TrendAccumulator>,
     start: i64,
     end: i64,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<(), String> {
     let mut params = Vec::<Box<dyn ToSql>>::new();
@@ -1628,7 +1866,7 @@ fn merge_rollup_provider_stats(
     stats_map: &mut HashMap<(String, String), StatsAccumulator>,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<(), String> {
     let mut params = Vec::<Box<dyn ToSql>>::new();
@@ -1708,7 +1946,7 @@ fn merge_rollup_model_stats(
     stats_map: &mut HashMap<(String, String), StatsAccumulator>,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<(), String> {
     let mut params = Vec::<Box<dyn ToSql>>::new();
@@ -1795,7 +2033,7 @@ fn rollup_summary(
     conn: &Connection,
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<SummaryAccumulator, String> {
     let mut params: Vec<Box<dyn ToSql>> = Vec::new();
@@ -1995,7 +2233,7 @@ fn build_detail_where(
             source.to_string(),
         );
     }
-    if let Some(cli_key) = filters.cli_key {
+    if let Some(cli_key) = filters.cli_key.as_ref() {
         push_app_type_filter(&mut conditions, params, "l.app_type", cli_key);
     }
     if let Some(status_code) = filters.status_code {
@@ -2107,7 +2345,7 @@ fn build_detail_where(
 fn build_stats_where(
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     alias: &str,
     include_session: bool,
     params: &mut Vec<Box<dyn ToSql>>,
@@ -2136,7 +2374,7 @@ fn session_usage_rollup_condition(alias: Option<&str>) -> String {
 fn build_usage_stats_where(
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     alias: &str,
     include_compact: bool,
     include_session: bool,
@@ -2153,7 +2391,7 @@ fn build_usage_stats_where(
 fn build_stats_conditions(
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     alias: &str,
     params: &mut Vec<Box<dyn ToSql>>,
 ) -> Vec<String> {
@@ -2192,7 +2430,7 @@ fn append_static_where_condition(where_clause: &mut String, condition: &str) {
 fn build_rollup_where(
     start_date: Option<i64>,
     end_date: Option<i64>,
-    cli_key: Option<GatewayUsageTool>,
+    cli_key: Option<&GatewayUsageToolFilter>,
     alias: Option<&str>,
     include_session: bool,
     params: &mut Vec<Box<dyn ToSql>>,
@@ -2340,27 +2578,34 @@ fn push_condition<T: ToSql + 'static>(
 ///
 /// Plugin CLI agents write `app_type = "agent:<id>"` (or a manifest
 /// `usage_group`). A static `IN (...)` cannot match every agent id, so the
-/// agent group uses a prefix match instead.
+/// agent group uses a prefix match; one exact plugin agent is matched by value.
 fn push_app_type_filter(
     conditions: &mut Vec<String>,
     params: &mut Vec<Box<dyn ToSql>>,
     column: &str,
-    tool: GatewayUsageTool,
+    tool: &GatewayUsageToolFilter,
 ) {
-    if tool == GatewayUsageTool::Agent {
-        conditions.push(format!("{column} LIKE 'agent:%'"));
-        return;
+    match tool {
+        GatewayUsageToolFilter::Agent(id) => {
+            params.push(Box::new(format!("agent:{id}")));
+            conditions.push(format!("{column} = ?{}", params.len()));
+        }
+        GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Agent) => {
+            conditions.push(format!("{column} LIKE 'agent:%'"));
+        }
+        GatewayUsageToolFilter::BuiltIn(tool) => {
+            let values = app_type_filter_values(*tool);
+            let placeholders = values
+                .iter()
+                .map(|value| {
+                    params.push(Box::new(value.to_string()));
+                    format!("?{}", params.len())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            conditions.push(format!("{column} IN ({placeholders})"));
+        }
     }
-    let values = app_type_filter_values(tool);
-    let placeholders = values
-        .iter()
-        .map(|value| {
-            params.push(Box::new(value.to_string()));
-            format!("?{}", params.len())
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    conditions.push(format!("{column} IN ({placeholders})"));
 }
 
 /// Resolve `(app_type, provider_id) -> display name` for the usage tables.
@@ -2552,7 +2797,7 @@ fn load_custom_channel_provider_names(
 /// tellable apart in the table. Both belong to the same reported tool, so the
 /// takeover spelling is folded back onto it here; without this the gateway's
 /// own requests for those CLIs would be dropped from every list and statistic.
-fn cli_key_from_app_type(app_type: &str) -> Option<GatewayUsageTool> {
+pub(crate) fn cli_key_from_app_type(app_type: &str) -> Option<GatewayUsageTool> {
     if let Some(tool) = GatewayUsageTool::all()
         .into_iter()
         .find(|tool| tool.as_str() == app_type)
@@ -2566,6 +2811,23 @@ fn cli_key_from_app_type(app_type: &str) -> Option<GatewayUsageTool> {
         "workbuddy_desktop" => Some(GatewayUsageTool::Workbuddy),
         "codebuddy_cli" => Some(GatewayUsageTool::Codebuddy),
         _ => None,
+    }
+}
+
+/// Normalize a stored `app_type` into the key the UI can filter on.
+///
+/// A valid plugin agent keeps its exact `agent:<id>`; built-in spellings fold
+/// back onto `GatewayUsageTool::as_str()` (so `workbuddy_desktop` becomes
+/// `workbuddy`). Unknown or malformed agent ids are skipped instead of being
+/// reported as the generic `agent` bucket.
+fn normalized_usage_app_type(app_type: &str) -> Option<String> {
+    if let Some(id) = app_type.strip_prefix("agent:") {
+        return crate::plugins::agent_rt::is_valid_agent_id(id)
+            .then(|| app_type.to_string());
+    }
+    match cli_key_from_app_type(app_type) {
+        Some(GatewayUsageTool::Agent) | None => None,
+        Some(tool) => Some(tool.as_str().to_string()),
     }
 }
 
@@ -3862,7 +4124,7 @@ mod tests {
         let logs = request_logs(
             &db,
             &GatewayRequestLogFilters {
-                cli_key: Some(GatewayCliKey::Claude.into()),
+                cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
                 provider_name: Some("Alpha".to_string()),
                 model: Some("sonnet".to_string()),
                 status_code: Some(200),
@@ -3986,7 +4248,7 @@ mod tests {
         .unwrap();
 
         let filters = GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Workbuddy),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)),
             ..Default::default()
         };
         let logs = request_logs(&db, &filters, 0, 100, true).expect("filtered request logs");
@@ -4002,7 +4264,7 @@ mod tests {
             "both app_type spellings belong to the Workbuddy filter"
         );
 
-        let summary = usage_summary(&db, None, None, Some(GatewayUsageTool::Workbuddy), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)), true)
             .expect("filtered usage summary");
         assert_eq!(summary.total_requests, 2, "the summary agrees with the list");
     }
@@ -4032,7 +4294,7 @@ mod tests {
         record_request_summary(&db, &settings, &grouped).expect("record grouped agent row");
 
         let filters = GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Agent),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Agent)),
             ..Default::default()
         };
         let logs = request_logs(&db, &filters, 0, 100, true).expect("agent request logs");
@@ -4044,12 +4306,12 @@ mod tests {
         trace_ids.sort_unstable();
         assert_eq!(trace_ids, vec!["trace-agent-community", "trace-agent-ungrouped"]);
 
-        let summary = usage_summary(&db, None, None, Some(GatewayUsageTool::Agent), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Agent)), true)
             .expect("agent usage summary");
         assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.total_tokens, 25);
 
-        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Agent), true)
+        let providers = provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Agent)), true)
             .expect("agent provider stats");
         assert_eq!(
             providers
@@ -4060,7 +4322,7 @@ mod tests {
         );
 
         let grouped_summary =
-            usage_summary(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
+            usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Antigravity)), true)
                 .expect("grouped agent summary");
         assert_eq!(grouped_summary.total_requests, 1);
         assert_eq!(grouped_summary.total_tokens, 6);
@@ -4084,7 +4346,7 @@ mod tests {
         record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
             .expect("record agent request");
 
-        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Agent), true)
+        let providers = provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Agent)), true)
             .expect("agent provider stats");
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].provider_name.as_deref(), Some("Aider Channel"));
@@ -4114,7 +4376,7 @@ mod tests {
         record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
             .expect("record grouped agent request");
 
-        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
+        let providers = provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Antigravity)), true)
             .expect("grouped provider stats");
         assert_eq!(providers.len(), 1);
         assert_eq!(
@@ -4152,7 +4414,7 @@ mod tests {
         record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
             .expect("record antigravity request");
 
-        let providers = provider_stats(&db, None, None, Some(GatewayUsageTool::Antigravity), true)
+        let providers = provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Antigravity)), true)
             .expect("antigravity provider stats");
         assert_eq!(providers.len(), 1);
         assert_eq!(
@@ -4916,7 +5178,7 @@ mod tests {
         )
         .expect("record grok summary");
 
-        let provider_rows = provider_stats(&db, None, None, Some(GatewayCliKey::Grok.into()), true)
+        let provider_rows = provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Grok))), true)
             .expect("provider stats");
         assert_eq!(provider_rows.len(), 1);
         assert_eq!(provider_rows[0].provider_id, "provider-grok");
@@ -4956,7 +5218,7 @@ mod tests {
             &db,
             None,
             None,
-            Some(GatewayCliKey::Antigravity.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Antigravity))),
             true,
         )
         .expect("provider stats");
@@ -5000,7 +5262,7 @@ mod tests {
             "Kimi request rows must not be dropped and must resolve display names from kimi_provider"
         );
 
-        let provider_rows = provider_stats(&db, None, None, Some(GatewayCliKey::Kimi.into()), true)
+        let provider_rows = provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Kimi))), true)
             .expect("provider stats");
         assert_eq!(provider_rows.len(), 1);
         assert_eq!(
@@ -5026,7 +5288,7 @@ mod tests {
         )
         .expect("record error");
 
-        let summary = usage_summary(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("summary");
         assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.total_input_tokens, 18);
@@ -5035,7 +5297,7 @@ mod tests {
         assert_eq!(summary.success_rate, 50.0);
 
         let provider_rows =
-            provider_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+            provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
                 .expect("provider stats");
         assert_eq!(provider_rows.len(), 1);
         assert_eq!(
@@ -5045,7 +5307,7 @@ mod tests {
         assert_eq!(provider_rows[0].request_count, 2);
         assert_eq!(provider_rows[0].success_rate, 50.0);
 
-        let model_rows = model_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let model_rows = model_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("model stats");
         assert_eq!(model_rows.len(), 1);
         assert_eq!(model_rows[0].request_count, 2);
@@ -5087,7 +5349,7 @@ mod tests {
         })
         .expect("insert session placeholder row");
 
-        let model_rows = model_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let model_rows = model_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("model stats");
         assert_eq!(model_rows.len(), 1);
         assert_eq!(model_rows[0].request_count, 2);
@@ -5178,7 +5440,7 @@ mod tests {
             .expect("request logs");
         assert_eq!(logs.total, 6);
 
-        let summary = usage_summary(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("summary");
         assert_eq!(summary.total_requests, 3);
         assert_eq!(summary.total_input_tokens, 17);
@@ -5187,14 +5449,14 @@ mod tests {
         assert_eq!(summary.success_rate, 100.0);
 
         let provider_rows =
-            provider_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+            provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
                 .expect("provider stats");
         assert_eq!(provider_rows.len(), 1);
         assert_eq!(provider_rows[0].provider_id, "provider-alpha");
         assert_eq!(provider_rows[0].request_count, 3);
         assert_eq!(provider_rows[0].total_tokens, 25);
 
-        let model_rows = model_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let model_rows = model_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("model stats");
         let model_map = model_rows
             .iter()
@@ -5244,7 +5506,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("trends");
@@ -5292,7 +5554,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("summary");
@@ -5304,7 +5566,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("provider stats");
@@ -5316,7 +5578,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("model stats");
@@ -5360,7 +5622,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("trends");
@@ -5431,12 +5693,12 @@ mod tests {
             ]
         );
 
-        let summary = usage_summary(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("summary from rollups");
         assert_eq!(summary.total_requests, 3);
         assert_eq!(summary.total_tokens, 25);
 
-        let model_rows = model_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let model_rows = model_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("model stats");
         let model_map = model_rows
             .iter()
@@ -5776,7 +6038,7 @@ mod tests {
         let claude_sources = data_source_breakdown(
             &db,
             DataSourceBreakdownInput {
-                cli_key: Some(GatewayCliKey::Claude.into()),
+                cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
                 ..DataSourceBreakdownInput::default()
             },
             true,
@@ -5822,7 +6084,7 @@ mod tests {
             detail.summary.cache_read_tokens = Some(read);
             record_request_summary(&db, &settings, &detail).expect("record cache usage");
             let rows =
-                provider_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true).unwrap();
+                provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true).unwrap();
             let row = rows
                 .iter()
                 .find(|row| row.provider_id == provider_id)
@@ -5871,7 +6133,7 @@ mod tests {
             record_request_summary(&db, &settings, &detail).unwrap();
         }
         let all_rows =
-            provider_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true).unwrap();
+            provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true).unwrap();
         let alpha = all_rows
             .iter()
             .find(|row| row.provider_id == "provider-alpha")
@@ -5891,7 +6153,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .unwrap();
@@ -5905,7 +6167,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Codex.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Codex))),
             true,
         )
         .unwrap();
@@ -5915,7 +6177,7 @@ mod tests {
         db.with_conn(|conn| rollup_and_prune(conn, 30))
             .expect("roll older details into history");
         let rolled =
-            provider_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true).unwrap();
+            provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true).unwrap();
         let alpha = rolled
             .iter()
             .find(|row| row.provider_id == "provider-alpha")
@@ -6159,7 +6421,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("summary");
@@ -6171,7 +6433,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("provider stats");
@@ -6189,7 +6451,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("model stats");
@@ -6202,7 +6464,7 @@ mod tests {
             &db,
             Some(start),
             Some(end),
-            Some(GatewayCliKey::Claude.into()),
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))),
             true,
         )
         .expect("trends");
@@ -6407,14 +6669,14 @@ mod tests {
         incomplete.summary.success = false;
         record_request_summary(&db, &settings, &incomplete).expect("record incomplete");
 
-        let summary = usage_summary(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("summary");
         assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.success_rate, 50.0);
 
         // Provider stats must agree.
         let provider_rows =
-            provider_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+            provider_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
                 .expect("provider stats");
         assert_eq!(provider_rows[0].request_count, 2);
         assert_eq!(provider_rows[0].success_rate, 50.0);
@@ -6436,7 +6698,7 @@ mod tests {
         failed.summary.success = false;
         record_request_summary(&db, &settings, &failed).expect("record failed");
 
-        let summary = usage_summary(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let summary = usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("summary");
         assert_eq!(summary.success_rate, 50.0);
     }
@@ -6506,7 +6768,7 @@ mod tests {
         })
         .expect("insert rollup");
 
-        let model_rows = model_stats(&db, None, None, Some(GatewayCliKey::Claude.into()), true)
+        let model_rows = model_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude))), true)
             .expect("model stats");
         let by_model = model_rows
             .iter()
@@ -6627,5 +6889,397 @@ mod tests {
         let truncated = truncate_error_message_for_db(&long);
         assert_eq!(truncated.chars().count(), MAX_DB_ERROR_MESSAGE_CHARS + 3);
         assert!(truncated.ends_with("..."));
+    }
+
+    fn insert_usage_rollup(
+        db: &SqliteDbState,
+        date: &str,
+        app_type: &str,
+        provider_id: &str,
+        model: &str,
+        project_path: &str,
+        request_count: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, project_path,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_cost_usd,
+                    avg_latency_ms, latency_sample_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, 0, 0, ?9, 0, ?6)",
+                params![
+                    date,
+                    app_type,
+                    provider_id,
+                    model,
+                    project_path,
+                    request_count as i64,
+                    input_tokens as i64,
+                    output_tokens as i64,
+                    cost,
+                ],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert usage rollup");
+    }
+
+    /// The usage filter accepts a built-in spelling and one exact agent key, and
+    /// rejects anything that could not be an `app_type`.
+    #[test]
+    fn usage_tool_filter_serializes_built_in_and_agent_keys() {
+        let built_in: GatewayUsageToolFilter = serde_json::from_value(json!("claude")).unwrap();
+        assert_eq!(
+            built_in,
+            GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Claude)
+        );
+        assert_eq!(serde_json::to_value(&built_in).unwrap(), json!("claude"));
+
+        let agent: GatewayUsageToolFilter = serde_json::from_value(json!("agent:aider")).unwrap();
+        assert_eq!(agent, GatewayUsageToolFilter::Agent("aider".to_string()));
+        assert_eq!(agent.as_app_type(), "agent:aider");
+        assert_eq!(agent.agent_id(), Some("aider"));
+        assert_eq!(serde_json::to_value(&agent).unwrap(), json!("agent:aider"));
+
+        assert!(serde_json::from_value::<GatewayUsageToolFilter>(json!("agent:../bad")).is_err());
+        assert!(serde_json::from_value::<GatewayUsageToolFilter>(json!("agent:")).is_err());
+        assert!(serde_json::from_value::<GatewayUsageToolFilter>(json!("not-a-tool")).is_err());
+    }
+
+    /// Two plugin agents must never be folded together: each filter selects only
+    /// its own detail and rollup rows, and the DTOs keep the exact `app_type`.
+    #[test]
+    fn plugin_agent_usage_stays_separate_in_summaries_and_filters() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings {
+            log_retention_days: 0,
+            ..Default::default()
+        };
+        let alpha_filter = GatewayUsageToolFilter::Agent("alpha".to_string());
+        let beta_filter = GatewayUsageToolFilter::Agent("beta".to_string());
+
+        let mut alpha = make_detail("trace-alpha", "provider-alpha", 200, 10, 5);
+        alpha.summary.app_type_override = Some("agent:alpha".to_string());
+        record_request_summary(&db, &settings, &alpha).expect("record alpha");
+        let mut beta = make_detail("trace-beta", "provider-beta", 200, 4, 2);
+        beta.summary.app_type_override = Some("agent:beta".to_string());
+        record_request_summary(&db, &settings, &beta).expect("record beta");
+
+        insert_usage_rollup(
+            &db,
+            "2026-05-18",
+            "agent:alpha",
+            "provider-alpha",
+            "alpha-rollup-model",
+            "",
+            2,
+            20,
+            10,
+            "0.100000",
+        );
+        insert_usage_rollup(
+            &db,
+            "2026-05-18",
+            "agent:beta",
+            "provider-beta",
+            "beta-rollup-model",
+            "",
+            1,
+            6,
+            3,
+            "0.050000",
+        );
+
+        let by_cli = usage_summary_by_cli(&db, None, None, true).expect("summary by cli");
+        let agent_rows = by_cli
+            .iter()
+            .filter(|row| row.cli_key == GatewayUsageTool::Agent)
+            .collect::<Vec<_>>();
+        assert_eq!(agent_rows.len(), 2, "each plugin gets its own row");
+        let alpha_row = agent_rows
+            .iter()
+            .find(|row| row.app_type.as_deref() == Some("agent:alpha"))
+            .expect("alpha summary row");
+        assert_eq!(alpha_row.summary.total_requests, 3);
+        assert_eq!(alpha_row.summary.total_tokens, 45);
+        let beta_row = agent_rows
+            .iter()
+            .find(|row| row.app_type.as_deref() == Some("agent:beta"))
+            .expect("beta summary row");
+        assert_eq!(beta_row.summary.total_requests, 2);
+        assert_eq!(beta_row.summary.total_tokens, 15);
+
+        let alpha_summary = usage_summary(&db, None, None, Some(&alpha_filter), true)
+            .expect("alpha usage summary");
+        assert_eq!(alpha_summary.total_requests, 3);
+        assert_eq!(alpha_summary.total_tokens, 45);
+
+        let alpha_providers = provider_stats(&db, None, None, Some(&alpha_filter), true)
+            .expect("alpha provider stats");
+        assert_eq!(alpha_providers.len(), 1);
+        assert_eq!(alpha_providers[0].provider_id, "provider-alpha");
+        assert_eq!(alpha_providers[0].app_type.as_deref(), Some("agent:alpha"));
+        assert_eq!(alpha_providers[0].request_count, 3);
+
+        let beta_providers = provider_stats(&db, None, None, Some(&beta_filter), true)
+            .expect("beta provider stats");
+        assert_eq!(beta_providers.len(), 1);
+        assert_eq!(beta_providers[0].provider_id, "provider-beta");
+        assert_eq!(beta_providers[0].app_type.as_deref(), Some("agent:beta"));
+        assert_eq!(beta_providers[0].request_count, 2);
+
+        let alpha_models =
+            model_stats(&db, None, None, Some(&alpha_filter), true).expect("alpha model stats");
+        assert!(!alpha_models.is_empty());
+        assert!(alpha_models
+            .iter()
+            .all(|row| row.app_type.as_deref() == Some("agent:alpha")));
+        assert!(alpha_models
+            .iter()
+            .any(|row| row.model == "alpha-rollup-model"));
+        assert!(alpha_models
+            .iter()
+            .all(|row| row.model != "beta-rollup-model"));
+
+        let filters = GatewayRequestLogFilters {
+            cli_key: Some(alpha_filter.clone()),
+            ..Default::default()
+        };
+        let logs = request_logs(&db, &filters, 0, 100, true).expect("alpha request logs");
+        assert_eq!(logs.total, 1);
+        assert_eq!(logs.data[0].trace_id, "trace-alpha");
+        assert_eq!(logs.data[0].app_type.as_deref(), Some("agent:alpha"));
+
+        let all_logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 100, true)
+            .expect("unfiltered request logs");
+        assert!(all_logs
+            .data
+            .iter()
+            .any(|row| row.app_type.as_deref() == Some("agent:beta")));
+    }
+
+    /// Project stats normalize the exact tool key and honor the agent filter in
+    /// both the live rows and the archived rollups.
+    #[test]
+    fn project_stats_keeps_exact_agent_keys_and_filters_one_plugin() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings {
+            log_retention_days: 0,
+            ..Default::default()
+        };
+        for (trace_id, app_type, project) in [
+            ("trace-alpha-project", "agent:alpha", "/work/alpha"),
+            ("trace-beta-project", "agent:beta", "/work/beta"),
+            ("trace-claude-project", "claude", "/work/alpha"),
+        ] {
+            let mut detail = make_detail(trace_id, "provider-alpha", 200, 10, 5);
+            if app_type != "claude" {
+                detail.summary.app_type_override = Some(app_type.to_string());
+            }
+            record_request_summary(&db, &settings, &detail).expect("record project row");
+            set_request_data_source(&db, trace_id, "session");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE proxy_request_logs SET project_path = ?1 WHERE request_id = ?2",
+                    params![project, trace_id],
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            })
+            .expect("attach project path");
+        }
+        insert_usage_rollup(
+            &db,
+            "2026-05-18",
+            "agent:alpha",
+            "session",
+            "alpha-model",
+            "/work/alpha",
+            2,
+            20,
+            10,
+            "0.100000",
+        );
+
+        let all = project_stats(&db, None, None, None, true).expect("project stats");
+        let alpha_project = all
+            .iter()
+            .find(|row| row.project_path == "/work/alpha")
+            .expect("alpha project");
+        assert_eq!(
+            alpha_project.app_types,
+            vec!["agent:alpha".to_string(), "claude".to_string()]
+        );
+        let beta_project = all
+            .iter()
+            .find(|row| row.project_path == "/work/beta")
+            .expect("beta project");
+        assert_eq!(beta_project.app_types, vec!["agent:beta".to_string()]);
+
+        let alpha_filter = GatewayUsageToolFilter::Agent("alpha".to_string());
+        let filtered = project_stats(&db, None, None, Some(&alpha_filter), true)
+            .expect("filtered project stats");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].project_path, "/work/alpha");
+        assert_eq!(filtered[0].app_types, vec!["agent:alpha".to_string()]);
+        assert_eq!(filtered[0].request_count, 3);
+    }
+
+    fn test_agent_manifest(
+        home: &std::path::Path,
+        id: &str,
+        name: serde_json::Value,
+        usage_group: Option<&str>,
+    ) -> crate::plugins::agent_rt::AgentManifest {
+        let root = home.join(format!("package-{id}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = root.join("agent.js");
+        std::fs::write(&entry, "export const agent = {}").unwrap();
+        let mut value = json!({
+            "id": id,
+            "name": name,
+            "config": "~/.demo/config.json",
+        });
+        if let Some(group) = usage_group {
+            value["gateway"] = json!({ "usageGroup": group });
+        }
+        crate::plugins::agent_rt::manifest_from_agent_value(
+            &root,
+            &entry,
+            &value,
+            home,
+            crate::plugins::agent_rt::AgentSource::Plugin("test-package".to_string()),
+            "1.0.0".to_string(),
+        )
+        .expect("agent manifest")
+    }
+
+    /// Installed agents come first with manifest names; ids that only remain in
+    /// history follow with their raw id. `usageGroup`-only agents are skipped and
+    /// session-only history is hidden when the session toggle is off.
+    #[test]
+    fn dynamic_usage_tools_list_installed_and_historical_agents() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings {
+            log_retention_days: 0,
+            ..Default::default()
+        };
+        let home = tempfile::tempdir().expect("temp home");
+
+        let alpha_manifest = test_agent_manifest(
+            home.path(),
+            "alpha",
+            json!({ "zh": "阿尔法", "en": "Alpha Tool" }),
+            None,
+        );
+        let antigravity_manifest = test_agent_manifest(
+            home.path(),
+            "antigravity_app",
+            json!("Antigravity App"),
+            Some("antigravity"),
+        );
+        let gamma_manifest = test_agent_manifest(
+            home.path(),
+            "gamma",
+            json!("Gamma Tool"),
+            None,
+        );
+
+        let mut alpha_usage = make_detail("trace-installed-alpha", "provider-alpha", 200, 10, 5);
+        alpha_usage.summary.app_type_override = Some("agent:alpha".to_string());
+        record_request_summary(&db, &settings, &alpha_usage).expect("record alpha usage");
+
+        let mut historical = make_detail("trace-legacy-cli", "provider-legacy", 200, 3, 2);
+        historical.summary.app_type_override = Some("agent:legacy-cli".to_string());
+        record_request_summary(&db, &settings, &historical).expect("record legacy usage");
+
+        let mut session_only = make_detail("trace-session-only", "provider-session", 200, 1, 1);
+        session_only.summary.app_type_override = Some("agent:session-only".to_string());
+        record_request_summary(&db, &settings, &session_only).expect("record session usage");
+        set_request_data_source(&db, "trace-session-only", "session");
+
+        insert_usage_rollup(
+            &db,
+            "2026-05-18",
+            "agent:rollup-only",
+            "provider-rollup",
+            "rollup-model",
+            "",
+            1,
+            8,
+            4,
+            "0.010000",
+        );
+        insert_usage_rollup(
+            &db,
+            "2026-05-18",
+            "agent:rollup-session",
+            "session",
+            "rollup-session-model",
+            "",
+            1,
+            2,
+            1,
+            "0.001000",
+        );
+
+        let agents = vec![
+            alpha_manifest,
+            antigravity_manifest,
+            gamma_manifest,
+        ];
+        let tools = list_dynamic_usage_tools(&db, &agents, false).expect("dynamic usage tools");
+        let keys = tools.iter().map(|tool| tool.key.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            vec![
+                "agent:alpha",
+                "agent:gamma",
+                "agent:legacy-cli",
+                "agent:rollup-only",
+            ],
+            "installed agents first, then history-only ids in sorted order"
+        );
+
+        let alpha = &tools[0];
+        assert!(alpha.installed);
+        assert!(alpha.has_usage);
+        assert_eq!(alpha.name, "Alpha Tool");
+        assert_eq!(alpha.zh_name.as_deref(), Some("阿尔法"));
+        assert_eq!(alpha.en_name.as_deref(), Some("Alpha Tool"));
+
+        let gamma = &tools[1];
+        assert!(gamma.installed);
+        assert!(!gamma.has_usage);
+        assert_eq!(gamma.name, "Gamma Tool");
+
+        let legacy = &tools[2];
+        assert!(!legacy.installed);
+        assert!(legacy.has_usage);
+        assert_eq!(legacy.name, "legacy-cli");
+        assert_eq!(legacy.zh_name, None);
+        assert_eq!(legacy.en_name, None);
+
+        let with_sessions =
+            list_dynamic_usage_tools(&db, &agents, true).expect("dynamic usage tools with sessions");
+        let with_session_keys = with_sessions
+            .iter()
+            .map(|tool| tool.key.as_str())
+            .collect::<Vec<_>>();
+        assert!(with_session_keys.contains(&"agent:session-only"));
+        assert!(with_session_keys.contains(&"agent:rollup-session"));
+        assert!(
+            !keys.contains(&"agent:session-only"),
+            "session-only history must stay hidden when sessions are disabled"
+        );
+        assert!(
+            !keys.contains(&"agent:rollup-session"),
+            "session-only rollups must stay hidden when sessions are disabled"
+        );
     }
 }

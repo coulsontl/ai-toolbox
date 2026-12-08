@@ -21,10 +21,13 @@ import {
   getProxyGatewayProjectStats,
   getProxyGatewayProviderStats,
   getProxyGatewayUsageSummary,
+  getProxyGatewayUsageTools,
   getProxyGatewayUsageTrends,
   saveGatewayUsageRange,
+  type GatewayDynamicUsageTool,
   type GatewayUsageRangeValue,
   type GatewayUsageTool,
+  type GatewayUsageToolFilter,
   GATEWAY_USAGE_TOOLS,
   type GatewayModelStats,
   type GatewayProjectStats,
@@ -34,10 +37,12 @@ import {
   type ProxyGatewayStatus,
 } from '@/services';
 import {
+  buildGatewayCliFilterOptions,
   formatCacheHitRate,
   formatCompactInteger,
   formatDuration,
   formatGatewayError,
+  formatGatewayUsageToolLabel,
   formatInteger,
   gatewayProjectName,
   formatUsd,
@@ -83,7 +88,7 @@ const restoreRangeSelection = (stored: GatewayUsageRangeValue): GatewayUsageRang
   };
 };
 
-type GatewayCliFilter = 'all' | GatewayUsageTool;
+type GatewayCliFilter = 'all' | GatewayUsageToolFilter;
 type StatsTabKey = 'providers' | 'models' | 'projects';
 
 interface GatewayStatisticsViewProps {
@@ -112,11 +117,10 @@ const emptyState: StatisticsState = {
   projectStats: [],
 };
 
-const cliOptions: GatewayCliFilter[] = ['all', ...GATEWAY_USAGE_TOOLS];
 /** Model ids are named inline in a 10px hint line; past a few the count suffices. */
 const UNPRICED_MODEL_NAME_LIMIT = 3;
 
-const toCliKey = (value: GatewayCliFilter): GatewayUsageTool | undefined =>
+const toCliKey = (value: GatewayCliFilter): GatewayUsageToolFilter | undefined =>
   value === 'all' ? undefined : value;
 
 const statusColor = (rate: number) => {
@@ -148,10 +152,13 @@ const providerDisplayName = (
 
 const providerDisplayMeta = (
   t: ReturnType<typeof useTranslation>['t'],
+  language: string,
   cliKey: GatewayUsageTool,
+  appType: string | null | undefined,
+  dynamicToolsByKey: ReadonlyMap<string, GatewayDynamicUsageTool> | null,
   providerId: string,
 ) => {
-  const cliLabel = t(`settings.gateway.cli.${cliKey}`);
+  const cliLabel = formatGatewayUsageToolLabel(t, language, cliKey, appType, dynamicToolsByKey);
   if (providerId === 'unknown' || providerId === 'session') {
     return cliLabel;
   }
@@ -159,7 +166,7 @@ const providerDisplayMeta = (
 };
 
 const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKey = 0, gatewayStatus }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [cliFilter, setCliFilter] = React.useState<GatewayCliFilter>('all');
   const [range, setRange] = React.useState<GatewayUsageRangeSelection>({ preset: 'today' });
   // The saved range is restored before the first query so the page never
@@ -175,6 +182,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const [trendMetric, setTrendMetric] = React.useState<GatewayUsageMetric>('tokens');
   const [heatmapMetric, setHeatmapMetric] = React.useState<GatewayUsageMetric>('tokens');
   const [state, setState] = React.useState<StatisticsState>(emptyState);
+  const [dynamicTools, setDynamicTools] = React.useState<GatewayDynamicUsageTool[]>([]);
   const [heatmapTrends, setHeatmapTrends] = React.useState<GatewayUsageTrendPoint[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -182,10 +190,35 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const heatmapRequestIdRef = React.useRef(0);
 
   const effectiveCliKey = toCliKey(cliFilter);
+  const dynamicToolsByKey = React.useMemo(
+    () => new Map(dynamicTools.map((tool) => [tool.key, tool])),
+    [dynamicTools],
+  );
+  const cliOptions = React.useMemo(
+    () => buildGatewayCliFilterOptions(t, i18n.language, dynamicTools, GATEWAY_USAGE_TOOLS),
+    [t, i18n.language, dynamicTools],
+  );
   const unpricedModels = React.useMemo(
     () => unpricedModelIds(state.modelStats),
     [state.modelStats],
   );
+
+  // Plugin CLIs come from the usage store, not the static tool list. A failed
+  // read degrades to built-in tools only; it must not break the statistics
+  // page or surface an error banner of its own.
+  React.useEffect(() => {
+    let disposed = false;
+    void getProxyGatewayUsageTools()
+      .then((tools) => {
+        if (!disposed) setDynamicTools(tools);
+      })
+      .catch(() => {
+        if (!disposed) setDynamicTools([]);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [refreshKey]);
 
   const loadStatistics = React.useCallback(async () => {
     const requestId = ++statisticsRequestIdRef.current;
@@ -348,7 +381,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       render: (_, record) => (
         <div className={styles.tableMainCell}>
           <strong title={providerDisplayName(t, record.provider_id, record.provider_name)}>{providerDisplayName(t, record.provider_id, record.provider_name)}</strong>
-          <small>{providerDisplayMeta(t, record.cli_key, record.provider_id)}</small>
+          <small>{providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey, record.provider_id)}</small>
         </div>
       ),
     },
@@ -407,7 +440,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           <strong title={value === 'unknown' ? undefined : value}>
             {value === 'unknown' ? t('gateway.page.statistics.modelUnavailable') : value}
           </strong>
-          <small>{t(`settings.gateway.cli.${record.cli_key}`)}</small>
+          <small>{formatGatewayUsageToolLabel(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey)}</small>
           {record.has_pricing === false && value !== 'unknown' ? (
             <small className={styles.unpricedTag}>
               {t('gateway.page.statistics.unpricedModelTag')}
@@ -468,15 +501,26 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       dataIndex: 'project_path',
       render: (value: string, record) => {
         const name = gatewayProjectName(value);
+        // `app_types` (built-in as_str or `agent:<id>`) replaces the older
+        // `cli_keys` list, but only when the backend actually sent it.
+        const appTypes = record.app_types?.length ? record.app_types : null;
+        const cliLabels = appTypes
+          ? appTypes.map((appType) => (
+              appType.startsWith('agent:')
+                ? formatGatewayUsageToolLabel(t, i18n.language, 'agent', appType, dynamicToolsByKey)
+                : formatGatewayUsageToolLabel(t, i18n.language, appType as GatewayUsageTool, null, dynamicToolsByKey)
+            ))
+          : (record.cli_keys ?? []).map((key) => (
+              formatGatewayUsageToolLabel(t, i18n.language, key, null, dynamicToolsByKey)
+            ));
+        const cliLabelText = cliLabels.join(' · ');
         return (
           <div className={styles.tableMainCell}>
             <strong title={name ? value : undefined}>
               {name ?? t('gateway.page.statistics.unknownProject')}
             </strong>
-            <small title={record.cli_keys.map((key) => t(`settings.gateway.cli.${key}`)).join(' · ')}>
-              {record.cli_keys.length
-                ? record.cli_keys.map((key) => t(`settings.gateway.cli.${key}`)).join(' · ')
-                : t('gateway.page.statistics.unknownProjectHint')}
+            <small title={cliLabelText}>
+              {cliLabelText || t('gateway.page.statistics.unknownProjectHint')}
             </small>
             {name ? <small>{value}</small> : null}
           </div>
@@ -544,10 +588,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
             className={styles.filterSelect}
             popupMatchSelectWidth={false}
             value={cliFilter}
-            options={cliOptions.map((option) => ({
-              value: option,
-              label: option === 'all' ? t('gateway.page.statistics.filters.all') : t(`settings.gateway.cli.${option}`),
-            }))}
+            options={cliOptions}
             onChange={(value) => setCliFilter(value as GatewayCliFilter)}
           />
         </div>
@@ -697,7 +738,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
         </div>
         {activeStatsTab === 'providers' ? (
           <Table
-            rowKey={(record) => `${record.cli_key}:${record.provider_id}`}
+            rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.provider_id}`}
             size="small"
             tableLayout="fixed"
             columns={providerColumns}
@@ -708,7 +749,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           />
         ) : activeStatsTab === 'models' ? (
           <Table
-            rowKey={(record) => `${record.cli_key}:${record.model}`}
+            rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.model}`}
             size="small"
             tableLayout="fixed"
             columns={modelColumns}

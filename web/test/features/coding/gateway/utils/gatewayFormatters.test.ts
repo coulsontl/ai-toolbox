@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildGatewayCliFilterOptions,
   calculateCacheHitRate,
   deriveGatewayRequestDisplay,
   gatewayUsageRangeKey,
@@ -9,6 +10,7 @@ import {
   formatCacheHitRate,
   formatDuration,
   formatDurationPair,
+  formatGatewayUsageToolLabel,
   formatModelRoute,
   formatModelWithEffort,
   formatModelQualifiers,
@@ -34,6 +36,92 @@ import {
   shouldShowBodyComparison,
   unpricedModelIds,
 } from '../../../../../features/coding/gateway/utils/gatewayFormatters.ts';
+
+const fakeTranslate = ((key: string) => key) as unknown as Parameters<
+  typeof formatGatewayUsageToolLabel
+>[0];
+
+const aiderTool = {
+  key: 'agent:aider',
+  agent_id: 'aider',
+  name: 'Aider',
+  zh_name: '艾德',
+  en_name: 'Aider EN',
+  installed: true,
+  has_usage: true,
+};
+
+const legacyTool = {
+  key: 'agent:legacy-cli',
+  agent_id: 'legacy-cli',
+  name: 'legacy-cli',
+  installed: false,
+  has_usage: true,
+};
+
+const dynamicToolsByKey = new Map<string, typeof aiderTool | typeof legacyTool>([
+  [aiderTool.key, aiderTool],
+  [legacyTool.key, legacyTool],
+]);
+
+test('plugin CLI labels prefer manifest names and fall back to the agent id', () => {
+  assert.equal(
+    formatGatewayUsageToolLabel(fakeTranslate, 'zh-CN', 'agent', 'agent:aider', dynamicToolsByKey),
+    '艾德',
+  );
+  assert.equal(
+    formatGatewayUsageToolLabel(fakeTranslate, 'en-US', 'agent', 'agent:aider', dynamicToolsByKey),
+    'Aider EN',
+  );
+  // An uninstalled plugin is still named, by the id the backend reports.
+  assert.equal(
+    formatGatewayUsageToolLabel(fakeTranslate, 'zh-CN', 'agent', 'agent:legacy-cli', dynamicToolsByKey),
+    'legacy-cli',
+  );
+  // A key missing from the current snapshot keeps the prefix-stripped id.
+  assert.equal(
+    formatGatewayUsageToolLabel(fakeTranslate, 'zh-CN', 'agent', 'agent:unknown', dynamicToolsByKey),
+    'unknown',
+  );
+  // Built-in rows stay on their i18n key.
+  assert.equal(
+    formatGatewayUsageToolLabel(fakeTranslate, 'zh-CN', 'claude', null, dynamicToolsByKey),
+    'settings.gateway.cli.claude',
+  );
+});
+
+test('CLI filter options put all, deduped built-ins, then dynamic plugin tools', () => {
+  const options = buildGatewayCliFilterOptions(
+    fakeTranslate,
+    'zh-CN',
+    [aiderTool, legacyTool],
+    ['claude', 'agent'],
+  );
+  assert.deepEqual(options.map((option) => option.value), [
+    'all',
+    'claude',
+    'agent:aider',
+    'agent:legacy-cli',
+  ]);
+  // The umbrella `agent` entry is replaced by the concrete plugin keys.
+  assert.equal(options.some((option) => option.value === 'agent'), false);
+  assert.equal(options[0].label, 'gateway.page.statistics.filters.all');
+  assert.equal(options[1].label, 'settings.gateway.cli.claude');
+  assert.equal(options[2].label, '艾德');
+  assert.equal(options[3].label, 'legacy-cli');
+
+  // Dynamic tools keep the backend order (installed before uninstalled) and
+  // follow the UI language.
+  const englishOptions = buildGatewayCliFilterOptions(
+    fakeTranslate,
+    'en-US',
+    [aiderTool, legacyTool],
+    ['claude'],
+  );
+  assert.equal(englishOptions[1].label, 'settings.gateway.cli.claude');
+  assert.equal(englishOptions[2].label, 'Aider EN');
+  assert.equal(englishOptions[3].label, 'legacy-cli');
+});
 
 test('WebSocket request status uses the delivered terminal and keeps handshake fallback distinct', () => {
   for (const outcome of ['completed', 'failed', 'incomplete', 'canceled']) {
@@ -425,6 +513,37 @@ test('request rate resolves the takeover spelling of a dual-spelling tool', () =
   assert.equal(getGatewayRequestsPerMinute(status, 'codebuddy'), 7);
   // The international WorkBuddy edition has no takeover path at all.
   assert.equal(getGatewayRequestsPerMinute(status, 'workbuddy_ai'), null);
+});
+
+test('plugin CLI request rates use the exact agent key and never invent zero', () => {
+  const status = {
+    requests_per_minute: 12,
+    requests_per_minute_by_cli: {
+      'agent:aider': 3,
+      'agent:idle': 0,
+    } as Record<string, number>,
+  };
+  assert.equal(getGatewayRequestsPerMinute(status, 'agent:aider'), 3);
+  // A real zero stays zero; it is not the same as "never observed".
+  assert.equal(getGatewayRequestsPerMinute(status, 'agent:idle'), 0);
+  assert.equal(getGatewayRequestsPerMinute(status, 'agent:missing'), null);
+  // No per-CLI map at all means the rate is unknown, not zero. Older/partial
+  // status payloads can arrive without the field, which is why the runtime
+  // check exists even though the DTO declares it required.
+  assert.equal(
+    getGatewayRequestsPerMinute(
+      { requests_per_minute: 12 } as unknown as Parameters<typeof getGatewayRequestsPerMinute>[0],
+      'agent:aider',
+    ),
+    null,
+  );
+  assert.equal(
+    getGatewayRequestsPerMinute(
+      { requests_per_minute: 12, requests_per_minute_by_cli: { claude: 2 } },
+      'agent:aider',
+    ),
+    null,
+  );
 });
 
 test('normalizeAttemptCounts falls back total attempts for legacy request logs', () => {

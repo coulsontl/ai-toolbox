@@ -7,6 +7,8 @@ use super::usage_stats::{
     calculate_session_costs, calculate_session_costs_with_1h, format_decimal_cost,
 };
 use crate::db::SqliteDbState;
+use crate::plugins::agent_rt::AgentManifest;
+use crate::plugins::agent_sessions;
 use crate::plugins::reader::{
     DiscoveredFile, NativeSourceReader, PluginSourceReader, ReaderError, ReaderRootMode,
     ReaderRootSpec, SourceReaderSession,
@@ -44,6 +46,7 @@ mod open_claw;
 mod open_code;
 mod parsers;
 mod pi;
+mod plugin_agent;
 mod prime_agent;
 mod qoder_cli;
 mod qoder_ide;
@@ -76,6 +79,10 @@ struct SessionUsageRecord {
     request_id: String,
     legacy_request_ids: Vec<String>,
     cli_key: GatewayUsageTool,
+    /// Stored `app_type` when it is not `cli_key.as_str()`. Plugin agents use
+    /// this to file rows under `agent:<id>` (or a shared `gateway.usageGroup`)
+    /// while keeping `GatewayUsageTool::Agent` as the enum bucket.
+    app_type_override: Option<String>,
     model: String,
     usage: TokenUsage,
     created_at: i64,
@@ -101,6 +108,13 @@ struct SessionUsageRecord {
 }
 
 impl SessionUsageRecord {
+    /// The `app_type` this row is filed under.
+    fn app_type(&self) -> &str {
+        self.app_type_override
+            .as_deref()
+            .unwrap_or_else(|| self.cli_key.as_str())
+    }
+
     fn legacy_fingerprint(&self) -> String {
         format!(
             "{:x}",
@@ -535,22 +549,61 @@ fn rebuild_sources_with_plugins(
     now: i64,
     plugins: Option<&PluginManagerState>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
+    rebuild_sources_core(db, sources, cli_keys, now, plugins, None)
+}
+
+/// Test helper: rebuild the given fixture roots with an explicit plugin-agent
+/// list instead of discovering installed plugins.
+#[cfg(test)]
+fn rebuild_sources_with_agent_usage(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    cli_keys: &[GatewayUsageTool],
+    now: i64,
+    agents: &[AgentManifest],
+) -> Result<GatewaySessionUsageImportResult, String> {
+    rebuild_sources_core(db, sources, cli_keys, now, None, Some(agents))
+}
+
+fn rebuild_sources_core(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    cli_keys: &[GatewayUsageTool],
+    now: i64,
+    plugins: Option<&PluginManagerState>,
+    explicit_agents: Option<&[AgentManifest]>,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    // The clear set must name the exact app types this rebuild will re-import.
+    // A plugin agent contributes `agent:<id>` (or its shared `usageGroup`) only
+    // while it is enabled and declares `sessions.usage`; an uninstalled
+    // plugin's historical rows are never in this set.
+    let agent_targets =
+        match plugin_agent::resolve_target_agents(plugins, explicit_agents, cli_keys) {
+            Ok(agents) => agents,
+            Err(error) => {
+                // Discovery failure must not wipe anything: without target
+                // agents their app types simply stay out of the clear set.
+                log::warn!("Failed to resolve plugin agent session usage targets: {error}");
+                Vec::new()
+            }
+        };
+    let app_types = plugin_agent::app_types_for(cli_keys, &agent_targets);
+
     // Guard on the files the scan actually finds, not on the source list: a
     // root can resolve to a path that exists but holds nothing the parser
     // reads (unmounted WSL root, never-created sessions directory) — clearing
-    // by cli_key regardless would wipe that CLI's imported history and import
+    // by app type regardless would wipe that CLI's imported history and import
     // nothing back.
+    //
+    // The pre-scan goes through the same readers the import will use, before
+    // the backup and the destructive clear. A bound reader that cannot open or
+    // discover must abort here: the later sync would skip that tool while its
+    // ledger rows were already deleted. The same applies to every target
+    // plugin's read-only `collectSessionUsage` probe.
     update_rebuild_progress(|progress| progress.phase = SessionRebuildPhase::ScanningFiles);
-    let scanned: Vec<_> = sources
-        .iter()
-        .flat_map(|(cli_key, root)| {
-            session_files(*cli_key, root)
-                .into_iter()
-                .map(move |path| (*cli_key, path))
-        })
-        .collect();
-    if scanned.is_empty() {
-        let existing = count_imported_usage(db, cli_keys)?;
+    let scanned = scan_rebuild_sources(db, sources, plugins, now, &agent_targets)?;
+    if scanned == 0 {
+        let existing = count_imported_usage(db, &app_types)?;
         if existing > 0 {
             return Err(format!(
                 "No session files found for the selected CLI(s), but {existing} imported \
@@ -564,25 +617,37 @@ fn rebuild_sources_with_plugins(
         return Ok(GatewaySessionUsageImportResult::default());
     }
     update_rebuild_progress(|progress| {
-        progress.total_files = scanned.len() as u64;
+        progress.total_files = scanned as u64;
         progress.phase = SessionRebuildPhase::BackingUp;
     });
     create_rebuild_backup(db)?;
     update_rebuild_progress(|progress| progress.phase = SessionRebuildPhase::Clearing);
-    clear_imported_usage(db, cli_keys)?;
-    sync_sources_with_plugins(db, sources, now, true, plugins)
+    clear_imported_usage(db, &app_types)?;
+    sync_sources_core(
+        db,
+        sources,
+        cli_keys,
+        now,
+        true,
+        plugins,
+        Some(&agent_targets),
+    )
 }
 
-/// How many session-sourced detail rows the given CLIs currently hold.
-fn count_imported_usage(db: &SqliteDbState, cli_keys: &[GatewayUsageTool]) -> Result<u64, String> {
+/// How many session-sourced detail rows the given `app_type`s currently hold.
+///
+/// The set is explicit rather than derived from `GatewayUsageTool`: a plugin
+/// agent files rows under `agent:<id>` (or a shared `usageGroup`), and only
+/// agents that are still enabled and declare `sessions.usage` may contribute.
+fn count_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<u64, String> {
     db.with_conn(|conn| {
         let mut total: u64 = 0;
-        for cli_key in cli_keys {
+        for app_type in app_types {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM proxy_request_logs
                      WHERE data_source = 'session' AND app_type = ?1",
-                    params![cli_key.as_str()],
+                    params![app_type],
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
@@ -626,11 +691,10 @@ fn create_rebuild_backup(db: &SqliteDbState) -> Result<(), String> {
     })
 }
 
-fn clear_imported_usage(db: &SqliteDbState, cli_keys: &[GatewayUsageTool]) -> Result<(), String> {
+fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), String> {
     db.with_conn_mut(|conn| {
         let transaction = conn.transaction().map_err(|error| error.to_string())?;
-        for cli_key in cli_keys {
-            let app_type = cli_key.as_str();
+        for app_type in app_types {
             transaction
                 .execute(
                     "DELETE FROM proxy_request_logs
@@ -746,15 +810,24 @@ pub async fn import_session_usage_with_plugins(
     // Manual sync, page activation and the background timer share one writer.
     let guard = sync_mutex().lock().await;
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let sources = import_cli_keys(input.cli_key)
-            .into_iter()
+        let cli_keys = import_cli_keys(input.cli_key);
+        let sources = cli_keys
+            .iter()
             .flat_map(|cli_key| {
-                default_session_roots(&db, cli_key)
+                default_session_roots(&db, *cli_key)
                     .into_iter()
-                    .map(move |root| (cli_key, root))
+                    .map(move |root| (*cli_key, root))
             })
             .collect::<Vec<_>>();
-        sync_sources_with_plugins(&db, &sources, Utc::now().timestamp(), false, plugins.as_ref())
+        sync_sources_core(
+            &db,
+            &sources,
+            &cli_keys,
+            Utc::now().timestamp(),
+            false,
+            plugins.as_ref(),
+            None,
+        )
     })
     .await
     .map_err(|error| format!("Failed to sync local session usage: {error}"))?;
@@ -1101,13 +1174,31 @@ fn qoder_cli_root(variable: &str, default: &str) -> PathBuf {
     qoder_cli_config_dir(variable, default).join("projects")
 }
 
-/// Tools whose usage is an ordinary transcript tree a `SourceReaderSession`
-/// can enumerate and stream file by file.
+/// Tools whose transcript parser can consume a `SourceReaderSession` stream.
 ///
-/// Database-rooted tools and tools whose sync adapter merges several sources
-/// (Hermes, OpenClaw, Qwen Code, Antigravity, OpenCode) keep their native
-/// adapter; a source reader cannot express their unit of usage.
+/// This list must stay identical to the accepted arms of
+/// [`parsers::parse_file_from_reader`]: a tool that is offered as a reader
+/// target but cannot be parsed from a stream would fail every file once bound,
+/// instead of falling back to its native parser. Database-rooted tools and
+/// tools whose sync adapter merges several sources keep their native adapter;
+/// a source reader cannot express their unit of usage.
 pub(crate) fn supports_transcript_reader(tool: GatewayUsageTool) -> bool {
+    matches!(
+        tool,
+        GatewayUsageTool::QoderCli
+            | GatewayUsageTool::QoderCliCn
+            | GatewayUsageTool::Claude
+            | GatewayUsageTool::Gemini
+    )
+}
+
+/// Tools whose usage is an ordinary transcript file tree.
+///
+/// This is the legacy scan set: database-rooted tools and tools whose sync
+/// adapter merges several sources are excluded. A rebuild pre-scans these
+/// through [`NativeSourceReader`], which surfaces `PermissionDenied` instead of
+/// silently treating an unreadable root as empty.
+fn supports_native_file_scan(tool: GatewayUsageTool) -> bool {
     !reads_sqlite_database(tool)
         && !matches!(
             tool,
@@ -1138,6 +1229,37 @@ fn transcript_extensions(tool: GatewayUsageTool) -> Vec<&'static str> {
 /// The root id a plugin reader exposes the Qoder model-label catalog under.
 const DYNAMIC_MODEL_LABELS_ROOT: &str = "dynamic_model_labels";
 
+/// Whether the host can resolve one `(toolKey, sourceKind)` selector.
+///
+/// This is the authoritative capability matrix shared by the reader binding
+/// command, the explicit probe and [`resolve_reader_roots`]. `transcript` is
+/// limited to the tools whose parser accepts a reader stream (see
+/// [`supports_transcript_reader`]); `dynamic_model_labels` exists only for the
+/// two Qoder CLI editions.
+pub(crate) fn validate_reader_target(tool_key: &str, source_kind: &str) -> Result<(), String> {
+    let tool_key = tool_key.trim().to_ascii_lowercase();
+    let source_kind = source_kind.trim().to_ascii_lowercase();
+    let tool = GatewayUsageTool::all()
+        .into_iter()
+        .find(|tool| tool.as_str() == tool_key)
+        .ok_or_else(|| format!("Unsupported toolKey '{tool_key}'"))?;
+    match source_kind.as_str() {
+        "transcript" if supports_transcript_reader(tool) => Ok(()),
+        "transcript" => Err(format!(
+            "Unsupported reader target '{tool_key}/transcript': {} transcripts cannot be parsed \
+             from a reader stream",
+            tool.as_str()
+        )),
+        "dynamic_model_labels" if is_qoder_cli(tool) => Ok(()),
+        "dynamic_model_labels" => Err(format!(
+            "Unsupported reader target '{tool_key}/dynamic_model_labels': {} has no dynamic \
+             model label catalog",
+            tool.as_str()
+        )),
+        other => Err(format!("Unsupported sourceKind '{other}'")),
+    }
+}
+
 /// Resolve the declared roots of one built-in source.
 ///
 /// Shared by the explicit probe and the importer so a reader tests the same
@@ -1148,6 +1270,7 @@ pub(crate) fn resolve_reader_roots(
     tool_key: &str,
     source_kind: &str,
 ) -> Result<(Vec<ReaderRootSpec>, Vec<&'static str>), ReaderError> {
+    validate_reader_target(tool_key, source_kind).map_err(ReaderError::unsupported)?;
     let tool_key = tool_key.trim().to_ascii_lowercase();
     let tool = GatewayUsageTool::all()
         .into_iter()
@@ -1156,12 +1279,6 @@ pub(crate) fn resolve_reader_roots(
     let source_kind = source_kind.trim().to_ascii_lowercase();
     match source_kind.as_str() {
         "transcript" => {
-            if !supports_transcript_reader(tool) {
-                return Err(ReaderError::unsupported(format!(
-                    "{} has no transcript file tree a source reader can read",
-                    tool.as_str()
-                )));
-            }
             let roots = default_session_roots(db, tool)
                 .into_iter()
                 .enumerate()
@@ -1669,6 +1786,139 @@ fn discover_native_files(
     Ok(select_discovered_files(cli_key, roots, files))
 }
 
+/// Count what a rebuild would import, before anything destructive runs.
+///
+/// A rebuild deletes by `cli_key` regardless of how much the following scan
+/// finds. The pre-scan therefore mirrors the import's own discovery: bound
+/// transcript tools go through their plugin reader, unbound transcript tools
+/// through [`NativeSourceReader`] (which surfaces `PermissionDenied` instead of
+/// silently returning an empty list), and the remaining tools through the
+/// legacy walk plus their database adapters. Any bound-reader open or discovery
+/// failure aborts the rebuild while the ledger is still intact.
+fn scan_rebuild_sources(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    plugins: Option<&PluginManagerState>,
+    now: i64,
+    agents: &[AgentManifest],
+) -> Result<usize, String> {
+    let bindings = reader_bindings(db);
+    let mut tools = Vec::new();
+    let mut seen_tools = HashSet::new();
+    for (tool, _) in sources {
+        if seen_tools.insert(*tool) {
+            tools.push(*tool);
+        }
+    }
+
+    let mut scanned = 0usize;
+    for tool in tools {
+        let roots = reader_root_specs(sources, tool);
+        if supports_transcript_reader(tool) {
+            if let Some(binding) = reader_binding(&bindings, tool, "transcript") {
+                let manager = plugins.ok_or_else(|| {
+                    format!(
+                        "Reader binding for '{}' is configured but no plugin manager is \
+                         available; refusing to rebuild before clearing imported usage",
+                        tool.as_str()
+                    )
+                })?;
+                let mut session = manager
+                    .readers()
+                    .open_plugin_session_blocking(
+                        &binding.plugin_id,
+                        &binding.reader_id,
+                        &roots,
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "Reader plugin '{}' could not open {} transcripts ({}); refusing to \
+                             rebuild before clearing imported usage: {error}",
+                            binding.plugin_id,
+                            tool.as_str(),
+                            binding.reader_id
+                        )
+                    })?;
+                let discovered = discover_through_reader(tool, &roots, &mut session);
+                let _ = session.shutdown();
+                match discovered {
+                    // A root that does not exist yet is an empty source, the
+                    // same rule the sync applies.
+                    Ok(files) => scanned += files.len(),
+                    Err(error) if error.code() == "not_found" => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "Reader plugin '{}' could not discover {} transcripts ({}); refusing \
+                             to rebuild before clearing imported usage: {error}",
+                            binding.plugin_id,
+                            tool.as_str(),
+                            binding.reader_id
+                        ))
+                    }
+                }
+                continue;
+            }
+        }
+        if supports_native_file_scan(tool) {
+            let files = discover_native_files(tool, &roots).map_err(|error| {
+                format!(
+                    "Could not scan {} session files; refusing to rebuild before clearing \
+                     imported usage: {error}",
+                    tool.as_str()
+                )
+            })?;
+            scanned += files.len();
+            continue;
+        }
+
+        let tool_roots = sources
+            .iter()
+            .filter(|(key, _)| *key == tool)
+            .map(|(_, root)| root.clone())
+            .collect::<Vec<_>>();
+        for root in &tool_roots {
+            scanned += session_files(tool, root).len();
+            match tool {
+                GatewayUsageTool::Hermes => {
+                    scanned += hermes::database_paths(root).len();
+                }
+                GatewayUsageTool::OpenClaw => {
+                    scanned += open_claw::database_files(root).len();
+                }
+                // OpenCode's root is the data directory, not the database
+                // file, so the legacy walk does not see this one.
+                GatewayUsageTool::OpenCode if root.join("opencode.db").is_file() => {
+                    scanned += 1;
+                }
+                _ => {}
+            }
+        }
+        if tool == GatewayUsageTool::Antigravity {
+            scanned += antigravity::database_count(&tool_roots);
+        }
+    }
+    // Plugin agents run the same read-only `collectSessionUsage` the sync will
+    // use. Any failure aborts before the backup and the destructive clear; a
+    // successful empty result simply contributes zero rows.
+    for agent in agents {
+        let records = agent_sessions::collect_agent_session_usage_with_plugins(
+            agent,
+            None,
+            now * 1000,
+            plugins,
+        )
+        .map_err(|error| {
+            format!(
+                "Plugin agent '{}' could not collect session usage; refusing to rebuild \
+                 before clearing imported usage: {error}",
+                agent.id
+            )
+        })?;
+        scanned += records.len();
+    }
+    Ok(scanned)
+}
+
 /// Apply the same acceptance and cross-file selection rules as [`session_files`].
 fn select_discovered_files(
     cli_key: GatewayUsageTool,
@@ -1762,15 +2012,59 @@ fn sync_sources(
     now: i64,
     reports_rebuild_progress: bool,
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    sync_sources_with_plugins(db, sources, now, reports_rebuild_progress, None)
+    let cli_keys = sources.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
+    sync_sources_core(
+        db,
+        sources,
+        &cli_keys,
+        now,
+        reports_rebuild_progress,
+        None,
+        None,
+    )
 }
 
+/// Test helper: sync an explicit plugin-agent list without discovery.
+#[cfg(test)]
+fn sync_sources_with_agent_usage(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    cli_keys: &[GatewayUsageTool],
+    now: i64,
+    agents: &[AgentManifest],
+) -> Result<GatewaySessionUsageImportResult, String> {
+    sync_sources_core(db, sources, cli_keys, now, false, None, Some(agents))
+}
+
+/// [`sync_sources_core`] with the selection derived from the source list.
+#[cfg(test)]
 fn sync_sources_with_plugins(
     db: &SqliteDbState,
     sources: &[(GatewayUsageTool, PathBuf)],
     now: i64,
     reports_rebuild_progress: bool,
     plugins: Option<&PluginManagerState>,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    let cli_keys = sources.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
+    sync_sources_core(
+        db,
+        sources,
+        &cli_keys,
+        now,
+        reports_rebuild_progress,
+        plugins,
+        None,
+    )
+}
+
+fn sync_sources_core(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    cli_keys: &[GatewayUsageTool],
+    now: i64,
+    reports_rebuild_progress: bool,
+    plugins: Option<&PluginManagerState>,
+    explicit_agents: Option<&[AgentManifest]>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let mut states = load_states(db)?;
     let mut claimed_proxies = states
@@ -2291,6 +2585,28 @@ fn sync_sources_with_plugins(
             }
         }
     }
+    // Plugin CLI agents (`magpie.agent` + `sessions.usage`) are independent of
+    // the transcript roots above: their own `collectSessionUsage` walks the
+    // declared roots inside the read-only sandbox and feeds the same ledger.
+    // One failing plugin degrades to `failed_files` and never interrupts the
+    // built-in tools or the other plugins.
+    let agent_targets =
+        match plugin_agent::resolve_target_agents(plugins, explicit_agents, cli_keys) {
+            Ok(agents) => agents,
+            Err(error) => {
+                log::warn!("Failed to resolve plugin agent session usage targets: {error}");
+                Vec::new()
+            }
+        };
+    plugin_agent::sync_agent_usage(
+        db,
+        plugins,
+        &agent_targets,
+        &mut states,
+        &mut claimed_proxies,
+        now,
+        &mut result,
+    );
     report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileLateRows);
     result.updated_records += reconcile_late_proxy_rows(db, &mut states, &mut claimed_proxies)?;
     report_progress!(|progress| progress.phase = SessionRebuildPhase::RetireDesktopRecords);
@@ -2439,13 +2755,13 @@ fn persist_records(
                         "UPDATE proxy_request_logs SET request_id = ?1
                          WHERE request_id = ?2 AND data_source = 'session' AND app_type = ?3
                            AND NOT EXISTS (SELECT 1 FROM proxy_request_logs WHERE request_id = ?1)",
-                        params![record.request_id, legacy_id, record.cli_key.as_str()],
+                        params![record.request_id, legacy_id, record.app_type()],
                     ).map_err(|error| error.to_string())? as u64;
                 }
                 changes.updated_records += transaction.execute(
                     "DELETE FROM proxy_request_logs
                      WHERE request_id = ?1 AND data_source = 'session' AND app_type = ?2",
-                    params![legacy_id, record.cli_key.as_str()],
+                    params![legacy_id, record.app_type()],
                 ).map_err(|error| error.to_string())? as u64;
             }
             if previous.as_ref().is_some_and(|previous| {
@@ -2539,14 +2855,15 @@ fn find_matching_proxy(
     record: &SessionUsageRecord,
     only_proxy_id: Option<&str>,
 ) -> Result<Option<String>, String> {
-    // One reported tool, two stored `app_type` spellings: native transcripts
-    // use `GatewayUsageTool::as_str()` (`workbuddy`), gateway-served proxy rows
-    // use `GatewayCliKey::as_str()` (`workbuddy_desktop`). Matching on only the
-    // former missed every proxy row, so the same call was imported twice and
-    // the totals doubled.
-    let app_types = crate::coding::proxy_gateway::usage_stats::app_type_filter_values(
-        record.cli_key,
-    );
+    // Plugin agents file rows under an exact dynamic app_type (`agent:<id>` or
+    // a shared `usageGroup`); that is the only spelling their proxy rows can
+    // use, so the override replaces the built-in spelling table entirely.
+    let app_types: Vec<&str> = match record.app_type_override.as_deref() {
+        Some(app_type) => vec![app_type],
+        None => crate::coding::proxy_gateway::usage_stats::app_type_filter_values(
+            record.cli_key,
+        ),
+    };
     if let Some(envelope_id) = &record.usage.envelope_id {
         // 裸 ID 与带作用域的 ID 分别做精确索引查询，避免每次未命中时持有共享连接锁
         // 扫描该 CLI 的全部原生和代理历史。
@@ -2753,7 +3070,7 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             credits = excluded.credits, duration_ms = excluded.duration_ms,
             first_token_ms = excluded.first_token_ms
          WHERE proxy_request_logs.data_source = 'session'",
-        params![record.request_id, record.cli_key.as_str(), record.model, input as i64, output as i64, read as i64, creation as i64,
+        params![record.request_id, record.app_type(), record.model, input as i64, output as i64, read as i64, creation as i64,
             format_decimal_cost(costs.input_cost_usd), format_decimal_cost(costs.output_cost_usd),
             format_decimal_cost(costs.cache_read_cost_usd), format_decimal_cost(costs.cache_creation_cost_usd),
             total, record.session_id, record.created_at,
@@ -2810,16 +3127,24 @@ fn reconcile_late_proxy_rows(
         let Some(source_id) = owners.get(&id) else {
             continue;
         };
-        let Ok(cli_key) =
-            serde_json::from_value::<GatewayUsageTool>(serde_json::Value::String(cli))
-        else {
-            continue;
+        // Plugin agent rows keep their exact dynamic app_type; built-in rows
+        // still round-trip through the enum spelling.
+        let (cli_key, app_type_override) = if cli.starts_with("agent:") {
+            (GatewayUsageTool::Agent, Some(cli))
+        } else {
+            let Ok(cli_key) =
+                serde_json::from_value::<GatewayUsageTool>(serde_json::Value::String(cli))
+            else {
+                continue;
+            };
+            (cli_key, None)
         };
         let record = SessionUsageRecord {
             metadata: SessionUsageMetadata::default(),
             request_id: id.clone(),
             legacy_request_ids: Vec::new(),
             cli_key,
+            app_type_override,
             model,
             created_at,
             session_id: session_id.unwrap_or_default(),

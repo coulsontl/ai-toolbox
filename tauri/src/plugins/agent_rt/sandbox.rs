@@ -30,7 +30,13 @@ use serde_json::{json, Value as JsonValue};
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
 const LOAD_LIMIT: Duration = Duration::from_millis(1000);
-const CALL_LIMIT: Duration = Duration::from_millis(2000);
+/// Interactive session functions (`listSessions` / `loadSessionMessages` /
+/// `searchSessions`) keep this budget; usage scans get [`USAGE_CALL_LIMIT`].
+pub const CALL_LIMIT: Duration = Duration::from_millis(2000);
+/// Usage scans walk every session file a plugin declares, so they get a more
+/// generous budget than the interactive session functions. Memory, stack, the
+/// read-only host and the path/SQL guards stay identical.
+pub const USAGE_CALL_LIMIT: Duration = Duration::from_millis(15_000);
 
 type ModuleSources = Rc<RefCell<HashMap<PathBuf, String>>>;
 
@@ -277,8 +283,9 @@ fn call_json_function<'js>(
     deadline: &Arc<CallDeadline>,
     name: &str,
     input: &JsonValue,
+    limit: Duration,
 ) -> Result<Option<JsonValue>, String> {
-    deadline.arm(CALL_LIMIT);
+    deadline.arm(limit);
     let value: Value = namespace
         .get(name)
         .map_err(|error| describe_js_error(ctx, error))?;
@@ -306,7 +313,7 @@ fn call_json_function<'js>(
     if deadline.expired() {
         return Err(format!(
             "Agent function '{name}' exceeded {} ms",
-            CALL_LIMIT.as_millis()
+            limit.as_millis()
         ));
     }
     serde_json::from_str(&text)
@@ -349,7 +356,7 @@ fn has_function(
 /// not export `connect`).
 pub fn call_connect(entry: &Path, input: &JsonValue) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
-        call_json_function(ctx, namespace, deadline, "connect", input)
+        call_json_function(ctx, namespace, deadline, "connect", input, CALL_LIMIT)
     })
 }
 
@@ -361,9 +368,16 @@ pub fn call_project_gateway(
 ) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
         if has_function(ctx, namespace, "projectGateway")? {
-            return call_json_function(ctx, namespace, deadline, "projectGateway", input);
+            return call_json_function(
+                ctx,
+                namespace,
+                deadline,
+                "projectGateway",
+                input,
+                CALL_LIMIT,
+            );
         }
-        call_json_function(ctx, namespace, deadline, "connect", input)
+        call_json_function(ctx, namespace, deadline, "connect", input, CALL_LIMIT)
     })
 }
 
@@ -373,7 +387,7 @@ pub fn call_project_direct(
     input: &JsonValue,
 ) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
-        call_json_function(ctx, namespace, deadline, "projectDirect", input)
+        call_json_function(ctx, namespace, deadline, "projectDirect", input, CALL_LIMIT)
     })
 }
 
@@ -383,21 +397,21 @@ pub fn call_parse_config(
     input: &JsonValue,
 ) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
-        call_json_function(ctx, namespace, deadline, "parseConfig", input)
+        call_json_function(ctx, namespace, deadline, "parseConfig", input, CALL_LIMIT)
     })
 }
 
 /// Call `formatModels(input)` and return its value.
 pub fn call_format_models(entry: &Path, input: &JsonValue) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
-        call_json_function(ctx, namespace, deadline, "formatModels", input)
+        call_json_function(ctx, namespace, deadline, "formatModels", input, CALL_LIMIT)
     })
 }
 
 /// Call `diagnose(input)` and return its notice array.
 pub fn call_diagnose(entry: &Path, input: &JsonValue) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
-        call_json_function(ctx, namespace, deadline, "diagnose", input)
+        call_json_function(ctx, namespace, deadline, "diagnose", input, CALL_LIMIT)
     })
 }
 
@@ -411,7 +425,7 @@ pub fn call_inspect_account(
     input: &JsonValue,
 ) -> Result<Option<JsonValue>, String> {
     with_module(entry, |ctx, namespace, deadline| {
-        call_json_function(ctx, namespace, deadline, "inspectAccount", input)
+        call_json_function(ctx, namespace, deadline, "inspectAccount", input, CALL_LIMIT)
     })
 }
 
@@ -424,6 +438,15 @@ pub struct SessionHostRoot {
     pub path: PathBuf,
     pub extensions: Vec<String>,
 }
+
+/// Owned reader session shared with the JS host closures.
+///
+/// `rquickjs` requires host functions to be `'js`, so a borrowed session
+/// cannot be captured directly. The caller moves its reader into this cell and
+/// keeps a clone: JS handles die with the runtime, after which the caller can
+/// still borrow the session and call `shutdown()`.
+pub type ReaderSessionHandle =
+    Rc<RefCell<Box<dyn crate::plugins::reader::SourceReaderSession>>>;
 
 const MAX_SQLITE_ROWS: usize = 2000;
 const MAX_CELL_BYTES: usize = 2 * 1024 * 1024;
@@ -470,23 +493,54 @@ globalThis.host = Object.freeze({
 "#;
 
 /// Call one of the session parsing functions with a controlled read-only
-/// `host` object. Only `listSessions` / `loadSessionMessages` / `searchSessions`
-/// reach this path; `connect` / `diagnose` must never see it.
+/// `host` object. Only `listSessions` / `loadSessionMessages` /
+/// `searchSessions` / `collectSessionUsage` reach this path; `connect` /
+/// `diagnose` must never see it.
 pub fn call_session_function(
     entry: &Path,
     roots: &[SessionHostRoot],
     fn_name: &str,
     input: &JsonValue,
 ) -> Result<Option<JsonValue>, String> {
+    call_session_function_with_limit(entry, roots, fn_name, input, CALL_LIMIT)
+}
+
+/// [`call_session_function`] with an explicit deadline. Usage scans use
+/// [`USAGE_CALL_LIMIT`]; the interactive session functions keep [`CALL_LIMIT`].
+pub fn call_session_function_with_limit(
+    entry: &Path,
+    roots: &[SessionHostRoot],
+    fn_name: &str,
+    input: &JsonValue,
+    limit: Duration,
+) -> Result<Option<JsonValue>, String> {
+    call_session_function_with_reader(entry, roots, None, fn_name, input, limit)
+}
+
+/// [`call_session_function_with_limit`] backed by a `SourceReader` session.
+///
+/// When `reader` is `Some`, `host.listFiles` / `host.readFileText` serve the
+/// declared `dir` roots through the reader instead of the host file system.
+/// `host.sqliteQuery` keeps opening the declared SQLite roots directly. A
+/// reader error is surfaced to the plugin (and then to the caller); the host
+/// never falls back to native disk reads for a bound target.
+pub fn call_session_function_with_reader(
+    entry: &Path,
+    roots: &[SessionHostRoot],
+    reader: Option<ReaderSessionHandle>,
+    fn_name: &str,
+    input: &JsonValue,
+    limit: Duration,
+) -> Result<Option<JsonValue>, String> {
     let roots = Rc::new(roots.to_vec());
     with_module_host(
         entry,
-        |ctx| install_session_host(ctx, roots),
+        |ctx| install_session_host(ctx, roots, reader),
         |ctx, namespace, deadline| {
             if !has_function(ctx, namespace, fn_name)? {
                 return Ok(None);
             }
-            call_json_function(ctx, namespace, deadline, fn_name, input)
+            call_json_function(ctx, namespace, deadline, fn_name, input, limit)
         },
     )
 }
@@ -494,6 +548,7 @@ pub fn call_session_function(
 fn install_session_host<'js>(
     ctx: &Ctx<'js>,
     roots: Rc<Vec<SessionHostRoot>>,
+    reader: Option<ReaderSessionHandle>,
 ) -> Result<(), String> {
     let sqlite_roots = roots.clone();
     let sqlite_query = Function::new(
@@ -510,15 +565,15 @@ fn install_session_host<'js>(
     .map_err(|error| describe_js_error(ctx, error))?;
 
     let list_roots = roots.clone();
+    let list_reader = reader.clone();
     let list_files = Function::new(
         ctx.clone(),
         move |root_id: String, rel_dir: String, max_entries: Opt<u32>| -> String {
-            host_json_result(list_root_files(
-                &list_roots,
-                &root_id,
-                &rel_dir,
-                max_entries.0.unwrap_or(2000),
-            ))
+            let max_entries = max_entries.0.unwrap_or(2000);
+            host_json_result(match list_reader.as_ref() {
+                Some(reader) => list_reader_files(&list_roots, reader, &root_id, &rel_dir, max_entries),
+                None => list_root_files(&list_roots, &root_id, &rel_dir, max_entries),
+            })
         },
     )
     .map_err(|error| describe_js_error(ctx, error))?;
@@ -527,12 +582,11 @@ fn install_session_host<'js>(
     let read_file = Function::new(
         ctx.clone(),
         move |root_id: String, rel_path: String, max_bytes: Opt<u32>| -> String {
-            host_json_result(read_root_text(
-                &read_roots,
-                &root_id,
-                &rel_path,
-                max_bytes.0.unwrap_or(8 * 1024 * 1024) as u64,
-            ))
+            let max_bytes = max_bytes.0.unwrap_or(8 * 1024 * 1024) as u64;
+            host_json_result(match reader.as_ref() {
+                Some(reader) => read_reader_text(&read_roots, reader, &root_id, &rel_path, max_bytes),
+                None => read_root_text(&read_roots, &root_id, &rel_path, max_bytes),
+            })
         },
     )
     .map_err(|error| describe_js_error(ctx, error))?;
@@ -890,6 +944,114 @@ fn read_root_text(
     file.take(limit)
         .read_to_end(&mut buffer)
         .map_err(|error| format!("Failed to read session file '{rel_path}': {error}"))?;
+    Ok(JsonValue::String(
+        String::from_utf8_lossy(&buffer).into_owned(),
+    ))
+}
+
+/// POSIX spelling of a checked relative directory (`a/b`, empty for the root).
+fn posix_session_dir(raw: &str) -> Result<String, String> {
+    let relative = checked_session_relative_path(raw)?;
+    Ok(relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+/// `host.listFiles` backed by a `SourceReader` session.
+///
+/// Discovery is recursive by protocol, so an empty `relDir` returns the whole
+/// discovered list and a non-empty one keeps entries below that directory
+/// prefix. Results keep the native shape `{ relPath, size, modifiedMs }` and
+/// stay sorted and capped at 2000 entries. A missing root is an empty list;
+/// every other reader failure is raised, never silently served from disk.
+fn list_reader_files(
+    roots: &[SessionHostRoot],
+    reader: &ReaderSessionHandle,
+    root_id: &str,
+    rel_dir: &str,
+    max_entries: u32,
+) -> Result<JsonValue, String> {
+    let root = session_root(roots, root_id)?;
+    if root.kind != "dir" {
+        return Err(format!("Session root '{root_id}' is not a directory root"));
+    }
+    let relative_dir = posix_session_dir(rel_dir)?;
+    let extensions: Vec<&str> = root.extensions.iter().map(String::as_str).collect();
+    let discovered = match reader.borrow_mut().discover(root_id, &extensions) {
+        Ok(files) => files,
+        Err(error) if error.code() == "not_found" => return Ok(JsonValue::Array(Vec::new())),
+        Err(error) => {
+            return Err(format!(
+                "Reader '{root_id}' could not list files: {error}"
+            ))
+        }
+    };
+    let prefix = (!relative_dir.is_empty()).then(|| format!("{relative_dir}/"));
+    let limit = (max_entries as usize).min(2000);
+    let mut files: Vec<JsonValue> = discovered
+        .into_iter()
+        .filter(|file| {
+            prefix
+                .as_ref()
+                .is_none_or(|prefix| file.rel_path.starts_with(prefix))
+        })
+        .map(|file| {
+            json!({
+                "relPath": file.rel_path,
+                "size": file.size,
+                "modifiedMs": file.modified_nanos / 1_000_000,
+            })
+        })
+        .collect();
+    files.sort_by(|left, right| {
+        left.get("relPath")
+            .and_then(JsonValue::as_str)
+            .cmp(&right.get("relPath").and_then(JsonValue::as_str))
+    });
+    files.truncate(limit);
+    Ok(JsonValue::Array(files))
+}
+
+/// `host.readFileText` backed by a `SourceReader` session.
+///
+/// The opened stream is read up to `max_bytes` (capped by [`MAX_READ_BYTES`]),
+/// then drained so the worker reaches `read_end` and stays usable for the next
+/// file in the same plugin call. A `not_found` stream maps to `null` (native
+/// semantics); any other error is raised.
+fn read_reader_text(
+    roots: &[SessionHostRoot],
+    reader: &ReaderSessionHandle,
+    root_id: &str,
+    rel_path: &str,
+    max_bytes: u64,
+) -> Result<JsonValue, String> {
+    let root = session_root(roots, root_id)?;
+    if root.kind != "dir" {
+        return Err(format!("Session root '{root_id}' is not a directory root"));
+    }
+    let normalized = posix_session_dir(rel_path)?;
+    let mut stream = match reader.borrow_mut().open_read(root_id, &normalized) {
+        Ok(stream) => stream,
+        Err(error) if error.code() == "not_found" => return Ok(JsonValue::Null),
+        Err(error) => {
+            return Err(format!(
+                "Reader '{root_id}' could not open '{normalized}': {error}"
+            ))
+        }
+    };
+    let limit = max_bytes.min(MAX_READ_BYTES);
+    let mut buffer = Vec::new();
+    (&mut stream)
+        .take(limit)
+        .read_to_end(&mut buffer)
+        .map_err(|error| format!("Failed to read reader file '{normalized}': {error}"))?;
+    // Draining keeps the sidecar synchronized for the next `open_read` and
+    // finishes the SHA-256 verification on truncated reads; surface any error
+    // instead of returning unverified bytes.
+    std::io::copy(&mut stream, &mut std::io::sink())
+        .map_err(|error| format!("Failed to verify reader file '{normalized}': {error}"))?;
     Ok(JsonValue::String(
         String::from_utf8_lossy(&buffer).into_owned(),
     ))

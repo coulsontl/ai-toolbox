@@ -16,7 +16,11 @@ use super::ServerContext;
 use crate::plugins::installer;
 use crate::plugins::store;
 use crate::plugins::test_runs::{self, ListTestRunsFilter};
-use crate::plugins::types::PluginSettings;
+use crate::plugins::types::{
+    PluginSettings, READER_IDLE_TIMEOUT_SECS_MAX, READER_IDLE_TIMEOUT_SECS_MIN,
+    READER_JOB_TIMEOUT_SECS_MAX, READER_JOB_TIMEOUT_SECS_MIN, READER_MAX_FILE_SIZE_MB_MAX,
+    READER_MAX_FILE_SIZE_MB_MIN,
+};
 use crate::plugins::{commands as plugin_commands, PluginManagerState};
 
 /// Read-only collection routes that would otherwise parse as a plugin id
@@ -569,7 +573,7 @@ async fn save_settings(context: &ServerContext, body: &Value) -> ApiResult<Value
         .map_err(ApiError::from)?;
     if !apply_settings_patch(&mut settings, body)? {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled', 'autoUpdateIntervalHours' or 'readerRuntimes'",
+            "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled', 'autoUpdateIntervalHours', 'readerRuntimes', 'readerMaxFileSizeMb', 'readerJobTimeoutSecs' or 'readerIdleTimeoutSecs'",
         ));
     }
     approve_write(
@@ -645,6 +649,47 @@ fn apply_settings_patch(settings: &mut PluginSettings, body: &Value) -> ApiResul
     }
     if let Some(value) = body.get("readerRuntimes") {
         apply_reader_runtimes_patch(&mut settings.reader_runtimes, value)?;
+        changed = true;
+    }
+    // Reader limits are validated strictly instead of being silently clamped:
+    // an agent that passes a typo or an unsupported value must see a 400, not
+    // a saved setting that differs from its request.
+    if let Some(value) = body.get("readerMaxFileSizeMb") {
+        let mb = value.as_u64().ok_or_else(|| {
+            ApiError::bad_request("'readerMaxFileSizeMb' must be a non-negative integer")
+        })?;
+        if mb != 0 && !(READER_MAX_FILE_SIZE_MB_MIN..=READER_MAX_FILE_SIZE_MB_MAX).contains(&mb) {
+            return Err(ApiError::bad_request(format!(
+                "'readerMaxFileSizeMb' must be 0 (unlimited) or between {READER_MAX_FILE_SIZE_MB_MIN} and {READER_MAX_FILE_SIZE_MB_MAX}"
+            )));
+        }
+        settings.reader_max_file_size_mb = mb;
+        changed = true;
+    }
+    if let Some(value) = body.get("readerJobTimeoutSecs") {
+        let secs = value.as_u64().ok_or_else(|| {
+            ApiError::bad_request("'readerJobTimeoutSecs' must be a non-negative integer")
+        })?;
+        if secs != 0
+            && !(READER_JOB_TIMEOUT_SECS_MIN..=READER_JOB_TIMEOUT_SECS_MAX).contains(&secs)
+        {
+            return Err(ApiError::bad_request(format!(
+                "'readerJobTimeoutSecs' must be 0 (unlimited) or between {READER_JOB_TIMEOUT_SECS_MIN} and {READER_JOB_TIMEOUT_SECS_MAX}"
+            )));
+        }
+        settings.reader_job_timeout_secs = secs;
+        changed = true;
+    }
+    if let Some(value) = body.get("readerIdleTimeoutSecs") {
+        let secs = value.as_u64().ok_or_else(|| {
+            ApiError::bad_request("'readerIdleTimeoutSecs' must be a non-negative integer")
+        })?;
+        if !(READER_IDLE_TIMEOUT_SECS_MIN..=READER_IDLE_TIMEOUT_SECS_MAX).contains(&secs) {
+            return Err(ApiError::bad_request(format!(
+                "'readerIdleTimeoutSecs' must be between {READER_IDLE_TIMEOUT_SECS_MIN} and {READER_IDLE_TIMEOUT_SECS_MAX}"
+            )));
+        }
+        settings.reader_idle_timeout_secs = secs;
         changed = true;
     }
     Ok(changed)
@@ -1142,11 +1187,68 @@ mod tests {
             "followAppProxy",
             "providerAutoCheckin",
             "readerRuntimes",
+            "readerMaxFileSizeMb",
+            "readerJobTimeoutSecs",
+            "readerIdleTimeoutSecs",
             "autoUpdateEnabled",
             "autoUpdateIntervalHours",
             "lastAutoUpdateCheckAt",
         ] {
             assert!(value.get(key).is_some(), "missing {key} in {value}");
+        }
+    }
+
+    #[test]
+    fn settings_patch_validates_reader_limits_strictly() {
+        let mut settings = PluginSettings::default();
+
+        let changed = apply_settings_patch(
+            &mut settings,
+            &json!({
+                "readerMaxFileSizeMb": 0,
+                "readerJobTimeoutSecs": 60,
+                "readerIdleTimeoutSecs": 600,
+            }),
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(settings.reader_max_file_size_mb, 0);
+        assert_eq!(settings.reader_job_timeout_secs, 60);
+        assert_eq!(settings.reader_idle_timeout_secs, 600);
+
+        let changed = apply_settings_patch(
+            &mut settings,
+            &json!({
+                "readerMaxFileSizeMb": 512,
+                "readerJobTimeoutSecs": 0,
+                "readerIdleTimeoutSecs": 10,
+            }),
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(settings.reader_max_file_size_mb, 512);
+        assert_eq!(settings.reader_job_timeout_secs, 0);
+        assert_eq!(settings.reader_idle_timeout_secs, 10);
+
+        // Out-of-range values, zero for the idle guard, and wrong types must
+        // fail before any approval popup instead of being silently clamped.
+        for body in [
+            json!({"readerMaxFileSizeMb": 5}),
+            json!({"readerMaxFileSizeMb": 5000}),
+            json!({"readerMaxFileSizeMb": -1}),
+            json!({"readerMaxFileSizeMb": 1.5}),
+            json!({"readerMaxFileSizeMb": "256"}),
+            json!({"readerJobTimeoutSecs": 10}),
+            json!({"readerJobTimeoutSecs": 9000}),
+            json!({"readerJobTimeoutSecs": -1}),
+            json!({"readerJobTimeoutSecs": true}),
+            json!({"readerIdleTimeoutSecs": 0}),
+            json!({"readerIdleTimeoutSecs": 9}),
+            json!({"readerIdleTimeoutSecs": 601}),
+            json!({"readerIdleTimeoutSecs": null}),
+        ] {
+            let error = apply_settings_patch(&mut settings, &body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
         }
     }
 

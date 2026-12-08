@@ -1,5 +1,7 @@
 use super::*;
-use crate::coding::proxy_gateway::types::{GatewayUsageTool, SessionUsageGranularity};
+use crate::coding::proxy_gateway::types::{
+    GatewayUsageTool, GatewayUsageToolFilter, SessionUsageGranularity,
+};
 
 #[path = "cost_tests.rs"]
 mod cost_tests;
@@ -39,7 +41,7 @@ fn pi_and_omp_usage_round_trip_preserves_native_tokens_cost_and_tool_identity() 
         let logs = usage_stats::request_logs(
             &db,
             &GatewayRequestLogFilters {
-                cli_key: Some(tool),
+                cli_key: Some(GatewayUsageToolFilter::from(tool)),
                 ..Default::default()
             },
             0,
@@ -71,7 +73,7 @@ fn pi_and_omp_usage_round_trip_preserves_native_tokens_cost_and_tool_identity() 
         assert_eq!(detail.summary.cli_key, Some(tool));
         assert_eq!(detail.summary.total_tokens, Some(240));
         assert_eq!(detail.summary.status_code, None);
-        let summary = usage_stats::usage_summary(&db, None, None, Some(tool), true).unwrap();
+        let summary = usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true).unwrap();
         assert_eq!(summary.total_tokens, 252);
         assert_eq!(summary.total_requests, 3);
         assert!(usage_stats::usage_summary_by_cli(&db, None, None, true)
@@ -87,13 +89,13 @@ fn pi_and_omp_usage_round_trip_preserves_native_tokens_cost_and_tool_identity() 
         })
         .unwrap();
         assert_eq!(
-            usage_stats::usage_summary(&db, None, None, Some(tool), true)
+            usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true)
                 .unwrap()
                 .total_tokens,
             252
         );
         assert_eq!(
-            usage_stats::model_stats(&db, None, None, Some(tool), true)
+            usage_stats::model_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true)
                 .unwrap()
                 .iter()
                 .map(|row| row.total_tokens)
@@ -130,7 +132,7 @@ fn pi_fork_does_not_reimport_archived_parent_usage_or_zeroed_omp_cost() {
         run_sync(&db, tool, root.path());
         assert_eq!(count(&db), 2);
         assert_eq!(
-            usage_stats::usage_summary(&db, None, None, Some(tool), true)
+            usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true)
                 .unwrap()
                 .total_tokens,
             315
@@ -184,7 +186,7 @@ fn pi_fork_whose_parent_is_gone_keeps_only_its_own_usage() {
         assert_eq!(result.inserted_records, 1);
         assert_eq!(count(&db), 3);
         assert_eq!(
-            usage_stats::usage_summary(&db, None, None, Some(tool), true)
+            usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true)
                 .unwrap()
                 .total_tokens,
             422
@@ -283,7 +285,7 @@ fn pi_fork_chain_drops_ancestor_usage_when_the_oldest_link_is_gone() {
         assert_eq!(result.inserted_records, 1);
         assert_eq!(count(&db), 4);
         assert_eq!(
-            usage_stats::usage_summary(&db, None, None, Some(tool), true)
+            usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(tool)), true)
                 .unwrap()
                 .total_tokens,
             530
@@ -533,7 +535,7 @@ fn grok_unified_log_yields_one_request_record_per_inference() {
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::Grok),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Grok)),
             ..Default::default()
         },
         0,
@@ -570,7 +572,7 @@ fn grok_turns_preserve_model_call_counts_and_ignore_total_and_subagent_mirrors()
         2
     );
     let summary =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Grok), true).unwrap();
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Grok)), true).unwrap();
     assert_eq!(summary.total_requests, 5);
     assert_eq!(summary.total_tokens, 135);
     assert_eq!(summary.total_output_tokens, 25);
@@ -759,7 +761,7 @@ fn python_kimi_status_updates_and_nested_subagents_preserve_usage_without_guessi
     let logs = usage_stats::request_logs(
         &db,
         &GatewayRequestLogFilters {
-            cli_key: Some(GatewayUsageTool::KimiCli),
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::KimiCli)),
             ..Default::default()
         },
         0,
@@ -1237,7 +1239,7 @@ fn local_dsh_parser_upgrade_on_a_snapshot() {
         .map(|root| (GatewayUsageTool::Dsh, root))
         .collect::<Vec<_>>();
     let before =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Dsh), true).unwrap();
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Dsh)), true).unwrap();
     let fresh = SqliteDbState::in_memory_for_test().unwrap();
     let now = Utc::now().timestamp();
     assert_eq!(
@@ -1247,11 +1249,11 @@ fn local_dsh_parser_upgrade_on_a_snapshot() {
         0
     );
     let expected =
-        usage_stats::usage_summary(&fresh, None, None, Some(GatewayUsageTool::Dsh), true).unwrap();
+        usage_stats::usage_summary(&fresh, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Dsh)), true).unwrap();
     let upgraded = sync_sources(&db, &sources, now, false).unwrap();
     assert_eq!(upgraded.failed_files, 0);
     let after =
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Dsh), true).unwrap();
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Dsh)), true).unwrap();
     println!("dsh_snapshot_before_calls={} before_tokens={} after_calls={} after_tokens={} fresh_calls={} fresh_tokens={} inserted={}", before.total_requests, before.total_tokens, after.total_requests, after.total_tokens, expected.total_requests, expected.total_tokens, upgraded.inserted_records);
     assert_eq!(after.total_requests, expected.total_requests);
     assert_eq!(after.total_tokens, expected.total_tokens);
@@ -1262,7 +1264,7 @@ fn local_dsh_parser_upgrade_on_a_snapshot() {
         0
     );
     assert_eq!(
-        usage_stats::usage_summary(&db, None, None, Some(GatewayUsageTool::Dsh), true).unwrap(),
+        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Dsh)), true).unwrap(),
         after
     );
 }
