@@ -36,9 +36,9 @@ use tauri::Emitter;
 use crate::plugins::PluginManagerState;
 
 pub use commands::{
-    list_persona_gateway_targets, plugins_persona_delete, plugins_persona_detect_agent_purge,
-    plugins_persona_get, plugins_persona_get_settings, plugins_persona_import,
-    plugins_persona_list, plugins_persona_list_gateway_targets,
+    list_persona_gateway_targets, plugins_persona_delete, plugins_persona_delete_batch,
+    plugins_persona_detect_agent_purge, plugins_persona_get, plugins_persona_get_settings,
+    plugins_persona_import, plugins_persona_list, plugins_persona_list_gateway_targets,
     plugins_persona_list_prompt_targets, plugins_persona_preview, plugins_persona_push_to_clis,
     plugins_persona_reorder, plugins_persona_save_settings, plugins_persona_upsert,
     set_active_persona, set_persona_enabled,
@@ -51,9 +51,9 @@ pub use push::{list_persona_prompt_targets, push_persona_to_clis};
 pub use rewrite::{rewrite_body_for_protocol, strip_identity};
 pub use runtime::PersonaRuntime;
 pub use store::{
-    delete_persona, get_persona, get_persona_settings, list_personas, reorder_personas,
-    save_persona_settings, strip_frontmatter, upsert_persona, upsert_persona_with_options,
-    validate_persona_id,
+    delete_persona, delete_personas, get_persona, get_persona_settings, list_personas,
+    reorder_personas, save_persona_settings, strip_frontmatter, upsert_persona,
+    upsert_persona_with_options, validate_persona_id,
 };
 pub use types::{
     AgentPurgeDetection, ParsedPersona, PersonaAppendPosition, PersonaApplyTarget,

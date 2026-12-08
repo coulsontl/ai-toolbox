@@ -8116,6 +8116,28 @@
         "selectedTag": "已选中",
         "setActive": "设为当前"
       },
+      "batch": {
+        "enter": "多选",
+        "exit": "退出多选",
+        "disabledTooltip": "至少保留一个人设，当前无法批量删除",
+        "barLabel": "批量操作",
+        "selectAll": "全选",
+        "selected": "已选 {{count}} 项",
+        "delete": "删除所选",
+        "deleteSelectedCount": "删除所选 ({{count}})",
+        "deleteDisabledEmpty": "请先勾选要删除的人设",
+        "deleteDisabledKeepOne": "至少保留一个人设，请取消勾选至少 1 项",
+        "cancel": "取消",
+        "selectCard": "选择人设 {{name}}",
+        "deleteConfirmTitle": "批量删除人设",
+        "deleteConfirmContent": "将删除选中的 {{count}} 个人设。已推送到 CLI 的提示词预设不会被移除。",
+        "deleteConfirmNames": "待删除：{{names}}",
+        "deleteConfirmNamesMore": "待删除：{{names}} 等共 {{count}} 个",
+        "deleteConfirmReferrers": "以下工具通过覆写引用了所选人设：{{tools}}。删除后将清除这些覆写设置。",
+        "deleteConfirmActive": "所选内容包含当前生效人设；删除后将自动回落到其他可用人设。",
+        "deleteSuccess": "已删除 {{count}} 个人设",
+        "deleteFailed": "批量删除失败：{{error}}"
+      },
       "editor": {
         "createTitle": "新建人设",
         "editTitle": "编辑人设",

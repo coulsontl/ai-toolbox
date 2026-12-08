@@ -1928,6 +1928,9 @@ export const upsertPersona = (
 export const deletePersona = (id: string): Promise<void> =>
   invoke<void>('plugins_persona_delete', { id });
 
+export const deletePersonasBatch = (ids: string[]): Promise<number> =>
+  invoke<number>('plugins_persona_delete_batch', { ids });
+
 export const reorderPersonas = (ids: string[]): Promise<PersonaRecord[]> =>
   invoke<PersonaRecord[]>('plugins_persona_reorder', { ids });
 

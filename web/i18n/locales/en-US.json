@@ -8119,6 +8119,28 @@
         "selectedTag": "Selected",
         "setActive": "Set active"
       },
+      "batch": {
+        "enter": "Select",
+        "exit": "Done",
+        "disabledTooltip": "Keep at least one persona; bulk delete is unavailable",
+        "barLabel": "Bulk actions",
+        "selectAll": "Select all",
+        "selected": "{{count}} selected",
+        "delete": "Delete selected",
+        "deleteSelectedCount": "Delete selected ({{count}})",
+        "deleteDisabledEmpty": "Select at least one persona to delete",
+        "deleteDisabledKeepOne": "Keep at least one persona; uncheck at least 1 item",
+        "cancel": "Cancel",
+        "selectCard": "Select persona {{name}}",
+        "deleteConfirmTitle": "Delete selected personas",
+        "deleteConfirmContent": "Delete {{count}} selected personas? Prompt presets already pushed to CLIs are kept.",
+        "deleteConfirmNames": "To delete: {{names}}",
+        "deleteConfirmNamesMore": "To delete: {{names}} ({{count}} total)",
+        "deleteConfirmReferrers": "These tools reference selected personas in overrides: {{tools}}. Their override settings are cleared after deletion.",
+        "deleteConfirmActive": "The selection includes the active persona; deletion falls back to another available persona.",
+        "deleteSuccess": "Deleted {{count}} personas",
+        "deleteFailed": "Failed to delete personas: {{error}}"
+      },
       "editor": {
         "createTitle": "New persona",
         "editTitle": "Edit persona",

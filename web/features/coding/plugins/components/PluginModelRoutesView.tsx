@@ -96,7 +96,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [settings, setSettings] = React.useState<PluginModelRouterSettings | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
-  // Guards channel state against a slow earlier load overwriting a newer one.
+  // Guards route and channel state against slow earlier loads overwriting newer ones.
+  const routesRequestSeqRef = React.useRef(0);
   const providersRequestSeqRef = React.useRef(0);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [providersLoadError, setProvidersLoadError] = React.useState<string | null>(null);
@@ -180,8 +181,27 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     } else {
       setLoading(true);
     }
+    const routesSeq = routesRequestSeqRef.current + 1;
+    routesRequestSeqRef.current = routesSeq;
     const providersSeq = providersRequestSeqRef.current + 1;
     providersRequestSeqRef.current = providersSeq;
+    // Apply routes as soon as SQLite responds so slow provider host queries
+    // never delay or hide a freshly saved route list.
+    const routesPromise = listPluginModelRoutes().then(
+      (value) => {
+        if (routesSeq === routesRequestSeqRef.current) {
+          setRoutes(value);
+          setLoadError(null);
+        }
+        return value;
+      },
+      (reason) => {
+        if (routesSeq === routesRequestSeqRef.current) {
+          setLoadError(formatPluginError(reason));
+        }
+        throw reason;
+      },
+    );
     const [
       routesResult,
       settingsResult,
@@ -189,21 +209,16 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       customResult,
       accountsResult,
     ] = await Promise.allSettled([
-      listPluginModelRoutes(),
+      routesPromise,
       getPluginModelRouterSettings(),
       hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
       listCustomChannels(),
       listPluginAccounts(),
     ]);
 
-    let routesError: string | null = null;
-    if (routesResult.status === 'fulfilled') {
-      setRoutes(routesResult.value);
-      setLoadError(null);
-    } else {
-      routesError = formatPluginError(routesResult.reason);
-      setLoadError(routesError);
-    }
+    const routesError = routesResult.status === 'rejected'
+      ? formatPluginError(routesResult.reason)
+      : null;
     if (settingsResult.status === 'fulfilled') {
       setSettings(settingsResult.value);
     }
@@ -542,10 +557,21 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     });
   };
 
+  const applySavedRoute = (saved: PluginModelRouteRecord) => {
+    routesRequestSeqRef.current += 1;
+    setRoutes((current) => {
+      const exists = current.some((item) => item.id === saved.id);
+      return exists
+        ? current.map((item) => (item.id === saved.id ? saved : item))
+        : [...current, saved];
+    });
+  };
+
   const handleToggleEnabled = async (route: PluginModelRouteRecord, enabled: boolean) => {
     setTogglingId(route.id);
     try {
       const updated = await setPluginModelRouteEnabled(route.id, enabled);
+      routesRequestSeqRef.current += 1;
       setRoutes((current) => current.map((item) => (
         item.id === updated.id ? updated : item
       )));
@@ -578,6 +604,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       }
     });
     if (updatedById.size > 0) {
+      routesRequestSeqRef.current += 1;
       setRoutes((current) => current.map(
         (route) => updatedById.get(route.id) ?? route,
       ));
@@ -628,6 +655,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
           }
         });
         if (deletedIds.size > 0) {
+          routesRequestSeqRef.current += 1;
           setRoutes((current) => current.filter((route) => !deletedIds.has(route.id)));
         }
         setSelectedIds((current) => {
@@ -660,6 +688,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       onOk: async () => {
         try {
           await deletePluginModelRoute(route.id);
+          routesRequestSeqRef.current += 1;
           setRoutes((current) => current.filter((item) => item.id !== route.id));
           message.success(t('plugins.routes.deleteSuccess'));
         } catch (error) {
@@ -1125,7 +1154,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
         open={editorOpen}
         route={editorTarget}
         onClose={closeEditor}
-        onSaved={() => {
+        onSaved={(saved) => {
+          applySavedRoute(saved);
           closeEditor();
           void loadAll(false);
         }}
@@ -1137,7 +1167,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
         providersReloading={providersReloading}
         accountCounts={channelAccountCounts}
         onClose={closeAssociations}
-        onSaved={() => {
+        onSaved={(saved) => {
+          applySavedRoute(saved);
           closeAssociations();
           void loadAll(false);
         }}

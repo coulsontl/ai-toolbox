@@ -350,6 +350,78 @@ pub fn delete_persona(db: &SqliteDbState, id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Delete multiple personas atomically while keeping at least one persona alive.
+///
+/// Missing or duplicate ids are ignored. If the matched set would remove every
+/// stored persona, the call fails without deleting anything. When the active
+/// persona is among the deleted ids, `active_persona_id` falls back once to
+/// `neutral` (if still present) or the first remaining persona, and any tool
+/// override pointing at a deleted id is cleared in the same settings write.
+pub fn delete_personas(db: &SqliteDbState, ids: &[String]) -> Result<usize, String> {
+    let records = list_persona_records(db)?;
+    let existing: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();
+    let mut target_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() || !existing.contains(id) || !seen.insert(id.to_string()) {
+            continue;
+        }
+        target_ids.push(id.to_string());
+    }
+    if target_ids.is_empty() {
+        return Ok(0);
+    }
+    if records.len() <= target_ids.len() {
+        return Err("Cannot delete all personas; at least one persona must remain".to_string());
+    }
+
+    let deleted_count = db.with_conn(|conn| {
+        let mut count = 0usize;
+        for id in &target_ids {
+            if db_delete(conn, persona_table(), id)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    })?;
+    if deleted_count == 0 {
+        return Ok(0);
+    }
+
+    let deleted_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+    let mut settings = read_persona_settings(db)?.unwrap_or_default();
+    let mut changed = false;
+    if settings
+        .active_persona_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|active_id| deleted_set.contains(active_id))
+    {
+        let remaining = sorted_personas(list_persona_records(db)?);
+        settings.active_persona_id = remaining
+            .iter()
+            .find(|record| record.id == "neutral")
+            .or_else(|| remaining.first())
+            .map(|record| record.id.clone());
+        changed = true;
+    }
+    let overrides_before = settings.overrides.len();
+    settings.overrides.retain(|_, entry| {
+        !entry
+            .persona_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|persona_id| deleted_set.contains(persona_id))
+    });
+    changed |= settings.overrides.len() != overrides_before;
+    if changed {
+        settings.updated_at = now_rfc3339();
+        write_persona_settings(db, &settings)?;
+    }
+    Ok(deleted_count)
+}
+
 pub fn reorder_personas(db: &SqliteDbState, ids: &[String]) -> Result<Vec<PersonaRecord>, String> {
     let records = list_personas(db)?;
     let known: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();

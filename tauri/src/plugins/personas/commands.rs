@@ -23,8 +23,8 @@ use super::push::{
 };
 use super::rewrite::build_persona_preview;
 use super::store::{
-    delete_persona, get_persona, get_persona_settings, list_personas, reorder_personas,
-    save_persona_settings, strip_frontmatter, upsert_persona_with_options,
+    delete_persona, delete_personas, get_persona, get_persona_settings, list_personas,
+    reorder_personas, save_persona_settings, strip_frontmatter, upsert_persona_with_options,
 };
 use super::types::{
     AgentPurgeDetection, PersonaAppendPosition, PersonaApplyTarget, PersonaGatewayTarget,
@@ -392,6 +392,29 @@ pub async fn plugins_persona_delete(
     }
     emit_persona_changed(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn plugins_persona_delete_batch(
+    manager: tauri::State<'_, PluginManagerState>,
+    app: tauri::AppHandle,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    let _sync_guard = manager.personas().lock_sync().await;
+    let previous_settings = get_persona_settings(manager.db())?;
+    let deleted_count = delete_personas(manager.db(), &ids)?;
+    if deleted_count == 0 {
+        return Ok(0);
+    }
+    refresh_persona_runtime(&manager);
+    let settings = get_persona_settings(manager.db())?;
+    if previous_settings.active_persona_id != settings.active_persona_id {
+        // Deleting the active persona falls back once to a remaining one;
+        // mirror that final fallback into the synced CLI prompts.
+        sync_active_persona_to_prompts_if_enabled(&app, &settings).await;
+    }
+    emit_persona_changed(&app);
+    Ok(deleted_count)
 }
 
 #[tauri::command]

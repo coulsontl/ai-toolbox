@@ -1,18 +1,22 @@
 import React from 'react';
-import { App, Input, Select, Spin, Switch, Tooltip } from 'antd';
+import { App, Checkbox, Input, Select, Spin, Switch, Tooltip } from 'antd';
 import { listen } from '@tauri-apps/api/event';
 import {
   Check,
+  CheckSquare,
   CircleAlert,
   Plus,
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   deletePersona,
+  deletePersonasBatch,
   getPersonaSettings,
   listPersonas,
   savePersonaSettings,
@@ -36,6 +40,7 @@ import {
   personaApplyTargetLabel,
   personaModeDescription,
   personaModeLabel,
+  summarizePersonaBatchDelete,
   type PersonaFrontmatter,
 } from '../utils/personaHelpers';
 import ImportPersonaModal from './ImportPersonaModal';
@@ -102,6 +107,9 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
+  const [selectionMode, setSelectionMode] = React.useState(false);
+  const [checkedIds, setCheckedIds] = React.useState<Set<string>>(() => new Set());
+  const [batchDeleting, setBatchDeleting] = React.useState(false);
   const [busySettingKey, setBusySettingKey] = React.useState<string | null>(null);
   const [formError, setFormError] = React.useState<string | null>(null);
   const [frontmatterHint, setFrontmatterHint] = React.useState<PersonaFrontmatter | null>(null);
@@ -312,6 +320,8 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setImportOpen(false);
     setPushOpen(false);
     setPreviewOpen(false);
+    setSelectionMode(false);
+    setCheckedIds(new Set());
   }, [active]);
 
   // Open on the active persona after the initial read (or after a deletion).
@@ -335,10 +345,43 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     setDraft(EMPTY_PERSONA_DRAFT);
   }, [personas, selectedId]);
 
+  // Prune batch selection when records disappear or only one persona remains.
+  React.useEffect(() => {
+    const validIds = new Set(personas.map((persona) => persona.id));
+    setCheckedIds((current) => {
+      if (current.size === 0) {
+        return current;
+      }
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+    if (personas.length <= 1 && selectionMode) {
+      setSelectionMode(false);
+      setCheckedIds(new Set());
+    }
+  }, [personas, selectionMode]);
+
   const filteredPersonas = React.useMemo(
     () => filterPersonas(personas, search),
     [personas, search],
   );
+
+  const batchSummary = React.useMemo(
+    () => summarizePersonaBatchDelete(personas, filteredPersonas, checkedIds, settings),
+    [checkedIds, filteredPersonas, personas, settings],
+  );
+  const allVisibleSelected = filteredPersonas.length > 0
+    && batchSummary.targetIds.length === filteredPersonas.length;
+  const someVisibleSelected = batchSummary.targetIds.length > 0 && !allVisibleSelected;
+  const canEnterSelection = personas.length > 1;
 
   const activeMode = settings?.defaultMode ?? 'replace';
 
@@ -394,12 +437,168 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
 
   const handleCreate = () => {
     confirmDiscard(() => {
+      setSelectionMode(false);
+      setCheckedIds(new Set());
       setIsNew(true);
       setSelectedId(null);
       setDraft(EMPTY_PERSONA_DRAFT);
       resetFrontmatterHint();
       setFormError(null);
       setEditorOpen(true);
+    });
+  };
+
+  const handleToggleSelectionMode = () => {
+    if (batchDeleting) {
+      return;
+    }
+    if (selectionMode) {
+      setSelectionMode(false);
+      setCheckedIds(new Set());
+      return;
+    }
+    if (!canEnterSelection || saving || deleting) {
+      return;
+    }
+    const enter = () => {
+      setEditorOpen(false);
+      setIsNew(false);
+      setFormError(null);
+      setSelectionMode(true);
+      setCheckedIds(new Set());
+    };
+    if (editorOpen) {
+      confirmDiscard(enter);
+    } else {
+      enter();
+    }
+  };
+
+  const handleToggleBatchCheck = (personaId: string) => {
+    if (batchDeleting) {
+      return;
+    }
+    setCheckedIds((current) => {
+      const next = new Set(current);
+      if (next.has(personaId)) {
+        next.delete(personaId);
+      } else {
+        next.add(personaId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAll = (checked: boolean) => {
+    if (batchDeleting) {
+      return;
+    }
+    setCheckedIds((current) => {
+      const next = new Set(current);
+      for (const persona of filteredPersonas) {
+        if (checked) {
+          next.add(persona.id);
+        } else {
+          next.delete(persona.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleBatchDelete = () => {
+    if (batchDeleting || !batchSummary.canDelete) {
+      return;
+    }
+    const { targetIds, targets, overrideReferrers, includesActive } = batchSummary;
+    const targetIdSet = new Set(targetIds);
+    const previewLimit = 5;
+    const previewNames = targets
+      .slice(0, previewLimit)
+      .map((item) => item.name)
+      .join(', ');
+    const syncsPromptsOnDelete = includesActive
+      && Boolean(settings?.enabled)
+      && (settings?.applyTarget ?? 'gateway_only') === 'gateway_and_prompts'
+      && (settings?.syncPromptClis ?? []).length > 0;
+
+    modal.confirm({
+      title: t('plugins.personas.batch.deleteConfirmTitle'),
+      content: (
+        <div className={styles.confirmContent}>
+          <p className={styles.confirmLine}>
+            {t('plugins.personas.batch.deleteConfirmContent', {
+              count: targetIds.length,
+            })}
+          </p>
+          <p className={styles.confirmLine}>
+            {targets.length > previewLimit
+              ? t('plugins.personas.batch.deleteConfirmNamesMore', {
+                names: previewNames,
+                count: targets.length,
+              })
+              : t('plugins.personas.batch.deleteConfirmNames', {
+                names: previewNames,
+              })}
+          </p>
+          {overrideReferrers.length > 0 ? (
+            <p className={styles.confirmLine}>
+              {t('plugins.personas.batch.deleteConfirmReferrers', {
+                tools: overrideReferrers.join(', '),
+              })}
+            </p>
+          ) : null}
+          {includesActive ? (
+            <p className={styles.confirmLine}>
+              {t('plugins.personas.batch.deleteConfirmActive')}
+              {' '}
+              {syncsPromptsOnDelete
+                ? t('plugins.personas.editor.deleteConfirmActivePromptSync')
+                : null}
+            </p>
+          ) : null}
+        </div>
+      ),
+      okText: t('common.confirm'),
+      cancelText: t('common.cancel'),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        localWriteSeqRef.current += 1;
+        setBatchDeleting(true);
+        try {
+          const deletedCount = await deletePersonasBatch(targetIds);
+          const [listResult, settingsResult] = await Promise.allSettled([
+            listPersonas(),
+            getPersonaSettings(),
+          ]);
+          if (listResult.status === 'fulfilled') {
+            setPersonas(listResult.value);
+          }
+          if (settingsResult.status === 'fulfilled') {
+            setSettings(settingsResult.value);
+          }
+          if (selectedId && targetIdSet.has(selectedId)) {
+            setSelectedId(null);
+            setIsNew(false);
+            setDraft(EMPTY_PERSONA_DRAFT);
+            resetFrontmatterHint();
+            setEditorOpen(false);
+          }
+          setSelectionMode(false);
+          setCheckedIds(new Set());
+          message.success(
+            t('plugins.personas.batch.deleteSuccess', {
+              count: deletedCount || targetIds.length,
+            }),
+          );
+        } catch (error) {
+          message.error(
+            t('plugins.personas.batch.deleteFailed', { error: formatPluginError(error) }),
+          );
+        } finally {
+          setBatchDeleting(false);
+        }
+      },
     });
   };
 
@@ -976,15 +1175,100 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
       ) : (
         <div className={styles.workspace}>
           <div className={styles.listPanel}>
-            <Input
-              allowClear
-              value={searchInput}
-              onChange={(event) => setSearchInput(event.target.value)}
-              prefix={<Search size={14} aria-hidden="true" />}
-              placeholder={t('plugins.personas.list.searchPlaceholder')}
-              aria-label={t('plugins.personas.list.searchPlaceholder')}
-              className={styles.searchInput}
-            />
+            <div className={styles.listToolbar}>
+              <Input
+                allowClear
+                value={searchInput}
+                onChange={(event) => setSearchInput(event.target.value)}
+                prefix={<Search size={14} aria-hidden="true" />}
+                placeholder={t('plugins.personas.list.searchPlaceholder')}
+                aria-label={t('plugins.personas.list.searchPlaceholder')}
+                className={styles.searchInput}
+              />
+              <Tooltip
+                title={!selectionMode && !canEnterSelection
+                  ? t('plugins.personas.batch.disabledTooltip')
+                  : undefined}
+              >
+                <span className={styles.tooltipHost}>
+                  <button
+                    type="button"
+                    className={`${styles.actionButton} ${
+                      selectionMode ? styles.actionButtonActive : ''
+                    }`}
+                    aria-pressed={selectionMode}
+                    disabled={batchDeleting || (!selectionMode && !canEnterSelection)}
+                    onClick={handleToggleSelectionMode}
+                  >
+                    <CheckSquare size={14} aria-hidden="true" />
+                    <span>
+                      {selectionMode
+                        ? t('plugins.personas.batch.exit')
+                        : t('plugins.personas.batch.enter')}
+                    </span>
+                  </button>
+                </span>
+              </Tooltip>
+            </div>
+            {selectionMode ? (
+              <div
+                className={styles.batchBar}
+                role="region"
+                aria-label={t('plugins.personas.batch.barLabel')}
+              >
+                <Checkbox
+                  checked={allVisibleSelected}
+                  indeterminate={someVisibleSelected}
+                  disabled={filteredPersonas.length === 0 || batchDeleting}
+                  className={styles.batchSelectAll}
+                  onChange={(event) => handleToggleSelectAll(event.target.checked)}
+                >
+                  {t('plugins.personas.batch.selectAll')}
+                </Checkbox>
+                <span className={styles.batchDivider} aria-hidden="true" />
+                <span className={styles.batchCount}>
+                  {t('plugins.personas.batch.selected', {
+                    count: batchSummary.targetIds.length,
+                  })}
+                </span>
+                <div className={styles.batchActions}>
+                  <Tooltip
+                    title={batchSummary.violatesLastGuard
+                      ? t('plugins.personas.batch.deleteDisabledKeepOne')
+                      : batchSummary.targetIds.length === 0
+                        ? t('plugins.personas.batch.deleteDisabledEmpty')
+                        : undefined}
+                  >
+                    <span className={styles.tooltipHost}>
+                      <button
+                        type="button"
+                        className={`${styles.batchButton} ${styles.batchButtonDanger}`}
+                        disabled={batchDeleting || !batchSummary.canDelete}
+                        onClick={handleBatchDelete}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                        <span>
+                          {batchSummary.targetIds.length > 0
+                            ? t('plugins.personas.batch.deleteSelectedCount', {
+                              count: batchSummary.targetIds.length,
+                            })
+                            : t('plugins.personas.batch.delete')}
+                        </span>
+                      </button>
+                    </span>
+                  </Tooltip>
+                  <button
+                    type="button"
+                    className={styles.batchClear}
+                    disabled={batchDeleting}
+                    onClick={handleToggleSelectionMode}
+                  >
+                    <X size={13} aria-hidden="true" />
+                    <span>{t('plugins.personas.batch.cancel')}</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
             <div
               className={styles.listScroll}
               role="list"
@@ -999,26 +1283,51 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
               ) : filteredPersonas.map((persona) => {
                 const isActivePersona = settings?.activePersonaId === persona.id;
                 const isSelected = !isNew && selectedId === persona.id;
+                const isBatchChecked = selectionMode && checkedIds.has(persona.id);
+                const itemClassName = selectionMode
+                  ? `${styles.personaItem} ${isBatchChecked ? styles.personaItemChecked : ''}`
+                  : `${styles.personaItem} ${
+                    isSelected ? styles.personaItemSelected : ''
+                  } ${isActivePersona ? styles.personaItemActive : ''}`;
                 return (
                   <div
                     key={persona.id}
                     role="listitem"
-                    className={`${styles.personaItem} ${
-                      isSelected ? styles.personaItemSelected : ''
-                    } ${isActivePersona ? styles.personaItemActive : ''}`}
+                    className={itemClassName}
                   >
                     <button
                       type="button"
                       className={styles.personaSelect}
-                      aria-label={persona.name}
-                      aria-pressed={isSelected}
-                      onClick={() => handleSelectPersona(persona)}
+                      aria-label={selectionMode
+                        ? t('plugins.personas.batch.selectCard', { name: persona.name })
+                        : persona.name}
+                      aria-pressed={selectionMode ? isBatchChecked : isSelected}
+                      disabled={batchDeleting}
+                      onClick={() => {
+                        if (selectionMode) {
+                          handleToggleBatchCheck(persona.id);
+                        } else {
+                          handleSelectPersona(persona);
+                        }
+                      }}
                     >
                       <span
                         className={`${styles.personaTitleRow} ${
-                          isActivePersona ? '' : styles.personaTitleRowWithAction
+                          !selectionMode && !isActivePersona
+                            ? styles.personaTitleRowWithAction
+                            : ''
                         }`}
                       >
+                        {selectionMode ? (
+                          <span
+                            className={`${styles.checkBox} ${
+                              isBatchChecked ? styles.checkBoxChecked : ''
+                            }`}
+                            aria-hidden="true"
+                          >
+                            {isBatchChecked ? <Check size={11} strokeWidth={2.5} /> : null}
+                          </span>
+                        ) : null}
                         <span className={styles.personaName}>{persona.name}</span>
                         {isActivePersona ? (
                           <span
@@ -1042,7 +1351,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
                         })}
                       </span>
                     </button>
-                    {isActivePersona ? null : (
+                    {selectionMode || isActivePersona ? null : (
                       <button
                         type="button"
                         className={styles.setActiveButton}

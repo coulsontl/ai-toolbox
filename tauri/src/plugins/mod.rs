@@ -393,6 +393,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         personas::commands::plugins_persona_get,
         personas::commands::plugins_persona_upsert,
         personas::commands::plugins_persona_delete,
+        personas::commands::plugins_persona_delete_batch,
         personas::commands::plugins_persona_reorder,
         personas::commands::plugins_persona_get_settings,
         personas::commands::plugins_persona_save_settings,

@@ -495,6 +495,25 @@ export function sortModelRouteTargets<
 }
 
 /**
+ * Default priority and weight for a newly appended rule.
+ *
+ * Inherits the last rule so the new entry stays at the bottom under
+ * `sortModelRouteTargets` instead of jumping ahead of existing tiers.
+ */
+export function getNextModelRouteTargetDefaults(
+  targets: ReadonlyArray<Pick<ModelRouteWeightedTarget, 'priority' | 'weight'>>,
+): { priority: number; weight: number } {
+  const last = targets[targets.length - 1];
+  if (!last) {
+    return { priority: 0, weight: 100 };
+  }
+  return {
+    priority: last.priority,
+    weight: normalizeWeight(last.weight),
+  };
+}
+
+/**
  * Group rules by priority and compute each rule's share of the enabled weight.
  *
  * Disabled rules render at `null` percent and never contribute to the

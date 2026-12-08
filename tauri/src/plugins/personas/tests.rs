@@ -324,6 +324,77 @@ fn empty_persona_bodies_and_last_persona_deletion_are_rejected() {
 }
 
 #[test]
+fn batch_delete_personas_falls_back_once_clears_overrides_and_guards_last() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    list_personas(&db).unwrap();
+    upsert_persona(&db, sample_persona("alpha", "Alpha", "Alpha body")).unwrap();
+    upsert_persona(&db, sample_persona("beta", "Beta", "Beta body")).unwrap();
+
+    // Empty or unknown ids are a safe no-op.
+    assert_eq!(delete_personas(&db, &[]).unwrap(), 0);
+    assert_eq!(
+        delete_personas(&db, &["missing".to_string(), "  ".to_string()]).unwrap(),
+        0
+    );
+
+    // Deleting every persona must fail atomically without touching any row.
+    let all_ids = vec![
+        "neutral".to_string(),
+        "terse".to_string(),
+        "alpha".to_string(),
+        "beta".to_string(),
+        "alpha".to_string(),
+    ];
+    let error = delete_personas(&db, &all_ids).unwrap_err();
+    assert!(error.contains("at least one persona must remain"), "{error}");
+    assert_eq!(list_personas(&db).unwrap().len(), 4);
+
+    // Activate alpha and point overrides at alpha, terse and beta.
+    save_persona_settings(
+        &db,
+        json!({
+            "activePersonaId": "alpha",
+            "overrides": {
+                "claude": { "personaId": "alpha" },
+                "codex": { "personaId": "terse" },
+                "gemini": { "personaId": "beta" }
+            }
+        }),
+    )
+    .unwrap();
+
+    // Deleting active alpha + neutral + terse in one batch leaves beta,
+    // falls back directly to beta, and keeps only gemini's override.
+    let deleted = delete_personas(
+        &db,
+        &[
+            "alpha".to_string(),
+            "neutral".to_string(),
+            "terse".to_string(),
+            "alpha".to_string(),
+            "missing".to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(deleted, 3);
+    let remaining = list_personas(&db).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "beta");
+
+    let settings = get_persona_settings(&db).unwrap();
+    assert_eq!(settings.active_persona_id.as_deref(), Some("beta"));
+    assert!(!settings.overrides.contains_key("claude"));
+    assert!(!settings.overrides.contains_key("codex"));
+    assert_eq!(
+        settings
+            .overrides
+            .get("gemini")
+            .and_then(|entry| entry.persona_id.as_deref()),
+        Some("beta")
+    );
+}
+
+#[test]
 fn overwrite_guard_rejects_existing_ids() {
     let db = SqliteDbState::in_memory_for_test().unwrap();
     list_personas(&db).unwrap();

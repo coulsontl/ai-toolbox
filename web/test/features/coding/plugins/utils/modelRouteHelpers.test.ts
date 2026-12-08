@@ -27,6 +27,7 @@ import {
   getAllowedOperatorsForConditionField,
   getDefaultConditionItemForField,
   getModelRouteConditionFieldKey,
+  getNextModelRouteTargetDefaults,
   groupModelRoutesByFamily,
   inferImportedModelDeveloper,
   inferModelFamily,
@@ -379,6 +380,30 @@ test('sortModelRouteTargets orders by priority asc, then weight desc, keeping ti
   assert.deepEqual(
     original.map((target) => target.id),
     ['p1-w100', 'p0-w50-a', 'p0-w200-off', 'p0-w50-b', 'p1-w300'],
+  );
+});
+
+test('getNextModelRouteTargetDefaults inherits the last rule priority and weight', () => {
+  assert.deepEqual(getNextModelRouteTargetDefaults([]), { priority: 0, weight: 100 });
+  assert.deepEqual(
+    getNextModelRouteTargetDefaults([
+      { priority: 0, weight: 200 },
+      { priority: 1, weight: 50 },
+    ]),
+    { priority: 1, weight: 50 },
+  );
+  // Appending with the inherited values keeps the new entry at the end after sorting.
+  const existing = [
+    { id: 'first', priority: 0, weight: 100 },
+    { id: 'second', priority: 1, weight: 100 },
+  ];
+  const appended = [
+    ...existing,
+    { id: 'added', ...getNextModelRouteTargetDefaults(existing) },
+  ];
+  assert.deepEqual(
+    sortModelRouteTargets(appended).map((target) => target.id),
+    ['first', 'second', 'added'],
   );
 });
 

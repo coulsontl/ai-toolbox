@@ -24,6 +24,7 @@ import {
   formatModelRouteConditionSummary,
   getAllowedOperatorsForConditionField,
   getDefaultConditionItemForField,
+  getNextModelRouteTargetDefaults,
   inferPluginProtocolLabel,
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
@@ -465,15 +466,15 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     [providers],
   );
 
-  const missingProviderIds = React.useMemo(() => {
-    const ids = new Set<string>();
-    for (const target of targets) {
-      if (target.providerId && !providerById.has(target.providerId)) {
-        ids.add(target.providerId);
-      }
-    }
-    return [...ids];
-  }, [providerById, targets]);
+  const availableProviders = React.useMemo(
+    () => providers.filter((provider) => (accountCounts[provider.id] ?? 0) > 0),
+    [accountCounts, providers],
+  );
+
+  const availableProviderIds = React.useMemo(
+    () => new Set(availableProviders.map((provider) => provider.id)),
+    [availableProviders],
+  );
 
   const previewGroups = React.useMemo(
     () => computePriorityWeightPreview(targets),
@@ -490,16 +491,13 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   const showEmptyRulesHint = Boolean(route?.enabled) && targets.length === 0;
   const showAllDisabledHint = Boolean(route?.enabled) && allRulesDisabled;
 
-  const providerOptions = React.useMemo(() => {
-    const options = providers.map((provider) => ({
+  const baseProviderOptions = React.useMemo(
+    () => availableProviders.map((provider) => ({
       value: provider.id,
       label: provider.name || provider.id,
-    }));
-    for (const providerId of missingProviderIds) {
-      options.push({ value: providerId, label: providerId });
-    }
-    return options;
-  }, [missingProviderIds, providers]);
+    })),
+    [availableProviders],
+  );
 
   const strategyOptions = React.useMemo<Array<{
     value: ModelRouteLoadBalancerStrategy;
@@ -584,16 +582,19 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   };
 
   const handleAddRule = () => {
-    setTargets((current) => [...current, {
-      key: nextKey(),
-      id: null,
-      providerId: providers[0]?.id ?? '',
-      targetModel: '',
-      priority: 0,
-      weight: 100,
-      enabled: true,
-      when: createEmptyModelRouteTargetWhenDraft(),
-    }]);
+    setTargets((current) => {
+      const defaults = getNextModelRouteTargetDefaults(current);
+      return [...current, {
+        key: nextKey(),
+        id: null,
+        providerId: availableProviders[0]?.id ?? '',
+        targetModel: '',
+        priority: defaults.priority,
+        weight: defaults.weight,
+        enabled: true,
+        when: createEmptyModelRouteTargetWhenDraft(),
+      }];
+    });
   };
 
   const handleRemoveRule = (key: string) => {
@@ -854,6 +855,15 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
 
               {targets.map((target) => {
                 const provider = providerById.get(target.providerId);
+                const rowProviderOptions = target.providerId && !availableProviderIds.has(target.providerId)
+                  ? [
+                    ...baseProviderOptions,
+                    {
+                      value: target.providerId,
+                      label: provider?.name || target.providerId,
+                    },
+                  ]
+                  : baseProviderOptions;
                 const modelOptions = (provider?.models ?? []).map((model) => ({
                   value: model.id,
                   label: model.name && model.name !== model.id
@@ -888,7 +898,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       loading={providersReloading}
                       optionFilterProp="label"
                       value={target.providerId || undefined}
-                      options={providerOptions}
+                      options={rowProviderOptions}
                       placeholder={t('plugins.routes.editor.channelPlaceholder')}
                       style={{ width: '100%' }}
                       onChange={(value) => updateTarget(target.key, { providerId: value })}

@@ -308,6 +308,66 @@ export const findPersonaOverrideReferrers = (
   .filter(([, entry]) => entry?.personaId?.trim() === personaId)
   .map(([key]) => key);
 
+/** Summary of what a batch persona deletion would touch. */
+export interface PersonaBatchDeleteSummary<
+  T extends Pick<PersonaRecordLike, 'id' | 'name'> = Pick<PersonaRecordLike, 'id' | 'name'>,
+> {
+  /** Selected ids within the currently visible list. */
+  targetIds: string[];
+  /** Matching records in display order. */
+  targets: T[];
+  /** How many personas remain across the full list after deletion. */
+  remainingCount: number;
+  /** True when at least one persona is selected and at least one remains. */
+  canDelete: boolean;
+  /** True when deleting `targetIds` would leave zero personas. */
+  violatesLastGuard: boolean;
+  /** True when `settings.activePersonaId` is inside `targetIds`. */
+  includesActive: boolean;
+  /** Gateway target keys whose override points at any persona in `targetIds`. */
+  overrideReferrers: string[];
+}
+
+/**
+ * Derive the effective targets and guard flags for a multi-select deletion.
+ *
+ * Only currently visible selected items are targeted so a hidden search filter
+ * never deletes personas the user cannot see, while the "keep at least one"
+ * guard is evaluated against the full persona list.
+ */
+export const summarizePersonaBatchDelete = <
+  T extends Pick<PersonaRecordLike, 'id' | 'name'>,
+>(
+  allPersonas: T[],
+  visiblePersonas: T[],
+  selectedIds: ReadonlySet<string>,
+  settings?: Pick<PersonaSettings, 'activePersonaId' | 'overrides'> | null,
+): PersonaBatchDeleteSummary<T> => {
+  const targets = visiblePersonas.filter((persona) => selectedIds.has(persona.id));
+  const targetIds = targets.map((persona) => persona.id);
+  const targetIdSet = new Set(targetIds);
+  const remainingCount = Math.max(0, allPersonas.length - targetIdSet.size);
+  const violatesLastGuard = targetIdSet.size > 0 && remainingCount < 1;
+  const activeId = settings?.activePersonaId?.trim() || '';
+  const includesActive = Boolean(activeId && targetIdSet.has(activeId));
+  const overrideReferrers = Object.entries(settings?.overrides ?? {})
+    .filter(([, entry]) => {
+      const refId = entry?.personaId?.trim();
+      return Boolean(refId && targetIdSet.has(refId));
+    })
+    .map(([key]) => key);
+
+  return {
+    targetIds,
+    targets,
+    remainingCount,
+    canDelete: targetIds.length > 0 && !violatesLastGuard,
+    violatesLastGuard,
+    includesActive,
+    overrideReferrers,
+  };
+};
+
 /**
  * Scope/override keys that no longer match a known gateway target.
  *

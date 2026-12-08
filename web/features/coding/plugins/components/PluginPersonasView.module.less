@@ -176,6 +176,22 @@
   }
 }
 
+.actionButtonActive {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+
+  &:hover:not(:disabled) {
+    border-color: var(--pl-accent-border);
+    background: var(--pl-accent-bg-hover);
+  }
+}
+
+.tooltipHost {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
 .spin {
   animation: personasSpin 0.78s linear infinite;
 }
@@ -404,8 +420,141 @@
   box-shadow: var(--pl-shadow-card);
 }
 
+.listToolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .searchInput {
-  width: 100%;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.batchBar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--pl-accent-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-accent-bg);
+}
+
+.batchSelectAll {
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.batchDivider {
+  width: 1px;
+  height: 16px;
+  background: var(--pl-accent-border);
+}
+
+.batchCount {
+  color: var(--pl-accent-text);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.batchActions {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.batchButton {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--pl-radius-tag);
+  background: transparent;
+  color: var(--pl-accent-text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 150ms var(--pl-ease),
+    border-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover:not(:disabled) {
+    background: var(--pl-accent-bg-hover);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.48;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
+.batchButtonDanger {
+  color: var(--pl-error);
+
+  &:hover:not(:disabled) {
+    border-color: var(--pl-error-border);
+    background: var(--pl-error-bg);
+  }
+
+  &:focus-visible {
+    outline-color: var(--pl-error-border);
+  }
+}
+
+.batchClear {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--pl-radius-tag);
+  background: transparent;
+  color: var(--pl-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  transition:
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover:not(:disabled) {
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
 }
 
 .listScroll {
@@ -459,6 +608,34 @@
 .personaItemActive {
   border-color: var(--pl-accent-border);
   background: var(--pl-accent-bg);
+}
+
+.personaItemChecked {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+}
+
+.checkBox {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--pl-border-strong);
+  border-radius: 4px;
+  background: var(--pl-surface);
+  color: transparent;
+  transition:
+    background-color 150ms var(--pl-ease),
+    border-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+}
+
+.checkBoxChecked {
+  border-color: var(--pl-accent);
+  background: var(--pl-accent);
+  color: var(--ant-color-text-light-solid);
 }
 
 .personaSelect {
@@ -919,6 +1096,9 @@
 @media (prefers-reduced-motion: reduce) {
   .actionButton,
   .advancedToggle,
+  .batchButton,
+  .batchClear,
+  .checkBox,
   .chevronIcon,
   .iconButton,
   .segmentButton,

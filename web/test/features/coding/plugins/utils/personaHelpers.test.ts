@@ -26,6 +26,7 @@ import {
   personaScopeModeLabel,
   sanitizePersonaId,
   stripPersonaFrontmatter,
+  summarizePersonaBatchDelete,
   type PersonaPreviewProtocol,
 } from '../../../../../features/coding/plugins/utils/personaHelpers.ts';
 
@@ -417,4 +418,60 @@ test('built-in preview samples cover the four wire protocols', () => {
   );
   const geminiSystem = DEFAULT_PREVIEW_SAMPLES.gemini.systemInstruction;
   assert.ok(Array.isArray((geminiSystem as Record<string, unknown>).parts));
+});
+
+test('summarizePersonaBatchDelete scopes targets to visible rows and enforces keep-one guard', () => {
+  const settings = {
+    activePersonaId: 'terse',
+    overrides: {
+      claude: { personaId: 'terse' },
+      codex: { personaId: ' reviewer ' },
+      gemini: { personaId: 'neutral' },
+    },
+  };
+
+  // Selecting two of three personas is allowed and merges referrers + active flag.
+  const partial = summarizePersonaBatchDelete(
+    samplePersonas,
+    samplePersonas,
+    new Set(['terse', 'reviewer']),
+    settings,
+  );
+  assert.deepEqual(partial.targetIds, ['terse', 'reviewer']);
+  assert.equal(partial.remainingCount, 1);
+  assert.equal(partial.canDelete, true);
+  assert.equal(partial.violatesLastGuard, false);
+  assert.equal(partial.includesActive, true);
+  assert.deepEqual(partial.overrideReferrers, ['claude', 'codex']);
+
+  // Selecting all personas triggers the keep-one guard.
+  const all = summarizePersonaBatchDelete(
+    samplePersonas,
+    samplePersonas,
+    new Set(['neutral', 'terse', 'reviewer']),
+    settings,
+  );
+  assert.equal(all.remainingCount, 0);
+  assert.equal(all.canDelete, false);
+  assert.equal(all.violatesLastGuard, true);
+
+  // Under a search filter, hidden selected ids are excluded from deletion,
+  // and deleting all visible matches is allowed when hidden personas remain.
+  const filtered = summarizePersonaBatchDelete(
+    samplePersonas,
+    [samplePersonas[2]],
+    new Set(['terse', 'reviewer']),
+    settings,
+  );
+  assert.deepEqual(filtered.targetIds, ['reviewer']);
+  assert.equal(filtered.remainingCount, 2);
+  assert.equal(filtered.canDelete, true);
+  assert.equal(filtered.includesActive, false);
+  assert.deepEqual(filtered.overrideReferrers, ['codex']);
+
+  // Empty selection cannot delete and does not trigger the last-persona guard.
+  const empty = summarizePersonaBatchDelete(samplePersonas, samplePersonas, new Set(), settings);
+  assert.equal(empty.canDelete, false);
+  assert.equal(empty.violatesLastGuard, false);
+  assert.deepEqual(empty.overrideReferrers, []);
 });
