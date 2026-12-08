@@ -3287,6 +3287,13 @@ pub fn run() {
                     // A terminal/ACP Antigravity sign-in may have temporarily
                     // removed the credential; never leave it empty on quit.
                     crate::plugins::antigravity_accounts::abandon_pending_logins_blocking();
+                    // Reader workers are external processes; kill and reap
+                    // them before the app exits so none survive as orphans.
+                    if let Some(manager) =
+                        app_handle.try_state::<plugins::PluginManagerState>()
+                    {
+                        manager.readers().shutdown_all();
+                    }
                     control_api::shutdown_on_exit(app_handle);
                 }
 

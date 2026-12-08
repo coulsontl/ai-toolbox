@@ -77,7 +77,7 @@ aitoolbox plugin account-check <provider> [--account <id>] [--proxy <url>]
 aitoolbox plugin account-usage <provider> [--account <id>] [--proxy <url>]
 aitoolbox plugin account-checkin <provider> [--account <id>] [--proxy <url>]
 aitoolbox plugin link-cli <provider> --json-body <path|->
-aitoolbox plugin settings [--bun-path <PATH> | --clear-bun-path] [--npm-registry <URL>] [--china-mirror true|false] [--follow-app-proxy true|false] [--auto-update true|false] [--auto-update-interval <HOURS>] [--json-body <path|->]
+aitoolbox plugin settings [--bun-path <PATH> | --clear-bun-path] [--node-path <PATH> | --clear-node-path] [--npm-registry <URL>] [--china-mirror true|false] [--follow-app-proxy true|false] [--auto-update true|false] [--auto-update-interval <HOURS>] [--json-body <path|->]
 aitoolbox plugin bun-status
 aitoolbox plugin bun-ensure
 aitoolbox plugin bun-probe <path>
@@ -91,7 +91,7 @@ aitoolbox plugin panels
 aitoolbox plugin hooks
 ```
 
-- `plugin settings` 不带修改参数时是 GET，返回 `bunManualPath` / `npmRegistry` / `followAppProxy` / `providerAutoCheckin` / `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；带任一参数或 `--json-body` 时是 PUT，只更新传入字段（未传字段保留）。`--china-mirror true|false` 映射到 `https://registry.npmmirror.com` / `https://registry.npmjs.org`；`--clear-bun-path` 把 `bunManualPath` 置空，恢复自动探测。`lastAutoUpdateCheckAt` 由后端维护，`--json-body` 传入也不会覆盖；`autoUpdateIntervalHours` 由后端 clamp 到 1–720。
+- `plugin settings` 不带修改参数时是 GET，返回 `bunManualPath` / `npmRegistry` / `followAppProxy` / `providerAutoCheckin` / `readerRuntimes` / `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；带任一参数或 `--json-body` 时是 PUT，只更新传入字段（未传字段保留）。`--china-mirror true|false` 映射到 `https://registry.npmmirror.com` / `https://registry.npmjs.org`；`--clear-bun-path` 把 `bunManualPath` 置空，恢复自动探测。`--node-path <PATH>` / `--clear-node-path` 生成的补丁里 `readerRuntimes` 只含 `node` 一项；服务端按已存设置逐键合并，未提到的运行时保留。`readerRuntimes` 只接受 `node` / `bun` / `binary` 三个键，值为字符串或 `null`（空串同样清除），未知键或非字符串值返回 400。当前运行时解析读取 `node`；Bun 仍由 `bunManualPath` 与自动探测决定，`binary` reader 直接执行包内 entry。`lastAutoUpdateCheckAt` 由后端维护，`--json-body` 传入也不会覆盖；`autoUpdateIntervalHours` 由后端 clamp 到 1–720。
 - `plugin reorder <id>...`（L1）按给定顺序持久化插件 `sortOrder`，同时决定网关中间件 `onRequest → onProvider → onEvent → onResponse` 的执行顺序，并立即重载运行时。至少给一个 id；重复 id、未安装 id 由后端忽略，未列出的已安装插件按原顺序排在后面。人类可读输出按新顺序打印 `#1`、`#2`…；`--json` 原样返回重排后的已安装插件记录数组。
 - `plugin update` 不带 `--check-only` 时会实际下载并安装新版本（L2；本地/锁定版本/local/GitHub 的规则见下）。`--check-only` 只查询，不写 `lastAutoUpdateCheckAt`，不下载、不启动 Bun。全量 npm 检查包含已停用插件，更新后仍保持停用；`spec` / `options` / `enabled` / `installedAt` / `marketId` 会保留。GitHub check-only 无法比较版本，返回 `skipped` 并提示执行单插件更新；单插件 apply 会用原 spec 重装。单插件 apply 的本地 socket 至少 600s，全部 apply 至少 1800s。
 - `plugin test-runs`（L0）读取渠道/账号模型连通性测试的 JSONL 留痕，默认按时间倒序返回 50 条，`--limit` 上限 1000。筛选：`--kind` 区分 `plugin-provider` / `custom-channel`，`--target` 匹配渠道/Provider 的 id 或显示名（大小写不敏感），`--model` 匹配公开或上游模型 id，`--failed` 只看失败。返回项含 `at` / `kind` / `targetId` / `targetName` / `pluginSpec` / `modelId` / `upstreamModelId` / `accountKey` / `keyHint` / `success` / `statusCode` / `latencyMs` / `error`，以及脱敏后的 `request`（method/url/headers/body）与 `response`（statusCode/headers/body）。`accountKey` 是选中的插件账号标识（不是凭据），`keyHint` 是自定义渠道 Key 的掩码提示。日志位于 `<data-dir>/plugins/test-runs/YYYY-MM-DD.jsonl`，保留 7 个自然日；凭据头与 URL 里的 `key`/`token` 已替换为 `***`，正文经脱敏并按 32 KiB 截断。
@@ -376,6 +376,25 @@ aitoolbox privacy settings [--json-body <path|->]
 - `privacy settings --json-body` 是 PUT 局部更新（L1 `privacy.settings.update`）：只更新提交的顶层字段；`rules` / `actions` / `model` / `model_scores` 这些对象是整体替换，不是深合并。`route_to` 省略表示保留、`null` 表示清空、字符串表示设置。未知顶层字段、空对象或校验失败（如非法正则、规则 id 重复，错误码以 `privacy_` 开头）返回 400；嵌套对象内部的未知键按 serde 语义被忽略，不会单独报错。授权通过后后端从最新记录起只更新提交的字段，审批等待期间其它设置写入不会被回退。
 - 三类设置的写操作都受 `read_only` 约束：只读模式下直接 403，CLI 退出码 4。
 
+### 2.13 数据源读取器（`reader`）
+
+只读数据源读取器是插件包声明的短命串行 worker（协议 v1，支持 `node` / `bun` / `binary` 三种运行时），用于把某个 CLI 的本地会话或标签目录交给插件读取。绑定按 `(toolKey, sourceKind)` 保存；未绑定的来源继续使用宿主内置读取器，绑定不会迁移或改写任何历史数据。
+
+```bash
+aitoolbox reader list
+aitoolbox reader bindings
+aitoolbox reader bind --tool <toolKey> --source-kind <sourceKind> --plugin-id <pluginId> --reader-id <readerId> [--disabled]
+aitoolbox reader unbind --tool <toolKey> --source-kind <sourceKind>
+aitoolbox reader probe --plugin-id <pluginId> --reader-id <readerId> [--tool <toolKey> --source-kind <sourceKind>] [--limit <N>]
+```
+
+- `reader list` / `reader bindings` 是 L0 只读。`reader list` 返回已安装插件声明的每个 reader（`pluginId`、`readerId`、`runtime`、`entry`、`capabilities`、`supports`、`runtimeAvailable` / `runtimePath` / `runtimeSource`）；`runtimeAvailable=false` 表示对应运行时（`node` / `bun`）不可用，或 `binary` reader 的包内 entry 解析失败；先安装运行时或设置 `readerRuntimes.node`，不要误判为插件损坏。插件是否启用另看 `pluginEnabled`。
+- `reader bind`（L1，`plugin.reader.bind`）要求插件已安装且启用，并确实声明了该 `readerId`；`sourceKind` 必须在该 reader 的 `supports` 中。`--disabled` 只保存绑定但不启用（仍走内置读取器）。`toolKey` / `sourceKind` 是持久化 selector（`^[a-z0-9][a-z0-9_-]{0,39}$`，大小写不敏感）；工具键以 `aitoolbox gateway clis --json` 与插件里保存的 `toolKey` 为准，常见来源有 `transcript`（会话转录树）与 `dynamic_model_labels`（Qoder CLI 模型标签目录）。
+- `reader unbind`（L1，`plugin.reader.unbind`）恢复该来源的内置读取器；返回 `{ "removed": true|false }`，本来就未绑定时 `removed=false`，不是命令失败。API 端的 DELETE 查询串同时接受 `tool` 与 `toolKey`。
+- `reader probe`（L1，`plugin.reader.probe`）执行一次显式只读探测：校验插件与 reader → 解析运行时 → 可选解析来源根 → 握手 → 可选 `discover` 抽样 → `shutdown`；不写数据库、不读取会话正文、不计入用量。`--tool` 必须与 `--source-kind` 同时提供，只传 `--tool` 会在审批前 400；`--limit` 是正整数（服务端默认 20，最多 200）。结果里 `ok` / `stage` 表示是否成功以及停在哪个阶段；`errorCode` 使用协议稳定错误码（`permission_denied`、`not_found`、`invalid_path`、`unsupported`、`protocol_error`、`resource_limit`、`timeout`、`cancelled`、`runtime_missing`、`worker_crashed`、`source_truncated`）。探测失败通常仍返回 200 + `ok:false`，应检查 payload 而不是只看退出码。
+- 绑定失败时导入会跳过该来源并计入失败，**不会回退到宿主进程读取**；要恢复内置读取器必须执行 `reader unbind`。绑定记录写入时插件的版本号，插件升级后可据此识别过期绑定。
+- 运行时路径：`aitoolbox plugin settings --node-path <PATH>` 设置 Node.js，`--clear-node-path` 清除并回退自动探测。`readerRuntimes` 还接受 `bun` / `binary` 键（为将来保留），但当前只有 `node` 参与 reader 运行时解析；`binary` reader 直接执行包内 entry。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -430,9 +449,9 @@ aitoolbox privacy settings [--json-body <path|->]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、绑定/解绑数据源读取器、探测数据源读取器、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L0（只读）：所有 `list` / `get`、插件诊断、`reader list` / `reader bindings`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -482,6 +501,11 @@ POST   /v1/plugins/providers/refresh-models
 POST   /v1/plugins/providers/:provider/refresh-models
 GET    /v1/plugins/settings
 PUT    /v1/plugins/settings
+GET    /v1/plugins/readers
+POST   /v1/plugins/readers/probe
+GET    /v1/plugins/reader-bindings
+PUT    /v1/plugins/reader-bindings
+DELETE /v1/plugins/reader-bindings?tool=<key>&sourceKind=<kind>
 PUT    /v1/plugins/order
 POST   /v1/plugins/update
 GET    /v1/plugins/pages
@@ -537,7 +561,9 @@ DELETE /v1/plugins/:id?purgeData=true
 
 `PUT /v1/plugins/personas/order` 的 body 是 `{ "ids": ["id1", "id2", ...] }`，同样要求非空字符串数组；`POST /v1/plugins/personas/:id/push` 的 body 是 `{ "cliKeys": ["codex", ...] }`，必须是非空字符串数组。`PUT /v1/plugins/personas/:id` 是局部更新：未出现的 `name` / `description` / `body` 保留原值，路径里的 id 优先于 body 里的 `id`；`PUT /v1/plugins/persona-settings` 的 body 必须是 JSON 对象，只更新出现的字段；`applyTarget` 只接受 `gateway_only` / `gateway_and_prompts`，`syncPromptClis` 必须是字符串数组（去空白、去重保序）。
 
-`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
+`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers`、`reader-bindings` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。
+
+`POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400。`PUT /v1/plugins/reader-bindings` 的 body 只接受 `toolKey`、`sourceKind`、`pluginId`、`readerId` 与可选布尔 `enabled`；`DELETE /v1/plugins/reader-bindings` 从查询串读取 `tool`（兼容 `toolKey`）与 `sourceKind`，缺失或空串在授权前 400。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 

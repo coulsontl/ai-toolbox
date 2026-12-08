@@ -5,6 +5,7 @@ import {
   Check,
   Combine,
   Download,
+  FileSearch,
   Layers,
   Loader2,
   MoreHorizontal,
@@ -211,6 +212,9 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     if (category === 'agent') {
       return { text: t('plugins.kind.agent'), category };
     }
+    if (category === 'reader') {
+      return { text: t('plugins.kind.reader'), category };
+    }
     if (category === 'unknown') {
       return { text: t('plugins.kind.unknown'), category };
     }
@@ -229,6 +233,9 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     }
     if (category === 'agent') {
       return <Bot size={12} aria-hidden="true" />;
+    }
+    if (category === 'reader') {
+      return <FileSearch size={12} aria-hidden="true" />;
     }
     return <PlugZap size={12} aria-hidden="true" />;
   };

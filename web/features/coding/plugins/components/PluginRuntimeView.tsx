@@ -4,9 +4,12 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  CircleAlert,
   Cpu,
   Download,
+  Link2,
   Loader2,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
@@ -15,16 +18,21 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import {
+  clearPluginReaderBinding,
   ensurePluginBun,
   getPluginBunStatus,
   getPluginGatewayHookStates,
   getPluginHostStatus,
   getPluginMiddlewareStates,
   getPluginSettings,
+  listPluginReaderBindings,
+  listPluginReaders,
   probePluginBunPath,
+  probePluginReader,
   reorderPlugins,
   restartPluginHost,
   savePluginSettings,
+  setPluginReaderBinding,
   type BunHostStatus,
   type BunPathProbe,
   type BunRuntimeStatus,
@@ -33,12 +41,16 @@ import {
   type MiddlewareStateView,
   type PluginSettings,
   type PluginUpdateSummary,
+  type ReaderBindingRecord,
+  type ReaderProbeResult,
   type RegisteredPluginPanel,
+  type RegisteredPluginReader,
 } from '@/services';
 import {
   formatMicroseconds,
   formatPluginError,
   isChinaMirrorRegistry,
+  redactPluginLog,
 } from '../utils/pluginFormatters';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import PluginPanelSlot from './PluginPanelSlot';
@@ -67,6 +79,7 @@ interface PluginRuntimeViewProps {
 
 const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   bunManualPath: '',
+  readerRuntimes: {},
   npmRegistry: 'https://registry.npmjs.org',
   followAppProxy: true,
   providerAutoCheckin: {},
@@ -77,6 +90,61 @@ const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
 
 /** The presets offered by the interval picker; a custom backend value is added on top. */
 const UPDATE_INTERVAL_PRESETS = [6, 12, 24, 72, 168];
+
+/** Tools the reader binding form offers, mirroring the coding tabs users read. */
+const READER_TOOL_KEYS = [
+  'qodercli',
+  'qodercli_cn',
+  'claude',
+  'codex',
+  'grok',
+  'kimi',
+  'kimi_cli',
+  'gemini',
+  'pi',
+  'oh_my_pi',
+  'omo_native',
+  'dsh',
+  'workbuddy',
+  'workbuddy_ai',
+  'codebuddy',
+  'cmdcode',
+  'musecode',
+  'qwencode',
+  'prime_agent',
+] as const;
+
+/** Stable source kinds a reader binding can target. */
+const READER_SOURCE_KINDS = ['transcript', 'dynamic_model_labels'] as const;
+
+/** Files sampled by the runtime page's explicit probe. */
+const READER_PROBE_LIMIT = 5;
+
+/** Busy/target key shared by the binding form's probe button and result strip. */
+const READER_FORM_PROBE_KEY = '__reader_form__';
+
+type ReaderStatusTone = 'ok' | 'warning' | 'error' | 'muted';
+
+interface ReaderProbeView {
+  targetKey: string;
+  toolKey: string | null;
+  sourceKind: string | null;
+  readerLabel: string;
+  result: ReaderProbeResult;
+}
+
+const readerOptionKey = (pluginId: string, readerId: string): string =>
+  `${pluginId}::${readerId}`;
+
+const readerBindingKey = (binding: ReaderBindingRecord): string =>
+  binding.id || `${binding.toolKey}:${binding.sourceKind}`;
+
+const sortReaderBindings = (bindings: ReaderBindingRecord[]): ReaderBindingRecord[] =>
+  [...bindings].sort(
+    (left, right) =>
+      left.toolKey.localeCompare(right.toolKey)
+      || left.sourceKind.localeCompare(right.sourceKind),
+  );
 
 const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   active,
@@ -114,6 +182,17 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const [saving, setSaving] = React.useState(false);
   const [hostBusy, setHostBusy] = React.useState(false);
   const [reorderBusy, setReorderBusy] = React.useState(false);
+  const [registeredReaders, setRegisteredReaders] = React.useState<RegisteredPluginReader[]>([]);
+  const [readerBindings, setReaderBindings] = React.useState<ReaderBindingRecord[]>([]);
+  const [readersLoading, setReadersLoading] = React.useState(true);
+  const [readersError, setReadersError] = React.useState<string | null>(null);
+  const [readerToolKey, setReaderToolKey] = React.useState<string>(READER_TOOL_KEYS[0]);
+  const [readerSourceKind, setReaderSourceKind] = React.useState<string>(READER_SOURCE_KINDS[0]);
+  const [readerSelectionKey, setReaderSelectionKey] = React.useState<string | null>(null);
+  const [readerBindBusy, setReaderBindBusy] = React.useState(false);
+  const [readerClearKey, setReaderClearKey] = React.useState<string | null>(null);
+  const [readerProbeBusyKey, setReaderProbeBusyKey] = React.useState<string | null>(null);
+  const [readerProbe, setReaderProbe] = React.useState<ReaderProbeView | null>(null);
   const settingsDirtyRef = React.useRef(false);
   // Read by the polling tick, which must not race an in-flight reorder.
   const reorderBusyRef = React.useRef(false);
@@ -166,6 +245,62 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     void loadAll();
   }, [loadAll, refreshKey]);
 
+  // Readers are an optional section: a failing command only shows an inline
+  // notice and never blocks the runtime card or middleware tables.
+  const loadReaders = React.useCallback(async () => {
+    setReadersLoading(true);
+    const [readersResult, bindingsResult] = await Promise.allSettled([
+      listPluginReaders(),
+      listPluginReaderBindings(),
+    ]);
+    let firstError: string | null = null;
+    if (readersResult.status === 'fulfilled') {
+      setRegisteredReaders(readersResult.value);
+    } else {
+      firstError = formatPluginError(readersResult.reason);
+    }
+    if (bindingsResult.status === 'fulfilled') {
+      setReaderBindings(sortReaderBindings(bindingsResult.value));
+    } else if (!firstError) {
+      firstError = formatPluginError(bindingsResult.reason);
+    }
+    setReadersError(firstError);
+    setReadersLoading(false);
+  }, []);
+
+  React.useEffect(() => {
+    void loadReaders();
+  }, [loadReaders, refreshKey]);
+
+  const enabledReaders = React.useMemo(
+    () => registeredReaders.filter((reader) => reader.pluginEnabled),
+    [registeredReaders],
+  );
+
+  React.useEffect(() => {
+    setReaderSelectionKey((current) => {
+      const stillAvailable = current
+        ? enabledReaders.some(
+          (reader) => readerOptionKey(reader.pluginId, reader.readerId) === current,
+        )
+        : false;
+      if (stillAvailable) {
+        return current;
+      }
+      const firstReader = enabledReaders[0];
+      return firstReader
+        ? readerOptionKey(firstReader.pluginId, firstReader.readerId)
+        : null;
+    });
+  }, [enabledReaders]);
+
+  const selectedReader = React.useMemo(
+    () => enabledReaders.find(
+      (reader) => readerOptionKey(reader.pluginId, reader.readerId) === readerSelectionKey,
+    ) ?? null,
+    [enabledReaders, readerSelectionKey],
+  );
+
   // The page-level mirror switch and update checks write settings immediately;
   // keep this page in step without overwriting fields the reader is editing.
   React.useEffect(() => {
@@ -190,6 +325,14 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           next.autoUpdateIntervalHours = autoUpdateIntervalHours;
           changed = true;
         }
+        const readerNodePath = pluginSettings.readerRuntimes?.node ?? '';
+        if ((current.readerRuntimes?.node ?? '') !== readerNodePath) {
+          next.readerRuntimes = {
+            ...(current.readerRuntimes ?? {}),
+            node: readerNodePath,
+          };
+          changed = true;
+        }
       }
       return changed ? next : current;
     });
@@ -205,6 +348,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       if (!settingsDirtyRef.current) {
         next.autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? false;
         next.autoUpdateIntervalHours = pluginSettings.autoUpdateIntervalHours ?? 24;
+        next.readerRuntimes = { ...(pluginSettings.readerRuntimes ?? {}) };
       }
       return next;
     });
@@ -254,6 +398,8 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       || draft.followAppProxy !== settings.followAppProxy
       || (draft.autoUpdateEnabled ?? false) !== (settings.autoUpdateEnabled ?? false)
       || (draft.autoUpdateIntervalHours ?? 24) !== (settings.autoUpdateIntervalHours ?? 24)
+      || (draft.readerRuntimes?.node ?? '').trim()
+        !== (settings.readerRuntimes?.node ?? '').trim()
     ),
   );
   settingsDirtyRef.current = settingsDirty;
@@ -261,7 +407,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
     try {
-      const succeeded = await loadAll();
+      const [succeeded] = await Promise.all([loadAll(), loadReaders()]);
       if (succeeded) {
         message.success(t('plugins.page.notice.refreshed'));
       }
@@ -278,6 +424,13 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     updateDraft({ bunManualPath: value });
     // The probe verdict belongs to the previous path; never show it for new input.
     setProbeResult(null);
+  };
+
+  const handleReaderNodePathChange = (value: string) => {
+    setDraft((current) => ({
+      ...current,
+      readerRuntimes: { ...(current.readerRuntimes ?? {}), node: value },
+    }));
   };
 
   const handleEnsureBun = async () => {
@@ -344,7 +497,12 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       setDraft(saved);
       onSettingsSaved(saved);
       message.success(t('plugins.runtime.settingsSaved'));
-      const nextBunStatus = await getPluginBunStatus();
+      // The Node.js override changes reader runtime readiness, so refresh both
+      // the Bun status and the registered-reader list after saving.
+      const [nextBunStatus] = await Promise.all([
+        getPluginBunStatus(),
+        loadReaders(),
+      ]);
       setBunStatus(nextBunStatus);
       onBunStatusChange(nextBunStatus);
     } catch (saveError) {
@@ -413,6 +571,234 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   // Reordering one middleware above or below its neighbour swaps the two
   // plugins inside the full installed order: the host persists a single global
   // order, and these tables only show their own slice of it.
+  const getBindingReader = (binding: ReaderBindingRecord): RegisteredPluginReader | null =>
+    registeredReaders.find(
+      (reader) => reader.pluginId === binding.pluginId && reader.readerId === binding.readerId,
+    ) ?? null;
+
+  const readerDisplayName = (reader: RegisteredPluginReader): string =>
+    reader.pluginName || reader.packageName || reader.pluginId;
+
+  const readerOptionLabel = (reader: RegisteredPluginReader) => (
+    <span className={styles.readerOption}>
+      <span className={styles.readerOptionName}>
+        {readerDisplayName(reader)} / {reader.readerId} ({reader.runtime})
+      </span>
+      <span
+        className={`${styles.readerOptionState} ${
+          reader.runtimeAvailable ? styles.readerOptionReady : styles.readerOptionMissing
+        }`}
+      >
+        <span
+          className={`${styles.readerOptionDot} ${
+            reader.runtimeAvailable ? '' : styles.readerOptionDotMissing
+          }`}
+          aria-hidden="true"
+        />
+        {reader.runtimeAvailable
+          ? t('plugins.runtime.readerRuntimeReady')
+          : t('plugins.runtime.readerRuntimeMissing')}
+      </span>
+    </span>
+  );
+
+  const readerStatusClass = (tone: ReaderStatusTone): string => {
+    if (tone === 'ok') {
+      return `${styles.readerStatus} ${styles.readerStatusOk}`;
+    }
+    if (tone === 'warning') {
+      return `${styles.readerStatus} ${styles.readerStatusWarning}`;
+    }
+    if (tone === 'error') {
+      return `${styles.readerStatus} ${styles.readerStatusError}`;
+    }
+    return `${styles.readerStatus} ${styles.readerStatusMuted}`;
+  };
+
+  const getReaderBindingState = (
+    binding: ReaderBindingRecord,
+  ): { label: string; tone: ReaderStatusTone } => {
+    if (!binding.enabled) {
+      return { label: t('plugins.runtime.readerStatusDisabled'), tone: 'muted' };
+    }
+    const reader = getBindingReader(binding);
+    if (!reader) {
+      return { label: t('plugins.runtime.readerStatusMissing'), tone: 'error' };
+    }
+    if (!reader.pluginEnabled) {
+      return { label: t('plugins.runtime.readerStatusPluginDisabled'), tone: 'warning' };
+    }
+    if (!reader.runtimeAvailable) {
+      return { label: t('plugins.runtime.readerStatusRuntimeMissing'), tone: 'warning' };
+    }
+    if (
+      binding.boundPluginVersion
+      && reader.pluginVersion !== binding.boundPluginVersion
+    ) {
+      return { label: t('plugins.runtime.readerStatusStale'), tone: 'warning' };
+    }
+    return { label: t('plugins.runtime.readerStatusReady'), tone: 'ok' };
+  };
+
+  const handleBindReader = async () => {
+    if (!selectedReader) {
+      return;
+    }
+    setReaderBindBusy(true);
+    try {
+      const binding = await setPluginReaderBinding({
+        toolKey: readerToolKey,
+        sourceKind: readerSourceKind,
+        pluginId: selectedReader.pluginId,
+        readerId: selectedReader.readerId,
+        enabled: true,
+      });
+      setReaderBindings((current) => sortReaderBindings([
+        ...current.filter(
+          (item) => !(item.toolKey === binding.toolKey && item.sourceKind === binding.sourceKind),
+        ),
+        binding,
+      ]));
+      message.success(t('plugins.runtime.readerBindSuccess'));
+    } catch (bindError) {
+      message.error(
+        t('plugins.runtime.readerBindFailed', { error: formatPluginError(bindError) }),
+      );
+    } finally {
+      setReaderBindBusy(false);
+    }
+  };
+
+  const handleClearReaderBinding = async (binding: ReaderBindingRecord) => {
+    const key = readerBindingKey(binding);
+    setReaderClearKey(key);
+    try {
+      await clearPluginReaderBinding(binding.toolKey, binding.sourceKind);
+      setReaderBindings((current) => current.filter(
+        (item) => !(item.toolKey === binding.toolKey && item.sourceKind === binding.sourceKind),
+      ));
+      setReaderProbe((current) => (current?.targetKey === key ? null : current));
+      message.success(t('plugins.runtime.readerClearSuccess'));
+    } catch (clearError) {
+      message.error(
+        t('plugins.runtime.readerClearFailed', { error: formatPluginError(clearError) }),
+      );
+    } finally {
+      setReaderClearKey(null);
+    }
+  };
+
+  const handleProbeReader = async (
+    reader: RegisteredPluginReader,
+    toolKey: string | null,
+    sourceKind: string | null,
+    targetKey: string,
+  ) => {
+    setReaderProbeBusyKey(targetKey);
+    setReaderProbe(null);
+    const readerLabel = `${readerDisplayName(reader)} / ${reader.readerId}`;
+    try {
+      const result = await probePluginReader({
+        pluginId: reader.pluginId,
+        readerId: reader.readerId,
+        toolKey,
+        sourceKind,
+        limit: READER_PROBE_LIMIT,
+      });
+      setReaderProbe({ targetKey, toolKey, sourceKind, readerLabel, result });
+    } catch (probeError) {
+      setReaderProbe({
+        targetKey,
+        toolKey,
+        sourceKind,
+        readerLabel,
+        result: {
+          ok: false,
+          stage: 'invoke',
+          errorCode: null,
+          errorMessage: formatPluginError(probeError),
+          durationMs: 0,
+          protocolVersion: null,
+          capabilities: [],
+          runtimePath: null,
+          rootPaths: [],
+          discoveredCount: 0,
+          sampleEntries: [],
+        },
+      });
+    } finally {
+      setReaderProbeBusyKey(null);
+    }
+  };
+
+  const renderReaderProbeResult = () => {
+    if (!readerProbe) {
+      return null;
+    }
+    const { result } = readerProbe;
+    const errorMessage = result.errorMessage
+      ? redactPluginLog(result.errorMessage)
+      : '';
+    return (
+      <div
+        className={`${styles.readerProbeResult} ${
+          result.ok ? styles.readerProbeOk : styles.readerProbeError
+        }`}
+        role="status"
+      >
+        <div className={styles.readerProbeHeader}>
+          {result.ok ? (
+            <ShieldCheck size={14} aria-hidden="true" />
+          ) : (
+            <CircleAlert size={14} aria-hidden="true" />
+          )}
+          <span className={styles.readerProbeTitle}>
+            {result.ok
+              ? t('plugins.runtime.readerProbeOk')
+              : t('plugins.runtime.readerProbeFailed')}
+          </span>
+          <span className={styles.readerProbeMeta}>
+            {t('plugins.runtime.readerProbeStage', { stage: result.stage || '—' })}
+          </span>
+          <span className={styles.readerProbeMeta}>
+            {t('plugins.runtime.readerProbeDuration', { ms: result.durationMs })}
+          </span>
+          <span className={styles.readerProbeMeta}>
+            {t('plugins.runtime.readerProbeDiscovered', { count: result.discoveredCount })}
+          </span>
+          <span className={styles.readerProbeTarget}>{readerProbe.readerLabel}</span>
+        </div>
+        <div className={styles.readerProbeDetails}>
+          {readerProbe.toolKey ? (
+            <span>{readerProbe.toolKey} / {readerProbe.sourceKind}</span>
+          ) : null}
+          {result.runtimePath ? (
+            <span>
+              {t('plugins.runtime.readerProbeRuntime', { path: result.runtimePath })}
+            </span>
+          ) : null}
+          {result.capabilities.length > 0 ? (
+            <span>
+              {t('plugins.runtime.readerProbeCapabilities', {
+                capabilities: result.capabilities.join(' · '),
+              })}
+            </span>
+          ) : null}
+        </div>
+        {!result.ok && (result.errorCode || errorMessage) ? (
+          <div className={styles.readerProbeErrorLine}>
+            {result.errorCode ? (
+              <code className={styles.readerProbeErrorCode}>
+                {t('plugins.runtime.readerProbeErrorCode', { code: result.errorCode })}
+              </code>
+            ) : null}
+            {errorMessage ? <span>{errorMessage}</span> : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   const handleReorder = async (
     orderedPluginIds: string[],
     index: number,
@@ -830,6 +1216,23 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           </div>
 
           <div className={styles.settingRow}>
+            <div className={styles.settingInfoNarrow}>
+              <span className={styles.settingTitle}>{t('plugins.runtime.readerNodePath')}</span>
+              <span className={styles.settingDesc}>
+                {t('plugins.runtime.readerNodeHint')}
+              </span>
+            </div>
+            <div className={styles.settingField}>
+              <Input
+                value={draft.readerRuntimes?.node ?? ''}
+                onChange={(event) => handleReaderNodePathChange(event.target.value)}
+                placeholder={t('plugins.runtime.readerNodePlaceholder')}
+                className={styles.settingInput}
+              />
+            </div>
+          </div>
+
+          <div className={styles.settingRow}>
             <div className={styles.settingInfo}>
               <span className={styles.settingTitle}>
                 {t('plugins.runtime.followAppProxy')}
@@ -1010,6 +1413,245 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           </div>
         </div>
       ) : null}
+
+      <div className={styles.section}>
+        <div className={styles.sectionHeader}>
+          <h3>{t('plugins.runtime.readersTitle')}</h3>
+          <span className={styles.sectionHint}>
+            {t('plugins.runtime.readersRegistered', { count: registeredReaders.length })}
+          </span>
+          <span className={styles.sectionHint}>
+            {t('plugins.runtime.readersBound', { count: readerBindings.length })}
+          </span>
+        </div>
+
+        {readersError ? (
+          <div className={styles.readerNotice} role="alert">
+            <CircleAlert size={13} aria-hidden="true" />
+            <span>{t('plugins.runtime.readersLoadFailed', { error: readersError })}</span>
+            <button
+              type="button"
+              className={styles.readerNoticeButton}
+              onClick={() => void loadReaders()}
+            >
+              {t('common.retry')}
+            </button>
+          </div>
+        ) : null}
+
+        <div className={styles.readerFormCard}>
+          <div className={styles.readerForm}>
+            <div className={styles.readerField}>
+              <span className={styles.readerFieldLabel}>
+                {t('plugins.runtime.readerTool')}
+              </span>
+              <Select
+                value={readerToolKey}
+                className={styles.readerToolSelect}
+                aria-label={t('plugins.runtime.readerTool')}
+                popupMatchSelectWidth={false}
+                options={READER_TOOL_KEYS.map((key) => ({ value: key, label: key }))}
+                onChange={(value) => setReaderToolKey(value)}
+              />
+            </div>
+            <div className={styles.readerField}>
+              <span className={styles.readerFieldLabel}>
+                {t('plugins.runtime.readerSource')}
+              </span>
+              <Select
+                value={readerSourceKind}
+                className={styles.readerSourceSelect}
+                aria-label={t('plugins.runtime.readerSource')}
+                popupMatchSelectWidth={false}
+                options={READER_SOURCE_KINDS.map((key) => ({ value: key, label: key }))}
+                onChange={(value) => setReaderSourceKind(value)}
+              />
+            </div>
+            <div className={`${styles.readerField} ${styles.readerFieldGrow}`}>
+              <span className={styles.readerFieldLabel}>
+                {t('plugins.runtime.readerReader')}
+              </span>
+              <Select
+                value={readerSelectionKey ?? undefined}
+                className={styles.readerReaderSelect}
+                aria-label={t('plugins.runtime.readerReader')}
+                placeholder={t('plugins.runtime.readerSelectPlaceholder')}
+                popupMatchSelectWidth={false}
+                disabled={enabledReaders.length === 0}
+                options={enabledReaders.map((reader) => ({
+                  value: readerOptionKey(reader.pluginId, reader.readerId),
+                  label: readerOptionLabel(reader),
+                }))}
+                onChange={(value) => setReaderSelectionKey(value ?? null)}
+              />
+            </div>
+            <div className={styles.readerFormActions}>
+              <button
+                type="button"
+                className={styles.actionButton}
+                disabled={!selectedReader || readerBindBusy}
+                onClick={() => void handleBindReader()}
+              >
+                {readerBindBusy ? (
+                  <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                ) : (
+                  <Link2 size={14} aria-hidden="true" />
+                )}
+                <span>{t('plugins.runtime.readerBind')}</span>
+              </button>
+              <button
+                type="button"
+                className={styles.actionButton}
+                disabled={!selectedReader || readerProbeBusyKey === READER_FORM_PROBE_KEY}
+                onClick={() => {
+                  if (selectedReader) {
+                    void handleProbeReader(
+                      selectedReader,
+                      readerToolKey,
+                      readerSourceKind,
+                      READER_FORM_PROBE_KEY,
+                    );
+                  }
+                }}
+              >
+                {readerProbeBusyKey === READER_FORM_PROBE_KEY ? (
+                  <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                ) : (
+                  <Play size={14} aria-hidden="true" />
+                )}
+                <span>{t('plugins.runtime.readerProbe')}</span>
+              </button>
+            </div>
+          </div>
+          {enabledReaders.length === 0 && !readersError ? (
+            <span className={styles.readerFormHint}>
+              {readersLoading
+                ? t('common.loading')
+                : t('plugins.runtime.readersEmpty')}
+            </span>
+          ) : null}
+        </div>
+
+        {renderReaderProbeResult()}
+
+        {readerBindings.length === 0 ? (
+          <div className={styles.middlewareEmptyCard}>
+            {t('plugins.runtime.readerBindingsEmpty')}
+          </div>
+        ) : (
+          <div className={styles.tableCard}>
+            <table className={styles.statsTable}>
+              <thead>
+                <tr>
+                  <th>{t('plugins.runtime.readerColumns.tool')}</th>
+                  <th>{t('plugins.runtime.readerColumns.source')}</th>
+                  <th>{t('plugins.runtime.readerColumns.reader')}</th>
+                  <th>{t('plugins.runtime.readerColumns.version')}</th>
+                  <th>{t('plugins.runtime.readerColumns.actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {readerBindings.map((binding) => {
+                  const reader = getBindingReader(binding);
+                  const state = getReaderBindingState(binding);
+                  const key = readerBindingKey(binding);
+                  const probing = readerProbeBusyKey === key;
+                  const clearing = readerClearKey === key;
+                  const staleVersion = Boolean(
+                    reader
+                    && binding.boundPluginVersion
+                    && reader.pluginVersion !== binding.boundPluginVersion,
+                  );
+                  return (
+                    <tr key={key}>
+                      <td>
+                        <code className={styles.readerCode}>{binding.toolKey}</code>
+                      </td>
+                      <td>
+                        <code className={styles.readerCode}>{binding.sourceKind}</code>
+                      </td>
+                      <td>
+                        <div className={styles.readerIdentity}>
+                          <span
+                            className={styles.readerIdentityName}
+                            title={reader ? readerDisplayName(reader) : binding.pluginId}
+                          >
+                            {reader
+                              ? readerDisplayName(reader)
+                              : binding.pluginId}
+                          </span>
+                          <span className={styles.readerIdentityMeta}>
+                            {binding.readerId}
+                            {reader ? ` · ${reader.runtime}` : ''}
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <div className={styles.readerStatusCell}>
+                          <span className={styles.readerBindingVersion}>
+                            {binding.boundPluginVersion
+                              ? `v${binding.boundPluginVersion}`
+                              : '—'}
+                          </span>
+                          <span className={readerStatusClass(state.tone)}>
+                            {state.label}
+                          </span>
+                          {staleVersion && reader ? (
+                            <span className={styles.readerIdentityMeta}>
+                              {t('plugins.runtime.readerStatusStaleVersion', {
+                                version: reader.pluginVersion,
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
+                      </td>
+                      <td>
+                        <div className={styles.readerRowActions}>
+                          <button
+                            type="button"
+                            className={styles.actionButton}
+                            disabled={!reader || probing}
+                            onClick={() => {
+                              if (reader) {
+                                void handleProbeReader(
+                                  reader,
+                                  binding.toolKey,
+                                  binding.sourceKind,
+                                  key,
+                                );
+                              }
+                            }}
+                          >
+                            {probing ? (
+                              <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                            ) : (
+                              <Play size={14} aria-hidden="true" />
+                            )}
+                            <span>{t('plugins.runtime.readerProbe')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.actionButton}
+                            disabled={clearing}
+                            onClick={() => void handleClearReaderBinding(binding)}
+                          >
+                            {clearing ? (
+                              <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                            ) : (
+                              <RotateCcw size={14} aria-hidden="true" />
+                            )}
+                            <span>{t('plugins.runtime.readerClear')}</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       <PluginPanelSlot
         slot="settings"

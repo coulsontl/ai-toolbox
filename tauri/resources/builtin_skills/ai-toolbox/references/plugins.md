@@ -12,10 +12,11 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 | 自定义页面插件 | `magpie.page` / `magpie.pages` | 本机静态服务 + 沙箱 iframe | 数据看板、分享卡片、工具页、内嵌 Chat |
 | 菜单动作 | `magpie.actions` | 宿主菜单 + 插件页面 Bridge | 从渠道/Agent 菜单打开插件页面并携带动作 |
 | 内嵌面板 | `magpie.panels` | 宿主页面插槽 + 沙箱 iframe | 在渠道或设置页里嵌入轻量信息面板 |
+| 数据源读取器（Reader） | `aiToolbox.readers[]` | 短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 只读枚举与读取 CLI 的本地会话转录、标签目录 |
 | 插件工具（MCP） | Provider 插件入口导出的 `tool` 钩子 | 按需 Bun 宿主 + 网关 MCP 服务端 | 把插件工具通过 Streamable HTTP MCP 提供给任意 Agent |
 | 复合插件 | 上述任意组合 | 按需组合 | Provider + 页面、Provider + 中间件 + 工具等 |
 
-纯页面、纯 panel 和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
+纯页面、纯 panel、纯 Reader（`runtime` 为 `node` / `binary`）和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
 
 ## 2. 安装、市场与 CLI 接入
 
@@ -741,9 +742,228 @@ export default async function plugin(input) {
 - `aitoolbox plugin sync-tools-mcp`（L1）会在中央 MCP 管理里创建/刷新 `ai-toolbox-plugins` HTTP server 并触发 `mcp_sync_all`；网关端口变化后重新执行。
 - 工具在 Bun 宿主内拥有完整 Node 能力（与 Provider 插件相同），只安装可信插件。
 
-## 7. 本地调试闭环（Agent 优先用 `aitoolbox`）
+## 7. 编写数据源读取器（Reader）插件
 
-### 7.1 编写 → 安装 → 热重载 → 验收
+数据源读取器让插件以只读方式枚举和读取某个 CLI 保存在本机的会话转录或标签目录。它是短命、单作业的 sidecar worker：宿主启动进程，通过 stdin/stdout 的行分隔 JSON 协议发请求，作业完成后退出。纯 Reader 插件不依赖 Bun；`runtime: "node"` 使用本机 Node.js，`runtime: "binary"` 直接执行包内可执行文件，只有 `runtime: "bun"` 需要 Bun。
+
+### 7.1 清单
+
+`package.json` 使用 `aiToolbox.readers`（不是 `magpie.readers`）：
+
+```json
+{
+  "name": "my-reader-plugin",
+  "version": "0.1.0",
+  "aiToolbox": {
+    "readers": [
+      {
+        "id": "qoder-transcripts",
+        "protocolVersion": 1,
+        "runtime": "node",
+        "entry": "reader/worker.js",
+        "capabilities": ["discover", "stat", "read"],
+        "supports": [
+          { "sourceKind": "transcript", "tools": ["qodercli", "qodercli_cn"] }
+        ]
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 约束 |
+| --- | --- |
+| `id` | `^[a-z0-9][a-z0-9-]{0,39}$`；单包最多 8 个 reader，包内唯一 |
+| `protocolVersion` | 必须是 `1` |
+| `runtime` | `node` / `bun` / `binary` |
+| `entry` | 包内相对路径，使用 `/`；禁止绝对路径、盘符、反斜杠、`..` 与逃逸符号链接 |
+| `capabilities` | `discover` / `stat` / `read` 的非空子集，至少 1 个 |
+| `supports` | 至少 1 项；`sourceKind` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；`tools` 声明该来源可服务的工具键，省略或空数组表示不限制 |
+
+只有 `aiToolbox.readers`、没有 provider / middleware / hooks / agent / page 入口的包会被识别为 `PluginKind::Reader`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。
+
+### 7.2 协议 v1
+
+宿主为每个作业启动一个 worker，`initialize` 时把声明的根目录写进 `params.roots`：
+
+```json
+{"rootId":"root-0","path":"/path/to/.qoder/projects","mode":"dir"}
+```
+
+`mode` 为 `dir` 时 `relPath` 相对该目录；为 `file` 时根本身就是一个文件。
+
+请求与响应都是一行一个 JSON 对象，末尾带 `\n`。响应必须回显相同的 `v` 与 `id`。成功帧示例：
+
+```json
+{"v":1,"id":1,"event":"initialize","protocolVersion":1,"capabilities":["discover","stat","read"]}
+{"v":1,"id":2,"event":"discover","entries":[{"rootId":"root-0","relPath":"a/b.jsonl","size":2048,"mtimeNanos":1700000000000000000}],"complete":true}
+{"v":1,"id":3,"event":"stat","size":2048,"mtimeNanos":1700000000000000000}
+{"v":1,"id":4,"event":"read_start","size":2048,"mtimeNanos":1700000000000000000}
+{"v":1,"id":4,"event":"read_chunk","seq":0,"offset":0,"b64":"..."}
+{"v":1,"id":4,"event":"read_end","totalBytes":2048,"sha256":"<hex>"}
+{"v":1,"id":5,"event":"shutdown"}
+```
+
+失败帧：
+
+```json
+{"v":1,"id":2,"error":{"code":"permission_denied","message":"..."}}
+```
+
+操作与字段：
+
+- `initialize`：参数 `{ "roots": [...] }`；响应必须带 `protocolVersion`（必须为 1）与 `capabilities`（字符串数组）。握手预算 5 秒。
+- `discover`：参数 `{ "rootId", "extensions": ["jsonl", ...], "cursor"? }`；`entries[]` 每项至少 `relPath`、`size`、`mtimeNanos`，可选 `rootId`（若给出必须与请求一致）与 `fileId`。每页最多 500 项；`complete=false` 时必须给 `nextCursor`，宿主原样回传，禁止重复游标；单次 `discover` 总计最多 50,000 项。`extensions` 只是提示，最终文件筛选仍由宿主按工具规则执行。
+- `stat`：参数 `{ "rootId", "relPath" }`；响应 `size`、`mtimeNanos`，可选 `fileId`。
+- `read`：参数 `{ "rootId", "relPath", "maxBytes" }`；先回 `read_start`（`size`、`mtimeNanos`、可选 `fileId`），再按顺序回若干 `read_chunk`，最后 `read_end`。`seq` 从 0 递增；`offset` 必须等于此前字节数总和；`b64` 是标准 base64，单块解码后 ≤ 64 KiB；`read_end.totalBytes` 必须等于 `read_start.size`，`sha256` 是整个文件的小写 hex SHA-256。单文件上限 64 MiB；任何不连续、超限或哈希不匹配都会让宿主终止作业。
+- `shutdown`：无参数；回 `shutdown` 后 worker 应自行退出，宿主最多等待 2 秒再终止进程。
+
+约束：
+
+- **单作业串行、无多路复用**：同一时刻只有一个未完成请求；`read_chunk` / `read_end` 共用 `read` 请求的 `id`。不要并发读取多个文件，也不存在 credit 窗口。
+- 单行（含换行）≤ 256 KiB；stderr 最多保留 32 KiB 到诊断日志。日志只写 stderr，stdout 只能输出协议帧。
+- 超时：握手 5s、空闲 30s、单作业 5min、退出 2s。超时、崩溃或协议违规会终止 worker，并报 `timeout` / `worker_crashed` / `protocol_error`。
+- 环境只透传 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_ALL`；cwd 是插件包根目录。worker 不会继承 API Key、token 或宿主环境变量。
+- 路径边界：`relPath` 必须是正斜杠相对路径，禁止空段、`.`、`..`、绝对路径、盘符、反斜杠、控制字符与超过 1024 字节；worker 不得读取声明根之外的路径。
+- 只读：除读取声明根下的文件外，不要写文件、改数据库或联网。宿主只通过 `discover` / `stat` / `read` 取数据。
+
+错误码是稳定协议：`permission_denied`、`not_found`、`invalid_path`、`unsupported`、`protocol_error`、`resource_limit`、`timeout`、`cancelled`、`runtime_missing`、`worker_crashed`、`source_truncated`。未知 code 会被当成 `protocol_error`。
+
+### 7.3 最小 Node worker
+
+```js
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+let roots = new Map();
+
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newline;
+  while ((newline = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, newline);
+    buffer = buffer.slice(newline + 1);
+    if (line.trim()) handle(JSON.parse(line));
+  }
+});
+
+function reply(id, payload) {
+  process.stdout.write(JSON.stringify({ v: 1, id, ...payload }) + "\n");
+}
+
+function handle(request) {
+  const { id, op, params = {} } = request;
+  try {
+    if (op === "initialize") {
+      roots = new Map(params.roots.map((root) => [root.rootId, root]));
+      reply(id, {
+        event: "initialize",
+        protocolVersion: 1,
+        capabilities: ["discover", "stat", "read"],
+      });
+    } else if (op === "discover") {
+      const root = roots.get(params.rootId);
+      if (!root) throw new Error("unknown root");
+      const entries = [];
+      walk(root.rootId, root.path, root.path, entries);
+      reply(id, { event: "discover", entries, complete: true });
+    } else if (op === "stat") {
+      const file = resolve(params.rootId, params.relPath);
+      const stat = fs.statSync(file);
+      reply(id, {
+        event: "stat",
+        size: stat.size,
+        mtimeNanos: Math.floor(stat.mtimeMs * 1_000_000),
+      });
+    } else if (op === "read") {
+      readFile(id, params);
+    } else if (op === "shutdown") {
+      reply(id, { event: "shutdown" });
+      process.exit(0);
+    } else {
+      throw new Error(`unknown op ${op}`);
+    }
+  } catch (error) {
+    reply(id, { error: errorPayload(error) });
+  }
+}
+
+function errorPayload(error) {
+  const code =
+    error?.code === "ENOENT"
+      ? "not_found"
+      : error?.code === "EACCES"
+        ? "permission_denied"
+        : "protocol_error";
+  return { code, message: String(error?.message ?? error) };
+}
+
+function walk(rootId, rootPath, dir, entries) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walk(rootId, rootPath, full, entries);
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      const stat = fs.statSync(full);
+      entries.push({
+        rootId,
+        relPath: path.relative(rootPath, full).split(path.sep).join("/"),
+        size: stat.size,
+        mtimeNanos: Math.floor(stat.mtimeMs * 1_000_000),
+      });
+    }
+  }
+}
+
+function resolve(rootId, relPath) {
+  const root = roots.get(rootId);
+  if (!root) throw new Error(`unknown root ${rootId}`);
+  return path.join(root.path, ...relPath.split("/"));
+}
+
+function readFile(id, params) {
+  const file = resolve(params.rootId, params.relPath);
+  const data = fs.readFileSync(file);
+  const stat = fs.statSync(file);
+  reply(id, {
+    event: "read_start",
+    size: data.length,
+    mtimeNanos: Math.floor(stat.mtimeMs * 1_000_000),
+  });
+  const chunkSize = 48 * 1024;
+  for (let offset = 0, seq = 0; offset < data.length; offset += chunkSize, seq += 1) {
+    reply(id, {
+      event: "read_chunk",
+      seq,
+      offset,
+      b64: data.subarray(offset, offset + chunkSize).toString("base64"),
+    });
+  }
+  reply(id, {
+    event: "read_end",
+    totalBytes: data.length,
+    sha256: crypto.createHash("sha256").update(data).digest("hex"),
+  });
+}
+```
+
+真实实现还应检查 `params.maxBytes`、跳过符号链接，并把 `discover` 分页；示例为了可读性一次性返回全部条目。
+
+### 7.4 绑定、探测与运行边界
+
+- 绑定按 `(toolKey, sourceKind)` 保存，指向 `(pluginId, readerId)`。桌面「插件中心 → 运行环境 → 数据源读取器」或 `aitoolbox reader bind/unbind` 维护；`reader list` 查看已安装 reader 及 `runtimeAvailable`，`reader probe` 做一次只读握手与抽样发现。
+- 未绑定或 `--disabled` 的来源继续使用宿主内置读取器。一旦绑定，导入和费用核查都会通过该 reader 重读；reader 启动失败只会把来源标记为失败并跳过，**绝不回退到宿主进程读取**。要恢复内置读取器必须显式 `reader unbind`。
+- `transcript` 是普通会话转录树，宿主按工具规则（扩展名、文件名、SHA-256 与用量解析）继续处理文件内容；reader 只负责枚举和按字节读取。数据库型来源与需要合并多来源的工具（Hermes / OpenCode / OpenClaw / Qwen Code / Antigravity / 动态 Agent）不使用 transcript reader。
+- `dynamic_model_labels` 目前只用于 Qoder CLI（`qodercli` / `qodercli_cn`）：reader 需要暴露名为 `dynamic_model_labels` 的文件根，宿主会在每个作业中读取一次 `dynamic-texts.json` 并缓存。未绑定时仍由宿主直接读该文件。
+- 运行时解析绝不自动下载：`node` 依次使用插件设置里的 `readerRuntimes.node` 与本机 `node`；`bun` 使用既有 Bun 运行时（`bunManualPath` / 托管目录 / PATH）；都找不到时报 `runtime_missing`。`binary` 的 `entry` 必须本身可执行。
+- 一个 reader 作业只服务一个调用方；`discover` 与 `read` 返回的文件路径会经过校验和逐段拼接，worker 不能通过 `..`、绝对路径或反斜杠逃出声明根。
+
+## 8. 本地调试闭环（Agent 优先用 `aitoolbox`）
+
+### 8.1 编写 → 安装 → 热重载 → 验收
 
 ```bash
 # 1) 写代码：页面/Provider/中间件完成后，确认 package.json 清单
@@ -774,6 +994,9 @@ aitoolbox plugin tools --json
 aitoolbox plugin actions --json
 aitoolbox plugin panels --json
 aitoolbox plugin hooks --json
+aitoolbox reader list --json
+aitoolbox reader bindings --json
+aitoolbox reader probe --plugin-id my-plugin-id --reader-id my-reader --tool qodercli --source-kind transcript --json
 aitoolbox plugin reorder my-plugin-id other-plugin-id --json  # 设置中间件顺序（L1）
 
 # 4.1) 把插件工具暴露给其他 Agent：同步到中央 MCP 管理（L1）
@@ -816,7 +1039,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 渠道级每日自动签到用 `aitoolbox plugin provider-auto-checkin <provider> --enabled true|false`；渠道选项用 `aitoolbox plugin provider-options <provider> [--set '<JSON>']`。
 - Bun 宿主需要复位时用 `aitoolbox plugin host-restart`（L1，可逆但有中断）；`aitoolbox plugin bun-probe <path>` 只验证一个可执行文件，不写入设置。
 
-### 7.2 Symptom → Check 故障表
+### 8.2 Symptom → Check 故障表
 
 | 现象 | 优先检查 | 修复 |
 | --- | --- | --- |
@@ -842,15 +1065,17 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | 工具调用返回 `isError` | `plugin logs`；工具参数是否符合声明的 `args` schema；插件 `execute` 是否抛错或超过 55s | 修正参数/实现后 reload |
 | `plugin actions` / `plugin panels` 为空 | 插件是否有页面（actions 依赖页面）；`menu` / `slot` 是否在允许值内；`file` 是否存在且在插件根内 | 修正 manifest 后 reload |
 | `plugin hooks` 返回空表 | 是否有启用插件声明 `magpie.hooks`；Bun 宿主是否正在运行 | 先 `plugin host-status`；必要时触发一次请求或 `plugin host-restart`；不要为诊断强行拉起 Bun |
+| `reader list` 显示 `runtimeAvailable=false` | `runtime` 是否为 `node` / `bun` / `binary`；本机是否有对应运行时 | 安装 Node/Bun，或 `aitoolbox plugin settings --node-path <path>`；`plugin settings --clear-node-path` 恢复自动探测 |
+| `reader probe` 返回 `ok:false` / 导入跳过该来源 | 看 `stage` 与 `errorCode`；`runtime_missing` 是运行时问题，`permission_denied` / `not_found` 是根路径问题，`protocol_error` 是 worker 帧格式问题；绑定失败不会回退内置读取器 | 修正运行时、根路径或 worker 协议；需要恢复内置读取器时执行 `aitoolbox reader unbind` |
 
-### 7.3 安全边界
+### 8.3 安全边界
 
 - 调试日志、终端输出、聊天记录里都不要出现 API Key / OAuth token / `plugin-auth.json` 明文。
 - Agent 不要为了“快速验证”去直接改 `plugin-auth.json`、数据库或网关内部状态；用插件命令和授权弹窗。
 - 远程插件安装前先确认来源可信；中间件在沙箱内运行，Provider 插件拥有完整 Node 能力。
 - 卸载默认保留插件私有数据；只有显式 `--purge-data` 才删除 `plugins/data/<plugin>`，删除前必须让用户确认。
 
-### 7.4 模型测试留痕（JSONL）
+### 8.4 模型测试留痕（JSONL）
 
 - 插件渠道与自定义渠道的「测试 / 连通性测试」都会把一次探测写入 `<data-dir>/plugins/test-runs/YYYY-MM-DD.jsonl`；Windows 默认 `<data-dir>` 是 `%APPDATA%/com.ai-toolbox`。
 - 每条记录包含 `at`、`kind`（`plugin-provider` / `custom-channel`）、`targetId` / `targetName`、`pluginSpec`、`modelId` / `upstreamModelId`、`accountKey`（插件账号标识，不是凭据）/ `keyHint`（自定义渠道 Key 掩码提示）、`success`、`statusCode`、`latencyMs`、`error`，以及脱敏后的 `request` 与 `response`（headers / body）。
@@ -858,7 +1083,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 查询：`aitoolbox plugin test-runs`，可叠加 `--kind`、`--target`、`--model`、`--failed`、`--limit`；`--json` 返回完整结构，适合用 `jq` 继续过滤。
 - 安全边界：`authorization` / `x-api-key` / `cookie` 等凭据头固定写成 `***`；URL 查询参数 `key` / `token` / `secret` 等也会被掩码；正文先经共享 `redact_secrets` 规则再按 32 KiB 截断。自定义渠道的多 Key 测试只记录掩码提示，绝不记录 Key 明文。
 
-## 8. 安全与边界
+## 9. 安全与边界
 
 - 不要把 API Key、OAuth token、`plugin-auth.json` 明文写进日志、页面或仓库。
 - 页面只能读取声明过的权限；未知 scope 会被后端拒绝。

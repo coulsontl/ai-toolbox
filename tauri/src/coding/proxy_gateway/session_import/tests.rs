@@ -14,6 +14,9 @@ mod native_tests;
 #[path = "websocket_tests.rs"]
 mod websocket_tests;
 
+#[path = "reader_tests.rs"]
+mod reader_tests;
+
 const NOW: i64 = 1_800_000_100;
 const THEN: i64 = NOW - 60;
 const PARENT: &str = "11111111-1111-4111-8111-111111111111";

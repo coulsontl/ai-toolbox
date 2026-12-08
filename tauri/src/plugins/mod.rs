@@ -33,6 +33,7 @@ pub mod page_storage;
 pub mod paths;
 pub mod personas;
 pub mod provider_test;
+pub mod reader;
 pub mod store;
 pub mod test_runs;
 pub mod tools_mcp;
@@ -70,6 +71,8 @@ pub struct PluginManager {
     agents: agent_rt::AgentRegistry,
     /// Prompt persona cache and the gateway rewrite hot-path gate.
     personas: PersonaRuntime,
+    /// Read-only source reader workers and their runtime resolution.
+    readers: Arc<reader::ReaderManager>,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -97,6 +100,18 @@ impl PluginManager {
             // A broken persona record must not stop the whole plugin manager.
             log::warn!("Failed to initialize persona runtime: {error}");
         }
+        let reader_log_host = host.clone();
+        let reader_log: reader::worker::ReaderLogSink = Arc::new(
+            move |source: &str, level: &str, message: &str| {
+                reader_log_host.record_log(source, level, message);
+            },
+        );
+        let readers = Arc::new(reader::ReaderManager::new(
+            db.clone(),
+            paths.clone(),
+            bun.clone(),
+            reader_log,
+        ));
         Arc::new(Self {
             db,
             paths,
@@ -107,6 +122,7 @@ impl PluginManager {
             model_router: ModelRouterRuntime::new(),
             agents: agent_rt::AgentRegistry::default(),
             personas,
+            readers,
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
         })
@@ -150,6 +166,11 @@ impl PluginManager {
     /// Prompt persona cache shared by gateway requests and the tray.
     pub fn personas(&self) -> &PersonaRuntime {
         &self.personas
+    }
+
+    /// Read-only source reader workers and runtime resolution.
+    pub fn readers(&self) -> &Arc<reader::ReaderManager> {
+        &self.readers
     }
 
     /// The lazily started loopback server for plugin pages.
@@ -242,6 +263,12 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_market_listings,
         commands::plugins_get_settings,
         commands::plugins_save_settings,
+        // Read-only source readers (`aiToolbox.readers`)
+        commands::plugins_list_readers,
+        commands::plugins_list_reader_bindings,
+        commands::plugins_set_reader_binding,
+        commands::plugins_clear_reader_binding,
+        commands::plugins_probe_reader,
         // Bun runtime, host, middleware and provider accounts
         commands::plugins_bun_status,
         commands::plugins_bun_ensure,

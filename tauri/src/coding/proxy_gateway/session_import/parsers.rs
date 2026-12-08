@@ -335,6 +335,94 @@ pub(super) fn parse_file(
     parse_generic_file(cli_key, path, fallback_timestamp)
 }
 
+/// [`parse_file`] with a label catalog the caller already resolved once for
+/// this job. Qoder's parser must not reopen `dynamic-texts.json` per file.
+pub(super) fn parse_file_with_dynamic_labels(
+    cli_key: GatewayUsageTool,
+    path: &Path,
+    dynamic_labels: Option<&HashMap<String, String>>,
+    fallback_timestamp: i64,
+) -> Result<ParsedSession, String> {
+    if matches!(
+        cli_key,
+        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn
+    ) {
+        if let Some(labels) = dynamic_labels {
+            let file = File::open(path).map_err(|error| error.to_string())?;
+            return super::qoder_cli::parse_from_reader(
+                cli_key,
+                path,
+                Box::new(BufReader::new(file)),
+                labels,
+                fallback_timestamp,
+            );
+        }
+    }
+    parse_file(cli_key, path, fallback_timestamp)
+}
+
+/// Parse one transcript from a stream a `SourceReaderSession` supplied.
+///
+/// Only the parsers that work from the transcript bytes alone are accepted.
+/// Codex needs its companion lineage files and the dedicated adapters read
+/// extra side files, so they fail explicitly: a bound plugin reader must never
+/// silently fall back to a host-process disk read.
+pub(super) fn parse_file_from_reader(
+    cli_key: GatewayUsageTool,
+    path: &Path,
+    reader: Box<dyn BufRead>,
+    dynamic_labels: Option<&HashMap<String, String>>,
+    fallback_timestamp: i64,
+) -> Result<ParsedSession, String> {
+    match cli_key {
+        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => {
+            let empty = HashMap::new();
+            super::qoder_cli::parse_from_reader(
+                cli_key,
+                path,
+                reader,
+                dynamic_labels.unwrap_or(&empty),
+                fallback_timestamp,
+            )
+        }
+        // Special parsers that need companion files or a database.
+        GatewayUsageTool::Codex
+        | GatewayUsageTool::Pi
+        | GatewayUsageTool::OhMyPi
+        | GatewayUsageTool::OmoNative
+        | GatewayUsageTool::Dsh
+        | GatewayUsageTool::Grok
+        | GatewayUsageTool::ClaudeDesktop
+        | GatewayUsageTool::Kimi
+        | GatewayUsageTool::KimiCli
+        | GatewayUsageTool::OpenClaw
+        | GatewayUsageTool::Zcode
+        | GatewayUsageTool::Antigravity
+        | GatewayUsageTool::PrimeAgent
+        | GatewayUsageTool::Musecode
+        | GatewayUsageTool::Cmdcode
+        | GatewayUsageTool::Qwencode
+        | GatewayUsageTool::Workbuddy
+        | GatewayUsageTool::WorkbuddyAi
+        | GatewayUsageTool::Codebuddy
+        | GatewayUsageTool::Hermes
+        | GatewayUsageTool::Agent
+        | GatewayUsageTool::OpenCode
+        | GatewayUsageTool::Mimocode
+        | GatewayUsageTool::Devin
+        | GatewayUsageTool::Minimax
+        | GatewayUsageTool::QoderIde
+        | GatewayUsageTool::QoderIdeCn => Err(format!(
+            "{} transcripts cannot be parsed from a reader stream",
+            cli_key.as_str()
+        )),
+        // `parse_file` sends these to `parse_generic_file`.
+        GatewayUsageTool::Claude | GatewayUsageTool::Gemini => {
+            parse_generic_from_reader(cli_key, path, reader, fallback_timestamp)
+        }
+    }
+}
+
 /// Minimal top-level metadata extracted from a Claude JSONL row without
 /// materializing large prompt/tool-result bodies.
 #[derive(Deserialize)]
@@ -492,6 +580,21 @@ pub(super) fn parse_generic_file(
         return parse_codex(path, fallback_timestamp);
     }
     let file = File::open(path).map_err(|error| error.to_string())?;
+    parse_generic_from_reader(
+        cli_key,
+        path,
+        Box::new(BufReader::new(file)),
+        fallback_timestamp,
+    )
+}
+
+/// [`parse_generic_file`] over an already-open stream.
+fn parse_generic_from_reader(
+    cli_key: GatewayUsageTool,
+    path: &Path,
+    reader: Box<dyn BufRead>,
+    fallback_timestamp: i64,
+) -> Result<ParsedSession, String> {
     let mut records = BTreeMap::new();
     let mut session_id = source_identity(cli_key, path);
     let file_project = file_project(cli_key, path);
@@ -514,7 +617,7 @@ pub(super) fn parse_generic_file(
     let mut claude_timings = HashMap::<String, ClaudeMessageTiming>::new();
     if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
         let prompt_pattern = user_prompt_line();
-        for (index, line) in BufReader::new(file).lines().enumerate() {
+        for (index, line) in reader.lines().enumerate() {
             let line = line.map_err(|error| error.to_string())?;
             let has_usage_marker = line.contains("\"usage\"")
                 || line.contains("\"usageMetadata\"")
@@ -653,8 +756,14 @@ pub(super) fn parse_generic_file(
             }
         }
     } else {
+        let mut buffered = BufReader::new(reader);
         let value: Value =
-            serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())?;
+            serde_json::from_reader(&mut buffered).map_err(|error| error.to_string())?;
+        // serde_json stops after the top-level value. Drain the remaining
+        // bytes so a worker-backed stream reaches its verified `read_end`
+        // and returns the transport to the session.
+        std::io::copy(&mut buffered, &mut std::io::sink())
+            .map_err(|error| error.to_string())?;
         collect_values(
             cli_key,
             path,
@@ -1743,18 +1852,37 @@ pub(super) fn read_jsonl_lenient(
 fn read_jsonl_with_policy(
     path: &Path,
     lenient: bool,
-    mut visit: impl FnMut(usize, Value),
+    visit: impl FnMut(usize, Value),
 ) -> Result<bool, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut reader: Box<dyn BufRead> = if path
+    let is_zstd = path
         .extension()
+        .is_some_and(|ext| ext == "zstd" || ext == "zst");
+    read_jsonl_from_reader(Box::new(BufReader::new(file)), is_zstd, lenient, visit)
+}
+
+pub(super) fn is_zstd_path(path: &Path) -> bool {
+    path.extension()
         .is_some_and(|ext| ext == "zstd" || ext == "zst")
-    {
+}
+
+/// Read JSONL from an already-open stream.
+///
+/// `is_zstd` describes the bytes on the wire: the reader is a raw file (or a
+/// worker stream) and the decoder wraps it here. The return value is the
+/// parser `pending` flag: `true` when the file ended mid-row.
+pub(super) fn read_jsonl_from_reader(
+    reader: Box<dyn BufRead>,
+    is_zstd: bool,
+    lenient: bool,
+    mut visit: impl FnMut(usize, Value),
+) -> Result<bool, String> {
+    let mut reader: Box<dyn BufRead> = if is_zstd {
         Box::new(BufReader::new(
-            zstd::stream::read::Decoder::new(file).map_err(|error| error.to_string())?,
+            zstd::stream::read::Decoder::new(reader).map_err(|error| error.to_string())?,
         ))
     } else {
-        Box::new(BufReader::new(file))
+        reader
     };
     let mut line = String::new();
     let mut index = 0;
@@ -1777,10 +1905,21 @@ fn read_jsonl_with_policy(
                 }
                 index += 1;
             }
+            // A reader-backed stream can legitimately stop mid-row when the
+            // writer is still appending; that is the same `pending` signal as
+            // an unterminated last line.
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
             Err(error) => return Err(error.to_string()),
         }
     }
+}
+
+pub(super) fn read_jsonl_lenient_from_reader(
+    reader: Box<dyn BufRead>,
+    is_zstd: bool,
+    visit: impl FnMut(usize, Value),
+) -> Result<bool, String> {
+    read_jsonl_from_reader(reader, is_zstd, true, visit)
 }
 
 pub(super) fn native_record(

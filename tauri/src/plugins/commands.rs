@@ -17,13 +17,15 @@ use super::market;
 use super::middleware_rt::stats::MiddlewareStateView;
 use super::page_bridge;
 use super::page_storage;
+use super::reader;
 use super::store;
 use super::tools_mcp;
 use super::types::{
     empty_json_object, GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing,
     MarketSourceRecord, PluginAccountMetaRecord, PluginKind, PluginPageSession,
     PluginProviderOptionValue, PluginSettings, PluginToolDto, PluginToolsSummaryDto,
-    RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel,
+    ReaderBindingRecord, ReaderProbeInput, ReaderProbeResult, RegisteredPluginAction,
+    RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader, SetReaderBindingInput,
 };
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
@@ -120,6 +122,9 @@ fn installed_by_package(
 }
 
 pub(crate) async fn reload_runtimes(manager: &PluginManagerState) {
+    // Reader workers may hold plugin code and open file handles; a plugin set
+    // change always terminates them before the runtime reload continues.
+    manager.readers().cancel_all();
     manager.agents().invalidate();
     // Keep the Skills/MCP runtime tool snapshot in step with install, uninstall
     // and enable toggles.
@@ -357,7 +362,11 @@ pub async fn plugins_uninstall(
     let _update_guard = manager.update_lock.lock().await;
     let contributes_agents = plugin_contributes_agents(&manager, &id)?;
     let released_agents = release_plugin_agents(&manager, &id)?;
+    manager.readers().cancel_for_plugin(&id);
     installer::uninstall_plugin(manager.db(), manager.paths(), manager.bun(), &id).await?;
+    // Bindings must not outlive the reader they point at. Removing them after
+    // a successful uninstall keeps a failed uninstall retryable.
+    store::delete_reader_bindings_for_plugin(manager.db(), &id)?;
     let purge_result = if purge_data.unwrap_or(false) {
         // The record is gone already; a stale data folder is harmless, a
         // failed purge must still be reported — after the runtimes have been
@@ -389,6 +398,9 @@ pub async fn plugins_set_enabled(
     let released_agents = if enabled {
         Vec::new()
     } else {
+        // Disabling a plugin revokes its reader workers immediately, before
+        // any new caller can open a session against stale code.
+        manager.readers().cancel_for_plugin(&id);
         release_plugin_agents(&manager, &id)?
     };
     let record = store::set_plugin_enabled(manager.db(), &id, enabled)?;
@@ -1057,6 +1069,110 @@ pub fn plugins_save_settings(
     // The executable may have moved; make the next status re-probe it.
     manager.bun().invalidate();
     Ok(saved)
+}
+
+// ---- read-only source readers ----------------------------------------------
+
+fn normalize_reader_selector(value: &str, field: &str) -> Result<String, String> {
+    reader::normalize_selector(value).ok_or_else(|| {
+        format!(
+            "Invalid {field} '{value}': expected ^[a-z0-9][a-z0-9_-]{{0,39}}$"
+        )
+    })
+}
+
+#[tauri::command]
+pub async fn plugins_list_readers(
+    manager: State<'_, PluginManagerState>,
+) -> Result<Vec<RegisteredPluginReader>, String> {
+    let manager = manager.inner().clone();
+    manager
+        .readers()
+        .list_registered_readers()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn plugins_list_reader_bindings(
+    manager: State<'_, PluginManagerState>,
+) -> Result<Vec<ReaderBindingRecord>, String> {
+    store::list_reader_bindings(manager.db())
+}
+
+/// Bind one `(toolKey, sourceKind)` selector to an installed reader.
+///
+/// The plugin must exist, be enabled, and actually provide the reader id.
+/// The bound plugin version is recorded so a later upgrade can be surfaced as
+/// a stale binding instead of silently running a different reader.
+#[tauri::command]
+pub fn plugins_set_reader_binding(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    input: SetReaderBindingInput,
+) -> Result<ReaderBindingRecord, String> {
+    let tool_key = normalize_reader_selector(&input.tool_key, "toolKey")?;
+    let source_kind = normalize_reader_selector(&input.source_kind, "sourceKind")?;
+    let record = store::get_installed_plugin(manager.db(), input.plugin_id.trim())?
+        .ok_or_else(|| format!("Plugin '{}' is not installed", input.plugin_id))?;
+    if !record.enabled {
+        return Err(format!("Plugin '{}' is disabled", record.id));
+    }
+    if !record.readers.iter().any(|reader| reader.id == input.reader_id) {
+        return Err(format!(
+            "Plugin '{}' does not provide reader '{}'",
+            record.id, input.reader_id
+        ));
+    }
+    let binding = store::upsert_reader_binding(
+        manager.db(),
+        &ReaderBindingRecord {
+            id: String::new(),
+            tool_key,
+            source_kind,
+            plugin_id: record.id.clone(),
+            reader_id: input.reader_id,
+            enabled: input.enabled.unwrap_or(true),
+            bound_plugin_version: record.version.clone(),
+            updated_at: String::new(),
+        },
+    )?;
+    let _ = app.emit("plugins-changed", json!({ "id": record.id }));
+    Ok(binding)
+}
+
+#[tauri::command]
+pub fn plugins_clear_reader_binding(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    tool_key: String,
+    source_kind: String,
+) -> Result<bool, String> {
+    let tool_key = normalize_reader_selector(&tool_key, "toolKey")?;
+    let source_kind = normalize_reader_selector(&source_kind, "sourceKind")?;
+    let existing = store::get_reader_binding(manager.db(), &tool_key, &source_kind)?;
+    let removed = store::delete_reader_binding(manager.db(), &tool_key, &source_kind)?;
+    if removed {
+        let _ = app.emit(
+            "plugins-changed",
+            json!({ "id": existing.as_ref().map(|binding| binding.plugin_id.clone()) }),
+        );
+    }
+    Ok(removed)
+}
+
+/// Explicit read-only probe.
+///
+/// With a `toolKey` the command resolves the declared source root and runs a
+/// discovery sample. Without one it only performs the initialize + shutdown
+/// handshake. Nothing is persisted and the usage ledger is untouched.
+#[tauri::command]
+pub async fn plugins_probe_reader(
+    manager: State<'_, PluginManagerState>,
+    input: ReaderProbeInput,
+) -> Result<ReaderProbeResult, String> {
+    let manager = manager.inner().clone();
+    Ok(manager.readers().probe_reader(&input).await)
 }
 
 // ---- Bun runtime -----------------------------------------------------------

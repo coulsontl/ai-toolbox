@@ -290,6 +290,8 @@ pub enum PluginEntityKind {
     Persona,
     /// The singleton persona engine settings record.
     PersonaSettings,
+    /// One tool/source-kind pair bound to an installed plugin reader.
+    ReaderBinding,
 }
 
 impl PluginEntityKind {
@@ -305,6 +307,7 @@ impl PluginEntityKind {
             Self::CustomChannel => "custom_channel",
             Self::Persona => "persona",
             Self::PersonaSettings => "persona_settings",
+            Self::ReaderBinding => "reader_binding",
         }
     }
 }
@@ -915,6 +918,9 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::AgentCli),
                     DbTable::PluginEntity(PluginEntityKind::ModelRoute),
                     DbTable::PluginEntity(PluginEntityKind::CustomChannel),
+                    DbTable::PluginEntity(PluginEntityKind::Persona),
+                    DbTable::PluginEntity(PluginEntityKind::PersonaSettings),
+                    DbTable::PluginEntity(PluginEntityKind::ReaderBinding),
                 ],
             ),
         ];

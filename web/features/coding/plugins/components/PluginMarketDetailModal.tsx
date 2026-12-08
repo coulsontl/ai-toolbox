@@ -44,9 +44,11 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
         ? t('plugins.kind.page')
         : category === 'agent'
           ? t('plugins.kind.agent')
-          : category === 'unknown'
-            ? t('plugins.kind.unknown')
-            : t('plugins.kind.provider');
+          : category === 'reader'
+            ? t('plugins.kind.reader')
+            : category === 'unknown'
+              ? t('plugins.kind.unknown')
+              : t('plugins.kind.provider');
   const sourceLabel = marketName
     || (listing.community ? t('plugins.market.communitySource') : t('plugins.market.detail.unknownSource'));
   const summary = getPluginSummary(listing.summary, i18n.language)

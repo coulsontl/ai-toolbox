@@ -32,7 +32,7 @@ use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 pub async fn proxy_gateway_start_if_enabled_on_startup(
     db_state: &SqliteDbState,
@@ -1645,7 +1645,12 @@ pub async fn proxy_gateway_import_session_usage(
 ) -> Result<GatewaySessionUsageImportResult, String> {
     // Gating by `session_usage_enabled` lives inside `import_session_usage`, so
     // the 60s background scheduler and this command share one authority.
-    let result = session_import::import_session_usage(db_state.db().clone(), input).await?;
+    let plugins = app
+        .try_state::<crate::plugins::PluginManagerState>()
+        .map(|manager| manager.inner().clone());
+    let result =
+        session_import::import_session_usage_with_plugins(db_state.db().clone(), input, plugins)
+            .await?;
     session_import::notify_usage_changed(&app, &result);
     Ok(result)
 }
@@ -1662,7 +1667,12 @@ pub async fn proxy_gateway_rebuild_session_usage(
     db_state: tauri::State<'_, SqliteDbState>,
     input: GatewaySessionUsageImportInput,
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    let result = session_import::rebuild_session_usage(db_state.db().clone(), input).await?;
+    let plugins = app
+        .try_state::<crate::plugins::PluginManagerState>()
+        .map(|manager| manager.inner().clone());
+    let result =
+        session_import::rebuild_session_usage_with_plugins(db_state.db().clone(), input, plugins)
+            .await?;
     session_import::notify_usage_changed(&app, &result);
     Ok(result)
 }
@@ -1674,10 +1684,14 @@ pub async fn proxy_gateway_rebuild_session_usage(
 /// shown as an unresponsive spinner.
 #[tauri::command]
 pub fn proxy_gateway_start_session_usage_rebuild(
+    app: tauri::AppHandle,
     db_state: tauri::State<'_, SqliteDbState>,
     input: GatewaySessionUsageImportInput,
 ) -> Result<(), String> {
-    session_import::start_rebuild(db_state.db().clone(), input)
+    let plugins = app
+        .try_state::<crate::plugins::PluginManagerState>()
+        .map(|manager| manager.inner().clone());
+    session_import::start_rebuild_with_plugins(db_state.db().clone(), input, plugins)
 }
 
 /// The rebuild phase and counters to poll while the background task runs.

@@ -9,7 +9,8 @@ use args::{
     GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
     PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
     PersonaUpdateFields, PluginCommand, PluginSettingsFields, PricingCommand, PrivacyCommand,
-    PromptCommand, ProviderCommand, ProviderFields, RouteCommand, RouteFields, TakeoverMode,
+    PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields,
+    TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -100,6 +101,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
             Ok(client.request(Method::Get, "/v1/status", None)?.body)
         }
         Command::Plugin { command } => run_plugin(cli, command),
+        Command::Reader { command } => run_reader(cli, command),
         Command::Cli { command } => run_cli_command(cli, command),
         Command::Provider { command } => run_provider(cli, command),
         Command::Model { command } => run_model(cli, command),
@@ -424,6 +426,119 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
             )?
             .body),
     }
+}
+
+/// A probe performs a handshake and may discover a large transcript tree;
+/// the server gives one reader job five minutes, so keep the local socket
+/// alive for at least that long instead of the generic timeout.
+fn reader_command_timeout(command: &ReaderCommand, base: u64) -> u64 {
+    match command {
+        ReaderCommand::Probe { .. } => base.max(300),
+        _ => base,
+    }
+}
+
+fn run_reader(cli: &Cli, command: &ReaderCommand) -> Result<Value, Failure> {
+    let client = connect_with_timeout(cli, reader_command_timeout(command, cli.timeout))?;
+    match command {
+        ReaderCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/readers", None)?
+            .body),
+        ReaderCommand::Bindings => Ok(client
+            .request(Method::Get, "/v1/plugins/reader-bindings", None)?
+            .body),
+        ReaderCommand::Bind {
+            tool,
+            source_kind,
+            plugin_id,
+            reader_id,
+            disabled,
+        } => Ok(client
+            .request(
+                Method::Put,
+                "/v1/plugins/reader-bindings",
+                Some(&reader_bind_body(
+                    tool,
+                    source_kind,
+                    plugin_id,
+                    reader_id,
+                    *disabled,
+                )),
+            )?
+            .body),
+        ReaderCommand::Unbind { tool, source_kind } => Ok(client
+            .request(
+                Method::Delete,
+                &reader_unbind_path(tool, source_kind),
+                None,
+            )?
+            .body),
+        ReaderCommand::Probe {
+            plugin_id,
+            reader_id,
+            tool,
+            source_kind,
+            limit,
+        } => Ok(client
+            .request(
+                Method::Post,
+                "/v1/plugins/readers/probe",
+                Some(&reader_probe_body(
+                    plugin_id,
+                    reader_id,
+                    tool.as_deref(),
+                    source_kind.as_deref(),
+                    *limit,
+                )),
+            )?
+            .body),
+    }
+}
+
+fn reader_bind_body(
+    tool: &str,
+    source_kind: &str,
+    plugin_id: &str,
+    reader_id: &str,
+    disabled: bool,
+) -> Value {
+    json!({
+        "toolKey": tool,
+        "sourceKind": source_kind,
+        "pluginId": plugin_id,
+        "readerId": reader_id,
+        "enabled": !disabled,
+    })
+}
+
+fn reader_unbind_path(tool: &str, source_kind: &str) -> String {
+    format!(
+        "/v1/plugins/reader-bindings?tool={}&sourceKind={}",
+        encode_query(tool),
+        encode_query(source_kind)
+    )
+}
+
+fn reader_probe_body(
+    plugin_id: &str,
+    reader_id: &str,
+    tool: Option<&str>,
+    source_kind: Option<&str>,
+    limit: Option<usize>,
+) -> Value {
+    let mut body = Map::new();
+    body.insert("pluginId".to_string(), json!(plugin_id));
+    body.insert("readerId".to_string(), json!(reader_id));
+    if let Some(tool) = tool {
+        body.insert("toolKey".to_string(), json!(tool));
+    }
+    if let Some(source_kind) = source_kind {
+        body.insert("sourceKind".to_string(), json!(source_kind));
+    }
+    if let Some(limit) = limit {
+        body.insert("limit".to_string(), json!(limit));
+    }
+    Value::Object(body)
 }
 
 fn run_cli_command(cli: &Cli, command: &CliCommand) -> Result<Value, Failure> {
@@ -1895,6 +2010,12 @@ fn settings_patch(fields: &PluginSettingsFields) -> Result<Value, Failure> {
     if fields.clear_bun_path {
         patch["bunManualPath"] = json!("");
     }
+    if let Some(path) = &fields.node_path {
+        patch["readerRuntimes"] = json!({ "node": path });
+    }
+    if fields.clear_node_path {
+        patch["readerRuntimes"] = json!({ "node": null });
+    }
     if let Some(registry) = &fields.npm_registry {
         patch["npmRegistry"] = json!(registry);
     }
@@ -2076,6 +2197,27 @@ fn print_human(value: &Value) {
         return;
     }
     if let Some(object) = value.as_object() {
+        // Reader shapes come first: a probe result also carries `ok`, and the
+        // generic "ok" arm below would hide its stage and error details.
+        if object.contains_key("toolKey")
+            && object.contains_key("sourceKind")
+            && object.contains_key("readerId")
+        {
+            println!("{}", summarize_reader_binding(object));
+            return;
+        }
+        if object.contains_key("stage") && object.contains_key("discoveredCount") {
+            for line in format_reader_probe(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.len() == 1 {
+            if let Some(removed) = object.get("removed").and_then(Value::as_bool) {
+                println!("removed:        {}", if removed { "yes" } else { "no" });
+                return;
+            }
+        }
         if object.contains_key("running") && object.contains_key("discoveryFile") {
             println!("enabled:        {}", bool_text(object.get("enabled")));
             println!("running:        {}", bool_text(object.get("running")));
@@ -2292,6 +2434,17 @@ fn summarize_item(item: &Value) -> String {
     if object.contains_key("mcpName") {
         return summarize_tool(item);
     }
+    // Reader records: bindings also carry `readerId`, so check their
+    // `toolKey`/`sourceKind` pair first.
+    if object.contains_key("toolKey")
+        && object.contains_key("sourceKind")
+        && object.contains_key("readerId")
+    {
+        return summarize_reader_binding(object);
+    }
+    if object.contains_key("readerId") && object.contains_key("runtime") {
+        return summarize_reader(object);
+    }
     let id = [
         "id",
         "providerKey",
@@ -2381,6 +2534,120 @@ fn summarize_panel(object: &Map<String, Value>) -> String {
         text(object.get("panelId")),
         text(object.get("title"))
     )
+}
+
+/// `<pluginId>/<readerId>  runtime=<runtime>  [ready|missing]  <entry>` for
+/// `reader list`.
+fn summarize_reader(object: &Map<String, Value>) -> String {
+    let availability = match object.get("runtimeAvailable").and_then(Value::as_bool) {
+        Some(true) => "ready",
+        _ => "missing",
+    };
+    format!(
+        "{}/{}  runtime={}  [{availability}]  {}",
+        text(object.get("pluginId")),
+        text(object.get("readerId")),
+        text(object.get("runtime")),
+        text(object.get("entry"))
+    )
+}
+
+/// `<toolKey>/<sourceKind> -> <pluginId>/<readerId>  [enabled]  v<version>`
+/// for `reader bindings` and the bind/unbind responses.
+fn summarize_reader_binding(object: &Map<String, Value>) -> String {
+    let mut line = format!(
+        "{}/{} -> {}/{}",
+        text(object.get("toolKey")),
+        text(object.get("sourceKind")),
+        text(object.get("pluginId")),
+        text(object.get("readerId"))
+    );
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    let version = object
+        .get("boundPluginVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !version.is_empty() {
+        line.push_str(&format!("  v{version}"));
+    }
+    line
+}
+
+/// `reader probe` prints a stage-by-stage report; operational failures stay
+/// in the payload (`ok: false`) instead of becoming a CLI error.
+fn format_reader_probe(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("ok:             {}", bool_text(object.get("ok"))),
+        format!("stage:          {}", text(object.get("stage"))),
+    ];
+    if let Some(code) = object
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        let message = object
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        lines.push(format!("error:          {code}  {message}"));
+    }
+    lines.push(format!(
+        "duration:       {}ms",
+        object
+            .get("durationMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    if let Some(version) = object.get("protocolVersion").and_then(Value::as_u64) {
+        lines.push(format!("protocol:       v{version}"));
+    }
+    if let Some(path) = object
+        .get("runtimePath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        lines.push(format!("runtime:        {path}"));
+    }
+    let capabilities = string_list(object.get("capabilities"));
+    if !capabilities.is_empty() {
+        lines.push(format!("capabilities:   {}", capabilities.join(", ")));
+    }
+    let roots = string_list(object.get("rootPaths"));
+    if !roots.is_empty() {
+        lines.push(format!("roots:          {}", roots.join(", ")));
+    }
+    if let Some(count) = object.get("discoveredCount").and_then(Value::as_u64) {
+        lines.push(format!("discovered:     {count}"));
+    }
+    for entry in object
+        .get("sampleEntries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        lines.push(format!(
+            "  {}/{}  {} bytes",
+            text(entry.get("rootId")),
+            text(entry.get("relPath")),
+            entry.get("size").and_then(Value::as_u64).unwrap_or(0)
+        ));
+    }
+    lines
+}
+
+fn string_list(value: Option<&Value>) -> Vec<&str> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
 }
 
 /// `<pluginName>  calls=N failures=N avg=Xms last=<outcome>` for `plugin hooks`.
@@ -2638,6 +2905,8 @@ mod tests {
         PluginSettingsFields {
             bun_path: None,
             clear_bun_path: false,
+            node_path: None,
+            clear_node_path: false,
             npm_registry: None,
             china_mirror: None,
             follow_app_proxy: None,
@@ -2701,6 +2970,84 @@ mod tests {
         let patch = settings_patch(&fields).unwrap();
         assert_eq!(patch["autoUpdateEnabled"], true);
         assert_eq!(patch["autoUpdateIntervalHours"], 6);
+    }
+
+    #[test]
+    fn settings_patch_maps_reader_node_path() {
+        let fields = PluginSettingsFields {
+            node_path: Some("/opt/node".to_string()),
+            ..settings_fields()
+        };
+        let patch = settings_patch(&fields).unwrap();
+        assert_eq!(patch["readerRuntimes"], json!({"node": "/opt/node"}));
+
+        let fields = PluginSettingsFields {
+            clear_node_path: true,
+            ..settings_fields()
+        };
+        let patch = settings_patch(&fields).unwrap();
+        assert_eq!(patch["readerRuntimes"], json!({"node": null}));
+    }
+
+    #[test]
+    fn reader_helpers_build_urls_and_payloads() {
+        assert_eq!(
+            reader_unbind_path("qodercli", "transcript"),
+            "/v1/plugins/reader-bindings?tool=qodercli&sourceKind=transcript"
+        );
+        assert_eq!(
+            reader_unbind_path("qoder cli", "a&b"),
+            "/v1/plugins/reader-bindings?tool=qoder%20cli&sourceKind=a%26b"
+        );
+
+        assert_eq!(
+            reader_bind_body("qodercli", "transcript", "demo", "reader-a", false),
+            json!({
+                "toolKey": "qodercli",
+                "sourceKind": "transcript",
+                "pluginId": "demo",
+                "readerId": "reader-a",
+                "enabled": true,
+            })
+        );
+        assert_eq!(
+            reader_bind_body("qodercli", "transcript", "demo", "reader-a", true)["enabled"],
+            json!(false)
+        );
+
+        assert_eq!(
+            reader_probe_body("demo", "reader-a", None, None, None),
+            json!({"pluginId": "demo", "readerId": "reader-a"})
+        );
+        assert_eq!(
+            reader_probe_body(
+                "demo",
+                "reader-a",
+                Some("qodercli"),
+                Some("transcript"),
+                Some(5),
+            ),
+            json!({
+                "pluginId": "demo",
+                "readerId": "reader-a",
+                "toolKey": "qodercli",
+                "sourceKind": "transcript",
+                "limit": 5,
+            })
+        );
+    }
+
+    #[test]
+    fn reader_probe_gets_a_longer_socket_timeout() {
+        let probe = ReaderCommand::Probe {
+            plugin_id: "demo".to_string(),
+            reader_id: "reader-a".to_string(),
+            tool: None,
+            source_kind: None,
+            limit: None,
+        };
+        assert_eq!(reader_command_timeout(&probe, 120), 300);
+        assert_eq!(reader_command_timeout(&ReaderCommand::List, 120), 120);
     }
 
     #[test]
@@ -2840,6 +3187,73 @@ mod tests {
             })),
             "Demo  calls=12 failures=1 avg=3.0ms last=ready"
         );
+    }
+
+    #[test]
+    fn summarize_item_shows_reader_records_and_probe_reports() {
+        assert_eq!(
+            summarize_item(&json!({
+                "pluginId": "demo",
+                "pluginName": "Demo",
+                "readerId": "qoder-transcripts",
+                "runtime": "node",
+                "entry": "worker.js",
+                "runtimeAvailable": true,
+            })),
+            "demo/qoder-transcripts  runtime=node  [ready]  worker.js"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "pluginId": "demo",
+                "readerId": "qoder-transcripts",
+                "runtime": "node",
+                "entry": "worker.js",
+                "runtimeAvailable": false,
+            })),
+            "demo/qoder-transcripts  runtime=node  [missing]  worker.js"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "toolKey": "qodercli",
+                "sourceKind": "transcript",
+                "pluginId": "demo",
+                "readerId": "qoder-transcripts",
+                "enabled": false,
+                "boundPluginVersion": "1.2.3",
+            })),
+            "qodercli/transcript -> demo/qoder-transcripts  [disabled]  v1.2.3"
+        );
+
+        let probe = json!({
+            "ok": false,
+            "stage": "discover",
+            "errorCode": "permission_denied",
+            "errorMessage": "denied",
+            "durationMs": 42,
+            "protocolVersion": 1,
+            "capabilities": ["discover", "read"],
+            "runtimePath": "/usr/bin/node",
+            "rootPaths": ["/home/u/.qoder/projects"],
+            "discoveredCount": 12,
+            "sampleEntries": [
+                {"rootId": "root-0", "relPath": "a/b.jsonl", "size": 2048},
+            ],
+        });
+        let lines = format_reader_probe(probe.as_object().unwrap());
+        assert!(lines.iter().any(|line| line == "ok:             no"));
+        assert!(lines.iter().any(|line| line == "stage:          discover"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("permission_denied  denied")));
+        assert!(lines
+            .iter()
+            .any(|line| line == "capabilities:   discover, read"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "roots:          /home/u/.qoder/projects"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "  root-0/a/b.jsonl  2048 bytes"));
     }
 
     #[test]

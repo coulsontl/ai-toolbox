@@ -25,6 +25,7 @@ use super::store;
 use super::types::{
     empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
     PluginKind, PluginPageManifest, PluginPanelManifest, PluginPrivacyModelsLauncher,
+    PluginReaderManifest, PluginReaderSupport,
 };
 
 /// Single-file middleware entries Magpie accepts, in match order.
@@ -43,6 +44,12 @@ const AGENT_FILE_SUFFIXES: [&str; 2] = [".agent.js", ".agent.mjs"];
 const MAX_ACTIONS: usize = 8;
 /// How many panels one plugin may add, matching Magpie's `maxPanels`.
 const MAX_PANELS: usize = 8;
+/// How many read-only source readers one package may declare.
+const MAX_READERS: usize = 8;
+/// Capabilities a reader may declare (protocol v1).
+const READER_CAPABILITIES: [&str; 3] = ["discover", "stat", "read"];
+/// Runtimes a reader worker may run on.
+const READER_RUNTIMES: [&str; 3] = ["node", "bun", "binary"];
 /// Menus a plugin action can go in (`ActionMenus` in Magpie's page.go).
 const ACTION_MENUS: [&str; 2] = ["provider", "agent"];
 /// Pages a panel can go in (`PanelSlots` in Magpie's page.go).
@@ -223,6 +230,10 @@ struct PackageJson {
     exports: Value,
     #[serde(default)]
     magpie: Value,
+    /// Host-extension namespace. Readers live here as `aiToolbox.readers`;
+    /// they are deliberately not part of the Magpie compatibility surface.
+    #[serde(rename = "aiToolbox", default)]
+    ai_toolbox: Option<Value>,
 }
 
 /// Everything installation and refresh need to know about one package on disk.
@@ -239,6 +250,7 @@ pub struct PackageInspection {
     pub pages: Vec<PluginPageManifest>,
     pub actions: Vec<PluginActionManifest>,
     pub panels: Vec<PluginPanelManifest>,
+    pub readers: Vec<PluginReaderManifest>,
     pub permissions: Vec<String>,
     pub contributions: PluginContributions,
     pub options: Value,
@@ -349,8 +361,15 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
     // Actions open the plugin's page, so a package with no page has none.
     let actions = parse_actions(&magpie, !pages.is_empty());
     let panels = parse_panels(path, &magpie);
+    let (readers, reader_errors) = parse_readers(path, package.ai_toolbox.as_ref());
+    for error in &reader_errors {
+        log::warn!(
+            "Skipping a reader declaration in plugin '{}': {error}",
+            path.display()
+        );
+    }
     let permissions = dedupe_strings(magpie_string_array(&magpie, "permissions"));
-    let contributions = package_contributions(&magpie, path);
+    let contributions = package_contributions(&magpie, path, !readers.is_empty());
     let has_hooks = contributions.has_hooks;
 
     // A provider package with gateway hooks is `Both` (it serves a provider
@@ -366,8 +385,21 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         // provider or middleware keeps that kind and still exposes the agent.
         (false, false, false) if contributions.has_agent => PluginKind::Agent,
         (false, false, false) if !pages.is_empty() || !panels.is_empty() => PluginKind::Page,
+        // A package with no other host contribution is a reader package.
+        (false, false, false) if !readers.is_empty() => PluginKind::Reader,
         (false, false, false) => PluginKind::Unknown,
     };
+
+    // A package whose only declared capability was an invalid reader would
+    // otherwise collapse into the generic "not a plugin" error. Name the
+    // reader problems instead so the install dialog can explain them.
+    if kind == PluginKind::Unknown && !reader_errors.is_empty() {
+        return Err(format!(
+            "Invalid aiToolbox.readers declarations in '{}': {}",
+            path.display(),
+            reader_errors.join("; ")
+        ));
+    }
 
     let middleware_entry = [middleware_marker, gateway_marker, middleware_file]
         .into_iter()
@@ -401,6 +433,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         pages,
         actions,
         panels,
+        readers,
         permissions,
         contributions,
         options: magpie
@@ -473,7 +506,11 @@ fn find_file_with_suffix(
 /// Resolve every capability a package declares, plus the ones this build does
 /// not consume yet. The order of `unsupported_features` is fixed so the
 /// frontend can render it without sorting.
-fn package_contributions(magpie: &Value, dir: &Path) -> PluginContributions {
+fn package_contributions(
+    magpie: &Value,
+    dir: &Path,
+    has_readers: bool,
+) -> PluginContributions {
     let hooks_marker = magpie_entry(magpie, "hooks");
     let hooks_entry = hooks_marker
         .clone()
@@ -510,6 +547,7 @@ fn package_contributions(magpie: &Value, dir: &Path) -> PluginContributions {
         has_actions,
         has_replaces,
         has_agent,
+        has_readers,
         has_privacy_models,
         privacy_models,
         unsupported_features,
@@ -883,6 +921,273 @@ fn parse_panels(root: &Path, magpie: &Value) -> Vec<PluginPanelManifest> {
         });
     }
     panels
+}
+
+/// Every read-only source reader a package declares (`aiToolbox.readers`).
+///
+/// A malformed entry is skipped and the reason is collected; the caller turns
+/// those reasons into a named install error when the package has no other
+/// capability left. At most [`MAX_READERS`] entries are considered.
+fn parse_readers(
+    root: &Path,
+    ai_toolbox: Option<&Value>,
+) -> (Vec<PluginReaderManifest>, Vec<String>) {
+    let Some(readers) = ai_toolbox.and_then(|value| value.get("readers")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(entries) = readers.as_array() else {
+        return (
+            Vec::new(),
+            vec!["aiToolbox.readers must be an array".to_string()],
+        );
+    };
+
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    let mut used_ids = HashSet::new();
+    for (index, entry) in entries.iter().take(MAX_READERS).enumerate() {
+        match parse_reader(root, entry) {
+            Ok(reader) => {
+                if !used_ids.insert(reader.id.clone()) {
+                    errors.push(format!(
+                        "aiToolbox.readers[{}]: duplicate reader id '{}'",
+                        index, reader.id
+                    ));
+                    continue;
+                }
+                parsed.push(reader);
+            }
+            Err(error) => errors.push(format!("aiToolbox.readers[{index}]: {error}")),
+        }
+    }
+    (parsed, errors)
+}
+
+fn parse_reader(root: &Path, raw: &Value) -> Result<PluginReaderManifest, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "the entry must be an object".to_string())?;
+
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_valid_reader_id(id) {
+        return Err(format!(
+            "invalid reader id '{id}' (expected ^[a-z0-9][a-z0-9-]{{0,39}}$)"
+        ));
+    }
+
+    let protocol_version = object
+        .get("protocolVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    if protocol_version != u64::from(super::reader::PROTOCOL_VERSION) {
+        return Err(format!(
+            "reader '{id}' declares protocolVersion {protocol_version}; only {} is supported",
+            super::reader::PROTOCOL_VERSION
+        ));
+    }
+    let protocol_version = protocol_version as u32;
+
+    let runtime = object
+        .get("runtime")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !READER_RUNTIMES.contains(&runtime) {
+        return Err(format!(
+            "reader '{id}' declares unsupported runtime '{runtime}' (expected one of {})",
+            READER_RUNTIMES.join(", ")
+        ));
+    }
+
+    let entry = object
+        .get("entry")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("reader '{id}' does not name its entry file"))?;
+    let entry = normalize_reader_entry(entry);
+    resolve_reader_entry(root, &entry)
+        .map_err(|error| format!("reader '{id}' entry '{entry}': {error}"))?;
+
+    let mut capabilities = Vec::new();
+    for capability in object
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("reader '{id}' must declare a capabilities array"))?
+    {
+        let capability = capability
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("reader '{id}' declares a non-string capability"))?;
+        if !READER_CAPABILITIES.contains(&capability) {
+            return Err(format!(
+                "reader '{id}' declares unsupported capability '{capability}'"
+            ));
+        }
+        if !capabilities.iter().any(|existing| existing == capability) {
+            capabilities.push(capability.to_string());
+        }
+    }
+    if capabilities.is_empty() {
+        return Err(format!("reader '{id}' must declare at least one capability"));
+    }
+
+    let mut supports = Vec::new();
+    for support in object
+        .get("supports")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("reader '{id}' must declare a supports array"))?
+    {
+        let support = support
+            .as_object()
+            .ok_or_else(|| format!("reader '{id}' has a non-object supports entry"))?;
+        let source_kind = support
+            .get("sourceKind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if !is_valid_reader_source_kind(source_kind) {
+            return Err(format!(
+                "reader '{id}' declares invalid sourceKind '{source_kind}' (expected ^[a-z0-9][a-z0-9_-]{{0,39}}$)"
+            ));
+        }
+        let mut tools = Vec::new();
+        match support.get("tools") {
+            None => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let tool = item
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!("reader '{id}' has a non-string tools entry")
+                        })?
+                        .trim()
+                        .to_ascii_lowercase();
+                    if tool.is_empty() {
+                        continue;
+                    }
+                    if !tools.iter().any(|existing| existing == &tool) {
+                        tools.push(tool);
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "reader '{id}' tools for sourceKind '{source_kind}' must be an array"
+                ))
+            }
+        }
+        supports.push(PluginReaderSupport {
+            source_kind: source_kind.to_string(),
+            tools,
+        });
+    }
+    if supports.is_empty() {
+        return Err(format!("reader '{id}' must declare at least one source kind"));
+    }
+
+    Ok(PluginReaderManifest {
+        id: id.to_string(),
+        protocol_version,
+        runtime: runtime.to_string(),
+        entry,
+        capabilities,
+        supports,
+    })
+}
+
+fn is_valid_reader_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && bytes[0].is_ascii_alphanumeric()
+}
+
+fn is_valid_reader_source_kind(kind: &str) -> bool {
+    let bytes = kind.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(*byte, b'_' | b'-')
+        })
+        && bytes[0].is_ascii_alphanumeric()
+}
+
+fn normalize_reader_entry(value: &str) -> String {
+    let mut trimmed = value.trim();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed.to_string()
+}
+
+/// Resolve a reader entry to a canonical regular file inside `plugin_root`.
+///
+/// Unlike page entries, the declared path must already use forward slashes;
+/// backslashes, absolute paths, drive/ADS colons, `..`, empty segments and
+/// paths that resolve outside the package are all refused.
+pub(crate) fn resolve_reader_entry(plugin_root: &Path, entry: &str) -> Result<PathBuf, String> {
+    let entry = normalize_reader_entry(entry);
+    if entry.is_empty() {
+        return Err("its entry path is empty".to_string());
+    }
+    if entry.len() > 1024 {
+        return Err("its entry path exceeds 1024 bytes".to_string());
+    }
+    if entry.starts_with('/') || entry.starts_with('\\') || is_drive_path(&entry) {
+        return Err("absolute paths are not allowed".to_string());
+    }
+    if entry.contains('\\') || entry.contains('\0') {
+        return Err("backslashes and NUL bytes are not allowed".to_string());
+    }
+    if entry.contains(':') {
+        return Err("drive letters and alternate data streams are not allowed".to_string());
+    }
+    if entry.chars().any(char::is_control) {
+        return Err("control characters are not allowed".to_string());
+    }
+    if entry
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("the path must be package-relative without '.' or '..' segments".to_string());
+    }
+    let relative = Path::new(&entry);
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("the path must stay inside the plugin folder".to_string());
+    }
+
+    let canonical_root = fs::canonicalize(plugin_root).map_err(|error| {
+        format!(
+            "Failed to resolve plugin folder '{}': {error}",
+            plugin_root.display()
+        )
+    })?;
+    let candidate = canonical_root.join(relative);
+    let resolved = fs::canonicalize(&candidate)
+        .map_err(|error| format!("Failed to resolve '{}': {error}", candidate.display()))?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err("the path resolves outside the plugin folder".to_string());
+    }
+    let metadata = fs::metadata(&resolved)
+        .map_err(|error| format!("Failed to read '{}': {error}", resolved.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("'{}' is not a file", resolved.display()));
+    }
+    Ok(resolved)
 }
 
 fn trimmed_string(value: Option<&Value>) -> String {
@@ -1333,6 +1638,7 @@ fn record_from_inspection(
         pages: inspection.pages,
         actions: inspection.actions,
         panels: inspection.panels,
+        readers: inspection.readers,
         permissions: inspection.permissions,
         contributions: inspection.contributions,
         options: inspection.options,
@@ -1515,6 +1821,7 @@ pub fn refresh_installed_plugins(
                     pages: inspection.pages,
                     actions: inspection.actions,
                     panels: inspection.panels,
+                    readers: inspection.readers,
                     permissions: inspection.permissions,
                     contributions: inspection.contributions,
                     summary: inspection.summary,
@@ -2528,5 +2835,243 @@ mod tests {
             plugin_target_path(&paths, &local),
             PathBuf::from("/tmp/demo")
         );
+    }
+
+    fn write_reader_package(dir: &Path, readers_json: &str, extra: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("reader.js"), "// mock reader").unwrap();
+        write_package(
+            dir,
+            &format!(
+                r#"{{"name":"reader-demo","version":"1.0.0","aiToolbox":{{"readers":{readers_json}}}{extra}}}"#
+            ),
+        );
+    }
+
+    #[test]
+    fn parses_ai_toolbox_readers_and_classifies_a_pure_reader_package() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("reader-demo");
+        write_reader_package(
+            &dir,
+            r#"[{
+                "id": "qoder-transcripts",
+                "protocolVersion": 1,
+                "runtime": "node",
+                "entry": "./reader.js",
+                "capabilities": ["read", "discover", "read", "stat"],
+                "supports": [{
+                    "sourceKind": "qoder-cli",
+                    "tools": [" Qoder ", "qoder", "", "QODER"]
+                }]
+            }]"#,
+            "",
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Reader);
+        assert!(inspection.contributions.has_readers);
+        assert!(!inspection.has_provider_entry);
+        assert!(inspection.providers.is_empty());
+        assert_eq!(inspection.readers.len(), 1);
+        let reader = &inspection.readers[0];
+        assert_eq!(reader.id, "qoder-transcripts");
+        assert_eq!(reader.protocol_version, 1);
+        assert_eq!(reader.runtime, "node");
+        assert_eq!(reader.entry, "reader.js");
+        assert_eq!(
+            reader.capabilities,
+            vec!["read".to_string(), "discover".to_string(), "stat".to_string()]
+        );
+        assert_eq!(reader.supports.len(), 1);
+        assert_eq!(reader.supports[0].source_kind, "qoder-cli");
+        assert_eq!(reader.supports[0].tools, vec!["qoder".to_string()]);
+
+        // A provider package that also declares a reader keeps its kind and
+        // still exposes the reader.
+        let mixed = root.path().join("mixed");
+        write_reader_package(
+            &mixed,
+            r#"[{
+                "id": "extra",
+                "protocolVersion": 1,
+                "runtime": "binary",
+                "entry": "reader.js",
+                "capabilities": ["discover"],
+                "supports": [{"sourceKind": "qoder-cli"}]
+            }]"#,
+            r#","main":"index.js""#,
+        );
+        fs::write(mixed.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&mixed).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Provider);
+        assert!(inspection.contributions.has_readers);
+        assert_eq!(inspection.readers.len(), 1);
+    }
+
+    #[test]
+    fn invalid_reader_entries_are_skipped_and_a_reader_only_package_fails_clearly() {
+        let root = tempfile::tempdir().unwrap();
+
+        // One valid reader survives next to an invalid one.
+        let mixed = root.path().join("mixed");
+        write_reader_package(
+            &mixed,
+            r#"[
+                {"id":"Bad Id","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                 "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]},
+                {"id":"good","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                 "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}
+            ]"#,
+            "",
+        );
+        let inspection = inspect_installed_package(&mixed).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Reader);
+        assert_eq!(inspection.readers.len(), 1);
+        assert_eq!(inspection.readers[0].id, "good");
+
+        let only_invalid = root.path().join("only-invalid");
+        write_reader_package(
+            &only_invalid,
+            r#"[{"id":"bad id","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                 "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}]"#,
+            "",
+        );
+        let error = inspect_installed_package(&only_invalid).unwrap_err();
+        assert!(error.contains("Invalid aiToolbox.readers"), "{error}");
+        assert!(error.contains("invalid reader id"), "{error}");
+    }
+
+    #[test]
+    fn reader_manifests_reject_bad_versions_runtimes_capabilities_and_paths() {
+        let root = tempfile::tempdir().unwrap();
+
+        for (name, reader) in [
+            (
+                "bad-version",
+                r#"{"id":"r","protocolVersion":2,"runtime":"node","entry":"reader.js",
+                    "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "bad-runtime",
+                r#"{"id":"r","protocolVersion":1,"runtime":"python","entry":"reader.js",
+                    "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "bad-capability",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                    "capabilities":["discover","write"],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "empty-capabilities",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                    "capabilities":[],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "escape",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"../outside.js",
+                    "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "backslash",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"sub\\reader.js",
+                    "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "absolute",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"/etc/passwd",
+                    "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}"#,
+            ),
+            (
+                "bad-source-kind",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                    "capabilities":["discover"],"supports":[{"sourceKind":"Qoder CLI"}]}"#,
+            ),
+            (
+                "empty-supports",
+                r#"{"id":"r","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                    "capabilities":["discover"],"supports":[]}"#,
+            ),
+        ] {
+            let dir = root.path().join(format!("invalid-{name}"));
+            write_reader_package(&dir, &format!("[{reader}]"), "");
+            let error = inspect_installed_package(&dir)
+                .expect_err(&format!("{name} must be rejected"));
+            assert!(error.contains("Invalid aiToolbox.readers"), "{name}: {error}");
+        }
+
+        // A reader entry must be a real file inside the package.
+        let missing = root.path().join("missing-entry");
+        fs::create_dir_all(&missing).unwrap();
+        write_package(
+            &missing,
+            r#"{"name":"missing","aiToolbox":{"readers":[{
+                "id":"r","protocolVersion":1,"runtime":"node","entry":"nope.js",
+                "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}]}}"#,
+        );
+        let error = inspect_installed_package(&missing).unwrap_err();
+        assert!(error.contains("Invalid aiToolbox.readers"), "{error}");
+    }
+
+    #[test]
+    fn readers_are_not_read_from_the_magpie_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("magpie-readers");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("reader.js"), "// mock").unwrap();
+        write_package(
+            &dir,
+            r#"{"name":"magpie-readers","magpie":{"readers":[{
+                "id":"r","protocolVersion":1,"runtime":"node","entry":"reader.js",
+                "capabilities":["discover"],"supports":[{"sourceKind":"qoder-cli"}]}]}}"#,
+        );
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert!(inspection.readers.is_empty());
+        assert!(!inspection.contributions.has_readers);
+        assert_eq!(inspection.kind, PluginKind::Unknown);
+    }
+
+    #[test]
+    fn a_pure_reader_package_never_reaches_the_bun_host() {
+        use crate::plugins::bun_host::BunHost;
+        use crate::plugins::bun_runtime::BunRuntime;
+        use crate::plugins::store;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("reader-only");
+        write_reader_package(
+            &package,
+            r#"[{
+                "id": "r",
+                "protocolVersion": 1,
+                "runtime": "node",
+                "entry": "reader.js",
+                "capabilities": ["discover", "stat", "read"],
+                "supports": [{"sourceKind": "qoder-cli"}]
+            }]"#,
+            "",
+        );
+        let inspection = inspect_installed_package(&package).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Reader);
+
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let paths = PluginPaths::new(root.path().join("appdata"));
+        let runtime = Arc::new(BunRuntime::new(db.clone(), paths.clone()));
+        let host = BunHost::new(db.clone(), paths.clone(), runtime);
+        store::upsert_installed_plugin(
+            &db,
+            &record_from_inspection(
+                "reader-only".to_string(),
+                "reader-only".to_string(),
+                "local",
+                None,
+                package.to_string_lossy().to_string(),
+                inspection,
+            ),
+        )
+        .unwrap();
+
+        assert!(host.host_plugin_items().unwrap().is_empty());
     }
 }

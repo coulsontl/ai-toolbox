@@ -625,7 +625,7 @@ impl BunHost {
         }
     }
 
-    fn host_plugin_items(&self) -> Result<Vec<Value>, String> {
+    pub(crate) fn host_plugin_items(&self) -> Result<Vec<Value>, String> {
         let records = store::list_installed_plugins(&self.db)?;
         let mut items = Vec::new();
         for record in records {

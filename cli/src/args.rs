@@ -36,6 +36,11 @@ pub enum Command {
         #[command(subcommand)]
         command: PluginCommand,
     },
+    /// Manage read-only source reader plugins and bindings
+    Reader {
+        #[command(subcommand)]
+        command: ReaderCommand,
+    },
     /// List CLI capabilities
     Cli {
         #[command(subcommand)]
@@ -267,6 +272,12 @@ pub struct PluginSettingsFields {
     /// Clear the explicit Bun executable path and fall back to discovery
     #[arg(long)]
     pub clear_bun_path: bool,
+    /// Explicit Node.js executable path used by reader workers
+    #[arg(long, value_name = "PATH", conflicts_with = "clear_node_path")]
+    pub node_path: Option<String>,
+    /// Clear the explicit Node.js executable path and fall back to discovery
+    #[arg(long)]
+    pub clear_node_path: bool,
     /// npm registry URL
     #[arg(long, value_name = "URL", conflicts_with = "china_mirror")]
     pub npm_registry: Option<String>,
@@ -285,6 +296,49 @@ pub struct PluginSettingsFields {
     /// Full settings patch JSON (file path or - for stdin)
     #[arg(long, value_name = "PATH|-")]
     pub json_body: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReaderCommand {
+    /// List read-only source readers declared by installed plugins
+    List,
+    /// List the persisted (tool, source kind) -> reader bindings
+    Bindings,
+    /// Bind a (tool, source kind) source to an installed reader
+    Bind {
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        source_kind: String,
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        reader_id: String,
+        /// Store the binding but keep the built-in reader active
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Restore the built-in reader for a (tool, source kind) source
+    Unbind {
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        source_kind: String,
+    },
+    /// Run one explicit read-only probe (initialize + optional discovery)
+    Probe {
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        reader_id: String,
+        #[arg(long)]
+        tool: Option<String>,
+        #[arg(long)]
+        source_kind: Option<String>,
+        /// Maximum sample entries returned by the probe
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1120,6 +1174,8 @@ mod tests {
             "settings",
             "--bun-path",
             "/opt/bun",
+            "--node-path",
+            "/opt/node",
             "--china-mirror",
             "true",
             "--follow-app-proxy",
@@ -1137,6 +1193,8 @@ mod tests {
                         PluginSettingsFields {
                             bun_path,
                             clear_bun_path,
+                            node_path,
+                            clear_node_path,
                             china_mirror,
                             follow_app_proxy,
                             auto_update,
@@ -1150,6 +1208,8 @@ mod tests {
         };
         assert_eq!(bun_path.as_deref(), Some("/opt/bun"));
         assert!(!clear_bun_path);
+        assert_eq!(node_path.as_deref(), Some("/opt/node"));
+        assert!(!clear_node_path);
         assert_eq!(china_mirror, Some(true));
         assert_eq!(follow_app_proxy, Some(false));
         assert_eq!(auto_update, Some(true));
@@ -1218,6 +1278,159 @@ mod tests {
             "--clear-bun-path",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn node_path_flags_conflict() {
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "settings",
+            "--node-path",
+            "/opt/node",
+            "--clear-node-path",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_reader_commands() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "reader", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Reader {
+                command: ReaderCommand::List
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "reader", "bindings"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Reader {
+                command: ReaderCommand::Bindings
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "reader",
+            "bind",
+            "--tool",
+            "qodercli",
+            "--source-kind",
+            "transcript",
+            "--plugin-id",
+            "demo",
+            "--reader-id",
+            "reader-a",
+            "--disabled",
+        ])
+        .unwrap();
+        let Command::Reader {
+            command:
+                ReaderCommand::Bind {
+                    tool,
+                    source_kind,
+                    plugin_id,
+                    reader_id,
+                    disabled,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `reader bind`");
+        };
+        assert_eq!(tool, "qodercli");
+        assert_eq!(source_kind, "transcript");
+        assert_eq!(plugin_id, "demo");
+        assert_eq!(reader_id, "reader-a");
+        assert!(disabled);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "reader",
+            "unbind",
+            "--tool",
+            "qodercli",
+            "--source-kind",
+            "dynamic_model_labels",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Reader {
+                command: ReaderCommand::Unbind {
+                    ref tool,
+                    ref source_kind,
+                }
+            } if tool == "qodercli" && source_kind == "dynamic_model_labels"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "reader",
+            "probe",
+            "--plugin-id",
+            "demo",
+            "--reader-id",
+            "reader-a",
+            "--tool",
+            "qodercli",
+            "--source-kind",
+            "transcript",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        let Command::Reader {
+            command:
+                ReaderCommand::Probe {
+                    plugin_id,
+                    reader_id,
+                    tool,
+                    source_kind,
+                    limit,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `reader probe`");
+        };
+        assert_eq!(plugin_id, "demo");
+        assert_eq!(reader_id, "reader-a");
+        assert_eq!(tool.as_deref(), Some("qodercli"));
+        assert_eq!(source_kind.as_deref(), Some("transcript"));
+        assert_eq!(limit, Some(5));
+
+        // The probe can also run a handshake without a tool selector.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "reader",
+            "probe",
+            "--plugin-id",
+            "demo",
+            "--reader-id",
+            "reader-a",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Reader {
+                command: ReaderCommand::Probe {
+                    tool: None,
+                    source_kind: None,
+                    limit: None,
+                    ..
+                }
+            }
+        ));
+
+        // Required selectors are enforced by clap.
+        for argv in [
+            vec!["aitoolbox", "reader", "bind", "--tool", "qodercli"],
+            vec!["aitoolbox", "reader", "unbind", "--tool", "qodercli"],
+            vec!["aitoolbox", "reader", "probe", "--plugin-id", "demo"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]

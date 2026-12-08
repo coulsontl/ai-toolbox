@@ -23,6 +23,9 @@ pub enum PluginKind {
     /// A package that only adds a CLI agent (`magpie.agent`). It runs in the
     /// rquickjs agent sandbox and never starts Bun.
     Agent,
+    /// A package that only contributes read-only source readers
+    /// (`aiToolbox.readers`). Readers run in a short-lived sidecar worker.
+    Reader,
     #[default]
     Unknown,
 }
@@ -35,6 +38,7 @@ impl PluginKind {
             Self::Both => "both",
             Self::Page => "page",
             Self::Agent => "agent",
+            Self::Reader => "reader",
             Self::Unknown => "unknown",
         }
     }
@@ -48,6 +52,7 @@ impl PluginKind {
             "both" => Self::Both,
             "page" => Self::Page,
             "agent" => Self::Agent,
+            "reader" => Self::Reader,
             _ => Self::Unknown,
         }
     }
@@ -110,6 +115,35 @@ pub struct PluginPanelManifest {
     pub entry_file: String,
 }
 
+/// One `(sourceKind, tools)` pair a reader supports (`aiToolbox.readers[].supports`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginReaderSupport {
+    pub source_kind: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+/// One read-only source reader declared under `aiToolbox.readers`.
+///
+/// `entry` is a package-relative path with forward slashes. The installer
+/// rejects paths that escape the package or point at a non-file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginReaderManifest {
+    /// Lower-case letters, digits and dashes (`^[a-z0-9][a-z0-9-]{0,39}$`).
+    pub id: String,
+    /// Only protocol version 1 is accepted.
+    pub protocol_version: u32,
+    /// `node` | `bun` | `binary`.
+    pub runtime: String,
+    pub entry: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub supports: Vec<PluginReaderSupport>,
+}
+
 /// One action of an enabled plugin, ready for the host's menus.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +172,97 @@ pub struct RegisteredPluginPanel {
     pub titles: BTreeMap<String, String>,
     #[serde(default)]
     pub permissions: Vec<String>,
+}
+
+/// One reader contributed by an installed plugin, with runtime readiness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredPluginReader {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub package_name: String,
+    pub plugin_version: String,
+    pub plugin_enabled: bool,
+    pub reader_id: String,
+    pub protocol_version: u32,
+    pub runtime: String,
+    pub entry: String,
+    pub capabilities: Vec<String>,
+    pub supports: Vec<PluginReaderSupport>,
+    pub runtime_available: bool,
+    pub runtime_path: Option<String>,
+    pub runtime_source: Option<String>,
+}
+
+/// The persisted binding from one `(toolKey, sourceKind)` pair to a reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderBindingRecord {
+    pub id: String,
+    pub tool_key: String,
+    pub source_kind: String,
+    pub plugin_id: String,
+    pub reader_id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub bound_plugin_version: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Input for `plugins_set_reader_binding`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetReaderBindingInput {
+    pub tool_key: String,
+    pub source_kind: String,
+    pub plugin_id: String,
+    pub reader_id: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Input for `plugins_probe_reader`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderProbeInput {
+    pub plugin_id: String,
+    pub reader_id: String,
+    #[serde(default)]
+    pub tool_key: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// One discovered file shown by a probe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderProbeEntry {
+    pub root_id: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub modified_nanos: u64,
+}
+
+/// The explicit read-only probe result. Operational failures are reported in
+/// the payload (`ok: false`) instead of as a command error so the UI can show
+/// the failing stage and stable error code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderProbeResult {
+    pub ok: bool,
+    pub stage: String,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub duration_ms: u64,
+    pub protocol_version: Option<u32>,
+    pub capabilities: Vec<String>,
+    pub runtime_path: Option<String>,
+    pub root_paths: Vec<String>,
+    pub discovered_count: usize,
+    pub sample_entries: Vec<ReaderProbeEntry>,
 }
 
 /// One asynchronous gateway hook's aggregate diagnostics, as the Bun host
@@ -233,6 +358,9 @@ pub struct PluginContributions {
     pub has_replaces: bool,
     #[serde(default)]
     pub has_agent: bool,
+    /// Whether the package declared at least one valid `aiToolbox.readers` entry.
+    #[serde(default)]
+    pub has_readers: bool,
     /// Whether the package declared a valid `privacyModels` launcher. The
     /// launcher itself is kept even while inference is not implemented yet.
     #[serde(default)]
@@ -280,6 +408,9 @@ pub struct InstalledPluginRecord {
     /// Panels the package adds to the host's own pages (`magpie.panels`).
     #[serde(default)]
     pub panels: Vec<PluginPanelManifest>,
+    /// Read-only source readers the package declares (`aiToolbox.readers`).
+    #[serde(default)]
+    pub readers: Vec<PluginReaderManifest>,
     /// Reads the package asks its pages to be granted (`magpie.permissions`).
     #[serde(default)]
     pub permissions: Vec<String>,
@@ -414,6 +545,10 @@ pub struct PluginSettings {
     /// Explicit Bun executable; empty means "find `bun` on PATH".
     #[serde(default)]
     pub bun_manual_path: String,
+    /// Manual runtime overrides for reader workers, keyed by runtime
+    /// (`node` / `bun` / `binary`). Empty values fall back to auto-detection.
+    #[serde(default)]
+    pub reader_runtimes: HashMap<String, String>,
     #[serde(default = "default_npm_registry")]
     pub npm_registry: String,
     /// Whether market/npm requests and the plugin host's vendor calls go
@@ -459,6 +594,7 @@ impl Default for PluginSettings {
     fn default() -> Self {
         Self {
             bun_manual_path: String::new(),
+            reader_runtimes: HashMap::new(),
             npm_registry: default_npm_registry(),
             follow_app_proxy: true,
             provider_auto_checkin: HashMap::new(),
@@ -605,6 +741,10 @@ mod tests {
             json!("page")
         );
         assert_eq!(
+            serde_json::to_value(PluginKind::Reader).unwrap(),
+            json!("reader")
+        );
+        assert_eq!(
             serde_json::to_value(PluginKind::Unknown).unwrap(),
             json!("unknown")
         );
@@ -615,6 +755,11 @@ mod tests {
         );
         assert_eq!(PluginKind::from_listing_kind("page"), PluginKind::Page);
         assert_eq!(PluginKind::Page.as_str(), "page");
+        assert_eq!(
+            PluginKind::from_listing_kind("READER"),
+            PluginKind::Reader
+        );
+        assert_eq!(PluginKind::Reader.as_str(), "reader");
     }
 
     #[test]
@@ -680,6 +825,7 @@ mod tests {
             has_actions: false,
             has_replaces: true,
             has_agent: false,
+            has_readers: false,
             has_privacy_models: true,
             privacy_models: Some(PluginPrivacyModelsLauncher {
                 command: "node".to_string(),
@@ -798,6 +944,7 @@ mod tests {
             pages: Vec::new(),
             actions: Vec::new(),
             panels: Vec::new(),
+            readers: Vec::new(),
             permissions: Vec::new(),
             contributions: PluginContributions::default(),
             sort_order: None,
@@ -840,6 +987,69 @@ mod tests {
         assert_eq!(parsed.model_router_load_balancer_strategy, "adaptive");
         assert_eq!(parsed.model_router_sticky_mode, "prefer_previous_channel");
         assert_eq!(parsed.model_router_sticky_ttl_secs, 1800);
+    }
+
+    #[test]
+    fn reader_manifests_and_dtos_use_the_frontend_camel_case_shape() {
+        let manifest = PluginReaderManifest {
+            id: "qoder-transcripts".to_string(),
+            protocol_version: 1,
+            runtime: "node".to_string(),
+            entry: "reader.js".to_string(),
+            capabilities: vec!["discover".to_string()],
+            supports: vec![PluginReaderSupport {
+                source_kind: "qoder-cli".to_string(),
+                tools: vec!["qodercli".to_string()],
+            }],
+        };
+        let value = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(value["protocolVersion"], 1);
+        assert_eq!(value["entry"], "reader.js");
+        assert_eq!(value["supports"][0]["sourceKind"], "qoder-cli");
+        assert!(value.get("protocol_version").is_none());
+
+        let record: InstalledPluginRecord = serde_json::from_value(json!({
+            "id": "demo",
+            "spec": "demo",
+            "packageName": "demo",
+            "displayName": "Demo",
+            "version": "1.0.0",
+            "kind": "reader",
+            "enabled": true,
+            "sourceType": "local",
+            "readers": [value]
+        }))
+        .unwrap();
+        assert_eq!(record.kind, PluginKind::Reader);
+        assert_eq!(record.readers.len(), 1);
+        assert!(!record.contributions.has_readers);
+
+        let binding = ReaderBindingRecord {
+            id: "qodercli:qoder-cli".to_string(),
+            tool_key: "qodercli".to_string(),
+            source_kind: "qoder-cli".to_string(),
+            plugin_id: "demo".to_string(),
+            reader_id: "qoder-transcripts".to_string(),
+            enabled: true,
+            bound_plugin_version: "1.0.0".to_string(),
+            updated_at: "2026-12-08T00:00:00Z".to_string(),
+        };
+        let value = serde_json::to_value(&binding).unwrap();
+        assert_eq!(value["toolKey"], "qodercli");
+        assert_eq!(value["sourceKind"], "qoder-cli");
+        assert_eq!(value["boundPluginVersion"], "1.0.0");
+
+        let input: SetReaderBindingInput = serde_json::from_value(json!({
+            "toolKey": "qodercli",
+            "sourceKind": "qoder-cli",
+            "pluginId": "demo",
+            "readerId": "qoder-transcripts"
+        }))
+        .unwrap();
+        assert_eq!(input.enabled, None);
+
+        let settings: PluginSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(settings.reader_runtimes.is_empty());
     }
 
     #[test]

@@ -100,6 +100,14 @@
 - **导入与同步如实披露**：GitHub 导入的空镜像只在用户清空原有非空值时才传 `clearMirror: true`；原本为空且仍未填时不传 `mirror`，以保留 URL 自带的镜像前缀。文件上传保留原始文本（含 frontmatter）交给后端，避免前端剥离 `order` / `harness` / `model`。推送弹窗与规则抽屉展示 `targetFile` 与层级胶囊，目标声明 `maxChars` 且正文超长时提示将自动截断；顶部说明必须写明推送会覆盖 CLI 当前全局提示词文件，并在无已保存预设时备份原手写内容。后端 `persona-sync-warning` 事件必须弹 `message.warning` 列出失败工具与数量，不得静默吞错。
 - **失效历史规则可清理**：规则抽屉用 `findStalePersonaTargetKeys` 对照当前可见网关目标，发现 `scopeTargets` / `overrides` 中的历史 key 时在分工具规则表底部展示警告条，并提供一键清理（仅改本地草稿，保存后生效）。
 
+## 数据源读取器（Reader）
+
+- 已安装列表的 `PluginFilter` 增加 `reader`，由 `getPluginKindCategory('reader')` / `isReaderPluginKind` 判定，徽标与筛选项使用字面量 `t('plugins.kind.reader')` / `t('plugins.installed.filter.reader')`，不要在循环里拼 key。纯 Reader 插件的 `needsBunRuntime` 必须为 `false`，不能显示「缺少 Bun」警告；`readerSummary` 只汇总声明的 reader 数量/运行时，不触发 Bun 探测。
+- `PluginRuntimeView` 的「数据源读取器」分区展示 `plugins_list_readers`：`runtimeAvailable=false` 显示中性 warning（Node/Bun 缺失，或 binary entry 不可解析）而不是插件损坏，插件是否启用另看 `pluginEnabled`；Node 路径输入绑定 `pluginSettings.readerRuntimes.node`，保存走 `savePluginSettings`（清除时传 `null`），与 `aitoolbox plugin settings --node-path/--clear-node-path` 共用同一份设置。
+- 绑定表按 `(toolKey, sourceKind)` 调用 `plugins_set_reader_binding` / `plugins_clear_reader_binding`；`toolKey` 用 `READER_TOOL_KEYS`（与 `GatewayUsageTool::as_str()` 完全一致，如 `qodercli` / `qodercli_cn`），`sourceKind` 用 `READER_SOURCE_KINDS`（`transcript` / `dynamic_model_labels`）。绑定按钮必须等插件启用且 reader id 实际存在才可用，选项只来自已安装 reader 的 `supports`。
+- 探测调用 `plugins_probe_reader`，携带当前 `pluginId` / `readerId` / 可选 `toolKey`、`sourceKind` 与 `READER_PROBE_LIMIT`（5），只读且不写库；结果用状态胶囊展示 `ok` / `stage` / `errorCode`，失败常常仍是成功响应（`ok:false`），不能只看命令是否 reject。`plugins-changed` / `plugins-updated` 后静默重拉 reader 列表与绑定，不要弹全局 toast。
+- `runtimePath` / `runtimeSource` 只用于展示；修改路径不会自动安装 Node/Bun，也不允许前端自行执行 worker。插件升级后绑定记录的 `boundPluginVersion` 与当前版本不一致时显示「绑定可能过期」提示，由用户重新绑定或解绑。
+
 ## CLI Agent 插件（`agent_cli`）
 
 - 已安装列表新增 `agent` 分类：`getPluginKindCategory('agent')` / `isAgentPluginKind`，徽标文案 `plugins.kind.agent`，筛选项 `plugins.installed.filter.agent`；市场页同理（`plugins.market.filter.agent`）。

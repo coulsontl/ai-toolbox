@@ -16,6 +16,7 @@ pub mod routes_cli;
 pub mod routes_gateway;
 pub mod routes_plugins;
 pub mod routes_plugins_personas;
+pub mod routes_plugins_readers;
 pub mod routes_plugins_routing;
 pub mod routes_settings;
 pub mod server;

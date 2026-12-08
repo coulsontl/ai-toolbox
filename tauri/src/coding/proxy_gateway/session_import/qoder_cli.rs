@@ -19,12 +19,14 @@
 //! is `input - cache_read - cache_creation`.
 
 use super::parsers::{
-    native_record, number, read_jsonl_lenient, session_duration_ms, string, timestamp,
-    timestamp_millis, ParsedSession,
+    is_zstd_path, native_record, number, read_jsonl_lenient_from_reader, session_duration_ms,
+    string, timestamp, timestamp_millis, ParsedSession,
 };
 use super::{GatewayUsageTool, SessionUsageGranularity, SessionUsageRecord, TokenUsage};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 const MODEL_SELECTOR_PREFIX: &str = "modelSelector.item.";
@@ -58,12 +60,17 @@ fn is_qoder_strategy_key(key: &str) -> bool {
 /// file is absent or carries no usable entry the caller keeps the raw internal
 /// key instead of inventing a name from a built-in table.
 pub(super) fn load_dynamic_model_labels(config_dir: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
     let path = config_dir.join(".auth").join("dynamic-texts.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return map;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_dynamic_model_labels_str(&text),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Parse the catalog text a reader stream supplied.
+pub(super) fn parse_dynamic_model_labels_str(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
         return map;
     };
     let texts = value
@@ -173,6 +180,27 @@ pub(super) fn parse(
     path: &Path,
     fallback: i64,
 ) -> Result<ParsedSession, String> {
+    let dynamic_labels = config_dir_for_transcript(path)
+        .map(|dir| load_dynamic_model_labels(&dir))
+        .unwrap_or_default();
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    parse_from_reader(
+        tool,
+        path,
+        Box::new(BufReader::new(file)),
+        &dynamic_labels,
+        fallback,
+    )
+}
+
+/// Parse one transcript from a stream a `SourceReaderSession` supplied.
+pub(super) fn parse_from_reader(
+    tool: GatewayUsageTool,
+    path: &Path,
+    reader: Box<dyn BufRead>,
+    dynamic_labels: &HashMap<String, String>,
+    fallback: i64,
+) -> Result<ParsedSession, String> {
     let mut session_fallback = path
         .file_stem()
         .unwrap_or_default()
@@ -180,15 +208,12 @@ pub(super) fn parse(
         .into_owned();
     let mut configured_model: Option<String> = None;
     let mut items = Vec::new();
-    let dynamic_labels = config_dir_for_transcript(path)
-        .map(|dir| load_dynamic_model_labels(&dir))
-        .unwrap_or_default();
     // The user turn that sent the current reply; Qoder's usage rows carry no
     // timing of their own, so this pair brackets the call end to end.
     let mut trigger_ms: Option<i64> = None;
     // Compaction rewrites the transcript in place, so a broken row in the middle
     // must not fail the whole read.
-    let pending = read_jsonl_lenient(path, |line, value| {
+    let pending = read_jsonl_lenient_from_reader(reader, is_zstd_path(path), |line, value| {
         match value.get("type").and_then(Value::as_str) {
             // Keep `runtime-config` in chronological order so mid-session model
             // switches only affect subsequent rows that omit `message.model`.
@@ -244,7 +269,7 @@ pub(super) fn parse(
         let raw_model = string(&item, &["/message/model"]).or_else(|| configured_model.clone());
         let model = raw_model
             .as_deref()
-            .map(|value| resolve_model_name(value, Some(&dynamic_labels)))
+            .map(|value| resolve_model_name(value, Some(dynamic_labels)))
             .unwrap_or_else(|| "unknown".to_string());
         let mut record = native_record(
             tool,

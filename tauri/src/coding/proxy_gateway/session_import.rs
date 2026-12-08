@@ -7,6 +7,13 @@ use super::usage_stats::{
     calculate_session_costs, calculate_session_costs_with_1h, format_decimal_cost,
 };
 use crate::db::SqliteDbState;
+use crate::plugins::reader::{
+    DiscoveredFile, NativeSourceReader, PluginSourceReader, ReaderError, ReaderRootMode,
+    ReaderRootSpec, SourceReaderSession,
+};
+use crate::plugins::store as plugin_store;
+use crate::plugins::types::ReaderBindingRecord;
+use crate::plugins::PluginManagerState;
 use chrono::Utc;
 use futures_util::FutureExt;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -357,6 +364,15 @@ pub fn start_rebuild(
     db: SqliteDbState,
     input: GatewaySessionUsageImportInput,
 ) -> Result<(), String> {
+    start_rebuild_with_plugins(db, input, None)
+}
+
+/// [`start_rebuild`] with the plugin manager that owns reader bindings.
+pub fn start_rebuild_with_plugins(
+    db: SqliteDbState,
+    input: GatewaySessionUsageImportInput,
+    plugins: Option<PluginManagerState>,
+) -> Result<(), String> {
     {
         let guard = rebuild_task();
         let mut task = guard
@@ -369,9 +385,13 @@ pub fn start_rebuild(
         // accepts a finished progress record, and nothing else would ever
         // write one, so an unwind here would keep the slot claimed until the
         // app restarts.
-        let result = AssertUnwindSafe(rebuild_session_usage(db.clone(), input))
-            .catch_unwind()
-            .await;
+        let result = AssertUnwindSafe(rebuild_session_usage_with_plugins(
+            db.clone(),
+            input,
+            plugins,
+        ))
+        .catch_unwind()
+        .await;
         match result {
             Ok(Ok(import_result)) => {
                 update_rebuild_progress(|progress| {
@@ -444,6 +464,15 @@ pub async fn rebuild_session_usage(
     db: SqliteDbState,
     input: GatewaySessionUsageImportInput,
 ) -> Result<GatewaySessionUsageImportResult, String> {
+    rebuild_session_usage_with_plugins(db, input, None).await
+}
+
+/// [`rebuild_session_usage`] with the plugin manager that owns reader bindings.
+pub async fn rebuild_session_usage_with_plugins(
+    db: SqliteDbState,
+    input: GatewaySessionUsageImportInput,
+    plugins: Option<PluginManagerState>,
+) -> Result<GatewaySessionUsageImportResult, String> {
     if !super::settings::load_settings_from_sqlite_state(&db)?.session_usage_enabled {
         return Ok(GatewaySessionUsageImportResult::default());
     }
@@ -468,9 +497,11 @@ pub async fn rebuild_session_usage(
     let result = {
         let db = db.clone();
         let now = Utc::now().timestamp();
-        tauri::async_runtime::spawn_blocking(move || rebuild_sources(&db, &sources, &cli_keys, now))
-            .await
-            .map_err(|error| format!("Failed to rebuild local session usage: {error}"))?
+        tauri::async_runtime::spawn_blocking(move || {
+            rebuild_sources_with_plugins(&db, &sources, &cli_keys, now, plugins.as_ref())
+        })
+        .await
+        .map_err(|error| format!("Failed to rebuild local session usage: {error}"))?
     };
     drop(guard);
     result
@@ -486,11 +517,23 @@ pub async fn rebuild_session_usage(
 /// regardless of what the scan found, so a root that resolved to nothing (the
 /// CLI home points at an unmounted WSL, the sessions directory was never
 /// created) would wipe that CLI's imported history and import nothing back.
+/// Test helper: rebuild against fixture roots without a plugin manager.
+#[cfg(test)]
 fn rebuild_sources(
     db: &SqliteDbState,
     sources: &[(GatewayUsageTool, PathBuf)],
     cli_keys: &[GatewayUsageTool],
     now: i64,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    rebuild_sources_with_plugins(db, sources, cli_keys, now, None)
+}
+
+fn rebuild_sources_with_plugins(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    cli_keys: &[GatewayUsageTool],
+    now: i64,
+    plugins: Option<&PluginManagerState>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     // Guard on the files the scan actually finds, not on the source list: a
     // root can resolve to a path that exists but holds nothing the parser
@@ -527,7 +570,7 @@ fn rebuild_sources(
     create_rebuild_backup(db)?;
     update_rebuild_progress(|progress| progress.phase = SessionRebuildPhase::Clearing);
     clear_imported_usage(db, cli_keys)?;
-    sync_sources(db, sources, now, true)
+    sync_sources_with_plugins(db, sources, now, true, plugins)
 }
 
 /// How many session-sourced detail rows the given CLIs currently hold.
@@ -684,6 +727,15 @@ pub async fn import_session_usage(
     db: SqliteDbState,
     input: GatewaySessionUsageImportInput,
 ) -> Result<GatewaySessionUsageImportResult, String> {
+    import_session_usage_with_plugins(db, input, None).await
+}
+
+/// [`import_session_usage`] with the plugin manager that owns reader bindings.
+pub async fn import_session_usage_with_plugins(
+    db: SqliteDbState,
+    input: GatewaySessionUsageImportInput,
+    plugins: Option<PluginManagerState>,
+) -> Result<GatewaySessionUsageImportResult, String> {
     // Single gating point shared by the Tauri command and the 60s background
     // scheduler. Skipping here leaves the per-file ledger snapshots frozen, so
     // re-enabling later rescans the files and picks up everything recorded
@@ -702,7 +754,7 @@ pub async fn import_session_usage(
                     .map(move |root| (cli_key, root))
             })
             .collect::<Vec<_>>();
-        sync_sources(&db, &sources, Utc::now().timestamp(), false)
+        sync_sources_with_plugins(&db, &sources, Utc::now().timestamp(), false, plugins.as_ref())
     })
     .await
     .map_err(|error| format!("Failed to sync local session usage: {error}"))?;
@@ -719,8 +771,15 @@ pub fn start(app: tauri::AppHandle) {
             let Some(db) = app.try_state::<SqliteDbState>() else {
                 return;
             };
-            match import_session_usage(db.db().clone(), GatewaySessionUsageImportInput::default())
-                .await
+            let plugins = app
+                .try_state::<PluginManagerState>()
+                .map(|manager| manager.inner().clone());
+            match import_session_usage_with_plugins(
+                db.db().clone(),
+                GatewaySessionUsageImportInput::default(),
+                plugins,
+            )
+            .await
             {
                 Ok(result) => notify_usage_changed(&app, &result),
                 Err(error) => log::warn!("Local session usage sync failed: {error}"),
@@ -1031,14 +1090,116 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
 /// environment: the international CLI honours `QODER_CONFIG_DIR`, the CN build
 /// `QODERCN_CONFIG_DIR` (no underscore — verified in both shipped binaries).
 /// Without the variable they fall back to `~/.qoder` and `~/.qoder-cn`.
-fn qoder_cli_root(variable: &str, default: &str) -> PathBuf {
+fn qoder_cli_config_dir(variable: &str, default: &str) -> PathBuf {
     if let Some(root) = std::env::var_os(variable) {
-        return PathBuf::from(root).join("projects");
+        return PathBuf::from(root);
     }
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(default)
-        .join("projects")
+    dirs::home_dir().unwrap_or_default().join(default)
+}
+
+fn qoder_cli_root(variable: &str, default: &str) -> PathBuf {
+    qoder_cli_config_dir(variable, default).join("projects")
+}
+
+/// Tools whose usage is an ordinary transcript tree a `SourceReaderSession`
+/// can enumerate and stream file by file.
+///
+/// Database-rooted tools and tools whose sync adapter merges several sources
+/// (Hermes, OpenClaw, Qwen Code, Antigravity, OpenCode) keep their native
+/// adapter; a source reader cannot express their unit of usage.
+pub(crate) fn supports_transcript_reader(tool: GatewayUsageTool) -> bool {
+    !reads_sqlite_database(tool)
+        && !matches!(
+            tool,
+            GatewayUsageTool::Hermes
+                | GatewayUsageTool::Agent
+                | GatewayUsageTool::OpenCode
+                | GatewayUsageTool::OpenClaw
+                | GatewayUsageTool::Qwencode
+                | GatewayUsageTool::Antigravity
+        )
+}
+
+/// Extension hints for a reader's `discover` call.
+///
+/// The host still applies the tool's own file-name rules afterwards; these
+/// hints only keep a worker from walking files no parser could read.
+fn transcript_extensions(tool: GatewayUsageTool) -> Vec<&'static str> {
+    match tool {
+        GatewayUsageTool::Gemini => vec!["json", "jsonl"],
+        // Codex rewrites cold rollouts as `<name>.jsonl.zst`.
+        GatewayUsageTool::Codex => vec!["jsonl", "zst"],
+        // dsh publishes compressed generations as `<name>.jsonl.zstd`.
+        GatewayUsageTool::Dsh => vec!["jsonl", "zstd"],
+        _ => vec!["jsonl"],
+    }
+}
+
+/// The root id a plugin reader exposes the Qoder model-label catalog under.
+const DYNAMIC_MODEL_LABELS_ROOT: &str = "dynamic_model_labels";
+
+/// Resolve the declared roots of one built-in source.
+///
+/// Shared by the explicit probe and the importer so a reader tests the same
+/// paths it will later be asked to read. `tool_key` is the persistent
+/// `GatewayUsageTool::as_str()` spelling (`qodercli`, `qodercli_cn`, ...).
+pub(crate) fn resolve_reader_roots(
+    db: &SqliteDbState,
+    tool_key: &str,
+    source_kind: &str,
+) -> Result<(Vec<ReaderRootSpec>, Vec<&'static str>), ReaderError> {
+    let tool_key = tool_key.trim().to_ascii_lowercase();
+    let tool = GatewayUsageTool::all()
+        .into_iter()
+        .find(|tool| tool.as_str() == tool_key)
+        .ok_or_else(|| ReaderError::unsupported(format!("Unknown usage tool '{tool_key}'")))?;
+    let source_kind = source_kind.trim().to_ascii_lowercase();
+    match source_kind.as_str() {
+        "transcript" => {
+            if !supports_transcript_reader(tool) {
+                return Err(ReaderError::unsupported(format!(
+                    "{} has no transcript file tree a source reader can read",
+                    tool.as_str()
+                )));
+            }
+            let roots = default_session_roots(db, tool)
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| ReaderRootSpec {
+                    root_id: format!("root-{index}"),
+                    path,
+                    mode: ReaderRootMode::Dir,
+                })
+                .collect();
+            Ok((roots, transcript_extensions(tool)))
+        }
+        "dynamic_model_labels" => {
+            let (variable, default) = match tool {
+                GatewayUsageTool::QoderCli => ("QODER_CONFIG_DIR", ".qoder"),
+                GatewayUsageTool::QoderCliCn => ("QODERCN_CONFIG_DIR", ".qoder-cn"),
+                other => {
+                    return Err(ReaderError::unsupported(format!(
+                        "{} has no dynamic model label catalog",
+                        other.as_str()
+                    )))
+                }
+            };
+            let path = qoder_cli_config_dir(variable, default)
+                .join(".auth")
+                .join("dynamic-texts.json");
+            Ok((
+                vec![ReaderRootSpec {
+                    root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
+                    path,
+                    mode: ReaderRootMode::File,
+                }],
+                Vec::new(),
+            ))
+        }
+        other => Err(ReaderError::unsupported(format!(
+            "Unknown source kind '{other}'"
+        ))),
+    }
 }
 
 /// MiMoCode keeps an OpenCode-derived store under a per-platform data
@@ -1185,6 +1346,92 @@ fn reads_sqlite_database(cli_key: GatewayUsageTool) -> bool {
     )
 }
 
+/// Whether one discovered path is a transcript this tool imports.
+fn session_file_accepted(cli_key: GatewayUsageTool, root: &Path, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    match cli_key {
+        GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop => extension == "jsonl",
+        // Codex rewrites cold rollouts as `<name>.jsonl.zst` and reads
+        // them back transparently; both spellings carry the same usage.
+        GatewayUsageTool::Codex => {
+            name.starts_with("rollout-") && (extension == "jsonl" || name.ends_with(".jsonl.zst"))
+        }
+        GatewayUsageTool::Gemini => {
+            matches!(extension, "json" | "jsonl") && name.starts_with("session-")
+        }
+        GatewayUsageTool::Antigravity => antigravity::is_transcript(path),
+        GatewayUsageTool::Grok => {
+            (name == "updates.jsonl"
+                && !path
+                    .components()
+                    .any(|part| part.as_os_str() == "subagents"))
+                || grok::is_unified_log(path)
+        }
+        GatewayUsageTool::Kimi | GatewayUsageTool::KimiCli => kimi::is_usage_file(cli_key, path),
+        GatewayUsageTool::Pi | GatewayUsageTool::OhMyPi | GatewayUsageTool::OmoNative => {
+            extension == "jsonl"
+        }
+        GatewayUsageTool::Dsh => dsh::generation(path).is_some(),
+        GatewayUsageTool::Hermes => false,
+        // A SQLite database, not a transcript tree; its reader is
+        // chosen in `parse_file` and never reaches this walk.
+        GatewayUsageTool::Zcode => false,
+        GatewayUsageTool::OpenClaw => open_claw::is_transcript(path),
+        GatewayUsageTool::OpenCode => {
+            extension == "json"
+                && path.strip_prefix(root).ok().is_some_and(|relative| {
+                    relative.starts_with(Path::new("storage").join("message"))
+                })
+        }
+        GatewayUsageTool::PrimeAgent => extension == "jsonl",
+        GatewayUsageTool::Musecode => musecode::is_session_file(path),
+        GatewayUsageTool::Cmdcode => cmdcode::is_session_file(path),
+        GatewayUsageTool::Qwencode => qwencode::is_usage_file(path),
+        // Every `*.jsonl` under the project tree is a session, including
+        // `<session>/subagents/*.jsonl` children.
+        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => extension == "jsonl",
+        GatewayUsageTool::Workbuddy
+        | GatewayUsageTool::WorkbuddyAi
+        | GatewayUsageTool::Codebuddy => extension == "jsonl",
+        // SQLite tools are never reached by this walk.
+        GatewayUsageTool::Devin
+        | GatewayUsageTool::Minimax
+        | GatewayUsageTool::Mimocode
+        | GatewayUsageTool::QoderIde
+        | GatewayUsageTool::QoderIdeCn => false,
+        // Agent usage comes from gateway proxy rows, not transcripts.
+        GatewayUsageTool::Agent => false,
+    }
+}
+
+/// Apply the tool's cross-file selection (newest generation, canonical copy).
+fn select_session_files(cli_key: GatewayUsageTool, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    if cli_key == GatewayUsageTool::Dsh {
+        dsh::select_generations(files)
+    } else if cli_key == GatewayUsageTool::ClaudeDesktop {
+        desktop::select_sources(files)
+    } else if cli_key == GatewayUsageTool::OpenClaw {
+        open_claw::canonical_files(files)
+    } else if cli_key == GatewayUsageTool::Antigravity {
+        antigravity::select_sources(files)
+    } else if cli_key == GatewayUsageTool::PrimeAgent {
+        prime_agent::canonical_files(files)
+    } else {
+        files
+    }
+}
+
+/// Legacy direct walk for tools with a dedicated sync adapter.
+///
+/// Ordinary transcript tools go through [`SessionFile`] enumeration instead;
+/// `WalkDir`'s per-entry errors are deliberately not surfaced here because
+/// these roots also contain databases and side files that are expected to be
+/// unreadable.
 fn session_files(cli_key: GatewayUsageTool, root: &Path) -> Vec<PathBuf> {
     // These tools keep one SQLite database rather than a transcript tree, so
     // their "root" is that file. Without this the walk below silently returns
@@ -1203,82 +1450,10 @@ fn session_files(cli_key: GatewayUsageTool, root: &Path) -> Vec<PathBuf> {
         .into_iter()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| {
-            let path = entry.into_path();
-            let name = path.file_name()?.to_str()?;
-            let extension = path.extension()?.to_str()?;
-            let accepted = match cli_key {
-                GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop => extension == "jsonl",
-                // Codex rewrites cold rollouts as `<name>.jsonl.zst` and reads
-                // them back transparently; both spellings carry the same usage.
-                GatewayUsageTool::Codex => {
-                    name.starts_with("rollout-")
-                        && (extension == "jsonl" || name.ends_with(".jsonl.zst"))
-                }
-                GatewayUsageTool::Gemini => {
-                    matches!(extension, "json" | "jsonl") && name.starts_with("session-")
-                }
-                GatewayUsageTool::Antigravity => antigravity::is_transcript(&path),
-                GatewayUsageTool::Grok => {
-                    (name == "updates.jsonl"
-                        && !path
-                            .components()
-                            .any(|part| part.as_os_str() == "subagents"))
-                        || grok::is_unified_log(&path)
-                }
-                GatewayUsageTool::Kimi | GatewayUsageTool::KimiCli => {
-                    kimi::is_usage_file(cli_key, &path)
-                }
-                GatewayUsageTool::Pi | GatewayUsageTool::OhMyPi | GatewayUsageTool::OmoNative => {
-                    extension == "jsonl"
-                }
-                GatewayUsageTool::Dsh => dsh::generation(&path).is_some(),
-                GatewayUsageTool::Hermes => false,
-                // A SQLite database, not a transcript tree; its reader is
-                // chosen in `parse_file` and never reaches this walk.
-                GatewayUsageTool::Zcode => false,
-                GatewayUsageTool::OpenClaw => open_claw::is_transcript(&path),
-                GatewayUsageTool::OpenCode => {
-                    extension == "json"
-                        && path.strip_prefix(root).ok().is_some_and(|relative| {
-                            relative.starts_with(Path::new("storage").join("message"))
-                        })
-                }
-                GatewayUsageTool::PrimeAgent => extension == "jsonl",
-                GatewayUsageTool::Musecode => musecode::is_session_file(&path),
-                GatewayUsageTool::Cmdcode => cmdcode::is_session_file(&path),
-                GatewayUsageTool::Qwencode => qwencode::is_usage_file(&path),
-                // Every `*.jsonl` under the project tree is a session, including
-                // `<session>/subagents/*.jsonl` children.
-                GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => extension == "jsonl",
-                GatewayUsageTool::Workbuddy
-                | GatewayUsageTool::WorkbuddyAi
-                | GatewayUsageTool::Codebuddy => extension == "jsonl",
-                // SQLite tools are never reached by this walk.
-                GatewayUsageTool::Devin
-                | GatewayUsageTool::Minimax
-                | GatewayUsageTool::Mimocode
-                | GatewayUsageTool::QoderIde
-                | GatewayUsageTool::QoderIdeCn => false,
-                // Agent usage comes from gateway proxy rows, not transcripts.
-                GatewayUsageTool::Agent => false,
-            };
-            accepted.then_some(path)
-        })
+        .map(|entry| entry.into_path())
+        .filter(|path| session_file_accepted(cli_key, root, path))
         .collect();
-    if cli_key == GatewayUsageTool::Dsh {
-        dsh::select_generations(files)
-    } else if cli_key == GatewayUsageTool::ClaudeDesktop {
-        desktop::select_sources(files)
-    } else if cli_key == GatewayUsageTool::OpenClaw {
-        open_claw::canonical_files(files)
-    } else if cli_key == GatewayUsageTool::Antigravity {
-        antigravity::select_sources(files)
-    } else if cli_key == GatewayUsageTool::PrimeAgent {
-        prime_agent::canonical_files(files)
-    } else {
-        files
-    }
+    select_session_files(cli_key, files)
 }
 
 fn modified_nanos(metadata: &fs::Metadata) -> u64 {
@@ -1394,11 +1569,208 @@ fn read_codex_parent_snapshots(
     Ok(snapshots)
 }
 
+/// One file the sync loop must parse.
+enum SessionFile {
+    /// Produced by a `SourceReaderSession`; the metadata comes from discovery.
+    Discovered(DiscoveredFile),
+    /// Produced by the legacy walk of a tool with a dedicated sync adapter.
+    Path(PathBuf),
+}
+
+impl SessionFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Discovered(file) => &file.logical_path,
+            Self::Path(path) => path,
+        }
+    }
+}
+
+/// Declared transcript roots of one tool, numbered in source order.
+fn reader_root_specs(
+    sources: &[(GatewayUsageTool, PathBuf)],
+    tool: GatewayUsageTool,
+) -> Vec<ReaderRootSpec> {
+    sources
+        .iter()
+        .filter(|(key, _)| *key == tool)
+        .enumerate()
+        .map(|(index, (_, root))| ReaderRootSpec {
+            root_id: format!("root-{index}"),
+            path: root.clone(),
+            mode: ReaderRootMode::Dir,
+        })
+        .collect()
+}
+
+/// Every enabled binding keyed by its normalized `(toolKey, sourceKind)`.
+fn reader_bindings(
+    db: &SqliteDbState,
+) -> HashMap<(String, String), ReaderBindingRecord> {
+    match plugin_store::list_reader_bindings(db) {
+        Ok(bindings) => bindings
+            .into_iter()
+            .filter(|binding| {
+                binding.enabled
+                    && !binding.plugin_id.trim().is_empty()
+                    && !binding.reader_id.trim().is_empty()
+            })
+            .map(|binding| {
+                (
+                    (binding.tool_key.clone(), binding.source_kind.clone()),
+                    binding,
+                )
+            })
+            .collect(),
+        Err(error) => {
+            // Treated as "no bindings": the native path is exactly what a
+            // missing plugin configuration used to do, and a corrupt binding
+            // table must not stop all usage collection.
+            log::warn!("Failed to read reader bindings; using native readers: {error}");
+            HashMap::new()
+        }
+    }
+}
+
+fn reader_binding<'a>(
+    bindings: &'a HashMap<(String, String), ReaderBindingRecord>,
+    tool: GatewayUsageTool,
+    source_kind: &str,
+) -> Option<&'a ReaderBindingRecord> {
+    bindings.get(&(tool.as_str().to_string(), source_kind.to_string()))
+}
+
+/// Discover through a plugin reader and apply the tool's native file rules.
+fn discover_through_reader(
+    cli_key: GatewayUsageTool,
+    roots: &[ReaderRootSpec],
+    session: &mut PluginSourceReader,
+) -> Result<Vec<DiscoveredFile>, ReaderError> {
+    let extensions = transcript_extensions(cli_key);
+    let mut files = Vec::new();
+    for root in roots {
+        files.extend(session.discover(&root.root_id, &extensions)?);
+    }
+    Ok(select_discovered_files(cli_key, roots, files))
+}
+
+/// Discover through the host-process reader. Unlike the legacy walk this
+/// surfaces `PermissionDenied` instead of silently returning no files.
+fn discover_native_files(
+    cli_key: GatewayUsageTool,
+    roots: &[ReaderRootSpec],
+) -> Result<Vec<DiscoveredFile>, ReaderError> {
+    let extensions = transcript_extensions(cli_key);
+    let mut reader = NativeSourceReader::new(roots.to_vec())?;
+    let mut files = Vec::new();
+    for root in roots {
+        files.extend(reader.discover(&root.root_id, &extensions)?);
+    }
+    Ok(select_discovered_files(cli_key, roots, files))
+}
+
+/// Apply the same acceptance and cross-file selection rules as [`session_files`].
+fn select_discovered_files(
+    cli_key: GatewayUsageTool,
+    roots: &[ReaderRootSpec],
+    files: Vec<DiscoveredFile>,
+) -> Vec<DiscoveredFile> {
+    let root_paths = roots
+        .iter()
+        .map(|root| (root.root_id.as_str(), root.path.as_path()))
+        .collect::<HashMap<_, _>>();
+    let accepted = files
+        .into_iter()
+        .filter(|file| {
+            root_paths
+                .get(file.root_id.as_str())
+                .is_none_or(|root| session_file_accepted(cli_key, root, &file.logical_path))
+        })
+        .collect::<Vec<_>>();
+    let selected = select_session_files(
+        cli_key,
+        accepted
+            .iter()
+            .map(|file| file.logical_path.clone())
+            .collect(),
+    )
+    .into_iter()
+    .collect::<HashSet<_>>();
+    accepted
+        .into_iter()
+        .filter(|file| selected.contains(&file.logical_path))
+        .collect()
+}
+
+fn is_qoder_cli(tool: GatewayUsageTool) -> bool {
+    matches!(
+        tool,
+        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn
+    )
+}
+
+/// The Qoder config directory the job's transcript root belongs to.
+fn qoder_config_dir_for_sources(
+    sources: &[(GatewayUsageTool, PathBuf)],
+    tool: GatewayUsageTool,
+) -> Option<PathBuf> {
+    sources
+        .iter()
+        .find(|(key, _)| *key == tool)
+        .and_then(|(_, root)| root.parent().map(Path::to_path_buf))
+}
+
+fn qoder_dynamic_labels_file(
+    sources: &[(GatewayUsageTool, PathBuf)],
+    tool: GatewayUsageTool,
+) -> Option<PathBuf> {
+    qoder_config_dir_for_sources(sources, tool)
+        .map(|config_dir| config_dir.join(".auth").join("dynamic-texts.json"))
+}
+
+/// Read the Qoder model-label catalog once through the reader that is already
+/// open for the transcript, or through a short-lived labels-only session.
+fn read_dynamic_labels_from_session(
+    session: &mut PluginSourceReader,
+) -> HashMap<String, String> {
+    match session.open_read(DYNAMIC_MODEL_LABELS_ROOT, "dynamic-texts.json") {
+        Ok(mut stream) => {
+            let mut text = String::new();
+            match std::io::Read::read_to_string(&mut stream, &mut text) {
+                Ok(_) => qoder_cli::parse_dynamic_model_labels_str(&text),
+                Err(error) => {
+                    log::warn!("Failed to read dynamic model labels through the reader: {error}");
+                    HashMap::new()
+                }
+            }
+        }
+        // An absent catalog is normal for installs that never selected a
+        // model; raw model keys stay readable.
+        Err(error) if error.code() == "not_found" => HashMap::new(),
+        Err(error) => {
+            log::warn!("Failed to open dynamic model labels through the reader: {error}");
+            HashMap::new()
+        }
+    }
+}
+
+/// Test helper: sync without a plugin manager (no reader bindings).
+#[cfg(test)]
 fn sync_sources(
     db: &SqliteDbState,
     sources: &[(GatewayUsageTool, PathBuf)],
     now: i64,
     reports_rebuild_progress: bool,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    sync_sources_with_plugins(db, sources, now, reports_rebuild_progress, None)
+}
+
+fn sync_sources_with_plugins(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    now: i64,
+    reports_rebuild_progress: bool,
+    plugins: Option<&PluginManagerState>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let mut states = load_states(db)?;
     let mut claimed_proxies = states
@@ -1420,28 +1792,190 @@ fn sync_sources(
         .map(|(_, root)| root.clone())
         .collect::<Vec<_>>();
     let mut antigravity_synced = antigravity_roots.is_empty();
-    let mut files = sources
-        .iter()
-        // Qoder IDE's database is read only by `qoder_ide::sync_database`
-        // below. `session_files` still reports that database so cost
-        // reconciliation can price it, but handing it to the generic
-        // transcript loop parses binary as JSON and counts a failed file on
-        // every sync. ZCode keeps going through `parse_file`, which has its own
-        // database branch, so it stays in this loop.
-        .filter(|(cli_key, _)| {
-            !matches!(
+    let mut result = GatewaySessionUsageImportResult::default();
+    let mut failed_tools = HashSet::new();
+
+    // ---- reader bindings: one session per bound tool for this job ----------
+    let bindings = reader_bindings(db);
+    let mut reader_sessions = HashMap::<GatewayUsageTool, PluginSourceReader>::new();
+    let mut dynamic_labels = HashMap::<GatewayUsageTool, HashMap<String, String>>::new();
+    let mut reader_tools = Vec::new();
+    let mut seen_tools = HashSet::new();
+    for (tool, _) in sources {
+        if supports_transcript_reader(*tool) && seen_tools.insert(*tool) {
+            reader_tools.push(*tool);
+        }
+    }
+    for tool in &reader_tools {
+        let Some(binding) = reader_binding(&bindings, *tool, "transcript") else {
+            continue;
+        };
+        let Some(manager) = plugins else {
+            result.failed_files += 1;
+            failed_tools.insert(*tool);
+            log::warn!(
+                "Reader binding for '{}' is configured but no plugin manager is available; \
+                 skipping its transcripts instead of falling back to native reads",
+                tool.as_str()
+            );
+            continue;
+        };
+        let mut roots = reader_root_specs(sources, *tool);
+        if is_qoder_cli(*tool) {
+            // The label catalog and the transcript share one worker when they
+            // are bound to the same reader, so the job starts one sidecar.
+            let label_binding = reader_binding(&bindings, *tool, "dynamic_model_labels");
+            if label_binding.is_some_and(|labels| {
+                labels.plugin_id == binding.plugin_id && labels.reader_id == binding.reader_id
+            }) {
+                if let Some(path) = qoder_dynamic_labels_file(sources, *tool) {
+                    roots.push(ReaderRootSpec {
+                        root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
+                        path,
+                        mode: ReaderRootMode::File,
+                    });
+                }
+            }
+        }
+        match manager.readers().open_plugin_session_blocking(
+            &binding.plugin_id,
+            &binding.reader_id,
+            &roots,
+        ) {
+            Ok(session) => {
+                reader_sessions.insert(*tool, session);
+            }
+            Err(error) => {
+                result.failed_files += 1;
+                failed_tools.insert(*tool);
+                log::warn!(
+                    "Reader plugin '{}' could not open {} transcripts ({}); no native fallback: {}",
+                    binding.plugin_id,
+                    tool.as_str(),
+                    binding.reader_id,
+                    error
+                );
+            }
+        }
+    }
+
+    // The model-label catalog is read once per job and reused by every file of
+    // the tool. A bound reader must be used; unbound stays a direct read.
+    for tool in reader_tools.iter().filter(|tool| is_qoder_cli(**tool)) {
+        if failed_tools.contains(tool) {
+            continue;
+        }
+        let labels = match reader_binding(&bindings, *tool, "dynamic_model_labels") {
+            Some(binding) => match plugins {
+                Some(manager) => {
+                    let shares_transcript_worker =
+                        reader_binding(&bindings, *tool, "transcript").is_some_and(|transcript| {
+                            transcript.plugin_id == binding.plugin_id
+                                && transcript.reader_id == binding.reader_id
+                        });
+                    if shares_transcript_worker {
+                        reader_sessions
+                            .get_mut(tool)
+                            .map(read_dynamic_labels_from_session)
+                            .unwrap_or_default()
+                    } else {
+                        let roots = qoder_dynamic_labels_file(sources, *tool)
+                            .map(|path| {
+                                vec![ReaderRootSpec {
+                                    root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
+                                    path,
+                                    mode: ReaderRootMode::File,
+                                }]
+                            })
+                            .unwrap_or_default();
+                        if roots.is_empty() {
+                            HashMap::new()
+                        } else {
+                            match manager.readers().open_plugin_session_blocking(
+                                &binding.plugin_id,
+                                &binding.reader_id,
+                                &roots,
+                            ) {
+                                Ok(mut session) => {
+                                    let labels = read_dynamic_labels_from_session(&mut session);
+                                    session.shutdown().ok();
+                                    labels
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "Reader plugin '{}' could not open the {} model labels: {error}",
+                                        binding.plugin_id,
+                                        tool.as_str()
+                                    );
+                                    HashMap::new()
+                                }
+                            }
+                        }
+                    }
+                }
+                None => HashMap::new(),
+            },
+            None => qoder_config_dir_for_sources(sources, *tool)
+                .map(|config_dir| qoder_cli::load_dynamic_model_labels(&config_dir))
+                .unwrap_or_default(),
+        };
+        dynamic_labels.insert(*tool, labels);
+    }
+
+    // ---- file enumeration --------------------------------------------------
+    let mut files = Vec::<(GatewayUsageTool, SessionFile)>::new();
+    for tool in &reader_tools {
+        if failed_tools.contains(tool) {
+            continue;
+        }
+        let roots = reader_root_specs(sources, *tool);
+        let discovered = match reader_sessions.get_mut(tool) {
+            Some(session) => discover_through_reader(*tool, &roots, session),
+            None => discover_native_files(*tool, &roots),
+        };
+        match discovered {
+            Ok(found) => files.extend(
+                found
+                    .into_iter()
+                    .map(|file| (*tool, SessionFile::Discovered(file))),
+            ),
+            // A root that does not exist yet is an empty source, matching the
+            // native reader's rule. Anything else fails the tool: the old
+            // walk silently dropped `EPERM` entries.
+            Err(error) if error.code() == "not_found" => {}
+            Err(error) => {
+                result.failed_files += 1;
+                failed_tools.insert(*tool);
+                log::warn!(
+                    "Could not discover {} session files: {error}",
+                    tool.as_str()
+                );
+            }
+        }
+    }
+    // Tools with a dedicated sync adapter keep their legacy walk. Qoder IDE's
+    // database is read only by `qoder_ide::sync_database` below; `session_files`
+    // still reports that database so cost reconciliation can price it, but
+    // handing it to the transcript loop parses binary as JSON and counts a
+    // failed file on every sync. ZCode keeps going through `parse_file`, which
+    // has its own database branch.
+    for (cli_key, root) in sources {
+        if reader_tools.contains(cli_key)
+            || matches!(
                 *cli_key,
                 GatewayUsageTool::QoderIde | GatewayUsageTool::QoderIdeCn
             )
-        })
-        .flat_map(|(cli_key, root)| {
+        {
+            continue;
+        }
+        files.extend(
             session_files(*cli_key, root)
                 .into_iter()
-                .map(move |path| (*cli_key, path))
-        })
-        .collect::<Vec<_>>();
-    files.sort_by(|left, right| left.1.file_name().cmp(&right.1.file_name()));
-    files.dedup();
+                .map(|path| (*cli_key, SessionFile::Path(path))),
+        );
+    }
+    files.sort_by(|left, right| left.1.path().file_name().cmp(&right.1.path().file_name()));
+    files.dedup_by(|left, right| left.0 == right.0 && left.1.path() == right.1.path());
     // A Codex child names its parent by *thread* id, but a paginated thread's
     // rollover file is named `...-<thread>_<page>` and several files can carry
     // one thread id. Index every spelling of every rollout — thread id and
@@ -1449,10 +1983,11 @@ fn sync_sources(
     // keep them grouped so the parent's whole lineage can be read, not just the
     // one file that happens to sort last.
     let mut codex_files = HashMap::<String, Vec<PathBuf>>::new();
-    for (_, path) in files
+    for (_, file) in files
         .iter()
         .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Codex)
     {
+        let path = file.path();
         let mut keys = vec![source_identity(GatewayUsageTool::Codex, path)];
         if let Some(name) = crate::coding::session_manager::codex_rollout::parse_rollout_path(path)
         {
@@ -1464,14 +1999,12 @@ fn sync_sources(
         }
         for key in keys {
             let paths = codex_files.entry(key).or_default();
-            if !paths.contains(path) {
-                paths.push(path.clone());
+            if !paths.contains(&path.to_path_buf()) {
+                paths.push(path.to_path_buf());
             }
         }
     }
-    let mut result = GatewaySessionUsageImportResult::default();
     let mut retired_records = Vec::new();
-    let mut failed_tools = HashSet::new();
     // Only a rebuild reports through the rebuild progress panel. The 60-second
     // sync shares this function; while a freshly claimed rebuild still waits on
     // the sync mutex, an in-flight periodic sync would otherwise write its own
@@ -1487,8 +2020,9 @@ fn sync_sources(
         progress.phase = SessionRebuildPhase::ImportingFiles;
         progress.total_files = files.len() as u64;
     });
-    for (cli_key, path) in files {
+    for (cli_key, file) in files {
         result.scanned_files += 1;
+        let path = file.path().to_path_buf();
         let source_id = format!("{}:{}", cli_key.as_str(), source_identity(cli_key, &path));
         let mut old_state = states.get(&source_id).cloned().unwrap_or_default();
         // A rebuild preserved this source's matched-proxy ids under an
@@ -1505,18 +2039,60 @@ fn sync_sources(
             }
         }
         let processed = (|| {
-            let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-            let stamp = modified_nanos(&metadata);
+            // Unchanged-file detection uses the discovery stamp so a reader
+            // session is never opened just to learn that nothing changed.
+            let (stamp, discovered_size) = match &file {
+                SessionFile::Discovered(file) => (file.modified_nanos, file.size),
+                SessionFile::Path(path) => {
+                    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+                    (modified_nanos(&metadata), metadata.len())
+                }
+            };
             let parser_revision = parsers::revision(cli_key);
             if old_state.parser_revision == parser_revision
                 && old_state.modified_nanos == stamp
-                && old_state.size == metadata.len()
+                && old_state.size == discovered_size
                 && !old_state.pending
             {
                 return Ok(None);
             }
             let fallback = (stamp / 1_000_000_000) as i64;
-            let mut parsed = parsers::parse_file(cli_key, &path, fallback)?;
+            // A bound plugin reader owns the bytes; its open-time fstat is the
+            // ledger stamp. An unbound file (native discovery or a legacy
+            // adapter) still parses directly from disk.
+            let (ledger_size, ledger_stamp, mut parsed) =
+                match (&file, reader_sessions.get_mut(&cli_key)) {
+                    (SessionFile::Discovered(discovered), Some(session)) => {
+                        let stream = session
+                            .open_read(&discovered.root_id, &discovered.rel_path)
+                            .map_err(|error| {
+                                format!(
+                                    "reader could not open {}:{}: {error}",
+                                    discovered.root_id, discovered.rel_path
+                                )
+                            })?;
+                        let meta = stream.meta();
+                        let (ledger_size, ledger_stamp) = (meta.size, meta.modified_nanos);
+                        let parsed = parsers::parse_file_from_reader(
+                            cli_key,
+                            &path,
+                            stream.into_buf_read(),
+                            dynamic_labels.get(&cli_key),
+                            fallback,
+                        )?;
+                        (ledger_size, ledger_stamp, parsed)
+                    }
+                    _ => {
+                        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+                        let parsed = parsers::parse_file_with_dynamic_labels(
+                            cli_key,
+                            &path,
+                            dynamic_labels.get(&cli_key),
+                            fallback,
+                        )?;
+                        (metadata.len(), modified_nanos(&metadata), parsed)
+                    }
+                };
             retired_records.append(&mut parsed.retired_records);
             if let Some(parent_id) = &parsed.parent_thread_id {
                 let parent = match codex_files.get(parent_id) {
@@ -1537,8 +2113,8 @@ fn sync_sources(
                 cost_reconciliation_sources: old_state.cost_reconciliation_sources.clone(),
                 cumulative_usage: old_state.cumulative_usage.clone(),
                 parser_revision,
-                modified_nanos: stamp,
-                size: metadata.len(),
+                modified_nanos: ledger_stamp,
+                size: ledger_size,
                 pending: parsed.pending,
                 records: old_state.records.clone(),
                 codex_snapshots: parsed.snapshots,
@@ -1727,7 +2303,16 @@ fn sync_sources(
         .filter(|tool| cost_reconciliation::supports(*tool) && !failed_tools.contains(tool))
     {
         report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileCosts);
-        match cost_reconciliation::reconcile_session_costs(db, cli_key, sources, &mut states) {
+        // A tool bound to a plugin reader keeps that reader for the pricing
+        // pass; it must never fall back to host-process disk reads.
+        match cost_reconciliation::reconcile_session_costs_with_reader(
+            db,
+            cli_key,
+            sources,
+            &mut states,
+            reader_sessions.get_mut(&cli_key),
+            dynamic_labels.get(&cli_key),
+        ) {
             Ok(updated) => result.updated_records += updated,
             Err(error) => {
                 result.failed_files += 1;
@@ -1750,6 +2335,13 @@ fn sync_sources(
         // Imported usage and its ledger have committed. Keep the successful
         // result/event even when retention maintenance must retry later.
         log::warn!("Local usage saved, but history maintenance failed: {error}");
+    }
+    // Close the job's reader workers explicitly; a failed shutdown only means
+    // the child had to be killed.
+    for (_, mut session) in reader_sessions {
+        if let Err(error) = session.shutdown() {
+            log::warn!("Reader plugin shutdown failed: {error}");
+        }
     }
     Ok(result)
 }

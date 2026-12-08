@@ -22,7 +22,7 @@ use super::market::{BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL};
 use super::paths::PluginPaths;
 use super::types::{
     InstalledPluginRecord, MarketSourceRecord, PluginAccountMetaRecord, PluginProviderOptionValue,
-    PluginSettings,
+    PluginSettings, ReaderBindingRecord,
 };
 
 const SETTINGS_RECORD_ID: &str = "settings";
@@ -343,6 +343,10 @@ pub fn save_plugin_settings(
         next.model_router_sticky_mode = existing.model_router_sticky_mode;
         next.model_router_sticky_ttl_secs = existing.model_router_sticky_ttl_secs.clamp(60, 86400);
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
+        // Reader runtime overrides are owned by the runtime settings form;
+        // normalize them so stale or misspelled keys never reach the worker
+        // launcher.
+        next.reader_runtimes = normalize_reader_runtimes(&next.reader_runtimes);
         let value = record_to_value(&next)?;
         db_put(
             conn,
@@ -509,6 +513,128 @@ pub fn resolve_provider_auto_checkin(db: &SqliteDbState) -> Result<HashMap<Strin
         }
     }
     Ok(resolved)
+}
+
+/// Normalize manual reader runtime overrides.
+///
+/// Keys are trimmed and lower-cased, only `node` / `bun` / `binary` survive,
+/// values are trimmed, and empty values remove the entry.
+fn normalize_reader_runtimes(
+    runtimes: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut normalized = HashMap::new();
+    let mut entries = runtimes.iter().collect::<Vec<_>>();
+    // A stable order makes duplicate case variants deterministic.
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    for (runtime, path) in entries {
+        let runtime = runtime.trim().to_ascii_lowercase();
+        if !matches!(runtime.as_str(), "node" | "bun" | "binary") {
+            continue;
+        }
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        normalized.insert(runtime, path.to_string());
+    }
+    normalized
+}
+
+// ---- reader bindings --------------------------------------------------------
+
+/// Deterministic id of one `(toolKey, sourceKind)` binding.
+pub fn reader_binding_id(tool_key: &str, source_kind: &str) -> String {
+    format!(
+        "{}:{}",
+        tool_key.trim().to_ascii_lowercase(),
+        source_kind.trim().to_ascii_lowercase()
+    )
+}
+
+pub fn list_reader_bindings(db: &SqliteDbState) -> Result<Vec<ReaderBindingRecord>, String> {
+    let order = OrderSpec::single(OrderField::created_at(OrderDirection::Asc));
+    let values =
+        db.with_conn(|conn| db_list(conn, table(PluginEntityKind::ReaderBinding), Some(&order)))?;
+    values
+        .into_iter()
+        .map(|value| parse_value(value, "reader binding"))
+        .collect()
+}
+
+pub fn get_reader_binding(
+    db: &SqliteDbState,
+    tool_key: &str,
+    source_kind: &str,
+) -> Result<Option<ReaderBindingRecord>, String> {
+    let id = reader_binding_id(tool_key, source_kind);
+    let value = db.with_conn(|conn| db_get(conn, table(PluginEntityKind::ReaderBinding), &id))?;
+    value
+        .map(|value| parse_value(value, "reader binding"))
+        .transpose()
+}
+
+pub fn upsert_reader_binding(
+    db: &SqliteDbState,
+    binding: &ReaderBindingRecord,
+) -> Result<ReaderBindingRecord, String> {
+    let tool_key = binding.tool_key.trim().to_ascii_lowercase();
+    let source_kind = binding.source_kind.trim().to_ascii_lowercase();
+    if tool_key.is_empty() {
+        return Err("Reader binding tool key cannot be empty".to_string());
+    }
+    if source_kind.is_empty() {
+        return Err("Reader binding source kind cannot be empty".to_string());
+    }
+    if binding.plugin_id.trim().is_empty() {
+        return Err("Reader binding must name its plugin".to_string());
+    }
+    if binding.reader_id.trim().is_empty() {
+        return Err("Reader binding must name its reader".to_string());
+    }
+    let id = reader_binding_id(&tool_key, &source_kind);
+    let mut record = binding.clone();
+    record.id = id.clone();
+    record.tool_key = tool_key;
+    record.source_kind = source_kind;
+    record.updated_at = now_rfc3339();
+    insert_record(db, PluginEntityKind::ReaderBinding, &id, &record)?;
+    let value =
+        db.with_conn(|conn| db_get(conn, table(PluginEntityKind::ReaderBinding), &id))?;
+    value
+        .map(|value| parse_value(value, "reader binding"))
+        .transpose()?
+        .ok_or_else(|| format!("Reader binding '{id}' disappeared after write"))
+}
+
+pub fn delete_reader_binding(
+    db: &SqliteDbState,
+    tool_key: &str,
+    source_kind: &str,
+) -> Result<bool, String> {
+    let id = reader_binding_id(tool_key, source_kind);
+    db.with_conn(|conn| db_delete(conn, table(PluginEntityKind::ReaderBinding), &id))
+}
+
+/// Remove every binding owned by one plugin, returning how many rows were
+/// deleted. Uninstalling a plugin must not leave bindings to a reader that no
+/// longer exists.
+pub fn delete_reader_bindings_for_plugin(
+    db: &SqliteDbState,
+    plugin_id: &str,
+) -> Result<usize, String> {
+    let bindings = list_reader_bindings(db)?;
+    let mut removed = 0;
+    for binding in bindings {
+        if binding.plugin_id != plugin_id {
+            continue;
+        }
+        if db.with_conn(|conn| {
+            db_delete(conn, table(PluginEntityKind::ReaderBinding), &binding.id)
+        })? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 // ---- provider options -------------------------------------------------------
@@ -879,6 +1005,100 @@ mod tests {
             resolve_provider_auto_checkin(&db).unwrap().get("legacy"),
             Some(&false)
         );
+    }
+
+    #[test]
+    fn reader_bindings_roundtrip_are_normalized_and_scoped_to_one_plugin() {
+        let db = test_db();
+        assert!(list_reader_bindings(&db).unwrap().is_empty());
+
+        let binding = upsert_reader_binding(
+            &db,
+            &ReaderBindingRecord {
+                id: String::new(),
+                tool_key: " QoderCLI ".to_string(),
+                source_kind: " Qoder-CLI ".to_string(),
+                plugin_id: "plugin-one".to_string(),
+                reader_id: "transcripts".to_string(),
+                enabled: true,
+                bound_plugin_version: "1.2.3".to_string(),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(binding.id, "qodercli:qoder-cli");
+        assert_eq!(binding.tool_key, "qodercli");
+        assert_eq!(binding.source_kind, "qoder-cli");
+        assert!(!binding.updated_at.is_empty());
+
+        let fetched = get_reader_binding(&db, "QODERCLI", "qoder-cli")
+            .unwrap()
+            .expect("binding lookup is case-insensitive");
+        assert_eq!(fetched.plugin_id, "plugin-one");
+        assert!(fetched.enabled);
+
+        // Re-binding the same selector replaces the row in place.
+        let rebound = upsert_reader_binding(
+            &db,
+            &ReaderBindingRecord {
+                enabled: false,
+                plugin_id: "plugin-two".to_string(),
+                ..binding.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(rebound.id, "qodercli:qoder-cli");
+        assert_eq!(rebound.plugin_id, "plugin-two");
+        assert!(!rebound.enabled);
+        assert_eq!(list_reader_bindings(&db).unwrap().len(), 1);
+
+        upsert_reader_binding(
+            &db,
+            &ReaderBindingRecord {
+                tool_key: "other".to_string(),
+                source_kind: "qoder-cli".to_string(),
+                plugin_id: "plugin-one".to_string(),
+                reader_id: "transcripts".to_string(),
+                enabled: true,
+                ..ReaderBindingRecord::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(delete_reader_bindings_for_plugin(&db, "plugin-one").unwrap(), 1);
+        assert_eq!(list_reader_bindings(&db).unwrap().len(), 1);
+        assert!(delete_reader_binding(&db, "qodercli", "qoder-cli").unwrap());
+        assert!(!delete_reader_binding(&db, "qodercli", "qoder-cli").unwrap());
+    }
+
+    #[test]
+    fn plugin_settings_normalize_reader_runtimes() {
+        let db = test_db();
+        let mut settings = PluginSettings::default();
+        settings.reader_runtimes.insert(
+            " NODE ".to_string(),
+            "  C:/Program Files/nodejs/node.exe  ".to_string(),
+        );
+        settings
+            .reader_runtimes
+            .insert("BUN".to_string(), "   ".to_string());
+        settings
+            .reader_runtimes
+            .insert("python".to_string(), "/usr/bin/python".to_string());
+        settings
+            .reader_runtimes
+            .insert("Binary".to_string(), " /opt/reader ".to_string());
+        let saved = save_plugin_settings(&db, &settings).unwrap();
+        assert_eq!(
+            saved.reader_runtimes.get("node").map(String::as_str),
+            Some("C:/Program Files/nodejs/node.exe")
+        );
+        assert_eq!(
+            saved.reader_runtimes.get("binary").map(String::as_str),
+            Some("/opt/reader")
+        );
+        assert!(!saved.reader_runtimes.contains_key("bun"));
+        assert!(!saved.reader_runtimes.contains_key("python"));
+        assert!(saved.reader_runtimes.get("NODE").is_none());
     }
 
     #[test]

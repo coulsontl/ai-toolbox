@@ -69,14 +69,18 @@ pub async fn dispatch(
     body: Value,
 ) -> ApiResult<Value> {
     // Reserved namespaces (`personas`, `persona-settings`, `model-routes`,
-    // `model-router`, `custom-channels`) must be dispatched before every
-    // plugin `:id` arm; otherwise `GET /v1/plugins/personas` would be read as
-    // a plugin id.
+    // `model-router`, `custom-channels`, `readers`, `reader-bindings`) must be
+    // dispatched before every plugin `:id` arm; otherwise
+    // `GET /v1/plugins/personas` would be read as a plugin id.
     if super::routes_plugins_personas::is_persona_route(segments) {
         return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
     }
     if super::routes_plugins_routing::is_routing_route(segments) {
         return super::routes_plugins_routing::dispatch(context, method, segments, &body).await;
+    }
+    if super::routes_plugins_readers::is_reader_route(segments) {
+        return super::routes_plugins_readers::dispatch(context, method, segments, query, &body)
+            .await;
     }
     if let Some(route) = collection_route(method, segments) {
         return list_collection(context, route).await;
@@ -565,7 +569,7 @@ async fn save_settings(context: &ServerContext, body: &Value) -> ApiResult<Value
         .map_err(ApiError::from)?;
     if !apply_settings_patch(&mut settings, body)? {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled' or 'autoUpdateIntervalHours'",
+            "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled', 'autoUpdateIntervalHours' or 'readerRuntimes'",
         ));
     }
     approve_write(
@@ -639,7 +643,50 @@ fn apply_settings_patch(settings: &mut PluginSettings, body: &Value) -> ApiResul
         })?;
         changed = true;
     }
+    if let Some(value) = body.get("readerRuntimes") {
+        apply_reader_runtimes_patch(&mut settings.reader_runtimes, value)?;
+        changed = true;
+    }
     Ok(changed)
+}
+
+/// Merge one `readerRuntimes` object into the stored map: a non-empty string
+/// sets the executable path, while `null` or an empty string clears it. An
+/// empty object is still an explicit patch (it changes nothing but counts as
+/// a supplied field).
+fn apply_reader_runtimes_patch(
+    runtimes: &mut HashMap<String, String>,
+    value: &Value,
+) -> ApiResult<()> {
+    let object = value.as_object().ok_or_else(|| {
+        ApiError::bad_request("'readerRuntimes' must be an object of runtime -> path")
+    })?;
+    for (runtime, path) in object {
+        if !matches!(runtime.as_str(), "node" | "bun" | "binary") {
+            return Err(ApiError::bad_request(format!(
+                "Unknown reader runtime '{runtime}'; expected 'node', 'bun' or 'binary'"
+            )));
+        }
+        match path {
+            Value::Null => {
+                runtimes.remove(runtime);
+            }
+            Value::String(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    runtimes.remove(runtime);
+                } else {
+                    runtimes.insert(runtime.clone(), text.to_string());
+                }
+            }
+            _ => {
+                return Err(ApiError::bad_request(format!(
+                    "'readerRuntimes.{runtime}' must be a string or null"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `GET /v1/plugins/providers` is a collection route. The guard keeps it from
@@ -1032,10 +1079,58 @@ mod tests {
             json!({"autoUpdateIntervalHours": 1.5}),
             json!({"autoUpdateIntervalHours": u64::MAX}),
             json!({"providerAutoCheckin": []}),
+            json!({"readerRuntimes": []}),
+            json!({"readerRuntimes": "node"}),
+            json!({"readerRuntimes": {"deno": "/usr/bin/deno"}}),
+            json!({"readerRuntimes": {"node": 1}}),
+            json!({"readerRuntimes": {"node": true}}),
         ] {
             let error = apply_settings_patch(&mut settings, &body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
         }
+    }
+
+    #[test]
+    fn settings_patch_merges_reader_runtimes_and_clears_with_null_or_empty() {
+        let mut settings = PluginSettings {
+            reader_runtimes: HashMap::from([
+                ("node".to_string(), "/usr/bin/node".to_string()),
+                ("bun".to_string(), "/usr/bin/bun".to_string()),
+                ("binary".to_string(), "/usr/local/bin/tool".to_string()),
+            ]),
+            ..PluginSettings::default()
+        };
+
+        let changed = apply_settings_patch(
+            &mut settings,
+            &json!({
+                "readerRuntimes": {
+                    "node": " C:\\Program Files\\nodejs\\node.exe ",
+                    "bun": null,
+                },
+            }),
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            settings.reader_runtimes.get("node").map(String::as_str),
+            Some("C:\\Program Files\\nodejs\\node.exe")
+        );
+        assert!(!settings.reader_runtimes.contains_key("bun"));
+        // A runtime missing from the patch keeps its stored value.
+        assert_eq!(
+            settings.reader_runtimes.get("binary").map(String::as_str),
+            Some("/usr/local/bin/tool")
+        );
+
+        // An empty string clears exactly like null.
+        apply_settings_patch(&mut settings, &json!({"readerRuntimes": {"node": ""}})).unwrap();
+        assert!(!settings.reader_runtimes.contains_key("node"));
+        assert!(settings.reader_runtimes.contains_key("binary"));
+
+        // An empty object is an explicit patch even though it changes nothing.
+        assert!(apply_settings_patch(&mut settings, &json!({"readerRuntimes": {}})).unwrap());
+        assert!(settings.reader_runtimes.contains_key("binary"));
     }
 
     #[test]
@@ -1046,6 +1141,7 @@ mod tests {
             "npmRegistry",
             "followAppProxy",
             "providerAutoCheckin",
+            "readerRuntimes",
             "autoUpdateEnabled",
             "autoUpdateIntervalHours",
             "lastAutoUpdateCheckAt",
@@ -1165,7 +1261,15 @@ mod tests {
             );
         }
 
-        for tail in ["providers", "accounts", "settings", "test-runs", "demo"] {
+        for tail in [
+            "providers",
+            "accounts",
+            "settings",
+            "test-runs",
+            "readers",
+            "reader-bindings",
+            "demo",
+        ] {
             assert_eq!(
                 collection_route(&Method::GET, &segments(&["plugins", tail])),
                 None,

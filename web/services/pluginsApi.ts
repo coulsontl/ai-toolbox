@@ -20,7 +20,14 @@ export const CUSTOM_CHANNEL_PLUGIN_SPEC = 'builtin:custom-channel';
 /** Custom channel ids always start with this prefix. */
 export const CUSTOM_CHANNEL_ID_PREFIX = 'custom-';
 
-export type PluginKind = 'provider' | 'middleware' | 'both' | 'page' | 'agent' | 'unknown';
+export type PluginKind =
+  | 'provider'
+  | 'middleware'
+  | 'both'
+  | 'page'
+  | 'agent'
+  | 'reader'
+  | 'unknown';
 
 /** One custom page a plugin's package declares. */
 export interface PluginPageManifest {
@@ -67,7 +74,27 @@ export interface PluginContributions {
   hasReplaces?: boolean;
   hasAgent?: boolean;
   hasPrivacyModels?: boolean;
+  /** Whether the package declared at least one valid source reader. */
+  hasReaders?: boolean;
   unsupportedFeatures?: string[];
+}
+
+/** One `(sourceKind, tools)` pair a reader supports. */
+export interface PluginReaderSupport {
+  sourceKind: string;
+  tools?: string[];
+}
+
+/** One read-only source reader a package declares under `aiToolbox.readers`. */
+export interface PluginReaderManifest {
+  id: string;
+  protocolVersion: number;
+  /** `node` | `bun` | `binary`. */
+  runtime: string;
+  /** Package-relative entry with forward slashes. */
+  entry: string;
+  capabilities: string[];
+  supports: PluginReaderSupport[];
 }
 
 export interface InstalledPluginRecord {
@@ -101,6 +128,8 @@ export interface InstalledPluginRecord {
   permissions?: string[];
   /** Declared capabilities and their support state; absent for older records. */
   contributions?: PluginContributions;
+  /** Read-only source readers the package declares; absent for older records. */
+  readers?: PluginReaderManifest[];
   /** Position in the host-wide plugin order; `null`/absent means unordered. */
   sortOrder?: number | null;
 }
@@ -146,6 +175,8 @@ export interface MarketPluginListing {
 export interface PluginSettings {
   /** Explicit Bun executable; empty means “find `bun` on PATH”. */
   bunManualPath: string;
+  /** Manual reader runtime overrides keyed by runtime (`node`, `bun`, `binary`). */
+  readerRuntimes?: Record<string, string>;
   npmRegistry: string;
   followAppProxy: boolean;
   /** Explicit per-channel auto check-in switches keyed by provider id. */
@@ -236,6 +267,80 @@ export interface MiddlewareStateView {
   loadError?: string | null;
   usageRows: number;
   usageDropped: number;
+}
+
+/** One reader contributed by an installed plugin, with runtime readiness. */
+export interface RegisteredPluginReader {
+  pluginId: string;
+  pluginName: string;
+  packageName: string;
+  pluginVersion: string;
+  pluginEnabled: boolean;
+  readerId: string;
+  protocolVersion: number;
+  /** `node` | `bun` | `binary`. */
+  runtime: string;
+  entry: string;
+  capabilities: string[];
+  supports: PluginReaderSupport[];
+  runtimeAvailable: boolean;
+  runtimePath?: string | null;
+  /** `manual` | `managed` | `system` | `package`. */
+  runtimeSource?: string | null;
+}
+
+/** The persisted binding from one `(toolKey, sourceKind)` pair to a reader. */
+export interface ReaderBindingRecord {
+  id: string;
+  toolKey: string;
+  sourceKind: string;
+  pluginId: string;
+  readerId: string;
+  enabled: boolean;
+  boundPluginVersion: string;
+  updatedAt: string;
+}
+
+export interface SetReaderBindingInput {
+  toolKey: string;
+  sourceKind: string;
+  pluginId: string;
+  readerId: string;
+  enabled?: boolean;
+}
+
+export interface ReaderProbeInput {
+  pluginId: string;
+  readerId: string;
+  toolKey?: string | null;
+  sourceKind?: string | null;
+  limit?: number | null;
+}
+
+/** One discovered file shown by a probe. */
+export interface ReaderProbeEntry {
+  rootId: string;
+  relPath: string;
+  size: number;
+  modifiedNanos: number;
+}
+
+/**
+ * Explicit read-only probe result. Operational failures arrive as `ok: false`
+ * instead of a command rejection so the UI can show the failing stage.
+ */
+export interface ReaderProbeResult {
+  ok: boolean;
+  stage: string;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  durationMs: number;
+  protocolVersion?: number | null;
+  capabilities: string[];
+  runtimePath?: string | null;
+  rootPaths: string[];
+  discoveredCount: number;
+  sampleEntries: ReaderProbeEntry[];
 }
 
 /** Credential/account scheduling strategy shared by custom channels and plugin providers. */
@@ -950,6 +1055,32 @@ export const clearPluginRuntimeLogs = (): Promise<void> =>
 
 export const getPluginMiddlewareStates = (): Promise<MiddlewareStateView[]> =>
   invoke<MiddlewareStateView[]>('plugins_middleware_states');
+
+// ---- read-only source readers ----------------------------------------------
+
+/** Readers declared by installed plugins, including their runtime readiness. */
+export const listPluginReaders = (): Promise<RegisteredPluginReader[]> =>
+  invoke<RegisteredPluginReader[]>('plugins_list_readers');
+
+export const listPluginReaderBindings = (): Promise<ReaderBindingRecord[]> =>
+  invoke<ReaderBindingRecord[]>('plugins_list_reader_bindings');
+
+/** Bind one `(toolKey, sourceKind)` selector to an installed reader. */
+export const setPluginReaderBinding = (
+  input: SetReaderBindingInput,
+): Promise<ReaderBindingRecord> =>
+  invoke<ReaderBindingRecord>('plugins_set_reader_binding', { input });
+
+/** Remove a binding so the tool falls back to its built-in reader. */
+export const clearPluginReaderBinding = (
+  toolKey: string,
+  sourceKind: string,
+): Promise<boolean> =>
+  invoke<boolean>('plugins_clear_reader_binding', { toolKey, sourceKind });
+
+/** Run the reader's initialize + optional discovery sample without persisting. */
+export const probePluginReader = (input: ReaderProbeInput): Promise<ReaderProbeResult> =>
+  invoke<ReaderProbeResult>('plugins_probe_reader', { input });
 
 // ---- providers and accounts ------------------------------------------------
 

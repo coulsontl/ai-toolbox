@@ -1,6 +1,6 @@
 use super::{
     modified_nanos, parsers, save_state, session_files, source_identity, GatewayUsageTool,
-    SessionUsageRecord, SourceState, SqliteDbState,
+    PluginSourceReader, SessionUsageRecord, SourceState, SqliteDbState, SourceReaderSession,
 };
 use crate::coding::proxy_gateway::usage_stats;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -61,6 +61,17 @@ struct SourceStamp {
     modified: u64,
     database: bool,
     wal_stamp: Option<(u64, u64)>,
+    /// `(root_id, rel_path)` when this transcript came from a plugin reader;
+    /// the pricing pass must reopen it through that reader.
+    reader_ref: Option<(String, String)>,
+}
+
+/// One transcript candidate before its metadata is resolved.
+struct CandidateFile {
+    path: PathBuf,
+    database: bool,
+    discovered: Option<(u64, u64)>,
+    reader_ref: Option<(String, String)>,
 }
 
 fn source_fingerprint(
@@ -145,101 +156,186 @@ fn replacement_cost(
 /// Retry missing estimates without reimporting usage or repricing known costs.
 /// Old archived rows are repaired only when the complete tool/day/model bucket
 /// is proven by native IDs, saved fingerprints, counters and its previous cost.
+/// Test helper: price a tool without a plugin reader.
+#[cfg(test)]
 pub(super) fn reconcile_session_costs(
     db: &SqliteDbState,
     cli_key: GatewayUsageTool,
     sources: &[(GatewayUsageTool, PathBuf)],
     states: &mut HashMap<String, SourceState>,
 ) -> Result<u64, String> {
+    reconcile_session_costs_with_reader(db, cli_key, sources, states, None, None)
+}
+
+/// [`reconcile_session_costs`] with the reader context the sync job opened.
+///
+/// A tool bound to a plugin reader is discovered and re-read through that
+/// reader here as well; it never falls back to host-process transcript reads.
+pub(super) fn reconcile_session_costs_with_reader(
+    db: &SqliteDbState,
+    cli_key: GatewayUsageTool,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    states: &mut HashMap<String, SourceState>,
+    mut reader: Option<&mut PluginSourceReader>,
+    dynamic_labels: Option<&HashMap<String, String>>,
+) -> Result<u64, String> {
     let source_prefix = format!("{}:", cli_key.as_str());
     let cache_id = format!("cost-reconciliation:{}", cli_key.as_str());
-    let mut files = Vec::new();
-    for (_, root) in sources.iter().filter(|(tool, _)| *tool == cli_key) {
-        // ZCode reads its database through the generic transcript path, and
-        // that path applies to pricing too, so it keeps the ordinary entry.
-        // Every other database-rooted tool registers its file once below, as
-        // `database = true`; adding it here as well parsed binary as JSON.
-        if !matches!(
-            cli_key,
-            GatewayUsageTool::QoderIde
-                | GatewayUsageTool::QoderIdeCn
-                | GatewayUsageTool::Devin
-                | GatewayUsageTool::Minimax
-                | GatewayUsageTool::Mimocode
-        ) {
-            files.extend(
-                session_files(cli_key, root)
-                    .into_iter()
-                    .map(|path| (path, false)),
-            );
+    let mut files = Vec::<CandidateFile>::new();
+    if let Some(session) = reader.as_deref_mut() {
+        // Reader-backed tool: enumerate through the same session the import
+        // used. A discovery error fails pricing for this tool; the native disk
+        // walk is never substituted.
+        let roots = super::reader_root_specs(sources, cli_key);
+        let extensions = super::transcript_extensions(cli_key);
+        let mut discovered = Vec::new();
+        for root in &roots {
+            discovered.extend(session.discover(&root.root_id, &extensions).map_err(
+                |error| format!("Reader could not discover {} files: {error}", cli_key.as_str()),
+            )?);
         }
-        match cli_key {
-            GatewayUsageTool::OpenCode => {
-                let path = root.join("opencode.db");
-                if path.is_file() {
-                    files.push((path, true));
-                }
+        for file in super::select_discovered_files(cli_key, &roots, discovered) {
+            files.push(CandidateFile {
+                path: file.logical_path,
+                database: false,
+                discovered: Some((file.size, file.modified_nanos)),
+                reader_ref: Some((file.root_id, file.rel_path)),
+            });
+        }
+    } else {
+        for (_, root) in sources.iter().filter(|(tool, _)| *tool == cli_key) {
+            // ZCode reads its database through the generic transcript path, and
+            // that path applies to pricing too, so it keeps the ordinary entry.
+            // Every other database-rooted tool registers its file once below, as
+            // `database = true`; adding it here as well parsed binary as JSON.
+            if !matches!(
+                cli_key,
+                GatewayUsageTool::QoderIde
+                    | GatewayUsageTool::QoderIdeCn
+                    | GatewayUsageTool::Devin
+                    | GatewayUsageTool::Minimax
+                    | GatewayUsageTool::Mimocode
+            ) {
+                files.extend(
+                    session_files(cli_key, root)
+                        .into_iter()
+                        .map(|path| CandidateFile {
+                            path,
+                            database: false,
+                            discovered: None,
+                            reader_ref: None,
+                        }),
+                );
             }
-            // MiMoCode's root is the database file itself.
-            GatewayUsageTool::Mimocode => {
-                if root.is_file() {
-                    files.push((root.clone(), true));
+            match cli_key {
+                GatewayUsageTool::OpenCode => {
+                    let path = root.join("opencode.db");
+                    if path.is_file() {
+                        files.push(CandidateFile {
+                            path,
+                            database: true,
+                            discovered: None,
+                            reader_ref: None,
+                        });
+                    }
                 }
-            }
-            GatewayUsageTool::OpenClaw => files.extend(
-                super::open_claw::database_files(root)
-                    .into_iter()
-                    .map(|path| (path, true)),
-            ),
-            GatewayUsageTool::Devin
-            | GatewayUsageTool::Minimax
-            | GatewayUsageTool::QoderIde
-            | GatewayUsageTool::QoderIdeCn => {
-                // The root itself is the database; `session_files` never walks
-                // it, so pricing must re-read that one file.
-                if root.is_file() {
-                    files.push((root.clone(), true));
+                // MiMoCode's root is the database file itself.
+                GatewayUsageTool::Mimocode => {
+                    if root.is_file() {
+                        files.push(CandidateFile {
+                            path: root.clone(),
+                            database: true,
+                            discovered: None,
+                            reader_ref: None,
+                        });
+                    }
                 }
-            }
-            GatewayUsageTool::Antigravity => {
-                // Usage comes from `conversations/<uuid>.db`, so the pricing
-                // retry must read the same databases rather than the mirror.
-                if let Ok(entries) = fs::read_dir(root.join("conversations")) {
-                    files.extend(
-                        entries
-                            .flatten()
-                            .map(|entry| entry.path())
-                            .filter(|path| {
-                                path.extension().and_then(|value| value.to_str()) == Some("db")
-                            })
-                            .map(|path| (path, true)),
-                    );
+                GatewayUsageTool::OpenClaw => files.extend(
+                    super::open_claw::database_files(root)
+                        .into_iter()
+                        .map(|path| CandidateFile {
+                            path,
+                            database: true,
+                            discovered: None,
+                            reader_ref: None,
+                        }),
+                ),
+                GatewayUsageTool::Devin
+                | GatewayUsageTool::Minimax
+                | GatewayUsageTool::QoderIde
+                | GatewayUsageTool::QoderIdeCn => {
+                    // The root itself is the database; `session_files` never walks
+                    // it, so pricing must re-read that one file.
+                    if root.is_file() {
+                        files.push(CandidateFile {
+                            path: root.clone(),
+                            database: true,
+                            discovered: None,
+                            reader_ref: None,
+                        });
+                    }
                 }
+                GatewayUsageTool::Antigravity => {
+                    // Usage comes from `conversations/<uuid>.db`, so the pricing
+                    // retry must read the same databases rather than the mirror.
+                    if let Ok(entries) = fs::read_dir(root.join("conversations")) {
+                        files.extend(
+                            entries
+                                .flatten()
+                                .map(|entry| entry.path())
+                                .filter(|path| {
+                                    path.extension().and_then(|value| value.to_str())
+                                        == Some("db")
+                                })
+                                .map(|path| CandidateFile {
+                                    path,
+                                    database: true,
+                                    discovered: None,
+                                    reader_ref: None,
+                                }),
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     // Database records retain the same precedence as ordinary native sync.
-    files.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-    files.dedup();
+    files.sort_by(|left, right| {
+        left.database
+            .cmp(&right.database)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    files.dedup_by(|left, right| left.path == right.path && left.database == right.database);
     if files.is_empty() {
         return Ok(0);
     }
     let files = files
         .into_iter()
-        .map(|(path, database)| {
-            let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-            let source_id = if database {
+        .map(|file| {
+            let (size, modified) = match file.discovered {
+                Some(values) => values,
+                None => {
+                    let metadata =
+                        fs::metadata(&file.path).map_err(|error| error.to_string())?;
+                    (metadata.len(), modified_nanos(&metadata))
+                }
+            };
+            let source_id = if file.database {
                 format!(
                     "{}:database:{:x}",
                     cli_key.as_str(),
-                    Sha256::digest(path.to_string_lossy().as_bytes())
+                    Sha256::digest(file.path.to_string_lossy().as_bytes())
                 )
             } else {
-                format!("{}:{}", cli_key.as_str(), source_identity(cli_key, &path))
+                format!(
+                    "{}:{}",
+                    cli_key.as_str(),
+                    source_identity(cli_key, &file.path)
+                )
             };
-            let wal_stamp = if database {
-                let mut wal_path = path.as_os_str().to_os_string();
+            let wal_stamp = if file.database {
+                let mut wal_path = file.path.as_os_str().to_os_string();
                 wal_path.push("-wal");
                 fs::metadata(PathBuf::from(wal_path))
                     .ok()
@@ -249,11 +345,12 @@ pub(super) fn reconcile_session_costs(
             };
             Ok(SourceStamp {
                 source_id,
-                path,
-                size: metadata.len(),
-                modified: modified_nanos(&metadata),
-                database,
+                path: file.path,
+                size,
+                modified,
+                database: file.database,
                 wal_stamp,
+                reader_ref: file.reader_ref,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -311,8 +408,30 @@ pub(super) fn reconcile_session_costs(
                 records,
                 ..Default::default()
             }
+        } else if let (Some(session), Some((root_id, rel_path))) =
+            (reader.as_deref_mut(), file.reader_ref.as_ref())
+        {
+            // Reader-backed tool: reopen the transcript through its session.
+            let stream = session.open_read(root_id, rel_path).map_err(|error| {
+                format!(
+                    "Reader could not reopen {} for pricing: {error}",
+                    file.path.display()
+                )
+            })?;
+            parsers::parse_file_from_reader(
+                cli_key,
+                &file.path,
+                stream.into_buf_read(),
+                dynamic_labels,
+                (file.modified / 1_000_000_000) as i64,
+            )?
         } else {
-            parsers::parse_file(cli_key, &file.path, (file.modified / 1_000_000_000) as i64)?
+            parsers::parse_file_with_dynamic_labels(
+                cli_key,
+                &file.path,
+                dynamic_labels,
+                (file.modified / 1_000_000_000) as i64,
+            )?
         };
         // Desktop audit fallbacks intentionally remain pending to discover a
         // later transcript. Their final result records can still be priced.

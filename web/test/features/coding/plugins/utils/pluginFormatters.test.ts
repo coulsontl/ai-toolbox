@@ -7,8 +7,11 @@ import {
   buildPluginQuotaRows,
   getPluginKindCategory,
   getPluginPageTitle,
+  isAgentPluginKind,
   isChinaMirrorRegistry,
   isMeaningfulExpiryDate,
+  isProviderPluginKind,
+  isReaderPluginKind,
   pluginModelSupportsChat,
   redactPluginLog,
 } from '../../../../../features/coding/plugins/utils/pluginFormatters.ts';
@@ -172,6 +175,19 @@ test('getPluginKindCategory treats an empty market kind as provider', () => {
   assert.equal(getPluginKindCategory('middleware'), 'middleware');
   assert.equal(getPluginKindCategory('both'), 'both');
   assert.equal(getPluginKindCategory('page'), 'page');
+});
+
+test('getPluginKindCategory recognizes reader plugins', () => {
+  assert.equal(getPluginKindCategory('reader'), 'reader');
+  assert.equal(getPluginKindCategory(' Reader '), 'reader');
+  assert.equal(getPluginKindCategory('unknown'), 'unknown');
+});
+
+test('reader kind helpers stay mutually exclusive with legacy kinds', () => {
+  assert.equal(isReaderPluginKind('reader'), true);
+  assert.equal(isReaderPluginKind('provider'), false);
+  assert.equal(isAgentPluginKind('reader'), false);
+  assert.equal(isProviderPluginKind('reader'), false);
 });
 
 test('getPluginPageTitle uses the language, its family, then the plain title', () => {
