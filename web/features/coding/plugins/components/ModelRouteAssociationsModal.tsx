@@ -35,6 +35,7 @@ import {
   modelRouteConditionOperatorLabel,
   modelRouteDeveloperLabel,
   resolveModelRouteDeveloper,
+  sortModelRouteTargets,
   targetWhenFromDraft,
   validateModelRouteTargetWhen,
   type ModelRouteConditionDraft,
@@ -437,7 +438,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     lastInitRef.current = route.id;
     setStrategy(route.loadBalancerStrategy);
     setStickyMode(route.stickyMode);
-    setTargets(route.targets.map((target) => ({
+    setTargets(sortModelRouteTargets(route.targets.map((target) => ({
       key: nextKey(),
       id: target.id,
       providerId: target.providerId,
@@ -446,7 +447,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       weight: target.weight,
       enabled: target.enabled,
       when: draftFromTargetWhen(target.when),
-    })));
+    }))));
     setPreviewFilter('');
     setSaving(false);
     setFormError(null);
@@ -526,6 +527,21 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     setTargets((current) => current.map((target) => (
       target.key === key ? { ...target, ...patch } : target
     )));
+  };
+
+  const reorderTargets = () => {
+    setTargets((current) => {
+      const sorted = sortModelRouteTargets(current);
+      const unchanged = sorted.length === current.length
+        && sorted.every((item, index) => item === current[index]);
+      return unchanged ? current : sorted;
+    });
+  };
+
+  // Defer blur sorting past rc-input-number's wrapper onBlur, which flushes
+  // out-of-range values via onChange after the inner <input> onBlur fires.
+  const scheduleReorderTargets = () => {
+    queueMicrotask(reorderTargets);
   };
 
   const clearConditionError = (key: string) => {
@@ -625,11 +641,15 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     if (!route) {
       return;
     }
-    if (targets.some((target) => !target.providerId || !target.targetModel.trim())) {
+    const orderedTargets = sortModelRouteTargets(targets);
+    if (orderedTargets.some((target, index) => target !== targets[index])) {
+      setTargets(orderedTargets);
+    }
+    if (orderedTargets.some((target) => !target.providerId || !target.targetModel.trim())) {
       setFormError(t('plugins.routes.editor.targetIncomplete'));
       return;
     }
-    if (targets.some((target) => (
+    if (orderedTargets.some((target) => (
       !Number.isFinite(target.weight) || target.weight < 1 || target.weight > 1000
     ))) {
       setFormError(t('plugins.routes.editor.weightRange'));
@@ -640,8 +660,8 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     const nextExpandedConditionKeys = new Set(expandedConditionKeys);
     let firstConditionFormError: string | null = null;
     let firstErrorTargetKey: string | null = null;
-    for (let index = 0; index < targets.length; index += 1) {
-      const target = targets[index];
+    for (let index = 0; index < orderedTargets.length; index += 1) {
+      const target = orderedTargets[index];
       if (!target.when.enabled) {
         continue;
       }
@@ -690,7 +710,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
         modelId: route.modelId,
         loadBalancerStrategy: strategy,
         stickyMode,
-        targets: targets.map((target) => ({
+        targets: orderedTargets.map((target) => ({
           id: target.id,
           pluginSpec: providerById.get(target.providerId)?.spec || undefined,
           providerId: target.providerId,
@@ -940,6 +960,8 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       onChange={(value) => updateTarget(target.key, {
                         priority: typeof value === 'number' ? value : 0,
                       })}
+                      onBlur={scheduleReorderTargets}
+                      onPressEnter={reorderTargets}
                     />
                     <InputNumber
                       className={styles.numberInput}
@@ -951,6 +973,8 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       onChange={(value) => updateTarget(target.key, {
                         weight: typeof value === 'number' ? value : 1,
                       })}
+                      onBlur={scheduleReorderTargets}
+                      onPressEnter={reorderTargets}
                     />
                     <div className={styles.targetConditionCell}>
                       <Tooltip

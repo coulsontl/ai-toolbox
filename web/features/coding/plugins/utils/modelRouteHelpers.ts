@@ -479,6 +479,22 @@ const normalizeWeight = (weight: number): number =>
   Number.isFinite(weight) ? Math.max(1, Math.round(weight)) : 1;
 
 /**
+ * Order upstream rules the way the router evaluates them: lower priority first,
+ * then higher weight within the same priority. Equal priority and weight keep
+ * their existing relative order.
+ */
+export function sortModelRouteTargets<
+  T extends Pick<ModelRouteWeightedTarget, 'priority' | 'weight'>,
+>(targets: readonly T[]): T[] {
+  return [...targets].sort((left, right) => {
+    if (left.priority !== right.priority) {
+      return left.priority - right.priority;
+    }
+    return normalizeWeight(right.weight) - normalizeWeight(left.weight);
+  });
+}
+
+/**
  * Group rules by priority and compute each rule's share of the enabled weight.
  *
  * Disabled rules render at `null` percent and never contribute to the

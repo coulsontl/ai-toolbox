@@ -44,6 +44,7 @@ import {
   pricingDraftFromResolved,
   pricingDraftsEqual,
   resolveModelRouteDeveloper,
+  sortModelRouteTargets,
   targetWhenFromDraft,
   validateModelRouteTargetWhen,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
@@ -357,6 +358,28 @@ test('filterModelRoutes applies the enabled and disabled status segments', () =>
     ['off'],
   );
   assert.equal(filterModelRoutes(routes, { status: 'all' }).length, 2);
+});
+
+test('sortModelRouteTargets orders by priority asc, then weight desc, keeping ties stable', () => {
+  const original = [
+    { id: 'p1-w100', priority: 1, weight: 100, enabled: true },
+    { id: 'p0-w50-a', priority: 0, weight: 50, enabled: true },
+    { id: 'p0-w200-off', priority: 0, weight: 200, enabled: false },
+    { id: 'p0-w50-b', priority: 0, weight: 50, enabled: true },
+    { id: 'p1-w300', priority: 1, weight: 300, enabled: true },
+  ];
+
+  const sorted = sortModelRouteTargets(original);
+
+  assert.deepEqual(
+    sorted.map((target) => target.id),
+    ['p0-w200-off', 'p0-w50-a', 'p0-w50-b', 'p1-w300', 'p1-w100'],
+  );
+  // Does not mutate the caller's array.
+  assert.deepEqual(
+    original.map((target) => target.id),
+    ['p1-w100', 'p0-w50-a', 'p0-w200-off', 'p0-w50-b', 'p1-w300'],
+  );
 });
 
 test('computePriorityWeightPreview groups by priority and ignores disabled weight', () => {
