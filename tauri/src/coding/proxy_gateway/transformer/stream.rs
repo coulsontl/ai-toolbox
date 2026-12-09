@@ -1789,7 +1789,7 @@ fn anthropic_replaceable_usage_keys(usage: &Value) -> BTreeSet<String> {
 ///
 /// Anthropic defines `message_delta.usage` as the cumulative total, but
 /// Anthropic-compatible providers disagree on what `message_start` carries:
-/// some report the whole context window there (26,161) and the
+/// some report the whole context window there (e.g. 26,161) and the
 /// corrected fresh input only in `message_delta` (6,737 + 51,968 cached).
 /// A block is treated atomically: its `input_tokens` decides whether the block
 /// is adopted, so fresh and cached counts never come from two different

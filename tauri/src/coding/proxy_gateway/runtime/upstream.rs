@@ -10711,7 +10711,7 @@ fn append_json_string_field(value: &mut Value, field: &str, suffix: &str) {
 /// `message_delta.usage` is the cumulative total for the whole message, so a
 /// positive `input_tokens` there replaces the `message_start` input and cache
 /// counts instead of merging field-by-field. Compatible providers rely on this:
-/// some upstreams report the whole context window in `message_start` (26,161) and the
+/// some report the whole context window in `message_start` (26,161) and the
 /// corrected fresh input only in the final delta (6,737 + 51,968 cached).
 ///
 /// A block that reports `input_tokens: 0` (placeholder) or a larger stale count

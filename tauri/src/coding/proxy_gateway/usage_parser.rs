@@ -470,8 +470,8 @@ impl SseUsageCollector {
 /// cumulative input count.
 ///
 /// Anthropic defines `message_delta.usage` as the total for the whole message,
-/// while `message_start` may carry only a context estimate (some upstreams report the
-/// full window there and the corrected fresh input at the end). Such a block
+/// while `message_start` may carry only a context estimate (some upstreams report
+/// the full window there and the corrected fresh input at the end). Such a block
 /// must replace the accumulated input/cache counts instead of max-merging with
 /// them; a delta without a positive `input_tokens` (the official shape) leaves
 /// the `message_start` numbers alone.

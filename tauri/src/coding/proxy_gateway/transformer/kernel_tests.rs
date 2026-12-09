@@ -7498,7 +7498,7 @@ data: {"type":"message_stop"}
 
 #[test]
 fn anthropic_smaller_delta_input_corrects_context_estimate() {
-    // Some upstreams report it differently: `message_start` reports the whole context window
+    // Some upstreams report the whole context window in `message_start`
     // (26,161) while `message_delta` carries the corrected fresh input (6,737)
     // plus the real cache read count. The correction and its cache counters must
     // win together, otherwise the cache hit rate is undercounted.
