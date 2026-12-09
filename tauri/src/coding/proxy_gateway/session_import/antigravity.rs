@@ -398,6 +398,7 @@ pub(super) fn sync_databases(
             pending: false,
             records: old_state.records.clone(),
             codex_snapshots: Vec::new(),
+            ..Default::default()
         };
         let (state, changes) =
             super::persist_records(db, &source_id, next_state, records, claims, now)?;

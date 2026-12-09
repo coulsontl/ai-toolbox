@@ -276,6 +276,7 @@ pub(super) fn sync_database(
         pending,
         records: old_state.records.clone(),
         codex_snapshots: Vec::new(),
+        ..Default::default()
     };
     let mut result = super::GatewaySessionUsageImportResult {
         scanned_files: 1,

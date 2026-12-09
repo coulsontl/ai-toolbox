@@ -4525,3 +4525,720 @@ fn scoped_envelope_lookup_stays_bounded_with_large_mixed_history() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn qoder_splits_app_and_cli_turns_by_business_identity_ignoring_entrypoint() {
+    let root = tempfile::tempdir().unwrap();
+    let projects = root.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+
+    // Both turns carry `entrypoint: "cli"`, so only `businessIdentity.product`
+    // separates Qoder Desktop App (`qoder_ide`) from Qoder CLI (`qodercli`).
+    // A tool-result `user` row omits `businessIdentity` and must preserve the
+    // owning turn's product instead of resetting it to CLI.
+    write_jsonl(
+        &projects.join("mixed-turns.jsonl"),
+        &[
+            json!({
+                "type": "user",
+                "sessionId": "sess-shared",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "app", "type": "agent"},
+                "cwd": "D:/work/app-repo",
+                "timestamp": &relative_iso_timestamp(60),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-shared",
+                "cwd": "D:/work/app-repo",
+                "timestamp": &relative_iso_timestamp(55),
+                "message": {
+                    "model": "qmodel-app",
+                    "usage": {
+                        "request_id": "req-app-1",
+                        "input_tokens": 500,
+                        "output_tokens": 50,
+                        "cache_read_input_tokens": 100,
+                        "credits": 1.25
+                    }
+                }
+            }),
+            // Tool result user row without `businessIdentity` stays attributed to `app`.
+            json!({
+                "type": "user",
+                "sessionId": "sess-shared",
+                "entrypoint": "cli",
+                "timestamp": &relative_iso_timestamp(50),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-shared",
+                "cwd": "D:/work/app-repo",
+                "timestamp": &relative_iso_timestamp(45),
+                "message": {
+                    "model": "qmodel-app",
+                    "usage": {
+                        "request_id": "req-app-2",
+                        "input_tokens": 300,
+                        "output_tokens": 30,
+                        "credits": 0.75
+                    }
+                }
+            }),
+            // Explicit CLI turn switches attribution to `qodercli`.
+            json!({
+                "type": "user",
+                "sessionId": "sess-shared",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "cli", "type": "agent"},
+                "cwd": "D:/work/cli-repo",
+                "timestamp": &relative_iso_timestamp(30),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-shared",
+                "cwd": "D:/work/cli-repo",
+                "timestamp": &relative_iso_timestamp(25),
+                "message": {
+                    "model": "qmodel-cli",
+                    "usage": {
+                        "request_id": "req-cli-1",
+                        "input_tokens": 200,
+                        "output_tokens": 20,
+                        "credits": 0.50
+                    }
+                }
+            }),
+        ],
+    );
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.inserted_records, 3);
+
+    let app_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIde)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(app_summary.total_requests, 2);
+    assert_eq!(app_summary.total_input_tokens, 700);
+    assert_eq!(app_summary.total_output_tokens, 80);
+    assert_eq!(app_summary.total_cache_read_tokens, 100);
+
+    let cli_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(cli_summary.total_requests, 1);
+    assert_eq!(cli_summary.total_input_tokens, 200);
+    assert_eq!(cli_summary.total_output_tokens, 20);
+
+    // CN edition splits into `qoder_ide_cn` / `qodercli_cn` without leaking into international.
+    let cn_root = tempfile::tempdir().unwrap();
+    let cn_projects = cn_root.path().join("projects");
+    fs::create_dir_all(&cn_projects).unwrap();
+    write_jsonl(
+        &cn_projects.join("cn-app.jsonl"),
+        &[
+            json!({
+                "type": "user",
+                "sessionId": "sess-cn-app",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "app"},
+                "timestamp": &relative_iso_timestamp(20),
+            }),
+            qoder_cli_assistant("req-cn-app", "dfmodel", 0.4, &relative_iso_timestamp(15)),
+        ],
+    );
+    run_sync(&db, GatewayUsageTool::QoderCliCn, &cn_projects);
+    let cn_app_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIdeCn)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(cn_app_summary.total_requests, 1);
+}
+
+#[test]
+fn qoder_legacy_transcripts_without_business_identity_fall_back_to_main_and_legacy_dbs() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+
+    // Fixture new `main.sqlite` with session metadata + lazy `turn_credits`
+    // (must enrich missing cwd/model and attribute App sessions, never double-count).
+    let main_db = dir.path().join("main.sqlite");
+    Connection::open(&main_db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE chat_sessions (
+                session_id TEXT PRIMARY KEY,
+                session_kind TEXT,
+                cwd TEXT,
+                model TEXT
+             );
+             CREATE TABLE chat_session_messages (
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                turn_id TEXT,
+                role TEXT,
+                turn_credits REAL,
+                turn_credits_request_set_id TEXT,
+                PRIMARY KEY (session_id, message_id)
+             );
+             INSERT INTO chat_sessions VALUES ('sess-main-app', 'standard', 'D:/work/from-main-db', 'hmodel');
+             INSERT INTO chat_session_messages VALUES ('sess-main-app', 'm-1', 't-1', 'assistant', 9.99, 'reqset-1');",
+        )
+        .unwrap();
+
+    // Fixture legacy `local.db` with an older App session and one request already imported there.
+    let now = Utc::now().timestamp();
+    let legacy_db = dir.path().join("local.db");
+    Connection::open(&legacy_db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE chat_session (session_id TEXT PRIMARY KEY, cwd TEXT);
+             CREATE TABLE chat_message (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                request_id TEXT,
+                token_info TEXT,
+                model_info TEXT,
+                gmt_create INTEGER
+             );
+             INSERT INTO chat_session VALUES ('sess-legacy-app', 'D:/work/legacy-app');
+             INSERT INTO chat_message VALUES (
+                'old-msg-1', 'sess-legacy-app', 'req-overlap',
+                '{{\"prompt_tokens\":400,\"completion_tokens\":40,\"cached_tokens\":0}}',
+                '{{\"model_key\":\"legacy-model\"}}', {}
+             );",
+            (now - 120) * 1000
+        ))
+        .unwrap();
+
+    // 1. Historical transcript with NO `businessIdentity`, NO `cwd`, NO `model`,
+    //    matching `main.sqlite.chat_sessions` -> `qoder_ide` with enriched cwd/model.
+    write_jsonl(
+        &projects.join("old-main.jsonl"),
+        &[
+            json!({"type": "user", "sessionId": "sess-main-app", "entrypoint": "cli", "timestamp": &relative_iso_timestamp(40)}),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-main-app",
+                "timestamp": &relative_iso_timestamp(35),
+                "message": {"usage": {"request_id": "req-main-1", "input_tokens": 100, "output_tokens": 10, "credits": 1.5}}
+            }),
+        ],
+    );
+    // 2. Historical transcript matching legacy `local.db`: `req-overlap` must
+    //    be skipped (already in `local.db`), while `req-legacy-only` routes to `qoder_ide`.
+    write_jsonl(
+        &projects.join("old-legacy.jsonl"),
+        &[
+            json!({"type": "user", "sessionId": "sess-legacy-app", "entrypoint": "cli", "timestamp": &relative_iso_timestamp(30)}),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-legacy-app",
+                "timestamp": &relative_iso_timestamp(28),
+                "message": {"model": "legacy-model", "usage": {"request_id": "req-overlap", "input_tokens": 400, "output_tokens": 40}}
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-legacy-app",
+                "timestamp": &relative_iso_timestamp(25),
+                "message": {"model": "legacy-model", "usage": {"request_id": "req-legacy-only", "input_tokens": 250, "output_tokens": 25}}
+            }),
+        ],
+    );
+    // 3. Historical transcript absent from both DBs -> remains `qodercli`.
+    write_jsonl(
+        &projects.join("old-cli.jsonl"),
+        &[
+            json!({"type": "user", "sessionId": "sess-pure-cli", "entrypoint": "cli", "timestamp": &relative_iso_timestamp(20)}),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-pure-cli",
+                "timestamp": &relative_iso_timestamp(15),
+                "message": {"model": "cli-model", "usage": {"request_id": "req-cli-old", "input_tokens": 150, "output_tokens": 15}}
+            }),
+        ],
+    );
+
+    let ctx = qoder_context::load_context_from_paths(&[main_db], &[legacy_db.clone()]);
+    let mut contexts = HashMap::new();
+    contexts.insert(GatewayUsageTool::QoderCli, ctx);
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = sync_sources_with_qoder_contexts(
+        &db,
+        &[
+            (GatewayUsageTool::QoderIde, legacy_db),
+            (GatewayUsageTool::QoderCli, projects),
+        ],
+        now,
+        contexts,
+    )
+    .unwrap();
+    assert_eq!(result.failed_files, 0);
+
+    // `qoder_ide` holds: 1 row from legacy `local.db` (`req-overlap`) + 1 from
+    // `sess-main-app` + 1 from `sess-legacy-app` (`req-legacy-only`) = 3 calls.
+    // `req-overlap` was NOT double counted, and `main.sqlite.turn_credits` did
+    // not synthesize a duplicate row.
+    let ide_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIde)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(ide_summary.total_requests, 3);
+    assert_eq!(ide_summary.total_input_tokens, 750);
+    assert_eq!(ide_summary.total_output_tokens, 75);
+
+    // Enriched `cwd` and `model` from `main.sqlite.chat_sessions`.
+    let (enriched_model, enriched_project): (String, Option<String>) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT model, project_path FROM proxy_request_logs
+                 WHERE request_id = 'SESSION:qodercli:sess-main-app:request:req-main-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(enriched_model, "hmodel");
+    assert_eq!(enriched_project.as_deref(), Some("D:/work/from-main-db"));
+
+    // Unmatched historical transcript stays under `qodercli`.
+    let cli_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(cli_summary.total_requests, 1);
+    assert_eq!(cli_summary.total_input_tokens, 150);
+}
+
+#[test]
+fn qoder_fork_run_logs_collect_background_usage_with_attribution_and_dedupe() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir.path().join("logs").join("runs").join("run-001");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    // Main transcripts establish session ownership (`sess-app` -> `qoder_ide`,
+    // `sess-cli` -> `qodercli`) and one existing request (`req-main-dup`).
+    write_jsonl(
+        &projects.join("sessions.jsonl"),
+        &[
+            json!({
+                "type": "user",
+                "sessionId": "sess-app",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "app"},
+                "cwd": "D:/work/app-proj",
+                "timestamp": &relative_iso_timestamp(120),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-app",
+                "cwd": "D:/work/app-proj",
+                "timestamp": &relative_iso_timestamp(115),
+                "message": {"model": "qfmodel", "usage": {"request_id": "req-main-dup", "input_tokens": 100, "output_tokens": 10}}
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "sess-cli",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "cli"},
+                "cwd": "D:/work/cli-proj",
+                "timestamp": &relative_iso_timestamp(100),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-cli",
+                "cwd": "D:/work/cli-proj",
+                "timestamp": &relative_iso_timestamp(95),
+                "message": {"model": "qfmodel", "usage": {"request_id": "req-cli-main", "input_tokens": 100, "output_tokens": 10}}
+            }),
+        ],
+    );
+
+    // `skill_evolution_suggestions` aligns millisecond-accurately with the
+    // `skill-evolution-fork` log line below.
+    let skill_ts = Utc::now().timestamp() - 60;
+    let skill_ts_iso = chrono::DateTime::from_timestamp(skill_ts, 250_000_000)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let compact_ts_iso = relative_iso_timestamp(80);
+    let suggest_ts_iso = relative_iso_timestamp(70);
+
+    let main_db = dir.path().join("main.sqlite");
+    Connection::open(&main_db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, cwd TEXT, model TEXT);
+             CREATE TABLE skill_evolution_suggestions (
+                id TEXT PRIMARY KEY,
+                source_session_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             INSERT INTO chat_sessions VALUES ('sess-app', 'D:/work/app-proj', 'qfmodel');
+             INSERT INTO skill_evolution_suggestions VALUES ('sug-1', 'sess-app', {});",
+            skill_ts * 1000 + 260
+        ))
+        .unwrap();
+
+    let log_content = [
+        format!("{compact_ts_iso} INFO  fork.agent.completed fork_label=\"compact\" session=sess-app prompt_id=p-1 request_id=fork-req-compact model=qfmodel input_tokens=1000 output_tokens=80 cache_read_input_tokens=600"),
+        // Same request_id in `[ForkCompletionBilling]` merges without double counting; summary line is skipped.
+        format!("{compact_ts_iso} INFO  debug.message [ForkCompletionBilling] request_id=fork-req-compact input_tokens=1000 output_tokens=80 cache_read_input_tokens=600 credits=missing"),
+        format!("{compact_ts_iso} INFO  debug.message [ForkCompletionBilling] summary total_requests=1 total_input_tokens=1000 credits=missing"),
+        // Prompt suggestion belongs to the CLI session.
+        format!("{suggest_ts_iso} INFO  fork.agent.completed fork_label=\"prompt_suggestion\" session=sess-cli prompt_id=p-2 request_id=fork-req-suggest model=qfmodel input_tokens=400 output_tokens=40 cache_read_input_tokens=100"),
+        // Skill evolution fork omits `session`, resolved via `skill_evolution_suggestions.created_at`.
+        format!("{skill_ts_iso} INFO  fork.agent.completed fork_label=\"skill-evolution-fork\" request_id=fork-req-skill model=qfmodel input_tokens=500 output_tokens=50 cache_read_input_tokens=200"),
+        // Duplicate of a main transcript `request_id` must be skipped by cross-source dedupe.
+        format!("{suggest_ts_iso} INFO  fork.agent.completed fork_label=\"compact\" session=sess-app request_id=req-main-dup model=qfmodel input_tokens=100 output_tokens=10 cache_read_input_tokens=0"),
+    ]
+    .join("\n");
+    fs::write(run_dir.join("qodercli.log"), log_content).unwrap();
+
+    let ctx = qoder_context::load_context_from_paths(&[main_db], &[]);
+    let mut contexts = HashMap::new();
+    contexts.insert(GatewayUsageTool::QoderCli, ctx.clone());
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let now = Utc::now().timestamp();
+    let first = sync_sources_with_qoder_contexts(
+        &db,
+        &[(GatewayUsageTool::QoderCli, projects.clone())],
+        now,
+        contexts,
+    )
+    .unwrap();
+    assert_eq!(first.failed_files, 0);
+    // 2 transcript calls + 3 unique fork calls = 5 total (duplicate `req-main-dup` & billing summary skipped).
+    assert_eq!(first.inserted_records, 5);
+
+    // `qoder_ide`: 1 main (`100/10`) + `compact` (`400 fresh + 600 cr / 80`) + `skill-evolution-fork` (`300 fresh + 200 cr / 50`) = 3 calls.
+    let ide_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIde)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(ide_summary.total_requests, 3);
+    assert_eq!(ide_summary.total_input_tokens, 800);
+    assert_eq!(ide_summary.total_output_tokens, 140);
+    assert_eq!(ide_summary.total_cache_read_tokens, 800);
+
+    // Verify `skill-evolution-fork` inherited `source_session_id` and `project_path`.
+    let (skill_session, skill_project, skill_app): (String, Option<String>, String) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT session_id, project_path, app_type FROM proxy_request_logs
+                 WHERE request_id LIKE '%:request:fork-req-skill'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(skill_session, "sess-app");
+    assert_eq!(skill_project.as_deref(), Some("D:/work/app-proj"));
+    assert_eq!(skill_app, "qoder_ide");
+
+    // `qodercli`: 1 main (`100/10`) + `prompt_suggestion` (`300 fresh + 100 cr / 40`) = 2 calls.
+    let cli_summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(cli_summary.total_requests, 2);
+    assert_eq!(cli_summary.total_input_tokens, 400);
+    assert_eq!(cli_summary.total_output_tokens, 50);
+    assert_eq!(cli_summary.total_cache_read_tokens, 100);
+
+    // Second sync with unchanged run logs must skip scanning the run file (single watermark state).
+    let mut contexts_2 = HashMap::new();
+    contexts_2.insert(GatewayUsageTool::QoderCli, ctx);
+    let second = sync_sources_with_qoder_contexts(
+        &db,
+        &[(GatewayUsageTool::QoderCli, projects)],
+        now + 10,
+        contexts_2,
+    )
+    .unwrap();
+    assert_eq!(second.inserted_records, 0);
+    assert_eq!(second.updated_records, 0);
+    assert_eq!(second.scanned_files, 1, "only the transcript file is enumerated; unchanged fork run is skipped");
+}
+
+#[test]
+fn qoder_reclassifies_existing_and_archived_history_from_qodercli_to_qoder_ide() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+
+    let live_ts = Utc::now().timestamp() - 60;
+    let archived_ts = Utc::now().timestamp() - 40 * 86400;
+    let live_iso = chrono::DateTime::from_timestamp(live_ts, 0)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let archived_iso = chrono::DateTime::from_timestamp(archived_ts, 0)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let file = projects.join("history-app.jsonl");
+    write_jsonl(
+        &file,
+        &[
+            json!({
+                "type": "user",
+                "sessionId": "sess-hist-app",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "app"},
+                "cwd": "D:/work/hist-repo",
+                "timestamp": &archived_iso,
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-hist-app",
+                "cwd": "D:/work/hist-repo",
+                "timestamp": &archived_iso,
+                "message": {"model": "qfmodel", "usage": {"request_id": "req-archived", "input_tokens": 300, "output_tokens": 30, "credits": 2.5}}
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "sess-hist-app",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "app"},
+                "cwd": "D:/work/hist-repo",
+                "timestamp": &live_iso,
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-hist-app",
+                "cwd": "D:/work/hist-repo",
+                "timestamp": &live_iso,
+                "message": {"model": "qfmodel", "usage": {"request_id": "req-live", "input_tokens": 200, "output_tokens": 20, "credits": 1.25}}
+            }),
+        ],
+    );
+
+    // Seed the database as an older revision (v5) would have written it:
+    // both records filed under `qodercli`, with `req-archived` already pruned
+    // into `usage_daily_rollups` and `req-live` still in `proxy_request_logs`.
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let parsed_now = parsers::parse_file(GatewayUsageTool::QoderCli, &file, live_ts).unwrap();
+    assert_eq!(parsed_now.records.len(), 2);
+
+    let source_id = format!("qodercli:{}", source_identity(GatewayUsageTool::QoderCli, &file));
+    let metadata = fs::metadata(&file).unwrap();
+    let mut old_state = SourceState {
+        parser_revision: 5,
+        modified_nanos: modified_nanos(&metadata),
+        size: metadata.len(),
+        ..Default::default()
+    };
+    db.with_conn(|conn| {
+        for mut rec in parsed_now.records {
+            rec.cli_key = GatewayUsageTool::QoderCli;
+            write_record(conn, &rec)?;
+            old_state.records.insert(
+                rec.request_id.clone(),
+                ImportedRecord {
+                    fingerprint: rec.fingerprint(),
+                    envelope_id: rec.usage.envelope_id.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        save_state(conn, &source_id, &old_state)?;
+        usage_stats::rollup_and_prune(conn, 30)
+    })
+    .unwrap();
+
+    // Before upgrade: 1 live detail row + 1 archived rollup, both under `qodercli` (2 total).
+    let live_rows = |db: &SqliteDbState| -> i64 {
+        db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| row.get(0))
+                .map_err(|error| error.to_string())
+        })
+        .unwrap()
+    };
+    assert_eq!(live_rows(&db), 1);
+    assert_eq!(count(&db), 2);
+    let before_cli = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(before_cli.total_requests, 2);
+
+    // Upgrade sync (revision 5 -> 6): reclassifies both live and archived rows
+    // in place from `qodercli` to `qoder_ide` with zero double counting.
+    let res = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(res.inserted_records, 0);
+    assert_eq!(res.updated_records, 2);
+    assert_eq!(live_rows(&db), 1, "live row updated in place rather than duplicated");
+    assert_eq!(count(&db), 2, "total count across live + archived remains conserved");
+
+    let after_cli = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(after_cli.total_requests, 0);
+
+    let after_ide = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIde)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(after_ide.total_requests, 2);
+    assert_eq!(after_ide.total_input_tokens, 500);
+    assert_eq!(after_ide.total_output_tokens, 50);
+
+    // Verify archived rollup credits moved cleanly to `qoder_ide` and left 0 on `qodercli`.
+    let (cli_rollup_credits, ide_rollup_credits): (f64, f64) = db
+        .with_conn(|conn| {
+            let cli: f64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(credits), 0) FROM usage_daily_rollups WHERE app_type = 'qodercli'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            let ide: f64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(credits), 0) FROM usage_daily_rollups WHERE app_type = 'qoder_ide'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok((cli, ide))
+        })
+        .unwrap();
+    assert!((cli_rollup_credits - 0.0).abs() < 1e-6);
+    assert!((ide_rollup_credits - 2.5).abs() < 1e-6);
+
+    // Subsequent sync is a pure no-op (no double migration).
+    let repeat = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(repeat.inserted_records, 0);
+    assert_eq!(repeat.updated_records, 0);
+}
+
+#[test]
+fn qoder_single_side_rebuild_preserves_sibling_rows_and_restores_split_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+
+    write_jsonl(
+        &projects.join("both.jsonl"),
+        &[
+            json!({
+                "type": "user",
+                "sessionId": "sess-split",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "app"},
+                "timestamp": &relative_iso_timestamp(50),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-split",
+                "timestamp": &relative_iso_timestamp(45),
+                "message": {"model": "qfmodel", "usage": {"request_id": "req-ide-side", "input_tokens": 120, "output_tokens": 12}}
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "sess-split",
+                "entrypoint": "cli",
+                "businessIdentity": {"product": "cli"},
+                "timestamp": &relative_iso_timestamp(30),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-split",
+                "timestamp": &relative_iso_timestamp(25),
+                "message": {"model": "qfmodel", "usage": {"request_id": "req-cli-side", "input_tokens": 80, "output_tokens": 8}}
+            }),
+        ],
+    );
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let now = Utc::now().timestamp();
+    run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(count(&db), 2);
+
+    // Rebuild only `qoder_ide` (with shared transcript root scanned):
+    // `qoder_ide` row is cleared and re-imported; `qodercli` row stays intact.
+    clear_imported_usage(&db, &["qoder_ide".to_string()]).unwrap();
+    assert_eq!(count(&db), 1, "only qoder_ide rows should be cleared");
+    sync_sources(&db, &[(GatewayUsageTool::QoderCli, projects.clone())], now, false).unwrap();
+    assert_eq!(count(&db), 2);
+    assert_eq!(
+        usage_stats::usage_summary(
+            &db,
+            None,
+            None,
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIde)),
+            true
+        )
+        .unwrap()
+        .total_requests,
+        1
+    );
+    assert_eq!(
+        usage_stats::usage_summary(
+            &db,
+            None,
+            None,
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+            true
+        )
+        .unwrap()
+        .total_requests,
+        1
+    );
+
+    // Rebuild only `qodercli`: `qoder_ide` row stays intact and is not re-inserted.
+    clear_imported_usage(&db, &["qodercli".to_string()]).unwrap();
+    assert_eq!(count(&db), 1, "only qodercli rows should be cleared");
+    sync_sources(&db, &[(GatewayUsageTool::QoderCli, projects)], now, false).unwrap();
+    assert_eq!(count(&db), 2);
+}

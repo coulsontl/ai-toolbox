@@ -252,6 +252,7 @@ pub(super) fn commit_prepared_agent(
         pending: next_pending,
         records: old_state.records.clone(),
         codex_snapshots: Vec::new(),
+        ..Default::default()
     };
     match persist_records(db, source_id, next_state, records, claimed_proxies, now) {
         Ok((state, changes)) => {

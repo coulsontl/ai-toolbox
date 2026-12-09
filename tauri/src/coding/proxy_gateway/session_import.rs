@@ -50,6 +50,8 @@ mod pi;
 mod plugin_agent;
 mod prime_agent;
 mod qoder_cli;
+mod qoder_context;
+mod qoder_fork_logs;
 mod qoder_ide;
 mod qwencode;
 mod reconciliation;
@@ -191,6 +193,11 @@ struct ImportedRecord {
     cost_repair: Option<cost_reconciliation::CostRepair>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
+    /// Stored `app_type` when it differs from the `source_id` tool prefix
+    /// (for example, a Qoder Desktop App turn parsed from a shared
+    /// `qodercli:file:...` transcript and filed under `qoder_ide`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_type: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -207,6 +214,11 @@ struct SourceState {
     pending: bool,
     records: BTreeMap<String, ImportedRecord>,
     codex_snapshots: Vec<parsers::CodexSnapshot>,
+    /// Per-run `(modified_nanos, size)` watermarks used by aggregated log
+    /// collectors (currently Qoder's `<tool>:fork_runs`) so thousands of run
+    /// directories stay inside one state row instead of bloating `load_states`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scanned_runs: BTreeMap<String, (u64, u64)>,
 }
 
 fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
@@ -536,7 +548,21 @@ pub async fn rebuild_session_usage_with_plugins(
         let db = db.clone();
         let cli_keys = cli_keys.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            cli_keys
+            let mut scan_keys = cli_keys;
+            // Rebuilding `qoder_ide` / `qoder_ide_cn` alone must also rescan
+            // the shared `.qoder/projects` (and `logs/runs`) tree because
+            // newer Qoder Desktop App sessions live there alongside CLI runs.
+            // `app_types` cleared below still only contains the user's selected
+            // tool, so CLI rows remain untouched.
+            for (ide_tool, cli_tool) in [
+                (GatewayUsageTool::QoderIde, GatewayUsageTool::QoderCli),
+                (GatewayUsageTool::QoderIdeCn, GatewayUsageTool::QoderCliCn),
+            ] {
+                if scan_keys.contains(&ide_tool) && !scan_keys.contains(&cli_tool) {
+                    scan_keys.push(cli_tool);
+                }
+            }
+            scan_keys
                 .into_iter()
                 .flat_map(|cli_key| {
                     default_session_roots(&db, cli_key)
@@ -737,6 +763,79 @@ fn create_rebuild_backup(db: &SqliteDbState) -> Result<(), String> {
     })
 }
 
+/// Shared Qoder transcript prefix (`qodercli` / `qodercli_cn`) whose state rows
+/// can hold records attributed to both CLI and Desktop App (`qoder_ide` /
+/// `qoder_ide_cn`).
+fn shared_qoder_state_prefix(app_type: &str) -> Option<&'static str> {
+    match app_type {
+        "qodercli" | "qoder_ide" => Some("qodercli"),
+        "qodercli_cn" | "qoder_ide_cn" => Some("qodercli_cn"),
+        _ => None,
+    }
+}
+
+/// Remove only records attributed to `target_app_type` from shared
+/// `<cli_prefix>:*` `usage_session_state` rows, resetting `parser_revision` and
+/// `scanned_runs` so the next sync re-imports the cleared side without touching
+/// the sibling side's ledger entries.
+fn prune_shared_qoder_state(
+    transaction: &rusqlite::Transaction<'_>,
+    cli_prefix: &str,
+    target_app_type: &str,
+    preserved: &mut HashMap<String, serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
+    let rows = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT s.id, json(s.data)
+                 FROM usage_session_state s
+                 WHERE s.id LIKE ?1",
+            )
+            .map_err(|error| error.to_string())?;
+        let mapped = statement
+            .query_map(params![format!("{cli_prefix}:%")], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    for (id, data) in rows {
+        let Ok(mut state) = serde_json::from_str::<SourceState>(&data) else {
+            continue;
+        };
+        let mut kept = BTreeMap::new();
+        for (record_id, record) in state.records {
+            let record_app_type = record.app_type.as_deref().unwrap_or(cli_prefix);
+            if record_app_type == target_app_type {
+                if let Some(proxy_id) = record.matched_proxy_id {
+                    preserved
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(
+                            record_id,
+                            serde_json::json!({ "matched_proxy_id": proxy_id }),
+                        );
+                }
+            } else {
+                kept.insert(record_id, record);
+            }
+        }
+        if kept.is_empty() {
+            transaction
+                .execute("DELETE FROM usage_session_state WHERE id = ?1", params![id])
+                .map_err(|error| error.to_string())?;
+        } else {
+            state.records = kept;
+            state.parser_revision = 0;
+            state.scanned_runs.clear();
+            save_state(transaction, &id, &state)?;
+        }
+    }
+    Ok(())
+}
+
 fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), String> {
     db.with_conn_mut(|conn| {
         let transaction = conn.transaction().map_err(|error| error.to_string())?;
@@ -768,43 +867,89 @@ fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), 
             // match under the file it came from.
             let mut preserved: HashMap<String, serde_json::Map<String, serde_json::Value>> =
                 HashMap::new();
-            {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT s.id, json(s.data)
-                         FROM usage_session_state s
-                         WHERE s.id LIKE ?1",
-                    )
-                    .map_err(|error| error.to_string())?;
-                let rows = statement
-                    .query_map(params![format!("{app_type}:%")], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(|error| error.to_string())?;
-                for row in rows {
-                    let (id, data) = row.map_err(|error| error.to_string())?;
-                    let Ok(state) = serde_json::from_str::<SourceState>(&data) else {
-                        continue;
-                    };
-                    for (record_id, record) in state.records {
-                        if let Some(proxy_id) = record.matched_proxy_id {
-                            preserved
-                                .entry(id.clone())
-                                .or_default()
-                                .insert(
-                                    record_id,
-                                    serde_json::json!({ "matched_proxy_id": proxy_id }),
-                                );
+            if let Some(cli_prefix) = shared_qoder_state_prefix(app_type) {
+                if app_type != cli_prefix {
+                    // Clearing `qoder_ide` / `qoder_ide_cn`: delete its own
+                    // database state rows AND prune its attributed records out
+                    // of the shared `qodercli:*` state rows.
+                    {
+                        let mut statement = transaction
+                            .prepare(
+                                "SELECT s.id, json(s.data)
+                                 FROM usage_session_state s
+                                 WHERE s.id LIKE ?1",
+                            )
+                            .map_err(|error| error.to_string())?;
+                        let rows = statement
+                            .query_map(params![format!("{app_type}:%")], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .map_err(|error| error.to_string())?;
+                        for row in rows {
+                            let (id, data) = row.map_err(|error| error.to_string())?;
+                            let Ok(state) = serde_json::from_str::<SourceState>(&data) else {
+                                continue;
+                            };
+                            for (record_id, record) in state.records {
+                                if let Some(proxy_id) = record.matched_proxy_id {
+                                    preserved
+                                        .entry(id.clone())
+                                        .or_default()
+                                        .insert(
+                                            record_id,
+                                            serde_json::json!({ "matched_proxy_id": proxy_id }),
+                                        );
+                                }
+                            }
+                        }
+                    }
+                    transaction
+                        .execute(
+                            "DELETE FROM usage_session_state WHERE id LIKE ?1",
+                            params![format!("{app_type}:%")],
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+                prune_shared_qoder_state(&transaction, cli_prefix, app_type, &mut preserved)?;
+            } else {
+                {
+                    let mut statement = transaction
+                        .prepare(
+                            "SELECT s.id, json(s.data)
+                             FROM usage_session_state s
+                             WHERE s.id LIKE ?1",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    let rows = statement
+                        .query_map(params![format!("{app_type}:%")], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|error| error.to_string())?;
+                    for row in rows {
+                        let (id, data) = row.map_err(|error| error.to_string())?;
+                        let Ok(state) = serde_json::from_str::<SourceState>(&data) else {
+                            continue;
+                        };
+                        for (record_id, record) in state.records {
+                            if let Some(proxy_id) = record.matched_proxy_id {
+                                preserved
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .insert(
+                                        record_id,
+                                        serde_json::json!({ "matched_proxy_id": proxy_id }),
+                                    );
+                            }
                         }
                     }
                 }
+                transaction
+                    .execute(
+                        "DELETE FROM usage_session_state WHERE id LIKE ?1",
+                        params![format!("{app_type}:%")],
+                    )
+                    .map_err(|error| error.to_string())?;
             }
-            transaction
-                .execute(
-                    "DELETE FROM usage_session_state WHERE id LIKE ?1",
-                    params![format!("{app_type}:%")],
-                )
-                .map_err(|error| error.to_string())?;
             let mut insert = transaction
                 .prepare(
                     "INSERT OR REPLACE INTO usage_session_state (id, data, created_at, updated_at)
@@ -2136,6 +2281,16 @@ fn scan_rebuild_sources(
                 )
             })?;
             scanned += files.len();
+            if is_qoder_cli(tool) {
+                if let Some(runs_dir) = qoder_fork_runs_dir_for_sources(sources, tool) {
+                    if let Ok(entries) = fs::read_dir(&runs_dir) {
+                        scanned += entries
+                            .flatten()
+                            .filter(|entry| entry.path().join("qodercli.log").is_file())
+                            .count();
+                    }
+                }
+            }
             continue;
         }
 
@@ -2282,7 +2437,98 @@ fn read_dynamic_labels_from_session(
     }
 }
 
+/// Resolve `<config_dir>` when a Qoder transcript root is `<config_dir>/projects`.
+fn qoder_fork_config_dir_for_sources(
+    sources: &[(GatewayUsageTool, PathBuf)],
+    tool: GatewayUsageTool,
+) -> Option<PathBuf> {
+    sources
+        .iter()
+        .find(|(key, _)| *key == tool)
+        .and_then(|(_, root)| {
+            if root.file_name().is_some_and(|name| name == "projects") {
+                root.parent().map(Path::to_path_buf)
+            } else if root.join("logs").join("runs").is_dir() {
+                Some(root.clone())
+            } else {
+                None
+            }
+        })
+}
+
+fn qoder_fork_runs_dir_for_sources(
+    sources: &[(GatewayUsageTool, PathBuf)],
+    tool: GatewayUsageTool,
+) -> Option<PathBuf> {
+    qoder_fork_config_dir_for_sources(sources, tool)
+        .map(|config_dir| config_dir.join("logs").join("runs"))
+        .filter(|dir| dir.is_dir())
+}
+
+/// Extract the raw provider request id from a canonical `SESSION:...:<session>:request:<rid>`.
+fn extract_provider_request_id(canonical_request_id: &str) -> Option<&str> {
+    canonical_request_id
+        .rsplit_once(":request:")
+        .map(|(_, rid)| rid)
+        .filter(|rid| !rid.is_empty())
+}
+
+/// Load existing Qoder session ownership and known provider request IDs from
+/// SQLite so background fork logs can still resolve unchanged historical
+/// sessions and dedupe against previously imported transcript/IDE rows.
+fn load_existing_qoder_index(
+    db: &SqliteDbState,
+    cli_tool: GatewayUsageTool,
+    ownership: &mut qoder_fork_logs::SessionOwnershipMap,
+    known_requests: &mut HashSet<String>,
+) -> Result<(), String> {
+    let ide_tool = qoder_context::ide_tool_for(cli_tool);
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT request_id, app_type, session_id, project_path
+                 FROM proxy_request_logs
+                 WHERE data_source = 'session' AND app_type IN (?1, ?2)",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map(params![cli_tool.as_str(), ide_tool.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (req_id, app_type, session_id, project_path) =
+                row.map_err(|error| error.to_string())?;
+            if let Some(raw_rid) = extract_provider_request_id(&req_id) {
+                known_requests.insert(raw_rid.to_string());
+            }
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                let owner_tool = if app_type == ide_tool.as_str() {
+                    ide_tool
+                } else {
+                    cli_tool
+                };
+                ownership.entry(sid).or_insert((
+                    owner_tool,
+                    project_path.filter(|p| !p.trim().is_empty()),
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Test helper: sync without a plugin manager (no reader bindings).
+///
+/// Passes empty Qoder Desktop contexts so unit tests never accidentally read
+/// the developer machine's real `com.qoder*.app.stable/main.sqlite` or
+/// `local.db`; tests exercising Desktop context association use
+/// [`sync_sources_with_qoder_contexts`].
 #[cfg(test)]
 fn sync_sources(
     db: &SqliteDbState,
@@ -2291,7 +2537,7 @@ fn sync_sources(
     reports_rebuild_progress: bool,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let cli_keys = sources.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
-    sync_sources_core(
+    sync_sources_core_with_qoder_contexts(
         db,
         sources,
         &cli_keys,
@@ -2300,6 +2546,29 @@ fn sync_sources(
         true,
         None,
         None,
+        Some(HashMap::new()),
+    )
+}
+
+/// Test helper: sync with explicit fixture `QoderAppContext` per edition.
+#[cfg(test)]
+fn sync_sources_with_qoder_contexts(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    now: i64,
+    qoder_contexts: HashMap<GatewayUsageTool, qoder_context::QoderAppContext>,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    let cli_keys = sources.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
+    sync_sources_core_with_qoder_contexts(
+        db,
+        sources,
+        &cli_keys,
+        now,
+        false,
+        true,
+        None,
+        None,
+        Some(qoder_contexts),
     )
 }
 
@@ -2312,7 +2581,17 @@ fn sync_sources_with_agent_usage(
     now: i64,
     agents: &[AgentManifest],
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    sync_sources_core(db, sources, cli_keys, now, false, true, None, Some(agents))
+    sync_sources_core_with_qoder_contexts(
+        db,
+        sources,
+        cli_keys,
+        now,
+        false,
+        true,
+        None,
+        Some(agents),
+        Some(HashMap::new()),
+    )
 }
 
 /// Test seam for the two-phase import: explicit sources and agents, no plugin
@@ -2338,7 +2617,7 @@ fn sync_sources_with_plugins(
     plugins: Option<&PluginManagerState>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let cli_keys = sources.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
-    sync_sources_core(
+    sync_sources_core_with_qoder_contexts(
         db,
         sources,
         &cli_keys,
@@ -2347,6 +2626,7 @@ fn sync_sources_with_plugins(
         true,
         plugins,
         None,
+        Some(HashMap::new()),
     )
 }
 
@@ -2360,8 +2640,50 @@ fn sync_sources_core(
     plugins: Option<&PluginManagerState>,
     explicit_agents: Option<&[AgentManifest]>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
+    sync_sources_core_with_qoder_contexts(
+        db,
+        sources,
+        cli_keys,
+        now,
+        reports_rebuild_progress,
+        include_plugin_agents,
+        plugins,
+        explicit_agents,
+        None,
+    )
+}
+
+fn sync_sources_core_with_qoder_contexts(
+    db: &SqliteDbState,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    cli_keys: &[GatewayUsageTool],
+    now: i64,
+    reports_rebuild_progress: bool,
+    include_plugin_agents: bool,
+    plugins: Option<&PluginManagerState>,
+    explicit_agents: Option<&[AgentManifest]>,
+    qoder_contexts_override: Option<HashMap<GatewayUsageTool, qoder_context::QoderAppContext>>,
+) -> Result<GatewaySessionUsageImportResult, String> {
     let mut states = load_states(db)?;
     let mut claimed_proxies = claimed_proxies_from_states(&states);
+    // Preload Qoder Desktop metadata (`main.sqlite` + legacy `local.db`) once
+    // per edition so transcript parsing remains pure (for plugin readers) and
+    // background fork logs share the exact same attribution context.
+    let qoder_contexts = match qoder_contexts_override {
+        Some(map) => map,
+        None => {
+            let mut map = HashMap::new();
+            for (tool, _) in sources {
+                if is_qoder_cli(*tool) && !map.contains_key(tool) {
+                    map.insert(*tool, qoder_context::load_context(*tool));
+                }
+            }
+            map
+        }
+    };
+    let mut qoder_session_ownership =
+        HashMap::<GatewayUsageTool, qoder_fork_logs::SessionOwnershipMap>::new();
+    let mut qoder_known_requests = HashMap::<GatewayUsageTool, HashSet<String>>::new();
     // Antigravity needs all of its profiles at once to dedupe a conversation
     // UUID that appears in more than one of them, so the first source triggers
     // one sync over the whole set.
@@ -2653,26 +2975,43 @@ fn sync_sources_core(
                             })?;
                         let meta = stream.meta();
                         let (ledger_size, ledger_stamp) = (meta.size, meta.modified_nanos);
-                        let parsed = parsers::parse_file_from_reader(
+                        let parsed = parsers::parse_file_from_reader_with_qoder_context(
                             cli_key,
                             &path,
                             stream.into_buf_read(),
                             dynamic_labels.get(&cli_key),
+                            qoder_contexts.get(&cli_key),
                             fallback,
                         )?;
                         (ledger_size, ledger_stamp, parsed)
                     }
                     _ => {
                         let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-                        let parsed = parsers::parse_file_with_dynamic_labels(
+                        let parsed = parsers::parse_file_with_qoder_context(
                             cli_key,
                             &path,
                             dynamic_labels.get(&cli_key),
+                            qoder_contexts.get(&cli_key),
                             fallback,
                         )?;
                         (metadata.len(), modified_nanos(&metadata), parsed)
                     }
                 };
+            if is_qoder_cli(cli_key) {
+                let ownership = qoder_session_ownership.entry(cli_key).or_default();
+                let known = qoder_known_requests.entry(cli_key).or_default();
+                for record in &parsed.records {
+                    if let Some(raw_rid) = extract_provider_request_id(&record.request_id) {
+                        known.insert(raw_rid.to_string());
+                    }
+                    if !record.session_id.is_empty() {
+                        ownership.entry(record.session_id.clone()).or_insert((
+                            record.cli_key,
+                            record.project_path.clone(),
+                        ));
+                    }
+                }
+            }
             retired_records.append(&mut parsed.retired_records);
             if let Some(parent_id) = &parsed.parent_thread_id {
                 let parent = match codex_files.get(parent_id) {
@@ -2698,6 +3037,7 @@ fn sync_sources_core(
                 pending: parsed.pending,
                 records: old_state.records.clone(),
                 codex_snapshots: parsed.snapshots,
+                ..Default::default()
             };
             adopt_known_records(&mut next_state, &mut parsed.records, &states);
             persist_records(
@@ -2871,6 +3211,52 @@ fn sync_sources_core(
             }
         }
     }
+    // Sync Qoder background fork usage (`<config_dir>/logs/runs/*/qodercli.log`)
+    // after transcripts and legacy IDE databases so cross-source dedupe and
+    // session ownership attribution see every session.
+    let mut synced_qoder_fork_tools = HashSet::new();
+    for (cli_key, _) in sources {
+        if !is_qoder_cli(*cli_key)
+            || failed_tools.contains(cli_key)
+            || !synced_qoder_fork_tools.insert(*cli_key)
+        {
+            continue;
+        }
+        let Some(config_dir) = qoder_fork_config_dir_for_sources(sources, *cli_key) else {
+            continue;
+        };
+        let ownership = qoder_session_ownership.entry(*cli_key).or_default();
+        let known = qoder_known_requests.entry(*cli_key).or_default();
+        if let Err(error) = load_existing_qoder_index(db, *cli_key, ownership, known) {
+            log::warn!(
+                "Failed to load existing Qoder session index for {}: {error}",
+                cli_key.as_str()
+            );
+        }
+        let empty_labels = HashMap::new();
+        let empty_ctx = qoder_context::QoderAppContext::default();
+        match qoder_fork_logs::sync_runs(
+            db,
+            *cli_key,
+            &config_dir,
+            dynamic_labels.get(cli_key).unwrap_or(&empty_labels),
+            qoder_contexts.get(cli_key).unwrap_or(&empty_ctx),
+            ownership,
+            known,
+            &mut states,
+            &mut claimed_proxies,
+            now,
+        ) {
+            Ok(changes) => result.merge(changes),
+            Err(error) => {
+                result.failed_files += 1;
+                log::warn!(
+                    "Qoder fork run log sync failed for {}: {error}",
+                    cli_key.as_str()
+                );
+            }
+        }
+    }
     // Plugin CLI agents (`magpie.agent` + `sessions.usage`) are independent of
     // the transcript roots above: their own `collectSessionUsage` walks the
     // declared roots inside the read-only sandbox and feeds the same ledger.
@@ -2921,6 +3307,7 @@ fn sync_sources_core(
             &mut states,
             reader_sessions.get_mut(&cli_key),
             dynamic_labels.get(&cli_key),
+            qoder_contexts.get(&cli_key),
         ) {
             Ok(updated) => result.updated_records += updated,
             Err(error) => {
@@ -3019,6 +3406,7 @@ fn persist_records(
     let mut claims = HashMap::new();
     let mut released_claims = HashSet::new();
     let mut changes = GatewaySessionUsageImportResult::default();
+    let source_default_app_type = source_id.split(':').next().unwrap_or("");
     db.with_conn_mut(|conn| {
         let transaction = conn.transaction().map_err(|error| error.to_string())?;
         for record in records {
@@ -3057,8 +3445,14 @@ fn persist_records(
                     params![legacy_id, record.app_type()],
                 ).map_err(|error| error.to_string())? as u64;
             }
+            let previous_app_type = previous
+                .as_ref()
+                .and_then(|item| item.app_type.as_deref())
+                .unwrap_or(source_default_app_type);
             if previous.as_ref().is_some_and(|previous| {
-                previous.fingerprint == fingerprint && previous.envelope_id == record.usage.envelope_id
+                previous.fingerprint == fingerprint
+                    && previous.envelope_id == record.usage.envelope_id
+                    && previous_app_type == record.app_type()
             }) {
                 state.records.insert(record.request_id.clone(), previous.unwrap());
                 if let Some(id) = adopted_alias { state.records.get_mut(&id).unwrap().retired = true; }
@@ -3106,8 +3500,26 @@ fn persist_records(
                 changes.skipped_records += 1;
             } else if previous.is_some() && existing_source.is_none() && !rejected_previous_match {
                 // A processed row was pruned into a rollup (or explicitly
-                // removed). Re-reading its transcript must not insert it again.
-                changes.skipped_records += 1;
+                // removed). Re-reading its transcript must not insert it again,
+                // except when historical reclassification moved its `app_type`
+                // (e.g. Qoder App rows originally filed under `qodercli`): move
+                // the archived contribution between daily rollup buckets.
+                if previous_app_type != record.app_type()
+                    && migrate_archived_rollup_app_type(
+                        &transaction,
+                        previous_app_type,
+                        record.app_type(),
+                        &record,
+                        previous
+                            .as_ref()
+                            .and_then(|item| item.recorded_cost.as_ref())
+                            .map(|cost| cost.total_usd.as_str()),
+                    )?
+                {
+                    changes.updated_records += 1;
+                } else {
+                    changes.skipped_records += 1;
+                }
             } else {
                 write_record(&transaction, &record)?;
                 if existing_source.is_some() { changes.updated_records += 1; }
@@ -3125,9 +3537,11 @@ fn persist_records(
                     .or_else(|| previous.as_ref().and_then(|item| item.recorded_cost.clone()))
             } else { None };
             let cost_repair = previous.as_ref().and_then(|item| item.cost_repair.clone());
+            let stored_app_type = (record.app_type() != source_default_app_type)
+                .then(|| record.app_type().to_string());
             state.records.insert(record.request_id.clone(), ImportedRecord {
                 fingerprint, envelope_id: record.usage.envelope_id.clone(), matched_proxy_id,
-                accounting, recorded_cost, cost_repair, retired: false,
+                accounting, recorded_cost, cost_repair, retired: false, app_type: stored_app_type,
             });
             if let Some(id) = adopted_alias { state.records.get_mut(&id).unwrap().retired = true; }
         }
@@ -3432,6 +3846,7 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             ?8, ?9, ?10, ?11, ?12, 0, ?21, ?20, 200, NULL, ?13, 'session', 0, '1.0', ?14, 'session',
             jsonb(?15), ?16, ?17, ?18, ?19
          ) ON CONFLICT(request_id) DO UPDATE SET
+            app_type = excluded.app_type,
             model = excluded.model, request_model = excluded.request_model,
             input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
             cache_read_tokens = excluded.cache_read_tokens, cache_creation_tokens = excluded.cache_creation_tokens,
@@ -3454,6 +3869,255 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             record.first_token_ms.map(|value| value as i64)],
     ).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Move one already-archived session record's contribution in
+/// `usage_daily_rollups` from `old_app_type` to `new_app_type`.
+///
+/// Only runs when historical reclassification changes a previously archived
+/// row's `app_type` (for example, Qoder Desktop App sessions originally filed
+/// under `qodercli`). Returns `true` when an existing rollup bucket had enough
+/// counters to subtract cleanly and was moved; returns `false` without mutating
+/// rollups if no matching bucket exists.
+fn migrate_archived_rollup_app_type(
+    conn: &Connection,
+    old_app_type: &str,
+    new_app_type: &str,
+    record: &SessionUsageRecord,
+    previous_cost_usd: Option<&str>,
+) -> Result<bool, String> {
+    use rust_decimal::Decimal;
+
+    let date: String = conn
+        .query_row(
+            "SELECT date(?1, 'unixepoch', 'localtime')",
+            [record.created_at],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let project = record.project_path.as_deref().unwrap_or("");
+    let calls = record.call_count() as i64;
+    let input = record.usage.input_tokens.unwrap_or(0) as i64;
+    let output = record.usage.output_tokens.unwrap_or(0) as i64;
+    let cache_read = record.usage.cache_read_tokens.unwrap_or(0) as i64;
+    let cache_creation = record.usage.cache_creation_tokens.unwrap_or(0) as i64;
+    let extra = record.extra_tokens() as i64;
+    let credits = record.credits.unwrap_or(0.0);
+
+    let moved_cost = previous_cost_usd
+        .or(record.reported_cost_usd.as_deref())
+        .and_then(|raw| raw.parse::<Decimal>().ok())
+        .unwrap_or_else(|| {
+            calculate_session_costs_with_1h(
+                conn,
+                &record.model,
+                input as u64,
+                output as u64,
+                cache_read as u64,
+                cache_creation as u64,
+                record.usage.cache_creation_1h_tokens.unwrap_or(0),
+            )
+            .total()
+        });
+
+    let candidates = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT request_model, pricing_model, pricing_tier,
+                        request_count, success_count, input_tokens, output_tokens,
+                        cache_read_tokens, cache_creation_tokens, extra_tokens,
+                        total_cost_usd, COALESCE(credits, 0)
+                 FROM usage_daily_rollups
+                 WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
+                   AND model = ?3 AND project_path = ?4",
+            )
+            .map_err(|error| error.to_string())?;
+        let mapped = stmt
+            .query_map(params![date, old_app_type, record.model, project], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, f64>(11)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+
+    let matched = candidates.into_iter().find(
+        |(_, _, _, req_cnt, _, in_tok, out_tok, cr_tok, cc_tok, ex_tok, _, _)| {
+            *req_cnt >= calls
+                && *in_tok >= input
+                && *out_tok >= output
+                && *cr_tok >= cache_read
+                && *cc_tok >= cache_creation
+                && *ex_tok >= extra
+        },
+    );
+    let Some((
+        request_model,
+        pricing_model,
+        pricing_tier,
+        old_calls,
+        old_success,
+        old_input,
+        old_output,
+        old_cr,
+        old_cc,
+        old_extra,
+        old_cost_str,
+        old_credits,
+    )) = matched
+    else {
+        return Ok(false);
+    };
+
+    let old_cost = old_cost_str.parse::<Decimal>().unwrap_or(Decimal::ZERO);
+    let remaining_calls = old_calls - calls;
+    let remaining_success = (old_success - calls).max(0);
+    let remaining_input = old_input - input;
+    let remaining_output = old_output - output;
+    let remaining_cr = old_cr - cache_read;
+    let remaining_cc = old_cc - cache_creation;
+    let remaining_extra = old_extra - extra;
+    let remaining_cost = (old_cost - moved_cost).max(Decimal::ZERO);
+    let remaining_credits = (old_credits - credits).max(0.0);
+
+    let empty_bucket = remaining_calls == 0
+        && remaining_input == 0
+        && remaining_output == 0
+        && remaining_cr == 0
+        && remaining_cc == 0
+        && remaining_extra == 0
+        && remaining_credits <= 1e-9;
+
+    if empty_bucket {
+        conn.execute(
+            "DELETE FROM usage_daily_rollups
+             WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
+               AND model = ?3 AND project_path = ?4
+               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7",
+            params![
+                date,
+                old_app_type,
+                record.model,
+                project,
+                request_model,
+                pricing_model,
+                pricing_tier,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    } else {
+        conn.execute(
+            "UPDATE usage_daily_rollups
+             SET request_count = ?8, success_count = ?9,
+                 input_tokens = ?10, output_tokens = ?11,
+                 cache_read_tokens = ?12, cache_creation_tokens = ?13,
+                 extra_tokens = ?14, total_cost_usd = ?15, credits = ?16
+             WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
+               AND model = ?3 AND project_path = ?4
+               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7",
+            params![
+                date,
+                old_app_type,
+                record.model,
+                project,
+                request_model,
+                pricing_model,
+                pricing_tier,
+                remaining_calls,
+                remaining_success,
+                remaining_input,
+                remaining_output,
+                remaining_cr,
+                remaining_cc,
+                remaining_extra,
+                format_decimal_cost(remaining_cost),
+                remaining_credits,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
+    let existing_target_cost: Option<String> = conn
+        .query_row(
+            "SELECT total_cost_usd FROM usage_daily_rollups
+             WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
+               AND model = ?3 AND project_path = ?4
+               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7",
+            params![
+                date,
+                new_app_type,
+                record.model,
+                project,
+                request_model,
+                pricing_model,
+                pricing_tier,
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let next_target_cost = existing_target_cost
+        .and_then(|s| s.parse::<Decimal>().ok())
+        .unwrap_or(Decimal::ZERO)
+        + moved_cost;
+
+    conn.execute(
+        "INSERT INTO usage_daily_rollups (
+            date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+            project_path, request_count, success_count, input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens, total_cost_usd, avg_latency_ms,
+            latency_sample_count, extra_tokens, credits
+         ) VALUES (
+            ?1, ?2, 'session', ?3, ?4, ?5, ?6,
+            ?7, ?8, ?8, ?9, ?10,
+            ?11, ?12, ?13, 0,
+            0, ?14, ?15
+         ) ON CONFLICT(date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier)
+         DO UPDATE SET
+            request_count = usage_daily_rollups.request_count + excluded.request_count,
+            success_count = usage_daily_rollups.success_count + excluded.success_count,
+            input_tokens = usage_daily_rollups.input_tokens + excluded.input_tokens,
+            output_tokens = usage_daily_rollups.output_tokens + excluded.output_tokens,
+            cache_read_tokens = usage_daily_rollups.cache_read_tokens + excluded.cache_read_tokens,
+            cache_creation_tokens = usage_daily_rollups.cache_creation_tokens + excluded.cache_creation_tokens,
+            total_cost_usd = ?16,
+            extra_tokens = usage_daily_rollups.extra_tokens + excluded.extra_tokens,
+            credits = COALESCE(usage_daily_rollups.credits, 0) + excluded.credits",
+        params![
+            date,
+            new_app_type,
+            record.model,
+            request_model,
+            pricing_model,
+            pricing_tier,
+            project,
+            calls,
+            input,
+            output,
+            cache_read,
+            cache_creation,
+            format_decimal_cost(moved_cost),
+            extra,
+            credits,
+            format_decimal_cost(next_target_cost),
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 fn reconcile_late_proxy_rows(

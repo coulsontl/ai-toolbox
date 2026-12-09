@@ -22,6 +22,7 @@ use super::parsers::{
     is_zstd_path, native_record, number, read_jsonl_lenient_from_reader, session_duration_ms,
     string, timestamp, timestamp_millis, ParsedSession,
 };
+use super::qoder_context::{ide_tool_for, QoderAppContext};
 use super::{GatewayUsageTool, SessionUsageGranularity, SessionUsageRecord, TokenUsage};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -152,6 +153,35 @@ fn credits_of(message: &Value) -> Option<f64> {
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
+/// Normalizes Qoder token buckets into the gateway's fresh-input + cache
+/// representation.
+///
+/// Qoder transcripts store `input_tokens` as the total prompt count (already
+/// including `cache_read` and `cache_creation`), so fresh input is
+/// `input - cache_read - cache_creation`. When a log source emits Anthropic's
+/// split convention (`input_tokens < cache_read + cache_creation`), keep the
+/// fresh input and cache counts intact instead of clamping cache buckets down.
+pub(super) fn normalize_token_usage(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+) -> TokenUsage {
+    let total_cache = cache_read.saturating_add(cache_creation);
+    let (fresh_input, norm_read, norm_creation) = if input >= total_cache {
+        (input.saturating_sub(total_cache), cache_read, cache_creation)
+    } else {
+        (input, cache_read, cache_creation)
+    };
+    TokenUsage {
+        input_tokens: Some(fresh_input),
+        output_tokens: Some(output),
+        cache_read_tokens: Some(norm_read),
+        cache_creation_tokens: Some(norm_creation),
+        ..Default::default()
+    }
+}
+
 fn usage_of(message: &Value) -> Option<TokenUsage> {
     let usage = message.get("usage").filter(|value| value.is_object())?;
     let input = number(usage, &["input_tokens"]);
@@ -175,6 +205,25 @@ fn usage_of(message: &Value) -> Option<TokenUsage> {
     })
 }
 
+/// Product identifier carried on `user` rows under `businessIdentity.product`.
+///
+/// `entrypoint` is `"cli"` for both Qoder App and Qoder CLI and must never be
+/// used to distinguish them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QoderProduct {
+    App,
+    Cli,
+}
+
+fn business_identity_product(value: &Value) -> Option<QoderProduct> {
+    let raw = string(value, &["/businessIdentity/product"])?;
+    match raw.to_ascii_lowercase().as_str() {
+        "app" => Some(QoderProduct::App),
+        "cli" => Some(QoderProduct::Cli),
+        _ => None,
+    }
+}
+
 pub(super) fn parse(
     tool: GatewayUsageTool,
     path: &Path,
@@ -184,21 +233,39 @@ pub(super) fn parse(
         .map(|dir| load_dynamic_model_labels(&dir))
         .unwrap_or_default();
     let file = File::open(path).map_err(|error| error.to_string())?;
-    parse_from_reader(
+    parse_from_reader_with_context(
         tool,
         path,
         Box::new(BufReader::new(file)),
         &dynamic_labels,
+        None,
         fallback,
     )
 }
 
 /// Parse one transcript from a stream a `SourceReaderSession` supplied.
+#[allow(dead_code)]
 pub(super) fn parse_from_reader(
     tool: GatewayUsageTool,
     path: &Path,
     reader: Box<dyn BufRead>,
     dynamic_labels: &HashMap<String, String>,
+    fallback: i64,
+) -> Result<ParsedSession, String> {
+    parse_from_reader_with_context(tool, path, reader, dynamic_labels, None, fallback)
+}
+
+/// Parse one transcript stream with preloaded Desktop metadata context.
+///
+/// The parser itself never touches the host filesystem, preserving plugin
+/// source-reader sandboxing while still attributing App turns, legacy
+/// `businessIdentity`-less transcripts, and missing session `cwd`/`model`.
+pub(super) fn parse_from_reader_with_context(
+    tool: GatewayUsageTool,
+    path: &Path,
+    reader: Box<dyn BufRead>,
+    dynamic_labels: &HashMap<String, String>,
+    app_context: Option<&QoderAppContext>,
     fallback: i64,
 ) -> Result<ParsedSession, String> {
     let mut session_fallback = path
@@ -230,8 +297,29 @@ pub(super) fn parse_from_reader(
         }
     })?;
 
+    // If every explicit `businessIdentity.product` seen in this file agrees,
+    // use it as the fallback for any leading assistant row that precedes the
+    // first attributed user row (e.g. after in-place compaction).
+    let mut saw_app = false;
+    let mut saw_cli = false;
+    for (_, item) in &items {
+        if item.get("type").and_then(Value::as_str) == Some("user") {
+            match business_identity_product(item) {
+                Some(QoderProduct::App) => saw_app = true,
+                Some(QoderProduct::Cli) => saw_cli = true,
+                None => {}
+            }
+        }
+    }
+    let file_fallback_product = match (saw_app, saw_cli) {
+        (true, false) => Some(QoderProduct::App),
+        (false, true) => Some(QoderProduct::Cli),
+        _ => None,
+    };
+
     let mut records = BTreeMap::<String, SessionUsageRecord>::new();
     let mut session_project: Option<String> = None;
+    let mut turn_product: Option<QoderProduct> = None;
     for (line, item) in items {
         if item.get("type").and_then(Value::as_str) == Some("runtime-config") {
             if let Some(model) = item.get("model").and_then(Value::as_str) {
@@ -242,6 +330,16 @@ pub(super) fn parse_from_reader(
         if item.get("type").and_then(Value::as_str) == Some("user") {
             if let Some(at) = timestamp_millis(&item) {
                 trigger_ms = Some(at);
+            }
+            // Tool-result `user` rows often omit `businessIdentity`; only
+            // overwrite `turn_product` when the row explicitly declares one.
+            if let Some(product) = business_identity_product(&item) {
+                turn_product = Some(product);
+            }
+            if session_project.is_none() {
+                if let Some(project) = string(&item, &["/cwd", "/working_directory"]) {
+                    session_project = Some(project);
+                }
             }
             continue;
         }
@@ -259,18 +357,56 @@ pub(super) fn parse_from_reader(
             continue;
         };
         let session = string(&item, &["/sessionId"]).unwrap_or_else(|| session_fallback.clone());
+        let provider_request_id = string(&item, &["/message/usage/request_id"]);
+        // Guard against native↔native double counting if an older session
+        // appears in both legacy `local.db` and `.qoder/projects`.
+        if let (Some(ctx), Some(raw_req_id)) = (app_context, provider_request_id.as_deref()) {
+            if ctx.has_legacy_request(raw_req_id) {
+                continue;
+            }
+        }
         // `request_id` is the provider response id, shared by the parent
         // transcript and its subagent children; the message id is only unique
         // inside one file. The line number keeps a transcript without provider
         // ids importable, at the cost of a new identity when it is rewritten.
-        let identity = string(&item, &["/message/usage/request_id", "/message/id"])
+        let identity = provider_request_id
+            .or_else(|| string(&item, &["/message/id"]))
             .map(|id| format!("request:{id}"))
             .unwrap_or_else(|| format!("line:{line}"));
-        let raw_model = string(&item, &["/message/model"]).or_else(|| configured_model.clone());
+        let raw_model = string(&item, &["/message/model"])
+            .or_else(|| configured_model.clone())
+            .or_else(|| {
+                app_context
+                    .and_then(|ctx| ctx.session_model(&session))
+                    .map(str::to_string)
+            });
         let model = raw_model
             .as_deref()
             .map(|value| resolve_model_name(value, Some(dynamic_labels)))
             .unwrap_or_else(|| "unknown".to_string());
+
+        // Resolve target tool per turn:
+        // 1. Explicit `businessIdentity.product` on the owning `user` turn;
+        // 2. Consistent file-level product (compacted leading assistant rows);
+        // 3. Historical fallback: session in `main.sqlite` or legacy `local.db`
+        //    belongs to Desktop App (`qoder_ide` / `qoder_ide_cn`), else CLI.
+        let effective_product = turn_product.or(file_fallback_product);
+        let target_tool = match effective_product {
+            Some(QoderProduct::App) => ide_tool_for(tool),
+            Some(QoderProduct::Cli) => tool,
+            None => {
+                if app_context.is_some_and(|ctx| ctx.is_app_session(&session)) {
+                    ide_tool_for(tool)
+                } else {
+                    tool
+                }
+            }
+        };
+
+        // Keep `request_id` anchored on the shared transcript tool spelling
+        // (`SESSION:qodercli:...`) so historical rows reclassify in place via
+        // `ON CONFLICT(request_id) DO UPDATE SET app_type = excluded.app_type`
+        // instead of inserting duplicate rows under a new prefix.
         let mut record = native_record(
             tool,
             &session,
@@ -279,6 +415,7 @@ pub(super) fn parse_from_reader(
             usage,
             timestamp(&item).unwrap_or(fallback),
         );
+        record.cli_key = target_tool;
         // Every snapshot of one reply is bracketed by the same user (or tool
         // result) turn, so the trigger stays until the next turn replaces it.
         record.duration_ms = match (trigger_ms, timestamp_millis(&item)) {
@@ -290,11 +427,15 @@ pub(super) fn parse_from_reader(
         record.credits = credits_of(message);
         // Every user/assistant row repeats the working directory; keep the
         // first one seen so a row that omits it still lands in its project.
+        // Fall back to `main.sqlite.chat_sessions.cwd` when the transcript
+        // omits working directory metadata.
         if let Some(project) = string(&item, &["/cwd", "/working_directory"]) {
             session_project = Some(project.clone());
             record.project_path = Some(project);
         } else if let Some(project) = session_project.clone() {
             record.project_path = Some(project);
+        } else if let Some(project) = app_context.and_then(|ctx| ctx.session_cwd(&session)) {
+            record.project_path = Some(project.to_string());
         }
         // A streamed reply may be written over several rows. Keep the larger
         // counters; the project and identity do not change between them. With

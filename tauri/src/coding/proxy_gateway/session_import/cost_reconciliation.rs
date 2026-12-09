@@ -164,7 +164,7 @@ pub(super) fn reconcile_session_costs(
     sources: &[(GatewayUsageTool, PathBuf)],
     states: &mut HashMap<String, SourceState>,
 ) -> Result<u64, String> {
-    reconcile_session_costs_with_reader(db, cli_key, sources, states, None, None)
+    reconcile_session_costs_with_reader(db, cli_key, sources, states, None, None, None)
 }
 
 /// [`reconcile_session_costs`] with the reader context the sync job opened.
@@ -178,6 +178,7 @@ pub(super) fn reconcile_session_costs_with_reader(
     states: &mut HashMap<String, SourceState>,
     mut reader: Option<&mut PluginSourceReader>,
     dynamic_labels: Option<&HashMap<String, String>>,
+    qoder_context: Option<&super::qoder_context::QoderAppContext>,
 ) -> Result<u64, String> {
     let source_prefix = format!("{}:", cli_key.as_str());
     let cache_id = format!("cost-reconciliation:{}", cli_key.as_str());
@@ -419,18 +420,20 @@ pub(super) fn reconcile_session_costs_with_reader(
                     file.path.display()
                 )
             })?;
-            parsers::parse_file_from_reader(
+            parsers::parse_file_from_reader_with_qoder_context(
                 cli_key,
                 &file.path,
                 stream.into_buf_read(),
                 dynamic_labels,
+                qoder_context,
                 (file.modified / 1_000_000_000) as i64,
             )?
         } else {
-            parsers::parse_file_with_dynamic_labels(
+            parsers::parse_file_with_qoder_context(
                 cli_key,
                 &file.path,
                 dynamic_labels,
+                qoder_context,
                 (file.modified / 1_000_000_000) as i64,
             )?
         };
@@ -550,7 +553,7 @@ pub(super) fn reconcile_session_costs_with_reader(
             // project), so the archive repair must target the same project the
             // records belong to or it would rewrite another project's row.
             let project = record.project_path.clone().unwrap_or_default();
-            archives.entry((record.cli_key.as_str().to_string(), date, record.model.clone(), project)).or_default().push(Candidate { record, previous_cost: cost, replacement });
+            archives.entry((record.app_type().to_string(), date, record.model.clone(), project)).or_default().push(Candidate { record, previous_cost: cost, replacement });
         }
         for ((tool, date, model, project), candidates) in archives {
             if !candidates.iter().any(|candidate| candidate.replacement.is_some()) { continue; }

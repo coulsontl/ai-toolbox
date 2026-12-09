@@ -217,7 +217,10 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // 5: read both the legacy `texts` and current `locales` catalog shapes
         // and drop the static label table, so a renamed model no longer keeps
         // a stale display name; unresolved keys stay raw.
-        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => 5,
+        // 6: split Qoder Desktop App vs CLI turns via `businessIdentity.product`
+        // (with `main.sqlite` + legacy `local.db` session fallback for older
+        // transcripts) and collect background fork usage from `logs/runs`.
+        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => 6,
         // 3: read the project from `chat_session.project_uri` when the session
         // table no longer has `cwd`, so an upgraded schema no longer fails the
         // whole scan at prepare time.
@@ -337,10 +340,23 @@ pub(super) fn parse_file(
 
 /// [`parse_file`] with a label catalog the caller already resolved once for
 /// this job. Qoder's parser must not reopen `dynamic-texts.json` per file.
+#[allow(dead_code)]
 pub(super) fn parse_file_with_dynamic_labels(
     cli_key: GatewayUsageTool,
     path: &Path,
     dynamic_labels: Option<&HashMap<String, String>>,
+    fallback_timestamp: i64,
+) -> Result<ParsedSession, String> {
+    parse_file_with_qoder_context(cli_key, path, dynamic_labels, None, fallback_timestamp)
+}
+
+/// [`parse_file_with_dynamic_labels`] with optional preloaded Qoder Desktop
+/// metadata context (`main.sqlite` + legacy `local.db`).
+pub(super) fn parse_file_with_qoder_context(
+    cli_key: GatewayUsageTool,
+    path: &Path,
+    dynamic_labels: Option<&HashMap<String, String>>,
+    qoder_context: Option<&super::qoder_context::QoderAppContext>,
     fallback_timestamp: i64,
 ) -> Result<ParsedSession, String> {
     if matches!(
@@ -349,11 +365,29 @@ pub(super) fn parse_file_with_dynamic_labels(
     ) {
         if let Some(labels) = dynamic_labels {
             let file = File::open(path).map_err(|error| error.to_string())?;
-            return super::qoder_cli::parse_from_reader(
+            return super::qoder_cli::parse_from_reader_with_context(
                 cli_key,
                 path,
                 Box::new(BufReader::new(file)),
                 labels,
+                qoder_context,
+                fallback_timestamp,
+            );
+        }
+        if qoder_context.is_some() {
+            let labels = path
+                .ancestors()
+                .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "projects"))
+                .and_then(Path::parent)
+                .map(super::qoder_cli::load_dynamic_model_labels)
+                .unwrap_or_default();
+            let file = File::open(path).map_err(|error| error.to_string())?;
+            return super::qoder_cli::parse_from_reader_with_context(
+                cli_key,
+                path,
+                Box::new(BufReader::new(file)),
+                &labels,
+                qoder_context,
                 fallback_timestamp,
             );
         }
@@ -369,11 +403,30 @@ pub(super) fn parse_file_with_dynamic_labels(
 /// reader-backed. Codex needs its companion lineage files and the dedicated
 /// adapters read extra side files, so they fail explicitly: an active plugin
 /// reader must never silently fall back to a host-process read.
+#[allow(dead_code)]
 pub(super) fn parse_file_from_reader(
     cli_key: GatewayUsageTool,
     path: &Path,
     reader: Box<dyn BufRead>,
     dynamic_labels: Option<&HashMap<String, String>>,
+    fallback_timestamp: i64,
+) -> Result<ParsedSession, String> {
+    parse_file_from_reader_with_qoder_context(
+        cli_key,
+        path,
+        reader,
+        dynamic_labels,
+        None,
+        fallback_timestamp,
+    )
+}
+
+pub(super) fn parse_file_from_reader_with_qoder_context(
+    cli_key: GatewayUsageTool,
+    path: &Path,
+    reader: Box<dyn BufRead>,
+    dynamic_labels: Option<&HashMap<String, String>>,
+    qoder_context: Option<&super::qoder_context::QoderAppContext>,
     fallback_timestamp: i64,
 ) -> Result<ParsedSession, String> {
     if !super::supports_transcript_reader(cli_key) {
@@ -385,11 +438,12 @@ pub(super) fn parse_file_from_reader(
     match cli_key {
         GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => {
             let empty = HashMap::new();
-            super::qoder_cli::parse_from_reader(
+            super::qoder_cli::parse_from_reader_with_context(
                 cli_key,
                 path,
                 reader,
                 dynamic_labels.unwrap_or(&empty),
+                qoder_context,
                 fallback_timestamp,
             )
         }
