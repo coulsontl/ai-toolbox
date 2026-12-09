@@ -109,6 +109,9 @@ pub struct AntigravityOfficialAccount {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyOfficialAccountResult {
     pub desktop_running: bool,
+    /// An `agy` / `agy acp` process is running; it keeps the old account and
+    /// can write it back into the credential store when its token renews.
+    pub cli_running: bool,
 }
 
 /// Persisted account payload. Unknown fields written by older builds are
@@ -852,6 +855,36 @@ pub fn list_official_accounts(
     list_official_accounts_with_store(db, scope, &OsCredentialStore)
 }
 
+/// Make `is_applied` follow the live credential store, the only source of
+/// truth. The stored flag can drift when an old `agy` / `agy acp` process
+/// renews its token and writes its previous account back into the system
+/// credential store. The in-memory rows are rewritten first; the SQLite flag is
+/// synced best-effort so a read-only list still returns the live truth.
+fn reconcile_applied_with_live(
+    db: &SqliteDbState,
+    scope: &str,
+    records: &mut [(String, StoredAccount)],
+    matched_id: Option<&str>,
+) {
+    let is_consistent = records.iter().all(|(record_id, account)| {
+        account.is_applied == (matched_id == Some(record_id.as_str()))
+    });
+    if is_consistent {
+        return;
+    }
+    for (record_id, account) in records.iter_mut() {
+        account.is_applied = matched_id == Some(record_id.as_str());
+    }
+    let now = Local::now().to_rfc3339();
+    if let Err(error) = db.with_conn_mut(|conn| {
+        db_update_applied_status(conn, account_table(scope), matched_id, &now)
+    }) {
+        log::debug!(
+            "Failed to sync the Antigravity applied account from the live credential: {error}"
+        );
+    }
+}
+
 fn list_official_accounts_with_store(
     db: &SqliteDbState,
     scope: &str,
@@ -880,10 +913,17 @@ fn list_official_accounts_with_store(
                     }
                 }
             }
+            reconcile_applied_with_live(db, scope, &mut records, matched.as_deref());
             live_known = Some((matched, raw, credential));
         }
-        Ok(_) => {}
+        Ok(_) => {
+            // `None` / `LoggedOut` / `Unrecognized`: no saved account is the
+            // live sign-in any more.
+            reconcile_applied_with_live(db, scope, &mut records, None);
+        }
         Err(error) => {
+            // An unreadable store (e.g. a locked Secret Service) falls back to
+            // the persisted flags instead of clearing them.
             log::debug!("Failed to read the Antigravity credential store: {error}");
         }
     }
@@ -894,8 +934,9 @@ fn list_official_accounts_with_store(
         .collect();
 
     if let Some((None, raw, credential)) = live_known {
-        let local_is_applied = !accounts.iter().any(|account| account.is_applied);
-        accounts.push(build_virtual_local_account(&raw, &credential, local_is_applied));
+        // The live login is unmanaged; the reconciliation above cleared every
+        // saved flag, so the virtual row is the applied one.
+        accounts.push(build_virtual_local_account(&raw, &credential, true));
     }
 
     Ok(accounts)
@@ -1035,6 +1076,7 @@ async fn apply_official_account_with_store(
     finalize_switch(db, scope, &effective_snapshot, account_id)?;
     Ok(ApplyOfficialAccountResult {
         desktop_running: cli_locator::is_desktop_running(),
+        cli_running: cli_locator::is_cli_running(),
     })
 }
 
@@ -1680,9 +1722,14 @@ mod tests {
             .unwrap();
         assert_eq!(local.id, LOCAL_OFFICIAL_ACCOUNT_ID);
         assert_eq!(local.email.as_deref(), Some("bob@example.com"));
-        assert!(!local.is_applied);
+        // The unmanaged live login is the applied one; the saved account is not.
+        assert!(local.is_applied);
+        let saved = accounts.iter().find(|account| account.id == "A").unwrap();
+        assert!(!saved.is_applied);
+        assert!(!read_account(&db, "A").is_applied);
 
-        // `agy /logout` metadata is not a login; no virtual row.
+        // `agy /logout` metadata is not a login; no virtual row, and no saved
+        // account remains applied.
         credentials
             .replace(Some(&json!({"writer_id": "1.5.2", "auth_method": "consumer"}).to_string()))
             .unwrap();
@@ -1691,6 +1738,62 @@ mod tests {
                 .unwrap();
         assert_eq!(accounts.len(), 1);
         assert!(!accounts[0].is_virtual);
+        assert!(!accounts[0].is_applied);
+    }
+
+    #[test]
+    fn list_follows_a_keychain_that_drifted_to_another_saved_account() {
+        let _env = crate::coding::test_env::lock();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        set_test_roots(temp.path());
+        let credentials = MemoryCredentials::default();
+
+        let mut a = stored_account(true);
+        a.auth_snapshot = Some(login_snapshot("A"));
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "A", &a).unwrap();
+        let mut b = stored_account(false);
+        b.auth_snapshot = Some(login_snapshot("B"));
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "B", &b).unwrap();
+
+        // An old `agy acp` process renewed its token and wrote account B back
+        // over the just-switched account A.
+        credentials.replace(Some(&login_snapshot("B"))).unwrap();
+
+        let accounts =
+            list_official_accounts_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, &credentials)
+                .unwrap();
+        let applied: Vec<&str> = accounts
+            .iter()
+            .filter(|account| account.is_applied)
+            .map(|account| account.id.as_str())
+            .collect();
+        assert_eq!(applied, vec!["B"]);
+        // The live truth is synced back to SQLite, not just returned.
+        assert!(!read_account(&db, "A").is_applied);
+        assert!(read_account(&db, "B").is_applied);
+    }
+
+    #[test]
+    fn list_keeps_the_persisted_applied_flag_when_the_store_is_unreadable() {
+        let _env = crate::coding::test_env::lock();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        set_test_roots(temp.path());
+        let credentials = MemoryCredentials::default();
+
+        let mut a = stored_account(true);
+        a.auth_snapshot = Some(login_snapshot("A"));
+        persist_imported_account(&db, ANTIGRAVITY_ACCOUNT_SCOPE, "A", &a).unwrap();
+        // A locked Secret Service / Keychain cannot be read at all.
+        credentials.fail_read.store(true, Ordering::SeqCst);
+
+        let accounts =
+            list_official_accounts_with_store(&db, ANTIGRAVITY_ACCOUNT_SCOPE, &credentials)
+                .unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].is_applied);
+        assert!(read_account(&db, "A").is_applied);
     }
 
     #[tokio::test]

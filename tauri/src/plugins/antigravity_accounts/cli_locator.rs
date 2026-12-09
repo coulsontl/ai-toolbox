@@ -143,8 +143,11 @@ pub fn is_desktop_running() -> bool {
             use std::os::windows::process::CommandExt;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        output_with_timeout(command, Duration::from_secs(2))
-            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("Antigravity.exe"))
+        output_with_timeout(command, Duration::from_secs(2)).is_some_and(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .to_ascii_lowercase()
+                .contains("antigravity.exe")
+        })
     }
     #[cfg(target_os = "macos")]
     {
@@ -157,6 +160,37 @@ pub fn is_desktop_running() -> bool {
     {
         let mut command = std::process::Command::new("pgrep");
         command.args(["-x", "antigravity"]);
+        output_with_timeout(command, Duration::from_secs(2))
+            .is_some_and(|output| output.status.success())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+/// Whether an `agy` CLI process (including `agy acp`) is currently running.
+/// Failures and timeouts are reported as `false` so a status query never
+/// blocks switching.
+pub fn is_cli_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("tasklist");
+        command.args(["/FI", "IMAGENAME eq agy.exe", "/NH"]);
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        output_with_timeout(command, Duration::from_secs(2)).is_some_and(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .to_ascii_lowercase()
+                .contains("agy.exe")
+        })
+    }
+    #[cfg(unix)]
+    {
+        let mut command = std::process::Command::new("pgrep");
+        command.args(["-x", "agy"]);
         output_with_timeout(command, Duration::from_secs(2))
             .is_some_and(|output| output.status.success())
     }

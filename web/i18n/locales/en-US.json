@@ -8462,6 +8462,8 @@
       "loginStartFailed": "Could not start official sign-in: {{error}}",
       "loginSuccess": "Account signed in and saved",
       "switchSuccessRestartDesktop": "Account switched. New CLI sessions use it immediately; restart the open Antigravity desktop app to apply it.",
+      "switchSuccessRestartCli": "Account switched. New CLI sessions use it immediately. Running agy / agy acp processes keep the old account and can overwrite the new sign-in in the system credential store when their token auto-renews; close or restart those sessions.",
+      "switchSuccessRestartCliAndDesktop": "Account switched. New CLI sessions use it immediately. Running agy / agy acp processes keep the old account and can overwrite the new sign-in in the system credential store when their token auto-renews; close or restart those sessions and restart the Antigravity desktop app.",
       "metaSaved": "Account details saved",
       "note": "Note",
       "notePlaceholder": "Main / backup / region, etc.",

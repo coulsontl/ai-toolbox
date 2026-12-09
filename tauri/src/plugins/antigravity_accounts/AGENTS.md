@@ -8,6 +8,7 @@
 
 - 托管账号记录存在 SQLite `cli_config` 动态 scope `official_account:antigravity` / kind `oauth_account`；内部切换状态机元数据存在同 scope 下的 `__meta__` 记录（列表查询必须过滤）。
 - 实时登录事实源永远只有 OS 凭据库条目 `gemini:antigravity`（Windows Credential Manager / macOS Keychain `security` / Linux Secret Service `login` + `default` collection）。两份回退文件（`~/.gemini/jetski-standalone-oauth-token` 与 `<cli_root>/antigravity-oauth-token`）**只写不读**，且仅在已存在时同步。
+- **`is_applied` 以实时凭据库为单一事实源**：每次 `list_official_accounts` 读取到有效登录时，命中已保存账号则把它的 `is_applied` 收敛为唯一 `true` 并同步回 SQLite（best-effort）；未命中任何已保存账号（或 `None` / `LoggedOut` / `Unrecognized`）则清空全部已保存账号的 `is_applied`，前者另追加 `is_applied = true` 的虚拟本地行。凭据库读取失败（如锁定的 Secret Service）时保留数据库里的旧 `is_applied` 作为降级回退。这样旧 `agy acp` 自动续期写回旧账号后，列表会立即把旧账号标回「默认」而不是继续误标切号目标。
 - 未托管/未知格式凭据的防丢暂存存在 `<app_data>/plugins/antigravity-login-stash.json`（`0600` 原子写，不进 SQLite 云备份/同步）。
 
 ## 核心设计决策（Why）
@@ -15,7 +16,7 @@
 - **零冒充红线**：本模块严禁持有或使用 Antigravity 官方 OAuth `client_id` / `client_secret`，严禁调用 `oauth2.googleapis.com`、`googleapis.com/oauth2/userinfo` 或 `daily-cloudcode-pa.googleapis.com`，严禁接入 `coding/auth_refresh` 后台定时刷新。
 - **官方登录委托（`login_flow.rs`）**：按优先级走 ① `agy acp --login`（屏蔽 `agy` 自弹浏览器、严格校验 `https://accounts.google.com/o/oauth2/auth` 与 `redirect_uri=https://antigravity.google/oauth-callback`、剪贴板自动检测仅回传匹配当前 `state` 的完整回调 URL）→ ② 旧版 `agy` 终端登录（先回收/暂存再临时清钥匙串，取消/超时/App 退出自动写回）→ ③ Antigravity Desktop 观察模式。
 - **沙盒查任意账号额度（`cli_quota.rs`）**：每次查询创建 `0700` 临时 HOME，把目标账号凭据写入 `<temp_home>/.gemini/antigravity-cli/antigravity-oauth-token`，通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` + 独立 `HOME`/`USERPROFILE`/`GEMINI_HOME` 运行官方 `agy usage --json`（`< 1.5.22` 回退 `agy --print /usage --output-format json`）。完全不碰全局系统钥匙串，不干扰正在运行的 `agy`/Desktop；查询后校验 `cli.log` 身份防串号，并回收官方 `agy` 顺手续期的新 token。
-- **切号安全状态机（`mod.rs`）**：切号前先停止在途登录、回收已托管账号的新凭据或把未托管登录写入 `stash.rs`（stash 损坏直接中止切号）→ 落盘 `switch_incomplete = true` → 写钥匙串 → 最多重读 2 次核验 `refresh_token` → 同步已存在回退文件 + 清理 Desktop `credential-user-scope` 缓存 + 清理 `settings.json` → 清除 `switch_incomplete` 并返回 `desktop_running`。
+- **切号安全状态机（`mod.rs`）**：切号前先停止在途登录、回收已托管账号的新凭据或把未托管登录写入 `stash.rs`（stash 损坏直接中止切号）→ 落盘 `switch_incomplete = true` → 写钥匙串 → 最多重读 2 次核验 `refresh_token` → 同步已存在回退文件 + 清理 Desktop `credential-user-scope` 缓存 + 清理 `settings.json` → 清除 `switch_incomplete` 并返回 `desktop_running` / `cli_running`。
 
 ## Gotchas
 
@@ -24,6 +25,7 @@
 - **macOS Keychain 授权弹窗**：通过 `/usr/bin/security -i` 的 `add-generic-password -U` 原地更新（stdin 传值不进 argv，不传 `-A`/`-T`），保留 `go-keyring` 原有 ACL 避免弹系统授权框。
 - **Linux 双 Collection**：CLI（`go-keyring`）用 `login` collection，Desktop 用 `default` collection，读写删均需覆盖两处；非切号读取不触发解锁弹窗。
 - **App 退出保护**：`lib.rs` 的 `RunEvent::Exit` 必须调用 `abandon_pending_logins_blocking()`，避免终端登录中途退出导致系统钥匙串停留在清空状态。
+- **运行中的 `agy` / `agy acp` 进程**：它们只在启动时读取钥匙串，切号不会让它们换号；其旧 Token 自动续期时会把旧账号写回系统凭据库，覆盖刚切换的新账号。`cli_locator::is_cli_running()` 只负责检测，切号结果通过 `cli_running` 让 UI 提示用户关闭/重启旧会话，**不要强杀用户进程**。Windows 用 `tasklist`（匹配需 `to_ascii_lowercase()`），macOS / Linux 用 `pgrep -x agy`；检测失败/超时一律按未运行处理，不能阻塞切号。
 
 ## 最小验证
 

@@ -8459,6 +8459,8 @@
       "loginStartFailed": "无法启动官方登录：{{error}}",
       "loginSuccess": "账号已登录并收录",
       "switchSuccessRestartDesktop": "账号已切换，新开的 CLI 立即生效；已打开的 Antigravity 桌面端需重启后生效。",
+      "switchSuccessRestartCli": "账号已切换，新开的 CLI 立即生效。正在运行的 agy / agy acp 进程不会自动切换账号，且会在 Token 自动续期时把旧账号写回系统凭据库并覆盖新账号；请关闭或重启这些旧会话。",
+      "switchSuccessRestartCliAndDesktop": "账号已切换，新开的 CLI 立即生效。正在运行的 agy / agy acp 进程不会自动切换账号，且会在 Token 自动续期时把旧账号写回系统凭据库并覆盖新账号；请关闭或重启这些旧会话，并重启 Antigravity 桌面端。",
       "metaSaved": "账号信息已保存",
       "note": "备注",
       "notePlaceholder": "主号 / 备用 / 地区等",

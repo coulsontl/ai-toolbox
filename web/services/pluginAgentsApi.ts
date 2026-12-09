@@ -164,6 +164,11 @@ export interface AgentOfficialAccount {
 export interface AgentOfficialApplyResult {
   /** The Antigravity desktop app is running and needs a restart to pick it up. */
   desktopRunning?: boolean;
+  /**
+   * A running `agy` / `agy acp` process keeps the old account and can write it
+   * back into the system credential store when its token auto-renews.
+   */
+  cliRunning: boolean;
 }
 
 /** Official login flow opened by the backend. */

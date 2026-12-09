@@ -105,6 +105,9 @@ pub struct AgentOfficialAccountDto {
 #[serde(rename_all = "camelCase")]
 pub struct AgentOfficialApplyResultDto {
     pub desktop_running: bool,
+    /// A running `agy` / `agy acp` process keeps the old account and can write
+    /// it back into the credential store when its token renews.
+    pub cli_running: bool,
 }
 
 /// Reply to a sign-in start request.
@@ -794,6 +797,7 @@ pub async fn plugins_cli_official_accounts_apply(
             apply_file_account(&agent, manager.db(), &account_id)?;
             AgentOfficialApplyResultDto {
                 desktop_running: false,
+                cli_running: false,
             }
         }
         OfficialAccountDriver::Antigravity => {
@@ -806,6 +810,7 @@ pub async fn plugins_cli_official_accounts_apply(
             .await?;
             AgentOfficialApplyResultDto {
                 desktop_running: result.desktop_running,
+                cli_running: result.cli_running,
             }
         }
     };

@@ -443,11 +443,18 @@ export function useAgentOfficialAccounts({
       if (!mountedRef.current) {
         return;
       }
-      message.success(
-        result.desktopRunning
-          ? t('agentCli.officialAccounts.switchSuccessRestartDesktop')
-          : t('common.success'),
-      );
+      if (result.cliRunning && result.desktopRunning) {
+        message.warning(
+          t('agentCli.officialAccounts.switchSuccessRestartCliAndDesktop'),
+          6,
+        );
+      } else if (result.cliRunning) {
+        message.warning(t('agentCli.officialAccounts.switchSuccessRestartCli'), 6);
+      } else if (result.desktopRunning) {
+        message.success(t('agentCli.officialAccounts.switchSuccessRestartDesktop'));
+      } else {
+        message.success(t('common.success'));
+      }
       await loadManagedOfficialAccounts(agent);
       // A quota refresh is a best-effort follow-up: the switch already
       // succeeded, so a slow or failed refresh must not turn it into an error.
