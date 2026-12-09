@@ -36,7 +36,7 @@ pub enum Command {
         #[command(subcommand)]
         command: PluginCommand,
     },
-    /// Manage read-only source reader plugins and bindings
+    /// Manage read-only source reader plugins
     Reader {
         #[command(subcommand)]
         command: ReaderCommand,
@@ -311,29 +311,6 @@ pub struct PluginSettingsFields {
 pub enum ReaderCommand {
     /// List read-only source readers declared by installed plugins
     List,
-    /// List the persisted (tool, source kind) -> reader bindings
-    Bindings,
-    /// Bind a (tool, source kind) source to an installed reader
-    Bind {
-        #[arg(long)]
-        tool: String,
-        #[arg(long)]
-        source_kind: String,
-        #[arg(long)]
-        plugin_id: String,
-        #[arg(long)]
-        reader_id: String,
-        /// Store the binding but keep the built-in reader active
-        #[arg(long)]
-        disabled: bool,
-    },
-    /// Restore the built-in reader for a (tool, source kind) source
-    Unbind {
-        #[arg(long)]
-        tool: String,
-        #[arg(long)]
-        source_kind: String,
-    },
     /// Run one explicit read-only probe (initialize + optional discovery)
     Probe {
         #[arg(long)]
@@ -1332,68 +1309,6 @@ mod tests {
             }
         ));
 
-        let parsed = Cli::try_parse_from(["aitoolbox", "reader", "bindings"]).unwrap();
-        assert!(matches!(
-            parsed.command,
-            Command::Reader {
-                command: ReaderCommand::Bindings
-            }
-        ));
-
-        let parsed = Cli::try_parse_from([
-            "aitoolbox",
-            "reader",
-            "bind",
-            "--tool",
-            "qodercli",
-            "--source-kind",
-            "transcript",
-            "--plugin-id",
-            "demo",
-            "--reader-id",
-            "reader-a",
-            "--disabled",
-        ])
-        .unwrap();
-        let Command::Reader {
-            command:
-                ReaderCommand::Bind {
-                    tool,
-                    source_kind,
-                    plugin_id,
-                    reader_id,
-                    disabled,
-                },
-        } = parsed.command
-        else {
-            panic!("expected `reader bind`");
-        };
-        assert_eq!(tool, "qodercli");
-        assert_eq!(source_kind, "transcript");
-        assert_eq!(plugin_id, "demo");
-        assert_eq!(reader_id, "reader-a");
-        assert!(disabled);
-
-        let parsed = Cli::try_parse_from([
-            "aitoolbox",
-            "reader",
-            "unbind",
-            "--tool",
-            "qodercli",
-            "--source-kind",
-            "dynamic_model_labels",
-        ])
-        .unwrap();
-        assert!(matches!(
-            parsed.command,
-            Command::Reader {
-                command: ReaderCommand::Unbind {
-                    ref tool,
-                    ref source_kind,
-                }
-            } if tool == "qodercli" && source_kind == "dynamic_model_labels"
-        ));
-
         let parsed = Cli::try_parse_from([
             "aitoolbox",
             "reader",
@@ -1489,12 +1404,21 @@ mod tests {
         );
 
         // Required selectors are enforced by clap.
-        for argv in [
-            vec!["aitoolbox", "reader", "bind", "--tool", "qodercli"],
-            vec!["aitoolbox", "reader", "unbind", "--tool", "qodercli"],
-            vec!["aitoolbox", "reader", "probe", "--plugin-id", "demo"],
-        ] {
-            assert!(Cli::try_parse_from(argv).is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "reader",
+            "probe",
+            "--plugin-id",
+            "demo",
+        ])
+        .is_err());
+
+        // Manual bindings are gone: enabling the plugin is the routing switch.
+        for subcommand in ["bindings", "bind", "unbind"] {
+            assert!(
+                Cli::try_parse_from(["aitoolbox", "reader", subcommand]).is_err(),
+                "`reader {subcommand}` must no longer exist"
+            );
         }
     }
 

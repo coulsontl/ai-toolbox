@@ -1,18 +1,21 @@
-//! `/v1/plugins/readers` and `/v1/plugins/reader-bindings` routes.
+//! `/v1/plugins/readers` routes.
 //!
-//! `readers` and `reader-bindings` are reserved plugin namespaces: they are
-//! dispatched before the generic plugin `:id` arms, so
-//! `GET /v1/plugins/readers` lists readers instead of looking up a plugin id.
+//! `readers` is a reserved plugin namespace: it is dispatched before the
+//! generic plugin `:id` arms, so `GET /v1/plugins/readers` lists readers
+//! instead of looking up a plugin id.
 //!
 //! Every handler calls the existing `plugins_*_reader*` Tauri commands. This
-//! module only verifies the HTTP request shape, validates bodies and query
-//! parameters before asking the desktop user for approval, and redacts the
-//! response boundary; it never reads SQLite or writes a file itself.
+//! module only verifies the HTTP request shape, validates bodies before asking
+//! the desktop user for approval, and redacts the response boundary; it never
+//! reads SQLite or writes a file itself.
+//!
+//! There is no binding namespace: enabling a plugin whose reader declares an
+//! exact `(toolKey, sourceKind)` target is the routing decision.
 
 use std::collections::HashMap;
 
 use hyper::Method;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use tauri::Manager;
 
 use super::approval::RiskLevel;
@@ -21,21 +24,17 @@ use super::redact::redact_value;
 use super::routes::approve_write;
 use super::ServerContext;
 use crate::plugins::commands as plugin_commands;
-use crate::plugins::types::{ReaderProbeInput, SetReaderBindingInput};
+use crate::plugins::types::ReaderProbeInput;
 use crate::plugins::PluginManagerState;
 
 const PROBE_FIELDS: [&str; 5] = ["pluginId", "readerId", "toolKey", "sourceKind", "limit"];
-const BINDING_FIELDS: [&str; 5] = ["toolKey", "sourceKind", "pluginId", "readerId", "enabled"];
 const RUNTIME_PROBE_FIELDS: [&str; 2] = ["runtime", "path"];
 
 /// Reserved namespace check used by `routes_plugins.rs` before its plugin-id
 /// arms. Wrong methods still count: the path must never fall through.
 pub fn is_reader_route(segments: &[String]) -> bool {
     segments.first().map(String::as_str) == Some("plugins")
-        && matches!(
-            segments.get(1).map(String::as_str),
-            Some("readers") | Some("reader-bindings")
-        )
+        && segments.get(1).map(String::as_str) == Some("readers")
 }
 
 pub async fn dispatch(
@@ -45,6 +44,7 @@ pub async fn dispatch(
     query: &HashMap<String, String>,
     body: &Value,
 ) -> ApiResult<Value> {
+    let _ = query;
     match (
         segments.get(1).map(String::as_str),
         method,
@@ -56,9 +56,6 @@ pub async fn dispatch(
         (Some("readers"), &Method::POST, 3, Some("runtime-probe")) => {
             runtime_probe(context, body).await
         }
-        (Some("reader-bindings"), &Method::GET, 2, _) => list_bindings(context),
-        (Some("reader-bindings"), &Method::PUT, 2, _) => set_binding(context, body).await,
-        (Some("reader-bindings"), &Method::DELETE, 2, _) => clear_binding(context, query).await,
         _ => Err(reader_route_error(method, segments)),
     }
 }
@@ -68,12 +65,6 @@ async fn list_readers(context: &ServerContext) -> ApiResult<Value> {
         .await
         .map_err(ApiError::from)?;
     Ok(redacted(serde_json::to_value(readers)?))
-}
-
-fn list_bindings(context: &ServerContext) -> ApiResult<Value> {
-    let bindings = plugin_commands::plugins_list_reader_bindings(manager_state(context))
-        .map_err(ApiError::from)?;
-    Ok(redacted(serde_json::to_value(bindings)?))
 }
 
 async fn probe(context: &ServerContext, body: &Value) -> ApiResult<Value> {
@@ -114,63 +105,6 @@ async fn runtime_probe(context: &ServerContext, body: &Value) -> ApiResult<Value
     .await
     .map_err(ApiError::from)?;
     Ok(redacted(serde_json::to_value(result)?))
-}
-
-async fn set_binding(context: &ServerContext, body: &Value) -> ApiResult<Value> {
-    let input = parse_binding_input(body)?;
-    // Reject invalid selectors and unsupported targets before asking the
-    // desktop user: a binding that the importer can never serve must not
-    // produce an approval prompt.
-    {
-        let manager = manager_state(context);
-        plugin_commands::validate_reader_binding_input(&manager, &input)
-            .map_err(reader_command_error)?;
-    }
-    approve_write(
-        context,
-        RiskLevel::L1,
-        "plugin.reader.bind",
-        format!(
-            "Bind {}/{} to reader '{}/{}'",
-            input.tool_key, input.source_kind, input.plugin_id, input.reader_id
-        ),
-        Some(input.plugin_id.clone()),
-        false,
-    )
-    .await?;
-    let record = plugin_commands::plugins_set_reader_binding(
-        context.app.clone(),
-        manager_state(context),
-        input,
-    )
-    .map_err(reader_command_error)?;
-    Ok(redacted(serde_json::to_value(record)?))
-}
-
-async fn clear_binding(
-    context: &ServerContext,
-    query: &HashMap<String, String>,
-) -> ApiResult<Value> {
-    let (tool_key, source_kind) = parse_unbind_query(query)?;
-    validate_tool_selector(&tool_key, "toolKey")?;
-    validate_selector(&source_kind, "sourceKind")?;
-    approve_write(
-        context,
-        RiskLevel::L1,
-        "plugin.reader.unbind",
-        format!("Restore the built-in reader for {tool_key}/{source_kind}"),
-        Some(format!("{tool_key}/{source_kind}")),
-        false,
-    )
-    .await?;
-    let removed = plugin_commands::plugins_clear_reader_binding(
-        context.app.clone(),
-        manager_state(context),
-        tool_key,
-        source_kind,
-    )
-    .map_err(reader_command_error)?;
-    Ok(redacted(json!({ "removed": removed })))
 }
 
 // ---- Request parsing --------------------------------------------------------
@@ -221,41 +155,6 @@ fn parse_runtime_probe_input(body: &Value) -> ApiResult<(String, String)> {
     Ok((runtime, path))
 }
 
-fn parse_binding_input(body: &Value) -> ApiResult<SetReaderBindingInput> {
-    let object = body
-        .as_object()
-        .ok_or_else(|| ApiError::bad_request("Reader binding body must be a JSON object"))?;
-    reject_unknown_fields(object, &BINDING_FIELDS, "reader binding")?;
-    let enabled = match object.get("enabled") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(value)) => Some(*value),
-        Some(_) => return Err(ApiError::bad_request("'enabled' must be a boolean")),
-    };
-    Ok(SetReaderBindingInput {
-        tool_key: required_text(object, "toolKey")?,
-        source_kind: required_text(object, "sourceKind")?,
-        plugin_id: required_text(object, "pluginId")?,
-        reader_id: required_text(object, "readerId")?,
-        enabled,
-    })
-}
-
-/// `?tool=<key>&sourceKind=<kind>` with `toolKey` accepted as an alias.
-fn parse_unbind_query(query: &HashMap<String, String>) -> ApiResult<(String, String)> {
-    let tool = ["tool", "toolKey"]
-        .iter()
-        .filter_map(|key| query.get(*key))
-        .map(|value| value.trim())
-        .find(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("Query parameter 'tool' is required"))?;
-    let source_kind = query
-        .get("sourceKind")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("Query parameter 'sourceKind' is required"))?;
-    Ok((tool.to_string(), source_kind.to_string()))
-}
-
 /// Validate one persisted source selector with the same rule as the desktop
 /// command.
 fn validate_selector(value: &str, field: &str) -> ApiResult<()> {
@@ -263,28 +162,23 @@ fn validate_selector(value: &str, field: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Validate one persisted tool selector: built-in CLI keys plus `agent:<id>`.
-fn validate_tool_selector(value: &str, field: &str) -> ApiResult<()> {
-    plugin_commands::normalize_reader_tool_key(value, field).map_err(ApiError::bad_request)?;
-    Ok(())
-}
-
 /// Validate the optional `(toolKey, sourceKind)` of a probe before approval.
 ///
-/// Uses the same authoritative host-target gate as the binding command, so a
-/// dynamic `agent:<id>` target also has to be an active agent with directory
-/// session roots.
+/// Uses the same authoritative gate as the desktop command: the selectors must
+/// be well-formed, the host must support the target, the plugin must be
+/// installed and enabled, and its reader must declare the exact target. A
+/// wildcard declaration never auto-routes, so it cannot be probed as one.
 fn validate_probe_target(
     manager: &PluginManagerState,
     input: &ReaderProbeInput,
 ) -> ApiResult<()> {
-    let Some(tool_key) = input.tool_key.as_deref() else {
-        if let Some(source_kind) = input.source_kind.as_deref() {
-            validate_selector(source_kind, "sourceKind")?;
-        }
+    if let Some(source_kind) = input.source_kind.as_deref() {
+        validate_selector(source_kind, "sourceKind")?;
+    }
+    let Some(raw_tool_key) = input.tool_key.as_deref() else {
         return Ok(());
     };
-    let tool_key = plugin_commands::normalize_reader_tool_key(tool_key, "toolKey")
+    let tool_key = plugin_commands::normalize_reader_tool_key(raw_tool_key, "toolKey")
         .map_err(ApiError::bad_request)?;
     let source_kind = input.source_kind.as_deref().ok_or_else(|| {
         ApiError::bad_request("'sourceKind' is required when 'toolKey' is provided")
@@ -293,7 +187,7 @@ fn validate_probe_target(
         .map_err(ApiError::bad_request)?;
     plugin_commands::validate_host_reader_target(manager, &tool_key, &source_kind)
         .map_err(ApiError::bad_request)?;
-    Ok(())
+    plugin_commands::validate_probe_reader_target(manager, input).map_err(reader_command_error)
 }
 
 fn reject_unknown_fields(
@@ -373,7 +267,9 @@ fn reader_command_error(message: String) -> ApiError {
         || lowered.contains("unsupported")
         || lowered.contains("does not provide")
         || lowered.contains("does not support")
+        || lowered.contains("does not declare")
         || lowered.contains("is disabled")
+        || lowered.contains("required")
     {
         ApiError::bad_request(message)
     } else {
@@ -388,7 +284,6 @@ fn is_known_reader_path(segments: &[String]) -> bool {
         ["plugins", "readers"]
             | ["plugins", "readers", "probe"]
             | ["plugins", "readers", "runtime-probe"]
-            | ["plugins", "reader-bindings"]
     )
 }
 
@@ -415,16 +310,10 @@ fn reader_route_error(method: &Method, segments: &[String]) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn segments(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
-    }
-
-    fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect()
     }
 
     /// Minimal plugin manager over a test database. The temp dir must stay
@@ -436,13 +325,60 @@ mod tests {
         (dir, manager)
     }
 
+    /// Install one enabled reader plugin that declares the given supports.
+    fn install_reader_plugin(
+        manager: &PluginManagerState,
+        supports: Vec<crate::plugins::types::PluginReaderSupport>,
+    ) {
+        crate::plugins::store::upsert_installed_plugin(
+            manager.db(),
+            &crate::plugins::types::InstalledPluginRecord {
+                id: "demo".to_string(),
+                spec: "demo".to_string(),
+                package_name: "demo".to_string(),
+                display_name: "Demo Reader".to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Reader,
+                enabled: true,
+                source_type: "local".to_string(),
+                readers: vec![crate::plugins::types::PluginReaderManifest {
+                    id: "reader-a".to_string(),
+                    protocol_version: 1,
+                    runtime: "node".to_string(),
+                    entry: "worker.js".to_string(),
+                    capabilities: vec!["discover".to_string()],
+                    supports,
+                }],
+                ..crate::plugins::types::InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn exact_supports() -> Vec<crate::plugins::types::PluginReaderSupport> {
+        vec![
+            crate::plugins::types::PluginReaderSupport {
+                source_kind: "transcript".to_string(),
+                tools: vec![
+                    "qodercli".to_string(),
+                    "qodercli_cn".to_string(),
+                    "claude".to_string(),
+                    "gemini".to_string(),
+                ],
+            },
+            crate::plugins::types::PluginReaderSupport {
+                source_kind: "dynamic_model_labels".to_string(),
+                tools: vec!["qodercli".to_string(), "qodercli_cn".to_string()],
+            },
+        ]
+    }
+
     #[test]
     fn reserved_namespaces_never_fall_through_to_plugin_ids() {
         for parts in [
             vec!["plugins", "readers"],
             vec!["plugins", "readers", "probe"],
             vec!["plugins", "readers", "runtime-probe"],
-            vec!["plugins", "reader-bindings"],
         ] {
             assert!(
                 is_reader_route(&segments(&parts)),
@@ -455,6 +391,7 @@ mod tests {
             vec!["plugins", "reader"],
             vec!["plugins", "readers-x"],
             vec!["plugins", "reader-binding"],
+            vec!["plugins", "reader-bindings"],
             vec!["plugins", "demo"],
         ] {
             assert!(
@@ -471,7 +408,6 @@ mod tests {
             vec!["plugins", "readers"],
             vec!["plugins", "readers", "probe"],
             vec!["plugins", "readers", "runtime-probe"],
-            vec!["plugins", "reader-bindings"],
         ] {
             let error = reader_route_error(&Method::PATCH, &segments(&parts));
             assert_eq!(error.status, 405, "/{}", parts.join("/"));
@@ -481,6 +417,7 @@ mod tests {
             vec!["plugins", "readers", "extra"],
             vec!["plugins", "readers", "probe", "extra"],
             vec!["plugins", "readers", "runtime-probe", "extra"],
+            vec!["plugins", "reader-bindings"],
             vec!["plugins", "reader-bindings", "extra"],
         ] {
             let error = reader_route_error(&Method::GET, &segments(&parts));
@@ -536,46 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn binding_body_is_strict() {
-        let input = parse_binding_input(&json!({
-            "toolKey": "qodercli",
-            "sourceKind": "transcript",
-            "pluginId": "demo",
-            "readerId": "reader-a",
-        }))
-        .unwrap();
-        assert_eq!(input.tool_key, "qodercli");
-        assert_eq!(input.source_kind, "transcript");
-        assert_eq!(input.plugin_id, "demo");
-        assert_eq!(input.reader_id, "reader-a");
-        assert_eq!(input.enabled, None);
-
-        let input = parse_binding_input(&json!({
-            "toolKey": "qodercli",
-            "sourceKind": "transcript",
-            "pluginId": "demo",
-            "readerId": "reader-a",
-            "enabled": false,
-        }))
-        .unwrap();
-        assert_eq!(input.enabled, Some(false));
-
-        for body in [
-            json!([]),
-            json!({"toolKey": "qodercli", "sourceKind": "transcript", "pluginId": "demo"}),
-            json!({"toolKey": "qodercli", "sourceKind": "transcript", "readerId": "reader-a"}),
-            json!({"toolKey": "qodercli", "pluginId": "demo", "readerId": "reader-a"}),
-            json!({"sourceKind": "transcript", "pluginId": "demo", "readerId": "reader-a"}),
-            json!({"toolKey": "", "sourceKind": "transcript", "pluginId": "demo", "readerId": "reader-a"}),
-            json!({"toolKey": "qodercli", "sourceKind": "transcript", "pluginId": "demo", "readerId": "reader-a", "enabled": "true"}),
-            json!({"toolKey": "qodercli", "sourceKind": "transcript", "pluginId": "demo", "readerId": "reader-a", "extra": 1}),
-        ] {
-            let error = parse_binding_input(&body).unwrap_err();
-            assert_eq!(error.status, 400, "{body}");
-        }
-    }
-
-    #[test]
     fn command_errors_map_to_client_statuses() {
         assert_eq!(
             reader_command_error("Plugin 'demo' is not installed".to_string()).status,
@@ -600,47 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn unbind_query_requires_both_selectors_and_accepts_the_tool_key_alias() {
-        assert_eq!(
-            parse_unbind_query(&query(&[
-                ("tool", "qodercli"),
-                ("sourceKind", "transcript"),
-            ]))
-            .unwrap(),
-            ("qodercli".to_string(), "transcript".to_string())
-        );
-        assert_eq!(
-            parse_unbind_query(&query(&[
-                ("toolKey", "qodercli"),
-                ("sourceKind", "dynamic_model_labels"),
-            ]))
-            .unwrap(),
-            ("qodercli".to_string(), "dynamic_model_labels".to_string())
-        );
-        // An empty `tool` does not hide a valid `toolKey`.
-        assert_eq!(
-            parse_unbind_query(&query(&[
-                ("tool", ""),
-                ("toolKey", "qodercli"),
-                ("sourceKind", "transcript"),
-            ]))
-            .unwrap()
-            .0,
-            "qodercli"
-        );
-
-        for pairs in [
-            vec![("sourceKind", "transcript")],
-            vec![("tool", "qodercli")],
-            vec![("tool", ""), ("sourceKind", "transcript")],
-            vec![("tool", "qodercli"), ("sourceKind", "   ")],
-        ] {
-            let error = parse_unbind_query(&query(&pairs)).unwrap_err();
-            assert_eq!(error.status, 400, "{pairs:?}");
-        }
-    }
-
-    #[test]
     fn invalid_selectors_are_rejected_before_approval() {
         for (value, field) in [
             ("Bad Key", "toolKey"),
@@ -653,21 +509,6 @@ mod tests {
         }
         assert!(validate_selector("qodercli", "toolKey").is_ok());
         assert!(validate_selector("dynamic_model_labels", "sourceKind").is_ok());
-        // Unbinding a legacy target stays possible; only the shape is checked.
-        assert!(validate_selector("codex", "toolKey").is_ok());
-    }
-
-    #[test]
-    fn dynamic_agent_tool_selectors_accept_agent_ids_only() {
-        assert!(validate_tool_selector("agent:demo_agent", "toolKey").is_ok());
-        assert!(validate_tool_selector("Agent:Demo_1", "toolKey").is_ok());
-        // A bare `agent` is a syntactically valid built-in selector; the
-        // host-target gate rejects it later as an unknown tool.
-        assert!(validate_tool_selector("agent", "toolKey").is_ok());
-        for bad in ["agent:", "agent:Bad ID", "agent:-x", "Bad Key"] {
-            let error = validate_tool_selector(bad, "toolKey").unwrap_err();
-            assert_eq!(error.status, 400, "{bad}");
-        }
     }
 
     #[test]
@@ -698,6 +539,7 @@ mod tests {
     #[test]
     fn unsupported_probe_targets_are_rejected_before_approval() {
         let (_dir, manager) = test_manager();
+        install_reader_plugin(&manager, exact_supports());
         for (tool_key, source_kind) in [
             ("codex", "transcript"),
             ("qwencode", "transcript"),
@@ -759,6 +601,29 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn wildcard_probe_targets_are_rejected_before_approval() {
+        let (_dir, manager) = test_manager();
+        for wildcard in ["*", "agent:*"] {
+            install_reader_plugin(
+                &manager,
+                vec![crate::plugins::types::PluginReaderSupport {
+                    source_kind: "transcript".to_string(),
+                    tools: vec![wildcard.to_string()],
+                }],
+            );
+            let input = ReaderProbeInput {
+                plugin_id: "demo".to_string(),
+                reader_id: "reader-a".to_string(),
+                tool_key: Some("qodercli".to_string()),
+                source_kind: Some("transcript".to_string()),
+                limit: None,
+            };
+            let error = validate_probe_target(&manager, &input).unwrap_err();
+            assert_eq!(error.status, 400, "{wildcard}");
+        }
     }
 
     #[test]

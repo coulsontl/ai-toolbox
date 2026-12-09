@@ -444,35 +444,6 @@ fn run_reader(cli: &Cli, command: &ReaderCommand) -> Result<Value, Failure> {
         ReaderCommand::List => Ok(client
             .request(Method::Get, "/v1/plugins/readers", None)?
             .body),
-        ReaderCommand::Bindings => Ok(client
-            .request(Method::Get, "/v1/plugins/reader-bindings", None)?
-            .body),
-        ReaderCommand::Bind {
-            tool,
-            source_kind,
-            plugin_id,
-            reader_id,
-            disabled,
-        } => Ok(client
-            .request(
-                Method::Put,
-                "/v1/plugins/reader-bindings",
-                Some(&reader_bind_body(
-                    tool,
-                    source_kind,
-                    plugin_id,
-                    reader_id,
-                    *disabled,
-                )),
-            )?
-            .body),
-        ReaderCommand::Unbind { tool, source_kind } => Ok(client
-            .request(
-                Method::Delete,
-                &reader_unbind_path(tool, source_kind),
-                None,
-            )?
-            .body),
         ReaderCommand::Probe {
             plugin_id,
             reader_id,
@@ -500,30 +471,6 @@ fn run_reader(cli: &Cli, command: &ReaderCommand) -> Result<Value, Failure> {
             )?
             .body),
     }
-}
-
-fn reader_bind_body(
-    tool: &str,
-    source_kind: &str,
-    plugin_id: &str,
-    reader_id: &str,
-    disabled: bool,
-) -> Value {
-    json!({
-        "toolKey": tool,
-        "sourceKind": source_kind,
-        "pluginId": plugin_id,
-        "readerId": reader_id,
-        "enabled": !disabled,
-    })
-}
-
-fn reader_unbind_path(tool: &str, source_kind: &str) -> String {
-    format!(
-        "/v1/plugins/reader-bindings?tool={}&sourceKind={}",
-        encode_query(tool),
-        encode_query(source_kind)
-    )
 }
 
 fn reader_probe_body(
@@ -2222,15 +2169,8 @@ fn print_human(value: &Value) {
         return;
     }
     if let Some(object) = value.as_object() {
-        // Reader shapes come first: a probe result also carries `ok`, and the
+        // Reader probes come first: a probe result also carries `ok`, and the
         // generic "ok" arm below would hide its stage and error details.
-        if object.contains_key("toolKey")
-            && object.contains_key("sourceKind")
-            && object.contains_key("readerId")
-        {
-            println!("{}", summarize_reader_binding(object));
-            return;
-        }
         if object.contains_key("stage") && object.contains_key("discoveredCount") {
             for line in format_reader_probe(object) {
                 println!("{line}");
@@ -2532,14 +2472,6 @@ fn summarize_item(item: &Value) -> String {
     if object.contains_key("mcpName") {
         return summarize_tool(item);
     }
-    // Reader records: bindings also carry `readerId`, so check their
-    // `toolKey`/`sourceKind` pair first.
-    if object.contains_key("toolKey")
-        && object.contains_key("sourceKind")
-        && object.contains_key("readerId")
-    {
-        return summarize_reader_binding(object);
-    }
     if object.contains_key("readerId") && object.contains_key("runtime") {
         return summarize_reader(object);
     }
@@ -2634,44 +2566,58 @@ fn summarize_panel(object: &Map<String, Value>) -> String {
     )
 }
 
-/// `<pluginId>/<readerId>  runtime=<runtime>  [ready|missing]  <entry>` for
-/// `reader list`.
+/// `<pluginId>/<readerId>  runtime=<runtime>  [ready|missing]
+/// [plugin enabled|plugin disabled]  targets=<state>:<tool>/<source>,...  <entry>`
+/// for `reader list`.
+///
+/// Target states come from the backend resolver: `active` targets are served by
+/// this reader, `shadowed` ones are taken by an earlier enabled plugin
+/// (`-><pluginId>`), `disabled` targets belong to a disabled plugin and
+/// `unsupported` targets have no host parser.
 fn summarize_reader(object: &Map<String, Value>) -> String {
     let availability = match object.get("runtimeAvailable").and_then(Value::as_bool) {
         Some(true) => "ready",
         _ => "missing",
     };
+    let plugin_state = match object.get("pluginEnabled").and_then(Value::as_bool) {
+        Some(false) => "plugin disabled",
+        _ => "plugin enabled",
+    };
+    let targets = object
+        .get("activeTargets")
+        .and_then(Value::as_array)
+        .map(|items| {
+            let rendered = items
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|item| {
+                    let status = text(item.get("status"));
+                    let target = format!(
+                        "{}/{}",
+                        text(item.get("toolKey")),
+                        text(item.get("sourceKind"))
+                    );
+                    if status == "shadowed" {
+                        format!("shadowed:{target}->{}", text(item.get("shadowedByPluginId")))
+                    } else {
+                        format!("{status}:{target}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            if rendered.is_empty() {
+                "none".to_string()
+            } else {
+                rendered.join(",")
+            }
+        })
+        .unwrap_or_else(|| "none".to_string());
     format!(
-        "{}/{}  runtime={}  [{availability}]  {}",
+        "{}/{}  runtime={}  [{availability}]  [{plugin_state}]  targets={targets}  {}",
         text(object.get("pluginId")),
         text(object.get("readerId")),
         text(object.get("runtime")),
         text(object.get("entry"))
     )
-}
-
-/// `<toolKey>/<sourceKind> -> <pluginId>/<readerId>  [enabled]  v<version>`
-/// for `reader bindings` and the bind/unbind responses.
-fn summarize_reader_binding(object: &Map<String, Value>) -> String {
-    let mut line = format!(
-        "{}/{} -> {}/{}",
-        text(object.get("toolKey")),
-        text(object.get("sourceKind")),
-        text(object.get("pluginId")),
-        text(object.get("readerId"))
-    );
-    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
-        Some(false) => "  [disabled]",
-        _ => "  [enabled]",
-    });
-    let version = object
-        .get("boundPluginVersion")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !version.is_empty() {
-        line.push_str(&format!("  v{version}"));
-    }
-    line
 }
 
 /// `reader probe` prints a stage-by-stage report; operational failures stay
@@ -3167,31 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_helpers_build_urls_and_payloads() {
-        assert_eq!(
-            reader_unbind_path("qodercli", "transcript"),
-            "/v1/plugins/reader-bindings?tool=qodercli&sourceKind=transcript"
-        );
-        assert_eq!(
-            reader_unbind_path("qoder cli", "a&b"),
-            "/v1/plugins/reader-bindings?tool=qoder%20cli&sourceKind=a%26b"
-        );
-
-        assert_eq!(
-            reader_bind_body("qodercli", "transcript", "demo", "reader-a", false),
-            json!({
-                "toolKey": "qodercli",
-                "sourceKind": "transcript",
-                "pluginId": "demo",
-                "readerId": "reader-a",
-                "enabled": true,
-            })
-        );
-        assert_eq!(
-            reader_bind_body("qodercli", "transcript", "demo", "reader-a", true)["enabled"],
-            json!(false)
-        );
-
+    fn reader_helpers_build_payloads() {
         assert_eq!(
             reader_probe_body("demo", "reader-a", None, None, None),
             json!({"pluginId": "demo", "readerId": "reader-a"})
@@ -3423,7 +3345,7 @@ mod tests {
                 "entry": "worker.js",
                 "runtimeAvailable": true,
             })),
-            "demo/qoder-transcripts  runtime=node  [ready]  worker.js"
+            "demo/qoder-transcripts  runtime=node  [ready]  [plugin enabled]  targets=none  worker.js"
         );
         assert_eq!(
             summarize_item(&json!({
@@ -3433,18 +3355,30 @@ mod tests {
                 "entry": "worker.js",
                 "runtimeAvailable": false,
             })),
-            "demo/qoder-transcripts  runtime=node  [missing]  worker.js"
+            "demo/qoder-transcripts  runtime=node  [missing]  [plugin enabled]  targets=none  worker.js"
         );
         assert_eq!(
             summarize_item(&json!({
-                "toolKey": "qodercli",
-                "sourceKind": "transcript",
                 "pluginId": "demo",
                 "readerId": "qoder-transcripts",
-                "enabled": false,
-                "boundPluginVersion": "1.2.3",
+                "runtime": "node",
+                "entry": "worker.js",
+                "runtimeAvailable": true,
+                "pluginEnabled": false,
+                "activeTargets": [
+                    {"toolKey": "qodercli", "sourceKind": "transcript", "status": "active"},
+                    {
+                        "toolKey": "claude",
+                        "sourceKind": "transcript",
+                        "status": "shadowed",
+                        "shadowedByPluginId": "other",
+                    },
+                    {"toolKey": "gemini", "sourceKind": "transcript", "status": "unsupported"},
+                ],
             })),
-            "qodercli/transcript -> demo/qoder-transcripts  [disabled]  v1.2.3"
+            "demo/qoder-transcripts  runtime=node  [ready]  [plugin disabled]  \
+             targets=active:qodercli/transcript,shadowed:claude/transcript->other,\
+             unsupported:gemini/transcript  worker.js"
         );
 
         let probe = json!({

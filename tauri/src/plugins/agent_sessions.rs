@@ -30,7 +30,7 @@ use crate::plugins::agent_rt::AgentManifest;
 use crate::plugins::reader::{
     PluginSourceReader, ReaderRootMode, ReaderRootSpec, SourceReaderSession,
 };
-use crate::plugins::{store, PluginManagerState};
+use crate::plugins::PluginManagerState;
 
 const MAX_SESSIONS_PER_CALL: usize = 2000;
 const MAX_SEARCH_RESULTS: usize = 200;
@@ -164,7 +164,7 @@ fn host_roots(agent: &AgentManifest) -> Vec<SessionHostRoot> {
         .collect()
 }
 
-/// Directory session roots a bound reader worker is asked to serve.
+/// Directory session roots an active reader worker is asked to serve.
 ///
 /// Root ids are reused verbatim so the plugin's `host.listFiles(rootId, ...)`
 /// calls line up one-to-one with its manifest. SQLite roots stay host-side.
@@ -181,12 +181,13 @@ pub fn agent_dir_reader_roots(agent: &AgentManifest) -> Vec<ReaderRootSpec> {
         .collect()
 }
 
-/// Open the reader bound to this agent's transcripts, if any.
+/// Open the reader that automatically owns this agent's transcripts, if any.
 ///
-/// No manager, no binding, or a disabled binding keeps the native sandbox file
-/// reads (older tests and standalone callers). An enabled binding must open:
-/// falling back to native disk reads would silently bypass the isolation the
-/// binding asks for, so an open failure is an error.
+/// The plugin switch is the routing source of truth: an enabled plugin whose
+/// reader declares the exact `(agent:<id>, transcript)` target always serves
+/// the session. No manager or no active reader keeps the native sandbox file
+/// reads; once a reader owns the target, an open failure is an error because
+/// falling back to native disk reads would silently bypass the isolation.
 fn open_agent_reader_session(
     plugins: Option<&PluginManagerState>,
     agent: &AgentManifest,
@@ -194,38 +195,36 @@ fn open_agent_reader_session(
     let Some(plugins) = plugins else {
         return Ok(None);
     };
-    let Some(binding) =
-        store::get_reader_binding(plugins.db(), &agent.cli_key(), "transcript")?
+    let Some(active) =
+        crate::plugins::reader::resolve_active_reader(plugins.db(), &agent.cli_key(), "transcript")?
     else {
         return Ok(None);
     };
-    if !binding.enabled {
-        return Ok(None);
-    }
     let roots = agent_dir_reader_roots(agent);
     if roots.is_empty() {
         return Err(format!(
-            "Agent CLI '{}' binds a transcript reader but declares no directory session roots",
+            "Agent CLI '{}' is served by a transcript reader but declares no directory session \
+             roots",
             agent.id
         ));
     }
     plugins
         .readers()
-        .open_plugin_session_blocking(&binding.plugin_id, &binding.reader_id, &roots)
+        .open_plugin_session_blocking(&active.plugin_id, &active.reader_id, &roots)
         .map(Some)
         .map_err(|error| {
             format!(
                 "Reader plugin '{}' could not open transcripts for '{}' ({}); no native fallback: \
                  {error}",
-                binding.plugin_id,
+                active.plugin_id,
                 agent.cli_key(),
-                binding.reader_id
+                active.reader_id
             )
         })
 }
 
 /// Run one plugin session function, routing `host.listFiles` /
-/// `host.readFileText` through the bound reader when one exists.
+/// `host.readFileText` through the active reader when one exists.
 fn call_session_function(
     agent: &AgentManifest,
     plugins: Option<&PluginManagerState>,
@@ -670,6 +669,10 @@ mod tests {
     use super::*;
     use crate::db::SqliteDbState;
     use crate::plugins::agent_rt::{self, AgentSource};
+    use crate::plugins::store;
+    use crate::plugins::types::{
+        InstalledPluginRecord, PluginKind, PluginReaderManifest, PluginReaderSupport,
+    };
     use std::path::{Path, PathBuf};
 
     const SESSION_PLUGIN_JS: &str = r#"
@@ -1512,7 +1515,7 @@ rl.on("line", (line) => {
                     capabilities: vec!["discover".to_string()],
                     supports: vec![PluginReaderSupport {
                         source_kind: "transcript".to_string(),
-                        tools: vec!["agent:*".to_string()],
+                        tools: vec![agent.cli_key()],
                     }],
                 }],
                 ..InstalledPluginRecord::default()
@@ -1530,27 +1533,9 @@ rl.on("line", (line) => {
         }
     }
 
-    fn bind_reader(fixture: &ReaderFixture) {
-        store::upsert_reader_binding(
-            fixture.manager.db(),
-            &crate::plugins::types::ReaderBindingRecord {
-                id: String::new(),
-                tool_key: fixture.agent.cli_key(),
-                source_kind: "transcript".to_string(),
-                plugin_id: fixture.plugin_id.clone(),
-                reader_id: "mock".to_string(),
-                enabled: true,
-                bound_plugin_version: String::new(),
-                updated_at: String::new(),
-            },
-        )
-        .unwrap();
-    }
-
     #[test]
-    fn bound_reader_serves_listing_messages_search_and_usage() {
+    fn enabled_reader_serves_listing_messages_search_and_usage() {
         let fixture = reader_fixture("normal");
-        bind_reader(&fixture);
 
         let sessions = scan_agent_sessions_with_plugins(
             &fixture.agent,
@@ -1619,9 +1604,29 @@ rl.on("line", (line) => {
     }
 
     #[test]
-    fn bound_reader_errors_fail_the_call_and_never_read_native_files() {
+    fn disabling_the_reader_plugin_restores_native_disk_reads() {
+        let fixture = reader_fixture("normal");
+        // The plugin switch is the routing source of truth: turning it off
+        // gives the agent its native sandbox file reads back.
+        store::set_plugin_enabled(fixture.manager.db(), &fixture.plugin_id, false).unwrap();
+
+        let sessions = scan_agent_sessions_with_plugins(
+            &fixture.agent,
+            50,
+            None,
+            Some(&fixture.manager),
+        )
+        .unwrap();
+        let paths: Vec<&str> = sessions
+            .iter()
+            .map(|session| session.source_path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["log:disk.jsonl"]);
+    }
+
+    #[test]
+    fn reader_errors_fail_the_call_and_never_read_native_files() {
         let fixture = reader_fixture("permission");
-        bind_reader(&fixture);
 
         let error = scan_agent_sessions_with_plugins(
             &fixture.agent,
@@ -1649,7 +1654,7 @@ rl.on("line", (line) => {
     }
 
     #[test]
-    fn enabled_binding_without_directory_roots_is_an_error() {
+    fn active_reader_without_directory_roots_is_an_error() {
         let home = tempfile::tempdir().unwrap();
         let app = tempfile::tempdir().unwrap();
         let package = home.path().join("sqlite-package");
@@ -1680,17 +1685,29 @@ rl.on("line", (line) => {
         .expect("sqlite agent manifest");
         let manager =
             crate::plugins::PluginManager::new(SqliteDbState::in_memory_for_test().unwrap(), app.path().join("appdata"));
-        store::upsert_reader_binding(
+        store::upsert_installed_plugin(
             manager.db(),
-            &crate::plugins::types::ReaderBindingRecord {
-                id: String::new(),
-                tool_key: agent.cli_key(),
-                source_kind: "transcript".to_string(),
-                plugin_id: "missing-plugin".to_string(),
-                reader_id: "missing-reader".to_string(),
+            &InstalledPluginRecord {
+                id: "reader-plugin".to_string(),
+                spec: "reader-plugin".to_string(),
+                package_name: "reader-plugin".to_string(),
+                display_name: "Reader Plugin".to_string(),
+                version: "1.0.0".to_string(),
+                kind: PluginKind::Reader,
                 enabled: true,
-                bound_plugin_version: String::new(),
-                updated_at: String::new(),
+                source_type: "local".to_string(),
+                readers: vec![PluginReaderManifest {
+                    id: "mock".to_string(),
+                    protocol_version: 1,
+                    runtime: "node".to_string(),
+                    entry: "worker.js".to_string(),
+                    capabilities: vec!["discover".to_string()],
+                    supports: vec![PluginReaderSupport {
+                        source_kind: "transcript".to_string(),
+                        tools: vec![agent.cli_key()],
+                    }],
+                }],
+                ..InstalledPluginRecord::default()
             },
         )
         .unwrap();
@@ -1698,7 +1715,7 @@ rl.on("line", (line) => {
         let error = scan_agent_sessions_with_plugins(&agent, 10, None, Some(&manager)).unwrap_err();
         assert!(
             error.contains("no directory session roots"),
-            "an enabled binding must not silently fall back: {error}"
+            "an active reader must not silently fall back: {error}"
         );
     }
 

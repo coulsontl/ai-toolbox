@@ -24,9 +24,8 @@ use super::types::{
     empty_json_object, GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing,
     MarketSourceRecord, PluginAccountMetaRecord, PluginKind, PluginPageSession,
     PluginProviderOptionValue, PluginSettings, PluginToolDto, PluginToolsSummaryDto,
-    ReaderBindingRecord, ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe,
-    RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader,
-    SetReaderBindingInput,
+    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe, RegisteredPluginAction,
+    RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader,
 };
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
@@ -365,9 +364,6 @@ pub async fn plugins_uninstall(
     let released_agents = release_plugin_agents(&manager, &id)?;
     manager.readers().cancel_for_plugin(&id);
     installer::uninstall_plugin(manager.db(), manager.paths(), manager.bun(), &id).await?;
-    // Bindings must not outlive the reader they point at. Removing them after
-    // a successful uninstall keeps a failed uninstall retryable.
-    store::delete_reader_bindings_for_plugin(manager.db(), &id)?;
     let purge_result = if purge_data.unwrap_or(false) {
         // The record is gone already; a stale data folder is harmless, a
         // failed purge must still be reported — after the runtimes have been
@@ -1096,8 +1092,8 @@ pub(crate) fn normalize_reader_tool_key(value: &str, field: &str) -> Result<Stri
 ///
 /// Built-in tools keep the `session_import` host matrix. Dynamic agent
 /// targets only serve their own `transcript` root: the agent must currently be
-/// active and declare at least one directory session root, otherwise a reader
-/// binding could never be opened.
+/// active and declare at least one directory session root, otherwise the
+/// reader could never be opened.
 pub(crate) fn validate_host_reader_target(
     manager: &PluginManagerState,
     tool_key: &str,
@@ -1143,25 +1139,25 @@ pub async fn plugins_list_readers(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub fn plugins_list_reader_bindings(
-    manager: State<'_, PluginManagerState>,
-) -> Result<Vec<ReaderBindingRecord>, String> {
-    store::list_reader_bindings(manager.db())
-}
-
-/// Validate one reader binding before it is persisted.
+/// Validate the optional `(toolKey, sourceKind)` of a probe before it runs.
 ///
-/// Shared by the desktop command and the Control API so a binding can never be
-/// created that the importer cannot serve: the selectors must be well-formed,
-/// the host must support the `(toolKey, sourceKind)` target, the plugin must be
-/// installed and enabled, and its `supports` declaration must cover the target.
-pub(crate) fn validate_reader_binding_input(
+/// Shared by the desktop command and the Control API: the selectors must be
+/// well-formed, the host must support the target, the plugin must be installed
+/// and enabled, and the reader must declare that exact target. Wildcard
+/// declarations never auto-route, so they cannot be probed as a target either.
+pub(crate) fn validate_probe_reader_target(
     manager: &PluginManagerState,
-    input: &SetReaderBindingInput,
-) -> Result<(String, String, InstalledPluginRecord), String> {
-    let tool_key = normalize_reader_tool_key(&input.tool_key, "toolKey")?;
-    let source_kind = normalize_reader_selector(&input.source_kind, "sourceKind")?;
+    input: &ReaderProbeInput,
+) -> Result<(), String> {
+    let Some(raw_tool_key) = input.tool_key.as_deref() else {
+        return Ok(());
+    };
+    let tool_key = normalize_reader_tool_key(raw_tool_key, "toolKey")?;
+    let source_kind = input
+        .source_kind
+        .as_deref()
+        .ok_or_else(|| "sourceKind is required when toolKey is provided".to_string())?;
+    let source_kind = normalize_reader_selector(source_kind, "sourceKind")?;
     validate_host_reader_target(manager, &tool_key, &source_kind)?;
     let record = store::get_installed_plugin(manager.db(), input.plugin_id.trim())?
         .ok_or_else(|| format!("Plugin '{}' is not installed", input.plugin_id))?;
@@ -1178,64 +1174,14 @@ pub(crate) fn validate_reader_binding_input(
                 record.id, input.reader_id
             )
         })?;
-    if !reader.supports_target(&tool_key, &source_kind) {
+    if !reader.supports_exact_target(&tool_key, &source_kind) {
         return Err(format!(
-            "Reader '{}/{}' does not support binding {}/{}; update the plugin or choose another \
-             reader",
+            "Reader '{}/{}' does not declare the exact target {}/{}; automatic routing only \
+             matches exact `aiToolbox.readers[].supports[].tools` entries",
             record.id, reader.id, tool_key, source_kind
         ));
     }
-    Ok((tool_key, source_kind, record))
-}
-
-/// Bind one `(toolKey, sourceKind)` selector to an installed reader.
-///
-/// The plugin must exist, be enabled, and actually provide the reader id.
-/// The bound plugin version is recorded so a later upgrade can be surfaced as
-/// a stale binding instead of silently running a different reader.
-#[tauri::command]
-pub fn plugins_set_reader_binding(
-    app: AppHandle,
-    manager: State<'_, PluginManagerState>,
-    input: SetReaderBindingInput,
-) -> Result<ReaderBindingRecord, String> {
-    let (tool_key, source_kind, record) =
-        validate_reader_binding_input(&manager, &input)?;
-    let binding = store::upsert_reader_binding(
-        manager.db(),
-        &ReaderBindingRecord {
-            id: String::new(),
-            tool_key,
-            source_kind,
-            plugin_id: record.id.clone(),
-            reader_id: input.reader_id,
-            enabled: input.enabled.unwrap_or(true),
-            bound_plugin_version: record.version.clone(),
-            updated_at: String::new(),
-        },
-    )?;
-    let _ = app.emit("plugins-changed", json!({ "id": record.id }));
-    Ok(binding)
-}
-
-#[tauri::command]
-pub fn plugins_clear_reader_binding(
-    app: AppHandle,
-    manager: State<'_, PluginManagerState>,
-    tool_key: String,
-    source_kind: String,
-) -> Result<bool, String> {
-    let tool_key = normalize_reader_tool_key(&tool_key, "toolKey")?;
-    let source_kind = normalize_reader_selector(&source_kind, "sourceKind")?;
-    let existing = store::get_reader_binding(manager.db(), &tool_key, &source_kind)?;
-    let removed = store::delete_reader_binding(manager.db(), &tool_key, &source_kind)?;
-    if removed {
-        let _ = app.emit(
-            "plugins-changed",
-            json!({ "id": existing.as_ref().map(|binding| binding.plugin_id.clone()) }),
-        );
-    }
-    Ok(removed)
+    Ok(())
 }
 
 /// Roots a probe must use for a dynamic `agent:<id>` target.
@@ -1283,6 +1229,7 @@ pub async fn plugins_probe_reader(
     input: ReaderProbeInput,
 ) -> Result<ReaderProbeResult, String> {
     let manager = manager.inner().clone();
+    validate_probe_reader_target(&manager, &input)?;
     let roots_override = agent_reader_probe_roots(&manager, &input)?;
     Ok(manager
         .readers()
@@ -2701,7 +2648,7 @@ mod tests {
         assert_eq!(repaired_tools, vec!["codex".to_string()]);
     }
 
-    // ---- reader binding validation -----------------------------------------
+    // ---- reader probe validation -------------------------------------------
 
     fn install_reader_plugin(
         db: &SqliteDbState,
@@ -2730,13 +2677,13 @@ mod tests {
         record
     }
 
-    fn reader_binding_input(tool_key: &str, source_kind: &str) -> SetReaderBindingInput {
-        SetReaderBindingInput {
-            tool_key: tool_key.to_string(),
-            source_kind: source_kind.to_string(),
+    fn reader_probe_input(tool_key: &str, source_kind: &str) -> ReaderProbeInput {
+        ReaderProbeInput {
             plugin_id: "reader-plugin".to_string(),
             reader_id: "transcript".to_string(),
-            enabled: None,
+            tool_key: Some(tool_key.to_string()),
+            source_kind: Some(source_kind.to_string()),
+            limit: None,
         }
     }
 
@@ -2749,7 +2696,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_binding_validation_enforces_the_host_target_matrix() {
+    fn probe_validation_enforces_the_host_target_matrix() {
         use crate::plugins::types::PluginReaderSupport;
 
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -2759,24 +2706,21 @@ mod tests {
             vec![
                 PluginReaderSupport {
                     source_kind: "transcript".to_string(),
-                    tools: Vec::new(),
+                    tools: vec!["qodercli".to_string(), "qodercli_cn".to_string()],
                 },
                 PluginReaderSupport {
                     source_kind: "dynamic_model_labels".to_string(),
-                    tools: Vec::new(),
+                    tools: vec!["qodercli".to_string(), "qodercli_cn".to_string()],
                 },
             ],
         );
 
         // Selectors are normalized before the host matrix is consulted.
-        let (tool_key, source_kind, record) = validate_reader_binding_input(
+        assert!(validate_probe_reader_target(
             &manager,
-            &reader_binding_input("QoderCLI", "Transcript"),
+            &reader_probe_input(" QoderCLI ", "Transcript"),
         )
-        .unwrap();
-        assert_eq!(tool_key, "qodercli");
-        assert_eq!(source_kind, "transcript");
-        assert_eq!(record.id, "reader-plugin");
+        .is_ok());
 
         for (tool_key, source_kind) in [
             ("codex", "transcript"),
@@ -2785,29 +2729,31 @@ mod tests {
             ("qodercli", "unknown_source"),
             ("not_a_tool", "transcript"),
         ] {
-            let error =
-                validate_reader_binding_input(&manager, &reader_binding_input(tool_key, source_kind))
-                    .unwrap_err();
+            let error = validate_probe_reader_target(
+                &manager,
+                &reader_probe_input(tool_key, source_kind),
+            )
+            .unwrap_err();
             assert!(
                 error.contains("Unsupported"),
                 "{tool_key}/{source_kind}: {error}"
             );
         }
 
-        assert!(validate_reader_binding_input(
+        assert!(validate_probe_reader_target(
             &manager,
-            &reader_binding_input("qodercli", "dynamic_model_labels"),
+            &reader_probe_input("qodercli", "dynamic_model_labels"),
         )
         .is_ok());
-        assert!(validate_reader_binding_input(
+        assert!(validate_probe_reader_target(
             &manager,
-            &reader_binding_input("qodercli_cn", "dynamic_model_labels"),
+            &reader_probe_input("qodercli_cn", "dynamic_model_labels"),
         )
         .is_ok());
     }
 
     #[test]
-    fn reader_binding_validation_requires_the_reader_to_declare_the_target() {
+    fn probe_validation_requires_an_exact_declared_target() {
         use crate::plugins::types::PluginReaderSupport;
 
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -2820,25 +2766,22 @@ mod tests {
             }],
         );
 
-        let error = validate_reader_binding_input(
+        let error = validate_probe_reader_target(
             &manager,
-            &reader_binding_input("qodercli", "transcript"),
+            &reader_probe_input("qodercli", "transcript"),
         )
         .unwrap_err();
         assert!(
-            error.contains("does not support"),
+            error.contains("exact target"),
             "an undeclared tool must be rejected: {error}"
         );
-        // A declared tool under the same source kind still binds.
-        assert!(validate_reader_binding_input(
+        assert!(validate_probe_reader_target(
             &manager,
-            &reader_binding_input("gemini", "transcript"),
+            &reader_probe_input("gemini", "transcript"),
         )
         .is_ok());
 
-        // An empty `tools` list declares every tool for that source kind.
-        let db = SqliteDbState::in_memory_for_test().unwrap();
-        let (_dir, manager) = test_plugin_manager(&db);
+        // An empty `tools` list is generic, not an exact declaration.
         install_reader_plugin(
             &db,
             vec![PluginReaderSupport {
@@ -2846,11 +2789,36 @@ mod tests {
                 tools: Vec::new(),
             }],
         );
-        assert!(validate_reader_binding_input(
+        let error = validate_probe_reader_target(
             &manager,
-            &reader_binding_input("claude", "transcript"),
+            &reader_probe_input("claude", "transcript"),
         )
-        .is_ok());
+        .unwrap_err();
+        assert!(error.contains("exact target"), "{error}");
+
+        // A wildcard tools list never auto-routes and cannot be probed as one.
+        install_reader_plugin(
+            &db,
+            vec![PluginReaderSupport {
+                source_kind: "transcript".to_string(),
+                tools: vec!["*".to_string()],
+            }],
+        );
+        let error = validate_probe_reader_target(
+            &manager,
+            &reader_probe_input("claude", "transcript"),
+        )
+        .unwrap_err();
+        assert!(error.contains("exact target"), "{error}");
+
+        // A disabled plugin and a missing reader stay diagnosable errors.
+        store::set_plugin_enabled(&db, "reader-plugin", false).unwrap();
+        let error = validate_probe_reader_target(
+            &manager,
+            &reader_probe_input("claude", "transcript"),
+        )
+        .unwrap_err();
+        assert!(error.contains("is disabled"), "{error}");
     }
 
     // ---- dynamic agent reader targets --------------------------------------
@@ -2914,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_binding_accepts_active_agents_with_directory_roots() {
+    fn probe_validation_accepts_active_agents_with_directory_roots() {
         use crate::plugins::types::PluginReaderSupport;
 
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -2936,39 +2904,36 @@ mod tests {
             &db,
             vec![PluginReaderSupport {
                 source_kind: "transcript".to_string(),
-                tools: vec!["agent:*".to_string()],
+                tools: vec!["agent:demo_agent".to_string()],
             }],
         );
 
         // Selectors normalize to lower case before the agent is resolved.
-        let (tool_key, source_kind, record) = validate_reader_binding_input(
+        assert!(validate_probe_reader_target(
             &manager,
-            &reader_binding_input("Agent:Demo_Agent", "transcript"),
+            &reader_probe_input("Agent:Demo_Agent", "transcript"),
         )
-        .unwrap();
-        assert_eq!(tool_key, "agent:demo_agent");
-        assert_eq!(source_kind, "transcript");
-        assert_eq!(record.id, "reader-plugin");
+        .is_ok());
 
         // Plugin agents only expose transcripts.
-        let error = validate_reader_binding_input(
+        let error = validate_probe_reader_target(
             &manager,
-            &reader_binding_input("agent:demo_agent", "dynamic_model_labels"),
+            &reader_probe_input("agent:demo_agent", "dynamic_model_labels"),
         )
         .unwrap_err();
         assert!(error.contains("Unsupported"), "{error}");
 
-        // Unknown or disabled agents cannot be bound.
-        let error = validate_reader_binding_input(
+        // Unknown agents and undeclared exact targets are rejected.
+        let error = validate_probe_reader_target(
             &manager,
-            &reader_binding_input("agent:missing", "transcript"),
+            &reader_probe_input("agent:missing", "transcript"),
         )
         .unwrap_err();
         assert!(error.contains("not installed or not enabled"), "{error}");
     }
 
     #[test]
-    fn reader_binding_rejects_agents_without_directory_roots_and_bad_wildcards() {
+    fn probe_validation_rejects_agents_without_directory_roots_and_wildcards() {
         use crate::plugins::types::PluginReaderSupport;
 
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -2989,13 +2954,13 @@ mod tests {
             &db,
             vec![PluginReaderSupport {
                 source_kind: "transcript".to_string(),
-                tools: vec!["agent:*".to_string()],
+                tools: vec!["agent:sqlite_agent".to_string()],
             }],
         );
 
-        let error = validate_reader_binding_input(
+        let error = validate_probe_reader_target(
             &manager,
-            &reader_binding_input("agent:sqlite_agent", "transcript"),
+            &reader_probe_input("agent:sqlite_agent", "transcript"),
         )
         .unwrap_err();
         assert!(
@@ -3003,7 +2968,7 @@ mod tests {
             "SQLite-only agents cannot serve a reader: {error}"
         );
 
-        // A reader without a matching wildcard must declare the exact target.
+        // A reader declaring another tool cannot serve this agent target.
         let dir_agent_plugin = tempfile::tempdir().unwrap();
         install_agent_plugin(
             &db,
@@ -3023,26 +2988,30 @@ mod tests {
                 tools: vec!["gemini".to_string()],
             }],
         );
-        let error = validate_reader_binding_input(
+        let error = validate_probe_reader_target(
             &manager,
-            &reader_binding_input("agent:dir_agent", "transcript"),
+            &reader_probe_input("agent:dir_agent", "transcript"),
         )
         .unwrap_err();
-        assert!(error.contains("does not support"), "{error}");
+        assert!(error.contains("exact target"), "{error}");
 
-        // `*` is the other accepted wildcard for agent targets.
-        install_reader_plugin(
-            &db,
-            vec![PluginReaderSupport {
-                source_kind: "transcript".to_string(),
-                tools: vec!["*".to_string()],
-            }],
-        );
-        assert!(validate_reader_binding_input(
-            &manager,
-            &reader_binding_input("agent:dir_agent", "transcript"),
-        )
-        .is_ok());
+        // `agent:*` and `*` are not exact declarations any more: a generic
+        // reader must never auto-hijack every plugin agent.
+        for wildcard in ["agent:*", "*"] {
+            install_reader_plugin(
+                &db,
+                vec![PluginReaderSupport {
+                    source_kind: "transcript".to_string(),
+                    tools: vec![wildcard.to_string()],
+                }],
+            );
+            let error = validate_probe_reader_target(
+                &manager,
+                &reader_probe_input("agent:dir_agent", "transcript"),
+            )
+            .unwrap_err();
+            assert!(error.contains("exact target"), "{wildcard}: {error}");
+        }
     }
 
     #[test]

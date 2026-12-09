@@ -285,6 +285,16 @@ export interface MiddlewareStateView {
   usageDropped: number;
 }
 
+/** One exact declared reader target and its current routing state. */
+export interface ReaderTargetStatus {
+  toolKey: string;
+  sourceKind: string;
+  /** `active` | `disabled` | `shadowed` | `unsupported`. */
+  status: 'active' | 'disabled' | 'shadowed' | 'unsupported';
+  /** The plugin currently owning this target when `status` is `shadowed`. */
+  shadowedByPluginId?: string | null;
+}
+
 /** One reader contributed by an installed plugin, with runtime readiness. */
 export interface RegisteredPluginReader {
   pluginId: string;
@@ -303,26 +313,8 @@ export interface RegisteredPluginReader {
   runtimePath?: string | null;
   /** `manual` | `managed` | `system` | `package`. */
   runtimeSource?: string | null;
-}
-
-/** The persisted binding from one `(toolKey, sourceKind)` pair to a reader. */
-export interface ReaderBindingRecord {
-  id: string;
-  toolKey: string;
-  sourceKind: string;
-  pluginId: string;
-  readerId: string;
-  enabled: boolean;
-  boundPluginVersion: string;
-  updatedAt: string;
-}
-
-export interface SetReaderBindingInput {
-  toolKey: string;
-  sourceKind: string;
-  pluginId: string;
-  readerId: string;
-  enabled?: boolean;
+  /** Exact declared targets with their current routing state. */
+  activeTargets: ReaderTargetStatus[];
 }
 
 export interface ReaderProbeInput {
@@ -1077,22 +1069,6 @@ export const getPluginMiddlewareStates = (): Promise<MiddlewareStateView[]> =>
 /** Readers declared by installed plugins, including their runtime readiness. */
 export const listPluginReaders = (): Promise<RegisteredPluginReader[]> =>
   invoke<RegisteredPluginReader[]>('plugins_list_readers');
-
-export const listPluginReaderBindings = (): Promise<ReaderBindingRecord[]> =>
-  invoke<ReaderBindingRecord[]>('plugins_list_reader_bindings');
-
-/** Bind one `(toolKey, sourceKind)` selector to an installed reader. */
-export const setPluginReaderBinding = (
-  input: SetReaderBindingInput,
-): Promise<ReaderBindingRecord> =>
-  invoke<ReaderBindingRecord>('plugins_set_reader_binding', { input });
-
-/** Remove a binding so the tool falls back to its built-in reader. */
-export const clearPluginReaderBinding = (
-  toolKey: string,
-  sourceKind: string,
-): Promise<boolean> =>
-  invoke<boolean>('plugins_clear_reader_binding', { toolKey, sourceKind });
 
 /** Run the reader's initialize + optional discovery sample without persisting. */
 export const probePluginReader = (input: ReaderProbeInput): Promise<ReaderProbeResult> =>

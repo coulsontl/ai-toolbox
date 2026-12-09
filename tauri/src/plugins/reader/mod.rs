@@ -17,9 +17,13 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, Read};
 use std::path::PathBuf;
+
+use crate::db::SqliteDbState;
+use crate::plugins::store;
 
 pub use native::NativeSourceReader;
 pub use protocol::{
@@ -28,7 +32,61 @@ pub use protocol::{
 };
 pub use worker::{PluginSourceReader, ReaderManager, ReaderResolvedRuntime, ReaderTimeouts};
 
-/// Source-selector validation shared by the binding command and the probe.
+/// One reader that currently owns a `(toolKey, sourceKind)` target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivePluginReader {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+    pub reader_id: String,
+}
+
+/// Resolve every automatically active reader target.
+///
+/// The plugin switch is the single source of truth: an enabled plugin owns the
+/// exact targets its readers declare, and the first enabled plugin in the
+/// persisted order wins a contested target. Wildcard declarations (`*`,
+/// `agent:*`) and empty `tools` lists never auto-activate, so installing a
+/// generic reader cannot hijack an unrelated CLI.
+pub fn resolve_active_readers(
+    db: &SqliteDbState,
+) -> Result<HashMap<(String, String), ActivePluginReader>, String> {
+    let records = store::list_installed_plugins(db)?;
+    let mut active: HashMap<(String, String), ActivePluginReader> = HashMap::new();
+    for record in records.into_iter().filter(|record| record.enabled) {
+        for reader in &record.readers {
+            for (tool_key, source_kind) in reader.declared_exact_targets() {
+                active
+                    .entry((tool_key, source_kind))
+                    .or_insert_with(|| ActivePluginReader {
+                        plugin_id: record.id.clone(),
+                        plugin_name: record.display_name.clone(),
+                        plugin_version: record.version.clone(),
+                        reader_id: reader.id.clone(),
+                    });
+            }
+        }
+    }
+    Ok(active)
+}
+
+/// The active reader of one target, if any enabled plugin claims it exactly.
+pub fn resolve_active_reader(
+    db: &SqliteDbState,
+    tool_key: &str,
+    source_kind: &str,
+) -> Result<Option<ActivePluginReader>, String> {
+    let key = (
+        tool_key.trim().to_ascii_lowercase(),
+        source_kind.trim().to_ascii_lowercase(),
+    );
+    if key.0.is_empty() || key.1.is_empty() {
+        return Ok(None);
+    }
+    Ok(resolve_active_readers(db)?.remove(&key))
+}
+
+/// Source-selector validation shared by the probe and target normalization.
 ///
 /// Tool keys and source kinds are stored lower-case and must match
 /// `^[a-z0-9][a-z0-9_-]{0,39}$`.

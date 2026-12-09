@@ -492,7 +492,7 @@ fn a_failing_plugin_aborts_the_rebuild_before_clearing() {
     assert!(!load_states(&db).unwrap().is_empty(), "the ledger state is untouched");
 }
 
-// ---- bound SourceReader feeds a `magpie.agent` plugin ----------------------
+// ---- active SourceReader feeds a `magpie.agent` plugin ---------------------
 
 /// Synthetic worker content. The declared agent root does not exist on disk,
 /// so any native file read would produce zero rows.
@@ -669,7 +669,7 @@ fn install_agent_reader_worker_plugin(db: &SqliteDbState, root: &Path) -> String
                 capabilities: vec!["discover".to_string(), "read".to_string()],
                 supports: vec![crate::plugins::types::PluginReaderSupport {
                     source_kind: "transcript".to_string(),
-                    tools: vec!["agent:*".to_string()],
+                    tools: vec!["agent:reader_agent".to_string()],
                 }],
             }],
             ..crate::plugins::types::InstalledPluginRecord::default()
@@ -680,7 +680,7 @@ fn install_agent_reader_worker_plugin(db: &SqliteDbState, root: &Path) -> String
 }
 
 #[test]
-fn bound_reader_feeds_plugin_agent_usage_into_the_ledger() {
+fn active_reader_feeds_plugin_agent_usage_into_the_ledger() {
     let db = SqliteDbState::in_memory_for_test().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let manager =
@@ -695,25 +695,11 @@ fn bound_reader_feeds_plugin_agent_usage_into_the_ledger() {
     crate::plugins::store::save_plugin_settings(&db, &settings).unwrap();
 
     install_reader_agent_plugin(&db, dir.path(), "reader_agent");
-    let reader_plugin_id = install_agent_reader_worker_plugin(&db, dir.path());
-    crate::plugins::store::upsert_reader_binding(
-        &db,
-        &crate::plugins::types::ReaderBindingRecord {
-            id: String::new(),
-            tool_key: "agent:reader_agent".to_string(),
-            source_kind: "transcript".to_string(),
-            plugin_id: reader_plugin_id,
-            reader_id: "transcript".to_string(),
-            enabled: true,
-            bound_plugin_version: String::new(),
-            updated_at: String::new(),
-        },
-    )
-    .unwrap();
+    install_agent_reader_worker_plugin(&db, dir.path());
     insert_agent_pricing(&db);
 
     // Full production discovery: `active_agents` finds the installed
-    // `magpie.agent` plugin, and its bound reader supplies the rows.
+    // `magpie.agent` plugin, and its active reader supplies the rows.
     let result = sync_sources_core(
         &db,
         &[],

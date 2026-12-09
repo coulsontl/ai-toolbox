@@ -113,7 +113,7 @@ fn sync_one_agent(
     } else {
         None
     };
-    // The optional manager lets the agent's bound `SourceReader` serve its
+    // The optional manager lets the agent's active `SourceReader` serve its
     // transcript roots; without one the sandbox reads declared files itself.
     let collected = match agent_sessions::collect_agent_session_usage_with_plugins(
         agent,

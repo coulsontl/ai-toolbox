@@ -23,7 +23,7 @@ use super::paths::PluginPaths;
 use super::types::{
     normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
     normalize_reader_max_file_size_mb, InstalledPluginRecord, MarketSourceRecord,
-    PluginAccountMetaRecord, PluginProviderOptionValue, PluginSettings, ReaderBindingRecord,
+    PluginAccountMetaRecord, PluginProviderOptionValue, PluginSettings,
 };
 
 const SETTINGS_RECORD_ID: &str = "settings";
@@ -550,103 +550,6 @@ fn normalize_reader_runtimes(
     normalized
 }
 
-// ---- reader bindings --------------------------------------------------------
-
-/// Deterministic id of one `(toolKey, sourceKind)` binding.
-pub fn reader_binding_id(tool_key: &str, source_kind: &str) -> String {
-    format!(
-        "{}:{}",
-        tool_key.trim().to_ascii_lowercase(),
-        source_kind.trim().to_ascii_lowercase()
-    )
-}
-
-pub fn list_reader_bindings(db: &SqliteDbState) -> Result<Vec<ReaderBindingRecord>, String> {
-    let order = OrderSpec::single(OrderField::created_at(OrderDirection::Asc));
-    let values =
-        db.with_conn(|conn| db_list(conn, table(PluginEntityKind::ReaderBinding), Some(&order)))?;
-    values
-        .into_iter()
-        .map(|value| parse_value(value, "reader binding"))
-        .collect()
-}
-
-pub fn get_reader_binding(
-    db: &SqliteDbState,
-    tool_key: &str,
-    source_kind: &str,
-) -> Result<Option<ReaderBindingRecord>, String> {
-    let id = reader_binding_id(tool_key, source_kind);
-    let value = db.with_conn(|conn| db_get(conn, table(PluginEntityKind::ReaderBinding), &id))?;
-    value
-        .map(|value| parse_value(value, "reader binding"))
-        .transpose()
-}
-
-pub fn upsert_reader_binding(
-    db: &SqliteDbState,
-    binding: &ReaderBindingRecord,
-) -> Result<ReaderBindingRecord, String> {
-    let tool_key = binding.tool_key.trim().to_ascii_lowercase();
-    let source_kind = binding.source_kind.trim().to_ascii_lowercase();
-    if tool_key.is_empty() {
-        return Err("Reader binding tool key cannot be empty".to_string());
-    }
-    if source_kind.is_empty() {
-        return Err("Reader binding source kind cannot be empty".to_string());
-    }
-    if binding.plugin_id.trim().is_empty() {
-        return Err("Reader binding must name its plugin".to_string());
-    }
-    if binding.reader_id.trim().is_empty() {
-        return Err("Reader binding must name its reader".to_string());
-    }
-    let id = reader_binding_id(&tool_key, &source_kind);
-    let mut record = binding.clone();
-    record.id = id.clone();
-    record.tool_key = tool_key;
-    record.source_kind = source_kind;
-    record.updated_at = now_rfc3339();
-    insert_record(db, PluginEntityKind::ReaderBinding, &id, &record)?;
-    let value =
-        db.with_conn(|conn| db_get(conn, table(PluginEntityKind::ReaderBinding), &id))?;
-    value
-        .map(|value| parse_value(value, "reader binding"))
-        .transpose()?
-        .ok_or_else(|| format!("Reader binding '{id}' disappeared after write"))
-}
-
-pub fn delete_reader_binding(
-    db: &SqliteDbState,
-    tool_key: &str,
-    source_kind: &str,
-) -> Result<bool, String> {
-    let id = reader_binding_id(tool_key, source_kind);
-    db.with_conn(|conn| db_delete(conn, table(PluginEntityKind::ReaderBinding), &id))
-}
-
-/// Remove every binding owned by one plugin, returning how many rows were
-/// deleted. Uninstalling a plugin must not leave bindings to a reader that no
-/// longer exists.
-pub fn delete_reader_bindings_for_plugin(
-    db: &SqliteDbState,
-    plugin_id: &str,
-) -> Result<usize, String> {
-    let bindings = list_reader_bindings(db)?;
-    let mut removed = 0;
-    for binding in bindings {
-        if binding.plugin_id != plugin_id {
-            continue;
-        }
-        if db.with_conn(|conn| {
-            db_delete(conn, table(PluginEntityKind::ReaderBinding), &binding.id)
-        })? {
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
 // ---- provider options -------------------------------------------------------
 
 pub fn list_provider_options(db: &SqliteDbState) -> Result<Vec<PluginProviderOptionValue>, String> {
@@ -1015,69 +918,6 @@ mod tests {
             resolve_provider_auto_checkin(&db).unwrap().get("legacy"),
             Some(&false)
         );
-    }
-
-    #[test]
-    fn reader_bindings_roundtrip_are_normalized_and_scoped_to_one_plugin() {
-        let db = test_db();
-        assert!(list_reader_bindings(&db).unwrap().is_empty());
-
-        let binding = upsert_reader_binding(
-            &db,
-            &ReaderBindingRecord {
-                id: String::new(),
-                tool_key: " QoderCLI ".to_string(),
-                source_kind: " Qoder-CLI ".to_string(),
-                plugin_id: "plugin-one".to_string(),
-                reader_id: "transcripts".to_string(),
-                enabled: true,
-                bound_plugin_version: "1.2.3".to_string(),
-                updated_at: String::new(),
-            },
-        )
-        .unwrap();
-        assert_eq!(binding.id, "qodercli:qoder-cli");
-        assert_eq!(binding.tool_key, "qodercli");
-        assert_eq!(binding.source_kind, "qoder-cli");
-        assert!(!binding.updated_at.is_empty());
-
-        let fetched = get_reader_binding(&db, "QODERCLI", "qoder-cli")
-            .unwrap()
-            .expect("binding lookup is case-insensitive");
-        assert_eq!(fetched.plugin_id, "plugin-one");
-        assert!(fetched.enabled);
-
-        // Re-binding the same selector replaces the row in place.
-        let rebound = upsert_reader_binding(
-            &db,
-            &ReaderBindingRecord {
-                enabled: false,
-                plugin_id: "plugin-two".to_string(),
-                ..binding.clone()
-            },
-        )
-        .unwrap();
-        assert_eq!(rebound.id, "qodercli:qoder-cli");
-        assert_eq!(rebound.plugin_id, "plugin-two");
-        assert!(!rebound.enabled);
-        assert_eq!(list_reader_bindings(&db).unwrap().len(), 1);
-
-        upsert_reader_binding(
-            &db,
-            &ReaderBindingRecord {
-                tool_key: "other".to_string(),
-                source_kind: "qoder-cli".to_string(),
-                plugin_id: "plugin-one".to_string(),
-                reader_id: "transcripts".to_string(),
-                enabled: true,
-                ..ReaderBindingRecord::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(delete_reader_bindings_for_plugin(&db, "plugin-one").unwrap(), 1);
-        assert_eq!(list_reader_bindings(&db).unwrap().len(), 1);
-        assert!(delete_reader_binding(&db, "qodercli", "qoder-cli").unwrap());
-        assert!(!delete_reader_binding(&db, "qodercli", "qoder-cli").unwrap());
     }
 
     #[test]

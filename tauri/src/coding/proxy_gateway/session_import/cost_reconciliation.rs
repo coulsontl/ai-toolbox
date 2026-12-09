@@ -169,7 +169,7 @@ pub(super) fn reconcile_session_costs(
 
 /// [`reconcile_session_costs`] with the reader context the sync job opened.
 ///
-/// A tool bound to a plugin reader is discovered and re-read through that
+/// A tool routed to a plugin reader is discovered and re-read through that
 /// reader here as well; it never falls back to host-process transcript reads.
 pub(super) fn reconcile_session_costs_with_reader(
     db: &SqliteDbState,

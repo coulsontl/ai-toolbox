@@ -7,7 +7,6 @@ use crate::coding::proxy_gateway::usage_stats;
 use crate::plugins::store as plugin_store;
 use crate::plugins::types::{
     InstalledPluginRecord, PluginKind, PluginReaderManifest, PluginReaderSupport,
-    ReaderBindingRecord,
 };
 use crate::plugins::{PluginManager, PluginManagerState};
 use serde_json::{json, Value};
@@ -160,6 +159,21 @@ struct ReaderFixture {
 
 /// Install a real (Node-backed) reader plugin into `db` and start a manager.
 fn reader_fixture(db: &SqliteDbState, mode: &str) -> ReaderFixture {
+    reader_fixture_with_supports(
+        db,
+        mode,
+        vec![PluginReaderSupport {
+            source_kind: "transcript".to_string(),
+            tools: vec!["qodercli".to_string()],
+        }],
+    )
+}
+
+fn reader_fixture_with_supports(
+    db: &SqliteDbState,
+    mode: &str,
+    supports: Vec<PluginReaderSupport>,
+) -> ReaderFixture {
     let root = tempfile::tempdir().unwrap();
     let package_root = root.path().join("package");
     fs::create_dir_all(&package_root).unwrap();
@@ -204,10 +218,7 @@ fn reader_fixture(db: &SqliteDbState, mode: &str) -> ReaderFixture {
                     "stat".to_string(),
                     "read".to_string(),
                 ],
-                supports: vec![PluginReaderSupport {
-                    source_kind: "transcript".to_string(),
-                    tools: vec!["qodercli".to_string()],
-                }],
+                supports,
             }],
             ..InstalledPluginRecord::default()
         },
@@ -221,23 +232,6 @@ fn reader_fixture(db: &SqliteDbState, mode: &str) -> ReaderFixture {
         manager,
         plugin_id,
     }
-}
-
-fn bind_reader(db: &SqliteDbState, fixture: &ReaderFixture, source_kind: &str) {
-    plugin_store::upsert_reader_binding(
-        db,
-        &ReaderBindingRecord {
-            id: String::new(),
-            tool_key: GatewayUsageTool::QoderCli.as_str().to_string(),
-            source_kind: source_kind.to_string(),
-            plugin_id: fixture.plugin_id.clone(),
-            reader_id: "transcript".to_string(),
-            enabled: true,
-            bound_plugin_version: "1.0.0".to_string(),
-            updated_at: String::new(),
-        },
-    )
-    .unwrap();
 }
 
 fn plugin_sync(
@@ -298,8 +292,21 @@ fn ledger_is_empty(db: &SqliteDbState) -> bool {
     load_states(db).unwrap().is_empty()
 }
 
+fn qoder_reader_supports() -> Vec<PluginReaderSupport> {
+    vec![
+        PluginReaderSupport {
+            source_kind: "transcript".to_string(),
+            tools: vec!["qodercli".to_string()],
+        },
+        PluginReaderSupport {
+            source_kind: "dynamic_model_labels".to_string(),
+            tools: vec!["qodercli".to_string()],
+        },
+    ]
+}
+
 #[test]
-fn a_bound_reader_session_imports_every_file_and_shares_the_label_worker() {
+fn an_enabled_reader_imports_every_file_and_shares_the_label_worker() {
     let db = SqliteDbState::in_memory_for_test().unwrap();
     let config = tempfile::tempdir().unwrap();
     write_qoder_reader_fixture(config.path(), "one.jsonl", &["req-a"]);
@@ -314,9 +321,7 @@ fn a_bound_reader_session_imports_every_file_and_shares_the_label_worker() {
         )],
     );
 
-    let fixture = reader_fixture(&db, "normal");
-    bind_reader(&db, &fixture, "transcript");
-    bind_reader(&db, &fixture, "dynamic_model_labels");
+    let fixture = reader_fixture_with_supports(&db, "normal", qoder_reader_supports());
     let result = plugin_sync(&db, &config.path().join("projects"), NOW, &fixture);
 
     assert_eq!(result.failed_files, 0);
@@ -364,7 +369,7 @@ fn a_bound_reader_session_imports_every_file_and_shares_the_label_worker() {
 
 #[test]
 fn native_and_plugin_reader_imports_agree_on_identity_and_models() {
-    // Native first, then the same tree through a bound plugin reader.
+    // Native first, then the same tree through an enabled plugin reader.
     let config = tempfile::tempdir().unwrap();
     write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
     let projects = config.path().join("projects");
@@ -378,9 +383,7 @@ fn native_and_plugin_reader_imports_agree_on_identity_and_models() {
         .cloned()
         .collect::<Vec<_>>();
     native_ledger_ids.sort();
-    let fixture = reader_fixture(&db, "normal");
-    bind_reader(&db, &fixture, "transcript");
-    bind_reader(&db, &fixture, "dynamic_model_labels");
+    let fixture = reader_fixture_with_supports(&db, "normal", qoder_reader_supports());
     let plugin = plugin_sync(&db, &projects, NOW + 60, &fixture);
     // Same `source_identity` and the same model resolution: nothing is billed
     // a second time.
@@ -402,43 +405,68 @@ fn native_and_plugin_reader_imports_agree_on_identity_and_models() {
 
     // The reverse order on a fresh database.
     let db = SqliteDbState::in_memory_for_test().unwrap();
-    let fixture = reader_fixture(&db, "normal");
-    bind_reader(&db, &fixture, "transcript");
-    bind_reader(&db, &fixture, "dynamic_model_labels");
+    let fixture = reader_fixture_with_supports(&db, "normal", qoder_reader_supports());
     let plugin = plugin_sync(&db, &projects, NOW, &fixture);
     assert_eq!(plugin.inserted_records, 1);
-    // Simulate the user clearing the binding: the native importer must find
-    // the plugin-imported ledger row instead of importing a duplicate.
-    plugin_store::delete_reader_binding(&db, "qodercli", "transcript").unwrap();
-    plugin_store::delete_reader_binding(&db, "qodercli", "dynamic_model_labels").unwrap();
+    // Turning the plugin switch off restores the native importer, which must
+    // find the plugin-imported ledger row instead of importing a duplicate.
+    plugin_store::set_plugin_enabled(&db, &fixture.plugin_id, false).unwrap();
     let native = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
     assert_eq!(native.inserted_records, 0);
     assert_eq!(count(&db), 1);
 }
 
 #[test]
-fn a_broken_reader_binding_fails_the_tool_without_native_fallback() {
+fn wildcard_supports_never_auto_route_a_cli() {
     let config = tempfile::tempdir().unwrap();
     write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
     let projects = config.path().join("projects");
 
-    // A binding to a plugin that is not installed.
+    for wildcard in ["*", "agent:*"] {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let fixture = reader_fixture_with_supports(
+            &db,
+            "normal",
+            vec![PluginReaderSupport {
+                source_kind: "transcript".to_string(),
+                tools: vec![wildcard.to_string()],
+            }],
+        );
+        let result = plugin_sync(&db, &projects, NOW, &fixture);
+        // The native parser handled the file: the generic reader was never
+        // opened, so no worker operation was logged.
+        assert_eq!(result.failed_files, 0, "{wildcard}: {result:?}");
+        assert_eq!(result.inserted_records, 1, "{wildcard}");
+        assert_eq!(count(&db), 1, "{wildcard}");
+        assert!(worker_ops(&fixture).is_empty(), "{wildcard}: the reader must stay unused");
+
+        // An empty `tools` list is just as generic as a wildcard.
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let fixture = reader_fixture_with_supports(
+            &db,
+            "normal",
+            vec![PluginReaderSupport {
+                source_kind: "transcript".to_string(),
+                tools: Vec::new(),
+            }],
+        );
+        let result = plugin_sync(&db, &projects, NOW, &fixture);
+        assert_eq!(result.inserted_records, 1);
+        assert!(worker_ops(&fixture).is_empty());
+    }
+}
+
+#[test]
+fn a_broken_active_reader_fails_the_tool_without_native_fallback() {
+    let config = tempfile::tempdir().unwrap();
+    write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
+    let projects = config.path().join("projects");
+
+    // An enabled plugin whose worker entry cannot be resolved still owns the
+    // target: the host must fail the tool instead of reading the transcript.
     let db = SqliteDbState::in_memory_for_test().unwrap();
     let fixture = reader_fixture(&db, "normal");
-    plugin_store::upsert_reader_binding(
-        &db,
-        &ReaderBindingRecord {
-            id: String::new(),
-            tool_key: "qodercli".to_string(),
-            source_kind: "transcript".to_string(),
-            plugin_id: "missing-reader-plugin".to_string(),
-            reader_id: "transcript".to_string(),
-            enabled: true,
-            bound_plugin_version: String::new(),
-            updated_at: String::new(),
-        },
-    )
-    .unwrap();
+    fs::remove_file(fixture.package_root.join("worker.js")).unwrap();
     let result = plugin_sync(&db, &projects, NOW, &fixture);
     assert_eq!(result.inserted_records, 0);
     assert_eq!(result.failed_files, 1);
@@ -452,7 +480,6 @@ fn a_broken_reader_binding_fails_the_tool_without_native_fallback() {
     // must not read the transcript itself.
     let db = SqliteDbState::in_memory_for_test().unwrap();
     let fixture = reader_fixture(&db, "discover_denied");
-    bind_reader(&db, &fixture, "transcript");
     let result = plugin_sync(&db, &projects, NOW, &fixture);
     assert_eq!(result.inserted_records, 0);
     assert_eq!(result.failed_files, 1);
@@ -469,7 +496,6 @@ fn a_truncated_reader_stream_fails_without_advancing_the_ledger() {
     let config = tempfile::tempdir().unwrap();
     write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
     let fixture = reader_fixture(&db, "read_truncate");
-    bind_reader(&db, &fixture, "transcript");
 
     let result = plugin_sync(&db, &config.path().join("projects"), NOW, &fixture);
     assert_eq!(result.inserted_records, 0);
@@ -488,7 +514,6 @@ fn the_plugin_reader_ledger_tracks_open_time_metadata_and_picks_up_appends() {
     write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
     let projects = config.path().join("projects");
     let fixture = reader_fixture(&db, "normal");
-    bind_reader(&db, &fixture, "transcript");
 
     let first = plugin_sync(&db, &projects, NOW, &fixture);
     assert_eq!(first.failed_files, 0);
@@ -534,7 +559,7 @@ fn the_plugin_reader_ledger_tracks_open_time_metadata_and_picks_up_appends() {
 }
 
 #[test]
-fn a_rebuild_with_a_failing_bound_reader_keeps_the_imported_usage() {
+fn a_rebuild_with_a_failing_active_reader_keeps_the_imported_usage() {
     let config = tempfile::tempdir().unwrap();
     write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
     let projects = config.path().join("projects");
@@ -544,11 +569,10 @@ fn a_rebuild_with_a_failing_bound_reader_keeps_the_imported_usage() {
     assert_eq!(native.inserted_records, 1);
     assert_eq!(count(&db), 1);
 
-    // The pre-scan opens the bound reader before the backup/clear. A denied
+    // The pre-scan opens the active reader before the backup/clear. A denied
     // discovery must abort there; otherwise the following sync would skip the
     // tool after its ledger rows were already deleted.
     let fixture = reader_fixture(&db, "discover_denied");
-    bind_reader(&db, &fixture, "transcript");
     let error = rebuild_sources_with_plugins(
         &db,
         &[(GatewayUsageTool::QoderCli, projects.clone())],
@@ -568,12 +592,12 @@ fn a_rebuild_with_a_failing_bound_reader_keeps_the_imported_usage() {
         worker_ops(&fixture)
             .iter()
             .any(|line| line == "discover:root-0"),
-        "the rebuild must scan through the bound reader"
+        "the rebuild must scan through the active reader"
     );
 }
 
 #[test]
-fn a_rebuild_with_a_healthy_bound_reader_reimports_the_usage() {
+fn a_rebuild_with_a_healthy_active_reader_reimports_the_usage() {
     let config = tempfile::tempdir().unwrap();
     write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
     let projects = config.path().join("projects");
@@ -584,7 +608,6 @@ fn a_rebuild_with_a_healthy_bound_reader_reimports_the_usage() {
     assert_eq!(count(&db), 1);
 
     let fixture = reader_fixture(&db, "normal");
-    bind_reader(&db, &fixture, "transcript");
     let rebuilt = rebuild_sources_with_plugins(
         &db,
         &[(GatewayUsageTool::QoderCli, projects.clone())],

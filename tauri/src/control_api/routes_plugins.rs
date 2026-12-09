@@ -73,9 +73,9 @@ pub async fn dispatch(
     body: Value,
 ) -> ApiResult<Value> {
     // Reserved namespaces (`personas`, `persona-settings`, `model-routes`,
-    // `model-router`, `custom-channels`, `readers`, `reader-bindings`) must be
-    // dispatched before every plugin `:id` arm; otherwise
-    // `GET /v1/plugins/personas` would be read as a plugin id.
+    // `model-router`, `custom-channels`, `readers`) must be dispatched before
+    // every plugin `:id` arm; otherwise `GET /v1/plugins/personas` would be
+    // read as a plugin id.
     if super::routes_plugins_personas::is_persona_route(segments) {
         return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
     }
@@ -1369,7 +1369,6 @@ mod tests {
             "settings",
             "test-runs",
             "readers",
-            "reader-bindings",
             "demo",
         ] {
             assert_eq!(

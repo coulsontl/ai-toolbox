@@ -891,7 +891,7 @@ async fn worker_crash_is_reported_and_collected() {
 }
 
 #[tokio::test]
-async fn probe_handshake_only_does_not_need_a_bound_root() {
+async fn probe_handshake_only_does_not_need_a_declared_root() {
     let workspace = test_workspace("normal", fast_timeouts());
     let result = workspace
         .manager
@@ -1057,6 +1057,81 @@ fn list_registered_readers_reports_runtime_readiness() {
         .block_on(open(&workspace, &[]))
         .unwrap_err();
     assert_eq!(error.code(), "unsupported");
+}
+
+/// The declared `qodercli/transcript` target of one registered reader.
+fn declared_target(
+    reader: &crate::plugins::types::RegisteredPluginReader,
+) -> Option<&crate::plugins::types::ReaderTargetStatus> {
+    reader
+        .active_targets
+        .iter()
+        .find(|target| target.tool_key == "qodercli" && target.source_kind == "transcript")
+}
+
+#[test]
+fn conflicting_readers_keep_install_order_and_the_later_one_is_shadowed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let workspace = test_workspace("normal", fast_timeouts());
+
+    // Pin the fixture first, then install a second enabled plugin that
+    // declares the same exact target.
+    let mut first = store::get_installed_plugin(&workspace.db, &workspace.plugin_id)
+        .unwrap()
+        .unwrap();
+    first.sort_order = Some(0);
+    store::upsert_installed_plugin(&workspace.db, &first).unwrap();
+
+    let second_id = "reader-test-second";
+    store::upsert_installed_plugin(
+        &workspace.db,
+        &InstalledPluginRecord {
+            id: second_id.to_string(),
+            spec: second_id.to_string(),
+            package_name: second_id.to_string(),
+            display_name: "Reader Test Second".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Reader,
+            enabled: true,
+            source_type: "local".to_string(),
+            local_path: workspace.package_root.to_string_lossy().to_string(),
+            sort_order: Some(1),
+            readers: vec![reader_manifest()],
+            ..InstalledPluginRecord::default()
+        },
+    )
+    .unwrap();
+
+    let readers = runtime
+        .block_on(workspace.manager.list_registered_readers())
+        .unwrap();
+    assert_eq!(readers.len(), 2);
+    let first_target = declared_target(&readers[0]).expect("first declared target");
+    assert_eq!(first_target.status, "active");
+    assert!(first_target.shadowed_by_plugin_id.is_none());
+    let second_target = declared_target(&readers[1]).expect("second declared target");
+    assert_eq!(second_target.status, "shadowed");
+    assert_eq!(
+        second_target.shadowed_by_plugin_id.as_deref(),
+        Some(workspace.plugin_id.as_str())
+    );
+
+    // Disabling the owner hands the target to the next enabled plugin. The
+    // disabled plugin keeps its declaration but reports it as disabled.
+    store::set_plugin_enabled(&workspace.db, &workspace.plugin_id, false).unwrap();
+    let readers = runtime
+        .block_on(workspace.manager.list_registered_readers())
+        .unwrap();
+    assert_eq!(
+        declared_target(&readers[0]).expect("first declared target").status,
+        "disabled"
+    );
+    let second_target = declared_target(&readers[1]).expect("second declared target");
+    assert_eq!(second_target.status, "active");
+    assert!(second_target.shadowed_by_plugin_id.is_none());
 }
 
 #[tokio::test]

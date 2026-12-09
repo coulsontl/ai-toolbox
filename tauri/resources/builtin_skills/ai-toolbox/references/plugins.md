@@ -953,16 +953,17 @@ function readFile(id, params) {
 
 真实实现还应检查 `params.maxBytes`、跳过符号链接，并把 `discover` 分页；示例为了可读性一次性返回全部条目。
 
-### 7.4 绑定、探测与运行边界
+### 7.4 自动路由、探测与运行边界
 
-- 绑定按 `(toolKey, sourceKind)` 保存，指向 `(pluginId, readerId)`。桌面「插件中心 → 运行环境 → 数据源读取器」或 `aitoolbox reader bind/unbind` 维护；`reader list` 查看已安装 reader 及 `runtimeAvailable`，`reader probe` 做一次只读握手与抽样发现。
-- 未绑定或 `--disabled` 的来源继续使用宿主内置读取器。一旦绑定，导入和费用核查都会通过该 reader 重读；reader 启动失败只会把来源标记为失败并跳过，**绝不回退到宿主进程读取**。要恢复内置读取器必须显式 `reader unbind`。
+- **插件启用状态是唯一开关**：启用插件的 reader 在其 `supports[].tools` 中精确声明的每个 `(toolKey, sourceKind)` 自动生效，无需也不存在单独的绑定记录。桌面「插件中心 → 运行环境 → 数据源读取器」只读展示每个 reader 的插件启用状态、运行时可用性与精确目标状态（生效 / 冲突 / 未启用 / 不支持）；CLI 用 `reader list` 查看同样的状态，`reader probe` 做一次只读握手与抽样发现。
+- 自动路由顺序按已安装插件的显示顺序（`sortOrder`，未设置时按安装时间）；同一目标被多个启用插件精确声明时，第一个生效，后面的标记为 `shadowed` 并给出 `shadowedByPluginId`。通配声明（`*` / `agent:*`）和空 `tools` 既不会自动接管，也不能作为 `reader probe` 的探测目标。
+- 禁用插件即恢复宿主内置读取器。生效 reader 启动失败时，导入、费用核查与重建按失败处理并计入错误，**绝不回退到宿主进程读取**。
 - `transcript` 是普通会话转录树，宿主按工具规则（扩展名、文件名、SHA-256 与用量解析）继续处理文件内容；reader 只负责枚举和按字节读取。当前宿主支持矩阵：
   - **内置 `transcript`**：`qodercli`、`qodercli_cn`、`claude`、`gemini`；
   - **内置 `dynamic_model_labels`**：`qodercli`、`qodercli_cn`；
   - **动态插件 CLI**：`agent:<id>` 的 `transcript`，前提是该 agent 已安装并启用，且 `sessions.roots` 至少包含一个 `kind: "dir"` 的根；`agent:<id>` 下的其他 `sourceKind` 一律拒绝。数据库型来源与需要合并多来源的工具（Hermes / OpenCode / OpenClaw / Qwen Code / Antigravity 等）仍只走宿主内置读取器。
-- reader 的 `supports[].tools` 对 `agent:<id>` 支持精确 id、通配 `"agent:*"` 或 `"*"`（大小写不敏感），省略或空数组表示该 `sourceKind` 下全部工具。
-- `dynamic_model_labels` 目前只用于 Qoder CLI（`qodercli` / `qodercli_cn`）：reader 需要暴露名为 `dynamic_model_labels` 的文件根，宿主会在每个作业中读取一次 `dynamic-texts.json` 并缓存。未绑定时仍由宿主直接读该文件。
+- `supports[].tools` 匹配大小写不敏感：只有精确的工具键参与自动路由与带目标的 `reader probe`（对 `agent:<id>` 也必须写精确 id），通配 `"agent:*"` / `"*"` 与空数组均不参与自动路由，也不能作为目标被探测。
+- `dynamic_model_labels` 目前只用于 Qoder CLI（`qodercli` / `qodercli_cn`）：reader 需要暴露名为 `dynamic_model_labels` 的文件根，宿主会在每个作业中读取一次 `dynamic-texts.json` 并缓存。该目标没有生效 reader 时仍由宿主直接读该文件。
 - 运行时解析绝不自动下载：`node` 依次使用插件设置里的 `readerRuntimes.node` 与本机 `node`；`bun` 使用既有 Bun 运行时（`bunManualPath` / 托管目录 / PATH）；都找不到时报 `runtime_missing`。`binary` 的 `entry` 必须本身可执行。
 - Reader 限额与超时是全局插件运行时设置，通过「插件中心 → 运行环境」页或 `aitoolbox plugin settings` 修改，保存后对下一次同步、重建或探测立即生效，无需重启应用：
   - `readerMaxFileSizeMb`（`--reader-max-file-mb <MB>`）：单文件上限，默认 256 MiB；`0` 表示不限制，非零只接受 16–4096。不限制时宿主向 v1 worker 透传 `maxBytes = 9007199254740991`（`Number.MAX_SAFE_INTEGER`），worker 可保留原有的 `size > params.maxBytes` 判断。
@@ -1066,10 +1067,10 @@ my-cli-agent/
 | 原语 | 行为 |
 | --- | --- |
 | `host.sqliteQuery(rootId, sql, params)` | 只接受 `sqlite` root；`sql` 必须是单条 `SELECT`，拒绝 `;` 与 `ATTACH` / `PRAGMA` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `CREATE` / `ALTER` / `VACUUM`。以只读连接 + `PRAGMA query_only` 执行，单次查询 2 秒硬中断，最多 2000 行；单元格最大 2 MiB、整次回复最大 16 MiB；`params` 是字符串/数字/null 数组；BLOB 按 UTF-8 解码（非法字节为 `null`） |
-| `host.listFiles(rootId, relDir, maxEntries)` | 只接受 `dir` root；返回 `{ relPath, size, modifiedMs }[]`，按 `relPath` 排序。原生实现只列 `relDir` 当前层文件（不递归，跳过子目录与 symlink），按 `roots[].extensions` 过滤；`maxEntries` 默认且最大 2000；root 不存在返回 `[]`。绑定 Reader 后改为按 Reader 的递归发现结果做前缀过滤 |
+| `host.listFiles(rootId, relDir, maxEntries)` | 只接受 `dir` root；返回 `{ relPath, size, modifiedMs }[]`，按 `relPath` 排序。原生实现只列 `relDir` 当前层文件（不递归，跳过子目录与 symlink），按 `roots[].extensions` 过滤；`maxEntries` 默认且最大 2000；root 不存在返回 `[]`。该目标被生效 Reader 接管后改为按 Reader 的递归发现结果做前缀过滤 |
 | `host.readFileText(rootId, relPath, maxBytes)` | 只接受 `dir` root；返回 UTF-8 文本（非法字节按 lossy 替换），文件不存在返回 `null`；`maxBytes` 默认且最大 8 MiB |
 
-`relDir` / `relPath` 必须是相对路径，拒绝绝对路径、盘符、`..` 与根前缀；绑定 Reader 时仍由宿主做同样校验。
+`relDir` / `relPath` 必须是相对路径，拒绝绝对路径、盘符、`..` 与根前缀；由 Reader 接管时仍由宿主做同样校验。
 
 #### 7.5.4 导出函数契约
 
@@ -1132,17 +1133,30 @@ export function collectSessionUsage({ roots, sinceMs, parserRevision, nowMs }) {
 
 #### 7.5.6 与 `SourceReader` 组合：加密或专有日志
 
-当日志被加密、压缩或使用宿主无法直接读取的二进制格式时，在同一个包（或另一个插件）里声明 `aiToolbox.readers`，再把它绑定到动态 Agent：
+当日志被加密、压缩或使用宿主无法直接读取的二进制格式时，在同一个包（或另一个插件）里声明 `aiToolbox.readers`，并在 `supports[].tools` 中**精确列出** `agent:<id>`：
 
-```bash
-aitoolbox reader bind --tool agent:<id> --source-kind transcript --plugin-id <pluginId> --reader-id <readerId> --json
+```json
+{
+  "aiToolbox": {
+    "readers": [
+      {
+        "id": "transcript",
+        "protocolVersion": 1,
+        "runtime": "node",
+        "entry": "reader.js",
+        "capabilities": ["discover", "stat", "read"],
+        "supports": [{ "sourceKind": "transcript", "tools": ["agent:<id>"] }]
+      }
+    ]
+  }
+}
 ```
 
-- 绑定前宿主会校验：agent 已安装并启用、`sessions.roots` 至少有一个 `kind: "dir"` 的根、`sourceKind` 为 `transcript`、reader 的 `supports` 覆盖 `agent:<id>`（精确 id / `"agent:*"` / `"*"`）。不满足时在授权弹窗前返回 400。
-- 绑定生效后，宿主把 `host.listFiles` / `host.readFileText` 透明转发到 reader worker 的 `discover` / `read`；`rootId` 与 `sessions.roots[].id` 1:1 对齐。`host.sqliteQuery` 仍直接读声明的 SQLite 根，不走 reader。
-- 一次绑定同时覆盖会话浏览与用量采集：`listSessions` / `loadSessionMessages` / `searchSessions` / `collectSessionUsage` 都会走同一个桥接。
-- 绑定生效后，reader 的 `permission_denied` / `protocol_error` / `timeout` 等错误会直接抛给插件并让本次调用失败，**绝不回退原生磁盘读取**；`not_found` 在 `listFiles` 中映射为 `[]`、在 `readFileText` 中映射为 `null`。要恢复宿主直接读取，必须显式 `aitoolbox reader unbind --tool agent:<id> --source-kind transcript`。
-- 绑定时会记录插件版本；升级插件后可据此识别过期绑定。
+- 该插件**启用后自动接管**：宿主把 `host.listFiles` / `host.readFileText` 透明转发到 reader worker 的 `discover` / `read`；`rootId` 与 `sessions.roots[].id` 1:1 对齐。`host.sqliteQuery` 仍直接读声明的 SQLite 根，不走 reader。
+- 目标仍需满足宿主能力矩阵：agent 已安装并启用、`sessions.roots` 至少有一个 `kind: "dir"` 的根、`sourceKind` 为 `transcript`。reader 必须精确声明该 `agent:<id>`；`agent:*` / `*` 通配不会自动接管。
+- 一次接管同时覆盖会话浏览与用量采集：`listSessions` / `loadSessionMessages` / `searchSessions` / `collectSessionUsage` 都会走同一个桥接。
+- reader 的 `permission_denied` / `protocol_error` / `timeout` 等错误会直接抛给插件并让本次调用失败，**绝不回退原生磁盘读取**；`not_found` 在 `listFiles` 中映射为 `[]`、在 `readFileText` 中映射为 `null`。要恢复宿主直接读取，禁用该插件即可。
+- 路由每次按最新 manifest 计算，没有“过期绑定”概念；修改 `supports` 后 `aitoolbox plugin reload` 即生效。
 
 #### 7.5.7 最小可运行示例
 
@@ -1262,8 +1276,7 @@ aitoolbox plugin tools --json
 aitoolbox plugin actions --json
 aitoolbox plugin panels --json
 aitoolbox plugin hooks --json
-aitoolbox reader list --json
-aitoolbox reader bindings --json
+aitoolbox reader list --json  # 插件启用状态 + 精确目标状态（active/shadowed/disabled/unsupported）
 aitoolbox reader probe --plugin-id my-plugin-id --reader-id my-reader --tool qodercli --source-kind transcript --json
 aitoolbox plugin reorder my-plugin-id other-plugin-id --json  # 设置中间件顺序（L1）
 
@@ -1334,9 +1347,9 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | `plugin actions` / `plugin panels` 为空 | 插件是否有页面（actions 依赖页面）；`menu` / `slot` 是否在允许值内；`file` 是否存在且在插件根内 | 修正 manifest 后 reload |
 | `plugin hooks` 返回空表 | 是否有启用插件声明 `magpie.hooks`；Bun 宿主是否正在运行 | 先 `plugin host-status`；必要时触发一次请求或 `plugin host-restart`；不要为诊断强行拉起 Bun |
 | `reader list` 显示 `runtimeAvailable=false` | `runtime` 是否为 `node` / `bun` / `binary`；本机是否有对应运行时 | 安装 Node/Bun，或 `aitoolbox plugin settings --node-path <path>`；`plugin settings --clear-node-path` 恢复自动探测 |
-| `reader probe` 返回 `ok:false` / 导入跳过该来源 | 看 `stage` 与 `errorCode`；`runtime_missing` 是运行时问题，`permission_denied` / `not_found` 是根路径问题，`protocol_error` 是 worker 帧格式问题；绑定失败不会回退内置读取器 | 修正运行时、根路径或 worker 协议；需要恢复内置读取器时执行 `aitoolbox reader unbind` |
+| `reader probe` 返回 `ok:false` / 导入跳过该来源 | 看 `stage` 与 `errorCode`；`runtime_missing` 是运行时问题，`permission_denied` / `not_found` 是根路径问题，`protocol_error` 是 worker 帧格式问题；生效 reader 失败不会回退内置读取器 | 修正运行时、根路径或 worker 协议；需要恢复内置读取器时禁用该插件 |
 | Reader 读取大文件报 `resource_limit`，或同步/重建长时间无进展后超时 | `aitoolbox plugin settings` 的 `readerMaxFileSizeMb` / `readerJobTimeoutSecs` / `readerIdleTimeoutSecs`；probe 的 `errorCode` | 调大 `aitoolbox plugin settings --reader-max-file-mb <MB>`（16–4096）、`--reader-job-timeout-secs <SECS>`（60–7200）或 `--reader-idle-timeout-secs <SECS>`（10–600）；保存后对下一次同步/重建/探测立即生效 |
-| 绑定 `agent:<id>` 被拒绝 | agent 是否已安装并启用；`sessions.roots` 是否至少有一个 `kind: "dir"`；`sourceKind` 是否为 `transcript`；reader 的 `supports` 是否覆盖该目标 | 修正 manifest 后 `aitoolbox plugin reload`，再执行 `aitoolbox reader bind --tool agent:<id> --source-kind transcript --plugin-id <id> --reader-id <reader>`；必要时先 `aitoolbox reader probe` 验证 |
+| Reader 未自动接管 `agent:<id>` | 插件是否启用；`sessions.roots` 是否至少有一个 `kind: "dir"`；`sourceKind` 是否为 `transcript`；`supports[].tools` 是否**精确**列出 `agent:<id>`（`agent:*` / `*` 不参与自动路由）；`reader list` 的 `activeTargets` 是否显示 `shadowed` | 修正 manifest 后 `aitoolbox plugin reload` 并启用插件；先 `aitoolbox reader probe` 验证目标 |
 | `collectSessionUsage` 没有采集到数据 | `sessions.usage.enabled` 是否为 `true`；是否导出 `collectSessionUsage`；每条记录是否有合法 `recordId` 与正的 `createdAt`；Gateway 设置「日志与统计 → 本地会话统计」是否开启 | 修正 manifest/函数后 reload；确认 `recordId` 非空且唯一、`createdAt` 单位正确（秒/毫秒均可）；打开「本地会话统计」后等待一次 60 秒后台同步或手动同步 |
 
 ### 8.3 安全边界

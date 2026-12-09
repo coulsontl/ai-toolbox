@@ -145,27 +145,59 @@ pub struct PluginReaderManifest {
 }
 
 impl PluginReaderManifest {
-    /// Whether this reader declares one host `(toolKey, sourceKind)` target.
+    /// Whether this reader explicitly declares one host `(toolKey, sourceKind)`
+    /// target.
     ///
-    /// An empty `tools` list covers every tool under that source kind. Both
-    /// selectors are persisted normalized; comparing case-insensitively keeps
-    /// manifests written by hand from creating a silent mismatch. Dynamic
-    /// agent targets (`agent:<id>`) additionally accept the `agent:*` and `*`
-    /// wildcards so one reader can declare every plugin-agent CLI.
-    pub fn supports_target(&self, tool_key: &str, source_kind: &str) -> bool {
+    /// Automatic routing only matches exact declarations: wildcards (`*`,
+    /// `agent:*`) and an empty `tools` list are ignored, so installing one
+    /// generic reader can never silently take over an unrelated CLI. Both
+    /// selectors are compared case-insensitively so a hand-written manifest
+    /// does not create a silent mismatch.
+    pub fn supports_exact_target(&self, tool_key: &str, source_kind: &str) -> bool {
         let tool_key = tool_key.trim();
         let source_kind = source_kind.trim();
-        let agent_target = tool_key.to_ascii_lowercase().starts_with("agent:");
+        if tool_key.is_empty() || source_kind.is_empty() {
+            return false;
+        }
         self.supports.iter().any(|support| {
-            support.source_kind.eq_ignore_ascii_case(source_kind)
-                && (support.tools.is_empty()
-                    || support.tools.iter().any(|tool| {
-                        let tool = tool.trim();
-                        tool.eq_ignore_ascii_case(tool_key)
-                            || (agent_target
-                                && (tool == "*" || tool.eq_ignore_ascii_case("agent:*")))
-                    }))
+            support
+                .source_kind
+                .trim()
+                .eq_ignore_ascii_case(source_kind)
+                && support.tools.iter().any(|tool| {
+                    let tool = tool.trim();
+                    !tool.is_empty()
+                        && tool != "*"
+                        && !tool.eq_ignore_ascii_case("agent:*")
+                        && tool.eq_ignore_ascii_case(tool_key)
+                })
         })
+    }
+
+    /// Every exact `(toolKey, sourceKind)` pair this reader declares.
+    ///
+    /// Returned normalized to lower case, with wildcards removed and
+    /// duplicates collapsed in declaration order. This is the only set that
+    /// auto-routes when the plugin is enabled.
+    pub fn declared_exact_targets(&self) -> Vec<(String, String)> {
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for support in &self.supports {
+            let source_kind = support.source_kind.trim().to_ascii_lowercase();
+            if source_kind.is_empty() {
+                continue;
+            }
+            for tool in &support.tools {
+                let tool = tool.trim();
+                if tool.is_empty() || tool == "*" || tool.eq_ignore_ascii_case("agent:*") {
+                    continue;
+                }
+                let target = (tool.to_ascii_lowercase(), source_kind.clone());
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets
     }
 }
 
@@ -199,6 +231,19 @@ pub struct RegisteredPluginPanel {
     pub permissions: Vec<String>,
 }
 
+/// One exact declared reader target and its current routing state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderTargetStatus {
+    pub tool_key: String,
+    pub source_kind: String,
+    /// `active` | `disabled` | `shadowed` | `unsupported`.
+    pub status: String,
+    /// The plugin currently owning this target when `status` is `shadowed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by_plugin_id: Option<String>,
+}
+
 /// One reader contributed by an installed plugin, with runtime readiness.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,34 +262,9 @@ pub struct RegisteredPluginReader {
     pub runtime_available: bool,
     pub runtime_path: Option<String>,
     pub runtime_source: Option<String>,
-}
-
-/// The persisted binding from one `(toolKey, sourceKind)` pair to a reader.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReaderBindingRecord {
-    pub id: String,
-    pub tool_key: String,
-    pub source_kind: String,
-    pub plugin_id: String,
-    pub reader_id: String,
-    pub enabled: bool,
+    /// Exact declared targets with their current routing state.
     #[serde(default)]
-    pub bound_plugin_version: String,
-    #[serde(default)]
-    pub updated_at: String,
-}
-
-/// Input for `plugins_set_reader_binding`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetReaderBindingInput {
-    pub tool_key: String,
-    pub source_kind: String,
-    pub plugin_id: String,
-    pub reader_id: String,
-    #[serde(default)]
-    pub enabled: Option<bool>,
+    pub active_targets: Vec<ReaderTargetStatus>,
 }
 
 /// Input for `plugins_probe_reader`.
@@ -1140,32 +1160,67 @@ mod tests {
         assert_eq!(record.readers.len(), 1);
         assert!(!record.contributions.has_readers);
 
-        let binding = ReaderBindingRecord {
-            id: "qodercli:qoder-cli".to_string(),
+        let status = ReaderTargetStatus {
             tool_key: "qodercli".to_string(),
-            source_kind: "qoder-cli".to_string(),
-            plugin_id: "demo".to_string(),
-            reader_id: "qoder-transcripts".to_string(),
-            enabled: true,
-            bound_plugin_version: "1.0.0".to_string(),
-            updated_at: "2026-12-08T00:00:00Z".to_string(),
+            source_kind: "transcript".to_string(),
+            status: "active".to_string(),
+            shadowed_by_plugin_id: None,
         };
-        let value = serde_json::to_value(&binding).unwrap();
+        let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["toolKey"], "qodercli");
-        assert_eq!(value["sourceKind"], "qoder-cli");
-        assert_eq!(value["boundPluginVersion"], "1.0.0");
-
-        let input: SetReaderBindingInput = serde_json::from_value(json!({
-            "toolKey": "qodercli",
-            "sourceKind": "qoder-cli",
-            "pluginId": "demo",
-            "readerId": "qoder-transcripts"
-        }))
-        .unwrap();
-        assert_eq!(input.enabled, None);
+        assert_eq!(value["sourceKind"], "transcript");
+        assert_eq!(value["status"], "active");
+        assert!(value.get("shadowedByPluginId").is_none());
 
         let settings: PluginSettings = serde_json::from_value(json!({})).unwrap();
         assert!(settings.reader_runtimes.is_empty());
+    }
+
+    #[test]
+    fn reader_manifest_exact_targets_ignore_wildcards() {
+        let manifest = PluginReaderManifest {
+            id: "reader".to_string(),
+            protocol_version: 1,
+            runtime: "node".to_string(),
+            entry: "reader.js".to_string(),
+            capabilities: Vec::new(),
+            supports: vec![
+                PluginReaderSupport {
+                    source_kind: " Transcript ".to_string(),
+                    tools: vec![
+                        " QoderCLI ".to_string(),
+                        "*".to_string(),
+                        "agent:*".to_string(),
+                        "qodercli".to_string(),
+                    ],
+                },
+                PluginReaderSupport {
+                    source_kind: "dynamic_model_labels".to_string(),
+                    tools: vec!["QoderCLI".to_string()],
+                },
+                PluginReaderSupport {
+                    source_kind: "transcript".to_string(),
+                    tools: Vec::new(),
+                },
+            ],
+        };
+
+        assert!(manifest.supports_exact_target("qodercli", "transcript"));
+        assert!(manifest.supports_exact_target("QODERCLI", "TRANSCRIPT"));
+        assert!(manifest.supports_exact_target("qodercli", "dynamic_model_labels"));
+        // A wildcard never matches an exact lookup.
+        assert!(!manifest.supports_exact_target("agent:demo", "transcript"));
+        assert!(!manifest.supports_exact_target("claude", "transcript"));
+        // An empty `tools` list is generic, not an exact declaration.
+        assert!(!manifest.supports_exact_target("gemini", "transcript"));
+
+        assert_eq!(
+            manifest.declared_exact_targets(),
+            vec![
+                ("qodercli".to_string(), "transcript".to_string()),
+                ("qodercli".to_string(), "dynamic_model_labels".to_string()),
+            ]
+        );
     }
 
     #[test]

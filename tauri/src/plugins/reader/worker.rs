@@ -46,7 +46,8 @@ use crate::plugins::store;
 use crate::plugins::types::{
     normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
     normalize_reader_max_file_size_mb, InstalledPluginRecord, PluginSettings, ReaderProbeEntry,
-    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe, RegisteredPluginReader,
+    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe, ReaderTargetStatus,
+    RegisteredPluginReader,
 };
 
 /// Where worker stderr messages go. The plugin manager wires this to
@@ -447,6 +448,8 @@ impl ReaderManager {
     ) -> Result<Vec<RegisteredPluginReader>, ReaderError> {
         let records = store::list_installed_plugins(&self.db)
             .map_err(|error| ReaderError::protocol_error(error.to_string()))?;
+        let active_readers =
+            super::resolve_active_readers(&self.db).map_err(ReaderError::protocol_error)?;
         let mut runtime_cache: HashMap<String, Result<ReaderResolvedRuntime, ReaderError>> =
             HashMap::new();
         let mut registered = Vec::new();
@@ -480,6 +483,8 @@ impl ReaderManager {
                             Err(_) => (false, None, None),
                         }
                     };
+                let active_targets =
+                    reader_target_statuses(&record, reader, &active_readers);
                 registered.push(RegisteredPluginReader {
                     plugin_id: record.id.clone(),
                     plugin_name: record.display_name.clone(),
@@ -495,6 +500,7 @@ impl ReaderManager {
                     runtime_available,
                     runtime_path,
                     runtime_source,
+                    active_targets,
                 });
             }
         }
@@ -821,10 +827,10 @@ impl ReaderManager {
                         "sourceKind is required when toolKey is provided",
                     )
                 })?;
-            // The plugin must declare the same target the host can resolve;
-            // otherwise the probe would report a healthy worker for a binding
-            // the importer will never accept.
-            if !reader.supports_target(tool_key, source_kind) {
+            // The plugin must declare the same exact target the host can
+            // resolve; wildcard claims never auto-route, so a probe must not
+            // pretend they would.
+            if !reader.supports_exact_target(tool_key, source_kind) {
                 return Err(ReaderError::unsupported(format!(
                     "Reader '{}/{}' does not support {}/{}",
                     record.id, reader.id, tool_key, source_kind
@@ -921,6 +927,75 @@ fn resolve_package_entry(
     let package_root = installer::plugin_target_path(paths, record);
     installer::resolve_reader_entry(&package_root, entry)
         .map_err(ReaderError::invalid_path)
+}
+
+/// Whether the host can resolve one declared target at all.
+///
+/// Built-in targets follow the importer's capability matrix; `agent:<id>`
+/// targets only expose transcripts. Dynamic agent install state is checked by
+/// the consumer that actually opens the session, so the list stays cheap.
+fn reader_target_supported(tool_key: &str, source_kind: &str) -> bool {
+    if let Some(agent_id) = tool_key.strip_prefix("agent:") {
+        return source_kind == "transcript"
+            && crate::plugins::agent_rt::is_valid_agent_id(agent_id);
+    }
+    crate::coding::proxy_gateway::session_import::validate_reader_target(tool_key, source_kind)
+        .is_ok()
+}
+
+/// Current routing state of every exact target one reader declares.
+fn reader_target_statuses(
+    record: &InstalledPluginRecord,
+    reader: &crate::plugins::types::PluginReaderManifest,
+    active: &HashMap<(String, String), super::ActivePluginReader>,
+) -> Vec<ReaderTargetStatus> {
+    reader
+        .declared_exact_targets()
+        .into_iter()
+        .map(|(tool_key, source_kind)| {
+            let target = (tool_key.clone(), source_kind.clone());
+            if !record.enabled {
+                return ReaderTargetStatus {
+                    tool_key,
+                    source_kind,
+                    status: "disabled".to_string(),
+                    shadowed_by_plugin_id: None,
+                };
+            }
+            if !reader_target_supported(&tool_key, &source_kind) {
+                return ReaderTargetStatus {
+                    tool_key,
+                    source_kind,
+                    status: "unsupported".to_string(),
+                    shadowed_by_plugin_id: None,
+                };
+            }
+            match active.get(&target) {
+                Some(owner)
+                    if owner.plugin_id == record.id && owner.reader_id == reader.id =>
+                {
+                    ReaderTargetStatus {
+                        tool_key,
+                        source_kind,
+                        status: "active".to_string(),
+                        shadowed_by_plugin_id: None,
+                    }
+                }
+                Some(owner) => ReaderTargetStatus {
+                    tool_key,
+                    source_kind,
+                    status: "shadowed".to_string(),
+                    shadowed_by_plugin_id: Some(owner.plugin_id.clone()),
+                },
+                None => ReaderTargetStatus {
+                    tool_key,
+                    source_kind,
+                    status: "disabled".to_string(),
+                    shadowed_by_plugin_id: None,
+                },
+            }
+        })
+        .collect()
 }
 
 // ---- transport --------------------------------------------------------------

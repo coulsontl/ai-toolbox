@@ -10,11 +10,9 @@ use crate::db::SqliteDbState;
 use crate::plugins::agent_rt::AgentManifest;
 use crate::plugins::agent_sessions;
 use crate::plugins::reader::{
-    DiscoveredFile, NativeSourceReader, PluginSourceReader, ReaderError, ReaderRootMode,
-    ReaderRootSpec, SourceReaderSession,
+    resolve_active_readers, ActivePluginReader, DiscoveredFile, NativeSourceReader,
+    PluginSourceReader, ReaderError, ReaderRootMode, ReaderRootSpec, SourceReaderSession,
 };
-use crate::plugins::store as plugin_store;
-use crate::plugins::types::ReaderBindingRecord;
 use crate::plugins::PluginManagerState;
 use chrono::Utc;
 use futures_util::FutureExt;
@@ -596,9 +594,9 @@ fn rebuild_sources_core(
     // nothing back.
     //
     // The pre-scan goes through the same readers the import will use, before
-    // the backup and the destructive clear. A bound reader that cannot open or
-    // discover must abort here: the later sync would skip that tool while its
-    // ledger rows were already deleted. The same applies to every target
+    // the backup and the destructive clear. An active reader that cannot open
+    // or discover must abort here: the later sync would skip that tool while
+    // its ledger rows were already deleted. The same applies to every target
     // plugin's read-only `collectSessionUsage` probe.
     update_rebuild_progress(|progress| progress.phase = SessionRebuildPhase::ScanningFiles);
     let scanned = scan_rebuild_sources(db, sources, plugins, now, &agent_targets)?;
@@ -1178,7 +1176,7 @@ fn qoder_cli_root(variable: &str, default: &str) -> PathBuf {
 ///
 /// This list must stay identical to the accepted arms of
 /// [`parsers::parse_file_from_reader`]: a tool that is offered as a reader
-/// target but cannot be parsed from a stream would fail every file once bound,
+/// target but cannot be parsed from a stream would fail every file once routed,
 /// instead of falling back to its native parser. Database-rooted tools and
 /// tools whose sync adapter merges several sources keep their native adapter;
 /// a source reader cannot express their unit of usage.
@@ -1231,8 +1229,8 @@ const DYNAMIC_MODEL_LABELS_ROOT: &str = "dynamic_model_labels";
 
 /// Whether the host can resolve one `(toolKey, sourceKind)` selector.
 ///
-/// This is the authoritative capability matrix shared by the reader binding
-/// command, the explicit probe and [`resolve_reader_roots`]. `transcript` is
+/// This is the authoritative capability matrix shared by probe validation and
+/// [`resolve_reader_roots`]. `transcript` is
 /// limited to the tools whose parser accepts a reader stream (see
 /// [`supports_transcript_reader`]); `dynamic_model_labels` exists only for the
 /// two Qoder CLI editions.
@@ -1720,41 +1718,30 @@ fn reader_root_specs(
         .collect()
 }
 
-/// Every enabled binding keyed by its normalized `(toolKey, sourceKind)`.
-fn reader_bindings(
+/// Every automatically active reader keyed by `(toolKey, sourceKind)`.
+///
+/// The plugin switch is the single source of truth: enabled plugins own the
+/// exact targets their readers declare. A failed read is treated as "no active
+/// readers" because that is exactly the pre-plugin native path, and a corrupt
+/// plugin table must not stop all usage collection.
+fn active_reader_map(
     db: &SqliteDbState,
-) -> HashMap<(String, String), ReaderBindingRecord> {
-    match plugin_store::list_reader_bindings(db) {
-        Ok(bindings) => bindings
-            .into_iter()
-            .filter(|binding| {
-                binding.enabled
-                    && !binding.plugin_id.trim().is_empty()
-                    && !binding.reader_id.trim().is_empty()
-            })
-            .map(|binding| {
-                (
-                    (binding.tool_key.clone(), binding.source_kind.clone()),
-                    binding,
-                )
-            })
-            .collect(),
+) -> HashMap<(String, String), ActivePluginReader> {
+    match resolve_active_readers(db) {
+        Ok(readers) => readers,
         Err(error) => {
-            // Treated as "no bindings": the native path is exactly what a
-            // missing plugin configuration used to do, and a corrupt binding
-            // table must not stop all usage collection.
-            log::warn!("Failed to read reader bindings; using native readers: {error}");
+            log::warn!("Failed to resolve active reader plugins; using native readers: {error}");
             HashMap::new()
         }
     }
 }
 
-fn reader_binding<'a>(
-    bindings: &'a HashMap<(String, String), ReaderBindingRecord>,
+fn active_reader_for<'a>(
+    readers: &'a HashMap<(String, String), ActivePluginReader>,
     tool: GatewayUsageTool,
     source_kind: &str,
-) -> Option<&'a ReaderBindingRecord> {
-    bindings.get(&(tool.as_str().to_string(), source_kind.to_string()))
+) -> Option<&'a ActivePluginReader> {
+    readers.get(&(tool.as_str().to_string(), source_kind.to_string()))
 }
 
 /// Discover through a plugin reader and apply the tool's native file rules.
@@ -1789,12 +1776,12 @@ fn discover_native_files(
 /// Count what a rebuild would import, before anything destructive runs.
 ///
 /// A rebuild deletes by `cli_key` regardless of how much the following scan
-/// finds. The pre-scan therefore mirrors the import's own discovery: bound
-/// transcript tools go through their plugin reader, unbound transcript tools
-/// through [`NativeSourceReader`] (which surfaces `PermissionDenied` instead of
+/// finds. The pre-scan therefore mirrors the import's own discovery: tools
+/// with an active reader go through it, unclaimed transcript tools through
+/// [`NativeSourceReader`] (which surfaces `PermissionDenied` instead of
 /// silently returning an empty list), and the remaining tools through the
-/// legacy walk plus their database adapters. Any bound-reader open or discovery
-/// failure aborts the rebuild while the ledger is still intact.
+/// legacy walk plus their database adapters. Any active-reader open or
+/// discovery failure aborts the rebuild while the ledger is still intact.
 fn scan_rebuild_sources(
     db: &SqliteDbState,
     sources: &[(GatewayUsageTool, PathBuf)],
@@ -1802,7 +1789,7 @@ fn scan_rebuild_sources(
     now: i64,
     agents: &[AgentManifest],
 ) -> Result<usize, String> {
-    let bindings = reader_bindings(db);
+    let active_readers = active_reader_map(db);
     let mut tools = Vec::new();
     let mut seen_tools = HashSet::new();
     for (tool, _) in sources {
@@ -1815,10 +1802,10 @@ fn scan_rebuild_sources(
     for tool in tools {
         let roots = reader_root_specs(sources, tool);
         if supports_transcript_reader(tool) {
-            if let Some(binding) = reader_binding(&bindings, tool, "transcript") {
+            if let Some(binding) = active_reader_for(&active_readers, tool, "transcript") {
                 let manager = plugins.ok_or_else(|| {
                     format!(
-                        "Reader binding for '{}' is configured but no plugin manager is \
+                        "An active reader for '{}' is configured but no plugin manager is \
                          available; refusing to rebuild before clearing imported usage",
                         tool.as_str()
                     )
@@ -2089,8 +2076,8 @@ fn sync_sources_core(
     let mut result = GatewaySessionUsageImportResult::default();
     let mut failed_tools = HashSet::new();
 
-    // ---- reader bindings: one session per bound tool for this job ----------
-    let bindings = reader_bindings(db);
+    // ---- active plugin readers: one session per tool for this job ----------
+    let active_readers = active_reader_map(db);
     let mut reader_sessions = HashMap::<GatewayUsageTool, PluginSourceReader>::new();
     let mut dynamic_labels = HashMap::<GatewayUsageTool, HashMap<String, String>>::new();
     let mut reader_tools = Vec::new();
@@ -2101,14 +2088,14 @@ fn sync_sources_core(
         }
     }
     for tool in &reader_tools {
-        let Some(binding) = reader_binding(&bindings, *tool, "transcript") else {
+        let Some(binding) = active_reader_for(&active_readers, *tool, "transcript") else {
             continue;
         };
         let Some(manager) = plugins else {
             result.failed_files += 1;
             failed_tools.insert(*tool);
             log::warn!(
-                "Reader binding for '{}' is configured but no plugin manager is available; \
+                "An active reader for '{}' is configured but no plugin manager is available; \
                  skipping its transcripts instead of falling back to native reads",
                 tool.as_str()
             );
@@ -2116,9 +2103,9 @@ fn sync_sources_core(
         };
         let mut roots = reader_root_specs(sources, *tool);
         if is_qoder_cli(*tool) {
-            // The label catalog and the transcript share one worker when they
-            // are bound to the same reader, so the job starts one sidecar.
-            let label_binding = reader_binding(&bindings, *tool, "dynamic_model_labels");
+            // The label catalog and the transcript share one worker when the
+            // same reader owns both targets, so the job starts one sidecar.
+            let label_binding = active_reader_for(&active_readers, *tool, "dynamic_model_labels");
             if label_binding.is_some_and(|labels| {
                 labels.plugin_id == binding.plugin_id && labels.reader_id == binding.reader_id
             }) {
@@ -2154,16 +2141,17 @@ fn sync_sources_core(
     }
 
     // The model-label catalog is read once per job and reused by every file of
-    // the tool. A bound reader must be used; unbound stays a direct read.
+    // the tool. An active reader must be used; an unclaimed target stays a
+    // direct read.
     for tool in reader_tools.iter().filter(|tool| is_qoder_cli(**tool)) {
         if failed_tools.contains(tool) {
             continue;
         }
-        let labels = match reader_binding(&bindings, *tool, "dynamic_model_labels") {
+        let labels = match active_reader_for(&active_readers, *tool, "dynamic_model_labels") {
             Some(binding) => match plugins {
                 Some(manager) => {
                     let shares_transcript_worker =
-                        reader_binding(&bindings, *tool, "transcript").is_some_and(|transcript| {
+                        active_reader_for(&active_readers, *tool, "transcript").is_some_and(|transcript| {
                             transcript.plugin_id == binding.plugin_id
                                 && transcript.reader_id == binding.reader_id
                         });
@@ -2351,9 +2339,9 @@ fn sync_sources_core(
                 return Ok(None);
             }
             let fallback = (stamp / 1_000_000_000) as i64;
-            // A bound plugin reader owns the bytes; its open-time fstat is the
-            // ledger stamp. An unbound file (native discovery or a legacy
-            // adapter) still parses directly from disk.
+            // An active plugin reader owns the bytes; its open-time fstat is
+            // the ledger stamp. An unclaimed file (native discovery or a
+            // legacy adapter) still parses directly from disk.
             let (ledger_size, ledger_stamp, mut parsed) =
                 match (&file, reader_sessions.get_mut(&cli_key)) {
                     (SessionFile::Discovered(discovered), Some(session)) => {
@@ -2619,7 +2607,7 @@ fn sync_sources_core(
         .filter(|tool| cost_reconciliation::supports(*tool) && !failed_tools.contains(tool))
     {
         report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileCosts);
-        // A tool bound to a plugin reader keeps that reader for the pricing
+        // A tool routed to a plugin reader keeps that reader for the pricing
         // pass; it must never fall back to host-process disk reads.
         match cost_reconciliation::reconcile_session_costs_with_reader(
             db,

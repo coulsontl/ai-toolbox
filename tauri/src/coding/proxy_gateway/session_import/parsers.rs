@@ -365,10 +365,10 @@ pub(super) fn parse_file_with_dynamic_labels(
 ///
 /// Only the parsers that work from the transcript bytes alone are accepted.
 /// The guard and [`super::supports_transcript_reader`] are the same predicate,
-/// so the binding UI, the probe and the importer can never disagree about
-/// which tool is reader-backed. Codex needs its companion lineage files and
-/// the dedicated adapters read extra side files, so they fail explicitly: a
-/// bound plugin reader must never silently fall back to a host-process read.
+/// so the probe and the importer can never disagree about which tool is
+/// reader-backed. Codex needs its companion lineage files and the dedicated
+/// adapters read extra side files, so they fail explicitly: an active plugin
+/// reader must never silently fall back to a host-process read.
 pub(super) fn parse_file_from_reader(
     cli_key: GatewayUsageTool,
     path: &Path,

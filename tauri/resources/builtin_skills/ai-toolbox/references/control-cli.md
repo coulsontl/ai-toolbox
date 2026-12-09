@@ -380,28 +380,24 @@ aitoolbox privacy settings [--json-body <path|->]
 
 ### 2.13 数据源读取器（`reader`）
 
-只读数据源读取器是插件包声明的短命串行 worker（协议 v1，支持 `node` / `bun` / `binary` 三种运行时），用于把某个 CLI 的本地会话或标签目录交给插件读取。绑定按 `(toolKey, sourceKind)` 保存；未绑定的来源继续使用宿主内置读取器，绑定不会迁移或改写任何历史数据。
+只读数据源读取器是插件包声明的短命串行 worker（协议 v1，支持 `node` / `bun` / `binary` 三种运行时），用于把某个 CLI 的本地会话或标签目录交给插件读取。**插件的启用状态就是唯一开关**：启用插件的 reader 在其 `supports[].tools` 中精确声明的每个 `(toolKey, sourceKind)` 自动生效；禁用插件即恢复宿主内置读取器。没有单独的绑定记录，也不需要（也不存在）绑定命令。
 
 ```bash
 aitoolbox reader list
-aitoolbox reader bindings
-aitoolbox reader bind --tool <toolKey> --source-kind <sourceKind> --plugin-id <pluginId> --reader-id <readerId> [--disabled]
-aitoolbox reader unbind --tool <toolKey> --source-kind <sourceKind>
 aitoolbox reader probe --plugin-id <pluginId> --reader-id <readerId> [--tool <toolKey> --source-kind <sourceKind>] [--limit <N>]
 aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 ```
 
-- `reader list` / `reader bindings` 是 L0 只读。`reader list` 返回已安装插件声明的每个 reader（`pluginId`、`readerId`、`runtime`、`entry`、`capabilities`、`supports`、`runtimeAvailable` / `runtimePath` / `runtimeSource`）；`runtimeAvailable=false` 表示对应运行时（`node` / `bun`）不可用，或 `binary` reader 的包内 entry 解析失败；先安装运行时或设置 `readerRuntimes.node`，不要误判为插件损坏。插件是否启用另看 `pluginEnabled`。
-- `reader bind`（L1，`plugin.reader.bind`）要求插件已安装且启用，并确实声明了该 `readerId`。宿主能力矩阵只接受：
+- `reader list`（L0 只读）返回已安装插件声明的每个 reader：`pluginId`、`pluginName`、`readerId`、`runtime`、`entry`、`capabilities`、`supports`、`pluginEnabled`、`runtimeAvailable` / `runtimePath` / `runtimeSource`，以及 `activeTargets[]`。`activeTargets` 只包含**精确声明**的目标（通配 `*` / `agent:*` 与空 `tools` 不会出现），每项为 `{ toolKey, sourceKind, status, shadowedByPluginId? }`：`active`（生效并接管）、`shadowed`（与更早安装的启用插件冲突，被其覆盖）、`disabled`（插件未启用）、`unsupported`（宿主能力矩阵不支持该组合）。`runtimeAvailable=false` 表示对应运行时（`node` / `bun`）不可用，或 `binary` reader 的包内 entry 解析失败；先安装运行时或设置 `readerRuntimes.node`，不要误判为插件损坏。
+- 自动路由的优先级：按已安装插件的显示顺序（`sortOrder`，未设置时按安装时间）取第一个**已启用**且精确声明该目标的 reader；同一目标被多个启用插件声明时，后面的标记为 `shadowed` 并给出 `shadowedByPluginId`。通配声明既不会自动接管，也不能作为 `reader probe` 的探测目标（仅允许无目标的纯握手探测）。宿主能力矩阵只接受：
   - 内置 `transcript`：`qodercli` / `qodercli_cn` / `claude` / `gemini`；
   - 内置 `dynamic_model_labels`：`qodercli` / `qodercli_cn`；
   - 动态插件 CLI：`agent:<id>` + `transcript`，要求该 agent 已安装并启用，且 `sessions.roots` 至少包含一个 `kind: "dir"` 的根；`agent:<id>` 下的其他 `sourceKind` 一律拒绝。
 
-  `codex`、`qwencode`、其他工具、其他 `sourceKind` 与未启用/无目录根的 `agent:<id>` 都会在授权前 400 拒绝。同时该 `sourceKind` 必须在该 reader 的 `supports` 中，且 `supports[].tools` 要么为空（表示该来源下全部工具），要么包含该 `toolKey`；对 `agent:<id>` 还接受通配 `"agent:*"` 与 `"*"`（大小写不敏感）。`--disabled` 只保存绑定但不启用（仍走内置读取器）。`toolKey` / `sourceKind` 是持久化 selector：内置工具键匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`，动态 Agent 键为 `agent:<id>`（`<id>` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`），均大小写不敏感并归一为小写；内置工具键以 `aitoolbox gateway clis --json` 与插件里保存的 `toolKey` 为准。
-- `reader unbind`（L1，`plugin.reader.unbind`）恢复该来源的内置读取器；返回 `{ "removed": true|false }`，本来就未绑定时 `removed=false`，不是命令失败。API 端的 DELETE 查询串同时接受 `tool` 与 `toolKey`。解绑只校验格式，允许清理历史/不再受支持的绑定。
-- `reader probe`（L1，`plugin.reader.probe`）执行一次显式只读探测：校验插件与 reader → 解析运行时 → 可选解析来源根 → 握手 → 可选 `discover` 抽样 → `shutdown`；不写数据库、不读取会话正文、不计入用量。`--tool` 必须与 `--source-kind` 同时提供，只传 `--tool` 会在审批前 400；两者还必须通过 selector 正则与上述宿主能力矩阵，非法或不受支持的组合同样在审批前 400（不会弹出审批窗）。对 `agent:<id>`，探测会从该 agent 的 manifest 解析目录会话根（`rootId` 与 `sessions.roots[].id` 一致），与真实会话共用同一组根。reader 的 `supports` 未覆盖该目标时，探测会在 `stage=roots` 返回 `ok:false` + `errorCode=unsupported`。`--limit` 是正整数（服务端默认 20，最多 200）。结果里 `ok` / `stage` 表示是否成功以及停在哪个阶段（`discover` 失败就报 `discover`，不会误报 `shutdown`）；`errorCode` 使用协议稳定错误码（`permission_denied`、`not_found`、`invalid_path`、`unsupported`、`protocol_error`、`resource_limit`、`timeout`、`cancelled`、`runtime_missing`、`worker_crashed`、`source_truncated`）。探测失败通常仍返回 200 + `ok:false`，应检查 payload 而不是只看退出码。
+  `toolKey` / `sourceKind` 大小写不敏感并归一为小写；内置工具键匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`，动态 Agent 键为 `agent:<id>`（`<id>` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`），内置工具键以 `aitoolbox gateway clis --json` 与插件里保存的 `toolKey` 为准。
+- `reader probe`（L1，`plugin.reader.probe`）执行一次显式只读探测：校验插件与 reader → 解析运行时 → 可选解析来源根 → 握手 → 可选 `discover` 抽样 → `shutdown`；不写数据库、不读取会话正文、不计入用量。省略 `--tool` / `--source-kind` 时只做握手。`--tool` 必须与 `--source-kind` 同时提供，只传 `--tool` 会在审批前 400；两者还必须通过 selector 正则、宿主能力矩阵，且该 reader 必须**精确声明**该目标（通配不算，与自动路由一致），否则在授权前 400（不会弹出审批窗）。对 `agent:<id>`，探测会从该 agent 的 manifest 解析目录会话根（`rootId` 与 `sessions.roots[].id` 一致），与真实会话共用同一组根。`--limit` 是正整数（服务端默认 20，最多 200）。结果里 `ok` / `stage` 表示是否成功以及停在哪个阶段（`discover` 失败就报 `discover`，不会误报 `shutdown`）；`errorCode` 使用协议稳定错误码（`permission_denied`、`not_found`、`invalid_path`、`unsupported`、`protocol_error`、`resource_limit`、`timeout`、`cancelled`、`runtime_missing`、`worker_crashed`、`source_truncated`）。探测失败通常仍返回 200 + `ok:false`，应检查 payload 而不是只看退出码。
 - `reader runtime-probe`（L0 只读）只验证运行时可执行文件，不保存设置、不启动 worker、不写数据库。`runtime` 只接受 `node` / `bun`；省略 `--path` 或传空串时按 reader 的真实解析顺序探测：`node` 只看系统 PATH，`bun` 走手动路径 → 应用托管目录 → 系统 PATH。命令以 5 秒超时执行 `<path> --version`，并清理 `NODE_OPTIONS` / `BUN_OPTIONS` / `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`。返回 `{ "ok", "version", "resolvedPath", "source", "error" }`，`source` 为 `manual` / `system` / `managed`；探测失败仍返回 200 + `ok:false`，应检查 payload 而不是只看退出码。
-- 绑定失败时导入会跳过该来源并计入失败，**不会回退到宿主进程读取**；要恢复内置读取器必须执行 `reader unbind`。绑定记录写入时插件的版本号，插件升级后可据此识别过期绑定。
+- 生效 reader 失败时，导入、费用核查与重建都按错误处理并计入失败，**不会回退到宿主进程读取**；要恢复内置读取器，停用（禁用）该插件即可。读取器中不存在“过期绑定”概念，插件升级后按最新 manifest 重新计算路由。
 - 运行时路径：`aitoolbox plugin settings --node-path <PATH>` 设置 Node.js，`--clear-node-path` 清除并回退自动探测；保存前可先用 `reader runtime-probe node --path <PATH>` 验证可执行文件。`readerRuntimes` 还接受 `bun` / `binary` 键（为将来保留），但当前只有 `node` 参与 reader 运行时解析；`binary` reader 直接执行包内 entry。
 - Reader 限额与超时用 `plugin settings --reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置（见 `plugin settings` 一节）。超过单文件上限时 `read` 返回 `resource_limit`；`0` 表示不限制，但 idle 超时始终保留。
 
@@ -459,9 +455,9 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、绑定/解绑数据源读取器、探测数据源读取器、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`reader list` / `reader bindings` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L0（只读）：所有 `list` / `get`、插件诊断、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -514,9 +510,6 @@ PUT    /v1/plugins/settings
 GET    /v1/plugins/readers
 POST   /v1/plugins/readers/probe
 POST   /v1/plugins/readers/runtime-probe
-GET    /v1/plugins/reader-bindings
-PUT    /v1/plugins/reader-bindings
-DELETE /v1/plugins/reader-bindings?tool=<key>&sourceKind=<kind>
 PUT    /v1/plugins/order
 POST   /v1/plugins/update
 GET    /v1/plugins/pages
@@ -572,9 +565,9 @@ DELETE /v1/plugins/:id?purgeData=true
 
 `PUT /v1/plugins/personas/order` 的 body 是 `{ "ids": ["id1", "id2", ...] }`，同样要求非空字符串数组；`POST /v1/plugins/personas/:id/push` 的 body 是 `{ "cliKeys": ["codex", ...] }`，必须是非空字符串数组。`PUT /v1/plugins/personas/:id` 是局部更新：未出现的 `name` / `description` / `body` 保留原值，路径里的 id 优先于 body 里的 `id`；`PUT /v1/plugins/persona-settings` 的 body 必须是 JSON 对象，只更新出现的字段；`applyTarget` 只接受 `gateway_only` / `gateway_and_prompts`，`syncPromptClis` 必须是字符串数组（去空白、去重保序）。
 
-`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers`、`reader-bindings` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。
+`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`reader-bindings` 已不再是保留命名空间（绑定概念已移除），会按普通插件 id 路由并返回 404。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。
 
-`POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400；提供 `toolKey`/`sourceKind` 时还必须通过 selector 正则与宿主能力矩阵（`transcript` 仅 `qodercli`/`qodercli_cn`/`claude`/`gemini`；`dynamic_model_labels` 仅 `qodercli`/`qodercli_cn`；动态 `agent:<id>` 仅 `transcript`，且 agent 必须已安装/启用并至少声明一个 `kind: "dir"` 的 session root），不支持的组合同样在授权前 400。`POST /v1/plugins/readers/runtime-probe` 是 L0 只读路由，body 只接受必填的 `runtime`（`node` / `bun`，大小写不敏感）与可选字符串 `path`；未知键、其他 runtime、非字符串 `path` 返回 400，不触发授权。`PUT /v1/plugins/reader-bindings` 的 body 只接受 `toolKey`、`sourceKind`、`pluginId`、`readerId` 与可选布尔 `enabled`；授权前还会用共享的绑定校验确认插件已安装/启用、reader 存在且 `supports` 覆盖该目标（`agent:<id>` 接受精确 id、`agent:*` 与 `*` 通配），非法 selector 或不支持的目标返回 400，缺失插件返回 404。`DELETE /v1/plugins/reader-bindings` 从查询串读取 `tool`（兼容 `toolKey`）与 `sourceKind`，缺失、空串或不符合 selector 正则在授权前 400（解绑仅校验格式，允许清理历史/不受支持的绑定）。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
+`POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400；省略 `toolKey`/`sourceKind` 时只做握手探测。提供目标时还必须通过 selector 正则与宿主能力矩阵（`transcript` 仅 `qodercli`/`qodercli_cn`/`claude`/`gemini`；`dynamic_model_labels` 仅 `qodercli`/`qodercli_cn`；动态 `agent:<id>` 仅 `transcript`，且 agent 必须已安装/启用并至少声明一个 `kind: "dir"` 的 session root），并且该 reader 必须**精确声明**该目标（通配不算），不支持的组合同样在授权前 400。`POST /v1/plugins/readers/runtime-probe` 是 L0 只读路由，body 只接受必填的 `runtime`（`node` / `bun`，大小写不敏感）与可选字符串 `path`；未知键、其他 runtime、非字符串 `path` 返回 400，不触发授权。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 
