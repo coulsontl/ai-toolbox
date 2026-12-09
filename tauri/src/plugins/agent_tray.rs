@@ -76,6 +76,9 @@ pub fn collect_agent_tray_sections<R: Runtime>(app: &AppHandle<R>) -> Vec<AgentT
         if !agent_is_available(&manager, agent) {
             continue;
         }
+        if !agent.shows_cli_tab() {
+            continue;
+        }
         let providers = if agent.providers.mode == "multi_catalog" {
             Vec::new()
         } else {

@@ -181,6 +181,19 @@ pub(crate) fn find_agent(
         })
 }
 
+/// Usage-only collectors have no CLI config target. Reject the interactive
+/// provider/takeover entry points with a precise error instead of letting an
+/// empty `files` list surface a misleading message.
+pub(crate) fn require_cli_tab_agent(agent: &AgentManifest) -> Result<(), String> {
+    if !agent.shows_cli_tab() {
+        return Err(format!(
+            "Agent '{}' is a usage-only plugin without a CLI config target",
+            agent.id
+        ));
+    }
+    Ok(())
+}
+
 fn gateway_origin(gateway_state: &ProxyGatewayState) -> Result<(bool, Option<String>), String> {
     let manager = gateway_state
         .manager
@@ -951,6 +964,7 @@ pub fn plugins_cli_provider_apply(
     use_gateway: Option<bool>,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
+    require_cli_tab_agent(&agent)?;
     let status = apply_agent_provider_internal_with_mode(
         &manager,
         &gateway_state,
@@ -990,6 +1004,7 @@ pub fn plugins_cli_preview_config(
     agent_id: String,
 ) -> Result<Vec<agent_proxy::AgentConfigPreview>, String> {
     let agent = find_agent(&manager, &agent_id)?;
+    require_cli_tab_agent(&agent)?;
     let mut use_gateway = false;
     let applied_input = match store::applied_agent_provider_in_scope(
         manager.db(),
@@ -1052,6 +1067,7 @@ pub fn plugins_cli_common_config_get(
     agent_id: String,
 ) -> Result<agent_proxy::AgentCommonConfig, String> {
     let agent = find_agent(&manager, &agent_id)?;
+    require_cli_tab_agent(&agent)?;
     if !agent.capabilities.common_config {
         return Err("This agent does not support common config editing".to_string());
     }
@@ -1065,6 +1081,7 @@ pub fn plugins_cli_common_config_save(
     value: Value,
 ) -> Result<(), String> {
     let agent = find_agent(&manager, &agent_id)?;
+    require_cli_tab_agent(&agent)?;
     if !agent.capabilities.common_config {
         return Err("This agent does not support common config editing".to_string());
     }

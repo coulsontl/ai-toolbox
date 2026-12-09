@@ -53,6 +53,59 @@ fn usage_plugin_js(agent_id: &str, honors_since: bool) -> String {
     )
 }
 
+/// A pure usage collector: no `config` / `files`, only `sessions.usage`.
+fn usage_only_plugin_js(agent_id: &str) -> String {
+    format!(
+        r#"
+        export const agent = {{
+          id: "{agent_id}",
+          name: "{agent_id}",
+          sessions: {{
+            readOnly: true,
+            roots: [{{
+              id: "logs",
+              kind: "dir",
+              path: "~/.{agent_id}/logs",
+              extensions: ["jsonl"]
+            }}],
+            usage: {{ enabled: true, parserRevision: 2 }}
+          }}
+        }};
+
+        export function collectSessionUsage({{ roots, sinceMs, parserRevision, nowMs }}) {{
+          const files = host.listFiles("logs", "", 100);
+          const out = [];
+          for (const file of files) {{
+            const text = String(host.readFileText("logs", file.relPath, 1048576));
+            for (const line of text.split("\n")) {{
+              if (!line.trim()) continue;
+              const row = JSON.parse(line);
+              if (sinceMs !== null && sinceMs !== undefined && row.createdAt <= sinceMs) continue;
+              out.push({{
+                recordId: row.recordId,
+                sessionId: row.sessionId || row.recordId,
+                model: row.model,
+                createdAt: row.createdAt,
+                inputTokens: row.inputTokens,
+                outputTokens: row.outputTokens,
+                cacheReadTokens: row.cacheReadTokens || 0,
+                cacheCreationTokens: row.cacheCreationTokens || 0,
+                reportedCostUsd: row.reportedCostUsd === undefined ? null : row.reportedCostUsd,
+                projectPath: row.projectPath === undefined ? null : row.projectPath,
+                granularity: row.granularity || "request",
+                callCount: 1,
+                nativeProvider: "plugin-rev-" + parserRevision,
+                nowMs,
+                rootsSeen: roots.length,
+              }});
+            }}
+          }}
+          return out;
+        }}
+        "#
+    )
+}
+
 fn agent_manifest(home: &Path, agent_id: &str, js: &str) -> AgentManifest {
     let package = home.join(format!("{agent_id}-package"));
     fs::create_dir_all(&package).unwrap();
@@ -82,6 +135,37 @@ fn agent_manifest(home: &Path, agent_id: &str, js: &str) -> AgentManifest {
         "1.0.0".to_string(),
     )
     .expect("agent manifest")
+}
+
+/// Same as [`agent_manifest`], but intentionally omits `config` / `files`.
+fn usage_only_agent_manifest(home: &Path, agent_id: &str, js: &str) -> AgentManifest {
+    let package = home.join(format!("{agent_id}-package"));
+    fs::create_dir_all(&package).unwrap();
+    let entry = package.join("agent.js");
+    fs::write(&entry, js).unwrap();
+    let value = json!({
+        "id": agent_id,
+        "name": agent_id,
+        "sessions": {
+            "readOnly": true,
+            "roots": [{
+                "id": "logs",
+                "kind": "dir",
+                "path": format!("~/.{agent_id}/logs"),
+                "extensions": ["jsonl"]
+            }],
+            "usage": { "enabled": true, "parserRevision": 2 }
+        }
+    });
+    manifest_from_agent_value(
+        &package,
+        &entry,
+        &value,
+        home,
+        AgentSource::Plugin(agent_id.to_string()),
+        "1.0.0".to_string(),
+    )
+    .expect("usage-only agent manifest")
 }
 
 fn write_usage_rows(home: &Path, agent_id: &str, rows: &[Value]) {
@@ -271,6 +355,60 @@ fn two_plugin_agents_sync_into_independent_usage_namespaces() {
         .data
         .iter()
         .all(|row| row.app_type.as_deref() == Some("agent:alpha")));
+}
+
+#[test]
+fn usage_only_agent_still_collects_and_keeps_its_dynamic_filter() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = usage_only_agent_manifest(
+        home.path(),
+        "usage_only",
+        &usage_only_plugin_js("usage_only"),
+    );
+    assert!(agent.files.is_empty());
+    assert!(!agent.shows_cli_tab());
+    assert!(agent.session_usage_enabled());
+    write_usage_rows(
+        home.path(),
+        "usage_only",
+        &[usage_row(
+            "usage-only-1",
+            "usage-only-session",
+            0,
+            "/work/usage-only",
+        )],
+    );
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+    let result = sync_sources_with_agent_usage(
+        &db,
+        &[],
+        &[GatewayUsageTool::Agent],
+        NOW,
+        &[agent.clone()],
+    )
+    .unwrap();
+    assert_eq!(result.inserted_records, 1);
+    let rows = ledger_rows(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "agent:usage_only");
+    assert_eq!(rows[0].2, "session");
+
+    // No top-level CLI tab, but the Gateway filter still lists the plugin by
+    // name and selects its rows through `agent:<id>`.
+    let tools = usage_stats::list_dynamic_usage_tools(&db, &[agent], true).unwrap();
+    let tool = tools
+        .iter()
+        .find(|tool| tool.key == "agent:usage_only")
+        .expect("usage-only dynamic tool");
+    assert!(tool.installed);
+    assert!(tool.has_usage);
+    assert_eq!(tool.name, "usage_only");
+
+    let filter = GatewayUsageToolFilter::Agent("usage_only".to_string());
+    let summary = usage_stats::usage_summary(&db, None, None, Some(&filter), true).unwrap();
+    assert_eq!(summary.total_requests, 1);
 }
 
 #[test]

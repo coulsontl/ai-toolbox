@@ -92,6 +92,12 @@ pub struct AgentUi {
     pub supports_model_catalog: bool,
     pub supports_model_fetch: bool,
     pub supports_failover: bool,
+    /// `None` defaults to showing the top CLI tab when `files` is non-empty and
+    /// hiding it for usage-only collectors (no `config`/`files`). Setting
+    /// `false` explicitly hides the top tab even when placeholder `config`/`files`
+    /// are declared for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_tab: Option<bool>,
 }
 
 impl Default for AgentUi {
@@ -101,6 +107,7 @@ impl Default for AgentUi {
             supports_model_catalog: true,
             supports_model_fetch: false,
             supports_failover: false,
+            show_tab: None,
         }
     }
 }
@@ -716,6 +723,15 @@ impl AgentManifest {
         self.files.iter().find(|file| file.id == id)
     }
 
+    /// Whether this agent exposes an interactive top-level CLI tab and accepts
+    /// provider/takeover writes. Usage-only collectors (no `config`/`files`, or
+    /// `ui.showTab == false`) still participate in Gateway usage collection,
+    /// `proxy_gateway_usage_tools`, `dedupe-diagnose`, and `SourceReader` without
+    /// adding a top-level tab.
+    pub fn shows_cli_tab(&self) -> bool {
+        !self.files.is_empty() && self.ui.show_tab.unwrap_or(true)
+    }
+
     /// Runtime `cli_key` used by the gateway route and `app_type` column. The
     /// colon is never part of a built-in CLI key. This identity is always the
     /// agent id, even when providers are shared through a custom scope.
@@ -929,6 +945,8 @@ pub struct AgentCliInfo {
     pub sync: Option<AgentSyncConfig>,
     /// Declared session roots summary (`null` when the package declares none).
     pub sessions: Option<AgentSessionsInfo>,
+    /// Whether the agent exposes an interactive top-level CLI tab.
+    pub has_cli_tab: bool,
     /// Sort position of the official-account card inside the provider list.
     pub official_account_index: i64,
 }
@@ -1003,6 +1021,7 @@ impl AgentCliInfo {
             providers: manifest.providers.clone(),
             sync: manifest.sync.clone(),
             sessions: manifest.sessions_info(),
+            has_cli_tab: manifest.shows_cli_tab(),
             official_account_index: 0,
         }
     }
@@ -1820,8 +1839,25 @@ pub fn manifest_from_agent_value(
             });
         }
     }
+    // Parse sessions before the file gate: a pure usage collector may omit
+    // `config` / `files` entirely when it enables `sessions.usage` and declares
+    // at least one valid root.
+    let sessions = agent
+        .get("sessions")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<AgentSessionsConfig>(value).ok())
+        .map(|config| normalize_sessions_config(config, home));
     if files.is_empty() {
-        return Err("agent.config or agent.files is required".to_string());
+        let usage_only = sessions.as_ref().is_some_and(|config| {
+            config.usage.as_ref().is_some_and(|usage| usage.enabled)
+                && !config.roots.is_empty()
+        });
+        if !usage_only {
+            return Err(
+                "agent.config / agent.files or enabled sessions.usage with valid roots is required"
+                    .to_string(),
+            );
+        }
     }
     let primary_index = files.iter().position(|file| file.primary).unwrap_or(0);
     for (index, file) in files.iter_mut().enumerate() {
@@ -1865,11 +1901,6 @@ pub fn manifest_from_agent_value(
         .cloned()
         .and_then(|value| serde_json::from_value::<AgentSyncConfig>(value).ok())
         .map(AgentSyncConfig::normalized);
-    let sessions = agent
-        .get("sessions")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<AgentSessionsConfig>(value).ok())
-        .map(|config| normalize_sessions_config(config, home));
 
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let entry = entry
@@ -2314,6 +2345,106 @@ mod tests {
         assert!(!disabled.session_usage_enabled());
         assert_eq!(disabled.session_usage_parser_revision(), 1);
         assert!(!disabled.sessions_info().unwrap().usage_enabled);
+    }
+
+    #[test]
+    fn usage_only_agent_omits_config_and_hides_the_cli_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "usage_only",
+                "name": "Usage Only",
+                "sessions": {
+                    "readOnly": true,
+                    "roots": [{ "id": "logs", "kind": "dir", "path": "~/.usage-only/logs" }],
+                    "usage": { "enabled": true, "parserRevision": 1 }
+                }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        assert!(manifest.files.is_empty());
+        assert!(!manifest.shows_cli_tab());
+        assert!(manifest.session_usage_enabled());
+        assert!(!AgentCliInfo::from_manifest(&manifest, true).has_cli_tab);
+    }
+
+    #[test]
+    fn usage_only_agent_requires_enabled_usage_with_valid_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let expected = "agent.config / agent.files or enabled sessions.usage with valid roots is required";
+
+        // No config/files and no sessions declaration.
+        let error = parse(json!({ "id": "no_source" }), &home).unwrap_err();
+        assert_eq!(error, expected);
+
+        // Session roots without the usage opt-in are not a config target.
+        let error = parse(
+            json!({
+                "id": "roots_only",
+                "sessions": {
+                    "roots": [{ "id": "logs", "kind": "dir", "path": "~/.roots-only/logs" }]
+                }
+            }),
+            &home,
+        )
+        .unwrap_err();
+        assert_eq!(error, expected);
+
+        // Usage enabled but every declared root fails validation.
+        let error = parse(
+            json!({
+                "id": "bad_roots",
+                "sessions": {
+                    "roots": [{ "id": "ssh", "kind": "dir", "path": "~/.ssh" }],
+                    "usage": { "enabled": true }
+                }
+            }),
+            &home,
+        )
+        .unwrap_err();
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn config_agent_shows_the_cli_tab_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "default_tab",
+                "config": "~/.default-tab/config.json"
+            }),
+            &home,
+        )
+        .unwrap();
+
+        assert!(!manifest.files.is_empty());
+        assert!(manifest.shows_cli_tab());
+        assert!(AgentCliInfo::from_manifest(&manifest, true).has_cli_tab);
+    }
+
+    #[test]
+    fn explicit_show_tab_false_hides_the_cli_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let manifest = parse(
+            json!({
+                "id": "hidden_tab",
+                "config": "~/.hidden-tab/config.json",
+                "ui": { "showTab": false }
+            }),
+            &home,
+        )
+        .unwrap();
+
+        assert!(!manifest.files.is_empty());
+        assert!(!manifest.shows_cli_tab());
+        assert_eq!(manifest.ui.show_tab, Some(false));
+        assert!(!AgentCliInfo::from_manifest(&manifest, true).has_cli_tab);
     }
 
     #[test]

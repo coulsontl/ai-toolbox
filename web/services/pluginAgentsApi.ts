@@ -14,6 +14,12 @@ export interface AgentUi {
   supportsModelCatalog: boolean;
   supportsModelFetch: boolean;
   supportsFailover: boolean;
+  /**
+   * `null`/omitted shows the top CLI tab when `files` is non-empty and hides it
+   * for usage-only collectors. `false` hides the tab even when placeholder
+   * `config`/`files` are declared.
+   */
+  showTab?: boolean | null;
 }
 
 export interface AgentGatewayConfig {
@@ -239,6 +245,8 @@ export interface AgentCliInfo {
   sync?: AgentSyncConfig | null;
   /** Declared session roots summary; `null` when the package declares none. */
   sessions?: AgentSessionsInfo | null;
+  /** Whether the agent exposes an interactive top-level CLI tab. */
+  hasCliTab?: boolean;
   /** Sort position of the official-account card inside the provider list. */
   officialAccountIndex: number;
 }

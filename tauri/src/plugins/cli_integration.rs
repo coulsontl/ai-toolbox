@@ -463,6 +463,11 @@ fn cli_targets_for_manager(manager: &PluginManagerState) -> Vec<PluginCliTarget>
         if !enabled.get(&agent.id).copied().unwrap_or(true) {
             continue;
         }
+        // Usage-only collectors participate in Gateway collection and session
+        // browsing, but they have no interactive CLI config tab.
+        if !agent.shows_cli_tab() {
+            continue;
+        }
         targets.push(PluginCliTarget {
             cli_key: agent.cli_key(),
             label: agent.name.clone(),
@@ -506,6 +511,12 @@ fn require_enabled_agent(
     }
     if !agent_store::is_agent_enabled(manager.db(), &agent.id)? {
         return Err(format!("Agent CLI '{}' is disabled", agent.name));
+    }
+    if !agent.shows_cli_tab() {
+        return Err(format!(
+            "Agent '{}' is a usage-only plugin without a CLI config target",
+            agent.id
+        ));
     }
     Ok(agent)
 }
@@ -3084,6 +3095,147 @@ mod tests {
             .expect("built-in Antigravity agent target");
         assert_eq!(agent.mode, "agent_cli");
         assert_eq!(agent.icon.as_deref(), Some("antigravity"));
+    }
+
+    /// Install one local plugin package whose `agent.js` exports `agent`.
+    fn install_agent_package(
+        db: &SqliteDbState,
+        root: &std::path::Path,
+        plugin_id: &str,
+        agent: Value,
+    ) {
+        let package = root.join(plugin_id);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            json!({
+                "name": plugin_id,
+                "version": "1.0.0",
+                "magpie": { "agent": "./agent.js" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("agent.js"),
+            format!(
+                "export const agent = {};",
+                serde_json::to_string(&agent).unwrap()
+            ),
+        )
+        .unwrap();
+        crate::plugins::store::upsert_installed_plugin(
+            db,
+            &crate::plugins::types::InstalledPluginRecord {
+                id: plugin_id.to_string(),
+                spec: plugin_id.to_string(),
+                package_name: plugin_id.to_string(),
+                display_name: "Agent Plugin".to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Agent,
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: package.to_string_lossy().to_string(),
+                contributions: crate::plugins::types::PluginContributions {
+                    has_agent: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn install_usage_only_agent(db: &SqliteDbState, root: &std::path::Path) {
+        install_agent_package(
+            db,
+            root,
+            "usage-only-plugin",
+            json!({
+                "id": "usage_only_agent",
+                "name": "Usage Only Agent",
+                "sessions": {
+                    "readOnly": true,
+                    "roots": [{
+                        "id": "logs",
+                        "kind": "dir",
+                        "path": "~/.usage-only-agent/logs"
+                    }],
+                    "usage": { "enabled": true, "parserRevision": 1 }
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn usage_only_agents_get_no_cli_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        install_agent_package(
+            &db,
+            dir.path(),
+            "normal-plugin",
+            json!({
+                "id": "normal_agent",
+                "name": "Normal Agent",
+                "config": "~/.normal-agent/config.json"
+            }),
+        );
+        install_usage_only_agent(&db, dir.path());
+        install_agent_package(
+            &db,
+            dir.path(),
+            "hidden-tab-plugin",
+            json!({
+                "id": "hidden_tab_agent",
+                "name": "Hidden Tab Agent",
+                "config": "~/.hidden-tab-agent/config.json",
+                "ui": { "showTab": false }
+            }),
+        );
+
+        let targets = cli_targets_for_manager(&manager);
+        let keys = targets
+            .iter()
+            .map(|target| target.cli_key.as_str())
+            .collect::<Vec<_>>();
+        assert!(keys.contains(&"agent:normal_agent"));
+        assert!(
+            !keys.contains(&"agent:usage_only_agent"),
+            "usage-only collectors must not add a top-level CLI tab"
+        );
+        assert!(
+            !keys.contains(&"agent:hidden_tab_agent"),
+            "ui.showTab = false must hide the top-level CLI tab"
+        );
+    }
+
+    #[test]
+    fn require_enabled_agent_rejects_usage_only_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        install_agent_package(
+            &db,
+            dir.path(),
+            "normal-plugin",
+            json!({
+                "id": "normal_agent",
+                "name": "Normal Agent",
+                "config": "~/.normal-agent/config.json"
+            }),
+        );
+        install_usage_only_agent(&db, dir.path());
+
+        let normal = require_enabled_agent(&manager, "normal_agent").expect("normal agent");
+        assert_eq!(normal.id, "normal_agent");
+
+        let error = require_enabled_agent(&manager, "usage_only_agent").unwrap_err();
+        assert_eq!(
+            error,
+            "Agent 'usage_only_agent' is a usage-only plugin without a CLI config target"
+        );
     }
 
     #[test]

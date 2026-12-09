@@ -1012,8 +1012,101 @@ my-cli-agent/
 - `magpie.agent` 可以是字符串，或 `{ "entry": "..." }` / `{ "path": "..." }`；必须是包内相对路径，禁止绝对路径、反斜杠和 `..`。省略路径（`true` 或空对象）时宿主自动查找 `*.agent.js` / `*.agent.mjs`。
 - 单文件 `*.agent.js` / `*.agent.mjs` 也可以直接安装，本身就是完整包。
 - 只有 `magpie.agent`、没有 provider / middleware / hooks / page / reader 入口的包会被识别为 `PluginKind::Agent`，安装与运行都不启动 Bun。
-- 入口必须导出 `agent` 对象（`export const agent = { ... }`）。`agent.id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；即使只做会话浏览，也必须声明 `agent.config` 或 `agent.files`（可指向一个真实或未来会创建的配置文件），路径必须位于用户 home 内、不含 `..`，且不能指向凭据/Shell 启动文件等受保护位置。
+- 入口必须导出 `agent` 对象（`export const agent = { ... }`）。`agent.id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；需要顶部 CLI Tab 或 provider 接管的 agent 必须声明 `agent.config` 或 `agent.files`（可指向一个真实或未来会创建的配置文件），路径必须位于用户 home 内、不含 `..`，且不能指向凭据/Shell 启动文件等受保护位置。**纯会话用量采集插件可以省略 `config` / `files`**，规则见下文。
 - 修改本地插件的 `agent.js` / `package.json` 后，可用 `aitoolbox plugin reload <id>` 强制刷新已安装记录；入口文件本身的变化也会通过发现指纹在下次读取时生效。
+
+##### 纯会话用量采集插件（无顶部 CLI Tab）
+
+只把某个 CLI 自己的会话用量导入 Gateway，不需要供应商接管、配置写入或顶部 Tab 时，可以把包写成纯采集器：
+
+1. **推荐写法**：直接省略 `config` / `files`，只声明 `id`、`name` 与 `sessions`，并导出 `collectSessionUsage`：
+
+   ```json
+   {
+     "id": "my_usage_cli",
+     "name": "My Usage CLI",
+     "sessions": {
+       "readOnly": true,
+       "roots": [
+         { "id": "logs", "kind": "dir", "path": "~/.my-usage-cli/logs", "extensions": ["jsonl"] }
+       ],
+       "usage": { "enabled": true, "parserRevision": 1 }
+     }
+   }
+   ```
+
+   宿主只在 `sessions.usage.enabled = true` 且至少一条 root 通过校验时接受这种无 `config` / `files` 的清单。这类插件**不会**出现顶部 CLI Tab，也不会出现在「将渠道添加到 CLI」弹窗与系统托盘；但会完整参与 Gateway 用量统计、请求明细的独立 `agent:<id>` 筛选、`aitoolbox gateway dedupe-diagnose --cli agent:<id>` 与 `SourceReader` 桥接，并仍在插件中心「已安装」里通过开关控制启停。
+2. **兼容写法**：如果为了兼容旧版宿主保留了占位 `config` / `files`，在 `agent.ui` 显式写 `"showTab": false` 即可隐藏顶部 Tab。`ui.showTab` 缺省时，有 `files` 就显示 Tab；显式 `false` 优先于占位文件声明。
+3. **分页采集示例**（完整包可直接运行；示例假设 `~/.my-usage-cli/logs/*.jsonl` 每行是一个用量对象）：
+
+   ```js
+   export const agent = {
+     id: "my_usage_cli",
+     name: "My Usage CLI",
+     sessions: {
+       readOnly: true,
+       roots: [
+         {
+           id: "logs",
+           kind: "dir",
+           path: "~/.my-usage-cli/logs",
+           displayPath: "~/.my-usage-cli/logs",
+           extensions: ["jsonl"],
+         },
+       ],
+       usage: { enabled: true, parserRevision: 1 },
+     },
+   };
+
+   export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
+     const startPage = Number(cursor || 0);
+     const size = Math.min(pageSize || 2000, 2000);
+     const since = sinceMs == null ? 0 : sinceMs;
+     const records = [];
+     let page = null;
+     let pageIndex = 0;
+
+     do {
+       page = host.listFilesPage("logs", "", {
+         limit: 500,
+         ...(page ? { cursor: page.nextCursor } : {}),
+       });
+       for (const file of page.entries) {
+         for (let offset = 0; ; ) {
+           const slice = host.readFileSlice("logs", file.relPath, {
+             offset,
+             maxBytes: 8 * 1024 * 1024,
+           });
+           if (slice === null) break;
+           // 生产实现应缓存跨 slice 的不完整行，拼到下一次再解析。
+           for (const line of slice.text.split("\n")) {
+             if (!line.trim()) continue;
+             const row = JSON.parse(line);
+             if (pageIndex++ < startPage) continue;
+             const createdAtMs =
+               row.createdAt >= 1_000_000_000_000 ? row.createdAt : row.createdAt * 1000;
+             if (createdAtMs < since) continue;
+             if (records.length >= size) {
+               return { records, nextCursor: String(pageIndex - 1), done: false };
+             }
+             records.push({
+               recordId: row.id,
+               sessionId: row.sessionId,
+               model: row.model,
+               createdAt: row.createdAt,
+               inputTokens: row.inputTokens,
+               outputTokens: row.outputTokens,
+             });
+           }
+           if (slice.eof) break;
+           offset = slice.nextOffset;
+         }
+       }
+     } while (page.nextCursor);
+
+     return { records, nextCursor: null, done: true };
+   }
+   ```
 
 #### 7.5.2 `agent.sessions` 声明
 
