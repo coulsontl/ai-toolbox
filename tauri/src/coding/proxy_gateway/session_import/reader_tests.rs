@@ -72,6 +72,10 @@ rl.on("line", (line) => {
   if (op === "discover") {
     logOp("discover", params.rootId);
     if (MODE === "discover_denied") { sendError(id, "permission_denied", "mock denied"); return; }
+    if (MODE === "deny_root_1" && params.rootId === "root-1") {
+      sendError(id, "permission_denied", "mock denied");
+      return;
+    }
     const root = roots.find((item) => item.rootId === params.rootId);
     if (!root) { sendError(id, "not_found", "unknown root"); return; }
     let entries = [];
@@ -111,6 +115,11 @@ rl.on("line", (line) => {
     const root = roots.find((item) => item.rootId === params.rootId);
     if (!root) { sendError(id, "not_found", "unknown root"); return; }
     const full = resolveFile(root, params.relPath);
+    if (MODE === "fail_bad_read" && params.relPath.indexOf("bad") >= 0) {
+      const stat = fs.statSync(full);
+      send({ v: 1, id, event: "read_start", size: stat.size, mtimeNanos: Math.round(stat.mtimeMs * 1e6) });
+      process.exit(0);
+    }
     let data;
     try {
       data = fs.readFileSync(full);
@@ -505,6 +514,124 @@ fn a_truncated_reader_stream_fails_without_advancing_the_ledger() {
         ledger_is_empty(&db),
         "a truncated stream must not advance the ledger"
     );
+}
+
+#[test]
+fn a_broken_reader_file_is_skipped_and_the_next_file_rebuilds_the_worker() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-base"]);
+    let project = config.path().join("projects/demo");
+    fs::remove_file(project.join("session.jsonl")).unwrap();
+    write_jsonl(
+        &project.join("a-bad.jsonl"),
+        &[qoder_cli_assistant(
+            "req-bad",
+            "qfmodel",
+            0.25,
+            &relative_iso_timestamp(30),
+        )],
+    );
+    write_jsonl(
+        &project.join("b-good.jsonl"),
+        &[qoder_cli_assistant(
+            "req-good",
+            "qfmodel",
+            0.5,
+            &relative_iso_timestamp(20),
+        )],
+    );
+
+    let fixture = reader_fixture(&db, "fail_bad_read");
+    let result = plugin_sync(&db, &config.path().join("projects"), NOW, &fixture);
+
+    assert_eq!(result.failed_files, 1, "{result:?}");
+    assert_eq!(result.inserted_records, 1, "{result:?}");
+    assert_eq!(count(&db), 1);
+    let ops = worker_ops(&fixture);
+    // The broken file kills its sidecar; the next file is served by a rebuilt
+    // worker instead of falling back to a native disk read.
+    assert_eq!(
+        ops.iter()
+            .filter(|line| line.as_str() == "initialize:")
+            .count(),
+        2,
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|line| line == "read:root-0:demo/b-good.jsonl"),
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn a_missing_reader_root_is_an_empty_source_and_other_roots_still_import() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
+    let projects = config.path().join("projects");
+    let missing = config.path().join("missing-projects");
+    let sources = vec![
+        (GatewayUsageTool::QoderCli, projects),
+        (GatewayUsageTool::QoderCli, missing),
+    ];
+    let fixture = reader_fixture(&db, "normal");
+
+    let result =
+        sync_sources_with_plugins(&db, &sources, NOW, false, Some(&fixture.manager)).unwrap();
+    assert_eq!(result.failed_files, 0, "{result:?}");
+    assert_eq!(result.inserted_records, 1, "{result:?}");
+    assert_eq!(count(&db), 1);
+    let ops = worker_ops(&fixture);
+    assert!(ops.iter().any(|line| line == "discover:root-0"), "{ops:?}");
+    assert!(ops.iter().any(|line| line == "discover:root-1"), "{ops:?}");
+    assert!(
+        ops.iter()
+            .any(|line| line == "read:root-0:demo/session.jsonl"),
+        "{ops:?}"
+    );
+
+    // The rebuild pre-scan and its cost pass share the same per-root rule.
+    let rebuilt = rebuild_sources_with_plugins(
+        &db,
+        &sources,
+        &[GatewayUsageTool::QoderCli],
+        NOW + 60,
+        Some(&fixture.manager),
+    )
+    .unwrap();
+    assert_eq!(rebuilt.failed_files, 0, "{rebuilt:?}");
+    assert_eq!(rebuilt.inserted_records, 1, "{rebuilt:?}");
+    assert_eq!(count(&db), 1);
+}
+
+#[test]
+fn a_permission_denied_reader_root_still_fails_the_tool() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    write_qoder_reader_fixture(config.path(), "session.jsonl", &["req-1"]);
+    let projects = config.path().join("projects");
+    let other = config.path().join("projects-2");
+    fs::create_dir_all(&other).unwrap();
+    let sources = vec![
+        (GatewayUsageTool::QoderCli, projects),
+        (GatewayUsageTool::QoderCli, other),
+    ];
+    let fixture = reader_fixture(&db, "deny_root_1");
+
+    let result =
+        sync_sources_with_plugins(&db, &sources, NOW, false, Some(&fixture.manager)).unwrap();
+    assert_eq!(result.failed_files, 1, "{result:?}");
+    assert_eq!(result.inserted_records, 0, "{result:?}");
+    assert_eq!(count(&db), 0);
+    assert!(
+        ledger_is_empty(&db),
+        "a denied root must not let the tool import a partial result"
+    );
+    let ops = worker_ops(&fixture);
+    assert!(ops.iter().any(|line| line == "discover:root-0"), "{ops:?}");
+    assert!(ops.iter().any(|line| line == "discover:root-1"), "{ops:?}");
 }
 
 #[test]

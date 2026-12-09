@@ -72,39 +72,31 @@ pub(super) fn app_types_for(
     app_types
 }
 
-/// Import every target agent's usage. Each agent is independent: a failure
-/// only bumps `failed_files` and is logged once per distinct message.
-pub(super) fn sync_agent_usage(
-    db: &SqliteDbState,
-    plugins: Option<&PluginManagerState>,
-    agents: &[AgentManifest],
-    states: &mut HashMap<String, SourceState>,
-    claimed_proxies: &mut HashMap<String, String>,
-    now: i64,
-    result: &mut GatewaySessionUsageImportResult,
-) {
-    for agent in agents {
-        sync_one_agent(db, plugins, agent, states, claimed_proxies, now, result);
-    }
+/// One agent's sync inputs resolved against the ledger, before the slow
+/// read-only `collectSessionUsage` call.
+#[derive(Clone)]
+pub(super) struct PreparedAgentSync {
+    pub agent: AgentManifest,
+    pub app_type: String,
+    pub source_id: String,
+    pub parser_revision: u32,
+    pub old_state: SourceState,
+    pub since_ms: Option<i64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sync_one_agent(
-    db: &SqliteDbState,
-    plugins: Option<&PluginManagerState>,
+/// Resolve an agent's ledger watermark and incremental window.
+///
+/// A changed parser revision, a pending (unsettled) previous pass or a first
+/// sync all force a full scan; otherwise the last settled record time is the
+/// incremental watermark.
+pub(super) fn prepare_agent_sync(
     agent: &AgentManifest,
-    states: &mut HashMap<String, SourceState>,
-    claimed_proxies: &mut HashMap<String, String>,
-    now: i64,
-    result: &mut GatewaySessionUsageImportResult,
-) {
+    states: &HashMap<String, SourceState>,
+) -> PreparedAgentSync {
     let app_type = agent.usage_app_type();
     let source_id = format!("{app_type}:agent_usage");
     let parser_revision = agent.session_usage_parser_revision();
     let old_state = states.get(&source_id).cloned().unwrap_or_default();
-    // A changed parser revision, a pending (unsettled) previous pass or a
-    // first sync all force a full scan; otherwise the last settled record time
-    // is the incremental watermark.
     let since_ms = if old_state.parser_revision == parser_revision
         && !old_state.pending
         && old_state.modified_nanos > 0
@@ -113,60 +105,165 @@ fn sync_one_agent(
     } else {
         None
     };
-    // The optional manager lets the agent's active `SourceReader` serve its
-    // transcript roots; without one the sandbox reads declared files itself.
-    let collected = match agent_sessions::collect_agent_session_usage_with_plugins(
-        agent,
+    PreparedAgentSync {
+        agent: agent.clone(),
+        app_type,
+        source_id,
+        parser_revision,
+        old_state,
         since_ms,
+    }
+}
+
+/// Read-only collection. Deliberately performs no ledger or database write;
+/// the caller may run this while holding no global writer lock.
+///
+/// The optional manager lets the agent's active `SourceReader` serve its
+/// transcript roots; without one the sandbox reads declared files itself.
+/// The whole run shares one reader session and one compiled module.
+pub(super) fn collect_prepared_agent(
+    prepared: &PreparedAgentSync,
+    plugins: Option<&PluginManagerState>,
+    now: i64,
+    rebuild: bool,
+) -> Result<agent_sessions::AgentUsageCollection, String> {
+    let total_budget = if rebuild {
+        agent_sessions::USAGE_REBUILD_TOTAL_BUDGET
+    } else {
+        agent_sessions::USAGE_SYNC_TOTAL_BUDGET
+    };
+    agent_sessions::collect_agent_session_usage_paged(
+        &prepared.agent,
+        prepared.since_ms,
         now * 1000,
         plugins,
-    ) {
-        Ok(records) => records,
-        Err(error) => {
-            report_agent_failure(&source_id, &agent.id, &error, result);
-            return;
-        }
-    };
+        total_budget,
+    )
+}
+
+/// Import every target agent's usage. Each agent is independent: a failure
+/// only bumps `failed_files` and is logged once per distinct message.
+///
+/// Used by rebuilds and tests, where prepare -> collect -> commit runs inline.
+/// The normal 60-second/manual import splits the same three steps so the slow
+/// read-only collection happens outside the global writer lock.
+pub(super) fn sync_agent_usage(
+    db: &SqliteDbState,
+    plugins: Option<&PluginManagerState>,
+    agents: &[AgentManifest],
+    states: &mut HashMap<String, SourceState>,
+    claimed_proxies: &mut HashMap<String, String>,
+    now: i64,
+    rebuild: bool,
+    result: &mut GatewaySessionUsageImportResult,
+) {
+    for agent in agents {
+        let prepared = prepare_agent_sync(agent, states);
+        let collection = match collect_prepared_agent(&prepared, plugins, now, rebuild) {
+            Ok(collection) => collection,
+            Err(error) => {
+                report_agent_failure(&prepared.source_id, &prepared.agent.id, &error, result);
+                continue;
+            }
+        };
+        commit_prepared_agent(
+            db,
+            &prepared,
+            collection,
+            states,
+            claimed_proxies,
+            now,
+            result,
+        );
+    }
+}
+
+/// Short transaction: persist one prepared agent's collected rows and advance
+/// its ledger watermark. The strict watermark invariant is preserved: a
+/// truncated run lands its rows but never advances the watermark, and a
+/// parser-revision change restarts the window from zero.
+pub(super) fn commit_prepared_agent(
+    db: &SqliteDbState,
+    prepared: &PreparedAgentSync,
+    collection: agent_sessions::AgentUsageCollection,
+    states: &mut HashMap<String, SourceState>,
+    claimed_proxies: &mut HashMap<String, String>,
+    now: i64,
+    result: &mut GatewaySessionUsageImportResult,
+) {
+    let PreparedAgentSync {
+        agent,
+        app_type,
+        source_id,
+        parser_revision,
+        old_state: prepared_old_state,
+        ..
+    } = prepared;
+    // Always merge onto the freshest ledger state loaded under `sync_mutex` so
+    // an earlier concurrent sync's committed records and watermark cannot be
+    // overwritten by a snapshot taken before waiting on the collection lock.
+    let old_state = states
+        .get(source_id)
+        .unwrap_or(prepared_old_state);
+    if collection.truncated {
+        log::warn!(
+            "Plugin agent '{}' usage collection was truncated after {} page(s); keeping the \
+             previous watermark and retrying the remaining records next sync",
+            agent.id,
+            collection.pages
+        );
+    }
 
     let settled_before = now.saturating_sub(SESSION_SETTLE_SECONDS);
     // `modified_nanos` follows the file-ledger meaning (nanoseconds); the
     // incremental `since_ms` is derived by dividing it by 1_000_000.
     let mut max_settled_nanos = 0u64;
-    let mut records = Vec::with_capacity(collected.len());
-    for record in collected {
+    let mut records = Vec::with_capacity(collection.records.len());
+    for record in collection.records {
         if record.created_at <= settled_before {
             max_settled_nanos =
                 max_settled_nanos.max((record.created_at as u64).saturating_mul(1_000_000_000));
         }
-        records.push(to_usage_record(&app_type, record));
+        records.push(to_usage_record(app_type, record));
     }
-    let next_modified_nanos = if old_state.parser_revision == parser_revision {
-        old_state.modified_nanos.max(max_settled_nanos)
+    // A truncated run still lands the rows it did collect (they are idempotent
+    // by request id), but it must never advance the watermark: doing so would
+    // skip every record the plugin could not deliver this time. A revision
+    // change starts over from zero, exactly like the untruncated path.
+    let (next_modified_nanos, next_pending) = if collection.truncated {
+        let kept = if old_state.parser_revision == *parser_revision {
+            old_state.modified_nanos
+        } else {
+            0
+        };
+        (kept, true)
+    } else if old_state.parser_revision == *parser_revision {
+        (old_state.modified_nanos.max(max_settled_nanos), false)
     } else {
-        max_settled_nanos
+        (max_settled_nanos, false)
     };
     let next_state = SourceState {
         cost_reconciliation_fingerprint: old_state.cost_reconciliation_fingerprint.clone(),
         cost_reconciliation_sources: old_state.cost_reconciliation_sources.clone(),
         cumulative_usage: old_state.cumulative_usage.clone(),
-        parser_revision,
+        parser_revision: *parser_revision,
         modified_nanos: next_modified_nanos,
         size: old_state.size,
-        pending: false,
+        pending: next_pending,
         records: old_state.records.clone(),
         codex_snapshots: Vec::new(),
     };
-    match persist_records(db, &source_id, next_state, records, claimed_proxies, now) {
+    match persist_records(db, source_id, next_state, records, claimed_proxies, now) {
         Ok((state, changes)) => {
-            source_failures().clear(&source_id);
-            states.insert(source_id, state);
+            source_failures().clear(source_id);
+            states.insert(source_id.clone(), state);
             result.merge(changes);
         }
-        Err(error) => report_agent_failure(&source_id, &agent.id, &error, result),
+        Err(error) => report_agent_failure(source_id, &agent.id, &error, result),
     }
 }
 
-fn report_agent_failure(
+pub(super) fn report_agent_failure(
     source_id: &str,
     agent_id: &str,
     error: &str,

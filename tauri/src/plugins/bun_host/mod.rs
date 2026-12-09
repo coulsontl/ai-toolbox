@@ -62,6 +62,10 @@ const CHUNK_QUEUE: usize = 512;
 const BACKOFF_SECONDS: [u64; 5] = [1, 2, 4, 8, 16];
 const MAX_CONSECUTIVE_CRASHES: u32 = 5;
 const LOG_CAPACITY: usize = 500;
+/// How long a plugin change waits for in-flight host requests before it
+/// restarts the process. The cap keeps one never-ending stream from wedging
+/// every later install/enable operation.
+const GRACEFUL_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,6 +266,9 @@ struct HostInner {
     pending: HashMap<u64, Pending>,
     /// Tools the host reported at `init`; empty until the first start.
     tools: Vec<PluginToolSet>,
+    /// The `{ plugins, options }` payload that was actually handed to the
+    /// running host at `init`. `None` whenever no process owns it.
+    loaded_signature: Option<Value>,
 }
 
 impl HostInner {
@@ -277,6 +284,7 @@ impl HostInner {
             next_id: 1,
             pending: HashMap::new(),
             tools: Vec::new(),
+            loaded_signature: None,
         }
     }
 
@@ -480,6 +488,7 @@ impl BunHost {
             // generation so its reader cannot report a second crash.
             inner.generation = inner.generation.wrapping_add(1);
             inner.process = None;
+            inner.loaded_signature = None;
             inner.backoff_until = None;
         }
 
@@ -494,7 +503,9 @@ impl BunHost {
         );
 
         let items = self.host_plugin_items()?;
-        let init_params = self.init_params(&host_paths.pi, items);
+        let options = provider_options_map(&self.db);
+        let signature = json!({ "plugins": items.clone(), "options": options.clone() });
+        let init_params = self.init_params(&host_paths.pi, items, options);
 
         let mut command = tokio::process::Command::new(&bun.path);
         command
@@ -615,6 +626,7 @@ impl BunHost {
                 }
                 let mut inner = self.inner.lock().await;
                 inner.tools = tool_sets;
+                inner.loaded_signature = Some(signature);
                 inner.crashes = 0;
                 Ok(())
             }
@@ -625,9 +637,10 @@ impl BunHost {
         }
     }
 
-    pub(crate) fn host_plugin_items(&self) -> Result<Vec<Value>, String> {
+    fn host_plugin_items_with_fingerprints(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
         let records = store::list_installed_plugins(&self.db)?;
         let mut items = Vec::new();
+        let mut fingerprints = Vec::new();
         for record in records {
             // The Bun host loads a provider entry and/or an asynchronous
             // gateway hook. A pure rquickjs middleware, a page or a panel has
@@ -652,9 +665,13 @@ impl BunHost {
                 "target": target.to_string_lossy(),
                 "options": record.options,
             });
+            let mut hooks_path_resolved: Option<String> = None;
             if record.contributions.has_hooks {
                 match gateway_entry_path(&target, &record.contributions.hooks_entry) {
-                    Ok(hooks_path) => item["gateway"] = Value::String(hooks_path),
+                    Ok(hooks_path) => {
+                        item["gateway"] = Value::String(hooks_path.clone());
+                        hooks_path_resolved = Some(hooks_path);
+                    }
                     Err(error) => {
                         self.logs
                             .push("event", "warn", &format!("{}: {error}", record.spec));
@@ -667,13 +684,22 @@ impl BunHost {
                     }
                 }
             }
+            fingerprints.push(plugin_content_fingerprint(
+                &record,
+                &target,
+                hooks_path_resolved.as_deref(),
+            ));
             items.push(item);
         }
-        Ok(items)
+        Ok((items, fingerprints))
     }
 
-    fn init_params(&self, pi_path: &PathBuf, items: Vec<Value>) -> Value {
-        let options = provider_options_map(&self.db);
+    pub(crate) fn host_plugin_items(&self) -> Result<Vec<Value>, String> {
+        self.host_plugin_items_with_fingerprints()
+            .map(|(items, _)| items)
+    }
+
+    fn init_params(&self, pi_path: &PathBuf, items: Vec<Value>, options: Value) -> Value {
         json!({
             "authPath": self.paths.auth_path().to_string_lossy(),
             "modelsDevPath": "",
@@ -700,6 +726,7 @@ impl BunHost {
             process.alive.store(false, Ordering::SeqCst);
         }
         inner.tools.clear();
+        inner.loaded_signature = None;
         inner.last_error = Some(error.to_string());
         // A start that fails during `init` is as unusable as a crash; count
         // it so an always-failing plugin set cannot retry forever.
@@ -728,6 +755,7 @@ impl BunHost {
                 pending.fail("The plugin host was restarted");
             }
             inner.tools.clear();
+            inner.loaded_signature = None;
             inner.crashes = 0;
             inner.circuit_open = false;
             inner.backoff_until = None;
@@ -737,9 +765,80 @@ impl BunHost {
         self.start_locked().await
     }
 
-    /// Restart only when the host is running: installing a plugin must not
-    /// pay for a Bun download or start a host nobody asked for.
+    /// The exact `{ plugins, fingerprints, options }` signature the host would
+    /// load now. Including each plugin's `version`, `updatedAt` and entry file
+    /// stamps ensures npm updates and local edits trigger a restart even when
+    /// the package directory path stays identical.
+    fn desired_host_signature(&self) -> Result<(Vec<Value>, Value), String> {
+        let (items, fingerprints) = self.host_plugin_items_with_fingerprints()?;
+        let options = provider_options_map(&self.db);
+        let signature = json!({
+            "plugins": items.clone(),
+            "fingerprints": fingerprints,
+            "options": options,
+        });
+        Ok((items, signature))
+    }
+
+    /// Wait until no host request is pending, or until `max_wait` expires.
+    ///
+    /// A plugin change should not interrupt an in-flight stream, but the wait
+    /// is deliberately bounded: a stream that never ends must not lock the
+    /// management operation that is trying to apply the change.
+    async fn drain_pending_before_restart(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.inner.lock().await.pending.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                log::warn!(
+                    "Plugin host still has pending requests after the {} ms drain window; \
+                     restarting anyway",
+                    max_wait.as_millis()
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Close a running host without starting an empty replacement.
+    async fn stop_idle(&self) {
+        let _guard = self.start_lock.lock().await;
+        let mut inner = self.inner.lock().await;
+        inner.generation = inner.generation.wrapping_add(1);
+        if let Some(process) = inner.process.take() {
+            process.alive.store(false, Ordering::SeqCst);
+        }
+        inner.tools.clear();
+        inner.loaded_signature = None;
+        inner.started_at = None;
+        for (_, pending) in inner.pending.drain() {
+            pending.fail("The plugin host was stopped");
+        }
+    }
+
+    /// Restart only when the running host would actually load a different
+    /// plugin set.
+    ///
+    /// A pure reader / agent / rquickjs middleware / page / panel change never
+    /// appears in the `{ plugins, options }` payload, so the running host is
+    /// left untouched and every in-flight stream keeps flowing. Installing a
+    /// plugin must also not pay for a Bun download or start a host nobody
+    /// asked for: a stopped host returns immediately.
     pub async fn notify_plugins_changed(&self) -> Result<(), String> {
+        self.notify_plugins_changed_inner(false).await
+    }
+
+    /// Like [`Self::notify_plugins_changed`], but always drains and restarts a
+    /// running host when it serves at least one Bun plugin (used by explicit
+    /// full reloads where transitive local module files may have been edited).
+    pub async fn notify_plugins_changed_force(&self) -> Result<(), String> {
+        self.notify_plugins_changed_inner(true).await
+    }
+
+    async fn notify_plugins_changed_inner(&self, force_restart: bool) -> Result<(), String> {
         // The cached hooks flag belongs to the plugin list, not the process.
         self.refresh_gateway_hooks_flag();
         let running = {
@@ -749,10 +848,25 @@ impl BunHost {
                 .as_ref()
                 .is_some_and(|process| process.alive.load(Ordering::SeqCst))
         };
-        if running {
-            self.restart().await
-        } else {
+        if !running {
+            return Ok(());
+        }
+        let (items, signature) = self.desired_host_signature()?;
+        let unchanged = {
+            let inner = self.inner.lock().await;
+            inner.loaded_signature.as_ref() == Some(&signature)
+        };
+        if unchanged && !(force_restart && !items.is_empty()) {
+            return Ok(());
+        }
+        self.drain_pending_before_restart(GRACEFUL_RESTART_DRAIN_TIMEOUT)
+            .await;
+        if items.is_empty() {
+            // Nothing the host could serve remains; do not start an empty one.
+            self.stop_idle().await;
             Ok(())
+        } else {
+            self.restart().await
         }
     }
 
@@ -1433,6 +1547,7 @@ async fn on_process_gone(
     logs.push("process", "error", &message);
     inner.last_error = Some(message.clone());
     inner.tools.clear();
+    inner.loaded_signature = None;
     match next_backoff(inner.crashes) {
         Some(backoff) => inner.backoff_until = Some(Instant::now() + backoff),
         None => {
@@ -1501,6 +1616,56 @@ pub fn redact_secrets(text: &str) -> String {
             .into_owned();
     }
     redacted
+}
+
+fn file_stamp(path: &std::path::Path) -> Value {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Value::Null;
+    };
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().to_string())
+        .unwrap_or_default();
+    json!([meta.len(), mtime_nanos])
+}
+
+/// Content fingerprint for one Bun-hosted plugin so npm updates and local file
+/// edits invalidate `loaded_signature` even when `target` keeps the same path.
+fn plugin_content_fingerprint(
+    record: &crate::plugins::types::InstalledPluginRecord,
+    target: &std::path::Path,
+    hooks_path: Option<&str>,
+) -> Value {
+    let entry_stamp = if target.is_file() {
+        file_stamp(target)
+    } else {
+        let pkg_path = target.join("package.json");
+        let pkg_stamp = file_stamp(&pkg_path);
+        let main_stamp = std::fs::read_to_string(&pkg_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|pkg| pkg.get("main").and_then(Value::as_str).map(str::to_string))
+            .map(|main| file_stamp(&target.join(main)))
+            .unwrap_or(Value::Null);
+        let fallback_stamps: Vec<Value> = ["index.js", "index.mjs", "index.ts", "dist/index.js"]
+            .into_iter()
+            .map(|rel| file_stamp(&target.join(rel)))
+            .collect();
+        json!({
+            "packageJson": pkg_stamp,
+            "main": main_stamp,
+            "fallbacks": fallback_stamps,
+        })
+    };
+    json!({
+        "id": record.id,
+        "version": record.version,
+        "updatedAt": record.updated_at,
+        "entry": entry_stamp,
+        "hooks": hooks_path.map(|path| file_stamp(std::path::Path::new(path))),
+    })
 }
 
 #[cfg(test)]
@@ -1782,6 +1947,178 @@ mod tests {
         assert!(!host.has_enabled_gateway_hooks());
     }
 
+    /// Install a live process handle without paying for Bun. The child is a
+    /// Node timer that never answers RPCs; the test only needs the lifecycle
+    /// fields `notify_plugins_changed` reads.
+    async fn start_fake_host(host: &BunHost, loaded_signature: Value) -> bool {
+        let Some(node) = crate::coding::cli_resolver::resolve_local_cli_by_name("node") else {
+            eprintln!("skipping Bun host lifecycle assertion: Node.js is not on PATH");
+            return false;
+        };
+        let mut child = tokio::process::Command::new(&node.path)
+            .args(["-e", "setInterval(() => {}, 1000)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("fake host process");
+        let _stdin = child.stdin.take();
+        let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+        let pid = child.id().unwrap_or(0);
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut inner = host.inner.lock().await;
+        inner.generation = inner.generation.wrapping_add(1);
+        let generation = inner.generation;
+        inner.process = Some(HostProcess {
+            child,
+            pid,
+            stdin_tx,
+            generation,
+            alive,
+            stdin_task: None,
+            stdout_task: None,
+            stderr_task: None,
+        });
+        inner.loaded_signature = Some(loaded_signature);
+        true
+    }
+
+    #[tokio::test]
+    async fn notify_plugins_changed_keeps_an_unchanged_host_alive() {
+        let (_root, host) = test_host();
+        let (_, signature) = host.desired_host_signature().unwrap();
+        if !start_fake_host(&host, signature).await {
+            return;
+        }
+        let generation_before = host.inner.lock().await.generation;
+        let (tx, mut receiver) = oneshot::channel();
+        host.inner.lock().await.pending.insert(
+            1,
+            Pending::Call {
+                method: "providers".to_string(),
+                tx,
+            },
+        );
+
+        host.notify_plugins_changed().await.unwrap();
+
+        let inner = host.inner.lock().await;
+        assert_eq!(
+            inner.generation, generation_before,
+            "an unchanged payload must not restart the host"
+        );
+        assert!(inner.process.is_some());
+        assert_eq!(
+            inner.pending.len(),
+            1,
+            "an in-flight request must not be failed by a no-op change"
+        );
+        drop(inner);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_changed_payload_without_host_plugins_stops_instead_of_restarting() {
+        let (_root, host) = test_host();
+        if !start_fake_host(
+            &host,
+            json!({ "plugins": [{ "spec": "old" }], "options": {} }),
+        )
+        .await
+        {
+            return;
+        }
+        let generation_before = host.inner.lock().await.generation;
+
+        host.notify_plugins_changed().await.unwrap();
+
+        let inner = host.inner.lock().await;
+        assert!(inner.process.is_none(), "an empty plugin set must not start Bun");
+        assert!(inner.loaded_signature.is_none());
+        assert!(inner.tools.is_empty());
+        assert_ne!(inner.generation, generation_before);
+    }
+
+    #[tokio::test]
+    async fn a_changed_payload_waits_for_pending_work_before_stopping() {
+        let (_root, host) = test_host();
+        if !start_fake_host(
+            &host,
+            json!({ "plugins": [{ "spec": "old" }], "options": {} }),
+        )
+        .await
+        {
+            return;
+        }
+        let (tx, _receiver) = oneshot::channel();
+        host.inner.lock().await.pending.insert(
+            1,
+            Pending::Call {
+                method: "fetch".to_string(),
+                tx,
+            },
+        );
+        let state = Arc::clone(&host.inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            state.lock().await.pending.remove(&1);
+        });
+
+        let started = Instant::now();
+        host.notify_plugins_changed().await.unwrap();
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the change must wait for the in-flight request"
+        );
+        let inner = host.inner.lock().await;
+        assert!(inner.process.is_none());
+        assert!(inner.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_drain_waits_for_pending_work_and_has_a_deadline() {
+        let (_root, host) = test_host();
+        let (tx, _receiver) = oneshot::channel();
+        host.inner.lock().await.pending.insert(
+            1,
+            Pending::Call {
+                method: "fetch".to_string(),
+                tx,
+            },
+        );
+        let state = Arc::clone(&host.inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            state.lock().await.pending.remove(&1);
+        });
+        let started = Instant::now();
+        host.drain_pending_before_restart(Duration::from_secs(2))
+            .await;
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(host.inner.lock().await.pending.is_empty());
+
+        // A request that never finishes must not lock the drain forever.
+        let (tx, _receiver) = oneshot::channel();
+        host.inner.lock().await.pending.insert(
+            2,
+            Pending::Call {
+                method: "fetch".to_string(),
+                tx,
+            },
+        );
+        let started = Instant::now();
+        host.drain_pending_before_restart(Duration::from_millis(100))
+            .await;
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert_eq!(host.inner.lock().await.pending.len(), 1);
+    }
+
     #[tokio::test]
     async fn gateway_states_answers_without_starting_bun() {
         let (_root, host) = test_host();
@@ -1828,6 +2165,28 @@ mod tests {
         assert_eq!(item["spec"], "hooks-only");
         let gateway = item["gateway"].as_str().expect("gateway path");
         assert!(gateway.ends_with("index.hooks.js"), "{gateway}");
+    }
+
+    #[test]
+    fn host_signature_invalidates_on_version_or_entry_file_change() {
+        let (root, host) = test_host();
+        let mut record = hooks_record(&root, "hooks-up");
+        record.version = "1.0.0".to_string();
+        store::upsert_installed_plugin(&host.db, &record).unwrap();
+
+        let (_, sig_v1) = host.desired_host_signature().unwrap();
+
+        // A version bump at the exact same directory path must change the signature.
+        record.version = "2.0.0".to_string();
+        store::upsert_installed_plugin(&host.db, &record).unwrap();
+        let (_, sig_v2) = host.desired_host_signature().unwrap();
+        assert_ne!(sig_v1, sig_v2);
+
+        // Editing the local hooks file in place (same version & path) also changes it.
+        let hooks_file = root.path().join("hooks-up").join("index.hooks.js");
+        std::fs::write(&hooks_file, "export function onRequest() { return null; }\n").unwrap();
+        let (_, sig_edited) = host.desired_host_signature().unwrap();
+        assert_ne!(sig_v2, sig_edited);
     }
 
     #[test]

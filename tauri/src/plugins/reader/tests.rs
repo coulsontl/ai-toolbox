@@ -19,7 +19,7 @@ use crate::plugins::types::{
 
 use super::native::NativeSourceReader;
 use super::protocol::{decode_response, encode_request, validate_rel_path};
-use super::worker::{ReaderLimits, ReaderLogSink, ReaderTimeouts};
+use super::worker::{ReaderLimits, ReaderLogSink, ReaderTimeouts, MAX_SESSION_RECONNECTS};
 use super::{
     ReaderError, ReaderManager, ReaderRootMode, ReaderRootSpec, SourceReaderSession,
     DEFAULT_MAX_FILE_BYTES, MAX_CHUNK_BYTES, MAX_WIRE_LINE_BYTES, PROTOCOL_VERSION,
@@ -244,6 +244,13 @@ fs.appendFileSync(path.join(__dirname, "worker-spawns.log"), "x");
 
 function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
 function sendError(id, code, message) { send({ v: 1, id, error: { code, message } }); }
+function sleepSync(ms) { const end = Date.now() + ms; while (Date.now() < end) {} }
+function progressBurst(id, count, gap) {
+  for (let i = 0; i < count; i += 1) {
+    sleepSync(gap);
+    send({ v: 1, id, event: "progress" });
+  }
+}
 
 function makeEntry(root, relPath, stat) {
   const entry = {
@@ -290,13 +297,22 @@ rl.on("line", (line) => {
       for (let i = 0; i < 3000; i += 1) process.stderr.write(noise);
     }
     roots = (params && params.roots) || [];
-    send({ v: 1, id, event: "initialize", protocolVersion: 1, capabilities: ["discover", "stat", "read"] });
+    const capabilities = ["discover", "stat", "read"];
+    if (MODE === "range_read") capabilities.push("range_read");
+    send({ v: 1, id, event: "initialize", protocolVersion: 1, capabilities });
     return;
   }
 
   if (op === "discover") {
     if (MODE === "permission") { sendError(id, "permission_denied", "mock denied"); return; }
     if (MODE === "hang_discover") { return; }
+    if (MODE === "progress") { progressBurst(id, 4, 100); }
+    if (MODE === "progress_flood") {
+      for (let i = 0; i < 1005; i += 1) send({ v: 1, id, event: "progress" });
+    }
+    if (MODE === "progress_forever") {
+      for (;;) { sleepSync(50); send({ v: 1, id, event: "progress" }); }
+    }
     if (MODE === "stuck_cursor") {
       send({ v: 1, id, event: "discover", entries: [], nextCursor: "same", complete: false });
       return;
@@ -356,7 +372,45 @@ rl.on("line", (line) => {
     }
     const size = data.length;
     const stat = fs.statSync(full);
+    if (MODE === "fail_bad_read" && params.relPath.indexOf("bad") >= 0) {
+      send({ v: 1, id, event: "read_start", size, mtimeNanos: Math.round(stat.mtimeMs * 1e6) });
+      process.exit(0);
+    }
+    if (MODE === "progress") { progressBurst(id, 4, 100); }
+    if (MODE === "range_read") {
+      if (typeof params.offset !== "number" || typeof params.maxBytes !== "number") {
+        sendError(id, "protocol_error", "range read requires offset and maxBytes");
+        return;
+      }
+      const start = Math.min(params.offset, size);
+      const end = Math.min(start + params.maxBytes, size);
+      const segment = data.subarray(start, end);
+      send({
+        v: 1,
+        id,
+        event: "read_start",
+        size: segment.length,
+        totalSize: size,
+        rangeStart: params.offset,
+        mtimeNanos: Math.round(stat.mtimeMs * 1e6),
+      });
+      let rangeSeq = 0;
+      for (let offset = 0; offset < segment.length; offset += 5) {
+        const chunk = segment.subarray(offset, Math.min(offset + 5, segment.length));
+        send({ v: 1, id, event: "read_chunk", seq: rangeSeq, offset, b64: chunk.toString("base64") });
+        rangeSeq += 1;
+      }
+      send({
+        v: 1,
+        id,
+        event: "read_end",
+        totalBytes: segment.length,
+        sha256: crypto.createHash("sha256").update(segment).digest("hex"),
+      });
+      return;
+    }
     send({ v: 1, id, event: "read_start", size, mtimeNanos: Math.round(stat.mtimeMs * 1e6) });
+    if (MODE === "read_truncate") { process.exit(0); }
     if (MODE === "invalid_base64") {
       send({ v: 1, id, event: "read_chunk", seq: 0, offset: 0, b64: "!!!not-base64!!!" });
       return;
@@ -680,7 +734,7 @@ async fn worker_discover_accepts_entries_without_a_root_id() {
 }
 
 #[tokio::test]
-async fn abandoning_a_stream_kills_the_worker_and_ends_the_session() {
+async fn abandoning_a_stream_kills_the_worker_and_the_next_request_rebuilds_it() {
     let workspace = test_workspace("normal", fast_timeouts());
     let source_root = tempfile::tempdir().unwrap();
     write_file(source_root.path(), "big.jsonl", &"x".repeat(4096));
@@ -691,14 +745,191 @@ async fn abandoning_a_stream_kills_the_worker_and_ends_the_session() {
     let mut first = [0u8; 1];
     stream.read_exact(&mut first).unwrap();
     // Dropping mid-stream must not return the worker to the session: the
-    // pending chunk frames would desynchronize the next request.
+    // pending chunk frames would desynchronize the next request. The worker
+    // is killed immediately, but the session itself survives.
     drop(stream);
     wait_for_no_jobs(&workspace.manager);
     assert_eq!(workspace.manager.active_job_count(), 0);
+    assert_eq!(spawn_count(&workspace), 1);
+
+    // The next real request rebuilds a worker on demand.
+    let files = session.discover("sessions", &["jsonl"]).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(spawn_count(&workspace), 2);
+
+    // Shutdown is final; even a broken stream afterwards must not rebuild.
+    session.shutdown().unwrap();
     let error = session.discover("sessions", &[]).unwrap_err();
     assert_eq!(error.code(), "worker_crashed");
-    assert_eq!(spawn_count(&workspace), 1);
+    assert!(
+        error.message().contains("shut down"),
+        "a closed session must report that it was shut down: {error}"
+    );
+    assert_eq!(spawn_count(&workspace), 2);
     session.shutdown().unwrap();
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn a_broken_file_rebuilds_the_worker_for_the_next_read() {
+    let workspace = test_workspace("fail_bad_read", fast_timeouts());
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "a-bad.jsonl", "first");
+    write_file(source_root.path(), "b-good.jsonl", "second");
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut session = open(&workspace, &roots).await.unwrap();
+
+    let mut bad = session.open_read("sessions", "a-bad.jsonl").unwrap();
+    let mut buffer = Vec::new();
+    let error = bad.read_to_end(&mut buffer).unwrap_err();
+    assert!(!error.to_string().is_empty());
+    drop(bad);
+    wait_for_no_jobs(&workspace.manager);
+
+    // The next file must be served by a rebuilt worker, never by native disk
+    // reads: the session itself is still alive.
+    let mut good = session.open_read("sessions", "b-good.jsonl").unwrap();
+    let mut text = String::new();
+    good.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "second");
+    drop(good);
+    assert_eq!(
+        spawn_count(&workspace),
+        2,
+        "the broken file's worker must be replaced exactly once"
+    );
+    session.shutdown().unwrap();
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn automatic_rebuild_stops_after_the_reconnect_budget() {
+    let workspace = test_workspace("read_truncate", fast_timeouts());
+    let source_root = tempfile::tempdir().unwrap();
+    let names = ["a", "b", "c", "d", "e"];
+    for name in names {
+        write_file(
+            source_root.path(),
+            &format!("{name}.jsonl"),
+            "hello reader",
+        );
+    }
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut session = open(&workspace, &roots).await.unwrap();
+
+    // The initial worker plus each `MAX_SESSION_RECONNECTS` replacement dies
+    // on its file; the next open must refuse to rebuild one more.
+    for name in &names[..=MAX_SESSION_RECONNECTS] {
+        let mut stream = session
+            .open_read("sessions", &format!("{name}.jsonl"))
+            .unwrap();
+        let mut buffer = Vec::new();
+        let error = stream.read_to_end(&mut buffer).unwrap_err();
+        assert!(!error.to_string().is_empty(), "{name}");
+        drop(stream);
+    }
+    let error = session
+        .open_read(
+            "sessions",
+            &format!("{}.jsonl", names[MAX_SESSION_RECONNECTS + 1]),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "worker_crashed");
+    assert!(
+        error.message().contains("no longer active"),
+        "{error}"
+    );
+    assert_eq!(
+        spawn_count(&workspace),
+        1 + MAX_SESSION_RECONNECTS,
+        "a session must not spawn workers beyond its reconnect budget"
+    );
+    session.shutdown().unwrap();
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn progress_frames_keep_an_operation_alive_within_the_idle_timeout() {
+    let workspace = test_workspace(
+        "progress",
+        ReaderTimeouts {
+            handshake: Duration::from_secs(5),
+            idle: Duration::from_millis(250),
+            job: Some(Duration::from_secs(5)),
+            terminate: Duration::from_millis(500),
+        },
+    );
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "hello reader");
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut session = open(&workspace, &roots).await.unwrap();
+
+    // Four progress frames 100 ms apart take 400 ms, longer than `idle`; the
+    // request only succeeds because each frame refreshes the idle deadline.
+    let started = Instant::now();
+    let files = session.discover("sessions", &["jsonl"]).unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+
+    let started = Instant::now();
+    let mut stream = session.open_read("sessions", "one.jsonl").unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "hello reader");
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    drop(stream);
+
+    let files = session.discover("sessions", &["jsonl"]).unwrap();
+    assert_eq!(files.len(), 1);
+    session.shutdown().unwrap();
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn progress_frames_do_not_extend_the_job_budget() {
+    let workspace = test_workspace(
+        "progress_forever",
+        ReaderTimeouts {
+            handshake: Duration::from_secs(5),
+            idle: Duration::from_millis(250),
+            job: Some(Duration::from_secs(1)),
+            terminate: Duration::from_millis(300),
+        },
+    );
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "x");
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut session = open(&workspace, &roots).await.unwrap();
+
+    let started = Instant::now();
+    let error = session.discover("sessions", &[]).unwrap_err();
+    assert_eq!(error.code(), "timeout");
+    assert!(
+        error.message().contains("time budget"),
+        "progress frames must not extend the job budget: {error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn an_excess_of_progress_frames_is_a_resource_limit() {
+    let workspace = test_workspace("progress_flood", fast_timeouts());
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "x");
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut session = open(&workspace, &roots).await.unwrap();
+
+    let error = session.discover("sessions", &[]).unwrap_err();
+    assert_eq!(error.code(), "resource_limit");
+    assert!(error.message().contains("progress frames"), "{error}");
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
 }
 
 #[tokio::test]
@@ -883,10 +1114,141 @@ async fn worker_cancel_for_plugin_reclaims_a_blocked_job() {
 }
 
 #[tokio::test]
+async fn reloading_one_plugin_cancels_only_its_own_reader_workers() {
+    let workspace = test_workspace("normal", fast_timeouts());
+    let second_id = "reader-test-second";
+    store::upsert_installed_plugin(
+        &workspace.db,
+        &InstalledPluginRecord {
+            id: second_id.to_string(),
+            spec: second_id.to_string(),
+            package_name: second_id.to_string(),
+            display_name: "Reader Test Second".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Reader,
+            enabled: true,
+            source_type: "local".to_string(),
+            local_path: workspace.package_root.to_string_lossy().to_string(),
+            readers: vec![reader_manifest()],
+            ..InstalledPluginRecord::default()
+        },
+    )
+    .unwrap();
+    let manager = crate::plugins::PluginManager::new(
+        workspace.db.clone(),
+        workspace._root.path().join("appdata-manager"),
+    );
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "first");
+    let roots = vec![dir_root("sessions", source_root.path())];
+    let mut first = manager
+        .readers()
+        .open_plugin_session_blocking(&workspace.plugin_id, "mock", &roots)
+        .unwrap();
+    let mut second = manager
+        .readers()
+        .open_plugin_session_blocking(second_id, "mock", &roots)
+        .unwrap();
+    assert_eq!(manager.readers().active_job_count(), 2);
+
+    crate::plugins::commands::reload_runtimes_for_plugin(
+        &manager,
+        Some(&workspace.plugin_id),
+    )
+    .await;
+
+    // The changed plugin's worker was cancelled...
+    let error = first.discover("sessions", &[]).unwrap_err();
+    assert_eq!(error.code(), "cancelled");
+    // ...while the unrelated plugin keeps serving on its existing worker.
+    let files = second.discover("sessions", &["jsonl"]).unwrap();
+    assert_eq!(files.len(), 1);
+
+    first.shutdown().unwrap();
+    second.shutdown().unwrap();
+    drop(first);
+    drop(second);
+    wait_for_no_jobs(manager.readers());
+}
+
+#[tokio::test]
 async fn worker_crash_is_reported_and_collected() {
     let workspace = test_workspace("crash", fast_timeouts());
     let error = open(&workspace, &[]).await.unwrap_err();
     assert_eq!(error.code(), "worker_crashed");
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn open_read_range_falls_back_to_the_whole_file_for_legacy_workers() {
+    let workspace = test_workspace("normal", fast_timeouts());
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "hello reader");
+    let roots = vec![dir_root("sessions", source_root.path())];
+
+    let mut session = open(&workspace, &roots).await.unwrap();
+    assert!(!session
+        .capabilities()
+        .iter()
+        .any(|capability| capability == "range_read"));
+    let mut range = session
+        .open_read_range("sessions", "one.jsonl", 6, Some(4))
+        .unwrap();
+    assert_eq!(range.stream_offset, 0, "legacy workers start at byte 0");
+    assert_eq!(range.total_size, 12);
+    assert_eq!(range.stream.meta().size, 12);
+    let mut contents = Vec::new();
+    range.stream.read_to_end(&mut contents).unwrap();
+    assert_eq!(contents, b"hello reader");
+    drop(range);
+
+    session.shutdown().unwrap();
+    drop(session);
+    wait_for_no_jobs(&workspace.manager);
+}
+
+#[tokio::test]
+async fn range_capable_workers_serve_the_exact_requested_segment() {
+    let workspace = test_workspace("range_read", fast_timeouts());
+    let source_root = tempfile::tempdir().unwrap();
+    write_file(source_root.path(), "one.jsonl", "hello reader");
+    let roots = vec![dir_root("sessions", source_root.path())];
+
+    let mut session = open(&workspace, &roots).await.unwrap();
+    assert!(session
+        .capabilities()
+        .iter()
+        .any(|capability| capability == "range_read"));
+    let mut range = session
+        .open_read_range("sessions", "one.jsonl", 6, Some(4))
+        .unwrap();
+    assert_eq!(range.stream_offset, 6);
+    assert_eq!(range.total_size, 12);
+    assert_eq!(range.stream.meta().size, 4, "read_start.size is the segment");
+    let mut contents = Vec::new();
+    range.stream.read_to_end(&mut contents).unwrap();
+    assert_eq!(contents, b"read");
+    drop(range);
+
+    // A range beyond EOF yields an empty verified segment without killing
+    // the worker.
+    let mut empty = session
+        .open_read_range("sessions", "one.jsonl", 99, Some(4))
+        .unwrap();
+    assert_eq!(empty.stream_offset, 99);
+    assert_eq!(empty.total_size, 12);
+    assert_eq!(empty.stream.meta().size, 0);
+    let mut empty_contents = Vec::new();
+    empty.stream.read_to_end(&mut empty_contents).unwrap();
+    assert!(empty_contents.is_empty());
+    drop(empty);
+
+    // The worker survived both verified reads and still serves requests.
+    let files = session.discover("sessions", &["jsonl"]).unwrap();
+    assert_eq!(files.len(), 1);
+
+    session.shutdown().unwrap();
+    drop(session);
     wait_for_no_jobs(&workspace.manager);
 }
 

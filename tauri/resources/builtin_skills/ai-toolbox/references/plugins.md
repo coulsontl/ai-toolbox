@@ -778,7 +778,7 @@ export default async function plugin(input) {
 | `protocolVersion` | 必须是 `1` |
 | `runtime` | `node` / `bun` / `binary` |
 | `entry` | 包内相对路径，使用 `/`；禁止绝对路径、盘符、反斜杠、`..` 与逃逸符号链接 |
-| `capabilities` | `discover` / `stat` / `read` 的非空子集，至少 1 个 |
+| `capabilities` | `discover` / `stat` / `read` 的非空子集，至少 1 个；`range_read` 不写进清单，只能由 worker 在 `initialize` 响应里声明 |
 | `supports` | 至少 1 项；`sourceKind` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；`tools` 声明该来源可服务的工具键，省略或空数组表示不限制 |
 
 只有 `aiToolbox.readers`、没有 provider / middleware / hooks / agent / page 入口的包会被识别为 `PluginKind::Reader`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。
@@ -813,10 +813,11 @@ export default async function plugin(input) {
 
 操作与字段：
 
-- `initialize`：参数 `{ "roots": [...] }`；响应必须带 `protocolVersion`（必须为 1）与 `capabilities`（字符串数组）。握手预算 5 秒。
+- `initialize`：参数 `{ "roots": [...] }`；响应必须带 `protocolVersion`（必须为 1）与 `capabilities`（字符串数组）。除清单声明的 `discover` / `stat` / `read` 外，worker 可额外声明 `range_read`：声明后宿主会在 `read` 请求里带 `offset` / `maxBytes`，并要求 `read_start` 回传与请求一致的 `rangeStart`（以及文件全量 `totalSize`）；未声明的旧 v1 worker 仍收到整文件读取请求，由宿主跳过前缀，无需改协议。握手预算 5 秒。
 - `discover`：参数 `{ "rootId", "extensions": ["jsonl", ...], "cursor"? }`；`entries[]` 每项至少 `relPath`、`size`、`mtimeNanos`，可选 `rootId`（若给出必须与请求一致）与 `fileId`。每页最多 500 项；`complete=false` 时必须给 `nextCursor`，宿主原样回传，禁止重复游标；单次 `discover` 总计最多 50,000 项。`extensions` 只是提示，最终文件筛选仍由宿主按工具规则执行。
 - `stat`：参数 `{ "rootId", "relPath" }`；响应 `size`、`mtimeNanos`，可选 `fileId`。
-- `read`：参数 `{ "rootId", "relPath", "maxBytes" }`；先回 `read_start`（`size`、`mtimeNanos`、可选 `fileId`），再按顺序回若干 `read_chunk`，最后 `read_end`。`seq` 从 0 递增；`offset` 必须等于此前字节数总和；`b64` 是标准 base64，单块解码后 ≤ 64 KiB；`read_end.totalBytes` 必须等于 `read_start.size`，`sha256` 是整个文件的小写 hex SHA-256。单文件上限来自运行时设置 `readerMaxFileSizeMb`（默认 256 MiB，`0` 表示不限制）；不限制时宿主透传 `maxBytes = 9007199254740991`（`Number.MAX_SAFE_INTEGER`），worker 原有 `size > params.maxBytes` 判断可原样保留。任何不连续、超限或哈希不匹配都会让宿主终止作业。
+- `read`：参数 `{ "rootId", "relPath", "maxBytes" }`；先回 `read_start`（`size`、`mtimeNanos`、可选 `fileId`），再按顺序回若干 `read_chunk`，最后 `read_end`。`seq` 从 0 递增；`offset` 必须等于此前字节数总和；`b64` 是标准 base64，单块解码后 ≤ 64 KiB；`read_end.totalBytes` 必须等于 `read_start.size`，`sha256` 是整个文件的小写 hex SHA-256。单文件上限来自运行时设置 `readerMaxFileSizeMb`（默认 256 MiB，`0` 表示不限制）；不限制时宿主透传 `maxBytes = 9007199254740991`（`Number.MAX_SAFE_INTEGER`），worker 原有 `size > params.maxBytes` 判断可原样保留。任何不连续、超限或哈希不匹配都会让宿主终止作业。worker 在 `initialize` 声明 `range_read` 后，`read` 参数额外携带 `offset`，`maxBytes` 表示该段上限；`read_chunk.offset` 仍从 0 开始（段内相对），`read_end.totalBytes` 等于 `read_start.size`（段大小），SHA-256 也只覆盖该段；`read_start` 可回传 `totalSize`（缺省回退 `size`）与 `rangeStart`，其中 `rangeStart` 必须等于请求 `offset`，否则报 `protocol_error`。
+- `progress`：可选保活帧，格式 `{ "v": 1, "id": <当前请求 id>, "event": "progress", "phase"?, "processed"?, "total"?, "message"? }`。它只刷新 `idle` 静默计时器，不延长作业总预算或调用方 `CallDeadline`；单次操作最多 1000 帧，超限按 `resource_limit` 终止。
 - `shutdown`：无参数；回 `shutdown` 后 worker 应自行退出，宿主最多等待 2 秒再终止进程。
 
 约束：
@@ -824,6 +825,8 @@ export default async function plugin(input) {
 - **单作业串行、无多路复用**：同一时刻只有一个未完成请求；`read_chunk` / `read_end` 共用 `read` 请求的 `id`。不要并发读取多个文件，也不存在 credit 窗口。
 - 单行（含换行）≤ 256 KiB；stderr 最多保留 32 KiB 到诊断日志。日志只写 stderr，stdout 只能输出协议帧。
 - 超时：握手 5s、退出 2s 固定；空闲（帧间静默）与单作业总时长来自运行时设置 `readerIdleTimeoutSecs` / `readerJobTimeoutSecs`（默认 60s / 1800s，作业超时 `0` 表示不限制，空闲始终为 10–600s 的挂死兜底）。超时、崩溃或协议违规会终止 worker，并报 `timeout` / `worker_crashed` / `protocol_error`。
+- 失败恢复：单文件超限、截断或 SHA-256 校验失败时宿主销毁旧 worker、把该文件记失败，**绝不回退宿主原生盘读**；同一作业的后续文件会按需重建干净 worker（单作业最多 3 次，`shutdown()` 或安装/禁用/重载取消后不再重建）。多 root 中单个 root 返回 `not_found` 视为空源，不影响同一工具其他有效 root；`permission_denied` 等真实失败仍会中止该工具。
+- 所有宿主 I/O（SQLite `busy_timeout` / `progress_handler`、原生目录与文件读、Reader 操作）都继承调用方剩余 `CallDeadline`；插件的单页 JS 预算不会豁免宿主 I/O 的超时。
 - 环境只透传 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_ALL`；cwd 是插件包根目录。worker 不会继承 API Key、token 或宿主环境变量。
 - 路径边界：`relPath` 必须是正斜杠相对路径，禁止空段、`.`、`..`、绝对路径、盘符、反斜杠、控制字符与超过 1024 字节；worker 不得读取声明根之外的路径。
 - 只读：除读取声明根下的文件外，不要写文件、改数据库或联网。宿主只通过 `discover` / `stat` / `read` 取数据。
@@ -972,6 +975,7 @@ function readFile(id, params) {
   - 越界值和非整数在授权弹窗前返回 400，不会静默 clamp；人类可读输出把 `0` 标注为 `unlimited`。
 - `aitoolbox reader runtime-probe node|bun [--path <PATH>]` 是 L0 只读：只验证运行时可执行文件，不保存设置、不启动 worker、不写数据库。省略 `--path` 或传空串时按 reader 的真实解析顺序探测（`node` 只看系统 PATH；`bun` 走手动路径 → 应用托管目录 → 系统 PATH），以 5 秒超时执行 `<path> --version`，并清理 `NODE_OPTIONS` / `BUN_OPTIONS` / `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`。返回 `{ ok, version, resolvedPath, source, error }`，失败仍是 200 + `ok:false`。
 - 一个 reader 作业只服务一个调用方；`discover` 与 `read` 返回的文件路径会经过校验和逐段拼接，worker 不能通过 `..`、绝对路径或反斜杠逃出声明根。
+- **能力隔离重载**：安装、启用/禁用、卸载或修改选项时，若 Bun 宿主的 `{ plugins, options }` 签名未变，纯 Reader / 纯 Agent / 纯 rquickjs 中间件 / 纯 Page / 纯 Panel 插件变更 **0 次 Bun 重启**，在途流不中断；单插件变更只取消该插件自己的 Reader worker。Bun 确实需要重启时，先最多等待 5 秒排空在途请求，超时才强制重启；没有可服务的宿主插件时直接停止，不会拉起空宿主。
 
 ### 7.5 自定义 CLI Agent（`magpie.agent`）：接入会话浏览、用量采集与 Reader 桥接
 
@@ -1059,18 +1063,21 @@ my-cli-agent/
 
 - 内存 `32 MiB`、调用栈 `512 KiB`、模块加载 `1000 ms`；
 - `listSessions` / `loadSessionMessages` / `searchSessions` 每次 `2 秒`；
-- `collectSessionUsage` 每次 `15 秒`；
+- `collectSessionUsage` 单页 `15 秒`；整轮同步默认总预算 `60 秒`，全量重建预扫描 `300 秒`，最多 `200` 页；
+- 一次分页采集整轮复用同一个 `rquickjs` 运行时与同一个 Reader worker，插件模块顶层状态跨页保留；每页结束由宿主重新 arm 单页预算，但总预算继续累计；
 - 只能相对 import 包内文件，不支持 `node_modules`（第三方依赖需先打包进入口文件），没有网络、文件系统或宿主 API；`host` 对象只在上述四个会话函数中注入，`connect` / `diagnose` 等入口看不到它。
 
-三个只读原语：
+五个只读原语：
 
 | 原语 | 行为 |
 | --- | --- |
 | `host.sqliteQuery(rootId, sql, params)` | 只接受 `sqlite` root；`sql` 必须是单条 `SELECT`，拒绝 `;` 与 `ATTACH` / `PRAGMA` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `CREATE` / `ALTER` / `VACUUM`。以只读连接 + `PRAGMA query_only` 执行，单次查询 2 秒硬中断，最多 2000 行；单元格最大 2 MiB、整次回复最大 16 MiB；`params` 是字符串/数字/null 数组；BLOB 按 UTF-8 解码（非法字节为 `null`） |
-| `host.listFiles(rootId, relDir, maxEntries)` | 只接受 `dir` root；返回 `{ relPath, size, modifiedMs }[]`，按 `relPath` 排序。原生实现只列 `relDir` 当前层文件（不递归，跳过子目录与 symlink），按 `roots[].extensions` 过滤；`maxEntries` 默认且最大 2000；root 不存在返回 `[]`。该目标被生效 Reader 接管后改为按 Reader 的递归发现结果做前缀过滤 |
+| `host.listFiles(rootId, relDir, maxEntries)` | 只接受 `dir` root；返回 `{ relPath, size, modifiedMs, mtimeNanos, fileId, stamp }[]`，按 `relPath` 排序，**先排序再截断**。原生实现只列 `relDir` 当前层文件（不递归，跳过子目录与 symlink），按 `roots[].extensions` 过滤；`maxEntries` 默认且最大 2000；root 不存在返回 `[]`。该目标被生效 Reader 接管后改为按 Reader 的递归发现结果做前缀过滤 |
+| `host.listFilesPage(rootId, relDir, { cursor?, limit?, recursive? })` | 只接受 `dir` root；`limit` 默认 `500`、上限 `2000`，`recursive` 默认 `true` 且跳过 symlink；返回 `{ entries, total, truncated, nextCursor }`。`cursor` 传上一页的 `nextCursor`（空串等价首轮）；`truncated:true` 表示本页之外仍有数据或扫描触顶（单次扫描最多 50,000 条），触顶时不伪造续页游标 |
 | `host.readFileText(rootId, relPath, maxBytes)` | 只接受 `dir` root；返回 UTF-8 文本（非法字节按 lossy 替换），文件不存在返回 `null`；`maxBytes` 默认且最大 8 MiB |
+| `host.readFileSlice(rootId, relPath, { offset?, maxBytes? })` | 只接受 `dir` root；单次最多 8 MiB；返回 `{ text, offset, bytesRead, nextOffset, totalSize, eof, truncated }`，文件不存在返回 `null`。非 EOF 切片会自动回退到完整 UTF-8 字符边界，`nextOffset` 可直接作为下一次 `offset` |
 
-`relDir` / `relPath` 必须是相对路径，拒绝绝对路径、盘符、`..` 与根前缀；由 Reader 接管时仍由宿主做同样校验。
+`relDir` / `relPath` 必须是相对路径，拒绝绝对路径、盘符、`..` 与根前缀；由 Reader 接管时仍由宿主做同样校验。每条文件对象统一携带 `relPath`、`size`、`modifiedMs`（数字）、`mtimeNanos`（十进制字符串，避开 JS `2^53` 精度丢失）、`fileId`（Reader 透传；原生 Unix 为 `dev:ino`，Windows 为 `null`）与 `stamp`（`"{size}:{mtimeNanos}:{fileId}"`）。
 
 #### 7.5.4 导出函数契约
 
@@ -1094,13 +1101,26 @@ my-cli-agent/
 会话用量：
 
 ```js
-export function collectSessionUsage({ roots, sinceMs, parserRevision, nowMs }) {}
+export function collectSessionUsage({
+  roots,
+  sinceMs,
+  parserRevision,
+  nowMs,
+  cursor,
+  pageSize,
+}) {}
 ```
 
 - `roots`：本次声明的根描述数组，每项只有 `{ id, kind }`。
 - `sinceMs`：上一轮水位（Unix 毫秒）或 `null`。首次同步、`parserRevision` 变化或上一轮未沉降时传入 `null`；插件可以忽略它并返回全部记录，宿主账本会按记录身份与指纹去重。
 - `parserRevision` / `nowMs`：声明的解析器版本与当前 Unix 毫秒。
-- 返回对象数组（camelCase），单次最多 5000 条；超出部分截断并写 warning。字段：
+- `cursor`：分页游标，首轮为 `null`，后续把上一页返回的 `nextCursor` 原样传回。字符串或整数都接受；空串等价 `null`；超过 1024 字符或含控制字符会报错。
+- `pageSize`：宿主请求的页大小，当前固定为 `2000`。插件可少返回，但单页硬上限是 `5000` 条，超出部分截断并写 warning。
+- 返回值二选一：
+  - **旧版数组**：直接返回记录数组，表示本轮一次性给出全部数据；数组超过 `5000` 条时截断，宿主标记 `truncated = true` 且不推进水位。
+  - **推荐分页对象**：`{ records, nextCursor?, done? }`。`records` 必须是数组；`nextCursor` 是下一页游标；`done` 必须是布尔。`done:false` 时必须有 `nextCursor`；`nextCursor` 缺失且未声明完成时视为结束；重复游标、`records` 缺失或 `nextCursor` 类型非法都会直接报错。
+- 整轮复用同一个 `rquickjs` 运行时与同一个 Reader worker，模块顶层缓存/计数器跨页保留。单页 JS 预算 `15 秒`，同步总预算 `60 秒`，重建预扫描总预算 `300 秒`，最多 `200` 页。
+- 任一份截断（单页超 `5000`、页数达到 `200`、旧数组超 `5000`）只保留已收集记录，宿主保持 `pending = true` 且**不推进增量水位**，下一轮继续采集。字段：
 
   | 字段 | 约束与含义 |
   | --- | --- |
@@ -1152,10 +1172,10 @@ export function collectSessionUsage({ roots, sinceMs, parserRevision, nowMs }) {
 }
 ```
 
-- 该插件**启用后自动接管**：宿主把 `host.listFiles` / `host.readFileText` 透明转发到 reader worker 的 `discover` / `read`；`rootId` 与 `sessions.roots[].id` 1:1 对齐。`host.sqliteQuery` 仍直接读声明的 SQLite 根，不走 reader。
+- 该插件**启用后自动接管**：宿主把 `host.listFiles` / `host.listFilesPage` / `host.readFileText` / `host.readFileSlice` 透明转发到 reader worker 的 `discover` / `read`；`rootId` 与 `sessions.roots[].id` 1:1 对齐。`listFilesPage` 在 Reader 的递归发现结果上做前缀过滤、排序与分页（`recursive:false` 只保留直接子项）；`readFileSlice` 在 worker 声明 `range_read` 时走段读取，否则打开整文件流后由宿主跳过前缀。`host.sqliteQuery` 仍直接读声明的 SQLite 根，不走 reader。
 - 目标仍需满足宿主能力矩阵：agent 已安装并启用、`sessions.roots` 至少有一个 `kind: "dir"` 的根、`sourceKind` 为 `transcript`。reader 必须精确声明该 `agent:<id>`；`agent:*` / `*` 通配不会自动接管。
 - 一次接管同时覆盖会话浏览与用量采集：`listSessions` / `loadSessionMessages` / `searchSessions` / `collectSessionUsage` 都会走同一个桥接。
-- reader 的 `permission_denied` / `protocol_error` / `timeout` 等错误会直接抛给插件并让本次调用失败，**绝不回退原生磁盘读取**；`not_found` 在 `listFiles` 中映射为 `[]`、在 `readFileText` 中映射为 `null`。要恢复宿主直接读取，禁用该插件即可。
+- reader 的 `permission_denied` / `protocol_error` / `timeout` 等错误会直接抛给插件并让本次调用失败，**绝不回退原生磁盘读取**；`not_found` 在 `listFiles` 中映射为 `[]`、在 `listFilesPage` 中映射为空页、在 `readFileText` / `readFileSlice` 中映射为 `null`。多 root 时单个 root 的 `not_found` 只代表该源为空，不影响其他有效 root。要恢复宿主直接读取，禁用该插件即可。
 - 路由每次按最新 manifest 计算，没有“过期绑定”概念；修改 `supports` 后 `aitoolbox plugin reload` 即生效。
 
 #### 7.5.7 最小可运行示例
@@ -1184,64 +1204,98 @@ export const agent = {
 };
 
 export function listSessions({ limit }) {
-  return host
-    .listFiles("logs", "", 2000)
-    .slice(0, limit)
-    .map((file) => ({
-      sessionId: file.relPath.replace(/\.jsonl$/, ""),
-      title: file.relPath,
-      sourcePath: file.relPath,
-      lastActiveAt: file.modifiedMs,
-    }));
+  const page = host.listFilesPage("logs", "", {
+    limit: Math.min(limit || 500, 500),
+  });
+  // 真实实现应在 truncated 时继续用 nextCursor 翻页。
+  return page.entries.map((file) => ({
+    sessionId: file.relPath.replace(/\.jsonl$/, ""),
+    title: file.relPath,
+    sourcePath: file.relPath,
+    lastActiveAt: file.modifiedMs,
+  }));
 }
 
 export function loadSessionMessages({ sourcePath }) {
-  const text = host.readFileText("logs", sourcePath, 8 * 1024 * 1024);
-  if (text === null) return [];
-  return String(text)
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => {
+  const messages = [];
+  let offset = 0;
+  for (;;) {
+    const slice = host.readFileSlice("logs", sourcePath, {
+      offset,
+      maxBytes: 1024 * 1024,
+    });
+    if (slice === null) return [];
+    // 生产实现需要缓存最后一条不完整行，拼到下一次 slice 再解析。
+    for (const line of slice.text.split("\n")) {
+      if (!line.trim()) continue;
       const row = JSON.parse(line);
-      return {
+      messages.push({
         role: row.role,
         content: row.content,
         ts: row.ts,
         model: row.model,
-      };
-    });
-}
-
-export function collectSessionUsage({ sinceMs }) {
-  const since = sinceMs === null || sinceMs === undefined ? 0 : sinceMs;
-  const records = [];
-  for (const file of host.listFiles("logs", "", 2000)) {
-    const text = host.readFileText("logs", file.relPath, 8 * 1024 * 1024);
-    if (text === null) continue;
-    for (const line of String(text).split("\n")) {
-      if (!line.trim()) continue;
-      const row = JSON.parse(line);
-      if (row.type !== "usage") continue;
-      const createdAtMs =
-        row.createdAt >= 1_000_000_000_000 ? row.createdAt : row.createdAt * 1000;
-      if (createdAtMs < since) continue;
-      records.push({
-        recordId: row.id,
-        sessionId: row.sessionId,
-        model: row.model,
-        createdAt: row.createdAt,
-        inputTokens: row.inputTokens,
-        outputTokens: row.outputTokens,
-        cacheReadTokens: row.cacheReadTokens ?? null,
-        cacheCreationTokens: row.cacheCreationTokens ?? null,
       });
     }
+    if (slice.eof) break;
+    offset = slice.nextOffset;
   }
-  return records;
+  return messages;
+}
+
+export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
+  const skip = Number(cursor || 0);
+  const size = Math.min(pageSize || 2000, 2000);
+  const since = sinceMs === null || sinceMs === undefined ? 0 : sinceMs;
+  const records = [];
+  let index = 0;
+
+  let files = host.listFilesPage("logs", "", { limit: 500 });
+  while (files) {
+    for (const file of files.entries) {
+      for (let offset = 0; ; ) {
+        const slice = host.readFileSlice("logs", file.relPath, {
+          offset,
+          maxBytes: 8 * 1024 * 1024,
+        });
+        if (slice === null) break;
+        // 生产实现必须把跨 slice 的不完整行留到下一次拼接。
+        for (const line of slice.text.split("\n")) {
+          if (!line.trim()) continue;
+          const row = JSON.parse(line);
+          if (row.type !== "usage") continue;
+          if (index++ < skip) continue;
+          if (records.length >= size) {
+            return { records, nextCursor: String(index - 1), done: false };
+          }
+          const createdAtMs =
+            row.createdAt >= 1_000_000_000_000
+              ? row.createdAt
+              : row.createdAt * 1000;
+          if (createdAtMs < since) continue;
+          records.push({
+            recordId: row.id,
+            sessionId: row.sessionId,
+            model: row.model,
+            createdAt: row.createdAt,
+            inputTokens: row.inputTokens,
+            outputTokens: row.outputTokens,
+            cacheReadTokens: row.cacheReadTokens ?? null,
+            cacheCreationTokens: row.cacheCreationTokens ?? null,
+          });
+        }
+        if (slice.eof) break;
+        offset = slice.nextOffset;
+      }
+    }
+    files = files.nextCursor
+      ? host.listFilesPage("logs", "", { limit: 500, cursor: files.nextCursor })
+      : null;
+  }
+  return { records, nextCursor: null, done: true };
 }
 ```
 
-示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 不递归，需逐层枚举或在声明中拆分根）、解析失败的行，以及用量记录的稳定 `recordId`。
+示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 原生不递归；`listFilesPage` 默认递归，可用 `recursive:false` 只取直接子项）、跨切片的不完整行、解析失败的行，以及用量记录的稳定 `recordId`。
 
 ## 8. 本地调试闭环（Agent 优先用 `aitoolbox`）
 
@@ -1315,6 +1369,8 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 改 `package.json` 的页面清单、权限、图标、Provider 列表后必须 reload，宿主才会重新探测。
 - 改 Provider / 中间件代码后，reload 会按需重启对应运行时；本地中间件文件也会在约 1 秒内自动热重载。如果模块有顶层缓存，禁用再启用或重启宿主更彻底。需要调整多个中间件的执行先后时用 `aitoolbox plugin reorder <id>...`，不要靠重装顺序。
 - 纯页面插件和纯中间件插件不需要 Bun；页面服务是 `127.0.0.1` 上的按需静态服务。
+- 纯 Reader / Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不会进入 Bun 宿主的 `{ plugins, options }` 签名：宿主未运行就不启动，运行中签名不变就 0 重启、不中断在途流；只有签名变化才触发重启，并先最多等待 5 秒排空在途请求。单插件变更只取消该插件自己的 Reader worker。
+- 插件 Agent 的 `collectSessionUsage` 按 `{ records, nextCursor, done }` 分页采集，整轮复用同一个 JS 模块与 Reader worker；只读采集在网关写锁之外执行，不阻塞内置 CLI 或手动同步。后台 60 秒同步在上一轮插件采集未完成时只跳过插件部分；截断轮保持 `pending` 并在下次继续。
 - 插件全局设置也可用 CLI 维护：`aitoolbox plugin settings` 读取；`--bun-path` / `--clear-bun-path`、`--node-path` / `--clear-node-path`、`--npm-registry` / `--china-mirror`、`--follow-app-proxy`、`--auto-update true|false`、`--auto-update-interval <HOURS>`、`--reader-max-file-mb <MB>`（0 不限或 16–4096）、`--reader-job-timeout-secs <SECS>`（0 不限或 60–7200）、`--reader-idle-timeout-secs <SECS>`（10–600）做局部更新。只想改一个字段时不要先 GET 再整体 PUT，后端会保留未传字段；`lastAutoUpdateCheckAt` 由后端维护，不要手工写。Reader 限额保存后对下一次同步/重建/探测立即生效。
 - `plugin update --check-only` 只查询版本，不写 `lastAutoUpdateCheckAt`；实际更新会下载并执行新版本代码（L2），并保留原 `spec` / `options` / `enabled` / `installedAt` / `marketId`。锁定版本、本地插件、GitHub check-only 会返回 `skipped`；全量 npm 检查包含已停用插件，更新后仍保持停用。
 - 渠道级每日自动签到用 `aitoolbox plugin provider-auto-checkin <provider> --enabled true|false`；渠道选项用 `aitoolbox plugin provider-options <provider> [--set '<JSON>']`。
@@ -1351,6 +1407,9 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | Reader 读取大文件报 `resource_limit`，或同步/重建长时间无进展后超时 | `aitoolbox plugin settings` 的 `readerMaxFileSizeMb` / `readerJobTimeoutSecs` / `readerIdleTimeoutSecs`；probe 的 `errorCode` | 调大 `aitoolbox plugin settings --reader-max-file-mb <MB>`（16–4096）、`--reader-job-timeout-secs <SECS>`（60–7200）或 `--reader-idle-timeout-secs <SECS>`（10–600）；保存后对下一次同步/重建/探测立即生效 |
 | Reader 未自动接管 `agent:<id>` | 插件是否启用；`sessions.roots` 是否至少有一个 `kind: "dir"`；`sourceKind` 是否为 `transcript`；`supports[].tools` 是否**精确**列出 `agent:<id>`（`agent:*` / `*` 不参与自动路由）；`reader list` 的 `activeTargets` 是否显示 `shadowed` | 修正 manifest 后 `aitoolbox plugin reload` 并启用插件；先 `aitoolbox reader probe` 验证目标 |
 | `collectSessionUsage` 没有采集到数据 | `sessions.usage.enabled` 是否为 `true`；是否导出 `collectSessionUsage`；每条记录是否有合法 `recordId` 与正的 `createdAt`；Gateway 设置「日志与统计 → 本地会话统计」是否开启 | 修正 manifest/函数后 reload；确认 `recordId` 非空且唯一、`createdAt` 单位正确（秒/毫秒均可）；打开「本地会话统计」后等待一次 60 秒后台同步或手动同步 |
+| `collectSessionUsage` 分页卡住 / 水位不推进 | 是否原样回传 `nextCursor`；`done:false` 是否带 `nextCursor`；是否重复游标；单页是否超过 5000 条；是否超过单页 15 秒或同步 60 秒 / 重建 300 秒总预算 | 修正分页游标与页大小；截断轮宿主会保持 `pending=true` 并在下次继续，不要手工推进水位 |
+| 代理行与原生行疑似重复计数 | `aitoolbox gateway dedupe-diagnose --cli <cliKey> --limit 50 --json`；看 `outcome` 与 `unmatchedReason` | `matched_*` 表示已去重；`matched_recorded` 表示账本已记录过。未匹配时按 `unmatchedReason` 与 `nearbyCandidates[].mismatchReasons`（`status_not_completed` / `model_mismatch` / `token_mismatch` / `outside_time_window` / `proxy_has_different_envelope` / `already_claimed`）修正模型名、时间或 token；`non_request_granularity` / `zero_tokens` / `unknown_model` 表示该行本身不可参与启发式匹配 |
+| Reader 在单个坏文件后停止 / 后续文件全部失败 | 同步或探测日志；该作业是否已用完 3 次 worker 重建；是否已 `shutdown` 或被安装/禁用/重载取消 | 修复坏文件或 worker；后续文件会自动按需重建（单作业最多 3 次）；生效 reader 失败不会回退原生读取，禁用插件才恢复内置读取 |
 
 ### 8.3 安全边界
 

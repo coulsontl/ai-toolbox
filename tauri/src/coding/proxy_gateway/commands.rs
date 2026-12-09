@@ -16,6 +16,7 @@ use super::types::{
     GatewayConnectivityTestRequest, GatewayConnectivityTestResponse, GatewayDynamicUsageTool,
     GatewayModelHealthItem, GatewayModelStats, GatewayPaginatedRequestLogs, GatewayProjectStats,
     GatewayProviderStats, GatewayProxyMode, GatewayRequestLogDetail, GatewayRequestLogFilters,
+    GatewaySessionDedupeDiagnosticInput, GatewaySessionDedupeReportDto,
     GatewaySessionUsageImportInput, GatewaySessionUsageImportResult, GatewaySubagentCatalog,
     GatewayUsageSummary, GatewayUsageSummaryByCli, GatewayUsageToolFilter, GatewayUsageTrendPoint,
     ModelPricing, ProxyGatewayHealthCheckResult, ProxyGatewayPortCheckInput,
@@ -1667,6 +1668,20 @@ pub fn proxy_gateway_usage_tools(
     let include_session = session_usage_enabled(&db_state)?;
     let agents = crate::plugins::agent_commands::active_agents(&plugin_manager)?;
     usage_stats::list_dynamic_usage_tools(&db_state, &agents, include_session)
+}
+
+/// Read-only diagnostic for proxy <-> native session dedupe. Inspects the most
+/// recent `limit` session rows (default 20, clamped to `1..=100`) and reports
+/// which matching rule fired or why none did. Never writes anything, and never
+/// returns request/response bodies, message content, paths or credentials.
+#[tauri::command]
+pub fn proxy_gateway_diagnose_session_dedupe(
+    db_state: tauri::State<'_, SqliteDbState>,
+    input: Option<GatewaySessionDedupeDiagnosticInput>,
+) -> Result<GatewaySessionDedupeReportDto, String> {
+    let input = input.unwrap_or_default();
+    let limit = input.limit.unwrap_or(20).clamp(1, 100);
+    session_import::diagnose_session_dedupe(&db_state, input.cli_key.as_ref(), limit)
 }
 
 #[tauri::command]

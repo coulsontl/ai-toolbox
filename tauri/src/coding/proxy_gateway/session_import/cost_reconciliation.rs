@@ -184,17 +184,18 @@ pub(super) fn reconcile_session_costs_with_reader(
     let mut files = Vec::<CandidateFile>::new();
     if let Some(session) = reader.as_deref_mut() {
         // Reader-backed tool: enumerate through the same session the import
-        // used. A discovery error fails pricing for this tool; the native disk
-        // walk is never substituted.
+        // used, with the importer's per-root `not_found` rule. A real discovery
+        // error fails pricing for this tool; the native disk walk is never
+        // substituted.
         let roots = super::reader_root_specs(sources, cli_key);
-        let extensions = super::transcript_extensions(cli_key);
-        let mut discovered = Vec::new();
-        for root in &roots {
-            discovered.extend(session.discover(&root.root_id, &extensions).map_err(
-                |error| format!("Reader could not discover {} files: {error}", cli_key.as_str()),
-            )?);
-        }
-        for file in super::select_discovered_files(cli_key, &roots, discovered) {
+        let discovered =
+            super::discover_through_reader(cli_key, &roots, session).map_err(|error| {
+                format!(
+                    "Reader could not discover {} files: {error}",
+                    cli_key.as_str()
+                )
+            })?;
+        for file in discovered {
             files.push(CandidateFile {
                 path: file.logical_path,
                 database: false,

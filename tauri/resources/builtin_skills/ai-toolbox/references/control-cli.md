@@ -105,6 +105,7 @@ aitoolbox plugin hooks
 - `plugin sync-tools-mcp`（L1）在中央 MCP 管理里创建或刷新 HTTP server `ai-toolbox-plugins`，指向当前网关端口并触发 MCP 同步，返回 `{ "mcpServerId": "..." }`。网关端口变化后重新执行即可刷新。
 - `plugin actions` / `plugin panels` 分别返回已启用插件声明的 `magpie.actions` 菜单动作与 `magpie.panels` 内嵌面板注册表；只返回启用插件，不返回 token。
 - `plugin hooks` 返回异步 `magpie.hooks` 的诊断（`calls`、`failures`、`avgMillis`、`lastOutcome`、`lastBytes`）。Bun 宿主未运行时直接返回空表，不会为了诊断拉起进程。
+- 插件 Agent 的 `collectSessionUsage` 按 `{ records, nextCursor, done }` 分页采集（`cursor` 首轮 `null`、`pageSize` 当前固定 2000，单页硬上限 5000）：整轮复用同一个 JS 模块与 Reader worker，单页 15 秒、同步总预算 60 秒、重建预扫描 300 秒、最多 200 页。只读采集在网关写锁之外执行，不阻塞内置 CLI 或手动同步；后台 60 秒同步在上一轮插件采集未完成时只跳过插件部分。任一截断轮保持账本 `pending` 并在下次继续，不会推进水位。
 
 `link-cli` 的 JSON 与桌面「添加到 CLI」弹窗一致。`pluginSpec`、`providerId`、`cliKey` 必填，`displayName` 建议填写；URL 路径里的 provider 必须与 body 的 `providerId` 一致，否则 400：
 
@@ -222,6 +223,7 @@ aitoolbox gateway start
 aitoolbox gateway stop
 aitoolbox gateway restart
 aitoolbox gateway logs [--page 0] [--limit 20] [--only-failed] [--cli <cliKey>]
+aitoolbox gateway dedupe-diagnose [--cli <cliKey>] [--limit 20]
 aitoolbox gateway health
 aitoolbox gateway reset-health
 aitoolbox gateway clis
@@ -235,6 +237,13 @@ aitoolbox gateway settings [--json-body <path|->]
 
 - `gateway clis` 返回每个可接管 CLI 的 `mode`、`primaryProviderId`、`aggregate` 与运行状态；先看它再决定 `engage` 还是 `switch`。
 - `gateway logs --cli agent:<id>` 按插件 Agent 的精确用量键筛选请求明细（`--cli` 也接受内置工具名及 `claudecode` / `geminicli` 等别名）；`agent:<id>` 只匹配该插件，`--cli agent` 才会匹配全部插件 Agent。插件是否安装、显示名是什么都不影响筛选。
+- `gateway dedupe-diagnose` 是 L0 只读诊断：检查最近 `--limit` 条（默认 20，服务端 clamp 1–100）Session 明细，按真实同步使用的匹配规则报告每条记录的 `outcome`（`matched_recorded` / `matched_envelope_exact` / `matched_envelope_scoped` / `matched_heuristic` / `unmatched`）、`unmatchedReason` 和 ±300 秒内最多 3 条最近代理候选及其 `mismatchReasons`。`--cli` 与 `gateway logs` 使用同一套键（内置工具名、别名或 `agent:<id>`）。输出绝不含请求/响应正文、消息内容、文件路径或凭据，也不写数据库。
+
+  ```bash
+  aitoolbox gateway dedupe-diagnose --cli claude --limit 50 --json
+  ```
+
+  未匹配时按 `unmatchedReason`（`already_claimed_by_other_record` / `ambiguous_heuristic_matches` / `non_request_granularity` / `unknown_model` / `zero_tokens` / `no_proxy_in_window` / `proxy_mismatch`）与 `nearbyCandidates[].mismatchReasons`（`status_not_completed` / `model_mismatch` / `token_mismatch` / `outside_time_window` / `proxy_has_different_envelope` / `already_claimed`）定位差异；`matched_recorded` 表示账本已记录过代理匹配，即使代理行已被归档。
 - `gateway switch` 只切换已被接管的 CLI 的主 Provider，保留 single/failover/aggregate 其余配置（aggregate 的站点选择、别名、`[agents]` 默认值不变）。未接管时用 `provider apply`，不要用 `switch`。
 - `gateway stop` 在仍有 CLI 被接管时会被后端拒绝；先 `restore` 再停。
 - `gateway settings` 不带 `--json-body` 时是 GET，返回完整 `ProxyGatewaySettings`（字段名 snake_case）。带 `--json-body` 时是 PUT 局部更新（L1）：只覆盖提交的顶层字段，嵌套对象递归合并、数组整体替换；未知顶层字段、类型不符或空对象返回 400。**只校验顶层字段名**：嵌套对象里的拼写错误按 serde 语义被忽略，不会返回 400，写完请 GET 核对。网关运行中修改会立即作用到运行时；运行中后端还会把 `enabled_on_startup` 强制为 `true`（这是自动恢复标记），提交 `false` 不会生效。
@@ -485,6 +494,7 @@ GET    /v1/gateway/status
 GET    /v1/gateway/clis
 POST   /v1/gateway/start|stop|restart
 GET    /v1/gateway/logs?cliKey=...
+GET    /v1/gateway/dedupe-diagnose?cliKey=...&limit=20
 POST   /v1/gateway/health/reset
 POST   /v1/gateway/takeover/engage|restore|switch
 GET    /v1/gateway/settings

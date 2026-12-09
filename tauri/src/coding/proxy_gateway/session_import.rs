@@ -1,6 +1,7 @@
 use super::types::{
-    GatewaySessionImportCli, GatewaySessionUsageImportInput, GatewaySessionUsageImportResult,
-    GatewayUsageRecordedEvent, GatewayUsageTool, SessionUsageGranularity, SessionUsageMetadata,
+    GatewaySessionDedupeReportDto, GatewaySessionImportCli, GatewaySessionUsageImportInput,
+    GatewaySessionUsageImportResult, GatewayUsageRecordedEvent, GatewayUsageTool,
+    GatewayUsageToolFilter, SessionUsageGranularity, SessionUsageMetadata,
 };
 use super::usage_parser::TokenUsage;
 use super::usage_stats::{
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
@@ -32,6 +34,7 @@ mod antigravity;
 mod cmdcode;
 mod codebuddy;
 mod cost_reconciliation;
+mod dedupe_diag;
 mod desktop;
 mod devin;
 mod dsh;
@@ -54,6 +57,17 @@ mod workbuddy_family;
 mod zcode;
 pub(super) fn mark_archived_contributions(conn: &Connection, cutoff: i64) -> Result<(), String> {
     reconciliation::mark_archived(conn, cutoff)
+}
+
+/// Read-only report over the most recent session rows and the exact matcher a
+/// real sync uses. Never writes and never returns request/response bodies,
+/// message text, paths or credentials; see [`dedupe_diag`].
+pub fn diagnose_session_dedupe(
+    db: &SqliteDbState,
+    cli_key: Option<&GatewayUsageToolFilter>,
+    limit: u32,
+) -> Result<GatewaySessionDedupeReportDto, String> {
+    dedupe_diag::diagnose_session_dedupe(db, cli_key, limit)
 }
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
@@ -198,6 +212,34 @@ struct SourceState {
 fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Bumped right before a rebuild starts clearing imported usage. A plugin-agent
+/// collection that began before that point read the pre-rebuild world; its
+/// commit must be dropped instead of overwriting the rebuilt data.
+static REBUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes only the read-only plugin-agent collection. Built-in CLI syncs
+/// and manual per-CLI syncs never wait on it, so a slow plugin cannot block
+/// them.
+fn plugin_agent_sync_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The proxy ids already claimed by a ledger record, mirroring the map a sync
+/// pass builds from every source state.
+fn claimed_proxies_from_states(states: &HashMap<String, SourceState>) -> HashMap<String, String> {
+    states
+        .values()
+        .flat_map(|state| state.records.iter())
+        .filter_map(|(id, state)| {
+            state
+                .matched_proxy_id
+                .as_ref()
+                .map(|proxy_id| (proxy_id.clone(), id.clone()))
+        })
+        .collect()
 }
 
 /// A source that keeps failing for the same reason (a Codex child waiting for a
@@ -619,6 +661,11 @@ fn rebuild_sources_core(
         progress.phase = SessionRebuildPhase::BackingUp;
     });
     create_rebuild_backup(db)?;
+    // Anything a plugin agent collected before this point was derived from the
+    // ledger and rows this rebuild is about to replace. Bump the generation
+    // first so a collection that is still running cannot commit stale rows
+    // over the rebuilt data.
+    REBUILD_GENERATION.fetch_add(1, Ordering::SeqCst);
     update_rebuild_progress(|progress| progress.phase = SessionRebuildPhase::Clearing);
     clear_imported_usage(db, &app_types)?;
     sync_sources_core(
@@ -626,6 +673,7 @@ fn rebuild_sources_core(
         sources,
         cli_keys,
         now,
+        true,
         true,
         plugins,
         Some(&agent_targets),
@@ -798,6 +846,53 @@ pub async fn import_session_usage_with_plugins(
     input: GatewaySessionUsageImportInput,
     plugins: Option<PluginManagerState>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
+    import_session_usage_core(
+        db,
+        import_cli_keys(input.cli_key),
+        None,
+        None,
+        plugins,
+        false,
+    )
+    .await
+}
+
+/// Background variant used by the 60-second timer.
+///
+/// When the previous tick's plugin-agent collection is still running, this
+/// tick skips its own plugin collection instead of queueing behind it, so a
+/// slow plugin can never pile syncs up. Built-in CLI syncs are unaffected.
+pub(crate) async fn import_session_usage_background(
+    db: SqliteDbState,
+    input: GatewaySessionUsageImportInput,
+    plugins: Option<PluginManagerState>,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    import_session_usage_core(
+        db,
+        import_cli_keys(input.cli_key),
+        None,
+        None,
+        plugins,
+        true,
+    )
+    .await
+}
+
+/// One sync pass split into two lock scopes.
+///
+/// Phase A holds [`sync_mutex`] and runs every built-in CLI collector; it also
+/// prepares the plugin-agent inputs and snapshots the rebuild generation.
+/// Phase B collects plugin agents **without** that lock (a slow
+/// `collectSessionUsage` no longer blocks built-in or manual syncs) and only
+/// takes it briefly to commit each finished collection.
+async fn import_session_usage_core(
+    db: SqliteDbState,
+    cli_keys: Vec<GatewayUsageTool>,
+    sources_override: Option<Vec<(GatewayUsageTool, PathBuf)>>,
+    agents_override: Option<Vec<AgentManifest>>,
+    plugins: Option<PluginManagerState>,
+    background: bool,
+) -> Result<GatewaySessionUsageImportResult, String> {
     // Single gating point shared by the Tauri command and the 60s background
     // scheduler. Skipping here leaves the per-file ledger snapshots frozen, so
     // re-enabling later rescans the files and picks up everything recorded
@@ -805,31 +900,207 @@ pub async fn import_session_usage_with_plugins(
     if !super::settings::load_settings_from_sqlite_state(&db)?.session_usage_enabled {
         return Ok(GatewaySessionUsageImportResult::default());
     }
-    // Manual sync, page activation and the background timer share one writer.
+    let now = Utc::now().timestamp();
+    // ---- phase A: built-in CLI sync under the global writer lock -----------
     let guard = sync_mutex().lock().await;
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let cli_keys = import_cli_keys(input.cli_key);
-        let sources = cli_keys
-            .iter()
-            .flat_map(|cli_key| {
-                default_session_roots(&db, *cli_key)
-                    .into_iter()
-                    .map(move |root| (*cli_key, root))
-            })
-            .collect::<Vec<_>>();
-        sync_sources_core(
-            &db,
-            &sources,
-            &cli_keys,
-            Utc::now().timestamp(),
-            false,
-            plugins.as_ref(),
-            None,
-        )
-    })
-    .await
-    .map_err(|error| format!("Failed to sync local session usage: {error}"))?;
+    let phase_a = {
+        let db = db.clone();
+        let plugins = plugins.clone();
+        let cli_keys = cli_keys.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let sources = match sources_override {
+                Some(sources) => sources,
+                None => cli_keys
+                    .iter()
+                    .flat_map(|cli_key| {
+                        default_session_roots(&db, *cli_key)
+                            .into_iter()
+                            .map(move |root| (*cli_key, root))
+                    })
+                    .collect::<Vec<_>>(),
+            };
+            let result = sync_sources_core(
+                &db,
+                &sources,
+                &cli_keys,
+                now,
+                false,
+                false,
+                plugins.as_ref(),
+                None,
+            )?;
+            // Resolving the plugin-agent inputs here keeps them on the same
+            // ledger snapshot the built-in sync just committed; only the slow
+            // read-only collection moves to phase B.
+            let agents = match plugin_agent::resolve_target_agents(
+                plugins.as_ref(),
+                agents_override.as_deref(),
+                &cli_keys,
+            ) {
+                Ok(agents) => agents,
+                Err(error) => {
+                    log::warn!("Failed to resolve plugin agent session usage targets: {error}");
+                    Vec::new()
+                }
+            };
+            let states = load_states(&db)?;
+            let prepared = agents
+                .iter()
+                .map(|agent| plugin_agent::prepare_agent_sync(agent, &states))
+                .collect::<Vec<_>>();
+            let rebuild_generation = REBUILD_GENERATION.load(Ordering::SeqCst);
+            Ok((result, prepared, rebuild_generation))
+        })
+        .await
+        .map_err(|error| format!("Failed to sync local session usage: {error}"))?
+    };
+    // Built-in CLIs are done: release the writer lock before touching any
+    // plugin agent.
     drop(guard);
+    let (mut result, prepared_agents, rebuild_generation) = phase_a?;
+    if prepared_agents.is_empty() {
+        return Ok(result);
+    }
+
+    // ---- phase B: read-only plugin collection without the writer lock ------
+    let plugin_guard = acquire_plugin_agent_collection(background).await;
+    if plugin_guard.is_none() {
+        return Ok(result);
+    }
+    result.merge(
+        collect_and_commit_plugin_agents(
+            &db,
+            plugins.as_ref(),
+            prepared_agents,
+            now,
+            rebuild_generation,
+        )
+        .await,
+    );
+    drop(plugin_guard);
+    Ok(result)
+}
+
+/// Manual syncs wait for the in-flight plugin collection; the background timer
+/// skips its plugin half when the previous one is still running.
+async fn acquire_plugin_agent_collection(
+    background: bool,
+) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    if background {
+        match plugin_agent_sync_mutex().try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                log::debug!(
+                    "Skipping plugin agent usage collection: the previous collection is still \
+                     running"
+                );
+                None
+            }
+        }
+    } else {
+        Some(plugin_agent_sync_mutex().lock().await)
+    }
+}
+
+/// Collect every prepared agent without the writer lock, then commit each one
+/// under a short hold of it. A rebuild that started mid-collection invalidates
+/// the whole remaining batch.
+async fn collect_and_commit_plugin_agents(
+    db: &SqliteDbState,
+    plugins: Option<&PluginManagerState>,
+    prepared_agents: Vec<plugin_agent::PreparedAgentSync>,
+    now: i64,
+    rebuild_generation: u64,
+) -> GatewaySessionUsageImportResult {
+    let mut result = GatewaySessionUsageImportResult::default();
+    for prepared in prepared_agents {
+        let collected = {
+            let db = db.clone();
+            let agent = prepared.agent.clone();
+            let plugins = plugins.cloned();
+            tauri::async_runtime::spawn_blocking(move || {
+                // Re-prepare after acquiring `plugin_agent_sync_mutex` so a
+                // manual sync that waited behind an earlier collection starts
+                // from the watermark that just committed.
+                let latest = match load_states(&db) {
+                    Ok(states) => plugin_agent::prepare_agent_sync(&agent, &states),
+                    Err(_) => plugin_agent::prepare_agent_sync(&agent, &HashMap::new()),
+                };
+                plugin_agent::collect_prepared_agent(&latest, plugins.as_ref(), now, false)
+            })
+            .await
+        };
+        let collection = match collected {
+            Ok(Ok(collection)) => collection,
+            Ok(Err(error)) => {
+                plugin_agent::report_agent_failure(
+                    &prepared.source_id,
+                    &prepared.agent.id,
+                    &error,
+                    &mut result,
+                );
+                continue;
+            }
+            Err(error) => {
+                plugin_agent::report_agent_failure(
+                    &prepared.source_id,
+                    &prepared.agent.id,
+                    &format!("collection task failed: {error}"),
+                    &mut result,
+                );
+                continue;
+            }
+        };
+        // Commit under the global writer lock, but only if no rebuild started
+        // while the read-only collection was running. Stale rows must never
+        // overwrite rebuilt data.
+        let commit_guard = sync_mutex().lock().await;
+        if REBUILD_GENERATION.load(Ordering::SeqCst) != rebuild_generation {
+            log::debug!(
+                "Discarding plugin agent '{}' usage collected before a session usage rebuild",
+                prepared.agent.id
+            );
+            drop(commit_guard);
+            break;
+        }
+        let agent_id = prepared.agent.id.clone();
+        let committed = {
+            let db = db.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+                let mut states = load_states(&db)?;
+                let mut claimed_proxies = claimed_proxies_from_states(&states);
+                let mut changes = GatewaySessionUsageImportResult::default();
+                plugin_agent::commit_prepared_agent(
+                    &db,
+                    &prepared,
+                    collection,
+                    &mut states,
+                    &mut claimed_proxies,
+                    now,
+                    &mut changes,
+                );
+                // A proxy row may have landed while the plugin was being read.
+                match reconcile_late_proxy_rows(&db, &mut states, &mut claimed_proxies) {
+                    Ok(updated) => changes.updated_records += updated,
+                    Err(error) => {
+                        log::warn!("Late proxy row reconciliation will retry: {error}");
+                    }
+                }
+                Ok(changes)
+            })
+            .await
+        };
+        drop(commit_guard);
+        match committed {
+            Ok(Ok(changes)) => result.merge(changes),
+            Ok(Err(error)) => {
+                log::warn!("Plugin agent '{agent_id}' usage commit failed: {error}");
+            }
+            Err(error) => {
+                log::warn!("Plugin agent '{agent_id}' usage commit task failed: {error}");
+            }
+        }
+    }
     result
 }
 
@@ -845,7 +1116,7 @@ pub fn start(app: tauri::AppHandle) {
             let plugins = app
                 .try_state::<PluginManagerState>()
                 .map(|manager| manager.inner().clone());
-            match import_session_usage_with_plugins(
+            match import_session_usage_background(
                 db.db().clone(),
                 GatewaySessionUsageImportInput::default(),
                 plugins,
@@ -1753,7 +2024,13 @@ fn discover_through_reader(
     let extensions = transcript_extensions(cli_key);
     let mut files = Vec::new();
     for root in roots {
-        files.extend(session.discover(&root.root_id, &extensions)?);
+        match session.discover(&root.root_id, &extensions) {
+            Ok(found) => files.extend(found),
+            // One missing root is an empty source; the other roots of the same
+            // tool still own their files. Only real failures abort the scan.
+            Err(error) if error.code() == "not_found" => continue,
+            Err(error) => return Err(error),
+        }
     }
     Ok(select_discovered_files(cli_key, roots, files))
 }
@@ -1768,7 +2045,11 @@ fn discover_native_files(
     let mut reader = NativeSourceReader::new(roots.to_vec())?;
     let mut files = Vec::new();
     for root in roots {
-        files.extend(reader.discover(&root.root_id, &extensions)?);
+        match reader.discover(&root.root_id, &extensions) {
+            Ok(found) => files.extend(found),
+            Err(error) if error.code() == "not_found" => continue,
+            Err(error) => return Err(error),
+        }
     }
     Ok(select_discovered_files(cli_key, roots, files))
 }
@@ -1888,11 +2169,12 @@ fn scan_rebuild_sources(
     // use. Any failure aborts before the backup and the destructive clear; a
     // successful empty result simply contributes zero rows.
     for agent in agents {
-        let records = agent_sessions::collect_agent_session_usage_with_plugins(
+        let collection = agent_sessions::collect_agent_session_usage_paged(
             agent,
             None,
             now * 1000,
             plugins,
+            agent_sessions::USAGE_REBUILD_TOTAL_BUDGET,
         )
         .map_err(|error| {
             format!(
@@ -1901,7 +2183,16 @@ fn scan_rebuild_sources(
                 agent.id
             )
         })?;
-        scanned += records.len();
+        if collection.truncated {
+            log::warn!(
+                "Plugin agent '{}' usage pre-scan was truncated after {} page(s); continuing \
+                 the rebuild with the {} record(s) already scanned",
+                agent.id,
+                collection.pages,
+                collection.records.len()
+            );
+        }
+        scanned += collection.records.len();
     }
     Ok(scanned)
 }
@@ -2006,6 +2297,7 @@ fn sync_sources(
         &cli_keys,
         now,
         reports_rebuild_progress,
+        true,
         None,
         None,
     )
@@ -2020,7 +2312,20 @@ fn sync_sources_with_agent_usage(
     now: i64,
     agents: &[AgentManifest],
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    sync_sources_core(db, sources, cli_keys, now, false, None, Some(agents))
+    sync_sources_core(db, sources, cli_keys, now, false, true, None, Some(agents))
+}
+
+/// Test seam for the two-phase import: explicit sources and agents, no plugin
+/// manager discovery.
+#[cfg(test)]
+async fn import_session_usage_for_test(
+    db: SqliteDbState,
+    cli_keys: Vec<GatewayUsageTool>,
+    sources: Vec<(GatewayUsageTool, PathBuf)>,
+    agents: Vec<AgentManifest>,
+    background: bool,
+) -> Result<GatewaySessionUsageImportResult, String> {
+    import_session_usage_core(db, cli_keys, Some(sources), Some(agents), None, background).await
 }
 
 /// [`sync_sources_core`] with the selection derived from the source list.
@@ -2039,6 +2344,7 @@ fn sync_sources_with_plugins(
         &cli_keys,
         now,
         reports_rebuild_progress,
+        true,
         plugins,
         None,
     )
@@ -2050,20 +2356,12 @@ fn sync_sources_core(
     cli_keys: &[GatewayUsageTool],
     now: i64,
     reports_rebuild_progress: bool,
+    include_plugin_agents: bool,
     plugins: Option<&PluginManagerState>,
     explicit_agents: Option<&[AgentManifest]>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let mut states = load_states(db)?;
-    let mut claimed_proxies = states
-        .values()
-        .flat_map(|state| state.records.iter())
-        .filter_map(|(id, state)| {
-            state
-                .matched_proxy_id
-                .as_ref()
-                .map(|proxy_id| (proxy_id.clone(), id.clone()))
-        })
-        .collect::<HashMap<_, _>>();
+    let mut claimed_proxies = claimed_proxies_from_states(&states);
     // Antigravity needs all of its profiles at once to dedupe a conversation
     // UUID that appears in more than one of them, so the first source triggers
     // one sync over the whole set.
@@ -2578,23 +2876,30 @@ fn sync_sources_core(
     // declared roots inside the read-only sandbox and feeds the same ledger.
     // One failing plugin degrades to `failed_files` and never interrupts the
     // built-in tools or the other plugins.
-    let agent_targets =
-        match plugin_agent::resolve_target_agents(plugins, explicit_agents, cli_keys) {
-            Ok(agents) => agents,
-            Err(error) => {
-                log::warn!("Failed to resolve plugin agent session usage targets: {error}");
-                Vec::new()
-            }
-        };
-    plugin_agent::sync_agent_usage(
-        db,
-        plugins,
-        &agent_targets,
-        &mut states,
-        &mut claimed_proxies,
-        now,
-        &mut result,
-    );
+    //
+    // The normal 60-second/manual import passes `false`: its plugin half runs
+    // in a separate phase that does not hold the writer lock. A rebuild keeps
+    // `true` so the whole destructive pass stays inside one critical section.
+    if include_plugin_agents {
+        let agent_targets =
+            match plugin_agent::resolve_target_agents(plugins, explicit_agents, cli_keys) {
+                Ok(agents) => agents,
+                Err(error) => {
+                    log::warn!("Failed to resolve plugin agent session usage targets: {error}");
+                    Vec::new()
+                }
+            };
+        plugin_agent::sync_agent_usage(
+            db,
+            plugins,
+            &agent_targets,
+            &mut states,
+            &mut claimed_proxies,
+            now,
+            reports_rebuild_progress,
+            &mut result,
+        );
+    }
     report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileLateRows);
     result.updated_records += reconcile_late_proxy_rows(db, &mut states, &mut claimed_proxies)?;
     report_progress!(|progress| progress.phase = SessionRebuildPhase::RetireDesktopRecords);
@@ -2838,11 +3143,69 @@ fn persist_records(
     Ok((state, changes))
 }
 
+/// Which rule matched a native session row to a proxy row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyMatchKind {
+    /// The bare `SESSION:<envelope>` request id.
+    EnvelopeExact,
+    /// `SESSION:<app_type>:<provider>:<envelope>` via the v30 expression index.
+    EnvelopeScoped,
+    /// Equal model, four token buckets and execution window.
+    Heuristic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyMatch {
+    proxy_id: String,
+    kind: ProxyMatchKind,
+}
+
+/// Why a session row cannot participate in heuristic matching at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnusableSessionRow {
+    NonRequestGranularity,
+    UnknownModel,
+    ZeroTokens,
+}
+
+impl UnusableSessionRow {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NonRequestGranularity => "non_request_granularity",
+            Self::UnknownModel => "unknown_model",
+            Self::ZeroTokens => "zero_tokens",
+        }
+    }
+}
+
+/// Full outcome of [`match_proxy`]. `find_matching_proxy` only consumes
+/// [`ProxyMatchOutcome::Matched`]; the dedupe diagnostic reports the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyMatchOutcome {
+    Matched(ProxyMatch),
+    /// The row is insufficient for the heuristic (and no envelope matched).
+    Unusable(UnusableSessionRow),
+    /// Two or more heuristic candidates (the matcher refuses to guess).
+    HeuristicAmbiguous,
+    HeuristicMiss,
+}
+
 fn find_matching_proxy(
     conn: &Connection,
     record: &SessionUsageRecord,
     only_proxy_id: Option<&str>,
 ) -> Result<Option<String>, String> {
+    Ok(match match_proxy(conn, record, only_proxy_id)? {
+        ProxyMatchOutcome::Matched(found) => Some(found.proxy_id),
+        _ => None,
+    })
+}
+
+fn match_proxy(
+    conn: &Connection,
+    record: &SessionUsageRecord,
+    only_proxy_id: Option<&str>,
+) -> Result<ProxyMatchOutcome, String> {
     // Plugin agents file rows under an exact dynamic app_type (`agent:<id>` or
     // a shared `usageGroup`); that is the only spelling their proxy rows can
     // use, so the override replaces the built-in spelling table entirely.
@@ -2883,8 +3246,11 @@ fn find_matching_proxy(
             .query_row(&sql, param_refs.as_slice(), |row| row.get::<_, String>(0))
             .optional()
             .map_err(|error| error.to_string())?;
-        if exact.is_some() {
-            return Ok(exact);
+        if let Some(proxy_id) = exact {
+            return Ok(ProxyMatchOutcome::Matched(ProxyMatch {
+                proxy_id,
+                kind: ProxyMatchKind::EnvelopeExact,
+            }));
         }
         // The scoped lookup builds the id from `app_type`, so it has to try
         // each spelling rather than compare against one.
@@ -2898,18 +3264,30 @@ fn find_matching_proxy(
                 )
                 .optional()
                 .map_err(|error| error.to_string())?;
-            if scoped.is_some() {
-                return Ok(scoped);
+            if let Some(proxy_id) = scoped {
+                return Ok(ProxyMatchOutcome::Matched(ProxyMatch {
+                    proxy_id,
+                    kind: ProxyMatchKind::EnvelopeScoped,
+                }));
             }
         }
     }
     // Zero counters cannot identify an invocation. A known native envelope
     // must never match a different known proxy envelope just by equal usage.
-    if record.model == "unknown"
-        || record.usage.total_tokens().is_none()
-        || record.metadata.granularity != SessionUsageGranularity::Request
-    {
-        return Ok(None);
+    if record.metadata.granularity != SessionUsageGranularity::Request {
+        return Ok(ProxyMatchOutcome::Unusable(
+            UnusableSessionRow::NonRequestGranularity,
+        ));
+    }
+    if record.model == "unknown" {
+        return Ok(ProxyMatchOutcome::Unusable(
+            UnusableSessionRow::UnknownModel,
+        ));
+    }
+    if record.usage.total_tokens().is_none() {
+        return Ok(ProxyMatchOutcome::Unusable(
+            UnusableSessionRow::ZeroTokens,
+        ));
     }
     // `app_type IN (...)` rather than `= ?1`: see the spelling note above.
     // Also match multi-segment namespace prefixes such as
@@ -2991,7 +3369,14 @@ fn find_matching_proxy(
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    Ok((matches.len() == 1).then(|| matches[0].clone()))
+    match matches.len() {
+        0 => Ok(ProxyMatchOutcome::HeuristicMiss),
+        1 => Ok(ProxyMatchOutcome::Matched(ProxyMatch {
+            proxy_id: matches[0].clone(),
+            kind: ProxyMatchKind::Heuristic,
+        })),
+        _ => Ok(ProxyMatchOutcome::HeuristicAmbiguous),
+    }
 }
 
 /// `?, ?, ?` starting at 1-based `first`.

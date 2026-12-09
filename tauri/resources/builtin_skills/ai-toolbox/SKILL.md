@@ -33,12 +33,12 @@ aitoolbox cli list --json
 
 - 查询：`aitoolbox provider list --cli codex --json`、`aitoolbox config get --cli codex --json`、`aitoolbox cli paths --cli codex --json` 等。
 - 写入：新增/修改供应商 → `apply` → `provider test`；改全局配置 → `config set` 后再 `config get` 核对；提示词 → `prompt apply` 后检查 `isApplied`。
-- 网关：`gateway status` / `gateway clis` → `engage` 或 `switch` → `gateway logs --only-failed`；停止前先 `restore`。
+- 网关：`gateway status` / `gateway clis` → `engage` 或 `switch` → `gateway logs --only-failed`；停止前先 `restore`。原生会话与网关代理行疑似重复计数时，用 `gateway dedupe-diagnose [--cli <cliKey>] [--limit <1..=100>]` 做 L0 只读排查。
 - 已被网关接管的 CLI 不要手工 `restore` 再改供应商：直接 `provider update` / `provider apply` / `model add`，后端会恢复直连、写入、再按原模式重新接管。
-- 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。
-- 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔、Reader 单文件上限/任务总超时/单步静默超时）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。Reader 限额用 `--reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置：文件上限与任务总超时的 `0` 表示不限制（idle 超时仍兜底），idle 只接受 10–600 秒；保存后下一次同步或探测立即生效。
+- 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。纯 Reader / Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不进入 Bun 宿主签名，通常 0 重启且不中断在途流；Bun 确需重启时先最多等待 5 秒排空。
+- 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔、Reader 单文件上限/任务总超时/单步静默超时）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。Reader 限额用 `--reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置：文件上限与任务总超时的 `0` 表示不限制（idle 超时仍兜底），idle 只接受 10–600 秒；保存后下一次同步或探测立即生效。单个文件超限/损坏只会让该文件失败，后续文件按需重建干净 worker（单作业最多 3 次），不会回退原生磁盘读取；单插件变更只取消该插件自己的 Reader worker。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
-- CLI Agent 插件（`magpie.agent`）：用 `sessions.roots` + `sessions.usage`（导出 `collectSessionUsage`）把全新 CLI 的会话浏览与用量采集接入；动态 CLI 键为 `agent:<id>`，Gateway 统计/明细会按插件名称独立展示，可用 `aitoolbox gateway logs --cli agent:<id>` 精确筛选，卸载插件不删历史账本。日志加密或为专有格式时，可声明 `aiToolbox.readers` 并在 `supports[].tools` 中精确列出 `agent:<id>`，插件启用后自动接管会话浏览与用量采集；reader 出错不会回退原生磁盘。开发与字段细节见 `references/plugins.md` §7.5。
+- CLI Agent 插件（`magpie.agent`）：用 `sessions.roots` + `sessions.usage`（导出 `collectSessionUsage`）把全新 CLI 的会话浏览与用量采集接入；动态 CLI 键为 `agent:<id>`，Gateway 统计/明细会按插件名称独立展示，可用 `aitoolbox gateway logs --cli agent:<id>` 精确筛选，卸载插件不删历史账本。日志加密或为专有格式时，可声明 `aiToolbox.readers` 并在 `supports[].tools` 中精确列出 `agent:<id>`，插件启用后自动接管会话浏览与用量采集；reader 出错不会回退原生磁盘。`collectSessionUsage` 支持 `cursor` / `pageSize` 分页（返回 `{ records, nextCursor?, done? }` 或兼容旧数组），整轮复用同一个 JS 模块与 Reader worker；宿主原语新增 `host.listFilesPage` 与 `host.readFileSlice`，文件对象带 `mtimeNanos`（十进制字符串）与 `stamp`，适合分段读取超大 JSONL。开发与字段细节见 `references/plugins.md` §7.5。
 - 数据源读取器：`aitoolbox reader list|probe|runtime-probe` 查看 `aiToolbox.readers` 声明的只读 sidecar worker。插件的启用状态就是唯一开关：启用后，其 `supports[].tools` 中精确声明的 `(toolKey, sourceKind)` 自动生效，`*` / `agent:*` 通配不会自动接管；多个启用插件声明同一目标时按已安装顺序先到先得，后来的显示为冲突（`shadowed`）；禁用插件即恢复内置读取。导入、费用核查与会话浏览都走生效的 reader，启动失败不会回退内置读取器。`reader probe` 会握手并可选抽样 `discover`，失败常以 `ok:false` + `errorCode` 返回；`reader runtime-probe node|bun [--path <PATH>]` 在保存前验证运行时可执行文件（5 秒内执行 `--version`），失败同样以 `ok:false` 返回。Node 路径用 `plugin settings --node-path <PATH>` / `--clear-node-path` 设置。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
@@ -95,9 +95,10 @@ aitoolbox reader list            # 读取器、插件启用状态、运行时与
 aitoolbox reader probe --plugin-id <id> --reader-id <reader> --tool qodercli --source-kind transcript  # 只读探测（L1）
 aitoolbox reader runtime-probe node --path <PATH>  # 保存前验证 Node.js 可执行文件（L0）
 aitoolbox gateway logs --cli agent:<id>  # 按单个插件 Agent 筛选请求明细
+aitoolbox gateway dedupe-diagnose --cli <cliKey> --limit 20  # 原生会话与代理行去重诊断（L0）
 ```
 
-`magpie.agent` 插件把新 CLI 变成动态 `agent:<id>`：`sessions.roots` 声明可读的 `sqlite` / `dir` 根，`listSessions` / `loadSessionMessages` / `searchSessions` 提供会话浏览，`sessions.usage.enabled = true` + `collectSessionUsage` 把用量导入 Gateway 账本。Gateway 统计、请求明细和 `gateway logs` 按每个插件 CLI 独立展示与筛选；卸载插件保留历史用量。日志加密或专有格式时，声明 `aiToolbox.readers` 并在 `supports[].tools` 中精确列出 `agent:<id>` 目标，启用该插件后 `host.listFiles` / `host.readFileText` 会透明转到生效的 reader。完整清单、宿主原语、字段表与最小可运行示例见 `references/plugins.md` §7 与 §7.5。
+`magpie.agent` 插件把新 CLI 变成动态 `agent:<id>`：`sessions.roots` 声明可读的 `sqlite` / `dir` 根，`listSessions` / `loadSessionMessages` / `searchSessions` 提供会话浏览，`sessions.usage.enabled = true` + `collectSessionUsage` 把用量导入 Gateway 账本。Gateway 统计、请求明细和 `gateway logs` 按每个插件 CLI 独立展示与筛选；卸载插件保留历史用量。日志加密或专有格式时，声明 `aiToolbox.readers` 并在 `supports[].tools` 中精确列出 `agent:<id>` 目标，启用该插件后 `host.listFiles` / `host.listFilesPage` / `host.readFileText` / `host.readFileSlice` 会透明转到生效的 reader。`collectSessionUsage` 分页整轮复用同一个 `rquickjs` 运行时与 Reader worker，单页同步预算 15 秒、整轮 60 秒（重建预扫描 300 秒），任何截断都保持账本 `pending` 不推进水位。完整清单、宿主原语、字段表与最小可运行示例见 `references/plugins.md` §7 与 §7.5。
 
 模型路由与自定义渠道速览：
 
@@ -268,6 +269,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 - 如果端口被占用，修改 Gateway 监听端口后重启网关。
 - 检查是否有防火墙/安全软件拦截 `127.0.0.1` 本地监听。
 - 看 Gateway 的运行日志和请求明细；后台的 usage 记录事件只刷新数据，不代表失败。
+- 若同一模型调用同时出现在原生会话和网关代理行，先用 `aitoolbox gateway dedupe-diagnose --cli <cliKey> --limit 50 --json` 看 `outcome` 与 `unmatchedReason`；`matched_*` 表示已按 envelope 或启发式去重，`proxy_mismatch` 时按 `nearbyCandidates[].mismatchReasons` 修正模型名、token 或时间窗。
 - 接管后 CLI 报 401/403 时，先确认对应供应商的 Key 和 Base URL，再确认网关是否真的启动。
 - `gateway stop` 报「仍有 CLI 被接管」时，先 `aitoolbox gateway restore --cli <key>`，不要强杀进程。
 
@@ -276,6 +278,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 - 在插件中心打开对应 Provider，先确认账号状态为已登录。
 - 点「检查 / 连通性测试」，确认模型列表能拉到；或 `aitoolbox plugin account-check <provider>`。
 - 测试失败时用 `aitoolbox plugin test-runs --target <渠道 id 或名称> --failed --json` 查看留痕：请求 URL/headers/body、上游响应 body、状态码与延迟都在里面；日志保留 7 天，凭据已脱敏，正文按 32 KiB 截断。
+- 插件 Agent 用量长时间停在旧水位：检查 `collectSessionUsage` 是否按 `nextCursor` 分页、`done:false` 是否带游标、单页是否超过 5000 条；截断轮会保持 `pending` 并在下一次 60 秒同步继续，不要手工改账本或水位。
 - Provider 插件依赖 Bun：先 `aitoolbox plugin bun-status` 看是否可用；不可用时 `aitoolbox plugin bun-ensure`，或设置 `--bun-path` / 用 `plugin bun-probe <path>` 验证手填路径。
 - Bun 宿主异常（崩溃、熔断、请求卡住）时看 `aitoolbox plugin host-status` 与 `aitoolbox plugin logs`；确需复位再用 `aitoolbox plugin host-restart`（会中断进行中的插件请求）。
 - 如果 Provider 插件声明的模型 `npm` 与上游协议不匹配，网关会按声明的协议转发；检查 `npm` 映射是否正确：

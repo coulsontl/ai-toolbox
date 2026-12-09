@@ -122,9 +122,35 @@ fn installed_by_package(
 }
 
 pub(crate) async fn reload_runtimes(manager: &PluginManagerState) {
+    reload_runtimes_inner(manager, None, true).await;
+}
+
+/// Reload every runtime after one plugin changed.
+///
+/// A change scoped to one plugin only cancels that plugin's reader workers;
+/// unrelated plugins keep their running sidecars and in-flight reads. A full
+/// reload (`changed_plugin_id == None`) still cancels every reader worker.
+/// `notify_plugins_changed` skips the Bun host when its plugin/fingerprint
+/// signature did not change, so pure reader/agent/middleware/page edits cost
+/// no restart.
+pub(crate) async fn reload_runtimes_for_plugin(
+    manager: &PluginManagerState,
+    changed_plugin_id: Option<&str>,
+) {
+    reload_runtimes_inner(manager, changed_plugin_id, false).await;
+}
+
+async fn reload_runtimes_inner(
+    manager: &PluginManagerState,
+    changed_plugin_id: Option<&str>,
+    force_bun_restart: bool,
+) {
     // Reader workers may hold plugin code and open file handles; a plugin set
-    // change always terminates them before the runtime reload continues.
-    manager.readers().cancel_all();
+    // change always terminates the affected workers before the reload.
+    match changed_plugin_id {
+        Some(plugin_id) => manager.readers().cancel_for_plugin(plugin_id),
+        None => manager.readers().cancel_all(),
+    }
     manager.agents().invalidate();
     // Keep the Skills/MCP runtime tool snapshot in step with install, uninstall
     // and enable toggles.
@@ -134,7 +160,12 @@ pub(crate) async fn reload_runtimes(manager: &PluginManagerState) {
     if let Err(error) = manager.page_server().sync_enabled_plugins(manager.db()) {
         log::warn!("revoking plugin page tokens after a plugin change failed: {error}");
     }
-    if let Err(error) = manager.host().notify_plugins_changed().await {
+    let host_result = if force_bun_restart {
+        manager.host().notify_plugins_changed_force().await
+    } else {
+        manager.host().notify_plugins_changed().await
+    };
+    if let Err(error) = host_result {
         log::warn!("plugin host restart after a plugin change failed: {error}");
     }
 }
@@ -150,13 +181,25 @@ pub async fn reload_plugins(
     id: Option<&str>,
 ) -> Result<Vec<InstalledPluginRecord>, String> {
     let _update_guard = manager.update_lock.lock().await;
-    if let Some(id) = id {
-        if store::get_installed_plugin(manager.db(), id)?.is_none() {
+    let target_record = if let Some(id) = id {
+        let Some(record) = store::get_installed_plugin(manager.db(), id)? else {
             return Err(format!("Plugin '{id}' is not installed"));
-        }
-    }
+        };
+        Some(record)
+    } else {
+        None
+    };
     let records = installer::refresh_installed_plugins(manager.db(), manager.paths())?;
-    reload_runtimes(manager).await;
+    // Reloading one pure reader/agent/middleware/page plugin must neither kill
+    // unrelated readers nor restart Bun; reloading a Bun-hosted plugin or all
+    // plugins forces a drained restart so edits to transitive local files apply.
+    let force_bun = match target_record {
+        None => true,
+        Some(record) => {
+            (record.has_provider_entry || record.contributions.has_hooks) && !record.is_page_only()
+        }
+    };
+    reload_runtimes_inner(manager, id, force_bun).await;
     let _ = app.emit("plugins-changed", json!({ "id": id }));
     Ok(records)
 }
@@ -305,7 +348,7 @@ pub async fn plugins_install(
         market_id,
     )
     .await?;
-    reload_runtimes(&manager).await;
+    reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
     // Install from the desktop, Control API or a plugin update all funnel into
     // this command, so open pages must learn about the new provider entry.
     let _ = app.emit("plugins-changed", json!({ "id": record.id }));
@@ -372,7 +415,7 @@ pub async fn plugins_uninstall(
     } else {
         Ok(())
     };
-    reload_runtimes(&manager).await;
+    reload_runtimes_for_plugin(&manager, Some(&id)).await;
     let _ = app.emit("plugins-changed", json!({ "id": id }));
     if contributes_agents || !released_agents.is_empty() {
         // The tray renders agent providers/prompts from live discovery; the
@@ -401,7 +444,7 @@ pub async fn plugins_set_enabled(
         release_plugin_agents(&manager, &id)?
     };
     let record = store::set_plugin_enabled(manager.db(), &id, enabled)?;
-    reload_runtimes(&manager).await;
+    reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
     // Provider entry visibility changes with the enabled flag; pages keeping
     // the model-route picker open must refresh without a manual reload.
     let _ = app.emit("plugins-changed", json!({ "id": record.id }));
@@ -420,7 +463,7 @@ pub async fn plugins_set_options(
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
     let record = store::set_plugin_options(manager.db(), &id, &options)?;
-    reload_runtimes(&manager).await;
+    reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
     Ok(record)
 }
 

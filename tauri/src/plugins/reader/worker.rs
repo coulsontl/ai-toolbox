@@ -35,8 +35,8 @@ use super::protocol::{
     PROTOCOL_VERSION,
 };
 use super::{
-    DiscoveredFile, FileMeta, ReaderError, ReaderRootMode, ReaderRootSpec, ReaderStream,
-    SourceReaderSession,
+    DiscoveredFile, FileMeta, ReaderError, ReaderRangeStream, ReaderRootMode, ReaderRootSpec,
+    ReaderStream, SourceReaderSession,
 };
 use crate::plugins::bun_host::redact_secrets;
 use crate::plugins::bun_runtime::BunRuntime;
@@ -147,6 +147,22 @@ pub struct ReaderResolvedRuntime {
     pub source: String,
 }
 
+/// How many times one session may replace a worker that died mid-file.
+///
+/// A corrupt or over-limit file is skipped by its caller; the next request
+/// gets a fresh worker so one bad file cannot force the rest of the tool's
+/// files onto native disk reads. The cap keeps a persistently broken reader
+/// from spawning processes in a loop.
+pub(crate) const MAX_SESSION_RECONNECTS: usize = 3;
+
+/// Cancellation observed by reconnect closures. A session may only rebuild a
+/// worker while no install/disable/reload cancelled its plugin afterwards.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CancelSnapshot {
+    global: u64,
+    plugin: u64,
+}
+
 #[derive(Clone)]
 struct ActiveWorkerHandle {
     plugin_id: String,
@@ -164,6 +180,10 @@ impl ActiveWorkerHandle {
 #[derive(Default)]
 struct WorkerRegistry {
     workers: Mutex<HashMap<u64, ActiveWorkerHandle>>,
+    /// Monotonic counters that let a reconnect closure tell whether a
+    /// cancellation happened after its session was opened.
+    cancel_all_seq: AtomicU64,
+    plugin_cancels: Mutex<HashMap<String, u64>>,
 }
 
 impl WorkerRegistry {
@@ -181,6 +201,20 @@ impl WorkerRegistry {
             .remove(&job_id);
     }
 
+    fn cancel_snapshot(&self, plugin_id: &str) -> CancelSnapshot {
+        let plugin = self
+            .plugin_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(plugin_id)
+            .copied()
+            .unwrap_or(0);
+        CancelSnapshot {
+            global: self.cancel_all_seq.load(Ordering::SeqCst),
+            plugin,
+        }
+    }
+
     fn cancel_for_plugin(&self, plugin_id: &str) {
         let targets = {
             let workers = self
@@ -196,6 +230,12 @@ impl WorkerRegistry {
         for target in targets {
             target.cancel();
         }
+        let mut cancels = self
+            .plugin_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counter = cancels.entry(plugin_id.to_string()).or_insert(0);
+        *counter = counter.wrapping_add(1);
     }
 
     fn cancel_all(&self) {
@@ -209,6 +249,7 @@ impl WorkerRegistry {
         for target in targets {
             target.cancel();
         }
+        self.cancel_all_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     fn wait_empty(&self, timeout: Duration) {
@@ -245,7 +286,7 @@ pub struct ReaderManager {
     /// next sync/probe without restarting the app.
     limits_override: Option<ReaderLimits>,
     registry: Arc<WorkerRegistry>,
-    next_job_id: AtomicU64,
+    next_job_id: Arc<AtomicU64>,
 }
 
 impl ReaderManager {
@@ -263,7 +304,7 @@ impl ReaderManager {
             timeouts: ReaderTimeouts::default(),
             limits_override: None,
             registry: Arc::new(WorkerRegistry::default()),
-            next_job_id: AtomicU64::new(1),
+            next_job_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -307,7 +348,7 @@ impl ReaderManager {
                 max_file_bytes,
             }),
             registry: Arc::new(WorkerRegistry::default()),
-            next_job_id: AtomicU64::new(1),
+            next_job_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -547,6 +588,13 @@ impl ReaderManager {
         };
 
         let limits = self.effective_limits();
+        let operation_deadline = Arc::new(Mutex::new(None));
+        let reconnect = self.make_reconnect(
+            &record,
+            &reader.id,
+            limits.timeouts,
+            Arc::clone(&operation_deadline),
+        );
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let transport = WorkerTransport::spawn(
             job_id,
@@ -557,18 +605,20 @@ impl ReaderManager {
             Arc::clone(&self.registry),
             Arc::clone(&self.log_sink),
             limits.timeouts,
+            Arc::clone(&operation_deadline),
         )?;
-        match PluginSourceReader::initialize(
+        PluginSourceReader::initialize(
             transport,
             roots,
             program,
             source,
             limits.timeouts,
             limits.max_file_bytes,
-        ) {
-            Ok(session) => Ok(session),
-            Err(error) => Err(error),
-        }
+            &record.id,
+            &reader.id,
+            Some(reconnect),
+            operation_deadline,
+        )
     }
 
     /// Synchronous variant of [`Self::open_plugin_session`] for callers that
@@ -614,6 +664,13 @@ impl ReaderManager {
         };
 
         let limits = self.effective_limits();
+        let operation_deadline = Arc::new(Mutex::new(None));
+        let reconnect = self.make_reconnect(
+            &record,
+            &reader.id,
+            limits.timeouts,
+            Arc::clone(&operation_deadline),
+        );
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let transport = WorkerTransport::spawn(
             job_id,
@@ -624,6 +681,7 @@ impl ReaderManager {
             Arc::clone(&self.registry),
             Arc::clone(&self.log_sink),
             limits.timeouts,
+            Arc::clone(&operation_deadline),
         )?;
         PluginSourceReader::initialize(
             transport,
@@ -632,6 +690,10 @@ impl ReaderManager {
             source,
             limits.timeouts,
             limits.max_file_bytes,
+            &record.id,
+            &reader.id,
+            Some(reconnect),
+            operation_deadline,
         )
     }
 
@@ -640,76 +702,84 @@ impl ReaderManager {
         &self,
         runtime: &str,
     ) -> Result<ReaderResolvedRuntime, ReaderError> {
-        let load_settings = |context: &str| {
-            store::get_plugin_settings(&self.db).map_err(|error| {
-                ReaderError::runtime_missing(format!(
-                    "Failed to read plugin settings while resolving {context}: {error}"
-                ))
-            })
-        };
-        match runtime.trim() {
-            "bun" => {
-                let settings = load_settings("Bun")?;
-                let manual = settings.bun_manual_path.trim();
-                if !manual.is_empty() {
-                    let path = PathBuf::from(manual);
-                    if path.is_file() {
-                        return Ok(ReaderResolvedRuntime {
-                            path,
-                            source: "manual".to_string(),
-                        });
-                    }
-                }
-                if let Ok(path) = self.bun.managed_executable_path() {
-                    if path.is_file() {
-                        return Ok(ReaderResolvedRuntime {
-                            path,
-                            source: "managed".to_string(),
-                        });
-                    }
-                }
-                if let Some(program) = resolve_local_cli_by_name("bun") {
-                    if program.path.is_file() {
-                        return Ok(ReaderResolvedRuntime {
-                            path: program.path,
-                            source: "system".to_string(),
-                        });
-                    }
-                }
-                Err(ReaderError::runtime_missing(
-                    "Bun is not available; install Bun or configure a Bun path",
-                ))
+        resolve_runtime_from_disk(&self.db, &self.bun, runtime)
+    }
+
+    /// Build the closure a session calls when it must replace a worker that
+    /// died mid-file.
+    ///
+    /// The closure re-reads the plugin record on every attempt: a plugin that
+    /// was disabled or uninstalled in the meantime (including through the
+    /// reload path that cancels its workers) must stay down instead of being
+    /// resurrected by a later read.
+    fn make_reconnect(
+        &self,
+        record: &InstalledPluginRecord,
+        reader_id: &str,
+        timeouts: ReaderTimeouts,
+        operation_deadline: Arc<Mutex<Option<Instant>>>,
+    ) -> Box<dyn Fn() -> Result<WorkerTransport, ReaderError> + Send> {
+        let db = self.db.clone();
+        let paths = self.paths.clone();
+        let bun = Arc::clone(&self.bun);
+        let registry = Arc::clone(&self.registry);
+        let log_sink = Arc::clone(&self.log_sink);
+        let next_job_id = Arc::clone(&self.next_job_id);
+        let plugin_id = record.id.clone();
+        let expected_cancel = self.registry.cancel_snapshot(&plugin_id);
+        let reader_id = reader_id.to_string();
+        Box::new(move || {
+            if registry.cancel_snapshot(&plugin_id) != expected_cancel {
+                return Err(ReaderError::cancelled());
             }
-            "node" => {
-                let settings = load_settings("Node.js")?;
-                if let Some(path) = settings.reader_runtimes.get("node") {
-                    let path = PathBuf::from(path.trim());
-                    if path.is_file() {
-                        return Ok(ReaderResolvedRuntime {
-                            path,
-                            source: "manual".to_string(),
-                        });
-                    }
-                }
-                if let Some(program) = resolve_local_cli_by_name("node") {
-                    if program.path.is_file() {
-                        return Ok(ReaderResolvedRuntime {
-                            path: program.path,
-                            source: "system".to_string(),
-                        });
-                    }
-                }
-                Err(ReaderError::runtime_missing(
-                    "Node.js is not available; install Node.js or set readerRuntimes.node",
-                ))
+            let record = store::get_installed_plugin(&db, &plugin_id)
+                .map_err(|error| {
+                    ReaderError::worker_crashed(format!(
+                        "Failed to re-read reader plugin '{plugin_id}': {error}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    ReaderError::worker_crashed(format!(
+                        "Reader plugin '{plugin_id}' is no longer installed"
+                    ))
+                })?;
+            if !record.enabled {
+                return Err(ReaderError::unsupported(format!(
+                    "Plugin '{plugin_id}' is disabled"
+                )));
             }
-            "binary" => Err(ReaderError::unsupported(
-                "A binary reader uses its package entry directly",
-            )),
-            other => Err(ReaderError::unsupported(format!(
-                "Unsupported reader runtime '{other}'"
-            ))),
-        }
+            let reader = record
+                .readers
+                .iter()
+                .find(|reader| reader.id == reader_id)
+                .ok_or_else(|| {
+                    ReaderError::worker_crashed(format!(
+                        "Plugin '{plugin_id}' no longer provides reader '{reader_id}'"
+                    ))
+                })?;
+            let package_root = installer::plugin_target_path(&paths, &record);
+            let entry = resolve_package_entry(&paths, &record, &reader.entry)?;
+            let (program, attach_entry) = if reader.runtime == "binary" {
+                (entry.clone(), false)
+            } else {
+                (
+                    resolve_runtime_from_disk(&db, &bun, &reader.runtime)?.path,
+                    true,
+                )
+            };
+            let job_id = next_job_id.fetch_add(1, Ordering::SeqCst);
+            WorkerTransport::spawn(
+                job_id,
+                &record.id,
+                &program,
+                attach_entry.then_some(entry.as_path()),
+                &package_root,
+                Arc::clone(&registry),
+                Arc::clone(&log_sink),
+                timeouts,
+                Arc::clone(&operation_deadline),
+            )
+        })
     }
 
     pub fn cancel_for_plugin(&self, plugin_id: &str) {
@@ -919,6 +989,87 @@ impl Drop for ReaderManager {
     }
 }
 
+/// Resolve a reader runtime using only executables already on disk.
+///
+/// Reconnect closures run without a `ReaderManager` borrow, but they must keep
+/// the exact same "never download anything" rule as the initial open.
+fn resolve_runtime_from_disk(
+    db: &SqliteDbState,
+    bun: &BunRuntime,
+    runtime: &str,
+) -> Result<ReaderResolvedRuntime, ReaderError> {
+    let load_settings = |context: &str| {
+        store::get_plugin_settings(db).map_err(|error| {
+            ReaderError::runtime_missing(format!(
+                "Failed to read plugin settings while resolving {context}: {error}"
+            ))
+        })
+    };
+    match runtime.trim() {
+        "bun" => {
+            let settings = load_settings("Bun")?;
+            let manual = settings.bun_manual_path.trim();
+            if !manual.is_empty() {
+                let path = PathBuf::from(manual);
+                if path.is_file() {
+                    return Ok(ReaderResolvedRuntime {
+                        path,
+                        source: "manual".to_string(),
+                    });
+                }
+            }
+            if let Ok(path) = bun.managed_executable_path() {
+                if path.is_file() {
+                    return Ok(ReaderResolvedRuntime {
+                        path,
+                        source: "managed".to_string(),
+                    });
+                }
+            }
+            if let Some(program) = resolve_local_cli_by_name("bun") {
+                if program.path.is_file() {
+                    return Ok(ReaderResolvedRuntime {
+                        path: program.path,
+                        source: "system".to_string(),
+                    });
+                }
+            }
+            Err(ReaderError::runtime_missing(
+                "Bun is not available; install Bun or configure a Bun path",
+            ))
+        }
+        "node" => {
+            let settings = load_settings("Node.js")?;
+            if let Some(path) = settings.reader_runtimes.get("node") {
+                let path = PathBuf::from(path.trim());
+                if path.is_file() {
+                    return Ok(ReaderResolvedRuntime {
+                        path,
+                        source: "manual".to_string(),
+                    });
+                }
+            }
+            if let Some(program) = resolve_local_cli_by_name("node") {
+                if program.path.is_file() {
+                    return Ok(ReaderResolvedRuntime {
+                        path: program.path,
+                        source: "system".to_string(),
+                    });
+                }
+            }
+            Err(ReaderError::runtime_missing(
+                "Node.js is not available; install Node.js or set readerRuntimes.node",
+            ))
+        }
+        "binary" => Err(ReaderError::unsupported(
+            "A binary reader uses its package entry directly",
+        )),
+        other => Err(ReaderError::unsupported(format!(
+            "Unsupported reader runtime '{other}'"
+        ))),
+    }
+}
+
 fn resolve_package_entry(
     paths: &PluginPaths,
     record: &InstalledPluginRecord,
@@ -1012,6 +1163,9 @@ struct WorkerTransport {
     timeouts: ReaderTimeouts,
     job_started: Instant,
     next_id: u64,
+    /// Set by the sandbox while it runs one host primitive; every blocking
+    /// receive checks it so a silent worker cannot outlive the caller budget.
+    operation_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 impl WorkerTransport {
@@ -1025,6 +1179,7 @@ impl WorkerTransport {
         registry: Arc<WorkerRegistry>,
         log_sink: ReaderLogSink,
         timeouts: ReaderTimeouts,
+        operation_deadline: Arc<Mutex<Option<Instant>>>,
     ) -> Result<Self, ReaderError> {
         let mut command = Command::new(program);
         if let Some(entry) = entry {
@@ -1096,6 +1251,7 @@ impl WorkerTransport {
             timeouts,
             job_started: Instant::now(),
             next_id: 1,
+            operation_deadline,
         })
     }
 
@@ -1131,7 +1287,17 @@ impl WorkerTransport {
         expected_id: u64,
         idle: Duration,
     ) -> Result<super::protocol::WireResponse, ReaderError> {
-        let idle_deadline = Instant::now() + idle;
+        let mut progress_frames = 0usize;
+        self.recv_response_with_progress_budget(expected_id, idle, &mut progress_frames)
+    }
+
+    fn recv_response_with_progress_budget(
+        &self,
+        expected_id: u64,
+        idle: Duration,
+        progress_frames: &mut usize,
+    ) -> Result<super::protocol::WireResponse, ReaderError> {
+        let mut idle_deadline = Instant::now() + idle;
         // `None` disables only the total budget: the idle deadline alone still
         // reclaims a silent worker, and the 100 ms slices below keep checking
         // the cancellation flag.
@@ -1139,7 +1305,6 @@ impl WorkerTransport {
             .timeouts
             .job
             .map(|job| self.job_started + job);
-        let deadline = job_deadline.map_or(idle_deadline, |job| idle_deadline.min(job));
         let lines = self
             .lines
             .as_ref()
@@ -1155,7 +1320,24 @@ impl WorkerTransport {
                     "The reader worker did not answer in time",
                 ));
             }
-            let wait = (deadline - now).min(Duration::from_millis(100));
+            let operation_deadline = *self
+                .operation_deadline
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if operation_deadline.is_some_and(|deadline| now >= deadline) {
+                return Err(ReaderError::timeout(
+                    "The reader operation exceeded the caller deadline",
+                ));
+            }
+            // `progress` frames refresh only the idle deadline. The job and
+            // caller deadlines deliberately keep running so a worker cannot
+            // keep one operation alive forever with keep-alive frames.
+            let deadline = operation_deadline
+                .map_or(idle_deadline, |operation| idle_deadline.min(operation))
+                .min(job_deadline.unwrap_or(idle_deadline));
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
             match lines.recv_timeout(wait) {
                 Ok(Ok(line)) => {
                     let response = decode_response(&line)?;
@@ -1164,6 +1346,20 @@ impl WorkerTransport {
                             "Worker replied to request {} while {expected_id} was pending",
                             response.id
                         )));
+                    }
+                    if response.error.is_none()
+                        && response.event.as_deref() == Some("progress")
+                    {
+                        *progress_frames += 1;
+                        if *progress_frames > super::protocol::MAX_PROGRESS_FRAMES_PER_OP {
+                            return Err(ReaderError::resource_limit(format!(
+                                "The reader worker sent more than {} progress frames for one \
+                                 operation",
+                                super::protocol::MAX_PROGRESS_FRAMES_PER_OP
+                            )));
+                        }
+                        idle_deadline = Instant::now() + idle;
+                        continue;
                     }
                     return Ok(response);
                 }
@@ -1266,6 +1462,7 @@ impl std::fmt::Debug for PluginSourceReader {
 pub struct PluginSourceReader {
     transport_slot: Arc<Mutex<Option<WorkerTransport>>>,
     roots: HashMap<String, ReaderRootSpec>,
+    root_specs: Vec<ReaderRootSpec>,
     protocol_version: u32,
     capabilities: Vec<String>,
     runtime_path: PathBuf,
@@ -1273,17 +1470,64 @@ pub struct PluginSourceReader {
     timeouts: ReaderTimeouts,
     /// `None` disables the per-file limit for this session.
     max_file_bytes: Option<u64>,
+    plugin_id: String,
+    reader_id: String,
+    /// Set by `shutdown`; a closed session never rebuilds its worker.
+    closed: bool,
+    restarts_used: usize,
+    /// Injected by `ReaderManager`; `None` makes the session single-shot.
+    reconnect: Option<Box<dyn Fn() -> Result<WorkerTransport, ReaderError> + Send>>,
+    /// Shared with the transport so the sandbox can bound one host call.
+    operation_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 impl PluginSourceReader {
+    #[allow(clippy::too_many_arguments)]
     fn initialize(
-        mut transport: WorkerTransport,
+        transport: WorkerTransport,
         roots: &[ReaderRootSpec],
         runtime_path: PathBuf,
         runtime_source: String,
         timeouts: ReaderTimeouts,
         max_file_bytes: Option<u64>,
+        plugin_id: &str,
+        reader_id: &str,
+        reconnect: Option<Box<dyn Fn() -> Result<WorkerTransport, ReaderError> + Send>>,
+        operation_deadline: Arc<Mutex<Option<Instant>>>,
     ) -> Result<Self, ReaderError> {
+        let (transport, protocol_version, capabilities) =
+            Self::handshake(transport, roots, timeouts)?;
+        let root_map = roots
+            .iter()
+            .cloned()
+            .map(|root| (root.root_id.clone(), root))
+            .collect();
+
+        Ok(Self {
+            transport_slot: Arc::new(Mutex::new(Some(transport))),
+            roots: root_map,
+            root_specs: roots.to_vec(),
+            protocol_version: protocol_version as u32,
+            capabilities,
+            runtime_path,
+            runtime_source,
+            timeouts,
+            max_file_bytes,
+            plugin_id: plugin_id.to_string(),
+            reader_id: reader_id.to_string(),
+            closed: false,
+            restarts_used: 0,
+            reconnect,
+            operation_deadline,
+        })
+    }
+
+    /// Send `initialize` and validate the handshake replies.
+    fn handshake(
+        mut transport: WorkerTransport,
+        roots: &[ReaderRootSpec],
+        timeouts: ReaderTimeouts,
+    ) -> Result<(WorkerTransport, u64, Vec<String>), ReaderError> {
         let root_payload = roots
             .iter()
             .map(|root| {
@@ -1314,22 +1558,64 @@ impl PluginSourceReader {
             )));
         }
         let capabilities = string_array(&response.payload, "capabilities");
-        let roots = roots
-            .iter()
-            .cloned()
-            .map(|root| (root.root_id.clone(), root))
-            .collect();
+        Ok((transport, protocol_version, capabilities))
+    }
 
-        Ok(Self {
-            transport_slot: Arc::new(Mutex::new(Some(transport))),
-            roots,
-            protocol_version: protocol_version as u32,
-            capabilities,
-            runtime_path,
-            runtime_source,
-            timeouts,
-            max_file_bytes,
-        })
+    /// Replace a worker that died mid-file with a freshly initialized one.
+    ///
+    /// The transport of a broken stream is already gone (its `Drop` killed
+    /// the sidecar), so the next request must start a new sidecar instead of
+    /// failing the whole session. A plugin that was disabled, uninstalled or
+    /// explicitly cancelled since this session opened is never resurrected.
+    fn ensure_active_transport(&mut self) -> Result<(), ReaderError> {
+        {
+            let slot = self
+                .transport_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                return Ok(());
+            }
+        }
+        if self.closed {
+            return Err(ReaderError::worker_crashed(
+                "The reader session was shut down",
+            ));
+        }
+        let Some(reconnect) = self.reconnect.as_ref() else {
+            return Err(ReaderError::worker_crashed(
+                "The reader session is no longer active",
+            ));
+        };
+        if self.restarts_used >= MAX_SESSION_RECONNECTS {
+            return Err(ReaderError::worker_crashed(
+                "The reader session is no longer active",
+            ));
+        }
+        self.restarts_used += 1;
+        let restarts_used = self.restarts_used;
+        let transport = reconnect()?;
+        let (transport, protocol_version, capabilities) =
+            Self::handshake(transport, &self.root_specs, self.timeouts)?;
+        if protocol_version != u64::from(self.protocol_version) {
+            return Err(ReaderError::protocol_error(format!(
+                "Reconnected worker speaks protocol {protocol_version}; expected {}",
+                self.protocol_version
+            )));
+        }
+        self.capabilities = capabilities;
+        *self
+            .transport_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(transport);
+        log::warn!(
+            "Reader session for plugin '{}' reader '{}' reconnected (restart {}/{})",
+            self.plugin_id,
+            self.reader_id,
+            restarts_used,
+            MAX_SESSION_RECONNECTS
+        );
+        Ok(())
     }
 
     pub fn protocol_version(&self) -> u32 {
@@ -1352,6 +1638,9 @@ impl PluginSourceReader {
     /// always killed and reaped afterwards, even when the acknowledgement
     /// never arrives.
     pub fn shutdown(&mut self) -> Result<(), ReaderError> {
+        // A shutdown is final: later requests must not spawn a replacement
+        // worker, even if one of them is still queued behind a broken stream.
+        self.closed = true;
         let transport = self
             .transport_slot
             .lock()
@@ -1369,6 +1658,7 @@ impl PluginSourceReader {
         &mut self,
         operation: impl FnOnce(&mut WorkerTransport) -> Result<T, ReaderError>,
     ) -> Result<T, ReaderError> {
+        self.ensure_active_transport()?;
         let mut slot = self
             .transport_slot
             .lock()
@@ -1376,13 +1666,197 @@ impl PluginSourceReader {
         let transport = slot
             .as_mut()
             .ok_or_else(|| ReaderError::worker_crashed("The reader session is no longer active"))?;
-        operation(transport)
+        let result = operation(transport);
+        if result.is_err() {
+            // A protocol error, timeout or dead child leaves the worker
+            // desynchronized. Kill it now; the next call rebuilds on demand.
+            slot.take();
+        }
+        result
     }
 
     fn root(&self, root_id: &str) -> Result<&ReaderRootSpec, ReaderError> {
         self.roots
             .get(root_id)
             .ok_or_else(|| ReaderError::not_found(format!("Unknown reader root '{root_id}'")))
+    }
+
+    /// Shared implementation of `open_read` / `open_read_range`.
+    ///
+    /// `range` carries `(offset, max_bytes)` only when the worker advertised
+    /// `range_read`. The request then includes the offset and segment limit and
+    /// `read_start` must echo the same `rangeStart`; the chunk reader stays
+    /// segment-relative (`expected_size = size`, offset 0) in both modes.
+    fn open_read_stream(
+        &mut self,
+        root_id: &str,
+        rel_path: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<(ReaderStream, u64, u64), ReaderError> {
+        let root = self.root(root_id)?.clone();
+        if !rel_path.is_empty() {
+            validate_rel_path(rel_path)?;
+        }
+        self.ensure_active_transport()?;
+        let timeouts = self.timeouts;
+        let mut slot = self
+            .transport_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (expected_id, size, meta, total_size, stream_offset, progress_frames) = {
+            let transport = slot
+                .as_mut()
+                .ok_or_else(|| {
+                    ReaderError::worker_crashed("The reader session is no longer active")
+                })?;
+            let mut params = json!({
+                "rootId": root_id,
+                "relPath": rel_path,
+            });
+            match range {
+                Some((offset, max_bytes)) => {
+                    params["offset"] = json!(offset);
+                    let requested = max_bytes.unwrap_or_else(|| {
+                        self.max_file_bytes
+                            .unwrap_or(super::UNLIMITED_WIRE_MAX_FILE_BYTES)
+                    });
+                    let effective = self
+                        .max_file_bytes
+                        .map_or(requested, |limit| requested.min(limit));
+                    params["maxBytes"] = json!(effective);
+                }
+                None => {
+                    // A v1 worker keeps its own `size > params.maxBytes` guard.
+                    // When the user disabled the limit, pass
+                    // `Number.MAX_SAFE_INTEGER` so that guard passes inside JS
+                    // integer precision without a protocol change.
+                    let max_bytes_param = self
+                        .max_file_bytes
+                        .unwrap_or(super::UNLIMITED_WIRE_MAX_FILE_BYTES);
+                    params["maxBytes"] = json!(max_bytes_param);
+                }
+            }
+            let expected_id = match transport.send_request("read", params) {
+                Ok(expected_id) => expected_id,
+                Err(error) => {
+                    slot.take();
+                    return Err(error);
+                }
+            };
+            let mut progress_frames = 0usize;
+            let start = match transport.recv_response_with_progress_budget(
+                expected_id,
+                timeouts.idle,
+                &mut progress_frames,
+            ) {
+                Ok(start) => start,
+                Err(error) => {
+                    slot.take();
+                    return Err(error);
+                }
+            };
+            if let Some(error) = start.error {
+                // A well-formed refusal leaves the worker in sync, so the
+                // session stays usable for the next file.
+                return Err(error);
+            }
+            if let Err(error) = start.require_event("read_start") {
+                // Anything else means the stream semantics are broken; never
+                // hand a desynchronized worker to the next request.
+                slot.take();
+                return Err(error);
+            }
+            let (Ok(size), Ok(modified_nanos)) = (
+                require_u64(&start.payload, "size"),
+                require_u64(&start.payload, "mtimeNanos"),
+            ) else {
+                slot.take();
+                return Err(ReaderError::protocol_error(
+                    "read_start is missing its size or mtimeNanos",
+                ));
+            };
+            let file_id = optional_string(&start.payload, "fileId");
+            let (total_size, stream_offset) = match range {
+                Some((offset, _)) => {
+                    let total_size = start
+                        .payload
+                        .get("totalSize")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(size);
+                    let range_start = start
+                        .payload
+                        .get("rangeStart")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if range_start != offset {
+                        slot.take();
+                        return Err(ReaderError::protocol_error(format!(
+                            "read_start rangeStart {range_start} does not match the requested \
+                             offset {offset}"
+                        )));
+                    }
+                    // A range that starts past EOF may legitimately report a
+                    // zero-length segment; only an actual overflow is invalid.
+                    if size > 0 && total_size < offset.saturating_add(size) {
+                        slot.take();
+                        return Err(ReaderError::protocol_error(format!(
+                            "read_start reports {size} bytes at offset {offset} for a \
+                             {total_size}-byte file"
+                        )));
+                    }
+                    (total_size, range_start)
+                }
+                None => (size, 0),
+            };
+            let meta = FileMeta {
+                size,
+                modified_nanos,
+                file_id,
+            };
+            (expected_id, size, meta, total_size, stream_offset, progress_frames)
+        };
+        if let Some(limit) = self.max_file_bytes {
+            // A ranged read's `size` is only the segment; the configured limit
+            // applies to the whole file.
+            let file_size = if range.is_some() { total_size } else { size };
+            if file_size > limit {
+                // The worker already began streaming. Stop it instead of
+                // leaving unread chunk frames in front of the next request.
+                slot.take();
+                return Err(ReaderError::resource_limit(format!(
+                    "File '{rel_path}' is {file_size} bytes; the configured reader limit is {limit}"
+                )));
+            }
+        }
+        let transport = slot
+            .take()
+            .ok_or_else(|| ReaderError::worker_crashed("The reader session lost its worker"))?;
+        drop(slot);
+        let reader = WorkerChunkReader {
+            transport: Some(transport),
+            return_slot: Arc::clone(&self.transport_slot),
+            expected_id,
+            expected_size: size,
+            expected_offset: 0,
+            next_seq: 0,
+            bytes_read: 0,
+            hasher: Sha256::new(),
+            pending: Vec::new(),
+            pending_pos: 0,
+            finished: false,
+            timeouts,
+            root_id: root.root_id,
+            max_file_bytes: self.max_file_bytes,
+            progress_frames,
+        };
+        Ok((
+            ReaderStream {
+                meta,
+                reader: Box::new(BufReader::new(reader)),
+            },
+            total_size,
+            stream_offset,
+        ))
     }
 }
 
@@ -1496,98 +1970,46 @@ impl SourceReaderSession for PluginSourceReader {
         root_id: &str,
         rel_path: &str,
     ) -> Result<ReaderStream, ReaderError> {
-        let root = self.root(root_id)?.clone();
-        if !rel_path.is_empty() {
-            validate_rel_path(rel_path)?;
+        self.open_read_stream(root_id, rel_path, None)
+            .map(|(stream, _, _)| stream)
+    }
+
+    fn open_read_range(
+        &mut self,
+        root_id: &str,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<ReaderRangeStream, ReaderError> {
+        let supports_range = self
+            .capabilities
+            .iter()
+            .any(|capability| capability == "range_read");
+        if !supports_range {
+            // Legacy v1 workers have no range protocol; the caller skips the
+            // prefix from a whole-file stream.
+            let stream = self.open_read(root_id, rel_path)?;
+            let total_size = stream.meta.size;
+            return Ok(ReaderRangeStream {
+                stream,
+                stream_offset: 0,
+                total_size,
+            });
         }
-        let timeouts = self.timeouts;
-        let mut slot = self
-            .transport_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (expected_id, size, meta) = {
-            let transport = slot
-                .as_mut()
-                .ok_or_else(|| {
-                    ReaderError::worker_crashed("The reader session is no longer active")
-                })?;
-            // A v1 worker keeps its own `size > params.maxBytes` guard. When
-            // the user disabled the limit, pass `Number.MAX_SAFE_INTEGER` so
-            // that guard passes inside JS integer precision without a protocol
-            // change.
-            let max_bytes_param = self
-                .max_file_bytes
-                .unwrap_or(super::UNLIMITED_WIRE_MAX_FILE_BYTES);
-            let expected_id = transport.send_request(
-                "read",
-                json!({
-                    "rootId": root_id,
-                    "relPath": rel_path,
-                    "maxBytes": max_bytes_param,
-                }),
-            )?;
-            let start = transport.recv_response(expected_id, timeouts.idle)?;
-            if let Some(error) = start.error {
-                // A well-formed refusal leaves the worker in sync, so the
-                // session stays usable for the next file.
-                return Err(error);
-            }
-            if let Err(error) = start.require_event("read_start") {
-                // Anything else means the stream semantics are broken; never
-                // hand a desynchronized worker to the next request.
-                slot.take();
-                return Err(error);
-            }
-            let (Ok(size), Ok(modified_nanos)) = (
-                require_u64(&start.payload, "size"),
-                require_u64(&start.payload, "mtimeNanos"),
-            ) else {
-                slot.take();
-                return Err(ReaderError::protocol_error(
-                    "read_start is missing its size or mtimeNanos",
-                ));
-            };
-            let meta = FileMeta {
-                size,
-                modified_nanos,
-                file_id: optional_string(&start.payload, "fileId"),
-            };
-            (expected_id, size, meta)
-        };
-        if let Some(limit) = self.max_file_bytes {
-            if size > limit {
-                // The worker already began streaming. Stop it instead of
-                // leaving unread chunk frames in front of the next request.
-                slot.take();
-                return Err(ReaderError::resource_limit(format!(
-                    "File '{rel_path}' is {size} bytes; the configured reader limit is {limit}"
-                )));
-            }
-        }
-        let transport = slot
-            .take()
-            .ok_or_else(|| ReaderError::worker_crashed("The reader session lost its worker"))?;
-        drop(slot);
-        let reader = WorkerChunkReader {
-            transport: Some(transport),
-            return_slot: Arc::clone(&self.transport_slot),
-            expected_id,
-            expected_size: size,
-            expected_offset: 0,
-            next_seq: 0,
-            bytes_read: 0,
-            hasher: Sha256::new(),
-            pending: Vec::new(),
-            pending_pos: 0,
-            finished: false,
-            timeouts,
-            root_id: root.root_id,
-            max_file_bytes: self.max_file_bytes,
-        };
-        Ok(ReaderStream {
-            meta,
-            reader: Box::new(BufReader::new(reader)),
+        let (stream, total_size, stream_offset) =
+            self.open_read_stream(root_id, rel_path, Some((offset, max_bytes)))?;
+        Ok(ReaderRangeStream {
+            stream,
+            stream_offset,
+            total_size,
         })
+    }
+
+    fn set_operation_deadline(&mut self, deadline: Option<Instant>) {
+        *self
+            .operation_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = deadline;
     }
 
     fn shutdown(&mut self) -> Result<(), ReaderError> {
@@ -1669,6 +2091,10 @@ struct WorkerChunkReader {
     /// but keeps a misbehaving worker from ever streaming past the configured
     /// limit if a future change relaxes the `read_start` check.
     max_file_bytes: Option<u64>,
+    /// Shared per-operation `progress` frame counter across `read_start`,
+    /// `read_chunk` and `read_end` so streaming progress frames cannot bypass
+    /// [`MAX_PROGRESS_FRAMES_PER_OP`].
+    progress_frames: usize,
 }
 
 impl Drop for WorkerChunkReader {
@@ -1713,7 +2139,11 @@ impl WorkerChunkReader {
             )));
         };
         let response = transport
-            .recv_response(self.expected_id, self.timeouts.idle)
+            .recv_response_with_progress_budget(
+                self.expected_id,
+                self.timeouts.idle,
+                &mut self.progress_frames,
+            )
             .map_err(|error| {
                 let error = if error.code() == "worker_crashed" {
                     ReaderError::source_truncated(format!(

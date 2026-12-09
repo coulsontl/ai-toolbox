@@ -308,6 +308,18 @@ impl BufRead for ReaderStream {
     }
 }
 
+/// A stream opened at an offset, plus the offset it actually starts at.
+///
+/// Sessions that support ranged reads return `stream_offset == requested` and
+/// the file's full size in `total_size`; legacy sessions fall back to a
+/// whole-file stream (`stream_offset == 0`, `total_size == meta.size`), and the
+/// caller skips the prefix itself.
+pub struct ReaderRangeStream {
+    pub stream: ReaderStream,
+    pub stream_offset: u64,
+    pub total_size: u64,
+}
+
 /// One initialized reader session.
 ///
 /// The session is single-job and owned by one caller at a time. After
@@ -329,6 +341,37 @@ pub trait SourceReaderSession: Send {
         root_id: &str,
         rel_path: &str,
     ) -> Result<ReaderStream, ReaderError>;
+
+    /// Open a stream that starts at `offset`.
+    ///
+    /// The default keeps protocol-v1 compatibility: it opens the whole file
+    /// and reports `stream_offset = 0`, so the caller skips the prefix. Worker
+    /// sessions that advertised the `range_read` capability override this and
+    /// ask the worker for the exact segment.
+    fn open_read_range(
+        &mut self,
+        root_id: &str,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<ReaderRangeStream, ReaderError> {
+        // Legacy sessions open the whole file; the caller skips the prefix.
+        let _ = (offset, max_bytes);
+        let stream = self.open_read(root_id, rel_path)?;
+        let total_size = stream.meta.size;
+        Ok(ReaderRangeStream {
+            stream,
+            stream_offset: 0,
+            total_size,
+        })
+    }
+
+    /// Bound the next operation by the caller's remaining budget.
+    ///
+    /// The host installs a deadline before entering a host primitive and
+    /// clears it on the way out. Worker-backed sessions apply it to every
+    /// blocking receive; in-process sessions may ignore it.
+    fn set_operation_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
     /// Release the underlying worker after the session is no longer needed.
     ///

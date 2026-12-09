@@ -13,8 +13,9 @@
 //! agents.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,6 +41,14 @@ const MAX_SESSION_MESSAGES: usize = 5000;
 /// Hard cap for one `collectSessionUsage` reply. The collector re-reads rows
 /// anyway, so truncation only costs one extra incremental pass.
 pub const MAX_USAGE_RECORDS_PER_CALL: usize = 5000;
+/// Records a paged plugin is asked to return per `collectSessionUsage` call.
+pub const DEFAULT_USAGE_PAGE_SIZE: usize = 2000;
+/// Upper bound on pages one collection run may fetch.
+pub const MAX_USAGE_PAGES_PER_RUN: usize = 200;
+/// Total wall-clock budget for one incremental usage sync.
+pub const USAGE_SYNC_TOTAL_BUDGET: Duration = Duration::from_secs(60);
+/// Total wall-clock budget for the full read-only pre-scan of a rebuild.
+pub const USAGE_REBUILD_TOTAL_BUDGET: Duration = Duration::from_secs(300);
 const MAX_USAGE_RECORD_ID_CHARS: usize = 256;
 const MAX_USAGE_SESSION_ID_CHARS: usize = 256;
 const MAX_USAGE_MODEL_CHARS: usize = 256;
@@ -111,6 +120,17 @@ pub struct NormalizedAgentUsageRecord {
     pub duration_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
     pub envelope_id: Option<String>,
+}
+
+/// Result of one paged `collectSessionUsage` run.
+#[derive(Clone, Debug, Default)]
+pub struct AgentUsageCollection {
+    pub records: Vec<NormalizedAgentUsageRecord>,
+    pub pages: usize,
+    /// The plugin reported more data than it could deliver in this run (a
+    /// per-call record cap, the page cap, or a legacy oversized array). The
+    /// caller must not advance its watermark in that case.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -455,7 +475,10 @@ pub fn collect_agent_session_usage(
     since_ms: Option<i64>,
     now_ms: i64,
 ) -> Result<Vec<NormalizedAgentUsageRecord>, String> {
-    collect_agent_session_usage_with_plugins(agent, since_ms, now_ms, None)
+    Ok(
+        collect_agent_session_usage_paged(agent, since_ms, now_ms, None, USAGE_SYNC_TOTAL_BUDGET)?
+            .records,
+    )
 }
 
 /// [`collect_agent_session_usage`] with the optional plugin manager.
@@ -465,47 +488,71 @@ pub fn collect_agent_session_usage_with_plugins(
     now_ms: i64,
     plugins: Option<&PluginManagerState>,
 ) -> Result<Vec<NormalizedAgentUsageRecord>, String> {
-    if !agent.session_usage_enabled() {
-        return Err(format!(
-            "Agent CLI '{}' does not declare enabled sessions.usage",
-            agent.id
-        ));
-    }
-    let root_descriptors: Vec<Value> = host_roots(agent)
-        .iter()
-        .map(|root| json!({ "id": root.id, "kind": root.kind }))
-        .collect();
-    let input = json!({
-        "roots": root_descriptors,
-        "sinceMs": since_ms,
-        "parserRevision": agent.session_usage_parser_revision(),
-        "nowMs": now_ms,
-    });
-    let Some(value) = call_session_function(
+    Ok(collect_agent_session_usage_paged(
         agent,
+        since_ms,
+        now_ms,
         plugins,
-        "collectSessionUsage",
-        &input,
-        USAGE_CALL_LIMIT,
+        USAGE_SYNC_TOTAL_BUDGET,
     )?
-    else {
-        return Err(format!(
-            "Agent CLI '{}' declares sessions.usage but does not export collectSessionUsage",
-            agent.id
-        ));
-    };
-    let Value::Array(mut raw_items) = value else {
-        return Err("Agent CLI collectSessionUsage must return a JSON array".to_string());
-    };
-    if raw_items.len() > MAX_USAGE_RECORDS_PER_CALL {
-        log::warn!(
-            "Agent CLI '{}' returned {} usage records; truncating to {}",
-            agent.id,
-            raw_items.len(),
-            MAX_USAGE_RECORDS_PER_CALL
-        );
-        raw_items.truncate(MAX_USAGE_RECORDS_PER_CALL);
+    .records)
+}
+
+fn usage_budget_error(agent: &AgentManifest, total_budget: Duration) -> String {
+    format!(
+        "Agent CLI '{}' usage collection exceeded its {} ms budget",
+        agent.id,
+        total_budget.as_millis()
+    )
+}
+
+fn parse_usage_cursor(value: Option<&Value>) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok(None);
+            }
+            if text.len() > 1024 || text.chars().any(char::is_control) {
+                return Err(
+                    "Agent CLI collectSessionUsage nextCursor is too long or contains control \
+                     characters"
+                        .to_string(),
+                );
+            }
+            Ok(Some(text.to_string()))
+        }
+        Some(Value::Number(number)) => {
+            if let Some(value) = number.as_i64() {
+                Ok(Some(value.to_string()))
+            } else if let Some(value) = number.as_u64() {
+                Ok(Some(value.to_string()))
+            } else {
+                Err("Agent CLI collectSessionUsage nextCursor must be a string or integer"
+                    .to_string())
+            }
+        }
+        Some(_) => Err(
+            "Agent CLI collectSessionUsage nextCursor must be a string or integer".to_string(),
+        ),
     }
+}
+
+fn parse_usage_done(value: Option<&Value>) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(done)) => Ok(Some(*done)),
+        Some(_) => {
+            Err("Agent CLI collectSessionUsage done must be a boolean".to_string())
+        }
+    }
+}
+
+fn normalize_usage_items(
+    agent: &AgentManifest,
+    raw_items: Vec<Value>,
+) -> Vec<NormalizedAgentUsageRecord> {
     let mut normalized = Vec::with_capacity(raw_items.len());
     let mut skipped_malformed = 0usize;
     for item in raw_items {
@@ -527,7 +574,189 @@ pub fn collect_agent_session_usage_with_plugins(
             skipped_malformed
         );
     }
-    Ok(normalized)
+    normalized
+}
+
+/// Collect usage in pages while holding one reader session and one compiled
+/// plugin module for the whole run.
+///
+/// The plugin may return either the legacy JSON array (one call, capped at
+/// [`MAX_USAGE_RECORDS_PER_CALL`]) or a `{ records, nextCursor, done }` object.
+/// A run that cannot finish within `total_budget`, repeats a cursor or exceeds
+/// [`MAX_USAGE_PAGES_PER_RUN`] fails or reports `truncated`, so the caller
+/// must not advance its incremental watermark.
+pub fn collect_agent_session_usage_paged(
+    agent: &AgentManifest,
+    since_ms: Option<i64>,
+    now_ms: i64,
+    plugins: Option<&PluginManagerState>,
+    total_budget: Duration,
+) -> Result<AgentUsageCollection, String> {
+    if !agent.session_usage_enabled() {
+        return Err(format!(
+            "Agent CLI '{}' does not declare enabled sessions.usage",
+            agent.id
+        ));
+    }
+    let started = Instant::now();
+    let roots = host_roots(agent);
+    let root_descriptors: Vec<Value> = roots
+        .iter()
+        .map(|root| json!({ "id": root.id, "kind": root.kind }))
+        .collect();
+    // One reader session (and therefore one worker) serves every page.
+    let reader_handle: Option<ReaderSessionHandle> = match open_agent_reader_session(plugins, agent)? {
+        Some(reader) => Some(Rc::new(RefCell::new(
+            Box::new(reader) as Box<dyn SourceReaderSession>
+        ))),
+        None => None,
+    };
+    let result = sandbox::with_session_sandbox(
+        &agent.entry,
+        &roots,
+        reader_handle.clone(),
+        |runner| {
+            if !runner.has_function("collectSessionUsage")? {
+                return Err(format!(
+                    "Agent CLI '{}' declares sessions.usage but does not export \
+                     collectSessionUsage",
+                    agent.id
+                ));
+            }
+            let mut collection = AgentUsageCollection::default();
+            let mut cursor: Option<String> = None;
+            let mut seen_cursors = HashSet::new();
+            let mut pages = 0usize;
+            let mut truncated = false;
+            loop {
+                let remaining = total_budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(usage_budget_error(agent, total_budget));
+                }
+                let page_limit = USAGE_CALL_LIMIT.min(remaining);
+                let input = json!({
+                    "roots": &root_descriptors,
+                    "sinceMs": since_ms,
+                    "parserRevision": agent.session_usage_parser_revision(),
+                    "nowMs": now_ms,
+                    "cursor": &cursor,
+                    "pageSize": DEFAULT_USAGE_PAGE_SIZE,
+                });
+                let Some(value) = runner.call_json("collectSessionUsage", &input, page_limit)?
+                else {
+                    return Err(
+                        "Agent CLI collectSessionUsage did not return a value".to_string()
+                    );
+                };
+                pages += 1;
+                match value {
+                    Value::Array(mut raw_items) => {
+                        // Legacy one-shot protocol: this reply is the whole run.
+                        if raw_items.len() > MAX_USAGE_RECORDS_PER_CALL {
+                            log::warn!(
+                                "Agent CLI '{}' returned {} usage records; truncating to {}",
+                                agent.id,
+                                raw_items.len(),
+                                MAX_USAGE_RECORDS_PER_CALL
+                            );
+                            raw_items.truncate(MAX_USAGE_RECORDS_PER_CALL);
+                            truncated = true;
+                        }
+                        collection
+                            .records
+                            .extend(normalize_usage_items(agent, raw_items));
+                        if started.elapsed() >= total_budget {
+                            return Err(usage_budget_error(agent, total_budget));
+                        }
+                        break;
+                    }
+                    Value::Object(mut object) => {
+                        let Some(records_value) = object.remove("records") else {
+                            return Err(
+                                "Agent CLI collectSessionUsage object response is missing a \
+                                 records array"
+                                    .to_string(),
+                            );
+                        };
+                        let Value::Array(mut raw_items) = records_value else {
+                            return Err(
+                                "Agent CLI collectSessionUsage records must be a JSON array"
+                                    .to_string(),
+                            );
+                        };
+                        if raw_items.len() > MAX_USAGE_RECORDS_PER_CALL {
+                            log::warn!(
+                                "Agent CLI '{}' returned {} usage records in one page; \
+                                 truncating to {}",
+                                agent.id,
+                                raw_items.len(),
+                                MAX_USAGE_RECORDS_PER_CALL
+                            );
+                            raw_items.truncate(MAX_USAGE_RECORDS_PER_CALL);
+                            truncated = true;
+                        }
+                        collection
+                            .records
+                            .extend(normalize_usage_items(agent, raw_items));
+                        if started.elapsed() >= total_budget {
+                            return Err(usage_budget_error(agent, total_budget));
+                        }
+                        let done = parse_usage_done(object.get("done"))?;
+                        let next_cursor = parse_usage_cursor(object.get("nextCursor"))?;
+                        if done == Some(true) {
+                            break;
+                        }
+                        let Some(next_cursor) = next_cursor else {
+                            if done == Some(false) {
+                                return Err(
+                                    "Agent CLI collectSessionUsage returned done:false without \
+                                     nextCursor"
+                                        .to_string(),
+                                );
+                            }
+                            break;
+                        };
+                        if !seen_cursors.insert(next_cursor.clone()) {
+                            return Err(format!(
+                                "Agent CLI collectSessionUsage repeated cursor '{next_cursor}'"
+                            ));
+                        }
+                        if pages >= MAX_USAGE_PAGES_PER_RUN {
+                            log::warn!(
+                                "Agent CLI '{}' usage collection stopped after {} pages; \
+                                 the remaining records will be collected next sync",
+                                agent.id,
+                                pages
+                            );
+                            truncated = true;
+                            break;
+                        }
+                        cursor = Some(next_cursor);
+                    }
+                    _ => {
+                        return Err(
+                            "Agent CLI collectSessionUsage must return a JSON array or object"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+            collection.pages = pages;
+            collection.truncated = truncated;
+            Ok(collection)
+        },
+    );
+    // The JS runtime (and its host closures) is gone; release the sidecar even
+    // when the plugin call failed.
+    if let Some(handle) = reader_handle {
+        if let Err(error) = handle.borrow_mut().shutdown() {
+            log::warn!(
+                "Agent CLI '{}' reader shutdown failed after usage collection: {error}",
+                agent.id
+            );
+        }
+    }
+    result
 }
 
 fn clean_usage_identifier(raw: &str, max_chars: usize) -> Option<String> {
@@ -1349,9 +1578,14 @@ mod tests {
     const READER_WORKER_JS: &str = r#"#!/usr/bin/env node
 'use strict';
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const readline = require('readline');
 
 const MODE = "__MODE__";
+// One byte per started worker / discover request; the paging test uses these
+// to prove the module and the sidecar are reused across pages.
+fs.appendFileSync(path.join(__dirname, "reader-spawns.log"), "x");
 const FILES = {
   "reader-session.jsonl": [
     '{"role":"user","content":"from reader"}',
@@ -1376,7 +1610,12 @@ rl.on("line", (line) => {
     return;
   }
   if (op === "discover") {
+    fs.appendFileSync(path.join(__dirname, "reader-discovers.log"), "x");
     if (MODE === "permission") { sendError(id, "permission_denied", "mock denied"); return; }
+    if (MODE === "slow") {
+      const end = Date.now() + 5000;
+      while (Date.now() < end) {}
+    }
     const entries = Object.keys(FILES).map((relPath) => ({
       relPath,
       size: Buffer.byteLength(FILES[relPath]),
@@ -1424,9 +1663,14 @@ rl.on("line", (line) => {
         agent: AgentManifest,
         manager: crate::plugins::PluginManagerState,
         plugin_id: String,
+        reader_package: PathBuf,
     }
 
     fn reader_fixture(mode: &str) -> ReaderFixture {
+        reader_fixture_with_plugin(mode, READER_PLUGIN_JS)
+    }
+
+    fn reader_fixture_with_plugin(mode: &str, plugin_source: &str) -> ReaderFixture {
         use crate::plugins::types::{
             InstalledPluginRecord, PluginKind, PluginReaderManifest, PluginReaderSupport,
             PluginSettings,
@@ -1448,7 +1692,7 @@ rl.on("line", (line) => {
         let package = home.path().join("agent-package");
         std::fs::create_dir_all(&package).unwrap();
         let entry = package.join("agent.js");
-        std::fs::write(&entry, READER_PLUGIN_JS).unwrap();
+        std::fs::write(&entry, plugin_source).unwrap();
         let value = serde_json::json!({
             "id": "demo_reader",
             "name": "Demo Reader",
@@ -1530,6 +1774,7 @@ rl.on("line", (line) => {
             agent,
             manager,
             plugin_id,
+            reader_package,
         }
     }
 
@@ -1622,6 +1867,27 @@ rl.on("line", (line) => {
             .map(|session| session.source_path.as_str())
             .collect();
         assert_eq!(paths, vec!["log:disk.jsonl"]);
+    }
+
+    #[test]
+    fn a_slow_reader_is_cut_off_by_the_session_call_deadline() {
+        let fixture = reader_fixture("slow");
+        let started = Instant::now();
+        let error = scan_agent_sessions_with_plugins(
+            &fixture.agent,
+            50,
+            None,
+            Some(&fixture.manager),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("deadline"),
+            "the caller budget must abort the blocked reader: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "the slow reader must not wait for its own 60 s idle timeout"
+        );
     }
 
     #[test]
@@ -1777,5 +2043,240 @@ rl.on("line", (line) => {
         assert_eq!(rows[0].model, "unknown");
         assert_eq!(rows[0].input_tokens, Some(12));
         assert_eq!(rows[0].output_tokens, Some(8));
+    }
+
+    // ---- paged usage protocol ----------------------------------------------
+
+    const PAGED_USAGE_PLUGIN_JS: &str = r#"
+        export function collectSessionUsage({ cursor, pageSize }) {
+          const size = pageSize || 2000;
+          const start =
+            cursor === null || cursor === undefined || cursor === ""
+              ? 0
+              : Number(cursor);
+          const total = 6000;
+          const records = [];
+          for (let i = start; i < Math.min(start + size, total); i += 1) {
+            records.push({
+              recordId: "paged-" + i,
+              sessionId: "paged-session",
+              model: "paged-model",
+              createdAt: 1700000000,
+              inputTokens: 1,
+              outputTokens: 1,
+            });
+          }
+          const next = start + size < total ? String(start + size) : null;
+          return { records, nextCursor: next, done: next === null };
+        }
+    "#;
+
+    const PAGED_READER_PLUGIN_JS: &str = r#"
+        const initialFiles = host.listFiles("logs", "", 10);
+        const moduleInitMarker = initialFiles.length;
+
+        export function collectSessionUsage({ cursor, pageSize }) {
+          const size = pageSize || 2000;
+          const start =
+            cursor === null || cursor === undefined || cursor === ""
+              ? 0
+              : Number(cursor);
+          const total = 6000;
+          const records = [];
+          for (let i = start; i < Math.min(start + size, total); i += 1) {
+            records.push({
+              recordId: "page-" + i,
+              sessionId: "page-session",
+              model: "page-model",
+              createdAt: 1700000000,
+              inputTokens: 1,
+              outputTokens: 1,
+              nativeProvider: "module-init-" + moduleInitMarker,
+            });
+          }
+          const next = start + size < total ? String(start + size) : null;
+          return { records, nextCursor: next, done: next === null };
+        }
+    "#;
+
+    fn read_log_count(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.matches('x').count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn paged_usage_walks_every_page_and_returns_all_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(temp.path(), PAGED_USAGE_PLUGIN_JS, 1);
+        let collection = collect_agent_session_usage_paged(
+            &agent,
+            None,
+            1_800_000_100_000,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(collection.pages, 3);
+        assert!(!collection.truncated);
+        assert_eq!(collection.records.len(), 6000);
+        assert_eq!(collection.records[0].record_id, "paged-0");
+        assert_eq!(collection.records[5999].record_id, "paged-5999");
+    }
+
+    #[test]
+    fn paged_usage_reuses_one_module_and_one_reader_worker() {
+        let fixture = reader_fixture_with_plugin("normal", PAGED_READER_PLUGIN_JS);
+        let collection = collect_agent_session_usage_paged(
+            &fixture.agent,
+            None,
+            1_800_000_100_000,
+            Some(&fixture.manager),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(collection.pages, 3);
+        assert!(!collection.truncated);
+        assert_eq!(collection.records.len(), 6000);
+        // The worker fixture has two files; the module-level `listFiles` runs
+        // exactly once, so every record saw the same marker.
+        let markers: Vec<Option<String>> = collection
+            .records
+            .iter()
+            .take(3)
+            .map(|record| record.native_provider.clone())
+            .collect();
+        assert!(
+            collection
+                .records
+                .iter()
+                .all(|record| record.native_provider.as_deref() == Some("module-init-2")),
+            "{markers:?}"
+        );
+        assert_eq!(
+            read_log_count(&fixture.reader_package.join("reader-spawns.log")),
+            1,
+            "the reader worker must not restart for each page"
+        );
+        assert_eq!(
+            read_log_count(&fixture.reader_package.join("reader-discovers.log")),
+            1,
+            "module-level host usage must run once, not once per page"
+        );
+        assert_eq!(fixture.manager.readers().active_job_count(), 0);
+    }
+
+    #[test]
+    fn oversized_legacy_array_reports_truncation() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(temp.path(), USAGE_BULK_PLUGIN_JS, 1);
+        let collection = collect_agent_session_usage_paged(
+            &agent,
+            None,
+            1_800_000_100_000,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(collection.pages, 1);
+        assert!(collection.truncated);
+        assert_eq!(collection.records.len(), MAX_USAGE_RECORDS_PER_CALL);
+    }
+
+    #[test]
+    fn oversized_object_page_reports_truncation() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(
+            temp.path(),
+            r#"
+            export function collectSessionUsage() {
+              const records = [];
+              for (let i = 0; i < 5005; i += 1) {
+                records.push({ recordId: "over-" + i, createdAt: 1700000000 });
+              }
+              return { records, done: true };
+            }
+            "#,
+            1,
+        );
+        let collection = collect_agent_session_usage_paged(
+            &agent,
+            None,
+            1_800_000_100_000,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(collection.truncated);
+        assert_eq!(collection.records.len(), MAX_USAGE_RECORDS_PER_CALL);
+    }
+
+    #[test]
+    fn done_false_without_a_cursor_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(
+            temp.path(),
+            r#"
+            export function collectSessionUsage() {
+              return { records: [], done: false };
+            }
+            "#,
+            1,
+        );
+        let error =
+            collect_agent_session_usage_paged(&agent, None, 1_800_000_000_000, None, Duration::from_secs(60))
+                .unwrap_err();
+        assert!(error.contains("nextCursor"), "{error}");
+    }
+
+    #[test]
+    fn a_repeated_cursor_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(
+            temp.path(),
+            r#"
+            export function collectSessionUsage() {
+              return { records: [], nextCursor: "same", done: false };
+            }
+            "#,
+            1,
+        );
+        let error =
+            collect_agent_session_usage_paged(&agent, None, 1_800_000_000_000, None, Duration::from_secs(60))
+                .unwrap_err();
+        assert!(error.contains("repeated cursor"), "{error}");
+    }
+
+    #[test]
+    fn an_exhausted_budget_fails_before_the_first_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(temp.path(), PAGED_USAGE_PLUGIN_JS, 1);
+        let error = collect_agent_session_usage_paged(
+            &agent,
+            None,
+            1_800_000_000_000,
+            None,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+    }
+
+    #[test]
+    fn an_object_without_records_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = usage_agent(
+            temp.path(),
+            r#"
+            export function collectSessionUsage() {
+              return { done: true };
+            }
+            "#,
+            1,
+        );
+        let error =
+            collect_agent_session_usage_paged(&agent, None, 1_800_000_000_000, None, Duration::from_secs(60))
+                .unwrap_err();
+        assert!(error.contains("records"), "{error}");
     }
 }

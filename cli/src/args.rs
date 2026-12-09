@@ -569,6 +569,15 @@ pub enum GatewayCommand {
     },
     Health,
     ResetHealth,
+    /// Explain the proxy <-> native session dedupe over recent session rows (read-only)
+    DedupeDiagnose {
+        /// Only inspect rows for this CLI key (built-in tool name/alias or agent:<id>)
+        #[arg(long)]
+        cli: Option<String>,
+        /// How many most-recent session rows to inspect (1..=100)
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
     /// Show every gateway-managed CLI and its takeover state
     Clis,
     /// Switch the primary provider of a CLI already managed by the gateway
@@ -1158,6 +1167,39 @@ mod tests {
                 command: GatewayCommand::Switch { .. }
             }
         ));
+    }
+
+    #[test]
+    fn parses_gateway_dedupe_diagnose() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "gateway", "dedupe-diagnose"]).unwrap();
+        let Command::Gateway {
+            command: GatewayCommand::DedupeDiagnose { cli, limit },
+        } = parsed.command
+        else {
+            panic!("expected `gateway dedupe-diagnose`");
+        };
+        assert!(cli.is_none());
+        assert_eq!(limit, 20);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "gateway",
+            "dedupe-diagnose",
+            "--cli",
+            "agent:alpha",
+            "--limit",
+            "50",
+        ])
+        .unwrap();
+        let Command::Gateway {
+            command: GatewayCommand::DedupeDiagnose { cli, limit },
+        } = parsed.command
+        else {
+            panic!("expected `gateway dedupe-diagnose`");
+        };
+        assert_eq!(cli.as_deref(), Some("agent:alpha"));
+        assert_eq!(limit, 50);
     }
 
     #[test]

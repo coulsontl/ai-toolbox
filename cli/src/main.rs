@@ -895,6 +895,13 @@ fn run_gateway(cli: &Cli, command: &GatewayCommand) -> Result<Value, Failure> {
         GatewayCommand::Health => Ok(client
             .request(Method::Get, "/v1/gateway/health", None)?
             .body),
+        GatewayCommand::DedupeDiagnose { cli: key, limit } => Ok(client
+            .request(
+                Method::Get,
+                &dedupe_diagnose_path(key.as_deref(), *limit),
+                None,
+            )?
+            .body),
         GatewayCommand::ResetHealth => Ok(client
             .request(Method::Post, "/v1/gateway/health/reset", Some(&json!({})))?
             .body),
@@ -952,6 +959,17 @@ fn run_gateway(cli: &Cli, command: &GatewayCommand) -> Result<Value, Failure> {
             send_settings_request(&client, "/v1/gateway/settings", json_body)
         }
     }
+}
+
+/// `GET /v1/gateway/dedupe-diagnose` query. The server clamps `limit` to
+/// `1..=100`; the CLI only forwards the user's value.
+fn dedupe_diagnose_path(cli: Option<&str>, limit: u32) -> String {
+    let mut path = format!("/v1/gateway/dedupe-diagnose?limit={limit}");
+    if let Some(key) = cli {
+        path.push_str("&cliKey=");
+        path.push_str(&encode_query(key));
+    }
+    path
 }
 
 /// `None` is a read; any supplied source (even `{}`) is a write so the server
@@ -2206,6 +2224,12 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        if object.contains_key("totalInspected") && object.contains_key("items") {
+            for line in format_dedupe_report(object) {
+                println!("{line}");
+            }
+            return;
+        }
         if object.contains_key("loadBalancerStrategy")
             && object.contains_key("stickyTtlSecs")
         {
@@ -2858,6 +2882,103 @@ fn summarize_pricing_resolve(object: &Map<String, Value>) -> String {
 }
 
 /// Sync result: inserted count, the source that answered, and every attempt.
+/// Human rendering of the read-only dedupe diagnostic report. The JSON form
+/// (`--json`) stays the server response; this form leads with the aggregate
+/// counts and then names each row's outcome and nearest candidate.
+fn format_dedupe_report(object: &Map<String, Value>) -> Vec<String> {
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let mut lines = vec![
+        format!("inspected:      {}", number("totalInspected")),
+        format!("matched:        {}", number("matchedCount")),
+        format!("unmatched:      {}", number("unmatchedCount")),
+        format!(
+            "grace window:   -{}s / +{}s",
+            object
+                .get("windowStartGraceSecs")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            object
+                .get("windowEndGraceSecs")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        ),
+    ];
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if items.is_empty() {
+        lines.push("(no session rows in the inspected window)".to_string());
+        return lines;
+    }
+    for item in items {
+        let mut line = format!(
+            "{}  {}  {}  {}  {}",
+            text(item.get("outcome")),
+            text(item.get("requestId")),
+            text(item.get("appType")),
+            text(item.get("model")),
+            text(item.get("createdAt"))
+        );
+        if let Some(reason) = item
+            .get("unmatchedReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            line.push_str(&format!("  ({reason})"));
+        }
+        if let Some(proxy_id) = item
+            .get("matchedProxyId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|proxy_id| !proxy_id.is_empty())
+        {
+            line.push_str(&format!("  -> {proxy_id}"));
+        }
+        lines.push(line);
+        for candidate in item
+            .get("nearbyCandidates")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let reasons = candidate
+                .get("mismatchReasons")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            lines.push(format!(
+                "    candidate {}  dt={:+}s  status={}  {}",
+                text(candidate.get("proxyRequestId")),
+                candidate
+                    .get("timeDeltaSecs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                text(candidate.get("statusCode")),
+                if reasons.is_empty() {
+                    "no mismatch flags".to_string()
+                } else {
+                    reasons
+                }
+            ));
+        }
+    }
+    lines
+}
+
 fn format_pricing_sync(object: &Map<String, Value>) -> Vec<String> {
     let mut lines = vec![
         format!(
@@ -2991,6 +3112,72 @@ mod tests {
             reader_idle_timeout_secs: None,
             json_body: None,
         }
+    }
+
+    #[test]
+    fn dedupe_diagnose_path_carries_the_optional_cli_filter() {
+        assert_eq!(
+            dedupe_diagnose_path(None, 20),
+            "/v1/gateway/dedupe-diagnose?limit=20"
+        );
+        assert_eq!(
+            dedupe_diagnose_path(Some("agent:alpha"), 5),
+            "/v1/gateway/dedupe-diagnose?limit=5&cliKey=agent%3Aalpha"
+        );
+    }
+
+    #[test]
+    fn dedupe_report_lists_counts_outcomes_and_nearby_candidates() {
+        let report = json!({
+            "totalInspected": 2,
+            "matchedCount": 1,
+            "unmatchedCount": 1,
+            "windowStartGraceSecs": 10,
+            "windowEndGraceSecs": 30,
+            "items": [
+                {
+                    "requestId": "SESSION:msg-1",
+                    "appType": "claude",
+                    "model": "claude-x",
+                    "createdAt": 1000,
+                    "outcome": "matched_envelope_exact",
+                    "matchedProxyId": "SESSION:msg-1",
+                    "nearbyCandidates": []
+                },
+                {
+                    "requestId": "SESSION:claude:sess-2",
+                    "appType": "claude",
+                    "model": "claude-x",
+                    "createdAt": 2000,
+                    "outcome": "unmatched",
+                    "unmatchedReason": "proxy_mismatch",
+                    "nearbyCandidates": [{
+                        "proxyRequestId": "gw-1",
+                        "statusCode": 200,
+                        "timeDeltaSecs": 4,
+                        "mismatchReasons": ["token_mismatch", "already_claimed"]
+                    }]
+                }
+            ]
+        });
+        let lines = format_dedupe_report(report.as_object().unwrap());
+        assert_eq!(lines[0], "inspected:      2");
+        assert_eq!(lines[1], "matched:        1");
+        assert_eq!(lines[2], "unmatched:      1");
+        assert_eq!(lines[3], "grace window:   -10s / +30s");
+        assert!(lines.iter().any(|line| line.contains("matched_envelope_exact")
+            && line.contains("SESSION:msg-1")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("(proxy_mismatch)")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("candidate gw-1")
+            && line.contains("dt=+4s")
+            && line.contains("token_mismatch,already_claimed")), "{lines:?}");
+
+        let empty = json!({
+            "totalInspected": 0, "matchedCount": 0, "unmatchedCount": 0,
+            "windowStartGraceSecs": 10, "windowEndGraceSecs": 30, "items": []
+        });
+        let lines = format_dedupe_report(empty.as_object().unwrap());
+        assert!(lines.last().unwrap().contains("no session rows"), "{lines:?}");
     }
 
     #[test]

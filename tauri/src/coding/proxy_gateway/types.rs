@@ -2102,6 +2102,73 @@ impl GatewaySessionUsageImportResult {
     }
 }
 
+/// Input for the read-only proxy <-> native session dedupe diagnostic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GatewaySessionDedupeDiagnosticInput {
+    pub cli_key: Option<GatewayUsageToolFilter>,
+    /// How many most-recent session rows to inspect. Defaults to 20 and is
+    /// clamped to `1..=100` by the command.
+    pub limit: Option<u32>,
+}
+
+/// One nearby proxy row considered for a session row that did not match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GatewaySessionDedupeCandidateDto {
+    pub proxy_request_id: String,
+    pub app_type: String,
+    pub model: String,
+    pub request_model: Option<String>,
+    pub created_at: i64,
+    /// `session.created_at - proxy.created_at`.
+    pub time_delta_secs: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub status_code: i64,
+    pub stream_outcome: Option<String>,
+    pub has_envelope_id: bool,
+    pub claimed_by_record_id: Option<String>,
+    pub mismatch_reasons: Vec<String>,
+}
+
+/// One inspected native session row and what the matcher did with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GatewaySessionDedupeItemDto {
+    pub request_id: String,
+    pub app_type: String,
+    pub model: String,
+    pub created_at: i64,
+    pub granularity: String,
+    pub has_envelope_id: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// `matched_recorded` | `matched_envelope_exact` | `matched_envelope_scoped`
+    /// | `matched_heuristic` | `unmatched`.
+    pub outcome: String,
+    pub matched_proxy_id: Option<String>,
+    pub unmatched_reason: Option<String>,
+    pub nearby_candidates: Vec<GatewaySessionDedupeCandidateDto>,
+}
+
+/// Aggregate of one diagnostic run. Read-only snapshot; counts describe the
+/// inspected window only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GatewaySessionDedupeReportDto {
+    pub total_inspected: usize,
+    pub matched_count: usize,
+    pub unmatched_count: usize,
+    pub window_start_grace_secs: i64,
+    pub window_end_grace_secs: i64,
+    pub items: Vec<GatewaySessionDedupeItemDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct GatewayUsageRecordedEvent {

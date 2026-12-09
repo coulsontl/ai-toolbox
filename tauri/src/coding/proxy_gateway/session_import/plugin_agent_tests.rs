@@ -706,6 +706,7 @@ fn active_reader_feeds_plugin_agent_usage_into_the_ledger() {
         &[GatewayUsageTool::Agent],
         NOW,
         false,
+        true,
         Some(&manager),
         None,
     )
@@ -743,4 +744,398 @@ fn active_reader_feeds_plugin_agent_usage_into_the_ledger() {
     assert_eq!(agent_row.cli_key, GatewayUsageTool::Agent);
     assert_eq!(agent_row.summary.total_requests, 2);
     assert_eq!(agent_row.summary.total_tokens, 300);
+}
+
+// ---- paged collection and watermark safety ---------------------------------
+
+fn paged_usage_plugin_js(total: usize, page_size: usize, fail_after_first: bool) -> String {
+    format!(
+        r#"
+        export function collectSessionUsage({{ cursor }}) {{
+          const total = {total};
+          const pageSize = {page_size};
+          const start = cursor === null || cursor === undefined || cursor === "" ? 0 : Number(cursor);
+          if ({fail_after_first} && start > 0) {{
+            throw new Error("page boom");
+          }}
+          const records = [];
+          for (let i = start; i < Math.min(start + pageSize, total); i += 1) {{
+            records.push({{
+              recordId: "paged-" + i,
+              sessionId: "paged-session",
+              model: "{AGENT_MODEL}",
+              createdAt: {THEN},
+              inputTokens: 10,
+              outputTokens: 5,
+            }});
+          }}
+          const next = start + pageSize < total ? String(start + pageSize) : null;
+          return {{ records, nextCursor: next, done: next === null }};
+        }}
+        "#
+    )
+}
+
+fn legacy_bulk_usage_plugin_js(total: usize) -> String {
+    format!(
+        r#"
+        export function collectSessionUsage() {{
+          const out = [];
+          for (let i = 0; i < {total}; i += 1) {{
+            out.push({{
+              recordId: "legacy-" + i,
+              sessionId: "legacy-session",
+              model: "{AGENT_MODEL}",
+              createdAt: {THEN},
+              inputTokens: 1,
+              outputTokens: 1,
+            }});
+          }}
+          return out;
+        }}
+        "#
+    )
+}
+
+fn agent_usage_state(db: &SqliteDbState) -> SourceState {
+    load_states(db)
+        .unwrap()
+        .remove("agent:alpha:agent_usage")
+        .expect("agent usage ledger state")
+}
+
+#[test]
+fn a_complete_paged_run_advances_the_watermark_and_clears_pending() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = agent_manifest(
+        home.path(),
+        "alpha",
+        &paged_usage_plugin_js(4, 2, false),
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+
+    let result =
+        sync_sources_with_agent_usage(&db, &[], &[GatewayUsageTool::Agent], NOW, &[agent]).unwrap();
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 4);
+
+    let state = agent_usage_state(&db);
+    assert!(!state.pending);
+    assert_eq!(
+        state.modified_nanos,
+        (THEN as u64).saturating_mul(1_000_000_000)
+    );
+}
+
+#[test]
+fn a_truncated_legacy_array_never_advances_the_watermark() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = agent_manifest(
+        home.path(),
+        "alpha",
+        &legacy_bulk_usage_plugin_js(5005),
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+
+    let result =
+        sync_sources_with_agent_usage(&db, &[], &[GatewayUsageTool::Agent], NOW, &[agent]).unwrap();
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(
+        result.inserted_records,
+        crate::plugins::agent_sessions::MAX_USAGE_RECORDS_PER_CALL as u64
+    );
+
+    let state = agent_usage_state(&db);
+    assert!(state.pending, "a truncated run must retry next sync");
+    assert_eq!(
+        state.modified_nanos, 0,
+        "a truncated run must not skip the records it did not receive"
+    );
+}
+
+#[test]
+fn a_page_failure_in_the_middle_keeps_the_previous_watermark() {
+    let home = tempfile::tempdir().unwrap();
+    let ready = agent_manifest(
+        home.path(),
+        "alpha",
+        &paged_usage_plugin_js(4, 2, false),
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+
+    let first =
+        sync_sources_with_agent_usage(&db, &[], &[GatewayUsageTool::Agent], NOW, &[ready]).unwrap();
+    assert_eq!(first.inserted_records, 4);
+    let settled = agent_usage_state(&db);
+    assert!(!settled.pending);
+    let watermark = settled.modified_nanos;
+    assert!(watermark > 0);
+
+    // The same agent id now fails on its second page.
+    let broken = agent_manifest(
+        home.path(),
+        "alpha",
+        &paged_usage_plugin_js(4, 2, true),
+    );
+    let second = sync_sources_with_agent_usage(
+        &db,
+        &[],
+        &[GatewayUsageTool::Agent],
+        NOW + 10,
+        &[broken],
+    )
+    .unwrap();
+    assert_eq!(second.failed_files, 1);
+    assert_eq!(second.inserted_records, 0);
+
+    let after = agent_usage_state(&db);
+    assert_eq!(after.modified_nanos, watermark);
+    assert!(!after.pending);
+    assert_eq!(ledger_rows(&db).len(), 4, "the first run's rows survive");
+}
+
+// ---- two-phase import: slow plugin collection vs the global writer lock ----
+
+/// The two tests below deliberately share the process-wide rebuild generation,
+/// so they must not interleave.
+static IMPORT_ORCHESTRATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn orchestration_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    IMPORT_ORCHESTRATION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A transcript timestamp that is already settled relative to the real clock
+/// (`import_session_usage_core` reads `Utc::now()` itself).
+fn recent_second() -> i64 {
+    chrono::Utc::now().timestamp() - 60
+}
+
+fn claude_message_at(timestamp: i64, id: &str, output: u64) -> Value {
+    json!({"type":"assistant", "sessionId":"claude-session", "timestamp":timestamp,
+        "message":{"id":id,"model":"usage-test-model",
+            "usage":{"input_tokens":100,"output_tokens":output,"cache_read_input_tokens":80,"cache_creation_input_tokens":20}}})
+}
+
+/// `collectSessionUsage` that blocks until the test writes `release.txt` into
+/// the agent's log root, then returns one fixed row.
+fn gated_usage_plugin_js(created_at_secs: i64) -> String {
+    format!(
+        r#"
+        export function collectSessionUsage() {{
+          const deadline = Date.now() + 14000;
+          for (;;) {{
+            // A missing file reads as null; it does not throw.
+            const gate = host.readFileText("logs", "release.txt", 16);
+            if (gate !== null && gate !== undefined) break;
+            if (Date.now() > deadline) throw new Error("release gate never opened");
+          }}
+          return [{{
+            recordId: "slow-1",
+            sessionId: "slow-session",
+            model: "{AGENT_MODEL}",
+            createdAt: {},
+            inputTokens: 100,
+            outputTokens: 50,
+          }}];
+        }}
+        "#,
+        created_at_secs * 1000
+    )
+}
+
+fn gated_agent(home: &Path, agent_id: &str, created_at_secs: i64) -> AgentManifest {
+    let manifest = agent_manifest(home, agent_id, &gated_usage_plugin_js(created_at_secs));
+    // The sandbox resolves `~/.<id>/logs` against the manifest home; the root
+    // must exist before the worker starts reading the gate file.
+    fs::create_dir_all(home.join(format!(".{agent_id}/logs"))).unwrap();
+    manifest
+}
+
+fn write_release(home: &Path, agent_id: &str) {
+    fs::write(home.join(format!(".{agent_id}/logs/release.txt")), b"go").unwrap();
+}
+
+/// Wait until the import holds the plugin-collection mutex. That is only
+/// possible after phase A released the global writer lock, so it also proves
+/// the built-in sync is finished.
+fn wait_for_plugin_collection(
+    first: std::thread::JoinHandle<Result<GatewaySessionUsageImportResult, String>>,
+) -> std::thread::JoinHandle<Result<GatewaySessionUsageImportResult, String>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if plugin_agent_sync_mutex().try_lock().is_err() {
+            return first;
+        }
+        if first.is_finished() {
+            let result = first.join().unwrap();
+            panic!("the import finished before its plugin collection started: {result:?}");
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("the slow plugin collection never started");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_slow_plugin_collection_does_not_block_a_builtin_cli_import() {
+    let _serial = orchestration_test_guard();
+    let home = tempfile::tempdir().unwrap();
+    let sources_dir = tempfile::tempdir().unwrap();
+    let created_at = recent_second();
+    let claude_root = sources_dir.path().to_path_buf();
+    write_jsonl(
+        &claude_root.join("session.jsonl"),
+        &[claude_message_at(created_at, "msg-slow", 10)],
+    );
+    let slow = gated_agent(home.path(), "slowagent", created_at);
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+
+    let first = {
+        let db = db.clone();
+        let claude_root = claude_root.clone();
+        std::thread::spawn(move || {
+            tauri::async_runtime::block_on(import_session_usage_for_test(
+                db,
+                vec![GatewayUsageTool::Claude, GatewayUsageTool::Agent],
+                vec![(GatewayUsageTool::Claude, claude_root)],
+                vec![slow],
+                false,
+            ))
+        })
+    };
+    let first = wait_for_plugin_collection(first);
+
+    // A plain built-in import must complete while the plugin is still blocked.
+    let started = std::time::Instant::now();
+    let second = tauri::async_runtime::block_on(import_session_usage_for_test(
+        db.clone(),
+        vec![GatewayUsageTool::Claude],
+        vec![(GatewayUsageTool::Claude, claude_root.clone())],
+        Vec::new(),
+        false,
+    ))
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the built-in import waited for the slow plugin ({elapsed:?})"
+    );
+    assert_eq!(second.failed_files, 0);
+    assert!(
+        !first.is_finished(),
+        "the slow plugin collection should still be blocked on its gate"
+    );
+
+    write_release(home.path(), "slowagent");
+    let result = first.join().unwrap().unwrap();
+    assert_eq!(result.failed_files, 0, "{result:?}");
+    assert_eq!(result.inserted_records, 2, "{result:?}");
+    let rows = ledger_rows(&db);
+    assert!(
+        rows.iter().any(|(request_id, app_type, source, _)| {
+            request_id == "SESSION:agent:slowagent:slow-1"
+                && app_type == "agent:slowagent"
+                && source == "session"
+        }),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_rebuild_during_collection_discards_the_stale_plugin_commit() {
+    let _serial = orchestration_test_guard();
+    let home = tempfile::tempdir().unwrap();
+    let sources_dir = tempfile::tempdir().unwrap();
+    let created_at = recent_second();
+    let claude_root = sources_dir.path().to_path_buf();
+    write_jsonl(
+        &claude_root.join("session.jsonl"),
+        &[claude_message_at(created_at, "msg-rebuild", 10)],
+    );
+    let slow = gated_agent(home.path(), "rebuildagent", created_at);
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+
+    let first = {
+        let db = db.clone();
+        let claude_root = claude_root.clone();
+        std::thread::spawn(move || {
+            tauri::async_runtime::block_on(import_session_usage_for_test(
+                db,
+                vec![GatewayUsageTool::Claude, GatewayUsageTool::Agent],
+                vec![(GatewayUsageTool::Claude, claude_root)],
+                vec![slow],
+                false,
+            ))
+        })
+    };
+    let first = wait_for_plugin_collection(first);
+
+    // A rebuild starts clearing the rows the in-flight collection read.
+    REBUILD_GENERATION.fetch_add(1, Ordering::SeqCst);
+    write_release(home.path(), "rebuildagent");
+
+    let result = first.join().unwrap().unwrap();
+    assert_eq!(result.failed_files, 0, "{result:?}");
+    assert_eq!(
+        result.inserted_records, 1,
+        "only the built-in CLI row is committed; the stale plugin rows are dropped: {result:?}"
+    );
+    let rows = ledger_rows(&db);
+    assert!(
+        rows.iter().all(|(_, app_type, _, _)| app_type != "agent:rebuildagent"),
+        "a collection that predates the rebuild must not write rows: {rows:?}"
+    );
+}
+
+#[test]
+fn a_background_tick_skips_plugin_collection_while_one_is_still_running() {
+    let _serial = orchestration_test_guard();
+    let home = tempfile::tempdir().unwrap();
+    let sources_dir = tempfile::tempdir().unwrap();
+    let created_at = recent_second();
+    let claude_root = sources_dir.path().to_path_buf();
+    write_jsonl(
+        &claude_root.join("session.jsonl"),
+        &[claude_message_at(created_at, "msg-background", 10)],
+    );
+    let slow = gated_agent(home.path(), "bgagent", created_at);
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    insert_agent_pricing(&db);
+
+    // Simulate the previous tick's collection still running.
+    let held = plugin_agent_sync_mutex()
+        .try_lock()
+        .expect("the plugin collection mutex is free");
+    let started = std::time::Instant::now();
+    let result = tauri::async_runtime::block_on(import_session_usage_for_test(
+        db.clone(),
+        vec![GatewayUsageTool::Claude, GatewayUsageTool::Agent],
+        vec![(GatewayUsageTool::Claude, claude_root)],
+        vec![slow],
+        true,
+    ))
+    .unwrap();
+    drop(held);
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a background tick must not queue behind a running plugin collection"
+    );
+    assert_eq!(result.failed_files, 0, "{result:?}");
+    assert_eq!(
+        result.inserted_records, 1,
+        "only the built-in CLI row is imported this tick: {result:?}"
+    );
+    let rows = ledger_rows(&db);
+    assert!(rows.iter().all(|(_, app_type, _, _)| app_type != "agent:bgagent"));
 }

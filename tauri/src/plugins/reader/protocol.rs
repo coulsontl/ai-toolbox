@@ -39,6 +39,12 @@ pub const DISCOVER_PAGE_LIMIT: usize = 500;
 pub const MAX_STDERR_BYTES: usize = 32 * 1024;
 /// A single `discover` may return at most this many entries in total.
 pub const MAX_DISCOVERED_ENTRIES: usize = 50_000;
+/// One operation may receive at most this many `progress` keep-alive frames.
+///
+/// A `progress` frame refreshes only the idle deadline: it never extends the
+/// job budget or the caller's operation deadline, and the host fails the
+/// operation once this cap is crossed so a chatty worker cannot spin forever.
+pub const MAX_PROGRESS_FRAMES_PER_OP: usize = 1000;
 
 /// Validate and normalize a source-relative path.
 ///

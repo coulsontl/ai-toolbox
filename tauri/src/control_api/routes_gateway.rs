@@ -21,7 +21,8 @@ use crate::coding::proxy_gateway::commands as gateway_commands;
 #[cfg(test)]
 use crate::coding::proxy_gateway::types::GatewayUsageTool;
 use crate::coding::proxy_gateway::types::{
-    GatewayCliKey, GatewayRequestLogFilters, GatewayUsageToolFilter, ModelPricing,
+    GatewayCliKey, GatewayRequestLogFilters, GatewaySessionDedupeDiagnosticInput,
+    GatewayUsageToolFilter, ModelPricing,
 };
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::db::SqliteDbState;
@@ -154,6 +155,17 @@ pub async fn dispatch(
             )
             .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(logs)?))
+        }
+        // L0 read-only: explains the proxy <-> native session dedupe for the
+        // most recent session rows. No write approval, no body text.
+        (&Method::GET, "dedupe-diagnose") => {
+            let input = parse_dedupe_diagnose_query(query)?;
+            let report = gateway_commands::proxy_gateway_diagnose_session_dedupe(
+                sqlite_state(context),
+                Some(input),
+            )
+            .map_err(ApiError::from)?;
+            Ok(redacted(serde_json::to_value(report)?))
         }
         (&Method::GET, "health") => {
             let items = gateway_commands::proxy_gateway_model_health_entries(
@@ -793,6 +805,28 @@ fn gateway_usage_tool_filter(cli_key: &str) -> ApiResult<GatewayUsageToolFilter>
         .map_err(|_| ApiError::bad_request(format!("Unknown gateway usage tool '{cli_key}'")))
 }
 
+/// Query parameters of the L0 dedupe diagnostic: an optional CLI filter and a
+/// `limit` clamped to `1..=100` (default 20). A non-numeric `limit` is a 400,
+/// never a silent default.
+fn parse_dedupe_diagnose_query(
+    query: &HashMap<String, String>,
+) -> ApiResult<GatewaySessionDedupeDiagnosticInput> {
+    let cli_key = match query.get("cliKey") {
+        Some(raw) => Some(gateway_usage_tool_filter(raw)?),
+        None => None,
+    };
+    let limit = match query.get("limit") {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|_| ApiError::bad_request("'limit' must be an integer"))?
+                .clamp(1, 100),
+        ),
+        None => None,
+    };
+    Ok(GatewaySessionDedupeDiagnosticInput { cli_key, limit })
+}
+
 fn normalize_cli_key(raw: &str) -> ApiResult<String> {
     super::routes_cli::normalize_cli_key(raw)
         .map(str::to_string)
@@ -1025,6 +1059,61 @@ mod tests {
             400
         );
         assert_eq!(gateway_usage_tool_filter("agent:").unwrap_err().status, 400);
+    }
+
+    fn dedupe_query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn dedupe_diagnose_query_accepts_the_cli_filter_and_clamps_limit() {
+        let input = parse_dedupe_diagnose_query(&dedupe_query(&[
+            ("cliKey", "claudecode"),
+            ("limit", "50"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            input.cli_key,
+            Some(GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Claude))
+        );
+        assert_eq!(input.limit, Some(50));
+
+        let agent = parse_dedupe_diagnose_query(&dedupe_query(&[("cliKey", "agent:alpha")]))
+            .unwrap();
+        assert_eq!(
+            agent.cli_key,
+            Some(GatewayUsageToolFilter::Agent("alpha".to_string()))
+        );
+        assert_eq!(agent.limit, None, "the command applies the default 20");
+
+        let clamped_low =
+            parse_dedupe_diagnose_query(&dedupe_query(&[("limit", "0")])).unwrap();
+        assert_eq!(clamped_low.limit, Some(1));
+        let clamped_high =
+            parse_dedupe_diagnose_query(&dedupe_query(&[("limit", "1000")])).unwrap();
+        assert_eq!(clamped_high.limit, Some(100));
+    }
+
+    #[test]
+    fn dedupe_diagnose_query_rejects_unknown_cli_and_non_numeric_limit() {
+        let unknown = parse_dedupe_diagnose_query(&dedupe_query(&[("cliKey", "not-a-cli")]))
+            .unwrap_err();
+        assert_eq!(unknown.status, 400);
+
+        let malformed_agent =
+            parse_dedupe_diagnose_query(&dedupe_query(&[("cliKey", "agent:../x")]))
+                .unwrap_err();
+        assert_eq!(malformed_agent.status, 400);
+
+        let bad_limit =
+            parse_dedupe_diagnose_query(&dedupe_query(&[("limit", "twenty")])).unwrap_err();
+        assert_eq!(bad_limit.status, 400);
+        let negative_limit =
+            parse_dedupe_diagnose_query(&dedupe_query(&[("limit", "-5")])).unwrap_err();
+        assert_eq!(negative_limit.status, 400);
     }
 
     fn pricing_row(model_id: &str, display_name: &str) -> ModelPricing {
