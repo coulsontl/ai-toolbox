@@ -92,6 +92,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
             "codex_preserve_official_auth_on_switch",
             false,
         ),
+        antigravity_process_restart_mode: get_antigravity_process_restart_mode(&value),
         codex_daemon_restart_mode: get_codex_daemon_restart_mode(&value),
         codex_unified_session_history_enabled: get_bool(
             &value,
@@ -146,6 +147,18 @@ fn get_opt_str(value: &Value, key: &str) -> Option<String> {
 
 fn get_bool(value: &Value, key: &str, default: bool) -> bool {
     value.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+/// Antigravity stale-process restart mode, whitelisted: an unknown or missing
+/// value (older database, hand-edited JSON) falls back to `prompt`, which is
+/// the outward-only behaviour users already had before this setting existed.
+fn get_antigravity_process_restart_mode(value: &Value) -> String {
+    value
+        .get("antigravity_process_restart_mode")
+        .and_then(|v| v.as_str())
+        .filter(|mode| matches!(*mode, "prompt" | "auto" | "off"))
+        .unwrap_or(crate::settings::types::DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE)
+        .to_string()
 }
 
 /// Codex stale-config restart mode, whitelisted: an unknown or missing value
@@ -660,8 +673,10 @@ fn get_backup_file_filter_rules(value: &Value) -> Vec<BackupFileFilterRule> {
 
 #[cfg(test)]
 mod tests {
-    use super::from_db_value;
-    use crate::settings::DEFAULT_CODEX_DAEMON_RESTART_MODE;
+    use super::{from_db_value, to_db_value};
+    use crate::settings::{
+        DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE, DEFAULT_CODEX_DAEMON_RESTART_MODE,
+    };
     use serde_json::json;
 
     #[test]
@@ -1430,6 +1445,42 @@ mod tests {
         }));
 
         assert!(settings.codex_preserve_official_auth_on_switch);
+    }
+
+    #[test]
+    fn antigravity_process_restart_mode_defaults_to_prompt() {
+        let settings = from_db_value(json!({}));
+
+        assert_eq!(
+            settings.antigravity_process_restart_mode,
+            DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE
+        );
+    }
+
+    #[test]
+    fn antigravity_process_restart_mode_round_trips_known_values() {
+        for mode in ["prompt", "auto", "off"] {
+            let settings = from_db_value(json!({
+                "antigravity_process_restart_mode": mode,
+            }));
+            assert_eq!(settings.antigravity_process_restart_mode, mode);
+
+            let round_tripped = from_db_value(to_db_value(&settings));
+            assert_eq!(round_tripped.antigravity_process_restart_mode, mode);
+        }
+    }
+
+    #[test]
+    fn antigravity_process_restart_mode_falls_back_on_unknown_value() {
+        // A hand-edited or future value must not reach the switch code as an
+        // unrecognized mode; `prompt` keeps the report-only behaviour.
+        let settings = from_db_value(json!({
+            "antigravity_process_restart_mode": "sometimes",
+        }));
+        assert_eq!(
+            settings.antigravity_process_restart_mode,
+            DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE
+        );
     }
 
     #[test]

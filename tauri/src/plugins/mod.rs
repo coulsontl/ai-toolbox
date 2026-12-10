@@ -358,6 +358,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         agent_official_accounts::plugins_cli_official_accounts_list,
         agent_official_accounts::plugins_cli_official_accounts_save_local,
         agent_official_accounts::plugins_cli_official_accounts_apply,
+        agent_official_accounts::plugins_cli_antigravity_process_status,
+        agent_official_accounts::plugins_cli_antigravity_restart_processes,
         agent_official_accounts::plugins_cli_official_accounts_delete,
         agent_official_accounts::plugins_cli_official_accounts_refresh,
         agent_official_accounts::plugins_cli_official_accounts_login_start,

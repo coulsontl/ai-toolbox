@@ -281,6 +281,13 @@ pub struct AppSettings {
     pub opencode_dual_write_reasoning_variant: bool,
     /// Keep Codex official OAuth login when applying third-party providers (default: false)
     pub codex_preserve_official_auth_on_switch: bool,
+    /// How to handle running Antigravity desktop / `agy` processes when
+    /// switching an official account: `prompt` only reports them and leaves the
+    /// decision to the user, `auto` stops them before the credential write and
+    /// relaunches the desktop app afterwards, `off` does neither. Stored as a
+    /// string so a future mode does not force a schema migration; unknown
+    /// values fall back to `prompt` (see `get_antigravity_process_restart_mode`).
+    pub antigravity_process_restart_mode: String,
     /// What to do after applying a Codex provider while a process still holds
     /// the previous config (issue #443): `prompt` shows the restart notification,
     /// `auto` restarts without asking, `off` does neither. Stored as a string so
@@ -401,6 +408,7 @@ impl Default for AppSettings {
             opencode_omo_upgrade_confirmed: false,
             opencode_dual_write_reasoning_variant: false,
             codex_preserve_official_auth_on_switch: false,
+            antigravity_process_restart_mode: default_antigravity_process_restart_mode(),
             codex_daemon_restart_mode: default_codex_daemon_restart_mode(),
             codex_unified_session_history_enabled: false,
             claude_cli_launch_full_access: false,
@@ -417,6 +425,15 @@ impl Default for AppSettings {
             gateway_usage_range: GatewayUsageRangeSelection::default(),
         }
     }
+}
+
+/// Default for `antigravity_process_restart_mode`: only report running
+/// processes and let the user decide, matching the behaviour before this
+/// setting existed.
+pub const DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE: &str = "prompt";
+
+pub fn default_antigravity_process_restart_mode() -> String {
+    DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE.to_string()
 }
 
 /// Default for `codex_daemon_restart_mode`: keep the existing behaviour, where

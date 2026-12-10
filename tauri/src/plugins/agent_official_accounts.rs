@@ -108,6 +108,12 @@ pub struct AgentOfficialApplyResultDto {
     /// A running `agy` / `agy acp` process keeps the old account and can write
     /// it back into the credential store when its token renews.
     pub cli_running: bool,
+    /// The Antigravity restart mode was `auto` and removed every running `agy`
+    /// process before the credential write.
+    pub cli_stopped: bool,
+    /// The Antigravity restart mode was `auto`, the desktop app was stopped
+    /// before the write and successfully relaunched afterwards.
+    pub desktop_restarted: bool,
 }
 
 /// Reply to a sign-in start request.
@@ -798,6 +804,8 @@ pub async fn plugins_cli_official_accounts_apply(
             AgentOfficialApplyResultDto {
                 desktop_running: false,
                 cli_running: false,
+                cli_stopped: false,
+                desktop_restarted: false,
             }
         }
         OfficialAccountDriver::Antigravity => {
@@ -811,12 +819,53 @@ pub async fn plugins_cli_official_accounts_apply(
             AgentOfficialApplyResultDto {
                 desktop_running: result.desktop_running,
                 cli_running: result.cli_running,
+                cli_stopped: result.cli_stopped,
+                desktop_restarted: result.desktop_restarted,
             }
         }
     };
     clear_gateway_conflict_takeover(&manager, &gateway_state, &agent)?;
     emit_config_changed(&app);
     Ok(result)
+}
+
+fn require_antigravity_driver(agent: &AgentManifest, allow_write: bool) -> Result<(), String> {
+    match resolve_driver(agent, allow_write)? {
+        OfficialAccountDriver::Antigravity => Ok(()),
+        OfficialAccountDriver::File(_) => Err(format!(
+            "Agent CLI '{}' does not use the Antigravity official-account driver",
+            agent.id
+        )),
+    }
+}
+
+/// Live Antigravity process status for the plugin page's restart affordance.
+#[tauri::command]
+pub async fn plugins_cli_antigravity_process_status(
+    agent_id: String,
+    manager: tauri::State<'_, PluginManagerState>,
+) -> Result<crate::plugins::antigravity_accounts::AntigravityProcessStatus, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    require_antigravity_driver(&agent, false)?;
+    // Both probes spawn `tasklist` / `pgrep`; keep the async runtime free.
+    tokio::task::spawn_blocking(crate::plugins::antigravity_accounts::get_process_status)
+        .await
+        .map_err(|error| format!("Failed to query Antigravity process status: {error}"))
+}
+
+/// Stop the running `agy` / desktop processes and relaunch the desktop app so
+/// they pick up the credential that was just written.
+#[tauri::command]
+pub async fn plugins_cli_antigravity_restart_processes(
+    agent_id: String,
+    manager: tauri::State<'_, PluginManagerState>,
+) -> Result<crate::plugins::antigravity_accounts::AntigravityProcessRestartResult, String> {
+    let agent = find_agent(&manager, &agent_id)?;
+    require_antigravity_driver(&agent, true)?;
+    // The stop path polls for process exit (up to ~8s on Windows).
+    tokio::task::spawn_blocking(crate::plugins::antigravity_accounts::restart_running_processes)
+        .await
+        .map_err(|error| format!("Failed to restart Antigravity processes: {error}"))?
 }
 
 #[tauri::command]

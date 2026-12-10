@@ -31,6 +31,12 @@ export interface UseAgentProviderActionsOptions {
   loadAll: (silent?: boolean) => Promise<void>;
   /** `models.management === 'full'`: the dialog does not own the model list. */
   modelManagement: boolean;
+  /**
+   * Runs after a config write succeeded (provider apply, official restore, or
+   * an atomic save that re-engaged the takeover). It never blocks or fails the
+   * caller's success path; the callback reports its own outcome.
+   */
+  onAfterConfigApplied?: () => Promise<void> | void;
 }
 
 /**
@@ -47,6 +53,7 @@ export function useAgentProviderActions({
   setStatus,
   loadAll,
   modelManagement,
+  onAfterConfigApplied,
 }: UseAgentProviderActionsOptions) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
@@ -143,6 +150,11 @@ export function useAgentProviderActions({
       );
       setProviderModal(null);
       await loadAll(true);
+      if (result.reengaged) {
+        // The re-takeover rewrote the CLI config; a running process may still
+        // hold the previous one, so run the same post-apply probe as an apply.
+        void onAfterConfigApplied?.();
+      }
     } catch (error) {
       // The dialog stays open (the page keeps `providerModal`); the user can
       // fix the input and retry. The row keeps whatever the write stored and
@@ -214,6 +226,7 @@ export function useAgentProviderActions({
       setStatus(next);
       message.success(t(noticeKey, { tool: localizedName }));
       await loadAll(true);
+      void onAfterConfigApplied?.();
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -254,6 +267,7 @@ export function useAgentProviderActions({
       setStatus(next);
       message.success(t('agentCli.unappliedNotice', { tool: localizedName }));
       await loadAll(true);
+      void onAfterConfigApplied?.();
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
     } finally {

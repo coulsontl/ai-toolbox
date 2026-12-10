@@ -200,6 +200,236 @@ pub fn is_cli_running() -> bool {
     }
 }
 
+/// Stop running `agy` / `agy acp` processes before a credential switch so an
+/// old session cannot renew its token and write the previous account back into
+/// the system credential store.
+///
+/// Returns whether a stop attempt was made, i.e. an `agy` process was running
+/// when called. An incomplete stop is not an error: the caller rechecks
+/// [`is_cli_running`] afterwards and reports any leftover process to the UI.
+/// This is opt-in (`antigravity_process_restart_mode = "auto"`) because it
+/// interrupts ongoing `agy` conversations.
+pub fn stop_cli_processes() -> bool {
+    if !is_cli_running() {
+        return false;
+    }
+
+    #[cfg(target_os = "windows")]
+    let attempted = {
+        let mut command = std::process::Command::new("taskkill");
+        // No `/T`: killing the process tree could also terminate the parent
+        // terminal or the agent harness that launched `agy`.
+        command.args(["/IM", "agy.exe", "/F"]);
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = output_with_timeout(command, Duration::from_secs(3));
+        wait_until_cli_stopped(Duration::from_millis(1500));
+        true
+    };
+
+    #[cfg(unix)]
+    let attempted = {
+        let mut command = std::process::Command::new("pkill");
+        command.args(["-x", "agy"]);
+        let _ = output_with_timeout(command, Duration::from_secs(2));
+        if !wait_until_cli_stopped(Duration::from_secs(1)) {
+            let mut force = std::process::Command::new("pkill");
+            force.args(["-9", "-x", "agy"]);
+            let _ = output_with_timeout(force, Duration::from_secs(2));
+            wait_until_cli_stopped(Duration::from_millis(500));
+        }
+        true
+    };
+
+    #[cfg(not(any(windows, unix)))]
+    let attempted = false;
+
+    attempted
+}
+
+/// Poll [`is_cli_running`] until it reports false or `timeout` elapses.
+fn wait_until_cli_stopped(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_cli_running() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stop the Antigravity desktop app so the next launch reads the newly written
+/// credential instead of the one it loaded at startup.
+///
+/// Returns whether a stop was attempted, i.e. the app was running when called.
+/// Windows does not trust `taskkill`'s exit code: with `/T` it can report
+/// failure (128) after killing every process that matters, so the outcome is
+/// decided by polling [`is_desktop_running`] instead. A process that survives
+/// every step is reported as an error because the caller must not relaunch a
+/// half-dead single-instance app.
+pub fn stop_desktop_processes() -> Result<bool, String> {
+    if !is_desktop_running() {
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("taskkill");
+        command.args(["/IM", "Antigravity.exe", "/T", "/F"]);
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = output_with_timeout(command, Duration::from_secs(5));
+        if wait_until_desktop_stopped(Duration::from_secs(8)) {
+            Ok(true)
+        } else {
+            Err(
+                "Antigravity Desktop did not exit within 8s; close it manually and retry"
+                    .to_string(),
+            )
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut quit = std::process::Command::new("osascript");
+        quit.args(["-e", "tell application \"Antigravity\" to quit"]);
+        let _ = output_with_timeout(quit, Duration::from_secs(3));
+        if wait_until_desktop_stopped(Duration::from_secs(4)) {
+            return Ok(true);
+        }
+
+        let mut terminate = std::process::Command::new("pkill");
+        terminate.args(["-x", "Antigravity"]);
+        let _ = output_with_timeout(terminate, Duration::from_secs(2));
+        if wait_until_desktop_stopped(Duration::from_secs(3)) {
+            return Ok(true);
+        }
+
+        let mut force = std::process::Command::new("pkill");
+        force.args(["-9", "-x", "Antigravity"]);
+        let _ = output_with_timeout(force, Duration::from_secs(2));
+        if wait_until_desktop_stopped(Duration::from_secs(1)) {
+            Ok(true)
+        } else {
+            Err("Antigravity Desktop did not exit; close it manually and retry".to_string())
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut terminate = std::process::Command::new("pkill");
+        terminate.args(["-x", "antigravity"]);
+        let _ = output_with_timeout(terminate, Duration::from_secs(2));
+        if wait_until_desktop_stopped(Duration::from_secs(4)) {
+            return Ok(true);
+        }
+
+        let mut force = std::process::Command::new("pkill");
+        force.args(["-9", "-x", "antigravity"]);
+        let _ = output_with_timeout(force, Duration::from_secs(2));
+        if wait_until_desktop_stopped(Duration::from_secs(1)) {
+            Ok(true)
+        } else {
+            Err("Antigravity Desktop did not exit; close it manually and retry".to_string())
+        }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        Ok(false)
+    }
+}
+
+/// Poll [`is_desktop_running`] until it reports false or `timeout` elapses.
+#[cfg(any(windows, unix))]
+fn wait_until_desktop_stopped(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_desktop_running() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Relaunch the Antigravity desktop app after a switch stopped it. The app is
+/// located through [`detect_desktop_install`]; Windows/Linux spawn it directly,
+/// macOS goes through `open -a` so the bundle's launch environment is intact.
+pub fn launch_desktop_app() -> Result<(), String> {
+    let path = detect_desktop_install()
+        .ok_or_else(|| "Antigravity Desktop is not installed; restart it manually".to_string())?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new(&path);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+            .spawn()
+            .map_err(|error| format!("Failed to launch Antigravity Desktop: {error}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-a")
+            .arg(&path)
+            .status()
+            .map_err(|error| format!("Failed to launch Antigravity Desktop: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Failed to launch Antigravity Desktop (exit code {:?})",
+                status.code()
+            ))
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut command = std::process::Command::new(&path);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+            .spawn()
+            .map_err(|error| format!("Failed to launch Antigravity Desktop: {error}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Err("Launching Antigravity Desktop is not supported on this platform".to_string())
+    }
+}
+
+/// Stop and relaunch the desktop app. Returns whether a restart happened, i.e.
+/// the app was running when called. A failed launch is an error so the caller
+/// can tell the user the app stayed closed.
+pub fn restart_desktop_app() -> Result<bool, String> {
+    if !stop_desktop_processes()? {
+        return Ok(false);
+    }
+    launch_desktop_app()?;
+    Ok(true)
+}
+
 fn output_with_timeout(
     mut command: std::process::Command,
     timeout: Duration,

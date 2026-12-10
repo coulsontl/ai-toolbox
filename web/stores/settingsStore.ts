@@ -29,6 +29,11 @@ import {
   setCodexDaemonRestartMode as setCodexDaemonRestartModeApi,
 } from '@/services/codexApi';
 import type { CodexDaemonRestartMode } from '@/types/codex';
+import {
+  DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE,
+  normalizeAntigravityProcessRestartMode,
+  type AntigravityProcessRestartMode,
+} from '@/utils/antigravityProcessRestartMode';
 import { createKeepAwakeSettingsSlice, type KeepAwakeSettingsState } from './keepAwakeSettings';
 import { backupSettingsStatePatch, buildLaunchOnStartupSettings } from './settingsStoreUtils';
 
@@ -133,6 +138,10 @@ interface SettingsState extends KeepAwakeSettingsState {
   codexDaemonRestartMode: CodexDaemonRestartMode;
   codexUnifiedSessionHistoryEnabled: boolean;
 
+  // Antigravity options
+  /** What to do while old `agy` / desktop processes still hold stale state. */
+  antigravityProcessRestartMode: AntigravityProcessRestartMode;
+
   // Claude Code options
   claudeCliLaunchFullAccess: boolean;
   /** Append `--dangerously-bypass-approvals-and-sandbox` to the Codex CLI launch. */
@@ -179,6 +188,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   setCodexPreserveOfficialAuthOnSwitch: (enabled: boolean) => Promise<void>;
   setCodexDaemonRestartMode: (mode: CodexDaemonRestartMode) => Promise<void>;
   setCodexUnifiedSessionHistoryEnabled: (enabled: boolean) => void;
+  /** Persist the three-state Antigravity old-process handling preference. */
+  setAntigravityProcessRestartMode: (mode: AntigravityProcessRestartMode) => Promise<void>;
   setClaudeCliLaunchFullAccess: (enabled: boolean) => Promise<void>;
   setCodexCliLaunchFullAccess: (enabled: boolean) => Promise<void>;
   /** Persist the switch and sync the applied provider into local Paseo when enabled. */
@@ -276,6 +287,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   codexPreserveOfficialAuthOnSwitch: false,
   codexDaemonRestartMode: 'prompt',
   codexUnifiedSessionHistoryEnabled: false,
+  antigravityProcessRestartMode: DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE,
   claudeCliLaunchFullAccess: false,
   codexCliLaunchFullAccess: false,
   syncClaudeModelsToPaseo: false,
@@ -325,6 +337,9 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         codexPreserveOfficialAuthOnSwitch: settings.codex_preserve_official_auth_on_switch ?? false,
         codexDaemonRestartMode: settings.codex_daemon_restart_mode ?? 'prompt',
         codexUnifiedSessionHistoryEnabled: settings.codex_unified_session_history_enabled ?? false,
+        antigravityProcessRestartMode: normalizeAntigravityProcessRestartMode(
+          settings.antigravity_process_restart_mode,
+        ),
         claudeCliLaunchFullAccess: settings.claude_cli_launch_full_access ?? false,
         codexCliLaunchFullAccess: settings.codex_cli_launch_full_access ?? false,
         syncClaudeModelsToPaseo: settings.sync_claude_models_to_paseo ?? false,
@@ -626,6 +641,24 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
       codex_cli_launch_full_access: enabled,
     };
     await saveSettings(newSettings);
+  },
+
+  setAntigravityProcessRestartMode: async (mode) => {
+    const previousValue = get().antigravityProcessRestartMode;
+    set({ antigravityProcessRestartMode: mode });
+
+    try {
+      const currentSettings = await getSettings();
+      const newSettings: AppSettings = {
+        ...currentSettings,
+        antigravity_process_restart_mode: mode,
+      };
+      await saveSettings(newSettings);
+    } catch (error) {
+      // Keep the selection in sync with the database; the caller shows the error.
+      set({ antigravityProcessRestartMode: previousValue });
+      throw error;
+    }
   },
 
   setSyncClaudeModelsToPaseo: async (enabled) => {

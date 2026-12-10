@@ -112,6 +112,32 @@ pub struct ApplyOfficialAccountResult {
     /// An `agy` / `agy acp` process is running; it keeps the old account and
     /// can write it back into the credential store when its token renews.
     pub cli_running: bool,
+    /// The stop hook ran before the credential write and no `agy` process was
+    /// left afterwards.
+    pub cli_stopped: bool,
+    /// The desktop app was stopped before the write and successfully relaunched
+    /// afterwards.
+    pub desktop_restarted: bool,
+}
+
+/// Live Antigravity process state, used by the manual status/restart commands.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityProcessStatus {
+    pub cli_running: bool,
+    pub desktop_running: bool,
+}
+
+/// Outcome of a manual stop/restart of the running Antigravity processes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityProcessRestartResult {
+    pub cli_stopped: bool,
+    pub desktop_restarted: bool,
+    pub cli_running: bool,
+    /// `false` when the desktop app was restarted: the relaunched instance no
+    /// longer holds the previous configuration.
+    pub desktop_running: bool,
 }
 
 /// Persisted account payload. Unknown fields written by older builds are
@@ -979,6 +1005,53 @@ pub async fn save_local_official_account(
     }
 }
 
+/// Live Antigravity process state for the plugin page.
+pub fn get_process_status() -> AntigravityProcessStatus {
+    AntigravityProcessStatus {
+        cli_running: cli_locator::is_cli_running(),
+        desktop_running: cli_locator::is_desktop_running(),
+    }
+}
+
+/// Stop every running Antigravity process that would keep serving the previous
+/// credential and relaunch the desktop app. Used by the plugin page's manual
+/// restart action; account switching runs the same hooks through
+/// `apply_official_account_with_store`.
+pub fn restart_running_processes() -> Result<AntigravityProcessRestartResult, String> {
+    restart_running_processes_with_hooks(
+        cli_locator::is_cli_running,
+        cli_locator::stop_cli_processes,
+        cli_locator::is_desktop_running,
+        cli_locator::restart_desktop_app,
+    )
+}
+
+fn restart_running_processes_with_hooks(
+    is_cli_running: impl Fn() -> bool,
+    stop_cli: impl Fn() -> bool,
+    is_desktop_running: impl Fn() -> bool,
+    restart_desktop: impl Fn() -> Result<bool, String>,
+) -> Result<AntigravityProcessRestartResult, String> {
+    let cli_stop_attempted = if is_cli_running() { stop_cli() } else { false };
+    let desktop_restarted = if is_desktop_running() {
+        restart_desktop()?
+    } else {
+        false
+    };
+    let cli_running = is_cli_running();
+    let desktop_running = if desktop_restarted {
+        false
+    } else {
+        is_desktop_running()
+    };
+    Ok(AntigravityProcessRestartResult {
+        cli_stopped: cli_stop_attempted && !cli_running,
+        desktop_restarted,
+        cli_running,
+        desktop_running,
+    })
+}
+
 pub async fn apply_official_account(
     db: &SqliteDbState,
     scope: &str,
@@ -987,22 +1060,39 @@ pub async fn apply_official_account(
 ) -> Result<ApplyOfficialAccountResult, String> {
     let _operation = ACCOUNT_OPERATION_LOCK.lock().await;
     login_flow::cancel_pending_for_switch().await;
+    let restart_mode = crate::settings::store::load_settings_from_sqlite_state(db)
+        .map(|settings| settings.antigravity_process_restart_mode)
+        .unwrap_or_else(|_| crate::settings::types::default_antigravity_process_restart_mode());
+    let auto_restart = restart_mode == "auto";
     apply_official_account_with_store(
         db,
         scope,
         app_data_dir,
         account_id,
         &OsCredentialStore,
+        auto_restart,
+        cli_locator::stop_cli_processes,
+        cli_locator::is_cli_running,
+        cli_locator::stop_desktop_processes,
+        cli_locator::launch_desktop_app,
+        cli_locator::is_desktop_running,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_official_account_with_store(
     db: &SqliteDbState,
     scope: &str,
     app_data_dir: &Path,
     account_id: &str,
     credentials: &impl CredentialStore,
+    auto_restart: bool,
+    stop_cli: impl Fn() -> bool,
+    is_cli_running: impl Fn() -> bool,
+    stop_desktop: impl Fn() -> Result<bool, String>,
+    launch_desktop: impl Fn() -> Result<(), String>,
+    is_desktop_running: impl Fn() -> bool,
 ) -> Result<ApplyOfficialAccountResult, String> {
     if is_internal_account_id(account_id) {
         return Err(
@@ -1040,12 +1130,29 @@ async fn apply_official_account_with_store(
         }
     }
 
+    let mut cli_stop_attempted = false;
+    let mut desktop_stopped = false;
     let effective_snapshot = if already_current {
         match live_snapshot {
             Some(snapshot) => snapshot,
             None => stored_snapshot.clone(),
         }
     } else {
+        // The old processes keep their startup account and can overwrite the
+        // new credential when their token renews; stop them before the write in
+        // `auto` mode. A failed desktop stop must not block the switch: the new
+        // credential is still correct for the next launch.
+        if auto_restart {
+            cli_stop_attempted = stop_cli();
+            match stop_desktop() {
+                Ok(stopped) => desktop_stopped = stopped,
+                Err(error) => {
+                    log::warn!(
+                        "Failed to stop Antigravity Desktop before switching accounts: {error}"
+                    );
+                }
+            }
+        }
         // Persist the intent before touching the store; a failed switch keeps
         // this flag so a retry cannot be mistaken for success.
         write_switch_incomplete(db, scope, true)?;
@@ -1074,9 +1181,26 @@ async fn apply_official_account_with_store(
     };
 
     finalize_switch(db, scope, &effective_snapshot, account_id)?;
+    let mut desktop_restarted = false;
+    if desktop_stopped {
+        match launch_desktop() {
+            Ok(()) => desktop_restarted = true,
+            Err(error) => {
+                log::warn!("Failed to relaunch Antigravity Desktop after switching accounts: {error}");
+            }
+        }
+    }
+    let cli_running = is_cli_running();
+    let desktop_running = if desktop_restarted {
+        false
+    } else {
+        is_desktop_running()
+    };
     Ok(ApplyOfficialAccountResult {
-        desktop_running: cli_locator::is_desktop_running(),
-        cli_running: cli_locator::is_cli_running(),
+        desktop_running,
+        cli_running,
+        cli_stopped: cli_stop_attempted && !cli_running,
+        desktop_restarted,
     })
 }
 
@@ -1501,10 +1625,18 @@ mod tests {
             &app_data(temp.path()),
             "B",
             &credentials,
+            false,
+            || false,
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
         )
         .await
         .unwrap();
         assert!(!result.desktop_running);
+        assert!(!result.cli_running);
+        assert!(!result.cli_stopped);
         assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
         assert!(read_account(&db, "B").is_applied);
         assert!(!read_account(&db, "C").is_applied);
@@ -1515,6 +1647,409 @@ mod tests {
             stash::raw_of(&stash_path, stash::UNRECOGNIZED_KEY).as_deref(),
             Some(original.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_mode_reports_running_processes_without_stopping_them() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("default-A"))).unwrap();
+        let stop_cli_called = AtomicBool::new(false);
+        let stop_desktop_called = AtomicBool::new(false);
+        let launch_called = AtomicBool::new(false);
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            false,
+            || {
+                stop_cli_called.store(true, Ordering::SeqCst);
+                true
+            },
+            || true,
+            || {
+                stop_desktop_called.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+            || {
+                launch_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || true,
+        )
+        .await
+        .unwrap();
+
+        // `prompt` / `off` never touch either process; the live state is passed
+        // through so the UI can offer a manual restart.
+        assert!(!stop_cli_called.load(Ordering::SeqCst));
+        assert!(!stop_desktop_called.load(Ordering::SeqCst));
+        assert!(!launch_called.load(Ordering::SeqCst));
+        assert!(result.cli_running);
+        assert!(!result.cli_stopped);
+        assert!(result.desktop_running);
+        assert!(!result.desktop_restarted);
+        assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
+    }
+
+    #[tokio::test]
+    async fn stopping_runs_before_the_credential_write_and_reports_success() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("default-A"))).unwrap();
+        credentials.writes.store(0, Ordering::SeqCst);
+        let stop_called = AtomicBool::new(false);
+        let writes_when_stopped = AtomicUsize::new(usize::MAX);
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            true,
+            || {
+                stop_called.store(true, Ordering::SeqCst);
+                writes_when_stopped.store(
+                    credentials.writes.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                true
+            },
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
+        )
+        .await
+        .unwrap();
+
+        assert!(stop_called.load(Ordering::SeqCst));
+        assert_eq!(
+            writes_when_stopped.load(Ordering::SeqCst),
+            0,
+            "the stop hook must run before the credential store is written"
+        );
+        assert!(credentials.writes.load(Ordering::SeqCst) > 0);
+        assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
+        assert!(!result.cli_running);
+        assert!(result.cli_stopped);
+        assert!(!result.desktop_restarted);
+    }
+
+    #[tokio::test]
+    async fn leftovers_after_stopping_keep_the_cli_warning() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("default-A"))).unwrap();
+        let stop_called = AtomicBool::new(false);
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            true,
+            || {
+                stop_called.store(true, Ordering::SeqCst);
+                true
+            },
+            || true,
+            || Ok(false),
+            || Ok(()),
+            || false,
+        )
+        .await
+        .unwrap();
+
+        assert!(stop_called.load(Ordering::SeqCst));
+        assert!(result.cli_running);
+        assert!(!result.cli_stopped);
+        // A leftover process must not roll back a completed switch.
+        assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
+        assert!(read_account(&db, "B").is_applied);
+    }
+
+    #[tokio::test]
+    async fn an_already_current_account_does_not_stop_or_restart_processes() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("B"))).unwrap();
+        let stop_cli_called = AtomicBool::new(false);
+        let stop_desktop_called = AtomicBool::new(false);
+        let launch_called = AtomicBool::new(false);
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            true,
+            || {
+                stop_cli_called.store(true, Ordering::SeqCst);
+                true
+            },
+            || true,
+            || {
+                stop_desktop_called.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+            || {
+                launch_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || true,
+        )
+        .await
+        .unwrap();
+
+        // Repeatedly clicking the current account must never interrupt it,
+        // even in `auto` mode.
+        assert!(!stop_cli_called.load(Ordering::SeqCst));
+        assert!(!stop_desktop_called.load(Ordering::SeqCst));
+        assert!(!launch_called.load(Ordering::SeqCst));
+        assert!(result.cli_running);
+        assert!(!result.cli_stopped);
+        assert!(result.desktop_running);
+        assert!(!result.desktop_restarted);
+    }
+
+    #[tokio::test]
+    async fn auto_restart_stops_processes_before_the_write_and_relaunches_the_desktop_after() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("default-A"))).unwrap();
+        credentials.writes.store(0, Ordering::SeqCst);
+        let events = Mutex::new(Vec::new());
+        let writes_when_stopped = AtomicUsize::new(usize::MAX);
+        let writes_when_launched = AtomicUsize::new(usize::MAX);
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            true,
+            || {
+                events.lock().unwrap().push("stop_cli");
+                writes_when_stopped.store(
+                    credentials.writes.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                true
+            },
+            || false,
+            || {
+                events.lock().unwrap().push("stop_desktop");
+                writes_when_stopped.store(
+                    credentials.writes.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                Ok(true)
+            },
+            || {
+                events.lock().unwrap().push("launch_desktop");
+                writes_when_launched.store(
+                    credentials.writes.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                Ok(())
+            },
+            || false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &["stop_cli", "stop_desktop", "launch_desktop"]
+        );
+        assert_eq!(
+            writes_when_stopped.load(Ordering::SeqCst),
+            0,
+            "both stops must run before the credential store is written"
+        );
+        assert!(
+            writes_when_launched.load(Ordering::SeqCst) > 0,
+            "the desktop relaunch must run after the credential write"
+        );
+        assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
+        assert!(read_account(&db, "B").is_applied);
+        assert!(result.cli_stopped);
+        assert!(!result.cli_running);
+        assert!(result.desktop_restarted);
+        // A relaunched desktop no longer holds the previous configuration.
+        assert!(!result.desktop_running);
+    }
+
+    #[tokio::test]
+    async fn a_failed_desktop_stop_does_not_block_the_switch() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("default-A"))).unwrap();
+        let launch_called = AtomicBool::new(false);
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            true,
+            || false,
+            || false,
+            || Err("desktop stop failed".to_string()),
+            || {
+                launch_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || true,
+        )
+        .await
+        .unwrap();
+
+        // A process that could not be stopped must not be relaunched; the
+        // switch itself still succeeds.
+        assert!(!launch_called.load(Ordering::SeqCst));
+        assert!(!result.desktop_restarted);
+        assert!(result.desktop_running);
+        assert!(!result.cli_stopped);
+        assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
+        assert!(read_account(&db, "B").is_applied);
+        assert!(!read_switch_incomplete(&db, ANTIGRAVITY_ACCOUNT_SCOPE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_desktop_relaunch_keeps_the_switch_and_reports_the_closed_app() {
+        let _env = crate::coding::test_env::lock();
+        let (db, temp, _root, credentials) = switch_fixture();
+        credentials.replace(Some(&login_snapshot("default-A"))).unwrap();
+
+        let result = apply_official_account_with_store(
+            &db,
+            ANTIGRAVITY_ACCOUNT_SCOPE,
+            &app_data(temp.path()),
+            "B",
+            &credentials,
+            true,
+            || false,
+            || false,
+            || Ok(true),
+            || Err("launch failed".to_string()),
+            || false,
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.desktop_restarted);
+        assert!(!result.desktop_running);
+        assert_eq!(credentials.read().unwrap(), Some(login_snapshot("B")));
+        assert!(read_account(&db, "B").is_applied);
+        assert!(!read_switch_incomplete(&db, ANTIGRAVITY_ACCOUNT_SCOPE).unwrap());
+    }
+
+    #[test]
+    fn restart_running_processes_covers_every_process_combination() {
+        // Nothing running: no hook is called and everything stays quiet.
+        let stop_called = std::cell::Cell::new(false);
+        let restart_called = std::cell::Cell::new(false);
+        let status = restart_running_processes_with_hooks(
+            || false,
+            || {
+                stop_called.set(true);
+                false
+            },
+            || false,
+            || {
+                restart_called.set(true);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(!stop_called.get());
+        assert!(!restart_called.get());
+        assert!(!status.cli_stopped);
+        assert!(!status.desktop_restarted);
+        assert!(!status.cli_running);
+        assert!(!status.desktop_running);
+
+        // Only the CLI: it is stopped and reported as such.
+        let cli_running = std::cell::Cell::new(true);
+        let status = restart_running_processes_with_hooks(
+            || cli_running.get(),
+            || {
+                cli_running.set(false);
+                true
+            },
+            || false,
+            || Ok(true),
+        )
+        .unwrap();
+        assert!(status.cli_stopped);
+        assert!(!status.desktop_restarted);
+        assert!(!status.cli_running);
+        assert!(!status.desktop_running);
+
+        // Only the desktop: restarted, so it is reported as no longer holding
+        // the previous configuration even if the probe still says otherwise.
+        let status = restart_running_processes_with_hooks(|| false, || false, || true, || Ok(true))
+            .unwrap();
+        assert!(!status.cli_stopped);
+        assert!(status.desktop_restarted);
+        assert!(!status.cli_running);
+        assert!(!status.desktop_running);
+
+        // Both: the CLI is stopped first, then the desktop is restarted.
+        let cli_running = std::cell::Cell::new(true);
+        let order = Mutex::new(Vec::new());
+        let status = restart_running_processes_with_hooks(
+            || cli_running.get(),
+            || {
+                order.lock().unwrap().push("stop_cli");
+                cli_running.set(false);
+                true
+            },
+            || true,
+            || {
+                order.lock().unwrap().push("restart_desktop");
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            &["stop_cli", "restart_desktop"]
+        );
+        assert!(status.cli_stopped);
+        assert!(!status.cli_running);
+        assert!(status.desktop_restarted);
+        assert!(!status.desktop_running);
+    }
+
+    #[test]
+    fn a_desktop_restart_failure_is_reported_to_the_caller() {
+        let cli_running = std::cell::Cell::new(true);
+        let stop_called = std::cell::Cell::new(false);
+        let error = restart_running_processes_with_hooks(
+            || cli_running.get(),
+            || {
+                stop_called.set(true);
+                cli_running.set(false);
+                true
+            },
+            || true,
+            || Err("restart failed".to_string()),
+        )
+        .unwrap_err();
+
+        assert_eq!(error, "restart failed");
+        assert!(stop_called.get(), "the CLI stop runs before the desktop restart");
     }
 
     #[tokio::test]
@@ -1545,6 +2080,12 @@ mod tests {
             &app_data(temp.path()),
             "B",
             &credentials,
+            false,
+            || false,
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
         )
         .await
         .unwrap();
@@ -1570,6 +2111,12 @@ mod tests {
             &app_data(temp.path()),
             "B",
             &credentials,
+            false,
+            || false,
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
         )
         .await
         .unwrap_err();
@@ -1594,6 +2141,12 @@ mod tests {
             &app_data(temp.path()),
             "B",
             &credentials,
+            false,
+            || false,
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
         )
         .await
         .is_err());
@@ -1614,6 +2167,12 @@ mod tests {
             &app_data(temp.path()),
             "B",
             &credentials,
+            false,
+            || false,
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
         )
         .await
         .unwrap();
@@ -1644,6 +2203,12 @@ mod tests {
             &app_data(temp.path()),
             "B",
             &credentials,
+            false,
+            || false,
+            || false,
+            || Ok(false),
+            || Ok(()),
+            || false,
         )
         .await
         .unwrap_err();

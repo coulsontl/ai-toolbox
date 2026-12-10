@@ -20,7 +20,9 @@ import ModelFormModal from '@/components/common/ModelFormModal';
 import type { ModelFormCapability } from '@/components/common/ModelFormModal';
 import ProviderConnectivityTestModal from '@/features/coding/shared/providerConnectivity/ProviderConnectivityTestModal';
 import SectionSidebarLayout from '@/components/layout/SectionSidebarLayout/SectionSidebarLayout';
-import SidebarSettingsModal from '@/components/common/SidebarSettingsModal';
+import SidebarSettingsModal, {
+  SettingsSelectRow,
+} from '@/components/common/SidebarSettingsModal';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
 import {
   useProviderListSort,
@@ -33,6 +35,7 @@ import { SessionManagerPanel } from '@/features/coding/shared/sessionManager';
 import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
 import { createAgentPromptApi } from '@/services/agentPromptApi';
 import { useSettingsStore } from '@/stores/settingsStore';
+import type { AntigravityProcessRestartMode } from '@/utils/antigravityProcessRestartMode';
 import { agentModelNpmType } from '../utils/agentModelForm';
 import { localizedNoticeText } from '../utils/agentDiagnostics';
 import { buildPluginSessionDetailPath, resolveAgentId } from '../utils/agentRoute';
@@ -120,6 +123,7 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
     loadAll,
     configVersion,
     official,
+    antigravityProcess,
   } = useAgentCliData(agentId);
 
   // Layered CLIs declare several writable rule files; the shared prompt UI
@@ -131,10 +135,45 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
 
   const [commonConfigOpen, setCommonConfigOpen] = React.useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = React.useState(false);
-  const { sidebarHiddenByPage, setSidebarHidden } = useSettingsStore();
+  const {
+    sidebarHiddenByPage,
+    setSidebarHidden,
+    antigravityProcessRestartMode,
+    setAntigravityProcessRestartMode,
+  } = useSettingsStore();
   // One generic page serves every plugin agent, so they share the same
   // sidebar-visibility preference (key `agent_cli`).
   const sidebarHidden = sidebarHiddenByPage.agent_cli;
+  const [savingAntigravityProcessRestartMode, setSavingAntigravityProcessRestartMode] =
+    React.useState(false);
+  // Only the native Antigravity managed-account driver owns `agy` processes.
+  const antigravityProcessControlAvailable =
+    agent?.capabilities?.officialAccounts?.mode === 'managed'
+    && agent?.capabilities?.officialAccounts?.tool === 'antigravity';
+  const handleAntigravityProcessRestartModeChange = async (
+    mode: AntigravityProcessRestartMode,
+  ) => {
+    if (mode === antigravityProcessRestartMode) {
+      return;
+    }
+    setSavingAntigravityProcessRestartMode(true);
+    try {
+      await setAntigravityProcessRestartMode(mode);
+      // Name the chosen behaviour in the toast: the Select sits in a modal the
+      // user is about to close, so this is the only confirmation they get.
+      const confirmationKey =
+        mode === 'auto'
+          ? 'agentCli.officialAccounts.processRestartModeAutoSaved'
+          : mode === 'off'
+            ? 'agentCli.officialAccounts.processRestartModeOffSaved'
+            : 'agentCli.officialAccounts.processRestartModePromptSaved';
+      message.success(t(confirmationKey));
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSavingAntigravityProcessRestartMode(false);
+    }
+  };
   const [collapsed, setCollapsed] = React.useState(false);
   const [keyword, setKeyword] = React.useState('');
   // Sibling agents that declare the same `storage.providerScope` (the built-in
@@ -178,6 +217,9 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
     setStatus,
     loadAll,
     modelManagement,
+    // After any config write the hook probes old Antigravity processes and
+    // follows `antigravityProcessRestartMode`; it is inert for other agents.
+    onAfterConfigApplied: antigravityProcess.notifyIfProcessesHoldStaleState,
   });
   const modelManager = useAgentModelManager({
     providers,
@@ -562,7 +604,36 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
         onClose={() => setSettingsModalOpen(false)}
         sidebarVisible={!sidebarHidden}
         onSidebarVisibleChange={(visible) => setSidebarHidden('agent_cli', !visible)}
-      />
+      >
+        {antigravityProcessControlAvailable ? (
+          <SettingsSelectRow
+            title={t('agentCli.officialAccounts.processRestartMode')}
+            hint={t('agentCli.officialAccounts.processRestartModeHint')}
+            value={antigravityProcessRestartMode}
+            disabled={savingAntigravityProcessRestartMode}
+            selectWidth={220}
+            options={[
+              {
+                value: 'prompt',
+                label: t('agentCli.officialAccounts.processRestartModePrompt'),
+              },
+              {
+                value: 'auto',
+                label: t('agentCli.officialAccounts.processRestartModeAuto'),
+              },
+              {
+                value: 'off',
+                label: t('agentCli.officialAccounts.processRestartModeOff'),
+              },
+            ]}
+            onChange={(mode) => {
+              void handleAntigravityProcessRestartModeChange(
+                mode as AntigravityProcessRestartMode,
+              );
+            }}
+          />
+        ) : null}
+      </SidebarSettingsModal>
     </SectionSidebarLayout>
   );
 };

@@ -19,6 +19,7 @@ import {
   type AgentCliInfo,
   type AgentOfficialAccount,
   type AgentOfficialAccountsStatus,
+  type AgentOfficialApplyResult,
   type AgentOfficialLoginStart,
 } from '@/services/pluginAgentsApi';
 import type { OfficialAccountPendingAction } from '@/features/coding/shared/officialAccounts';
@@ -26,6 +27,12 @@ import type { OfficialAccountPendingAction } from '@/features/coding/shared/offi
 export interface UseAgentOfficialAccountsOptions {
   agentId: string;
   agent: AgentCliInfo | null;
+  /**
+   * Hands the post-switch outcome to the Antigravity process hook, which owns
+   * the toast / stale-process notification. Omitted by hosts that only need
+   * the plain success toast.
+   */
+  onAntigravitySwitchOutcome?: (result: AgentOfficialApplyResult) => void;
 }
 
 /** The start DTO plus the local deadline the countdown is derived from. */
@@ -45,6 +52,7 @@ interface OfficialLoginSessionState {
 export function useAgentOfficialAccounts({
   agentId,
   agent,
+  onAntigravitySwitchOutcome,
 }: UseAgentOfficialAccountsOptions) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
@@ -443,15 +451,10 @@ export function useAgentOfficialAccounts({
       if (!mountedRef.current) {
         return;
       }
-      if (result.cliRunning && result.desktopRunning) {
-        message.warning(
-          t('agentCli.officialAccounts.switchSuccessRestartCliAndDesktop'),
-          6,
-        );
-      } else if (result.cliRunning) {
-        message.warning(t('agentCli.officialAccounts.switchSuccessRestartCli'), 6);
-      } else if (result.desktopRunning) {
-        message.success(t('agentCli.officialAccounts.switchSuccessRestartDesktop'));
+      // The Antigravity page supplies a process-aware reporter; other hosts
+      // (and non-process drivers) keep the plain success toast.
+      if (onAntigravitySwitchOutcome) {
+        onAntigravitySwitchOutcome(result);
       } else {
         message.success(t('common.success'));
       }

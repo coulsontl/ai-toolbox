@@ -169,12 +169,31 @@ export interface AgentOfficialAccount {
 /** Result of switching the live sign-in to a saved account. */
 export interface AgentOfficialApplyResult {
   /** The Antigravity desktop app is running and needs a restart to pick it up. */
-  desktopRunning?: boolean;
+  desktopRunning: boolean;
   /**
    * A running `agy` / `agy acp` process keeps the old account and can write it
    * back into the system credential store when its token auto-renews.
    */
   cliRunning: boolean;
+  /** An old-process hook ran before the credential write and left no `agy` behind. */
+  cliStopped?: boolean;
+  /** The desktop app was stopped before the write and relaunched afterwards. */
+  desktopRestarted?: boolean;
+}
+
+/** Live Antigravity process state, used by the manual status/restart commands. */
+export interface AntigravityProcessStatus {
+  cliRunning: boolean;
+  desktopRunning: boolean;
+}
+
+/** Outcome of a manual stop/restart of the running Antigravity processes. */
+export interface AntigravityProcessRestartResult {
+  cliStopped: boolean;
+  desktopRestarted: boolean;
+  cliRunning: boolean;
+  /** `false` when the desktop app was restarted: the relaunched instance is clean. */
+  desktopRunning: boolean;
 }
 
 /** Official login flow opened by the backend. */
@@ -598,6 +617,20 @@ export const copyAgentOfficialAccountToken = (
     agentId,
     accountId,
     tokenKind,
+  });
+
+/** Probe whether old `agy` / Antigravity desktop processes are still running. */
+export const getAntigravityProcessStatus = (
+  agentId: string,
+): Promise<AntigravityProcessStatus> =>
+  invoke<AntigravityProcessStatus>('plugins_cli_antigravity_process_status', { agentId });
+
+/** End old `agy` processes and restart the desktop app. */
+export const restartAntigravityProcesses = (
+  agentId: string,
+): Promise<AntigravityProcessRestartResult> =>
+  invoke<AntigravityProcessRestartResult>('plugins_cli_antigravity_restart_processes', {
+    agentId,
   });
 
 /** Primary config file with every gateway-managed field hidden. */

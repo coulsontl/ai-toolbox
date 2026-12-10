@@ -13,6 +13,7 @@ import {
   type AgentTakeoverStatus,
 } from '@/services/pluginAgentsApi';
 import { useAgentOfficialAccounts } from './useAgentOfficialAccounts';
+import { useAntigravityProcessNotice } from './useAntigravityProcessNotice';
 
 /**
  * Agent-scoped data for the generic plugin CLI page: manifest, providers,
@@ -55,7 +56,22 @@ export function useAgentCliData(agentId: string) {
     };
   }, []);
 
-  const official = useAgentOfficialAccounts({ agentId, agent });
+  // Only the native Antigravity managed-account driver owns `agy` / desktop
+  // processes; the hook stays inert (and the page hides the setting) for every
+  // other agent.
+  const antigravityProcessControlAvailable =
+    agent?.capabilities?.officialAccounts?.mode === 'managed'
+    && agent?.capabilities?.officialAccounts?.tool === 'antigravity';
+  const antigravityProcess = useAntigravityProcessNotice({
+    agentId,
+    enabled: antigravityProcessControlAvailable,
+  });
+
+  const official = useAgentOfficialAccounts({
+    agentId,
+    agent,
+    onAntigravitySwitchOutcome: antigravityProcess.handleAccountSwitchProcessOutcome,
+  });
 
   const loadAll = React.useCallback(async (silent = false) => {
     if (!agentId) {
@@ -165,5 +181,6 @@ export function useAgentCliData(agentId: string) {
     loadAll,
     configVersion,
     official,
+    antigravityProcess,
   };
 }

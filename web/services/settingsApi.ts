@@ -6,6 +6,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type { CodexDaemonRestartMode } from '@/types/codex';
+import type { AntigravityProcessRestartMode } from '../utils/antigravityProcessRestartMode';
 
 // Types matching Rust structures
 export interface WebDAVConfig {
@@ -166,6 +167,13 @@ export interface AppSettings {
   opencode_dual_write_reasoning_variant: boolean;
   codex_preserve_official_auth_on_switch: boolean;
   /**
+   * What to do when running `agy` / `agy acp` processes or the Antigravity
+   * desktop app still hold the previous account or config:
+   * `prompt` | `auto` | `off`. The backend already normalises unknown values
+   * to `prompt`.
+   */
+  antigravity_process_restart_mode: AntigravityProcessRestartMode;
+  /**
    * What to do after applying a Codex provider while a process still holds the
    * previous config (issue #443): `prompt` | `auto` | `off`. The backend
    * already normalises unknown values to `prompt`.
@@ -263,6 +271,7 @@ export const defaultSettings: AppSettings = {
   opencode_omo_upgrade_confirmed: false,
   opencode_dual_write_reasoning_variant: false,
   codex_preserve_official_auth_on_switch: false,
+  antigravity_process_restart_mode: 'prompt',
   codex_daemon_restart_mode: 'prompt',
   codex_unified_session_history_enabled: false,
   claude_cli_launch_full_access: false,
