@@ -274,9 +274,19 @@ static CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 /// instead.
 const MAIN_THREAD_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The shared main-thread message-pump serialization lock.
+///
+/// Every subsystem that creates, places or tears down a native webview takes
+/// this lock. It is exported so plugin extension webviews use the exact same
+/// lock as the mini browser: two independent locks would still let one
+/// creation's message pump dispatch the other subsystem's queued work.
+pub(crate) async fn native_webview_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    CREATION_LOCK.lock().await
+}
+
 /// The [`CREATION_LOCK`] as seen from a command that is not creating a webview.
 async fn native_guard() -> tokio::sync::MutexGuard<'static, ()> {
-    CREATION_LOCK.lock().await
+    native_webview_lock().await
 }
 
 /// Wait until the main thread has run every task already queued for it.

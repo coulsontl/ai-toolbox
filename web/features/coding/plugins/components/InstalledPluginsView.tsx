@@ -8,12 +8,14 @@ import {
   Combine,
   Copy,
   Download,
-  FileSearch,
+  FolderLock,
   Layers,
+  ListChecks,
   Loader2,
   PackageCheck,
   PanelsTopLeft,
   PlugZap,
+  Puzzle,
   Power,
   PowerOff,
   RefreshCw,
@@ -53,16 +55,19 @@ import {
   getPluginKindCategory,
   getPluginPageTitle,
   getPluginSummary,
+  getPluginTabTitle,
+  hasExtensionCapabilities,
   isAgentPluginKind,
+  isExtensionPluginKind,
   isMiddlewarePluginKind,
   isPagePluginKind,
   isProviderPluginKind,
-  isReaderPluginKind,
 } from '../utils/pluginFormatters';
+import ExtensionGrantsModal from './ExtensionGrantsModal';
 import PluginIcon from './PluginIcon';
 import styles from './InstalledPluginsView.module.less';
 
-type PluginFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'reader';
+type PluginFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'extension';
 type SortDirection = 'asc' | 'desc';
 
 interface InstalledPluginsViewProps {
@@ -85,6 +90,8 @@ interface InstalledPluginsViewProps {
   onManageAccounts: (providerId?: string) => void;
   onEditOptions: (plugin: InstalledPluginRecord) => void;
   onOpenPage: (pluginId: string, pageId?: string) => void;
+  /** Opens one custom tab in the full-window workbench. */
+  onOpenTab: (pluginId: string, tabId: string) => void;
 }
 
 const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
@@ -106,6 +113,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   onManageAccounts,
   onEditOptions,
   onOpenPage,
+  onOpenTab,
 }) => {
   const { t, i18n } = useTranslation();
   const { message } = App.useApp();
@@ -128,6 +136,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const [uninstallTarget, setUninstallTarget] = React.useState<InstalledPluginRecord | null>(null);
   const [purgeData, setPurgeData] = React.useState(false);
   const [uninstallBusy, setUninstallBusy] = React.useState(false);
+  const [grantsTarget, setGrantsTarget] = React.useState<InstalledPluginRecord | null>(null);
   const [toolsSummary, setToolsSummary] = React.useState<PluginToolsSummaryDto | null>(null);
   const [syncingTools, setSyncingTools] = React.useState(false);
 
@@ -176,7 +185,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       middleware: 0,
       page: 0,
       agent: 0,
-      reader: 0,
+      extension: 0,
     };
     for (const plugin of plugins) {
       const category = getPluginKindCategory(plugin.kind);
@@ -184,15 +193,15 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       if (isMiddlewarePluginKind(category)) next.middleware += 1;
       if (isPagePluginKind(category)) next.page += 1;
       if (isAgentPluginKind(category)) next.agent += 1;
-      if (isReaderPluginKind(category)) next.reader += 1;
+      if (hasExtensionCapabilities(plugin)) next.extension += 1;
     }
     return next;
   }, [plugins]);
 
-  // Pure reader plugins run through a Node sidecar, so an install containing
-  // only readers must not be told that Bun is missing.
+  // Extensions run inside the webview / Node reader path, so an install made
+  // only of them must not be told that Bun is missing.
   const needsBunRuntime = plugins.some(
-    (plugin) => getPluginKindCategory(plugin.kind) !== 'reader',
+    (plugin) => !isExtensionPluginKind(getPluginKindCategory(plugin.kind)),
   );
 
   const filteredPlugins = React.useMemo(() => {
@@ -211,7 +220,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       if (filter === 'agent' && !isAgentPluginKind(category)) {
         return false;
       }
-      if (filter === 'reader' && !isReaderPluginKind(category)) {
+      if (filter === 'extension' && !hasExtensionCapabilities(plugin)) {
         return false;
       }
       if (!needle) {
@@ -482,8 +491,8 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     if (category === 'agent') {
       return t('plugins.kind.agent');
     }
-    if (category === 'reader') {
-      return t('plugins.kind.reader');
+    if (isExtensionPluginKind(category)) {
+      return t('plugins.kind.extension');
     }
     if (category === 'unknown') {
       return t('plugins.kind.unknown');
@@ -504,8 +513,8 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     if (category === 'agent') {
       return <Bot size={12} aria-hidden="true" />;
     }
-    if (category === 'reader') {
-      return <FileSearch size={12} aria-hidden="true" />;
+    if (isExtensionPluginKind(category)) {
+      return <Puzzle size={12} aria-hidden="true" />;
     }
     if (category === 'unknown') {
       return <PackageCheck size={12} aria-hidden="true" />;
@@ -541,7 +550,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     middleware: t('plugins.installed.filter.middleware'),
     page: t('plugins.installed.filter.page'),
     agent: t('plugins.installed.filter.agent'),
-    reader: t('plugins.installed.filter.reader'),
+    extension: t('plugins.installed.filter.extension'),
   };
 
   const uninstallBuiltinAgent =
@@ -601,7 +610,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     <div className={styles.view}>
       <div className={styles.toolbar}>
         <div className={styles.segmented}>
-          {(['all', 'provider', 'middleware', 'page', 'agent', 'reader'] as PluginFilter[]).map((key) => (
+          {(['all', 'provider', 'middleware', 'page', 'agent', 'extension'] as PluginFilter[]).map((key) => (
             <button
               key={key}
               type="button"
@@ -780,6 +789,15 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const updateItem = isBuiltin ? undefined : updateItems[plugin.id];
             const updating = updatingIds.has(plugin.id);
             const openablePages = plugin.enabled ? plugin.pages ?? [] : [];
+            const declaredTabs = plugin.tabs ?? [];
+            const openableTabs = plugin.enabled ? declaredTabs : [];
+            const extensionCapable = hasExtensionCapabilities(plugin);
+            const hasFsAccess = (plugin.fsRoots?.length ?? 0) > 0
+              || (plugin.permissions ?? []).some((permission) => (
+                permission === 'fs:read'
+                || permission === 'fs:write'
+                || permission === 'sqlite:read'
+              ));
             const providerStatuses = plugin.providers.map((provider) => ({
               provider,
               signedIn: accounts.some((account) => account.provider === provider),
@@ -788,6 +806,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const pluginTools = getPluginTools(plugin);
             const readerCount = plugin.readers?.length ?? 0;
             const hasReaderSummary = readerCount > 0;
+            const trayItemCount = plugin.tray?.items?.length ?? 0;
             const showSourceTag =
               plugin.sourceType === 'builtin'
               || plugin.sourceType === 'github'
@@ -802,7 +821,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const hasKindStatus =
               isMiddlewarePluginKind(category)
               || isPagePluginKind(category)
-              || isReaderPluginKind(category);
+              || extensionCapable;
             const summaryFallback = providerStatuses.length > 0 || hasKindStatus
               ? ''
               : getPluginSummary(plugin.summary, i18n.language);
@@ -929,6 +948,42 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                           </button>
                         </Dropdown>
                       ) : null}
+                      {openableTabs.length === 1 ? (
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          onClick={() => onOpenTab(plugin.id, openableTabs[0].id)}
+                        >
+                          <PanelsTopLeft size={14} aria-hidden="true" />
+                          <span>{t('plugins.installed.actions.openWorkbench')}</span>
+                        </button>
+                      ) : openableTabs.length > 1 ? (
+                        <Dropdown
+                          trigger={['click']}
+                          menu={{
+                            items: openableTabs.map((tab) => ({
+                              key: tab.id,
+                              label: getPluginTabTitle(tab, i18n.language),
+                            })),
+                            onClick: ({ key }) => onOpenTab(plugin.id, key),
+                          }}
+                        >
+                          <button type="button" className={styles.textButton}>
+                            <PanelsTopLeft size={14} aria-hidden="true" />
+                            <span>{t('plugins.installed.actions.openWorkbench')}</span>
+                          </button>
+                        </Dropdown>
+                      ) : null}
+                      {hasFsAccess ? (
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          onClick={() => setGrantsTarget(plugin)}
+                        >
+                          <FolderLock size={14} aria-hidden="true" />
+                          <span>{t('plugins.installed.actions.grants')}</span>
+                        </button>
+                      ) : null}
                       {isBuiltin ? null : (
                         <button
                           type="button"
@@ -1035,11 +1090,35 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                           })}
                         </span>
                       ) : null}
-                      {hasReaderSummary || isReaderPluginKind(category) ? (
+                      {declaredTabs.length > 0 ? (
+                        <span className={styles.statusItem}>
+                          <PanelsTopLeft size={12} aria-hidden="true" />
+                          {t('plugins.installed.tabsSummary', {
+                            count: declaredTabs.length,
+                          })}
+                        </span>
+                      ) : null}
+                      {trayItemCount > 0 ? (
+                        <span className={styles.statusItem}>
+                          <ListChecks size={12} aria-hidden="true" />
+                          {t('plugins.installed.traySummary', {
+                            count: trayItemCount,
+                          })}
+                        </span>
+                      ) : null}
+                      {hasReaderSummary ? (
                         <span className={styles.statusItem}>
                           {t('plugins.installed.readerSummary', { count: readerCount })}
                         </span>
                       ) : null}
+                      {isExtensionPluginKind(category)
+                        && declaredTabs.length === 0
+                        && readerCount === 0
+                        && trayItemCount === 0 ? (
+                          <span className={styles.statusItem}>
+                            {t('plugins.installed.extensionSummary')}
+                          </span>
+                        ) : null}
                       {summaryFallback ? (
                         <span className={styles.statusSummary} title={summaryFallback}>
                           {summaryFallback}
@@ -1068,7 +1147,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                 version: bunStatus.version ?? bunStatus.expectedVersion,
               })
               : t('plugins.installed.bunMissing')
-            : t('plugins.installed.readerBunNotRequired')}
+            : t('plugins.installed.extensionBunNotRequired')}
         </span>
         <span className={styles.statusBarActions}>
           <button type="button" className={styles.statusBarButton} onClick={onOpenRuntime}>
@@ -1130,6 +1209,12 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
           )}
         </div>
       </Modal>
+
+      <ExtensionGrantsModal
+        open={Boolean(grantsTarget)}
+        plugin={grantsTarget}
+        onClose={() => setGrantsTarget(null)}
+      />
     </div>
   );
 };

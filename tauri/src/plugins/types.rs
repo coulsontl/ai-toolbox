@@ -23,9 +23,10 @@ pub enum PluginKind {
     /// A package that only adds a CLI agent (`magpie.agent`). It runs in the
     /// rquickjs agent sandbox and never starts Bun.
     Agent,
-    /// A package that only contributes read-only source readers
-    /// (`aiToolbox.readers`). Readers run in a short-lived sidecar worker.
-    Reader,
+    /// A host extension: custom top-bar tabs (`aiToolbox.tabs`), read-only
+    /// source readers (`aiToolbox.readers`) and the file / SQLite / network /
+    /// webview capabilities those tabs may use.
+    Extension,
     #[default]
     Unknown,
 }
@@ -38,7 +39,7 @@ impl PluginKind {
             Self::Both => "both",
             Self::Page => "page",
             Self::Agent => "agent",
-            Self::Reader => "reader",
+            Self::Extension => "extension",
             Self::Unknown => "unknown",
         }
     }
@@ -52,7 +53,7 @@ impl PluginKind {
             "both" => Self::Both,
             "page" => Self::Page,
             "agent" => Self::Agent,
-            "reader" => Self::Reader,
+            "extension" => Self::Extension,
             _ => Self::Unknown,
         }
     }
@@ -199,6 +200,223 @@ impl PluginReaderManifest {
         }
         targets
     }
+}
+
+/// One custom top-bar tab a plugin declares (`aiToolbox.tabs[]`).
+///
+/// `entry_file` and `icon_file` are package-relative paths with forward
+/// slashes. The installer rejects absolute paths, `..`, and anything that
+/// resolves outside the package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginTabManifest {
+    /// Lower-case letters, digits and dashes (`^[a-z0-9][a-z0-9-]{0,39}$`).
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    pub entry_file: String,
+    #[serde(default)]
+    pub icon_file: Option<String>,
+    #[serde(default = "default_true")]
+    pub keep_alive: bool,
+}
+
+impl Default for PluginTabManifest {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            titles: BTreeMap::new(),
+            entry_file: String::new(),
+            icon_file: None,
+            keep_alive: true,
+        }
+    }
+}
+
+/// One item of a plugin's system-tray shortcut menu (`aiToolbox.tray.items[]`).
+///
+/// The manifest form and the runtime `setItems` form share this shape; the
+/// installer validates both through the same rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTrayMenuItem {
+    /// `item` | `check` | `separator` | `submenu`. `type` is accepted as an
+    /// alias so manifests can use either spelling.
+    #[serde(default = "default_tray_item_kind", alias = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub checked: bool,
+    /// `openTab` | `openWindow` | `event`.
+    #[serde(default = "default_tray_action")]
+    pub action: String,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub open_tab: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Nested items of a `submenu`; at most one level below the top level.
+    #[serde(default)]
+    pub children: Vec<PluginTrayMenuItem>,
+}
+
+impl Default for PluginTrayMenuItem {
+    fn default() -> Self {
+        Self {
+            kind: default_tray_item_kind(),
+            id: String::new(),
+            title: String::new(),
+            titles: BTreeMap::new(),
+            enabled: true,
+            checked: false,
+            action: default_tray_action(),
+            tab_id: None,
+            open_tab: false,
+            url: None,
+            profile: None,
+            width: None,
+            height: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+/// A plugin's system-tray shortcut menu (`aiToolbox.tray`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTrayManifest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub items: Vec<PluginTrayMenuItem>,
+}
+
+/// The tray menu a plugin currently shows: a runtime `setItems` override when
+/// one exists, otherwise its static `aiToolbox.tray` manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionTrayItemsSnapshot {
+    /// `dynamic` | `manifest` | `none`.
+    pub source: String,
+    pub title: String,
+    pub titles: BTreeMap<String, String>,
+    pub items: Vec<PluginTrayMenuItem>,
+}
+
+/// One custom tab of an enabled plugin, ready for the host's top bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RegisteredPluginTab {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub package_name: String,
+    pub plugin_version: String,
+    pub plugin_icon: String,
+    pub tab_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    /// The tab icon as `data:<mime>;base64,...`, when it exists and is small.
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub fs_roots: Vec<PluginDeclaredFsRoot>,
+    #[serde(default)]
+    pub net_allow_hosts: Vec<String>,
+}
+
+/// One directory or file a plugin asks the user to grant (`aiToolbox.fsRoots[]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginDeclaredFsRoot {
+    /// Lower-case letters, digits, dashes and underscores
+    /// (`^[a-z0-9][a-z0-9_-]{0,39}$`).
+    pub id: String,
+    /// Absolute path or a `~`-prefixed path, as declared by the package.
+    pub path: String,
+    /// `dir` | `file`.
+    pub kind: String,
+    /// `read` | `readwrite`.
+    pub mode: String,
+    pub label: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    pub reason: String,
+}
+
+impl Default for PluginDeclaredFsRoot {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            path: String::new(),
+            kind: "dir".to_string(),
+            mode: "read".to_string(),
+            label: String::new(),
+            labels: BTreeMap::new(),
+            reason: String::new(),
+        }
+    }
+}
+
+/// One approved directory or file grant, persisted in
+/// `<app_data>/plugins/extension-grants.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtensionFsGrant {
+    pub id: String,
+    pub plugin_id: String,
+    /// `declared` | `picked`.
+    pub source: String,
+    #[serde(default)]
+    pub declared_id: Option<String>,
+    /// `dir` | `file`.
+    pub kind: String,
+    /// `read` | `readwrite`.
+    pub mode: String,
+    /// Canonical absolute path at approval time.
+    pub path: String,
+    pub label: String,
+    pub granted_at: String,
+}
+
+/// One declared root plus its live status, for the permissions UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeclaredFsRootStatus {
+    pub id: String,
+    pub path: String,
+    pub kind: String,
+    pub mode: String,
+    pub label: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    pub reason: String,
+    pub exists: bool,
+    pub approved: bool,
+    #[serde(default)]
+    pub grant_id: Option<String>,
 }
 
 /// One action of an enabled plugin, ready for the host's menus.
@@ -420,6 +638,12 @@ pub struct PluginContributions {
     /// Whether the package declared at least one valid `aiToolbox.readers` entry.
     #[serde(default)]
     pub has_readers: bool,
+    /// Whether the package declared at least one valid `aiToolbox.tabs` entry.
+    #[serde(default)]
+    pub has_tabs: bool,
+    /// Whether the package declared a non-empty `aiToolbox.tray` menu.
+    #[serde(default)]
+    pub has_tray: bool,
     /// Whether the package declared a valid `privacyModels` launcher. The
     /// launcher itself is kept even while inference is not implemented yet.
     #[serde(default)]
@@ -470,7 +694,22 @@ pub struct InstalledPluginRecord {
     /// Read-only source readers the package declares (`aiToolbox.readers`).
     #[serde(default)]
     pub readers: Vec<PluginReaderManifest>,
-    /// Reads the package asks its pages to be granted (`magpie.permissions`).
+    /// Custom top-bar tabs the package declares (`aiToolbox.tabs`).
+    #[serde(default)]
+    pub tabs: Vec<PluginTabManifest>,
+    /// System-tray shortcut menu the package declares (`aiToolbox.tray`).
+    #[serde(default)]
+    pub tray: Option<PluginTrayManifest>,
+    /// Directories and files the package asks the user to grant
+    /// (`aiToolbox.fsRoots`).
+    #[serde(default)]
+    pub fs_roots: Vec<PluginDeclaredFsRoot>,
+    /// Hosts the package may reach through the host's network proxy
+    /// (`aiToolbox.net.allowHosts`).
+    #[serde(default)]
+    pub net_allow_hosts: Vec<String>,
+    /// Reads the package asks its pages to be granted (`magpie.permissions`
+    /// merged with `aiToolbox.permissions`).
     #[serde(default)]
     pub permissions: Vec<String>,
     /// Capability matrix resolved from the package manifest.
@@ -491,13 +730,25 @@ pub struct InstalledPluginRecord {
 }
 
 impl InstalledPluginRecord {
-    /// A package that is only UI: it has no provider entry, no asynchronous
-    /// gateway hooks and no page declares a local service, so nothing of it
-    /// belongs in the Bun host.
+    /// A package that is only UI: it has no provider entry, no middleware, no
+    /// asynchronous gateway hooks and no page declares a local service, so
+    /// nothing of it belongs in the Bun host.
+    ///
+    /// Custom tabs and reader-only packages count as UI here: they must never
+    /// start Bun just because an option or an install reload ran.
     pub fn is_page_only(&self) -> bool {
+        let has_ui = !self.pages.is_empty()
+            || !self.panels.is_empty()
+            || !self.tabs.is_empty()
+            || !self.readers.is_empty()
+            || self
+                .tray
+                .as_ref()
+                .is_some_and(|tray| !tray.items.is_empty());
         !self.has_provider_entry
             && !self.contributions.has_hooks
-            && (!self.pages.is_empty() || !self.panels.is_empty())
+            && self.middleware_entry.trim().is_empty()
+            && has_ui
             && self.pages.iter().all(|page| page.service_port.is_none())
     }
 }
@@ -847,6 +1098,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_tray_item_kind() -> String {
+    "item".to_string()
+}
+
+fn default_tray_action() -> String {
+    "event".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,8 +1130,8 @@ mod tests {
             json!("page")
         );
         assert_eq!(
-            serde_json::to_value(PluginKind::Reader).unwrap(),
-            json!("reader")
+            serde_json::to_value(PluginKind::Extension).unwrap(),
+            json!("extension")
         );
         assert_eq!(
             serde_json::to_value(PluginKind::Unknown).unwrap(),
@@ -887,9 +1146,135 @@ mod tests {
         assert_eq!(PluginKind::Page.as_str(), "page");
         assert_eq!(
             PluginKind::from_listing_kind("READER"),
-            PluginKind::Reader
+            PluginKind::Unknown
         );
-        assert_eq!(PluginKind::Reader.as_str(), "reader");
+        assert_eq!(
+            PluginKind::from_listing_kind("extension"),
+            PluginKind::Extension
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginKind>(json!("extension")).unwrap(),
+            PluginKind::Extension
+        );
+        assert!(serde_json::from_value::<PluginKind>(json!("reader")).is_err());
+        assert_eq!(PluginKind::Extension.as_str(), "extension");
+    }
+
+    #[test]
+    fn reader_is_no_longer_a_plugin_kind() {
+        let record = serde_json::from_value::<InstalledPluginRecord>(json!({
+            "id": "old-reader",
+            "spec": "old-reader",
+            "packageName": "old-reader",
+            "displayName": "Old Reader",
+            "version": "1.0.0",
+            "kind": "reader",
+            "enabled": true,
+            "sourceType": "local"
+        }));
+        assert!(record.is_err());
+    }
+
+    #[test]
+    fn tab_and_fs_declarations_default_safely() {
+        let tab: PluginTabManifest = serde_json::from_value(json!({
+            "id": "board",
+            "title": "Board",
+            "entryFile": "tab/index.html"
+        }))
+        .unwrap();
+        assert!(tab.keep_alive);
+        assert!(tab.icon_file.is_none());
+        assert!(tab.titles.is_empty());
+
+        let root: PluginDeclaredFsRoot = serde_json::from_value(json!({
+            "id": "notes",
+            "path": "~/Notes"
+        }))
+        .unwrap();
+        assert_eq!(root.kind, "dir");
+        assert_eq!(root.mode, "read");
+
+        let tab = PluginTabManifest {
+            id: "board".to_string(),
+            title: "Board".to_string(),
+            titles: BTreeMap::from([("zh".to_string(), "看板".to_string())]),
+            entry_file: "tab/index.html".to_string(),
+            icon_file: Some("tab/icon.svg".to_string()),
+            keep_alive: false,
+        };
+        let value = serde_json::to_value(&tab).unwrap();
+        assert_eq!(value["entryFile"], "tab/index.html");
+        assert_eq!(value["iconFile"], "tab/icon.svg");
+        assert_eq!(value["keepAlive"], false);
+        assert!(value.get("entry_file").is_none());
+
+        let registered = RegisteredPluginTab {
+            plugin_id: "demo".to_string(),
+            plugin_name: "Demo".to_string(),
+            package_name: "demo".to_string(),
+            plugin_version: "1.0.0".to_string(),
+            plugin_icon: "demo".to_string(),
+            tab_id: "board".to_string(),
+            title: "Board".to_string(),
+            titles: BTreeMap::new(),
+            icon_data_url: None,
+            keep_alive: true,
+            permissions: vec!["fs:read".to_string()],
+            fs_roots: vec![root.clone()],
+            net_allow_hosts: vec!["api.example.com".to_string()],
+        };
+        let value = serde_json::to_value(&registered).unwrap();
+        assert_eq!(value["tabId"], "board");
+        assert_eq!(value["fsRoots"][0]["id"], "notes");
+        assert_eq!(value["netAllowHosts"][0], "api.example.com");
+
+        let grant = ExtensionFsGrant {
+            id: "declared:notes".to_string(),
+            plugin_id: "demo".to_string(),
+            source: "declared".to_string(),
+            declared_id: Some("notes".to_string()),
+            kind: "dir".to_string(),
+            mode: "read".to_string(),
+            path: "/home/demo/Notes".to_string(),
+            label: "Notes".to_string(),
+            granted_at: "2026-12-10T00:00:00Z".to_string(),
+        };
+        let value = serde_json::to_value(&grant).unwrap();
+        assert_eq!(value["pluginId"], "demo");
+        assert_eq!(value["declaredId"], "notes");
+        assert_eq!(value["grantedAt"], "2026-12-10T00:00:00Z");
+    }
+
+    #[test]
+    fn extension_only_records_never_reach_the_bun_host() {
+        let mut record = InstalledPluginRecord {
+            tabs: vec![PluginTabManifest {
+                id: "board".to_string(),
+                entry_file: "tab/index.html".to_string(),
+                ..PluginTabManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        assert!(record.is_page_only());
+
+        record.tabs.clear();
+        record.readers.push(PluginReaderManifest {
+            id: "reader".to_string(),
+            protocol_version: 1,
+            runtime: "node".to_string(),
+            entry: "reader.js".to_string(),
+            capabilities: vec!["discover".to_string()],
+            supports: Vec::new(),
+        });
+        assert!(record.is_page_only());
+
+        record.middleware_entry = "entry.middleware.js".to_string();
+        assert!(!record.is_page_only());
+
+        record.middleware_entry.clear();
+        record.has_provider_entry = true;
+        assert!(!record.is_page_only());
     }
 
     #[test]
@@ -956,6 +1341,8 @@ mod tests {
             has_replaces: true,
             has_agent: false,
             has_readers: false,
+            has_tabs: false,
+            has_tray: false,
             has_privacy_models: true,
             privacy_models: Some(PluginPrivacyModelsLauncher {
                 command: "node".to_string(),
@@ -1075,6 +1462,10 @@ mod tests {
             actions: Vec::new(),
             panels: Vec::new(),
             readers: Vec::new(),
+            tabs: Vec::new(),
+            tray: None,
+            fs_roots: Vec::new(),
+            net_allow_hosts: Vec::new(),
             permissions: Vec::new(),
             contributions: PluginContributions::default(),
             sort_order: None,
@@ -1150,13 +1541,13 @@ mod tests {
             "packageName": "demo",
             "displayName": "Demo",
             "version": "1.0.0",
-            "kind": "reader",
+            "kind": "extension",
             "enabled": true,
             "sourceType": "local",
             "readers": [value]
         }))
         .unwrap();
-        assert_eq!(record.kind, PluginKind::Reader);
+        assert_eq!(record.kind, PluginKind::Extension);
         assert_eq!(record.readers.len(), 1);
         assert!(!record.contributions.has_readers);
 

@@ -22,6 +22,8 @@ import { McpButton } from '@/features/coding/mcp';
 import { ImageButton } from '@/features/coding/image';
 import { GatewayButton } from '@/features/coding/gateway';
 import { PluginsButton } from '@/features/coding/plugins';
+import { ensureExtensionTrayClickListener } from '@/features/coding/plugins/utils/extensionTrayEvents';
+import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import { MiniBrowserButton } from '@/features/mini-browser';
 import KeepAliveOutlet from '@/components/layout/KeepAliveOutlet';
@@ -86,6 +88,13 @@ const MainLayout: React.FC = () => {
   // SSH modal state
   const [sshModalOpen, setSSHModalOpen] = React.useState(false);
 
+  // Tray clicks for extension plugins are emitted while this window may still
+  // be navigating to /workbench. Keep one window-wide listener mounted so the
+  // event is queued instead of lost before the frame handshakes and subscribes.
+  React.useEffect(() => {
+    void ensureExtensionTrayClickListener().catch(() => undefined);
+  }, []);
+
   // Listen for WSL settings open event
   React.useEffect(() => {
     const handleOpenWSLSettings = () => setWslModalOpen(true);
@@ -148,6 +157,9 @@ const MainLayout: React.FC = () => {
   const isGatewayPage = location.pathname.startsWith('/gateway');
   const isPluginsPage = location.pathname.startsWith('/plugins');
   const isImagePage = location.pathname.startsWith('/images');
+  // Plugin custom tabs fill the normal coding chrome: the top bar stays visible
+  // and highlights the routed tab. They only look like standalone pages.
+  const isWorkbenchPage = location.pathname.startsWith('/workbench');
   // The embedded browser workbench is a standalone page of its own now; it is
   // reached from the toolbar entry and keeps its own route.
   const isMiniBrowserPage = location.pathname.startsWith('/mini-browser');
@@ -195,13 +207,22 @@ const MainLayout: React.FC = () => {
     [pluginAgentTabs],
   );
 
-  // Get coding module's subTabs, gated by visibility settings. Plugin agent
-  // tabs are positioned by `visibleTabs` when it has a slot for them and are
-  // appended at the end otherwise.
+  // Custom workbench tabs (`tab:*`) are runtime declarations too: installing
+  // or enabling a plugin tab adds its entry without a static MODULES change.
+  const { subTabs: pluginCustomTabs, ready: pluginCustomTabsReady } =
+    usePluginCustomTabs();
+  // Get coding module's subTabs, gated by visibility settings. Both plugin CLI
+  // agent tabs (`agent:*`) and custom workbench tabs (`tab:*`) are positioned
+  // by `visibleTabs` when it has a slot for them and are appended at the end
+  // otherwise.
   const codingModule = MODULES.find((m) => m.key === 'coding');
+  const pluginDynamicTabs = React.useMemo(
+    () => [...agentTabs, ...pluginCustomTabs],
+    [agentTabs, pluginCustomTabs],
+  );
   const subTabs = React.useMemo(
-    () => resolveOrderedCodingSubTabs(codingModule?.subTabs || [], agentTabs, visibleTabs),
-    [agentTabs, codingModule?.subTabs, visibleTabs]
+    () => resolveOrderedCodingSubTabs(codingModule?.subTabs || [], pluginDynamicTabs, visibleTabs),
+    [codingModule?.subTabs, pluginDynamicTabs, visibleTabs]
   );
 
   // Current active tab key
@@ -211,8 +232,13 @@ const MainLayout: React.FC = () => {
         return tab.key;
       }
     }
+    // An unknown or disabled workbench tab shows its own empty state; do not
+    // claim that the first coding tab is active.
+    if (isWorkbenchPage) {
+      return '';
+    }
     return subTabs[0]?.key || '';
-  }, [location.pathname, subTabs]);
+  }, [isWorkbenchPage, location.pathname, subTabs]);
 
   // Redirect to first visible tab when current path is a hidden coding tab
   React.useEffect(() => {
@@ -228,6 +254,10 @@ const MainLayout: React.FC = () => {
     }
 
     if (isStandalonePage) return;
+    // The workbench renders its own empty state for an unknown or disabled
+    // tab; redirecting here would flash the empty state away before the reader
+    // can act on it.
+    if (isWorkbenchPage) return;
     const isOnVisibleTab = subTabs.some(
       (tab) => location.pathname === tab.path || location.pathname.startsWith(`${tab.path}/`),
     );
@@ -235,12 +265,25 @@ const MainLayout: React.FC = () => {
       // A tray click that is still resolving owns the route; restoring the
       // last tab here would immediately navigate away from it.
       if (trayNavigationPendingRef.current) return;
+      // The persisted tab may be a plugin custom tab whose lookup has not
+      // settled yet; wait for it instead of falling back to the first tab.
+      if (currentSubTab?.startsWith('tab:') && !pluginCustomTabsReady) return;
       // Cold boot (window rebuild or app restart): prefer the last active
       // coding tab persisted by appStore over the first visible tab.
       const restoredPath = resolveInitialTabPath(location.pathname, PAGE_ROUTES, subTabs, currentSubTab);
       navigate(restoredPath ?? subTabs[0].path, { replace: true });
     }
-  }, [currentSubTab, isStandalonePage, location.pathname, navigate, routeChrome, subTabs, visibleTabs]);
+  }, [
+    currentSubTab,
+    isStandalonePage,
+    isWorkbenchPage,
+    location.pathname,
+    navigate,
+    pluginCustomTabsReady,
+    routeChrome,
+    subTabs,
+    visibleTabs,
+  ]);
 
   React.useEffect(() => {
     if (!isImagePage || isImageVisible) {
@@ -363,6 +406,8 @@ const MainLayout: React.FC = () => {
                             <Zhipu.Color size={16} className={styles.tabIconColor} />
                           ) : tab.key.startsWith('agent:') ? (
                             tab.icon ?? <RobotOutlined className={styles.tabIconColor} />
+                          ) : tab.key.startsWith('tab:') ? (
+                            tab.icon ?? null
                           ) : TAB_ICONS[tab.key] ? (
                             <img src={TAB_ICONS[tab.key]} className={styles.tabIcon} alt="" />
                           ) : null}

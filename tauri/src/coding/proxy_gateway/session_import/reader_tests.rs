@@ -213,7 +213,7 @@ fn reader_fixture_with_supports(
             package_name: plugin_id.clone(),
             display_name: "Session Import Reader".to_string(),
             version: "1.0.0".to_string(),
-            kind: PluginKind::Reader,
+            kind: PluginKind::Extension,
             enabled: true,
             source_type: "local".to_string(),
             local_path: package_root.to_string_lossy().to_string(),

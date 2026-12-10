@@ -4,6 +4,8 @@ import test from 'node:test';
 import {
   buildCodingTabOrder,
   isPluginAgentTabKey,
+  isPluginCustomTabKey,
+  isPluginDynamicTabKey,
   rebuildVisibleTabsAfterCodingReorder,
   rebuildVisibleTabsAfterCodingToggle,
   resolveOrderedCodingSubTabs,
@@ -19,6 +21,18 @@ test('isPluginAgentTabKey only matches the agent tab prefix', () => {
   assert.equal(isPluginAgentTabKey('agent:foo'), true);
   assert.equal(isPluginAgentTabKey('agent'), false);
   assert.equal(isPluginAgentTabKey('opencode'), false);
+});
+
+test('isPluginCustomTabKey only matches the custom tab prefix', () => {
+  assert.equal(isPluginCustomTabKey('tab:demo:notes'), true);
+  assert.equal(isPluginCustomTabKey('tab'), false);
+  assert.equal(isPluginCustomTabKey('agent:foo'), false);
+});
+
+test('isPluginDynamicTabKey matches both plugin tab families', () => {
+  assert.equal(isPluginDynamicTabKey('agent:foo'), true);
+  assert.equal(isPluginDynamicTabKey('tab:demo:notes'), true);
+  assert.equal(isPluginDynamicTabKey('opencode'), false);
 });
 
 test('resolveOrderedCodingSubTabs appends plugin tabs that have no visible slot', () => {
@@ -192,4 +206,159 @@ test('rebuildVisibleTabsAfterCodingToggle keeps a temporarily disabled plugin sl
   );
 
   assert.deepEqual(visibleTabs, ['opencode', 'agent:foo', 'agent:old', 'claudecode']);
+});
+
+test('resolveOrderedCodingSubTabs orders custom workbench tabs with agent tabs', () => {
+  const ordered = resolveOrderedCodingSubTabs(
+    BUILTIN_TABS,
+    [pluginTab('agent:foo'), pluginTab('tab:demo:notes')],
+    ['opencode', 'tab:demo:notes', 'agent:foo', 'codex'],
+  );
+
+  assert.deepEqual(keysOf(ordered), ['opencode', 'tab:demo:notes', 'agent:foo', 'codex']);
+});
+
+test('resolveOrderedCodingSubTabs appends unlisted custom tabs after unlisted agent tabs', () => {
+  const ordered = resolveOrderedCodingSubTabs(
+    BUILTIN_TABS,
+    [pluginTab('agent:foo'), pluginTab('tab:demo:notes')],
+    ['opencode', 'claudecode'],
+  );
+
+  assert.deepEqual(keysOf(ordered), [
+    'opencode',
+    'claudecode',
+    'agent:foo',
+    'tab:demo:notes',
+  ]);
+});
+
+test('resolveOrderedCodingSubTabs drops stale custom tab keys left in visibleTabs', () => {
+  const ordered = resolveOrderedCodingSubTabs(
+    BUILTIN_TABS,
+    [pluginTab('tab:demo:notes')],
+    ['opencode', 'tab:removed:page', 'claudecode'],
+  );
+
+  assert.deepEqual(keysOf(ordered), ['opencode', 'claudecode', 'tab:demo:notes']);
+});
+
+test('buildCodingTabOrder appends a newly enabled custom tab', () => {
+  const order = buildCodingTabOrder(
+    ['opencode', 'claudecode'],
+    ['agent:foo', 'tab:demo:notes'],
+    ['opencode', 'agent:foo', 'claudecode'],
+    ['opencode', 'agent:foo', 'claudecode'],
+  );
+
+  assert.deepEqual(order, ['opencode', 'agent:foo', 'claudecode', 'tab:demo:notes']);
+});
+
+test('buildCodingTabOrder keeps previousOrder while a custom tab is closed or opened', () => {
+  const builtin = ['opencode', 'claudecode', 'codex'];
+  const previousOrder = ['opencode', 'tab:demo:notes', 'claudecode', 'codex'];
+  const visibleTabs = ['opencode', 'tab:demo:notes', 'claudecode'];
+
+  const closed = buildCodingTabOrder(
+    builtin,
+    ['tab:demo:notes'],
+    ['opencode', 'tab:demo:notes', 'claudecode'],
+    previousOrder,
+  );
+  assert.deepEqual(closed, previousOrder);
+
+  const opened = buildCodingTabOrder(
+    builtin,
+    ['tab:demo:notes'],
+    [...visibleTabs, 'codex'],
+    previousOrder,
+  );
+  assert.deepEqual(opened, previousOrder);
+});
+
+test('buildCodingTabOrder restores a temporarily disabled custom tab to its slot', () => {
+  const builtin = ['opencode', 'claudecode'];
+  const visibleTabs = ['opencode', 'tab:demo:notes', 'claudecode'];
+  const previousOrder = ['opencode', 'tab:demo:notes', 'claudecode'];
+
+  const whileDisabled = buildCodingTabOrder(builtin, [], visibleTabs, previousOrder);
+  assert.deepEqual(whileDisabled, ['opencode', 'claudecode']);
+
+  const reEnabled = buildCodingTabOrder(
+    builtin,
+    ['tab:demo:notes'],
+    visibleTabs,
+    whileDisabled,
+  );
+  assert.deepEqual(reEnabled, ['opencode', 'tab:demo:notes', 'claudecode']);
+});
+
+test('rebuildVisibleTabsAfterCodingReorder persists a custom tab dragged between built-ins', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingReorder(
+    ['opencode', 'tab:demo:notes', 'agent:foo', 'claudecode'],
+    ['opencode', 'claudecode', 'miniBrowser'],
+    ['opencode', 'claudecode'],
+    ['agent:foo', 'tab:demo:notes'],
+    ['miniBrowser', 'gateway'],
+  );
+
+  assert.deepEqual(visibleTabs, [
+    'opencode',
+    'tab:demo:notes',
+    'agent:foo',
+    'claudecode',
+    'miniBrowser',
+  ]);
+});
+
+test('rebuildVisibleTabsAfterCodingReorder keeps the slot of a temporarily disabled custom tab', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingReorder(
+    ['opencode', 'tab:demo:notes', 'claudecode'],
+    ['opencode', 'tab:old:page', 'claudecode'],
+    ['opencode', 'claudecode'],
+    ['tab:demo:notes'],
+    [],
+  );
+
+  assert.deepEqual(visibleTabs, ['opencode', 'tab:demo:notes', 'tab:old:page', 'claudecode']);
+});
+
+test('rebuildVisibleTabsAfterCodingReorder preserves custom tab positions while reordering built-ins', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingReorder(
+    ['claudecode', 'opencode', 'tab:demo:notes'],
+    ['opencode', 'tab:demo:notes', 'claudecode', 'gateway'],
+    ['opencode', 'claudecode'],
+    ['tab:demo:notes'],
+    ['gateway'],
+  );
+
+  assert.deepEqual(visibleTabs, ['claudecode', 'opencode', 'tab:demo:notes', 'gateway']);
+});
+
+test('rebuildVisibleTabsAfterCodingToggle does not write unsorted custom tabs into visibleTabs', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingToggle(
+    ['opencode', 'tab:demo:notes', 'claudecode'],
+    ['opencode'],
+    'claudecode',
+    true,
+    ['opencode', 'claudecode'],
+    ['tab:demo:notes'],
+    [],
+  );
+
+  assert.deepEqual(visibleTabs, ['opencode', 'claudecode']);
+});
+
+test('rebuildVisibleTabsAfterCodingToggle keeps a sorted custom slot while toggling a built-in tab', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingToggle(
+    ['opencode', 'tab:demo:notes', 'claudecode'],
+    ['opencode', 'tab:demo:notes'],
+    'claudecode',
+    true,
+    ['opencode', 'claudecode'],
+    ['tab:demo:notes'],
+    [],
+  );
+
+  assert.deepEqual(visibleTabs, ['opencode', 'tab:demo:notes', 'claudecode']);
 });

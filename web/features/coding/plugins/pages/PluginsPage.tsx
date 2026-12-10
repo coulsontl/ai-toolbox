@@ -59,6 +59,7 @@ import {
   getPluginsAccountsPath,
   getPluginsCustomPagePath,
   getPluginsPathForTab,
+  getPluginsWorkbenchPath,
   isPluginsPath,
   rememberLastPluginsPath,
   resolvePluginsRoute,
@@ -888,6 +889,7 @@ const PluginsPage: React.FC = () => {
                 onManageAccounts={(providerId) => navigate(getPluginsAccountsPath(providerId))}
                 onEditOptions={setOptionsTarget}
                 onOpenPage={(pluginId, pageId) => navigate(getPluginsCustomPagePath(pluginId, pageId))}
+                onOpenTab={(pluginId, tabId) => navigate(getPluginsWorkbenchPath(pluginId, tabId))}
               />
             </div>
           ) : null}

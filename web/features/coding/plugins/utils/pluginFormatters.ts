@@ -1,4 +1,5 @@
 import type {
+  InstalledPluginRecord,
   PluginKind,
   PluginProviderModel,
   PluginProviderRow,
@@ -65,6 +66,12 @@ export const getPluginPageTitle = (
   const titles = page.titles ?? {};
   return titles[language] || titles[language.split('-')[0]] || page.title;
 };
+
+/** A tab title uses the same language fallback as a page title. */
+export const getPluginTabTitle = (
+  tab: { title: string; titles?: Record<string, string> | null },
+  language: string,
+): string => getPluginPageTitle(tab, language);
 
 const SECRET_HEADER = /\b((?:authorization|set-cookie|cookie)["']?\s*[:=]\s*["']?)([^\s"'][^\r\n"']*)/gi;
 const SECRET_ASSIGNMENT = /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|code|key)["']?\s*[:=]\s*["']?)([^\s"',;&]{6,})(["']?)/gi;
@@ -340,8 +347,8 @@ export const getPluginKindCategory = (kind: string | null | undefined): PluginKi
   if (normalized === 'agent') {
     return 'agent';
   }
-  if (normalized === 'reader') {
-    return 'reader';
+  if (normalized === 'extension') {
+    return 'extension';
   }
   if (normalized === 'unknown') {
     return 'unknown';
@@ -359,7 +366,22 @@ export const isPagePluginKind = (kind: PluginKind): boolean => kind === 'page';
 
 export const isAgentPluginKind = (kind: PluginKind): boolean => kind === 'agent';
 
-export const isReaderPluginKind = (kind: PluginKind): boolean => kind === 'reader';
+export const isExtensionPluginKind = (kind: PluginKind): boolean =>
+  kind === 'extension';
+
+/**
+ * Whether an installed record belongs in the unified Extension category. A
+ * package can keep a provider/page kind and still declare tabs or readers, so
+ * capabilities are checked in addition to the normalized kind.
+ */
+export const hasExtensionCapabilities = (
+  plugin: Pick<InstalledPluginRecord, 'kind' | 'tabs' | 'readers' | 'contributions' | 'tray'>,
+): boolean =>
+  isExtensionPluginKind(getPluginKindCategory(plugin.kind))
+  || (plugin.tabs?.length ?? 0) > 0
+  || (plugin.readers?.length ?? 0) > 0
+  || Boolean(plugin.contributions?.hasTray)
+  || Boolean(plugin.tray?.items?.length);
 
 /** Human-readable protocol name from an AI SDK package (`@ai-sdk/anthropic`). */
 export const getProtocolLabel = (npm: string): string => {

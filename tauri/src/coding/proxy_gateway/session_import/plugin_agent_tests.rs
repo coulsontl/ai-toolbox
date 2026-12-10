@@ -795,7 +795,7 @@ fn install_agent_reader_worker_plugin(db: &SqliteDbState, root: &Path) -> String
             package_name: plugin_id.clone(),
             display_name: "Mock Agent Reader".to_string(),
             version: "1.0.0".to_string(),
-            kind: crate::plugins::types::PluginKind::Reader,
+            kind: crate::plugins::types::PluginKind::Extension,
             enabled: true,
             source_type: "local".to_string(),
             local_path: package.to_string_lossy().to_string(),

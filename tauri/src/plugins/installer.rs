@@ -24,8 +24,9 @@ use super::paths::PluginPaths;
 use super::store;
 use super::types::{
     empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
-    PluginKind, PluginPageManifest, PluginPanelManifest, PluginPrivacyModelsLauncher,
-    PluginReaderManifest, PluginReaderSupport,
+    PluginDeclaredFsRoot, PluginKind, PluginPageManifest, PluginPanelManifest,
+    PluginPrivacyModelsLauncher, PluginReaderManifest, PluginReaderSupport, PluginTabManifest,
+    PluginTrayMenuItem, PluginTrayManifest,
 };
 
 /// Single-file middleware entries Magpie accepts, in match order.
@@ -41,11 +42,26 @@ const HOOKS_FILE_SUFFIXES: [&str; 4] = [".hooks.js", ".hooks.mjs", ".hooks.ts", 
 /// agent sandbox, never in Bun.
 const AGENT_FILE_SUFFIXES: [&str; 2] = [".agent.js", ".agent.mjs"];
 /// How many actions one plugin may add, matching Magpie's `maxActions`.
-const MAX_ACTIONS: usize = 8;
+const MAX_ACTIONS: usize = 32;
 /// How many panels one plugin may add, matching Magpie's `maxPanels`.
-const MAX_PANELS: usize = 8;
+const MAX_PANELS: usize = 32;
 /// How many read-only source readers one package may declare.
-const MAX_READERS: usize = 8;
+const MAX_READERS: usize = 32;
+/// How many custom top-bar tabs one package may declare.
+const MAX_TABS: usize = 32;
+/// How many declared directories/files one package may ask for.
+const MAX_FS_ROOTS: usize = 64;
+/// How many outbound hosts one package may allow-list.
+const MAX_NET_ALLOW_HOSTS: usize = 256;
+/// How many items one package's system-tray menu may declare, nested levels
+/// included.
+pub(crate) const MAX_TRAY_ITEMS: usize = 64;
+/// Longest tray item / menu title, in characters.
+const MAX_TRAY_TITLE_CHARS: usize = 120;
+/// Kinds a tray menu item may take.
+const TRAY_ITEM_KINDS: [&str; 4] = ["item", "check", "separator", "submenu"];
+/// Actions a clickable tray item may take.
+const TRAY_ACTIONS: [&str; 3] = ["openTab", "openWindow", "event"];
 /// Capabilities a reader may declare (protocol v1).
 const READER_CAPABILITIES: [&str; 3] = ["discover", "stat", "read"];
 /// Runtimes a reader worker may run on.
@@ -251,6 +267,10 @@ pub struct PackageInspection {
     pub actions: Vec<PluginActionManifest>,
     pub panels: Vec<PluginPanelManifest>,
     pub readers: Vec<PluginReaderManifest>,
+    pub tabs: Vec<PluginTabManifest>,
+    pub tray: Option<PluginTrayManifest>,
+    pub fs_roots: Vec<PluginDeclaredFsRoot>,
+    pub net_allow_hosts: Vec<String>,
     pub permissions: Vec<String>,
     pub contributions: PluginContributions,
     pub options: Value,
@@ -259,13 +279,22 @@ pub struct PackageInspection {
 }
 
 impl PackageInspection {
-    /// A package that only contributes UI (pages/panels): no provider entry,
-    /// no asynchronous gateway hooks, and no page declaring a local service,
-    /// so installing it must not start Bun.
+    /// A package that only contributes UI (pages/panels/tabs/readers): no
+    /// provider entry, no middleware, no asynchronous gateway hooks, and no
+    /// page declaring a local service, so installing it must not start Bun.
     pub fn is_page_only(&self) -> bool {
+        let has_ui = !self.pages.is_empty()
+            || !self.panels.is_empty()
+            || !self.tabs.is_empty()
+            || !self.readers.is_empty()
+            || self
+                .tray
+                .as_ref()
+                .is_some_and(|tray| !tray.items.is_empty());
         !self.has_provider_entry
             && !self.contributions.has_hooks
-            && (!self.pages.is_empty() || !self.panels.is_empty())
+            && self.middleware_entry.trim().is_empty()
+            && has_ui
             && self.pages.iter().all(|page| page.service_port.is_none())
     }
 }
@@ -368,8 +397,52 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
             path.display()
         );
     }
-    let permissions = dedupe_strings(magpie_string_array(&magpie, "permissions"));
-    let contributions = package_contributions(&magpie, path, !readers.is_empty());
+    let (tabs, tab_errors) = parse_tabs(path, package.ai_toolbox.as_ref());
+    for error in &tab_errors {
+        log::warn!(
+            "Skipping a tab declaration in plugin '{}': {error}",
+            path.display()
+        );
+    }
+    let (tray, tray_errors) = parse_tray(package.ai_toolbox.as_ref());
+    for error in &tray_errors {
+        log::warn!(
+            "Skipping the tray menu in plugin '{}': {error}",
+            path.display()
+        );
+    }
+    let has_tray = tray
+        .as_ref()
+        .is_some_and(|tray| !tray.items.is_empty());
+    let (fs_roots, fs_root_errors) = parse_fs_roots(package.ai_toolbox.as_ref());
+    for error in &fs_root_errors {
+        log::warn!(
+            "Skipping an fsRoots declaration in plugin '{}': {error}",
+            path.display()
+        );
+    }
+    let net_allow_hosts = parse_net_allow_hosts(package.ai_toolbox.as_ref());
+    // Both permission namespaces grant the same host capabilities; Magpie's
+    // spelling stays first so its declaration order is preserved.
+    let mut permissions = magpie_string_array(&magpie, "permissions");
+    if let Some(ai_permissions) = package
+        .ai_toolbox
+        .as_ref()
+        .and_then(|value| value.get("permissions"))
+        .and_then(Value::as_array)
+    {
+        permissions.extend(
+            ai_permissions
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        );
+    }
+    let permissions = dedupe_strings(permissions);
+    let contributions =
+        package_contributions(&magpie, path, !readers.is_empty(), !tabs.is_empty(), has_tray);
     let has_hooks = contributions.has_hooks;
 
     // A provider package with gateway hooks is `Both` (it serves a provider
@@ -384,20 +457,38 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         // Agent-only packages never need Bun; a package that also serves a
         // provider or middleware keeps that kind and still exposes the agent.
         (false, false, false) if contributions.has_agent => PluginKind::Agent,
+        // Tabs, readers and tray menus are host extensions. A package that
+        // also declares a Magpie page or panel is still an Extension: the tab
+        // UI wins, and the page keeps working beside it.
+        (false, false, false) if !tabs.is_empty() || !readers.is_empty() || has_tray => {
+            PluginKind::Extension
+        }
         (false, false, false) if !pages.is_empty() || !panels.is_empty() => PluginKind::Page,
-        // A package with no other host contribution is a reader package.
-        (false, false, false) if !readers.is_empty() => PluginKind::Reader,
         (false, false, false) => PluginKind::Unknown,
     };
 
-    // A package whose only declared capability was an invalid reader would
-    // otherwise collapse into the generic "not a plugin" error. Name the
-    // reader problems instead so the install dialog can explain them.
+    // A package whose only declared capability was an invalid reader or tab
+    // would otherwise collapse into the generic "not a plugin" error. Name
+    // the problems instead so the install dialog can explain them.
     if kind == PluginKind::Unknown && !reader_errors.is_empty() {
         return Err(format!(
             "Invalid aiToolbox.readers declarations in '{}': {}",
             path.display(),
             reader_errors.join("; ")
+        ));
+    }
+    if kind == PluginKind::Unknown && !tab_errors.is_empty() {
+        return Err(format!(
+            "Invalid aiToolbox.tabs declarations in '{}': {}",
+            path.display(),
+            tab_errors.join("; ")
+        ));
+    }
+    if kind == PluginKind::Unknown && !tray_errors.is_empty() {
+        return Err(format!(
+            "Invalid aiToolbox.tray declaration in '{}': {}",
+            path.display(),
+            tray_errors.join("; ")
         ));
     }
 
@@ -434,6 +525,10 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         actions,
         panels,
         readers,
+        tabs,
+        tray,
+        fs_roots,
+        net_allow_hosts,
         permissions,
         contributions,
         options: magpie
@@ -510,6 +605,8 @@ fn package_contributions(
     magpie: &Value,
     dir: &Path,
     has_readers: bool,
+    has_tabs: bool,
+    has_tray: bool,
 ) -> PluginContributions {
     let hooks_marker = magpie_entry(magpie, "hooks");
     let hooks_entry = hooks_marker
@@ -548,6 +645,8 @@ fn package_contributions(
         has_replaces,
         has_agent,
         has_readers,
+        has_tabs,
+        has_tray,
         has_privacy_models,
         privacy_models,
         unsupported_features,
@@ -1131,6 +1230,437 @@ fn normalize_reader_entry(value: &str) -> String {
     trimmed.to_string()
 }
 
+/// Every custom top-bar tab a package declares (`aiToolbox.tabs`).
+///
+/// A malformed entry is skipped and the reason is collected; like readers, the
+/// caller turns those reasons into a named install error when the package has
+/// no other capability left.
+fn parse_tabs(root: &Path, ai_toolbox: Option<&Value>) -> (Vec<PluginTabManifest>, Vec<String>) {
+    let Some(tabs) = ai_toolbox.and_then(|value| value.get("tabs")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(entries) = tabs.as_array() else {
+        return (
+            Vec::new(),
+            vec!["aiToolbox.tabs must be an array".to_string()],
+        );
+    };
+
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    let mut used_ids = HashSet::new();
+    for (index, entry) in entries.iter().take(MAX_TABS).enumerate() {
+        match parse_tab(root, entry) {
+            Ok(tab) => {
+                if !used_ids.insert(tab.id.clone()) {
+                    errors.push(format!(
+                        "aiToolbox.tabs[{}]: duplicate tab id '{}'",
+                        index, tab.id
+                    ));
+                    continue;
+                }
+                parsed.push(tab);
+            }
+            Err(error) => errors.push(format!("aiToolbox.tabs[{index}]: {error}")),
+        }
+    }
+    (parsed, errors)
+}
+
+fn parse_tab(root: &Path, raw: &Value) -> Result<PluginTabManifest, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "the entry must be an object".to_string())?;
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_valid_tab_id(id) {
+        return Err(format!(
+            "invalid tab id '{id}' (expected ^[a-z0-9][a-z0-9-]{{0,39}}$)"
+        ));
+    }
+
+    let entry = object
+        .get("entry")
+        .or_else(|| object.get("entryFile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("tab '{id}' does not name its entry file"))?;
+    let entry_file = normalize_relative_path(entry);
+    resolve_page_entry(root, &entry_file)
+        .map_err(|error| format!("tab '{id}' entry '{entry_file}': {error}"))?;
+
+    let icon_file = object
+        .get("icon")
+        .or_else(|| object.get("iconFile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_relative_path)
+        .map(|icon| {
+            resolve_page_icon(root, &icon)
+                .map_err(|error| format!("tab '{id}' icon '{icon}': {error}"))?;
+            Ok::<String, String>(icon)
+        })
+        .transpose()?;
+
+    Ok(PluginTabManifest {
+        id: id.to_string(),
+        title: trimmed_string(object.get("title")),
+        titles: page_titles(object.get("titles")),
+        entry_file,
+        icon_file,
+        keep_alive: object
+            .get("keepAlive")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+/// A tab id: lower-case letters, digits and dashes, starting with a letter or
+/// digit, at most 40 characters (the same rule as Magpie action ids).
+fn is_valid_tab_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 40 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && bytes[0].is_ascii_alphanumeric()
+}
+
+/// The system-tray shortcut menu a package declares (`aiToolbox.tray`).
+///
+/// A malformed menu is collected like a reader or tab error: a package with
+/// no other capability turns it into a named install error, while a mixed
+/// package keeps working without its tray menu.
+fn parse_tray(ai_toolbox: Option<&Value>) -> (Option<PluginTrayManifest>, Vec<String>) {
+    let Some(raw) = ai_toolbox.and_then(|value| value.get("tray")) else {
+        return (None, Vec::new());
+    };
+    let mut tray = match serde_json::from_value::<PluginTrayManifest>(raw.clone()) {
+        Ok(tray) => tray,
+        Err(error) => {
+            return (
+                None,
+                vec![format!("aiToolbox.tray is invalid: {error}")],
+            )
+        }
+    };
+    normalise_tray_items(&mut tray.items);
+    if let Err(error) = validate_tray_items(&tray.items) {
+        return (None, vec![format!("aiToolbox.tray: {error}")]);
+    }
+    (Some(tray), Vec::new())
+}
+
+/// Trim the user-facing strings of a tray menu in place. Both the manifest
+/// and the runtime `setItems` path use this before the shared validation.
+pub(crate) fn normalise_tray_items(items: &mut [PluginTrayMenuItem]) {
+    for item in items {
+        item.kind = item.kind.trim().to_string();
+        item.id = item.id.trim().to_string();
+        item.title = item.title.trim().to_string();
+        item.action = item.action.trim().to_string();
+        item.tab_id = item
+            .tab_id
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        item.url = item
+            .url
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        item.profile = item
+            .profile
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        normalise_tray_items(&mut item.children);
+    }
+}
+
+/// Validate one tray menu. Shared by manifest parsing and the runtime
+/// `setItems` command so both paths enforce the same shape.
+///
+/// Rules: at most [`MAX_TRAY_ITEMS`] items including nested ones, at most one
+/// `submenu` level below the top level, non-empty titles up to
+/// [`MAX_TRAY_TITLE_CHARS`] characters, unique ids on `item` / `check`
+/// entries, and an `openWindow` action whose URL is a valid `http`/`https`
+/// address.
+pub(crate) fn validate_tray_items(items: &[PluginTrayMenuItem]) -> Result<(), String> {
+    let mut total = 0usize;
+    let mut used_ids = HashSet::new();
+    validate_tray_level(items, 1, None, &mut total, &mut used_ids)
+}
+
+fn validate_tray_level(
+    items: &[PluginTrayMenuItem],
+    depth: usize,
+    parent: Option<&str>,
+    total: &mut usize,
+    used_ids: &mut HashSet<String>,
+) -> Result<(), String> {
+    for (index, item) in items.iter().enumerate() {
+        let path = match parent {
+            Some(parent) => format!("{parent}.children[{index}]"),
+            None => format!("items[{index}]"),
+        };
+        *total += 1;
+        if *total > MAX_TRAY_ITEMS {
+            return Err(format!(
+                "a tray menu may declare at most {MAX_TRAY_ITEMS} items"
+            ));
+        }
+        if !TRAY_ITEM_KINDS.contains(&item.kind.as_str()) {
+            return Err(format!(
+                "{path}: unknown kind '{}' (expected item, check, separator or submenu)",
+                item.kind
+            ));
+        }
+        if item.kind == "separator" {
+            if !item.children.is_empty() {
+                return Err(format!("{path}: a separator cannot have children"));
+            }
+            continue;
+        }
+        if item.title.is_empty() {
+            return Err(format!("{path}: a {} item needs a title", item.kind));
+        }
+        if item.title.chars().count() > MAX_TRAY_TITLE_CHARS {
+            return Err(format!(
+                "{path}: the title exceeds {MAX_TRAY_TITLE_CHARS} characters"
+            ));
+        }
+        if item.kind == "submenu" {
+            if depth >= 2 {
+                return Err(format!(
+                    "{path}: submenus nest at most two levels"
+                ));
+            }
+            validate_tray_level(&item.children, depth + 1, Some(&path), total, used_ids)?;
+            continue;
+        }
+        if !item.children.is_empty() {
+            return Err(format!(
+                "{path}: only a submenu item may have children"
+            ));
+        }
+        if !is_valid_fs_root_id(&item.id) {
+            return Err(format!(
+                "{path}: invalid item id '{}' (expected ^[a-z0-9][a-z0-9_-]{{0,39}}$)",
+                item.id
+            ));
+        }
+        if !used_ids.insert(item.id.clone()) {
+            return Err(format!("{path}: duplicate item id '{}'", item.id));
+        }
+        if !TRAY_ACTIONS.contains(&item.action.as_str()) {
+            return Err(format!(
+                "{path}: unknown action '{}' (expected openTab, openWindow or event)",
+                item.action
+            ));
+        }
+        if item.action == "openWindow" {
+            let url = item
+                .url
+                .as_deref()
+                .ok_or_else(|| format!("{path}: an openWindow item needs a url"))?;
+            crate::mini_browser::normalise_browser_url(url)
+                .map_err(|error| format!("{path}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Every directory/file a package asks the user to grant (`aiToolbox.fsRoots`).
+fn parse_fs_roots(ai_toolbox: Option<&Value>) -> (Vec<PluginDeclaredFsRoot>, Vec<String>) {
+    let Some(roots) = ai_toolbox.and_then(|value| value.get("fsRoots")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(entries) = roots.as_array() else {
+        return (
+            Vec::new(),
+            vec!["aiToolbox.fsRoots must be an array".to_string()],
+        );
+    };
+
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    let mut used_ids = HashSet::new();
+    for (index, entry) in entries.iter().take(MAX_FS_ROOTS).enumerate() {
+        match parse_fs_root(entry) {
+            Ok(root) => {
+                if !used_ids.insert(root.id.clone()) {
+                    errors.push(format!(
+                        "aiToolbox.fsRoots[{}]: duplicate root id '{}'",
+                        index, root.id
+                    ));
+                    continue;
+                }
+                parsed.push(root);
+            }
+            Err(error) => errors.push(format!("aiToolbox.fsRoots[{index}]: {error}")),
+        }
+    }
+    (parsed, errors)
+}
+
+fn parse_fs_root(raw: &Value) -> Result<PluginDeclaredFsRoot, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "the entry must be an object".to_string())?;
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_valid_fs_root_id(id) {
+        return Err(format!(
+            "invalid root id '{id}' (expected ^[a-z0-9][a-z0-9_-]{{0,39}}$)"
+        ));
+    }
+
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if path.is_empty() {
+        return Err(format!("root '{id}' does not name a path"));
+    }
+    if path.len() > 4096 {
+        return Err(format!("root '{id}' path exceeds 4096 bytes"));
+    }
+    if path.contains('\0') || path.chars().any(char::is_control) {
+        return Err(format!("root '{id}' path contains control characters"));
+    }
+
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("dir");
+    if kind != "dir" && kind != "file" {
+        return Err(format!(
+            "root '{id}' declares invalid kind '{kind}' (expected dir or file)"
+        ));
+    }
+
+    let mode = object
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("read");
+    if mode != "read" && mode != "readwrite" {
+        return Err(format!(
+            "root '{id}' declares invalid mode '{mode}' (expected read or readwrite)"
+        ));
+    }
+
+    Ok(PluginDeclaredFsRoot {
+        id: id.to_string(),
+        path: path.to_string(),
+        kind: kind.to_string(),
+        mode: mode.to_string(),
+        label: trimmed_string(object.get("label")),
+        labels: page_titles(object.get("labels")),
+        reason: trimmed_string(object.get("reason")),
+    })
+}
+
+fn is_valid_fs_root_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(*byte, b'_' | b'-')
+        })
+        && bytes[0].is_ascii_alphanumeric()
+}
+
+/// Hosts a package may reach through the host's network proxy
+/// (`aiToolbox.net.allowHosts`).
+fn parse_net_allow_hosts(ai_toolbox: Option<&Value>) -> Vec<String> {
+    let Some(entries) = ai_toolbox
+        .and_then(|value| value.get("net"))
+        .and_then(|value| value.get("allowHosts"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut hosts: Vec<String> = Vec::new();
+    for (index, entry) in entries.iter().take(MAX_NET_ALLOW_HOSTS).enumerate() {
+        let Some(raw) = entry.as_str() else {
+            log::warn!("Skipping aiToolbox.net.allowHosts[{index}]: not a string");
+            continue;
+        };
+        match normalize_allow_host(raw) {
+            Some(host) => {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            None => log::warn!(
+                "Skipping aiToolbox.net.allowHosts[{index}]: invalid host '{raw}'"
+            ),
+        }
+    }
+    hosts.truncate(MAX_NET_ALLOW_HOSTS);
+    hosts
+}
+
+/// Normalize one allow-list entry: lower-case, trimmed, a bare hostname, a
+/// `*.domain` wildcard, or an IP literal. Empty strings, bare `*`, scheme
+/// prefixes and paths are refused.
+pub(crate) fn normalize_allow_host(raw: &str) -> Option<String> {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host == "*"
+        || host.contains("://")
+        || host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host.contains('@')
+    {
+        return None;
+    }
+    if let Some(domain) = host.strip_prefix("*.") {
+        return is_valid_hostname(domain).then_some(host);
+    }
+    if is_valid_hostname(&host) || host.parse::<std::net::IpAddr>().is_ok() {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+/// A DNS hostname: dot-separated labels of letters, digits and inner dashes.
+pub(crate) fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
 /// Resolve a reader entry to a canonical regular file inside `plugin_root`.
 ///
 /// Unlike page entries, the declared path must already use forward slashes;
@@ -1639,6 +2169,10 @@ fn record_from_inspection(
         actions: inspection.actions,
         panels: inspection.panels,
         readers: inspection.readers,
+        tabs: inspection.tabs,
+        tray: inspection.tray,
+        fs_roots: inspection.fs_roots,
+        net_allow_hosts: inspection.net_allow_hosts,
         permissions: inspection.permissions,
         contributions: inspection.contributions,
         options: inspection.options,
@@ -1822,6 +2356,10 @@ pub fn refresh_installed_plugins(
                     actions: inspection.actions,
                     panels: inspection.panels,
                     readers: inspection.readers,
+                    tabs: inspection.tabs,
+                    tray: inspection.tray,
+                    fs_roots: inspection.fs_roots,
+                    net_allow_hosts: inspection.net_allow_hosts,
                     permissions: inspection.permissions,
                     contributions: inspection.contributions,
                     summary: inspection.summary,
@@ -2401,7 +2939,7 @@ mod tests {
         let inspection = inspect_installed_package(&plugin).unwrap();
         let ids: Vec<&str> = inspection.actions.iter().map(|a| a.id.as_str()).collect();
         // Invalid ids, an unknown menu and the repeated id are skipped, and a
-        // repeated id does not consume one of the eight slots.
+        // repeated id does not consume one of the cap's slots.
         assert_eq!(ids, vec!["refresh", "agent-tool", "1st"]);
         assert_eq!(inspection.actions[0].menu, "provider");
         assert_eq!(
@@ -2422,10 +2960,10 @@ mod tests {
     }
 
     #[test]
-    fn actions_are_capped_at_eight_per_plugin() {
+    fn actions_are_capped_at_the_configured_limit() {
         let root = tempfile::tempdir().unwrap();
         let plugin = root.path().join("many-actions");
-        let actions = (0..12)
+        let actions = (0..MAX_ACTIONS + 4)
             .map(|index| format!(r#"{{"id":"action-{index}","menu":"agent"}}"#))
             .collect::<Vec<_>>()
             .join(",");
@@ -2439,7 +2977,10 @@ mod tests {
 
         let inspection = inspect_installed_package(&plugin).unwrap();
         assert_eq!(inspection.actions.len(), MAX_ACTIONS);
-        assert_eq!(inspection.actions[7].id, "action-7");
+        assert_eq!(
+            inspection.actions[MAX_ACTIONS - 1].id,
+            format!("action-{}", MAX_ACTIONS - 1)
+        );
     }
 
     #[test]
@@ -2499,10 +3040,10 @@ mod tests {
     }
 
     #[test]
-    fn panels_are_capped_at_eight_per_plugin() {
+    fn panels_are_capped_at_the_configured_limit() {
         let root = tempfile::tempdir().unwrap();
         let plugin = root.path().join("many-panels");
-        let panels = (0..12)
+        let panels = (0..MAX_PANELS + 4)
             .map(|_| r#"{"slot":"usage","file":"panel.html"}"#)
             .collect::<Vec<_>>()
             .join(",");
@@ -2514,7 +3055,10 @@ mod tests {
 
         let inspection = inspect_installed_package(&plugin).unwrap();
         assert_eq!(inspection.panels.len(), MAX_PANELS);
-        assert_eq!(inspection.panels[7].id, "usage-8");
+        assert_eq!(
+            inspection.panels[MAX_PANELS - 1].id,
+            format!("usage-{MAX_PANELS}")
+        );
     }
 
     #[test]
@@ -2869,7 +3413,7 @@ mod tests {
         );
 
         let inspection = inspect_installed_package(&dir).unwrap();
-        assert_eq!(inspection.kind, PluginKind::Reader);
+        assert_eq!(inspection.kind, PluginKind::Extension);
         assert!(inspection.contributions.has_readers);
         assert!(!inspection.has_provider_entry);
         assert!(inspection.providers.is_empty());
@@ -2926,7 +3470,7 @@ mod tests {
             "",
         );
         let inspection = inspect_installed_package(&mixed).unwrap();
-        assert_eq!(inspection.kind, PluginKind::Reader);
+        assert_eq!(inspection.kind, PluginKind::Extension);
         assert_eq!(inspection.readers.len(), 1);
         assert_eq!(inspection.readers[0].id, "good");
 
@@ -3053,7 +3597,7 @@ mod tests {
             "",
         );
         let inspection = inspect_installed_package(&package).unwrap();
-        assert_eq!(inspection.kind, PluginKind::Reader);
+        assert_eq!(inspection.kind, PluginKind::Extension);
 
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
         let paths = PluginPaths::new(root.path().join("appdata"));
@@ -3073,5 +3617,356 @@ mod tests {
         .unwrap();
 
         assert!(host.host_plugin_items().unwrap().is_empty());
+    }
+
+    fn write_extension_package(dir: &Path, ai_toolbox: &str, extra: &str) {
+        fs::create_dir_all(dir.join("tab")).unwrap();
+        fs::write(dir.join("tab/index.html"), "<html></html>").unwrap();
+        fs::write(dir.join("tab/icon.svg"), "<svg></svg>").unwrap();
+        write_package(
+            dir,
+            &format!(
+                r#"{{"name":"board-extension","version":"1.0.0","aiToolbox":{ai_toolbox}{extra}}}"#
+            ),
+        );
+    }
+
+    #[test]
+    fn parses_tabs_fs_roots_and_network_hosts_and_classifies_an_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("board-extension");
+        write_extension_package(
+            &dir,
+            r##"{
+                "tabs": [
+                    {"id":"board","title":"Board","titles":{"zh":"看板"},
+                     "entry":"tab/index.html","icon":"tab/icon.svg"},
+                    {"id":"plain","entry":"tab/index.html","keepAlive":false},
+                    {"id":"Bad Id","entry":"tab/index.html"},
+                    {"id":"escape","entry":"../outside.html"},
+                    {"id":"board","entry":"tab/index.html"}
+                ],
+                "permissions": ["fs:read", "net:fetch", "fs:read"],
+                "fsRoots": [
+                    {"id":"notes","path":"~/Notes","kind":"dir","mode":"read",
+                     "label":"Notes","reason":"Search my notes"},
+                    {"id":"single","path":"/tmp/single.txt","kind":"file","mode":"readwrite"},
+                    {"id":"bad id","path":"/tmp"},
+                    {"id":"bad-kind","path":"/tmp","kind":"symlink"},
+                    {"id":"bad-mode","path":"/tmp","mode":"write"}
+                ],
+                "net": {"allowHosts": [
+                    "API.Example.com", "*.widgets.example.com", "127.0.0.1",
+                    "::1", "*", "http://evil.example", "bad host", ""
+                ]}
+            }"##,
+            r#","magpie":{"permissions":["fs:read","usage:summary"]}"#,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.contributions.has_tabs);
+        assert!(!inspection.contributions.has_readers);
+        assert!(inspection.is_page_only());
+        assert_eq!(inspection.tabs.len(), 2);
+        assert_eq!(inspection.tabs[0].id, "board");
+        assert_eq!(inspection.tabs[0].entry_file, "tab/index.html");
+        assert_eq!(
+            inspection.tabs[0].icon_file.as_deref(),
+            Some("tab/icon.svg")
+        );
+        assert!(inspection.tabs[0].keep_alive);
+        assert_eq!(inspection.tabs[0].titles["zh"], "看板");
+        assert_eq!(inspection.tabs[1].id, "plain");
+        assert!(!inspection.tabs[1].keep_alive);
+
+        assert_eq!(
+            inspection.permissions,
+            vec![
+                "fs:read".to_string(),
+                "usage:summary".to_string(),
+                "net:fetch".to_string()
+            ]
+        );
+        assert_eq!(inspection.fs_roots.len(), 2);
+        assert_eq!(inspection.fs_roots[0].id, "notes");
+        assert_eq!(inspection.fs_roots[0].kind, "dir");
+        assert_eq!(inspection.fs_roots[0].mode, "read");
+        assert_eq!(inspection.fs_roots[1].kind, "file");
+        assert_eq!(inspection.fs_roots[1].mode, "readwrite");
+        assert_eq!(
+            inspection.net_allow_hosts,
+            vec![
+                "api.example.com".to_string(),
+                "*.widgets.example.com".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string()
+            ]
+        );
+
+        // The same declarations survive a record round-trip (old records did
+        // not have these fields, so they must also default cleanly).
+        let record = record_from_inspection(
+            "board-extension".to_string(),
+            dir.to_string_lossy().to_string(),
+            "local",
+            None,
+            dir.to_string_lossy().to_string(),
+            inspection,
+        );
+        assert_eq!(record.tabs.len(), 2);
+        assert_eq!(record.fs_roots.len(), 2);
+        assert_eq!(record.net_allow_hosts.len(), 4);
+        assert!(record.is_page_only());
+    }
+
+    #[test]
+    fn extension_tabs_win_over_a_magpie_page_but_a_provider_stays_a_provider() {
+        let root = tempfile::tempdir().unwrap();
+
+        let page_and_tabs = root.path().join("page-and-tabs");
+        write_extension_package(
+            &page_and_tabs,
+            r#"{"tabs":[{"id":"board","entry":"tab/index.html"}]}"#,
+            r#","magpie":{"page":{"file":"tab/index.html"}}"#,
+        );
+        let inspection = inspect_installed_package(&page_and_tabs).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(!inspection.pages.is_empty());
+        assert!(inspection.is_page_only());
+
+        let provider_with_tabs = root.path().join("provider-with-tabs");
+        write_extension_package(
+            &provider_with_tabs,
+            r#"{"tabs":[{"id":"board","entry":"tab/index.html"}]}"#,
+            r#","main":"index.js""#,
+        );
+        fs::write(provider_with_tabs.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&provider_with_tabs).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Provider);
+        assert!(!inspection.is_page_only());
+    }
+
+    #[test]
+    fn a_package_with_only_invalid_tabs_fails_with_the_tab_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("broken-tabs");
+        write_extension_package(
+            &dir,
+            r#"{"tabs":[
+                {"id":"Bad Id","entry":"tab/index.html"},
+                {"id":"escape","entry":"../outside.html"}
+            ]}"#,
+            "",
+        );
+        let error = inspect_installed_package(&dir).unwrap_err();
+        assert!(error.contains("Invalid aiToolbox.tabs"), "{error}");
+        assert!(error.contains("invalid tab id"), "{error}");
+    }
+
+    #[test]
+    fn allow_hosts_accept_hosts_wildcards_and_ip_literals_only() {
+        for valid in [
+            "api.example.com",
+            "API.Example.com",
+            "*.example.com",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "2001:db8::1",
+        ] {
+            assert!(
+                normalize_allow_host(valid).is_some(),
+                "{valid} must be accepted"
+            );
+        }
+        for invalid in [
+            "",
+            " ",
+            "*",
+            "http://example.com",
+            "example.com/path",
+            "example.com?q=1",
+            "user@example.com",
+            "example.com:443",
+            "*.com*",
+            "bad host",
+            "-example.com",
+            "example..com",
+        ] {
+            assert!(
+                normalize_allow_host(invalid).is_none(),
+                "{invalid} must be refused"
+            );
+        }
+        assert_eq!(
+            normalize_allow_host("  API.Example.COM  ").as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            normalize_allow_host("*.Widgets.Example.Com").as_deref(),
+            Some("*.widgets.example.com")
+        );
+    }
+
+    #[test]
+    fn a_tray_only_package_is_an_extension_and_needs_no_bun() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tray-only");
+        write_package(
+            &dir,
+            r#"{
+                "name": "tray-only",
+                "version": "1.0.0",
+                "aiToolbox": {
+                    "permissions": ["tray:menu"],
+                    "tray": {
+                        "title": "Demo",
+                        "titles": { "zh": "演示" },
+                        "items": [
+                            { "id": "run", "title": "Run", "action": "event" },
+                            { "type": "separator" },
+                            {
+                                "type": "check",
+                                "id": "flag",
+                                "title": "Flag",
+                                "checked": true
+                            },
+                            {
+                                "type": "submenu",
+                                "title": "More",
+                                "children": [
+                                    { "id": "open", "title": "Open", "action": "openTab", "tabId": "board" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.contributions.has_tray);
+        assert!(!inspection.contributions.has_tabs);
+        assert!(inspection.is_page_only());
+        let tray = inspection.tray.as_ref().expect("tray manifest");
+        assert_eq!(tray.title, "Demo");
+        assert_eq!(tray.titles["zh"], "演示");
+        assert_eq!(tray.items.len(), 4);
+        // `type` is an alias, missing actions default to `event`, and the
+        // default `enabled` is true.
+        assert_eq!(tray.items[1].kind, "separator");
+        assert_eq!(tray.items[0].action, "event");
+        assert!(tray.items[0].enabled);
+        assert_eq!(tray.items[3].children[0].action, "openTab");
+
+        let record = record_from_inspection(
+            "tray-only".to_string(),
+            dir.to_string_lossy().to_string(),
+            "local",
+            None,
+            dir.to_string_lossy().to_string(),
+            inspection,
+        );
+        assert_eq!(record.tray.as_ref().unwrap().items.len(), 4);
+        assert!(record.is_page_only());
+    }
+
+    #[test]
+    fn tray_menus_are_validated_with_the_same_rules_as_runtime_updates() {
+        let valid: Value = serde_json::from_str(
+            r#"{
+                "title": "Menu",
+                "items": [
+                    { "id": "run", "title": "Run" },
+                    {
+                        "kind": "submenu",
+                        "title": "More",
+                        "children": [{ "kind": "check", "id": "flag", "title": "Flag" }]
+                    },
+                    { "kind": "separator" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut tray: PluginTrayManifest = serde_json::from_value(valid).unwrap();
+        normalise_tray_items(&mut tray.items);
+        assert!(validate_tray_items(&tray.items).is_ok());
+
+        let rejected = [
+            // Unknown kind.
+            r#"[{"kind":"toggle","title":"Toggle"}]"#,
+            // Missing title.
+            r#"[{"id":"run"}]"#,
+            // Invalid id.
+            r#"[{"id":"Bad Id","title":"Run"}]"#,
+            // Duplicate id across levels.
+            r#"[{"id":"run","title":"Run"},{"kind":"submenu","title":"More",
+                "children":[{"id":"run","title":"Again"}]}]"#,
+            // Unknown action.
+            r#"[{"id":"run","title":"Run","action":"explode"}]"#,
+            // openWindow without a URL, and with a non-http URL.
+            r#"[{"id":"run","title":"Run","action":"openWindow"}]"#,
+            r#"[{"id":"run","title":"Run","action":"openWindow","url":"file:///etc/passwd"}]"#,
+            // A third menu level.
+            r#"[{"kind":"submenu","title":"One","children":[
+                {"kind":"submenu","title":"Two","children":[
+                    {"id":"run","title":"Run"}
+                ]}
+            ]}]"#,
+            // Children on a plain item.
+            r#"[{"id":"run","title":"Run","children":[{"id":"nested","title":"Nested"}]}]"#,
+            // Children on a separator.
+            r#"[{"kind":"separator","children":[{"id":"nested","title":"Nested"}]}]"#,
+        ];
+        for raw in rejected {
+            let mut items: Vec<PluginTrayMenuItem> = serde_json::from_str(raw).unwrap();
+            normalise_tray_items(&mut items);
+            assert!(
+                validate_tray_items(&items).is_err(),
+                "must reject: {raw}"
+            );
+        }
+
+        let long_title = "a".repeat(MAX_TRAY_TITLE_CHARS + 1);
+        let long = vec![PluginTrayMenuItem {
+            id: "run".to_string(),
+            title: long_title,
+            ..PluginTrayMenuItem::default()
+        }];
+        assert!(validate_tray_items(&long).is_err());
+    }
+
+    #[test]
+    fn tray_menus_are_capped_across_nested_levels() {
+        // 32 submenus with one child each is exactly 64 items; one more
+        // top-level item is over the cap. The validator must count nested
+        // entries, not just top-level ones.
+        let items = (0..32)
+            .map(|index| PluginTrayMenuItem {
+                kind: "submenu".to_string(),
+                title: format!("Menu {index}"),
+                children: vec![PluginTrayMenuItem {
+                    id: format!("item-{index}"),
+                    title: "Item".to_string(),
+                    ..PluginTrayMenuItem::default()
+                }],
+                ..PluginTrayMenuItem::default()
+            })
+            .collect::<Vec<_>>();
+        // 64 items exactly is allowed.
+        assert_eq!(items.len() * 2, MAX_TRAY_ITEMS);
+        assert!(validate_tray_items(&items).is_ok());
+
+        let too_many = (0..MAX_TRAY_ITEMS + 1)
+            .map(|index| PluginTrayMenuItem {
+                id: format!("item-{index}"),
+                title: "Item".to_string(),
+                ..PluginTrayMenuItem::default()
+            })
+            .collect::<Vec<_>>();
+        let error = validate_tray_items(&too_many).unwrap_err();
+        assert!(error.contains("at most"), "{error}");
     }
 }

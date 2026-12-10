@@ -100,6 +100,25 @@ impl PluginPaths {
         self.root().join("test-runs")
     }
 
+    /// `<app_data>/plugins/extension-grants.json` — approved file/directory
+    /// grants of host extensions.
+    pub fn extension_grants_path(&self) -> PathBuf {
+        self.root().join("extension-grants.json")
+    }
+
+    /// `<app_data>/plugins/webview-profiles` — isolated webview data
+    /// directories for plugin extension webviews.
+    pub fn webview_profiles_dir(&self) -> PathBuf {
+        self.root().join("webview-profiles")
+    }
+
+    /// `<app_data>/plugins/webview-profiles/<hash8>/<profile>`.
+    pub fn webview_profile_dir(&self, plugin_id: &str, profile: &str) -> PathBuf {
+        self.webview_profiles_dir()
+            .join(plugin_hash_prefix(plugin_id))
+            .join(profile)
+    }
+
     /// `<app_data>/plugins/data` — private per-plugin persistent storage.
     pub fn data_dir(&self) -> PathBuf {
         self.root().join("data")
@@ -145,8 +164,14 @@ impl PluginPaths {
 }
 
 fn plugin_data_dir_name(plugin_id: &str) -> String {
+    format!("{}-{}", plugin_slug(plugin_id), plugin_hash_prefix(plugin_id))
+}
+
+/// First 8 hex characters of the plugin id's SHA-256, used where a short,
+/// filesystem- and label-safe discriminator is needed.
+pub(crate) fn plugin_hash_prefix(plugin_id: &str) -> String {
     let digest = Sha256::digest(plugin_id.as_bytes());
-    format!("{}-{}", plugin_slug(plugin_id), hex::encode(&digest[..4]))
+    hex::encode(&digest[..4])
 }
 
 fn plugin_slug(plugin_id: &str) -> String {
@@ -223,6 +248,18 @@ mod tests {
         assert_eq!(paths.runtime_host_dir(), root.join("runtime-host"));
         assert_eq!(paths.bun_runtimes_dir(), root.join("runtimes").join("bun"));
         assert_eq!(paths.data_dir(), root.join("data"));
+        assert_eq!(
+            paths.extension_grants_path(),
+            root.join("extension-grants.json")
+        );
+        assert_eq!(
+            paths.webview_profiles_dir(),
+            root.join("webview-profiles")
+        );
+        assert_eq!(
+            paths.webview_profile_dir("@scope/demo", "default"),
+            root.join("webview-profiles").join("6b73fbdc").join("default")
+        );
 
         let data = paths.plugin_data_dir("@scope/demo");
         assert_eq!(data.parent(), Some(paths.data_dir().as_path()));

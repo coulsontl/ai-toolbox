@@ -45,6 +45,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useAppStore, useSettingsStore } from '@/stores';
+import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
 import { BackupSettingsModal, ControlApiSettingsCard, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
@@ -91,10 +92,7 @@ import {
   resolveUpdateMirrorSelectValue,
 } from '@/utils/updateGithubMirror';
 import { restartApp } from '@/services/settingsApi';
-import {
-  usePluginAgentTabs,
-  type PluginAgentTabDescriptor,
-} from '@/features/coding/shared/plugins/usePluginAgentTabs';
+import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import {
   buildCodingTabOrder,
   rebuildVisibleTabsAfterCodingReorder,
@@ -261,16 +259,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   const navigate = useNavigate();
   const { modal } = App.useApp();
   const pluginAgentTabs = usePluginAgentTabs();
-  const pluginAgentTabMap = React.useMemo(
-    () => new Map<string, PluginAgentTabDescriptor>(
-      pluginAgentTabs.map((pluginTab) => [pluginTab.key, pluginTab]),
-    ),
-    [pluginAgentTabs],
-  );
-  const activeAgentTabKeys = React.useMemo(
-    () => pluginAgentTabs.map((pluginTab) => pluginTab.key),
-    [pluginAgentTabs],
-  );
   const { languagePreference, setLanguage } = useAppStore();
   const { mode: themeMode, setMode: setThemeMode } = useThemeStore();
   const {
@@ -309,6 +297,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     visibleTabs,
     setVisibleTabs,
   } = useSettingsStore();
+  const { subTabs: pluginCustomSubTabs } = usePluginCustomTabs();
 
   const isWindows = React.useMemo(() => platform() === 'windows', []);
   const isLinux = React.useMemo(() => platform() === 'linux', []);
@@ -1101,21 +1090,39 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   const [reorderMode, setReorderMode] = React.useState(false);
 
+  // Every plugin tab is runtime-declared and locked as always-on in this card:
+  // CLI agent tabs (`agent:*`) and custom workbench tabs (`tab:*`) both follow
+  // their package's enabled switch, never this card's chips.
+  const pluginTabLabelByKey = React.useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const pluginTab of pluginAgentTabs) {
+      labels.set(pluginTab.key, pluginTab.label);
+    }
+    for (const customTab of pluginCustomSubTabs) {
+      labels.set(customTab.key, customTab.label ?? customTab.key);
+    }
+    return labels;
+  }, [pluginAgentTabs, pluginCustomSubTabs]);
+  const activePluginTabKeys = React.useMemo(
+    () => [...pluginTabLabelByKey.keys()],
+    [pluginTabLabelByKey],
+  );
+
   // Full coding tab order: all built-in tabs plus active plugin tabs. Visible
   // ones keep their order from visibleTabs; hidden built-in tabs stay in their
   // original relative position. Active plugin tabs absent from visibleTabs are
   // appended and only get a persisted slot once the user drags them.
   const [codingTabOrder, setCodingTabOrder] = React.useState<string[]>(() =>
-    buildCodingTabOrder(CODING_TABS, activeAgentTabKeys, visibleTabs),
+    buildCodingTabOrder(CODING_TABS, activePluginTabKeys, visibleTabs),
   );
 
   // Keep the chip order in sync while the page is kept alive: plugin tabs can be
   // enabled/disabled in Plugins, and toggling or dragging must not jump chips.
   React.useEffect(() => {
     setCodingTabOrder((previousOrder) =>
-      buildCodingTabOrder(CODING_TABS, activeAgentTabKeys, visibleTabs, previousOrder),
+      buildCodingTabOrder(CODING_TABS, activePluginTabKeys, visibleTabs, previousOrder),
     );
-  }, [activeAgentTabKeys, visibleTabs]);
+  }, [activePluginTabKeys, visibleTabs]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
@@ -1134,7 +1141,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         newOrder,
         visibleTabs,
         CODING_TABS,
-        activeAgentTabKeys,
+        activePluginTabKeys,
         OTHER_TABS,
       ),
     );
@@ -1148,7 +1155,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         key,
         checked,
         CODING_TABS,
-        activeAgentTabKeys,
+        activePluginTabKeys,
         OTHER_TABS,
       ),
     );
@@ -1319,18 +1326,19 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             <SortableContext items={codingTabOrder} strategy={rectSortingStrategy}>
               <div className={styles.sortableChipList}>
                 {codingTabOrder.map((key) => {
-                  const pluginTab = pluginAgentTabMap.get(key);
+                  const pluginTabLabel = pluginTabLabelByKey.get(key);
+                  const isPluginTab = pluginTabLabel !== undefined;
                   return (
                     <SortableCodingChip
                       key={key}
                       id={key}
-                      label={pluginTab ? pluginTab.label : t(`subModules.${key}`)}
-                      checked={pluginTab ? true : visibleTabs.includes(key)}
+                      label={pluginTabLabel ?? t(`subModules.${key}`)}
+                      checked={isPluginTab ? true : visibleTabs.includes(key)}
                       onToggle={(checked) => handleCodingTabToggle(key, checked)}
                       reorderMode={reorderMode}
-                      isPlugin={Boolean(pluginTab)}
-                      tooltip={pluginTab ? t('settings.tabVisibility.pluginTabHint') : undefined}
-                      onPluginClick={pluginTab ? handlePluginChipClick : undefined}
+                      isPlugin={isPluginTab}
+                      tooltip={isPluginTab ? t('settings.tabVisibility.pluginTabHint') : undefined}
+                      onPluginClick={isPluginTab ? handlePluginChipClick : undefined}
                     />
                   );
                 })}

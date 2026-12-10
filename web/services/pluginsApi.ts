@@ -26,7 +26,8 @@ export type PluginKind =
   | 'both'
   | 'page'
   | 'agent'
-  | 'reader'
+  /** Host extension: custom top-bar tabs, readers and the file/net/webview bridge. */
+  | 'extension'
   | 'unknown';
 
 /** One custom page a plugin's package declares. */
@@ -76,6 +77,10 @@ export interface PluginContributions {
   hasPrivacyModels?: boolean;
   /** Whether the package declared at least one valid source reader. */
   hasReaders?: boolean;
+  /** Whether the package declared at least one valid custom top-bar tab. */
+  hasTabs?: boolean;
+  /** Whether the package declared a system-tray shortcut menu. */
+  hasTray?: boolean;
   unsupportedFeatures?: string[];
 }
 
@@ -95,6 +100,222 @@ export interface PluginReaderManifest {
   entry: string;
   capabilities: string[];
   supports: PluginReaderSupport[];
+}
+
+/** One custom top-bar tab a package declares under `aiToolbox.tabs`. */
+export interface PluginTabManifest {
+  /** Lower-case letters, digits and dashes. */
+  id: string;
+  title: string;
+  titles: Record<string, string>;
+  /** Package-relative HTML entry with forward slashes. */
+  entryFile: string;
+  iconFile?: string | null;
+  keepAlive: boolean;
+}
+
+/**
+ * One entry of a package's system-tray shortcut menu (`aiToolbox.tray.items[]`).
+ * The static manifest and the runtime `setItems` form share this shape.
+ */
+export interface PluginTrayMenuItem {
+  /** `item` | `check` | `separator` | `submenu`. */
+  kind: string;
+  id: string;
+  title: string;
+  titles: Record<string, string>;
+  enabled: boolean;
+  checked: boolean;
+  /** `openTab` | `openWindow` | `event`. */
+  action: string;
+  tabId: string | null;
+  openTab: boolean;
+  url: string | null;
+  profile: string | null;
+  width: number | null;
+  height: number | null;
+  /** Nested items of a `submenu`; at most one level below the top level. */
+  children: PluginTrayMenuItem[];
+}
+
+/** A package's system-tray shortcut menu (`aiToolbox.tray`). */
+export interface PluginTrayManifest {
+  title: string;
+  titles: Record<string, string>;
+  items: PluginTrayMenuItem[];
+}
+
+/**
+ * The tray menu an extension plugin currently shows: a runtime `setItems`
+ * override when one exists, otherwise its static manifest.
+ */
+export interface ExtensionTrayItemsSnapshot {
+  /** `dynamic` | `manifest` | `none`. */
+  source: string;
+  title: string;
+  titles: Record<string, string>;
+  items: PluginTrayMenuItem[];
+}
+
+/**
+ * One directory/file a package asks the user to approve
+ * (`aiToolbox.fsRoots[]`). `path` is shown expanded by the backend.
+ */
+export interface PluginDeclaredFsRoot {
+  id: string;
+  path: string;
+  /** `dir` | `file`. */
+  kind: string;
+  /** `read` | `readwrite`. */
+  mode: string;
+  label: string;
+  labels?: Record<string, string>;
+  reason: string;
+}
+
+/** One enabled plugin tab, ready for the host's top bar. */
+export interface RegisteredPluginTab {
+  pluginId: string;
+  pluginName: string;
+  packageName: string;
+  pluginVersion: string;
+  pluginIcon: string;
+  tabId: string;
+  title: string;
+  titles: Record<string, string>;
+  iconDataUrl?: string | null;
+  keepAlive: boolean;
+  permissions: string[];
+  fsRoots: PluginDeclaredFsRoot[];
+  netAllowHosts: string[];
+}
+
+/** One approved directory/file grant. */
+export interface ExtensionFsGrant {
+  id: string;
+  pluginId: string;
+  /** `declared` | `picked`. */
+  source: string;
+  declaredId?: string | null;
+  /** `dir` | `file`. */
+  kind: string;
+  /** `read` | `readwrite`. */
+  mode: string;
+  /** Canonical absolute path at approval time. */
+  path: string;
+  label: string;
+  grantedAt: string;
+}
+
+/** One declared root plus its live existence/approval state. */
+export interface DeclaredFsRootStatus {
+  id: string;
+  /** Expanded absolute path, or the raw declaration when expansion fails. */
+  path: string;
+  /** `dir` | `file`. */
+  kind: string;
+  /** `read` | `readwrite`. */
+  mode: string;
+  label: string;
+  labels?: Record<string, string>;
+  reason: string;
+  exists: boolean;
+  approved: boolean;
+  grantId?: string | null;
+}
+
+/** One `extension.fs.op` request; unused fields depend on `op`. */
+export interface ExtensionFsRequest {
+  op:
+    | 'list'
+    | 'stat'
+    | 'readText'
+    | 'readBytes'
+    | 'writeText'
+    | 'writeBytes'
+    | 'mkdir'
+    | 'rename'
+    | 'remove';
+  grantId: string;
+  relPath: string;
+  recursive?: boolean;
+  limit?: number;
+  cursor?: number;
+  offset?: number;
+  maxBytes?: number;
+  content?: string;
+  base64?: string;
+  from?: string;
+  to?: string;
+}
+
+/** One `extension.sqlite.op` request (read-only inside an approved grant). */
+export interface ExtensionSqliteRequest {
+  op: 'tables' | 'schema' | 'query';
+  grantId: string;
+  relPath: string;
+  table?: string;
+  sql?: string;
+  params?: unknown[];
+  limit?: number;
+  timeoutMs?: number;
+}
+
+/** One `extension.net.fetch` request, restricted to `netAllowHosts`. */
+export interface ExtensionNetRequest {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  bodyText?: string;
+  bodyBase64?: string;
+  timeoutMs?: number;
+  /** `text` | `base64`; when absent the content type decides. */
+  responseType?: string;
+}
+
+/** Native child-webview rectangle in physical pixels. */
+export interface ExtensionWebviewBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface MountPluginExtensionWebviewInput {
+  pluginId: string;
+  slotId: string;
+  url: string;
+  profile?: string | null;
+  bounds: ExtensionWebviewBounds;
+  visible?: boolean;
+}
+
+export interface PluginExtensionWebviewBoundsInput {
+  pluginId: string;
+  slotId: string;
+  bounds: ExtensionWebviewBounds;
+}
+
+export interface PluginExtensionWebviewVisibleInput {
+  pluginId: string;
+  slotId: string;
+  visible: boolean;
+}
+
+export interface PluginExtensionWebviewNavigateInput {
+  pluginId: string;
+  slotId: string;
+  url: string;
+}
+
+export interface PluginExtensionWebviewOpenWindowInput {
+  pluginId: string;
+  slotId: string;
+  url: string;
+  title?: string | null;
+  profile?: string | null;
+  width?: number | null;
+  height?: number | null;
 }
 
 export interface InstalledPluginRecord {
@@ -130,6 +351,14 @@ export interface InstalledPluginRecord {
   contributions?: PluginContributions;
   /** Read-only source readers the package declares; absent for older records. */
   readers?: PluginReaderManifest[];
+  /** Custom top-bar tabs the package declares; absent for older records. */
+  tabs?: PluginTabManifest[];
+  /** System-tray shortcut menu the package declares; absent for older records. */
+  tray?: PluginTrayManifest | null;
+  /** Directories/files the package asks the user to approve. */
+  fsRoots?: PluginDeclaredFsRoot[];
+  /** Hosts the package may reach through the host's network proxy. */
+  netAllowHosts?: string[];
   /** Position in the host-wide plugin order; `null`/absent means unordered. */
   sortOrder?: number | null;
 }
@@ -1624,6 +1853,179 @@ export const openPluginPage = (
 /** Release the host-side token a page session holds. */
 export const closePluginPage = (pluginId: string, pageId: string): Promise<void> =>
   invoke<void>('plugins_close_page', { pluginId, pageId });
+
+// ---- extension tabs, grants, fs/sqlite/net and native webviews --------------
+
+/** Every custom top-bar tab of an enabled plugin. */
+export const listPluginTabs = (): Promise<RegisteredPluginTab[]> =>
+  invoke<RegisteredPluginTab[]>('plugins_list_tabs');
+
+export const openPluginTab = (
+  pluginId: string,
+  tabId: string,
+): Promise<PluginPageSession> =>
+  invoke<PluginPageSession>('plugins_open_tab', { pluginId, tabId });
+
+/** Release the host-side token a tab session holds. */
+export const closePluginTab = (pluginId: string, tabId: string): Promise<void> =>
+  invoke<void>('plugins_close_tab', { pluginId, tabId });
+
+export const listPluginExtensionGrants = (
+  pluginId: string,
+): Promise<ExtensionFsGrant[]> =>
+  invoke<ExtensionFsGrant[]>('plugins_extension_list_grants', { pluginId });
+
+export const listPluginDeclaredFsRoots = (
+  pluginId: string,
+): Promise<DeclaredFsRootStatus[]> =>
+  invoke<DeclaredFsRootStatus[]>('plugins_extension_list_declared_roots', { pluginId });
+
+export const approvePluginDeclaredFsRoot = (
+  pluginId: string,
+  declaredId: string,
+): Promise<ExtensionFsGrant> =>
+  invoke<ExtensionFsGrant>('plugins_extension_approve_declared_root', {
+    pluginId,
+    declaredId,
+  });
+
+export const registerPluginPickedFsGrant = (params: {
+  pluginId: string;
+  path: string;
+  kind: string;
+  mode: string;
+  label?: string | null;
+}): Promise<ExtensionFsGrant> =>
+  invoke<ExtensionFsGrant>('plugins_extension_register_picked_grant', {
+    pluginId: params.pluginId,
+    path: params.path,
+    kind: params.kind,
+    mode: params.mode,
+    label: params.label ?? null,
+  });
+
+export const revokePluginExtensionGrant = (
+  pluginId: string,
+  grantId: string,
+): Promise<boolean> =>
+  invoke<boolean>('plugins_extension_revoke_grant', { pluginId, grantId });
+
+export const invokePluginExtensionFs = (
+  pluginId: string,
+  request: ExtensionFsRequest,
+): Promise<unknown> =>
+  invoke<unknown>('plugins_extension_fs_op', { pluginId, request });
+
+export const invokePluginExtensionSqlite = (
+  pluginId: string,
+  request: ExtensionSqliteRequest,
+): Promise<unknown> =>
+  invoke<unknown>('plugins_extension_sqlite_op', { pluginId, request });
+
+export const invokePluginExtensionNetFetch = (
+  pluginId: string,
+  request: ExtensionNetRequest,
+): Promise<unknown> =>
+  invoke<unknown>('plugins_extension_net_fetch', { pluginId, request });
+
+export const mountPluginExtensionWebview = (
+  params: MountPluginExtensionWebviewInput,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_mount', {
+    pluginId: params.pluginId,
+    slotId: params.slotId,
+    url: params.url,
+    profile: params.profile ?? null,
+    bounds: params.bounds,
+    visible: params.visible ?? true,
+  });
+
+export const setPluginExtensionWebviewBounds = (
+  params: PluginExtensionWebviewBoundsInput,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_set_bounds', {
+    pluginId: params.pluginId,
+    slotId: params.slotId,
+    bounds: params.bounds,
+  });
+
+export const setPluginExtensionWebviewVisible = (
+  params: PluginExtensionWebviewVisibleInput,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_set_visible', {
+    pluginId: params.pluginId,
+    slotId: params.slotId,
+    visible: params.visible,
+  });
+
+export const navigatePluginExtensionWebview = (
+  params: PluginExtensionWebviewNavigateInput,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_navigate', {
+    pluginId: params.pluginId,
+    slotId: params.slotId,
+    url: params.url,
+  });
+
+export const reloadPluginExtensionWebview = (params: {
+  pluginId: string;
+  slotId: string;
+}): Promise<void> =>
+  invoke<void>('plugins_extension_webview_reload', {
+    pluginId: params.pluginId,
+    slotId: params.slotId,
+  });
+
+export const destroyPluginExtensionWebview = (
+  pluginId: string,
+  slotId: string,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_destroy', { pluginId, slotId });
+
+export const openPluginExtensionWebviewWindow = (
+  params: PluginExtensionWebviewOpenWindowInput,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_open_window', {
+    pluginId: params.pluginId,
+    slotId: params.slotId,
+    url: params.url,
+    title: params.title ?? null,
+    profile: params.profile ?? null,
+    width: params.width ?? null,
+    height: params.height ?? null,
+  });
+
+export const destroyPluginExtensionWebviewsForPlugin = (
+  pluginId: string,
+): Promise<void> =>
+  invoke<void>('plugins_extension_webview_destroy_for_plugin', { pluginId });
+
+/** Replace one plugin's runtime tray menu (requires `tray:menu`). */
+export const setPluginExtensionTrayItems = (
+  pluginId: string,
+  items: PluginTrayMenuItem[],
+): Promise<ExtensionTrayItemsSnapshot> =>
+  invoke<ExtensionTrayItemsSnapshot>('plugins_extension_tray_set_items', {
+    pluginId,
+    items,
+  });
+
+/** Drop the runtime override so the static manifest is effective again. */
+export const clearPluginExtensionTrayItems = (pluginId: string): Promise<void> =>
+  invoke<void>('plugins_extension_tray_clear_items', { pluginId });
+
+/** The tray menu one plugin currently shows. */
+export const getPluginExtensionTrayItems = (
+  pluginId: string,
+): Promise<ExtensionTrayItemsSnapshot> =>
+  invoke<ExtensionTrayItemsSnapshot>('plugins_extension_tray_get_items', { pluginId });
+
+/** Run one tray item as if the user clicked it. */
+export const triggerPluginExtensionTrayItem = (
+  pluginId: string,
+  itemId: string,
+): Promise<void> =>
+  invoke<void>('plugins_extension_tray_trigger_item', { pluginId, itemId });
 
 // ---- plugin actions and inline panels --------------------------------------
 

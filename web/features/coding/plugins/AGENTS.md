@@ -103,13 +103,33 @@
 
 ## 数据源读取器（Reader）
 
-- 已安装列表的 `PluginFilter` 增加 `reader`，由 `getPluginKindCategory('reader')` / `isReaderPluginKind` 判定，徽标与筛选项使用字面量 `t('plugins.kind.reader')` / `t('plugins.installed.filter.reader')`，不要在循环里拼 key。纯 Reader 插件的 `needsBunRuntime` 必须为 `false`，不能显示「缺少 Bun」警告；`readerSummary` 只汇总声明的 reader 数量/运行时，不触发 Bun 探测。
+- 读取器功能本身（`aiToolbox.readers`、运行环境页的 Reader 配置/探测）保留，但已安装列表不再有独立的 `reader` 分类：带 readers 的包通过 `hasExtensionCapabilities` 归入「扩展」，徽标与筛选项使用字面量 `t('plugins.kind.extension')` / `t('plugins.installed.filter.extension')`。纯扩展插件的 `needsBunRuntime` 必须为 `false`，不能显示「缺少 Bun」警告；`readerSummary` 只汇总声明的 reader 数量/运行时，不触发 Bun 探测。
 - `PluginRuntimeView` 的「数据源读取器」分区是**只读状态表**：每个已安装 reader 一行，显示插件名 + `readerId` + `entry`、插件启用状态（副标题提示「在已安装插件中开关即可启用或停用」）、运行时状态（`runtimeAvailable`；`false` 显示中性 warning，表示 Node/Bun 缺失或 binary entry 不可解析，不是插件损坏）、`activeTargets[]` 精确目标胶囊与单个探测按钮。目标状态取 `active` / `shadowed` / `disabled` / `unsupported`，`shadowed` 胶囊的 `title` 显示 `shadowedByPluginId`；通配声明不会出现在 `activeTargets` 中。
 - **没有绑定表单，也没有绑定/解绑调用**：路由完全由后端按插件启用状态计算。`registeredReaders.length === 0` 且没有加载错误时，隐藏「Reader Node.js 路径 + 探测」设置行、「Reader 限额与超时」设置行和整个读取器分区；有 reader 或 `readersError` 时才显示。`showReaderSection` 是唯一判据，不要为每个子块再写一套条件。
 - Node 路径输入绑定 `pluginSettings.readerRuntimes.node`，保存走 `savePluginSettings`（清除时传 `null`），与 `aitoolbox plugin settings --node-path/--clear-node-path` 共用同一份设置。Node 路径行与 Bun 手动路径行结构一致：输入框 + `plugins.runtime.probe` 按钮调用 `probePluginReaderRuntimePath('node', path)`（`plugins_probe_reader_runtime_path`，L0、不保存、不启动 worker），结果在同一 `.probeResult` 条内展示；空路径表示自动探测系统 Node.js，成功时用 `readerNodeProbeSystem` 同时显示版本与解析路径，手动路径用 `probeOk` 显示版本，失败复用 `probeFailed`。修改输入、重新探测或页面刷新重载设置时必须清空上一轮结果；该按钮只验证，不会写 `readerRuntimes`。
 - 探测按钮每行一个，调用 `plugins_probe_reader`，目标选该 reader 第一个 `active`，否则第一个非 `unsupported` 目标，否则不传 `toolKey`/`sourceKind` 只做握手；携带 `READER_PROBE_LIMIT`（5），只读且不写库。结果展示在表格下方；失败常常仍是成功响应（`ok:false`），不能只看命令是否 reject。`plugins-changed` / `plugins-updated` 后静默重拉 reader 列表，不要弹全局 toast。
 - `runtimePath` / `runtimeSource` 只用于展示；修改路径不会自动安装 Node/Bun，也不允许前端自行执行 worker。插件升级后路由按最新 manifest 重算，前端不显示「绑定过期」之类的本地推断。
 - Node 路径下方是紧凑的 **Reader 限额与超时** 行：单文件上限（MiB，`InputNumber` 0–4096、步进 64）、任务总超时（秒，0–7200、步进 60）与单步静默超时（秒，10–600、步进 10）三列，窄于 760px 时折为单列。三者纳入同一个 `draft` / `settingsDirty` / 保存链路；清空输入时回退 `256 / 1800 / 60` 默认值，服务端保存后再归一化。`readerMaxFileSizeMb` 与 `readerJobTimeoutSecs` 的 `0` 表示不限制，`readerIdleTimeoutSecs` 不允许为 0。`draft.readerRuntimes` / `readerMaxFileSizeMb` / `readerJobTimeoutSecs` / `readerIdleTimeoutSecs` 始终随保存 payload 原样透传（即使对应设置行被隐藏）。保存成功后下一次同步、重建或探测立即使用新限额，无需重启；`onSettingsSaved` 仍按原链路回传保存结果。
+
+## 扩展（Extension）与全屏工作台
+
+- **分类合并**：`getPluginKindCategory` 只识别 `extension`，不保留旧 `reader` 分类兼容；`isExtensionPluginKind` 只判断该分类。`hasExtensionCapabilities(plugin)` 额外覆盖「kind 仍是 provider/page 但声明了 tabs/readers」的包，已安装筛选、计数与市场筛选都以它为准。纯扩展插件的 `needsBunRuntime` 必须为 false，状态栏使用 `plugins.installed.extensionBunNotRequired`。
+- **已安装行**：扩展类型徽标为「扩展」；声明 `tabs` 时显示工作台 Tab 计数徽标，操作区提供「打开工作台」（单 Tab 直接导航，多 Tab 下拉选择 `tab.id`）。声明 `fsRoots` 或 `fs:read` / `fs:write` / `sqlite:read` 权限时显示「目录权限」，打开 `ExtensionGrantsModal` 审阅预设与自选授权。列表行不直接调用 `listPluginTabs()`；打开动作由 `PluginsPage` 统一导航到 `/workbench/:pluginId/:tabId`。
+- **主顶栏动态 Tab**：`features/coding/shared/plugins/usePluginCustomTabs.ts` 监听 `plugins-changed` / `plugins-updated` / `config-changed`，拉取 `listPluginTabs()` 并投影为 `tab:${pluginId}:${tabId}` 的 `SubTab`（路径 `/workbench/...`，图标 `PluginPageGlyph` 16px）。`MainLayout` 先按 `visibleTabs` 顺序放入内置 coding Tab 与同 key 的自定义 Tab，再追加运行期 agent Tab，最后追加尚未写入 `visibleTabs` 的启用自定义 Tab（安装启用即可见）。`/workbench` 不属于 `isStandalonePage`，顶栏必须保持并高亮当前自定义 Tab。
+- **工作台路由与保活**：`routeConfig` 只注册一个 `{ path: '/workbench', routePath: '/workbench/:pluginId/:tabId', chrome: { contentPadding: 'none' } }`；`PluginWorkbenchPage` 自己解析 pathname，内部以 `pluginId:tabId` 为 key 维护多实例保活池（`display:none` 切换）。`keepAlive !== true` 的 Tab 隐藏 10 分钟后回收并调用 `closePluginTab`；插件停用/卸载（`plugins_list_tabs` 不再返回）时立即卸载对应 frame、关闭会话并调用 `destroyPluginExtensionWebviewsForPlugin`。根节点用 `height: calc(100vh - var(--content-top-offset))`、零外边距/边框。
+- **扩展页面桥**：`ExtensionTabFrame` 复用 `PluginPageFrame` 的 `sandbox="allow-scripts"`、URL fragment nonce、10 秒握手、导航劫持检测、错误边界、theme/visibility 推送以及 `storage.*` / `files.*` / `options.*` / `read` / `image.*`。在此基础上分发 `extension.fs.*`、`extension.sqlite.op`、`extension.net.fetch`、`extension.tray.*` 与 `extension.webview.*`，全部落到 `web/services/pluginsApi.ts` 的 23 个封装命令。
+- **系统托盘点击投递（`plugin-extension-tray-click`）**：后端发出窗口级事件 `{ seq, pluginId, tabId, itemId, checked }`（`tabId` 可为 `null`）；`MainLayout` 挂载时调用 `ensureExtensionTrayClickListener()` 常驻监听（模块级幂等，监听失败会复位以便下次重试），保证用户从其它页面点托盘项跳转到 `/workbench` 时事件在 frame 握手前不丢失。无匹配订阅者的点击进入最多 32 条、30 秒 TTL 的队列（收到事件与订阅时清理过期项）；`ExtensionTabFrame` 在 `session && handshakeDone` 后按 `(pluginId, tabId)` 订阅，先按 `seq` 升序去重 drain 队列，再接收实时事件，并以 `deliveredTraySeqRef` 去重后向 iframe 发送 `{ magpie: 1, nonce, event: 'trayClick', data }`；单个 handler 抛错不影响其他订阅者。
+- **目录授权安全铁律**：`extension.fs.approveDeclaredRoot` 必须先调用 `listPluginDeclaredFsRoots` 查询状态；已批准时直接返回既有 grant（缺失时再幂等调用批准命令）。未批准时**必须先隐藏当前 Tab 的所有原生子 Webview，再弹出紧凑确认弹窗**（插件名、展开路径、目录/文件、只读/读写、声明原因，`InlineNotice` 提示权限范围）；点「允许」才调用 `approvePluginDeclaredFsRoot`，拒绝/关闭返回 `{ ok: false, error: 'User denied filesystem access' }`。`pickDirectory` / `pickFile` 同样先隐藏 Webview，系统对话框取消返回 `null`，选中后调用 `registerPluginPickedFsGrant`。
+- **原生 Webview 坐标与防遮挡**：`slotsRef` 记录每个 slot 的逻辑可见态与相对 iframe 的 rect；发送 Rust 前按 `iframeRect.left/top + rel` 乘 `devicePixelRatio` 换算为物理坐标。窗口 `resize` 与 iframe `ResizeObserver` 触发 100ms 节流重算。Tab 切走、KeepAlive 非激活、确认弹窗打开或页面进入错误/导航阻断状态时，全部活跃 slot 立即 `setVisible(false)`；恢复可见且无弹窗时先重发 bounds 再显示。frame 卸载、导航劫持、重新加载时销毁全部 slot。
+- **设置页拖拽**：`GeneralSettingsPage` 通过同一个 `usePluginCustomTabs` 把活跃扩展 Tab 并入 `codingTabOrder`，可拖拽调整与内置 coding Tab 的相对位置；扩展 Tab 锁定为常显（`title` 说明「由插件管理启停」），`handleDragEnd` / `handleCodingTabToggle` 重建 `visibleTabs` 时必须保留全部 `tab:*` key 及其顺序，不能因未显式可见而丢弃。
+
+### 扩展相关 Gotchas
+
+- 原生子 Webview 浮在主窗口 Webview 之上，任何 in-app 确认弹窗（目录授权、文件选择）前都必须等待隐藏调用完成，否则弹窗会被插件自己的嵌入页遮住。
+- frame 处于 `display:none` 时 `getBoundingClientRect()` 返回全 0；恢复可见后的 bounds 必须放到 `requestAnimationFrame` 里发送，不能沿用隐藏期间的坐标。
+- 插件停用后 `plugins_list_tabs` 会立即移除其 Tab；不要只隐藏 UI，必须关闭会话并销毁该插件的原生 Webview，否则会留下无主窗口。
+- 回收单个非保活 Tab 只需 `closePluginTab`，frame 卸载会销毁它自己的 slot；只有插件停用/卸载这类整插件失效场景才调用 `destroyPluginExtensionWebviewsForPlugin`，避免误杀同插件其他 Tab 的 Webview。
+- 扩展 Tab 的授权弹窗与目录权限弹窗都必须使用 `InlineNotice`，禁止 antd `<Alert>`（`pnpm run test:modal-alert`）。
 
 ## CLI Agent 插件（`agent_cli`）
 

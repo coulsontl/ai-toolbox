@@ -13,11 +13,11 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 | 菜单动作 | `magpie.actions` | 宿主菜单 + 插件页面 Bridge | 从渠道/Agent 菜单打开插件页面并携带动作 |
 | 内嵌面板 | `magpie.panels` | 宿主页面插槽 + 沙箱 iframe | 在渠道或设置页里嵌入轻量信息面板 |
 | CLI Agent 插件（`magpie.agent`） | `magpie.agent`（包内入口 JS，或单文件 `*.agent.js` / `*.agent.mjs`） | 按需 `rquickjs` 只读沙箱，不依赖 Bun | 把 AI Toolbox 未原生接入的 CLI 接入供应商/模型/网关接管；声明 `sessions` 后还提供会话浏览与用量采集，并可与 `aiToolbox.readers` 组合 |
-| 数据源读取器（Reader） | `aiToolbox.readers[]` | 短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 只读枚举与读取 CLI 的本地会话转录、标签目录；覆盖宿主内置支持的 CLI 与声明了目录会话根的动态 `agent:<id>` |
+| 扩展插件（Extension，`kind: "extension"`） | `aiToolbox.tabs[]` + `aiToolbox.readers[]` + `aiToolbox.tray` | Tab / 托盘：宿主进程内构建，不依赖 Bun；Reader：短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 自定义全屏顶栏工作台 Tab；系统托盘快捷菜单（静态清单 + 运行时覆盖）；私有 KV/文件、授权目录读写、只读 SQLite、域名白名单 HTTP、隔离原生子 Webview；只读枚举与读取 CLI 的本地会话转录、标签目录（覆盖内置 CLI 与声明了目录会话根的动态 `agent:<id>`） |
 | 插件工具（MCP） | Provider 插件入口导出的 `tool` 钩子 | 按需 Bun 宿主 + 网关 MCP 服务端 | 把插件工具通过 Streamable HTTP MCP 提供给任意 Agent |
 | 复合插件 | 上述任意组合 | 按需组合 | Provider + 页面、Provider + 中间件 + 工具等 |
 
-纯页面、纯 panel、纯 Reader（`runtime` 为 `node` / `binary`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
+纯页面、纯 panel、纯扩展插件（`aiToolbox.tabs` / `aiToolbox.tray`，以及 `runtime` 为 `node` / `binary` 的 `aiToolbox.readers`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
 
 ## 2. 安装、市场与 CLI 接入
 
@@ -59,7 +59,7 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 }
 ```
 
-- `kind` 支持 `provider`、`middleware`、`page`、`both`；缺省按 `provider` 处理。
+- `kind` 支持 `provider`、`middleware`、`both`、`page`、`agent`、`extension`；缺省按 `provider` 处理。扩展插件（自定义顶栏 Tab / 数据源读取器）使用 `extension`；旧的 `reader` 分类名不再识别。
 - 多个市场源包含同一个 `package` 时会合并去重，并记录所有来源。
 - 网络失败时回退到各市场源的本地缓存；内置 `magpie-community` 还有编译期离线兜底。
 
@@ -659,7 +659,7 @@ Bridge 会自动设置：
 ```
 
 - `id` 必须匹配 `^[a-z0-9][a-z0-9-]{0,39}$`；重复 id 只保留第一条。
-- `menu` 只接受 `provider` / `agent`；最多 8 条。
+- `menu` 只接受 `provider` / `agent`；最多 32 条。
 - 宿主把动作注册到插件页面：`aitoolbox plugin actions` 返回 `{ pluginId, pluginName, pageId, id, menu, title, titles }`。
 - 当前宿主在渠道头部派发 `menu: "provider"` 的动作；页面通过 `magpie.onAction(fn)` 接收 `{ id, provider }`（provider 菜单）或 `{ id, agent: { id, name } }`（agent 菜单）。动作在页面完成 Bridge 握手后才派发，页面重新打开不会重放旧动作。
 
@@ -685,7 +685,7 @@ Bridge 会自动设置：
 
 - `slot` 只接受 `provider` / `settings` / `usage` / `agents`；当前宿主挂载 `provider`（渠道头部）与 `settings`（插件运行环境页）。
 - `file` 必须是插件根目录内的 `.html` / `.htm`；相对路径中的反斜杠会先规范化为 `/`，随后拒绝绝对路径、`..` 与逃逸符号链接。
-- 显式 `id` 会清洗后使用；未填时生成 `<slot>-<序号>`；最多 8 个面板。
+- 显式 `id` 会清洗后使用；未填时生成 `<slot>-<序号>`；最多 32 个面板。
 - 面板通过同一个 Bridge 握手，`magpie.context` 包含 `{ pluginId, panelId, slot, ... }`；Bridge 会自动观察文档高度并上报 `size` 事件，宿主把高度限制在 `80–720 px`、默认 `220 px`。
 - 面板 token 作用域是 `panel:<panel_id>`；禁用/卸载插件会连同页面一起吊销。
 
@@ -700,12 +700,15 @@ Bridge 会自动设置：
 | `hasActions` | `magpie.actions` 非空 | 是 |
 | `hasReplaces` | `magpie.page(s)[].replaces` 非空 | 否，列入 `unsupportedFeatures` |
 | `hasAgent` | `magpie.agent` 非空 | 是（rquickjs agent 沙箱），不列入 `unsupportedFeatures` |
+| `hasReaders` | `aiToolbox.readers` 至少一条合法声明 | 是（Reader sidecar 路由） |
+| `hasTabs` | `aiToolbox.tabs` 至少一条合法声明 | 是（自定义顶栏工作台 Tab） |
+| `hasTray` | `aiToolbox.tray.items` 至少一条合法声明 | 是（系统托盘快捷菜单） |
 | `hasPrivacyModels` | `magpie.privacyModels` 非空 | 合法 launcher 已消费；无法解析为 launcher 的声明列入 `unsupportedFeatures` |
 | `unsupportedFeatures` | 本版本不消费的能力名，固定顺序 `replaces` / `privacyModels` | 只读提示 |
 
 - 安装成功但存在 `unsupportedFeatures` 时，插件中心会显示明确 warning；这是提示而非静默失效。
 - 如果包**只**声明了未消费的能力、又没有 provider/middleware/hooks/page/panel 入口，安装会失败，并在错误信息里逐项点名这些能力，而不是笼统报「不是插件」。
-- `hooks` / `panels` / `actions` / `agent` / 合法的 `privacyModels` launcher 已接入；不要把它们误写成不支持。
+- `hooks` / `panels` / `actions` / `agent` / `tabs` / `readers` / `tray` / 合法的 `privacyModels` launcher 已接入；不要把它们误写成不支持。
 
 ## 6. 插件工具与 MCP
 
@@ -745,7 +748,7 @@ export default async function plugin(input) {
 
 ## 7. 编写数据源读取器（Reader）插件
 
-数据源读取器让插件以只读方式枚举和读取某个 CLI 保存在本机的会话转录或标签目录。它是短命、单作业的 sidecar worker：宿主启动进程，通过 stdin/stdout 的行分隔 JSON 协议发请求，作业完成后退出。纯 Reader 插件不依赖 Bun；`runtime: "node"` 使用本机 Node.js，`runtime: "binary"` 直接执行包内可执行文件，只有 `runtime: "bun"` 需要 Bun。
+数据源读取器让插件以只读方式枚举和读取某个 CLI 保存在本机的会话转录或标签目录。它是短命、单作业的 sidecar worker：宿主启动进程，通过 stdin/stdout 的行分隔 JSON 协议发请求，作业完成后退出。纯 Reader / Tab 扩展插件不依赖 Bun；`runtime: "node"` 使用本机 Node.js，`runtime: "binary"` 直接执行包内可执行文件，只有 `runtime: "bun"` 需要 Bun。
 
 ### 7.1 清单
 
@@ -774,14 +777,14 @@ export default async function plugin(input) {
 
 | 字段 | 约束 |
 | --- | --- |
-| `id` | `^[a-z0-9][a-z0-9-]{0,39}$`；单包最多 8 个 reader，包内唯一 |
+| `id` | `^[a-z0-9][a-z0-9-]{0,39}$`；单包最多 32 个 reader，包内唯一 |
 | `protocolVersion` | 必须是 `1` |
 | `runtime` | `node` / `bun` / `binary` |
 | `entry` | 包内相对路径，使用 `/`；禁止绝对路径、盘符、反斜杠、`..` 与逃逸符号链接 |
 | `capabilities` | `discover` / `stat` / `read` 的非空子集，至少 1 个；`range_read` 不写进清单，只能由 worker 在 `initialize` 响应里声明 |
 | `supports` | 至少 1 项；`sourceKind` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；`tools` 声明该来源可服务的工具键，省略或空数组表示不限制 |
 
-只有 `aiToolbox.readers`、没有 provider / middleware / hooks / agent / page 入口的包会被识别为 `PluginKind::Reader`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。
+只有 `aiToolbox.readers`（或 `aiToolbox.tabs` / `aiToolbox.tray`）、没有 provider / middleware / hooks / agent 入口的包会被识别为 `PluginKind::Extension`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。自定义顶栏 Tab 与系统托盘菜单的完整清单、Bridge API 见 §8。
 
 ### 7.2 协议 v1
 
@@ -1390,9 +1393,488 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 
 示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 原生不递归；`listFilesPage` 默认递归，可用 `recursive:false` 只取直接子项）、跨切片的不完整行、解析失败的行，以及用量记录的稳定 `recordId`。
 
-## 8. 本地调试闭环（Agent 优先用 `aitoolbox`）
+## 8. 编写扩展插件（`aiToolbox.tabs` / `aiToolbox.readers` / `aiToolbox.tray`）
 
-### 8.1 编写 → 安装 → 热重载 → 验收
+扩展插件（`kind: "extension"`）把「自定义顶栏工作台 Tab」「只读数据源读取器」和「系统托盘快捷菜单」统一到同一插件类型：`aiToolbox.tabs` 注册全屏工作台页面，`aiToolbox.readers` 声明可选的只读 sidecar 读取器（协议见 §7），`aiToolbox.tray` 在系统托盘挂一个插件自己的快捷菜单。Tab 页面由宿主本机静态服务托管在沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用宿主能力；它不能直接访问文件系统、数据库或网络。
+
+分类规则：
+
+- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.readers` 或非空 `aiToolbox.tray.items`，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
+- 包仍有 provider / middleware / hooks / agent → 保留原 kind；`tabs` / `readers` / `tray` 作为附加能力继续生效。
+- 纯 Extension 包不启动 Bun；只有 `runtime: "bun"` 的 reader 在作业启动时才解析既有 Bun 可执行文件。非法 tab / reader / tray 条目会被跳过并记录；如果包没有其它可用能力，安装失败并逐项点名错误。
+
+### 8.1 清单与字段约束
+
+```json
+{
+  "name": "my-extension",
+  "version": "0.1.0",
+  "type": "module",
+  "aiToolbox": {
+    "tabs": [
+      {
+        "id": "board",
+        "title": "My Board",
+        "titles": { "zh": "我的看板" },
+        "entry": "tab/index.html",
+        "icon": "tab/icon.svg",
+        "keepAlive": true
+      }
+    ],
+    "permissions": [
+      "storage:kv",
+      "storage:files",
+      "fs:read",
+      "fs:write",
+      "sqlite:read",
+      "net:fetch",
+      "webview:embed",
+      "tray:menu"
+    ],
+    "fsRoots": [
+      {
+        "id": "notes",
+        "path": "~/Notes",
+        "kind": "dir",
+        "mode": "readwrite",
+        "label": "Notes",
+        "labels": { "zh": "笔记目录" },
+        "reason": "读取并保存看板笔记"
+      }
+    ],
+    "net": {
+      "allowHosts": ["api.example.com", "*.example.org", "127.0.0.1"]
+    },
+    "tray": {
+      "title": "My Board",
+      "titles": { "zh": "我的看板" },
+      "items": [
+        { "id": "open-board", "title": "Open board", "action": "openTab", "tabId": "board" },
+        { "type": "separator" },
+        { "type": "check", "id": "sync", "title": "Auto sync", "checked": true,
+          "action": "event" },
+        { "type": "submenu", "title": "More", "children": [
+          { "id": "open-settings", "title": "Settings", "action": "openWindow",
+            "url": "https://example.com/settings" }
+        ] }
+      ]
+    }
+  }
+}
+```
+
+`aiToolbox.tabs[]`：
+
+| 字段 | 约束 |
+| --- | --- |
+| `id` | 必填；`^[a-z0-9][a-z0-9-]{0,39}$`；插件内唯一；最多 32 个 Tab |
+| `title` / `titles` | `title` 为空时回退插件显示名；`titles` 是语言代码到标题的映射 |
+| `entry` / `entryFile` | 必填；包内相对路径，正斜杠；必须是存在的 `.html` / `.htm`；拒绝绝对路径、`..`、反斜杠、NUL 与 symlink 逃逸 |
+| `icon` / `iconFile` | 可选；包内相对路径；`svg` / `png` / `jpg` / `jpeg` / `webp` / `ico` 且不超过 256 KiB 时由宿主转成 `data:` URL，否则只保留插件图标 |
+| `keepAlive` | 布尔，默认 `true`；为 `true` 时宿主切换 Tab 可保留页面状态，为 `false` 时允许离开后卸载（实际保留策略由宿主前端执行） |
+
+`aiToolbox.fsRoots[]`：
+
+| 字段 | 约束 |
+| --- | --- |
+| `id` | 必填；`^[a-z0-9][a-z0-9_-]{0,39}$`；插件内唯一；最多 64 条 |
+| `path` | 必填；绝对路径或以 `~` / `~/` 开头的家目录路径；不超过 4096 字节；拒绝 NUL 与控制字符；用户授权时路径必须存在 |
+| `kind` | `dir`（默认）或 `file` |
+| `mode` | `read`（默认）或 `readwrite` |
+| `label` / `labels` / `reason` | 可选的展示文案与申请理由；`labels` 是语言代码到文案的映射 |
+
+`aiToolbox.net.allowHosts[]`：
+
+| 规则 | 说明 |
+| --- | --- |
+| 数量 | 最多 256 个；大小写不敏感并去重；非法项跳过并写 warning |
+| 形式 | 裸主机名（`api.example.com`）、`*.domain` 通配、IP 字面量或 `localhost` |
+| 通配 | `*.example.com` 匹配 `a.example.com` 与更深层子域，**不匹配**裸 `example.com` |
+| 拒绝 | `*`、空串、带 `://` / `/` / `?` / `#` / `@` 的值，以及非法主机名 |
+
+`aiToolbox.permissions` 会与 `magpie.permissions` 合并去重；推荐把扩展专用权限写在 `aiToolbox.permissions`。
+
+### 8.2 权限说明
+
+| 权限 | 开放的能力 | 关键限制 |
+| --- | --- | --- |
+| `storage:kv` | `magpie.storage.get/set/delete/list/clear` 私有 KV | 单值 ≤ 1 MiB，整库 ≤ 20 MiB |
+| `storage:files` | `magpie.files.*` 插件私有文件树 | 单文件 ≤ 20 MiB，总量 ≤ 200 MiB |
+| `fs:read` | `aiToolbox.fs` 的 `list` / `stat` / `readText` / `readBytes` | 只能访问已批准 grant；`fs:write` 也隐含读权限 |
+| `fs:write` | `writeText` / `writeBytes` / `mkdir` / `rename` / `remove` | grant 必须是 `readwrite`；写入原子替换 |
+| `sqlite:read` | `aiToolbox.sqlite.tables/schema/query` | 只能读 grant 内的现有 `.db` 文件；只接受 `SELECT` / `WITH ... SELECT` |
+| `webview:embed` | `aiToolbox.webview.mount/setBounds/setVisible/navigate/reload/unmount/openWindow` | 只允许 `http` / `https`；每插件最多 64 个 Webview |
+| `tray:menu` | `aiToolbox.tray.setItems/clear/getItems` 运行时托盘菜单 | 只允许已启用插件；静态 `aiToolbox.tray` 清单不需要此权限 |
+| `net:fetch` | `aiToolbox.net.fetch` | 必须同时声明非空 `aiToolbox.net.allowHosts` |
+| `usage:summary` | `magpie.read('usage:summary')` 用量汇总 | 只读；字段见 §5.4 |
+| `usage:day` | `magpie.read('usage:day')` 按日用量 | 只读；字段见 §5.4 |
+| `providers:list` | `magpie.read('providers:list')` 供应商 id / 名称 / 启用状态 | 不返回 Key、token、header 或账号凭据 |
+
+`storage:*`、`usage:*` 与 `providers:list` 沿用普通页面 Bridge；Tab 页面和普通页面使用同一套权限校验。
+
+### 8.3 目录授权：声明式与运行时选择
+
+扩展插件获取本机文件访问权有两条路径，最终都落成同一种 grant：
+
+**A. 声明式 `fsRoots`（推荐给固定目录）**
+
+1. 包内声明 `aiToolbox.fsRoots`，写清 `id`、`path`（绝对路径或 `~/...`）、`kind`、`mode`、展示文案与理由。
+2. 用户在以下任一入口确认：
+   - Tab 页面调用 `await aiToolbox.fs.requestRoot('notes')`；宿主弹出确认框（插件名、展开后的路径、`kind`、`mode` 与申请理由），用户拒绝时 Promise 以 `User denied filesystem access` reject。
+   - 插件中心的「插件详情 → 目录权限」列出 `listDeclaredRoots()` 的状态，用户逐项批准。
+3. 宿主校验路径存在且类型匹配，保存规范化后的绝对路径；grant id 固定为 `declared:<id>`。重复批准同一 `id` 会替换旧 grant。
+4. 声明本身不需要 `fs:*` 权限；真正调用 `fs.*` 时仍按 `fs:read` / `fs:write` 与 grant 的 `mode` 二次校验。
+
+**B. 运行时交互选择（推荐给用户自选目录/文件）**
+
+- `await aiToolbox.fs.pickDirectory({ mode, label, title })` 或 `pickFile(...)` 请求宿主打开原生选择框；用户选中后宿主登记 picked grant 并返回 grant 对象，取消选择时返回 `null`（页面应判空后直接返回）。
+- picked grant 会持久化记住，应用重启后仍有效；同一插件 + 同一规范化路径 + 同一 `kind` 会去重复用。已有 `read` grant 再次以 `readwrite` 选择时升级，绝不降级。
+- `listGrants()` 列出全部有效 grant；`revokeGrant(grantId)` 立即撤销，之后该 grant 上的所有操作都会被拒绝。
+
+grant 形状：
+
+```json
+{
+  "id": "declared:notes",
+  "pluginId": "my-extension",
+  "source": "declared",
+  "declaredId": "notes",
+  "kind": "dir",
+  "mode": "readwrite",
+  "path": "C:\\Users\\me\\Notes",
+  "label": "Notes",
+  "grantedAt": "2026-12-10T00:00:00Z"
+}
+```
+
+picked grant 的 `source` 为 `"picked"`、`declaredId` 为 `null`、id 形如 `pick-<8 hex>`。全部 grant 保存在 `<app_data>/plugins/extension-grants.json`（Windows 默认 `%APPDATA%/com.ai-toolbox/plugins/`）。禁用插件不会删除 grant，但所有 `fs.*` / `sqlite.*` 调用会因插件未启用而失败；卸载时只有显式清除数据才删除该插件的 grant。
+
+### 8.4 `window.aiToolbox` Bridge
+
+Tab 页面先加载宿主注入的 Bridge，再等待握手完成：
+
+```html
+<script src="_magpie/bridge.js"></script>
+<script>
+  (async () => {
+    await aiToolbox.ready; // 同 window.magpie.ready
+    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray
+  })();
+</script>
+```
+
+- `window.aiToolbox`、`window.aiToolboxPlugin` 与 `window.magpie` 指向同一个对象；原有 `magpie.theme`、`magpie.options`、`magpie.storage`、`magpie.files`、`magpie.read`、`magpie.onVisibility` 等全部保留。
+- 所有方法返回 Promise；宿主拒绝时 Promise 以 `Error` reject，页面应自行捕获并展示。
+- Tab 页面的 CSP 是 `connect-src 'none'`，直接 `fetch` / `XMLHttpRequest` / WebSocket 会被浏览器拦截；需要网络时只能走 `aiToolbox.net.fetch`。
+- 页面运行在 `sandbox allow-scripts` 的 opaque origin 中，`localStorage` / `sessionStorage` 不可用；需要持久化时用 `magpie.storage`（`storage:kv`）或 `magpie.files`（`storage:files`）。
+
+#### 8.4.1 文件 API（`aiToolbox.fs`）
+
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `listGrants()` | — | `ExtensionFsGrant[]` |
+| `listDeclaredRoots()` | — | `DeclaredFsRootStatus[]`，含 `exists` / `approved` / `grantId` |
+| `requestRoot(declaredId)` | 声明的 root id | 用户确认后的 `ExtensionFsGrant` |
+| `pickDirectory(opts)` | `{ mode: "read"\|"readwrite", label?, title? }` | 用户选择后的 `ExtensionFsGrant` |
+| `pickFile(opts)` | 同上 | 用户选择后的 `ExtensionFsGrant` |
+| `revokeGrant(grantId)` | grant id | `boolean` |
+| `list(grantId, relPath?, opts?)` | `opts = { recursive?, limit?, cursor? }` | `{ entries, total, truncated, nextCursor }` |
+| `stat(grantId, relPath?)` | 相对 grant 根的路径 | `{ exists, isDir, size, modifiedMs }` |
+| `readText(grantId, relPath, opts?)` | `opts = { offset?, maxBytes? }` | `{ content, offset, bytesRead, nextOffset, totalSize, eof, truncated }` |
+| `readBytes(grantId, relPath)` | 相对路径 | `{ base64, size }`；整文件读取 |
+| `writeText(grantId, relPath, content)` | UTF-8 文本 | `{ size }` |
+| `writeBytes(grantId, relPath, base64)` | base64 | `{ size }` |
+| `mkdir(grantId, relPath)` | 目录 grant 内的相对路径 | `{ ok: true }` |
+| `rename(grantId, from, to)` | 目录 grant 内的两个相对路径 | `{ ok: true }`；目标必须不存在 |
+| `remove(grantId, relPath, opts?)` | `opts = { recursive? }` | `{ deleted: boolean }` |
+
+- 目录 grant 使用相对路径；文件 grant 只接受空 `relPath`（直接指向授权文件）。目录 grant 不能越出根；file grant 不能执行 `list` / `mkdir`。
+- `list` 默认 500 条、单次最多 2000 条；单次扫描最多 50,000 条，触顶时 `truncated: true`。`nextCursor` 只在还有下一页时返回。
+- `readText` 单次最多 8 MiB；从任意字节偏移开始时会前进到下一个完整 UTF-8 字符边界，返回的 `offset` 是实际起始位置，`nextOffset` 可直接续读；非 UTF-8 文件拒绝。
+- `readBytes` / `writeText` / `writeBytes` 单文件最多 20 MiB；写入走同目录临时文件 + `sync_all` + rename 的原子替换。
+- 所有路径逐段拒绝绝对路径、`..`、`.`、反斜杠、盘符、冒号（NTFS ADS）、NUL/控制字符、空段、Windows 保留名、超过 255 字节的段与超过 16 层的深度；任何组件是 symlink 都拒绝，规范化后必须仍在 grant 根内。
+- 写操作要求 `fs:write` 且 grant 为 `readwrite`；读操作接受 `fs:read` 或 `fs:write`。
+
+#### 8.4.2 只读 SQLite API（`aiToolbox.sqlite`）
+
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `tables(grantId, relPath)` | 数据库文件相对路径（文件 grant 用空串） | `[{ name, kind }]`，`kind` 为 `table` / `view` |
+| `schema(grantId, relPath, table)` | 表名作为参数传入 | `[{ cid, name, dataType, notNull, defaultValue, primaryKey }]` |
+| `query(grantId, relPath, sql, params?, opts?)` | `opts = { limit?, timeoutMs? }` | `{ columns, rows, truncated }`，`rows` 是按列顺序的数组 |
+
+```js
+const result = await aiToolbox.sqlite.query(
+  grant.id,
+  "cache.db",
+  "SELECT id, title FROM notes WHERE title LIKE ?1 LIMIT ?2",
+  ["%todo%", 20],
+  { limit: 20, timeoutMs: 5000 }
+);
+```
+
+- 只接受单条 `SELECT` 或顶层 `WITH ... SELECT`；其他语句、多语句、`ATTACH` / `PRAGMA` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `CREATE` / `ALTER` / `VACUUM` / `REINDEX` / `LOAD_EXTENSION` 一律拒绝。
+- 参数必须用 `?` 占位绑定；`schema` 的表名也走参数化 `pragma_table_info(?1)`，不要把表名拼进 SQL。
+- 连接以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 打开，并设置 `PRAGMA query_only = ON`、2 秒 busy timeout 与 `progress_handler` 截止时间。
+- `limit` 默认 1000、上限 5000；`timeoutMs` 默认 5000、限制在 1000–15000；单单元格最多 64 KiB、单次返回总量最多 4 MiB，超限置 `truncated: true`。
+- 目标必须是 grant 内已存在的普通文件；不存在、目录或 symlink 都会被拒绝。需要先有 `sqlite:read` 权限。
+
+#### 8.4.3 白名单网络 API（`aiToolbox.net.fetch`）
+
+```js
+const response = await aiToolbox.net.fetch("https://api.example.com/items?limit=10", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: { limit: 10 },        // 非字符串会 JSON.stringify
+  timeoutMs: 10000,
+  responseType: "text"        // 或 "base64"
+});
+// { status, statusText, ok, url, headers, isBinary, bodyText? | bodyBase64? }
+```
+
+- 需要 `net:fetch`，且 `aiToolbox.net.allowHosts` 不能为空；只允许 `http` / `https`，方法限 `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD`（默认 `GET`）。
+- 请求宿主与最终 URL 的 host 必须命中白名单；`*.example.com` 不匹配裸 `example.com`。重定向由宿主手动跟随，最多 5 跳，**每一跳都重新校验协议与白名单**；`303` 与非 `GET`/`HEAD` 的 `301`/`302` 会改为 `GET` 并丢弃请求体。
+- 请求头中的 `host`、`connection`、`content-length`、`transfer-encoding`、`proxy-authorization`、`te`、`trailer`、`upgrade` 会被丢弃；请求体与响应体各最多 10 MiB。
+- 默认跟随应用的「自定义代理」设置；`localhost` / `127.0.0.1` / `::1` 始终直连，避免把本机请求绕进代理。
+- `timeoutMs` 默认 30000，限制在 1000–120000；`responseType: "base64"` 强制按二进制返回，否则由 `Content-Type` 判断。
+
+#### 8.4.4 隔离原生 Webview API（`aiToolbox.webview`）
+
+```js
+const view = await aiToolbox.webview.mount("preview", document.querySelector("#preview"), {
+  url: "https://example.com/",
+  profile: "default",   // 可选，默认 default
+  visible: true
+});
+
+await view.navigate("https://example.com/next");
+await view.setVisible(false);          // 切 Tab / 打开弹窗时避让
+await view.setBounds({ x: 0, y: 0, width: 800, height: 400 });
+await view.reload();
+await view.unmount();
+```
+
+| 方法 | 说明 |
+| --- | --- |
+| `mount(slotId, elementOrRect, opts?)` | 创建或复用嵌入 Webview；`opts = { url, profile?, bounds?, visible? }`；传 DOM 元素时自动用 `ResizeObserver` + `resize`/`scroll` 节流同步矩形；返回句柄 `{ navigate, reload, setVisible, setBounds, unmount }` |
+| `setBounds(slotId, rect)` | 更新矩形；`{ x, y, width, height }` |
+| `setVisible(slotId, visible)` | 显示 / 隐藏 |
+| `navigate(slotId, url)` | 导航到新的 `http` / `https` 地址 |
+| `reload(slotId)` | 重新加载 |
+| `unmount(slotId)` | 销毁嵌入 Webview 并停止矩形跟踪 |
+| `openWindow(slotId, { url, title?, profile?, width?, height? })` | 打开独立插件窗口；宽默认 960（320–3840），高默认 720（240–2160） |
+
+- `slotId` 与 `profile` 使用 `^[a-z0-9][a-z0-9_-]{0,39}$`；`profile` 省略时为 `default`。
+- 每个插件最多同时存在 64 个 Webview（嵌入与独立窗口合计）；同一个 `slotId` 再次 `mount` / `openWindow` 会复用并导航，不重复计数。
+- Webview 只允许 `http` / `https` 导航，重定向与 `target="_blank"` 也走同一守卫；它没有宿主页面的 Tauri 命令权限（未为插件 Webview 配置 capability），但仍是真实浏览器上下文，会自行加载远程页面与网络资源。
+- 每个插件 + profile 使用独立数据目录 `<app_data>/plugins/webview-profiles/<plugin sha8>/<profile>/`，不同插件/ profile 的 Cookie、缓存与存储互不共享。
+- 原生子 Webview 浮在宿主页面之上，不参与 iframe 的裁剪与滚动。宿主在 Tab 不可见、打开授权/选择对话框或其他遮罩层时会自动隐藏该 Tab 的原生 Webview；页面无需为切 Tab 自行处理，临时隐藏单个嵌入时用 `setVisible(false)`，销毁用 `unmount`。页面可通过 `magpie.visible` / `magpie.onVisibility` 暂停自己的轮询或动画。
+- 插件禁用、卸载或重载时，宿主自动销毁该插件的全部嵌入与独立 Webview；不要假设跨插件生命周期的 Webview 会保留。
+
+### 8.5 系统托盘快捷菜单（`aiToolbox.tray` 与 `window.aiToolbox.tray`）
+
+扩展插件可以在系统托盘挂一个自己的子菜单，让用户不打开主窗口就能触发插件动作。菜单有两种来源：
+
+1. **静态清单**：`package.json` 的 `aiToolbox.tray`，随安装记录持久化，`plugin reload` 后按新清单重建。
+2. **运行时覆盖**：声明 `tray:menu` 的 Tab 页面调用 `aiToolbox.tray.setItems(items)`。覆盖只存在进程内，应用重启或 `clear()` 后回到静态清单；空数组 `[]` 是有效覆盖，表示临时隐藏菜单。
+
+宿主每次重建托盘都按「动态覆盖 > 静态清单」计算有效菜单，只渲染已启用且至少有一条菜单项的插件。纯 tray 包归 `kind: "extension"`，不启动 Bun。菜单标题按当前界面语言从 `tray.titles` → `tray.title` → 插件显示名选取；菜单项同理从 `item.titles` → `item.title` 选取。
+
+#### 清单字段
+
+```json
+{
+  "aiToolbox": {
+    "permissions": ["tray:menu", "webview:embed"],
+    "tray": {
+      "title": "My Board",
+      "titles": { "zh": "我的看板" },
+      "items": [
+        { "id": "open-board", "title": "Open board", "action": "openTab", "tabId": "board" },
+        { "type": "separator" },
+        { "type": "check", "id": "sync", "title": "Auto sync", "checked": true,
+          "action": "event" },
+        { "type": "submenu", "title": "More", "children": [
+          { "id": "open-settings", "title": "Settings", "action": "openWindow",
+            "url": "https://example.com/settings" }
+        ] }
+      ]
+    }
+  }
+}
+```
+
+`aiToolbox.tray`：
+
+| 字段 | 约束 |
+| --- | --- |
+| `title` / `titles` | 子菜单标题；`titles` 是语言代码到标题的映射，空标题回退插件显示名 |
+| `items` | 菜单项数组；**含嵌套项总计最多 64 项**；最多两层（顶层 + 一级 `submenu.children`） |
+
+`aiToolbox.tray.items[]`：
+
+| 字段 | 约束 |
+| --- | --- |
+| `kind` / `type` | `item`（默认）/ `check` / `separator` / `submenu`；两个拼写等价 |
+| `id` | `item` / `check` 必填；`^[a-z0-9][a-z0-9_-]{0,39}$`；同一插件内（含嵌套）唯一 |
+| `title` / `titles` | 非 `separator` 必填；trim 后 1–120 字符；`titles` 按语言覆盖 |
+| `enabled` | 布尔，默认 `true`；`false` 时菜单项灰显 |
+| `checked` | `check` 的初始勾选态，默认 `false` |
+| `action` | `openTab` / `openWindow` / `event`，默认 `event` |
+| `tabId` | `openTab` 的目标 Tab；缺省用插件第一个 Tab（`tabId` 必须是已声明的 Tab） |
+| `openTab` | `event` 动作是否同时拉起主窗口并导航到该 Tab，默认 `false` |
+| `url` | `openWindow` 必填；只能 `http` / `https`，与 `aiToolbox.webview.openWindow` 同一套 URL 校验 |
+| `profile` / `width` / `height` | `openWindow` 的可选 profile（默认 `default`）与窗口尺寸（宽 320–3840、高 240–2160） |
+| `children` | 仅 `submenu` 允许；`separator` 与普通项带 `children` 会被拒绝 |
+
+整份菜单校验失败时：混合插件只跳过托盘菜单并写 warning，其它能力照常安装；纯 tray 包安装失败并返回 `Invalid aiToolbox.tray declaration`。菜单项的 `id` 只在插件内唯一，不需要与其它插件协调。
+
+#### 权限与生命周期
+
+- `tray:menu` 只约束运行时 `setItems` / `clear` / `getItems`；**静态 `aiToolbox.tray` 清单不需要**该权限。
+- `openWindow` 动作复用原生 Webview 宿主，因此还需要 `webview:embed`；缺少时报 `does not declare the 'webview:embed' permission`。
+- 插件必须处于启用状态；禁用、卸载或重载时宿主会清除该插件的动态覆盖并立即刷新托盘。应用重启同样丢弃运行时覆盖。
+- `check` 项的点击会把新勾选态写入动态覆盖（静态清单首次点击时先克隆成动态覆盖）再刷新托盘，因此重启或 `clear()` 后勾选态回到清单声明的值。
+
+#### 三种动作
+
+| `action` | 行为 |
+| --- | --- |
+| `openTab` | 拉起主窗口并导航到 `/workbench/<pluginId>/<tabId>`（`tabId` 缺省取第一个 Tab），同时向页面 emit 点击事件 |
+| `openWindow` | 调用 `webview:embed` 的 `openWindow` 打开独立窗口；不导航主窗口 |
+| `event` | 只向页面 emit 点击事件；`openTab: true` 时额外拉起主窗口并导航。适合后台静默投递给保活中的 Tab |
+
+点击事件 payload（`aiToolbox.tray.onClick(fn)` 收到）：
+
+```json
+{ "seq": 12, "pluginId": "my-extension", "tabId": "board", "itemId": "sync", "checked": true }
+```
+
+- `seq` 是进程内全局递增序号，用于去重或排序；`tabId` 在未解析到 Tab 时为 `null`；`checked` 对非 `check` 项恒为 `false`。
+- 事件只在插件 Tab 页面存活时才能被 `onClick` 收到（`keepAlive: true` 的 Tab 离开后仍保留）。需要确保用户看得到的动作，用 `openTab` 或 `event + openTab: true`。
+
+#### `window.aiToolbox.tray` Bridge
+
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `setItems(items)` | `PluginTrayMenuItem[]`（与静态清单同一形状，最多 64 项） | 新的 `{ source: "dynamic", title, titles, items }` |
+| `clear()` | — | `void`；删除动态覆盖，恢复静态清单 |
+| `getItems()` | — | `{ source: "dynamic" \| "manifest" \| "none", title, titles, items }` |
+| `onClick(fn)` | 点击回调 | `void`；回调参数见上面的 payload。注册前的点击会缓冲，注册后按顺序补发 |
+
+```js
+await aiToolbox.ready;
+
+// 用运行时数据替换静态菜单（需要 tray:menu）
+await aiToolbox.tray.setItems([
+  { id: "open-board", title: "Open board", action: "openTab", tabId: "board" },
+  { type: "separator" },
+  { type: "check", id: "sync", title: "Auto sync", checked: true, action: "event" },
+]);
+
+aiToolbox.tray.onClick(async ({ itemId, checked }) => {
+  if (itemId === "sync") {
+    // 宿主已翻转并刷新勾选态；这里只需要执行副作用
+    await aiToolbox.storage.set("auto-sync", checked);
+  }
+});
+
+console.log(await aiToolbox.tray.getItems());
+// 需要恢复 package.json 的静态菜单时：
+// await aiToolbox.tray.clear();
+```
+
+### 8.6 最小可运行示例
+
+假设清单中声明了 `notes` root（`mode: "readwrite"`）、`cache.db` 位于该目录，`api.example.com` 在 `allowHosts` 中，并已声明 `fs:read`、`fs:write`、`sqlite:read`、`net:fetch`、`webview:embed`：
+
+```html
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <title>Workspace</title>
+  <script src="_magpie/bridge.js"></script>
+  <style>
+    body { font: 13px/1.5 system-ui, sans-serif; margin: 0; padding: 16px; }
+    #preview { width: 100%; height: 320px; border: 1px solid #8884; border-radius: 8px; overflow: hidden; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <button id="pick">选择日志目录</button>
+  <div id="preview"></div>
+  <pre id="output"></pre>
+  <script>
+    (async () => {
+      await aiToolbox.ready;
+
+      const output = document.querySelector("#output");
+      const print = (value) => {
+        output.textContent = JSON.stringify(value, null, 2);
+      };
+
+      let grant = (await aiToolbox.fs.listGrants())
+        .find((item) => item.declaredId === "notes");
+      if (!grant) grant = await aiToolbox.fs.requestRoot("notes");
+
+      print(await aiToolbox.fs.list(grant.id, "", { limit: 50 }));
+      await aiToolbox.fs.writeText(grant.id, "last-run.txt", new Date().toISOString());
+
+      document.querySelector("#pick").onclick = async () => {
+        const picked = await aiToolbox.fs.pickDirectory({ mode: "read", label: "日志目录" });
+        if (!picked) return;
+        print(await aiToolbox.fs.list(picked.id, "", { recursive: true, limit: 100 }));
+      };
+
+      const result = await aiToolbox.sqlite.query(
+        grant.id,
+        "cache.db",
+        "SELECT id, title FROM notes WHERE title LIKE ?1 LIMIT ?2",
+        ["%todo%", 20],
+        { limit: 20, timeoutMs: 5000 }
+      );
+      console.log("sqlite", result);
+
+      const response = await aiToolbox.net.fetch("https://api.example.com/ping", {
+        timeoutMs: 10000
+      });
+      console.log("net", response.status, response.bodyText);
+
+      const view = await aiToolbox.webview.mount("preview", document.querySelector("#preview"), {
+        url: "https://example.com/",
+        profile: "default"
+      });
+      addEventListener("pagehide", () => { void view.unmount(); }, { once: true });
+    })().catch((error) => {
+      document.querySelector("#output").textContent = String(error);
+    });
+  </script>
+</body>
+</html>
+```
+
+### 8.7 安全模型与验收清单
+
+- Tab 页面是沙箱静态页面：不能直接读写磁盘、打开数据库或访问网络；一切宿主能力都经 `window.aiToolbox` 转交父窗口，并由 Rust 侧重新校验插件启用状态、权限与 grant。
+- 文件访问始终限制在用户批准的 grant 内；路径校验拒绝 `..`、绝对路径、盘符、Windows 保留名与 symlink 逃逸，写入使用原子替换。
+- SQLite 使用只读连接 + `query_only` + 单条 `SELECT` / `WITH ... SELECT` 白名单，参数必须绑定。
+- 网络只访问声明过的 host；重定向逐跳重新校验，禁止绕过白名单。
+- 原生 Webview 使用独立 profile、无宿主 Tauri 命令权限、每插件最多 64 个；禁用/卸载/重载时随插件销毁。
+- 托盘菜单只渲染已启用插件的有效菜单；菜单项 id 不透明（`ext_tray_<sha8>::<seq>`），点击只能命中宿主当前登记的动作，`openWindow` 仍走 `webview:embed` 与 URL 校验。
+- 验收顺序：
+  1. `aitoolbox plugin install <本地目录> --json` → `aitoolbox plugin reload <id> --json`，确认 `plugin list --json` 中 `kind` 为 `extension`，`contributions.hasTabs` / `hasReaders` 符合预期。
+  2. 主顶栏出现 Tab，打开后 `await aiToolbox.ready` 成功，页面无 CSP / 404 错误。
+  3. `requestRoot` 或 `pickDirectory` 完成授权后，`list` / `readText` / `writeText` / `revokeGrant` 均按预期工作；撤销后操作应报错。
+  4. `sqlite.query` 能读；把语句改成 `UPDATE` / `DELETE` / 多语句应被拒绝。
+  5. `net.fetch` 能访问白名单 host；未声明的 host 应报 `not in this plugin's net.allowHosts`。
+  6. 嵌入 Webview 能跟随元素缩放；切换 Tab 或打开弹窗时原生 Webview 自动隐藏、不留悬浮遮挡，离开 Tab 时页面调用 `unmount`。
+  7. 托盘出现插件子菜单；点击 `openTab` 项能打开工作台并触发 `onClick`，点击 `check` 项勾选态立即翻转，`setItems([])` 后子菜单消失，`clear()` 后恢复静态清单。
+  8. 禁用插件：Tab 消失、Webview 被销毁、托盘菜单立即消失，所有 `fs.*` / `sqlite.*` / `net.fetch` 调用被拒绝；重新启用并重新授权后恢复。
+
+## 9. 本地调试闭环（Agent 优先用 `aitoolbox`）
+
+### 9.1 编写 → 安装 → 热重载 → 验收
 
 ```bash
 # 1) 写代码：页面/Provider/中间件完成后，确认 package.json 清单
@@ -1459,7 +1941,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - `plugin reload` 是 L1 可逆写操作。默认授权模式下会弹窗；设置页可以单独开启「本地插件重载免确认」，但只对本地目录来源生效。
 - 页面清单的 `file` 或 `service.port` 改动后，旧页面 token 会被撤销；下次打开页面重新签发，不要沿用旧标签页。
 - `plugin install` 本地目录是 L1；`npm` / `github:` 远程来源是 L2，每次都要用户确认。
-- 改 `package.json` 的页面清单、权限、图标、Provider 列表后必须 reload，宿主才会重新探测。
+- 改 `package.json` 的页面 / Tab / 托盘清单、`fsRoots`、`net.allowHosts`、权限、图标、Provider 列表后必须 reload，宿主才会重新探测；Tab / 托盘清单可用 `aitoolbox plugin list --json` 的 `tabs` / `tray` 与 `contributions.hasTabs` / `hasTray` 核对，目录授权状态用 §8.3 的 Bridge 或插件中心查看。运行时 `setItems` 覆盖不写数据库，reload / 禁用 / 卸载都会清掉；需要固化请改 `package.json`。
 - 改 Provider / 中间件代码后，reload 会按需重启对应运行时；本地中间件文件也会在约 1 秒内自动热重载。如果模块有顶层缓存，禁用再启用或重启宿主更彻底。需要调整多个中间件的执行先后时用 `aitoolbox plugin reorder <id>...`，不要靠重装顺序。
 - 纯页面插件和纯中间件插件不需要 Bun；页面服务是 `127.0.0.1` 上的按需静态服务。
 - 纯 Reader / Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不会进入 Bun 宿主的 `{ plugins, options }` 签名：宿主未运行就不启动，运行中签名不变就 0 重启、不中断在途流；只有签名变化才触发重启，并先最多等待 5 秒排空在途请求。单插件变更只取消该插件自己的 Reader worker。
@@ -1469,7 +1951,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 渠道级每日自动签到用 `aitoolbox plugin provider-auto-checkin <provider> --enabled true|false`；渠道选项用 `aitoolbox plugin provider-options <provider> [--set '<JSON>']`。
 - Bun 宿主需要复位时用 `aitoolbox plugin host-restart`（L1，可逆但有中断）；`aitoolbox plugin bun-probe <path>` 只验证一个可执行文件，不写入设置。
 
-### 8.2 Symptom → Check 故障表
+### 9.2 Symptom → Check 故障表
 
 | 现象 | 优先检查 | 修复 |
 | --- | --- | --- |
@@ -1504,14 +1986,14 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | 代理行与原生行疑似重复计数 | `aitoolbox gateway dedupe-diagnose --cli <cliKey> --limit 50 --json`；看 `outcome` 与 `unmatchedReason` | `matched_*` 表示已去重；`matched_recorded` 表示账本已记录过。未匹配时按 `unmatchedReason` 与 `nearbyCandidates[].mismatchReasons`（`status_not_completed` / `model_mismatch` / `token_mismatch` / `outside_time_window` / `proxy_has_different_envelope` / `already_claimed`）修正模型名、时间或 token；`non_request_granularity` / `zero_tokens` / `unknown_model` 表示该行本身不可参与启发式匹配 |
 | Reader 在单个坏文件后停止 / 后续文件全部失败 | 同步或探测日志；该作业是否已用完 3 次 worker 重建；是否已 `shutdown` 或被安装/禁用/重载取消 | 修复坏文件或 worker；后续文件会自动按需重建（单作业最多 3 次）；生效 reader 失败不会回退原生读取，禁用插件才恢复内置读取 |
 
-### 8.3 安全边界
+### 9.3 安全边界
 
 - 调试日志、终端输出、聊天记录里都不要出现 API Key / OAuth token / `plugin-auth.json` 明文。
 - Agent 不要为了“快速验证”去直接改 `plugin-auth.json`、数据库或网关内部状态；用插件命令和授权弹窗。
 - 远程插件安装前先确认来源可信；中间件在沙箱内运行，Provider 插件拥有完整 Node 能力。
 - 卸载默认保留插件私有数据；只有显式 `--purge-data` 才删除 `plugins/data/<plugin>`，删除前必须让用户确认。
 
-### 8.4 模型测试留痕（JSONL）
+### 9.4 模型测试留痕（JSONL）
 
 - 插件渠道与自定义渠道的「测试 / 连通性测试」都会把一次探测写入 `<data-dir>/plugins/test-runs/YYYY-MM-DD.jsonl`；Windows 默认 `<data-dir>` 是 `%APPDATA%/com.ai-toolbox`。
 - 每条记录包含 `at`、`kind`（`plugin-provider` / `custom-channel`）、`targetId` / `targetName`、`pluginSpec`、`modelId` / `upstreamModelId`、`accountKey`（插件账号标识，不是凭据）/ `keyHint`（自定义渠道 Key 掩码提示）、`success`、`statusCode`、`latencyMs`、`error`，以及脱敏后的 `request` 与 `response`（headers / body）。
@@ -1519,10 +2001,14 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 查询：`aitoolbox plugin test-runs`，可叠加 `--kind`、`--target`、`--model`、`--failed`、`--limit`；`--json` 返回完整结构，适合用 `jq` 继续过滤。
 - 安全边界：`authorization` / `x-api-key` / `cookie` 等凭据头固定写成 `***`；URL 查询参数 `key` / `token` / `secret` 等也会被掩码；正文先经共享 `redact_secrets` 规则再按 32 KiB 截断。自定义渠道的多 Key 测试只记录掩码提示，绝不记录 Key 明文。
 
-## 9. 安全与边界
+## 10. 安全与边界
 
 - 不要把 API Key、OAuth token、`plugin-auth.json` 明文写进日志、页面或仓库。
 - 页面只能读取声明过的权限；未知 scope 会被后端拒绝。
 - Provider 插件与其 `tool` 钩子运行在 Bun 子进程，拥有完整 Node 能力，安装第三方插件前应确认来源可信。
 - 中间件运行在 `rquickjs` 沙箱，不能访问网络、文件系统或宿主 API。
-- 插件卸载默认保留私有数据；只有显式选择清除数据才会删除 `plugins/data/<plugin>`。
+- 扩展 Tab 页面是沙箱静态页：`connect-src 'none'`，无 `localStorage`，不能直接读写磁盘或打开 SQLite；文件、数据库与网络能力只能经 `window.aiToolbox` 由宿主校验后执行。
+- `aiToolbox.fs` 只能访问用户明确批准（声明式 `fsRoots` 或运行时 `pickDirectory` / `pickFile`）的 grant；撤销 grant、禁用插件或卸载都会立即阻断访问。不要诱导用户授权与插件用途无关的目录。
+- `aiToolbox.net.fetch` 只访问 `aiToolbox.net.allowHosts` 中的 host；不要试图用重定向、URL userinfo 或伪造请求头绕过白名单。
+- 原生 Webview 是独立 profile 的普通浏览器上下文，不继承宿主 Tauri 权限；它仍会加载远程页面资源，页面内容需自行按不可信输入处理。
+- 插件卸载默认保留私有数据与目录 grant；只有显式选择清除数据才会删除 `plugins/data/<plugin>` 与 `extension-grants.json` 中该插件的记录。

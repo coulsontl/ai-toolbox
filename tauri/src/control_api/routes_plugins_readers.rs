@@ -338,7 +338,7 @@ mod tests {
                 package_name: "demo".to_string(),
                 display_name: "Demo Reader".to_string(),
                 version: "1.0.0".to_string(),
-                kind: crate::plugins::types::PluginKind::Reader,
+                kind: crate::plugins::types::PluginKind::Extension,
                 enabled: true,
                 source_type: "local".to_string(),
                 readers: vec![crate::plugins::types::PluginReaderManifest {

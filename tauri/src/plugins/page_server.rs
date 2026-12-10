@@ -238,6 +238,18 @@ impl PluginPageServer {
                     (entry_file, None),
                 );
             }
+            // Custom tabs share the same token table under a `tab:` scope.
+            // They are static HTML too, so they never carry a service port.
+            for tab in &record.tabs {
+                let entry_file = std::path::Path::new(&tab.entry_file)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| tab.entry_file.clone());
+                expected.insert(
+                    (record.id.clone(), format!("tab:{}", tab.id)),
+                    (entry_file, None),
+                );
+            }
         }
         let mut state = self.state.lock().unwrap();
         state.routes.retain(|_, route| {
@@ -580,7 +592,9 @@ fn content_type_for(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::types::{InstalledPluginRecord, PluginPageManifest, PluginPanelManifest};
+    use crate::plugins::types::{
+        InstalledPluginRecord, PluginPageManifest, PluginPanelManifest, PluginTabManifest,
+    };
     use serde_json::json;
 
     struct RawResponse {
@@ -986,6 +1000,63 @@ mod tests {
         // Disabling the plugin revokes every panel token with its pages.
         let second = server
             .register_page("plugin-a", "panel:settings-1", &entry, None)
+            .unwrap();
+        store::set_plugin_enabled(&db, "plugin-a", false).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert_eq!(
+            request(address, "GET", &format!("/_plugin/{second}/index.html"))
+                .await
+                .status,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_tokens_survive_a_sync_and_are_revoked_with_the_plugin() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let (_root, entry) = page_fixture();
+        let server = Arc::new(PluginPageServer::new());
+        let token = server
+            .register_page("plugin-a", "tab:board", &entry, None)
+            .unwrap();
+        let address = server.ensure_started().await.unwrap();
+
+        let record = InstalledPluginRecord {
+            id: "plugin-a".to_string(),
+            package_name: "plugin-a".to_string(),
+            enabled: true,
+            tabs: vec![PluginTabManifest {
+                id: "board".to_string(),
+                entry_file: "index.html".to_string(),
+                ..PluginTabManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(&db, &record).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert_eq!(
+            request(address, "GET", &format!("/_plugin/{token}/index.html"))
+                .await
+                .status,
+            200
+        );
+
+        // Changing the tab's entry file revokes the old token; the next open
+        // must mint a fresh one.
+        let mut updated = record.clone();
+        updated.tabs[0].entry_file = "renamed.html".to_string();
+        store::upsert_installed_plugin(&db, &updated).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert_eq!(
+            request(address, "GET", &format!("/_plugin/{token}/index.html"))
+                .await
+                .status,
+            404
+        );
+
+        // Disabling the plugin revokes every tab token too.
+        let second = server
+            .register_page("plugin-a", "tab:board", &entry, None)
             .unwrap();
         store::set_plugin_enabled(&db, "plugin-a", false).unwrap();
         server.sync_enabled_plugins(&db).unwrap();

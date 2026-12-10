@@ -23,6 +23,7 @@ use super::paths::PluginPaths;
 use super::store;
 use super::types::{
     InstalledPluginRecord, PluginPageManifest, PluginPageSession, RegisteredPluginPage,
+    RegisteredPluginTab,
 };
 use super::PluginManager;
 
@@ -74,6 +75,46 @@ pub fn list_registered_pages(
     Ok(pages)
 }
 
+/// Every custom top-bar tab of every enabled plugin, with the same icon rule
+/// as pages (`data:` URL when it is small enough and stays inside the package).
+pub fn list_registered_tabs(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+) -> Result<Vec<RegisteredPluginTab>, String> {
+    let mut tabs = Vec::new();
+    for record in store::list_installed_plugins(db)? {
+        if !record.enabled || record.tabs.is_empty() {
+            continue;
+        }
+        let target = installer::plugin_target_path(paths, &record);
+        for tab in &record.tabs {
+            tabs.push(RegisteredPluginTab {
+                plugin_id: record.id.clone(),
+                plugin_name: record.display_name.clone(),
+                package_name: record.package_name.clone(),
+                plugin_version: record.version.clone(),
+                plugin_icon: record.icon.clone(),
+                tab_id: tab.id.clone(),
+                title: if tab.title.trim().is_empty() {
+                    record.display_name.clone()
+                } else {
+                    tab.title.clone()
+                },
+                titles: tab.titles.clone(),
+                icon_data_url: tab
+                    .icon_file
+                    .as_deref()
+                    .and_then(|icon| read_icon_data_url(&target, icon)),
+                keep_alive: tab.keep_alive,
+                permissions: record.permissions.clone(),
+                fs_roots: record.fs_roots.clone(),
+                net_allow_hosts: record.net_allow_hosts.clone(),
+            });
+        }
+    }
+    Ok(tabs)
+}
+
 fn read_icon_data_url(plugin_root: &Path, icon_file: &str) -> Option<String> {
     let canonical_root = fs::canonicalize(plugin_root).ok()?;
     let canonical = fs::canonicalize(canonical_root.join(icon_file)).ok()?;
@@ -113,7 +154,10 @@ pub async fn open_page(
     plugin_id: &str,
     page_id: Option<String>,
 ) -> Result<PluginPageSession, String> {
-    let record = load_enabled_page_plugin(manager.db(), plugin_id)?;
+    let record = load_enabled_page_or_tab_plugin(manager.db(), plugin_id)?;
+    if record.pages.is_empty() {
+        return Err(format!("Plugin '{plugin_id}' has no custom pages"));
+    }
     let (page_id, entry_file, service_port, keep_alive) = {
         let page = select_page(&record, page_id.as_deref())?;
         // Defence in depth: a package without a host part must never hand its
@@ -164,6 +208,61 @@ pub async fn open_page(
     })
 }
 
+/// Mint a page token for one custom tab and return everything the host needs
+/// to frame it.
+///
+/// Tabs are static HTML: they never get a plugin service. The token lives
+/// under the plugin's `tab:<id>` scope, which `sync_enabled_plugins` keeps in
+/// step with the manifest and `close_tab` revokes.
+pub async fn open_tab(
+    manager: &PluginManager,
+    plugin_id: &str,
+    tab_id: &str,
+) -> Result<PluginPageSession, String> {
+    let record = load_enabled_page_or_tab_plugin(manager.db(), plugin_id)?;
+    let tab = record
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .ok_or_else(|| format!("Plugin '{plugin_id}' has no tab '{tab_id}'"))?
+        .clone();
+
+    let target = installer::plugin_target_path(manager.paths(), &record);
+    let entry = installer::resolve_page_entry(&target, &tab.entry_file)?;
+    let scope = format!("tab:{}", tab.id);
+    let token = manager
+        .page_server()
+        .register_page(plugin_id, &scope, &entry, None)?;
+    let address = manager.page_server().ensure_started().await?;
+
+    let entry_name = entry
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
+    let url = format!(
+        "http://{address}/_plugin/{token}/{}",
+        encode_path_segment(entry_name)
+    );
+
+    Ok(PluginPageSession {
+        plugin_id: plugin_id.to_string(),
+        page_id: tab.id,
+        url,
+        service_url: None,
+        options: record.options,
+        permissions: record.permissions,
+        keep_alive: tab.keep_alive,
+    })
+}
+
+/// Revoke one custom tab's token, leaving the plugin's other surfaces alone.
+pub fn close_tab(manager: &PluginManager, plugin_id: &str, tab_id: &str) -> Result<(), String> {
+    manager
+        .page_server()
+        .revoke_plugin_page(plugin_id, &format!("tab:{tab_id}"));
+    Ok(())
+}
+
 /// A page's service port: the declared one, unless the user moved it with the
 /// option the package named.
 pub fn resolve_service_port(page: &PluginPageManifest, options: &Value) -> Option<u16> {
@@ -186,7 +285,12 @@ fn parse_port_value(value: &Value) -> Option<u16> {
     u16::try_from(port).ok().filter(|port| *port > 0)
 }
 
-fn load_enabled_page_plugin(
+/// An enabled plugin that contributes either a Magpie page or a custom tab.
+///
+/// The page bridge's read/options endpoints are shared by both surfaces, so
+/// this loader accepts both; callers that need one shape (for example
+/// `open_page`) check it themselves.
+fn load_enabled_page_or_tab_plugin(
     db: &SqliteDbState,
     plugin_id: &str,
 ) -> Result<InstalledPluginRecord, String> {
@@ -195,8 +299,8 @@ fn load_enabled_page_plugin(
     if !record.enabled {
         return Err(format!("Plugin '{plugin_id}' is disabled"));
     }
-    if record.pages.is_empty() {
-        return Err(format!("Plugin '{plugin_id}' has no custom pages"));
+    if record.pages.is_empty() && record.tabs.is_empty() {
+        return Err(format!("Plugin '{plugin_id}' has no custom pages or tabs"));
     }
     Ok(record)
 }
@@ -244,7 +348,7 @@ pub fn read_scope(
     scope: &str,
     params: Option<&Value>,
 ) -> Result<Value, String> {
-    let record = load_enabled_page_plugin(db, plugin_id)?;
+    let record = load_enabled_page_or_tab_plugin(db, plugin_id)?;
     if !PAGE_READS.contains(&scope) {
         return Err(format!("Plugin page read '{scope}' is not supported"));
     }
@@ -270,7 +374,7 @@ pub fn set_page_options(
     plugin_id: &str,
     options: &Value,
 ) -> Result<Value, String> {
-    load_enabled_page_plugin(db, plugin_id)?;
+    load_enabled_page_or_tab_plugin(db, plugin_id)?;
     if !options.is_object() {
         return Err("Plugin options must be a JSON object".to_string());
     }
@@ -1392,5 +1496,78 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn tab_only_plugins_open_a_token_scoped_session_and_share_the_page_reads() {
+        let (manager, root) = test_manager();
+        let plugin_dir = root.path().join("tab-plugin");
+        fs::create_dir_all(plugin_dir.join("tab")).unwrap();
+        fs::write(plugin_dir.join("tab/index.html"), "<html></html>").unwrap();
+        fs::write(plugin_dir.join("tab/icon.svg"), "<svg></svg>").unwrap();
+
+        store::upsert_installed_plugin(
+            manager.db(),
+            &InstalledPluginRecord {
+                id: "tab-demo".to_string(),
+                package_name: "tab-demo".to_string(),
+                display_name: "Tab Demo".to_string(),
+                version: "2.0.0".to_string(),
+                kind: PluginKind::Extension,
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: plugin_dir.to_string_lossy().to_string(),
+                tabs: vec![crate::plugins::types::PluginTabManifest {
+                    id: "board".to_string(),
+                    title: String::new(),
+                    titles: BTreeMap::from([("zh".to_string(), "看板".to_string())]),
+                    entry_file: "tab/index.html".to_string(),
+                    icon_file: Some("tab/icon.svg".to_string()),
+                    keep_alive: true,
+                }],
+                permissions: vec!["usage:summary".to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        let tabs = list_registered_tabs(manager.db(), manager.paths()).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].tab_id, "board");
+        // An empty tab title falls back to the plugin display name.
+        assert_eq!(tabs[0].title, "Tab Demo");
+        assert_eq!(tabs[0].titles["zh"], "看板");
+        assert_eq!(
+            tabs[0].icon_data_url.as_deref(),
+            Some("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")
+        );
+        assert_eq!(tabs[0].permissions, vec!["usage:summary"]);
+        assert!(tabs[0].keep_alive);
+
+        let session = open_tab(&manager, "tab-demo", "board").await.unwrap();
+        assert_eq!(session.page_id, "board");
+        assert!(session.url.starts_with("http://127.0.0.1:"));
+        assert!(session.url.ends_with("/index.html"));
+        assert_eq!(session.service_url, None);
+        assert!(session.keep_alive);
+        assert_eq!(session.permissions, vec!["usage:summary"]);
+        assert!(open_tab(&manager, "tab-demo", "missing").await.is_err());
+        // Tabs do not turn `open_page` into a tab loader.
+        assert!(open_page(&manager, "tab-demo", None).await.is_err());
+
+        // The shared page read endpoint accepts a tab-only plugin too.
+        let usage = read_scope(
+            manager.db(),
+            &manager,
+            "tab-demo",
+            "usage:summary",
+            None,
+        )
+        .unwrap();
+        assert_eq!(usage["requests"], 0);
+
+        close_tab(&manager, "tab-demo", "board").unwrap();
+        let reopened = open_tab(&manager, "tab-demo", "board").await.unwrap();
+        assert_ne!(reopened.url, session.url);
     }
 }

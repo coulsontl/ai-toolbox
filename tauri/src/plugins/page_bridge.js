@@ -26,11 +26,25 @@
 //   magpie.context                where a panel is ({} for a page)
 //   magpie.service                the page's local service, "" when none
 //
+// Host extensions (`aiToolbox.tabs` pages) also get:
+//
+//   aiToolbox.fs.listGrants/listDeclaredRoots/requestRoot/revokeGrant
+//   aiToolbox.fs.pickDirectory/pickFile      user-approved folders/files
+//   aiToolbox.fs.list/stat/readText/readBytes/writeText/writeBytes/mkdir/
+//     rename/remove                          operations inside one grant
+//   aiToolbox.sqlite.tables/schema/query     read-only SQLite inside a grant
+//   aiToolbox.net.fetch(url, opts)           allow-listed outbound HTTP
+//   aiToolbox.webview.mount(id, target, opts)
+//     embeds a native webview and tracks the target element's rectangle
+//   aiToolbox.webview.openWindow(id, opts)   standalone plugin window
+//   aiToolbox.tray.setItems/clear/getItems    the plugin's tray shortcut menu
+//   aiToolbox.tray.onClick(fn)               fn({ seq, pluginId, tabId, itemId, checked })
+//
 // A page may never reach the network or the host's API itself: the page
 // server's policy allows only the page's own files, and everything that needs
 // the host goes through the parent frame, which answers only what the
-// package declared. The alias `window.aiToolboxPlugin` mirrors the API for
-// future host-specific extensions.
+// package declared. `window.aiToolbox` and `window.aiToolboxPlugin` mirror the
+// same API for host-specific extensions.
 //
 // What the page leaves unstyled takes the host's look: the bridge adds a
 // stylesheet of no weight (:where()) for the font, colours, headings,
@@ -72,6 +86,8 @@
   const watched = [];
   let acting = null;
   const acted = [];
+  let trayActing = null;
+  const trayActed = [];
 
   function report(error) {
     if (!connected) return;
@@ -153,6 +169,14 @@
       else acted.push(message.data);
       return;
     }
+    if (message.event === "trayClick") {
+      // Buffered like `onAction`: the tray can be clicked before the page has
+      // registered its handler (for example while the handshake is still in
+      // flight).
+      if (trayActing) actTray(message.data);
+      else trayActed.push(message.data);
+      return;
+    }
 
     const waiter = waiting.get(message.id);
     if (!waiter) return;
@@ -213,6 +237,14 @@
     }
   }
 
+  function actTray(data) {
+    try {
+      Promise.resolve(trayActing(data)).catch(report);
+    } catch (error) {
+      report(error);
+    }
+  }
+
   // A page hands a picture over as a canvas's toBlob (a Blob), an
   // ArrayBuffer/Uint8Array or an already encoded string. The host takes a
   // data URL or plain base64, so blobs and buffers are read as one.
@@ -234,6 +266,62 @@
       reader.onerror = () => reject(reader.error || new Error("The picture could not be read"));
       reader.readAsDataURL(blob);
     });
+  }
+
+  // A rectangle may be an element or a plain {x, y, width, height} object.
+  function rectOf(target) {
+    if (!target) return null;
+    if (typeof target.getBoundingClientRect === "function") {
+      const rect = target.getBoundingClientRect();
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      };
+    }
+    return {
+      x: Number(target.x || 0),
+      y: Number(target.y || 0),
+      width: Number(target.width || 0),
+      height: Number(target.height || 0),
+    };
+  }
+
+  // A mounted native webview binds to a DOM element: ResizeObserver plus
+  // throttled resize/scroll reports keep it aligned with the page's layout.
+  function trackRect(element, slotId, report) {
+    let timer = 0;
+    let last = "";
+    const flush = () => {
+      timer = 0;
+      const rect = rectOf(element);
+      if (!rect) return;
+      const stamp = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
+      if (stamp === last) return;
+      last = stamp;
+      call("extension.webview.setBounds", { slotId, bounds: rect }, 15000).catch(report);
+    };
+    const schedule = () => {
+      if (!timer) timer = setTimeout(flush, 100);
+    };
+    let observer = null;
+    try {
+      observer = new ResizeObserver(schedule);
+      observer.observe(element);
+    } catch {
+      /* no ResizeObserver: resize events still keep the shape roughly in step */
+    }
+    addEventListener("resize", schedule, { passive: true });
+    addEventListener("scroll", schedule, { passive: true, capture: true });
+    schedule();
+    return () => {
+      if (timer) clearTimeout(timer);
+      timer = 0;
+      if (observer) observer.disconnect();
+      removeEventListener("resize", schedule);
+      removeEventListener("scroll", schedule, { capture: true });
+    };
   }
 
   const api = {
@@ -282,6 +370,242 @@
       stat: (path) => call("files.stat", { path }),
       delete: (path) =>
         call("files.delete", { path }).then((result) => !!result?.deleted),
+    },
+    // Host extension: user-approved directories/files (`aiToolbox.fsRoots`).
+    fs: {
+      listGrants: () => call("extension.fs.listGrants", {}, 15000),
+      listDeclaredRoots: () => call("extension.fs.listDeclaredRoots", {}, 15000),
+      requestRoot: (declaredId) =>
+        call("extension.fs.approveDeclaredRoot", { declaredId }, 30000),
+      pickDirectory: (opts = {}) =>
+        call(
+          "extension.fs.pickDirectory",
+          { mode: opts.mode || "read", label: opts.label || "", title: opts.title || "" },
+          120000
+        ),
+      pickFile: (opts = {}) =>
+        call(
+          "extension.fs.pickFile",
+          { mode: opts.mode || "read", label: opts.label || "", title: opts.title || "" },
+          120000
+        ),
+      revokeGrant: (grantId) =>
+        call("extension.fs.revokeGrant", { grantId }, 15000).then(
+          (result) => !!result?.revoked
+        ),
+      list: (grantId, relPath, opts = {}) =>
+        call(
+          "extension.fs.op",
+          {
+            op: "list",
+            grantId,
+            relPath: relPath || "",
+            recursive: !!opts.recursive,
+            limit: opts.limit,
+            cursor: opts.cursor,
+          },
+          60000
+        ),
+      stat: (grantId, relPath) =>
+        call("extension.fs.op", { op: "stat", grantId, relPath: relPath || "" }, 30000),
+      readText: (grantId, relPath, opts = {}) =>
+        call(
+          "extension.fs.op",
+          {
+            op: "readText",
+            grantId,
+            relPath: relPath || "",
+            offset: opts.offset,
+            maxBytes: opts.maxBytes,
+          },
+          60000
+        ),
+      readBytes: (grantId, relPath, opts = {}) =>
+        call(
+          "extension.fs.op",
+          {
+            op: "readBytes",
+            grantId,
+            relPath: relPath || "",
+            offset: opts.offset,
+            maxBytes: opts.maxBytes,
+          },
+          60000
+        ),
+      writeText: (grantId, relPath, content) =>
+        call(
+          "extension.fs.op",
+          { op: "writeText", grantId, relPath: relPath || "", content: String(content) },
+          60000
+        ),
+      writeBytes: (grantId, relPath, base64) =>
+        call(
+          "extension.fs.op",
+          { op: "writeBytes", grantId, relPath: relPath || "", base64: String(base64) },
+          60000
+        ),
+      mkdir: (grantId, relPath) =>
+        call("extension.fs.op", { op: "mkdir", grantId, relPath: relPath || "" }, 30000),
+      rename: (grantId, from, to) =>
+        call("extension.fs.op", { op: "rename", grantId, from, to }, 30000),
+      remove: (grantId, relPath, opts = {}) =>
+        call(
+          "extension.fs.op",
+          {
+            op: "remove",
+            grantId,
+            relPath: relPath || "",
+            recursive: !!opts.recursive,
+          },
+          60000
+        ),
+    },
+    // Host extension: read-only SQLite inside an approved grant.
+    sqlite: {
+      tables: (grantId, relPath) =>
+        call(
+          "extension.sqlite.op",
+          { op: "tables", grantId, relPath: relPath || "" },
+          30000
+        ),
+      schema: (grantId, relPath, table) =>
+        call(
+          "extension.sqlite.op",
+          { op: "schema", grantId, relPath: relPath || "", table },
+          30000
+        ),
+      query: (grantId, relPath, sql, params, opts = {}) =>
+        call(
+          "extension.sqlite.op",
+          {
+            op: "query",
+            grantId,
+            relPath: relPath || "",
+            sql,
+            params: params || [],
+            limit: opts.limit,
+            timeoutMs: opts.timeoutMs,
+          },
+          60000
+        ),
+    },
+    // Host extension: allow-listed outbound HTTP (`aiToolbox.net.allowHosts`).
+    net: {
+      fetch: (url, opts = {}) => {
+        const timeoutMs = Math.min(
+          120000,
+          Math.max(1000, Number(opts.timeoutMs) || 30000)
+        );
+        const body =
+          opts.body == null
+            ? undefined
+            : typeof opts.body === "string"
+              ? opts.body
+              : JSON.stringify(opts.body);
+        return call(
+          "extension.net.fetch",
+          {
+            url,
+            method: opts.method,
+            headers: opts.headers || {},
+            bodyText: body,
+            bodyBase64: opts.bodyBase64,
+            timeoutMs,
+            responseType: opts.responseType,
+          },
+          timeoutMs + 5000
+        );
+      },
+    },
+    // Host extension: the plugin's system-tray shortcut menu. Runtime updates
+    // need the `tray:menu` permission; a static `aiToolbox.tray` manifest does
+    // not go through this API.
+    tray: {
+      setItems: (items) => call("extension.tray.setItems", { items }, 15000),
+      clear: () => call("extension.tray.clear", {}, 15000),
+      getItems: () => call("extension.tray.getItems", {}, 15000),
+      onClick(fn) {
+        trayActing = fn;
+        for (const data of trayActed.splice(0)) actTray(data);
+      },
+    },
+    // Host extension: isolated native webviews owned by the host.
+    webview: {
+      mount(id, targetOrRect, opts = {}) {
+        const slotId = String(id);
+        const element =
+          targetOrRect && typeof targetOrRect.getBoundingClientRect === "function"
+            ? targetOrRect
+            : null;
+        const bounds =
+          (element ? rectOf(element) : rectOf(targetOrRect || opts.bounds)) || {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+          };
+        return call(
+          "extension.webview.mount",
+          {
+            slotId,
+            url: String(opts.url || ""),
+            profile: opts.profile,
+            bounds,
+            visible: opts.visible !== false,
+          },
+          20000
+        ).then(() => {
+          const stop = element ? trackRect(element, slotId, report) : () => {};
+          return {
+            navigate: (url) =>
+              call("extension.webview.navigate", { slotId, url }, 20000),
+            reload: () => call("extension.webview.reload", { slotId }, 20000),
+            setVisible: (value) =>
+              call("extension.webview.setVisible", { slotId, visible: !!value }, 15000),
+            setBounds: (rect) =>
+              call(
+                "extension.webview.setBounds",
+                { slotId, bounds: rectOf(rect) },
+                15000
+              ),
+            unmount: () => {
+              stop();
+              return call("extension.webview.unmount", { slotId }, 15000);
+            },
+          };
+        });
+      },
+      setBounds: (id, rect) =>
+        call(
+          "extension.webview.setBounds",
+          { slotId: String(id), bounds: rectOf(rect) },
+          15000
+        ),
+      setVisible: (id, visible) =>
+        call(
+          "extension.webview.setVisible",
+          { slotId: String(id), visible: !!visible },
+          15000
+        ),
+      navigate: (id, url) =>
+        call("extension.webview.navigate", { slotId: String(id), url }, 20000),
+      reload: (id) =>
+        call("extension.webview.reload", { slotId: String(id) }, 20000),
+      unmount: (id) =>
+        call("extension.webview.unmount", { slotId: String(id) }, 15000),
+      openWindow: (id, opts = {}) =>
+        call(
+          "extension.webview.openWindow",
+          {
+            slotId: String(id),
+            url: String(opts.url || ""),
+            title: opts.title,
+            profile: opts.profile,
+            width: opts.width,
+            height: opts.height,
+          },
+          20000
+        ),
     },
     error: (error) => report(error),
   };
@@ -362,4 +686,5 @@
 
   window.magpie = api;
   window.aiToolboxPlugin = api;
+  window.aiToolbox = api;
 })();

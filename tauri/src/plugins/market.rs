@@ -442,6 +442,7 @@ pub fn filter_market_listings(
                 "both" => matches!(entry_kind, PluginKind::Both),
                 "page" => matches!(entry_kind, PluginKind::Page),
                 "agent" => matches!(entry_kind, PluginKind::Agent),
+                "extension" => matches!(entry_kind, PluginKind::Extension),
                 other => listing.kind.eq_ignore_ascii_case(other),
             }
         })
@@ -1157,6 +1158,18 @@ mod tests {
                 name: "Provider One".to_string(),
                 ..MarketPluginListing::default()
             },
+            MarketPluginListing {
+                package: "extension-one".to_string(),
+                name: "Extension One".to_string(),
+                kind: "extension".to_string(),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "legacy-reader".to_string(),
+                name: "Legacy Reader".to_string(),
+                kind: "reader".to_string(),
+                ..MarketPluginListing::default()
+            },
         ];
 
         let middleware = filter_market_listings(listings.clone(), None, Some("middleware"));
@@ -1166,6 +1179,10 @@ mod tests {
         let providers = filter_market_listings(listings.clone(), None, Some("provider"));
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].package, "provider-one");
+
+        let extensions = filter_market_listings(listings.clone(), None, Some("extension"));
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0].package, "extension-one");
 
         let searched = filter_market_listings(listings, Some("PROVIDER"), None);
         assert_eq!(searched.len(), 1);

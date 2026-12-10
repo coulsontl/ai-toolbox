@@ -7,7 +7,7 @@ import { SkillsPage } from '@/features/coding/skills';
 import { McpPage } from '@/features/coding/mcp';
 import { ImagePage } from '@/features/coding/image';
 import { GatewayPage } from '@/features/coding/gateway';
-import { PluginsPage } from '@/features/coding/plugins';
+import { PluginsPage, PluginWorkbenchPage } from '@/features/coding/plugins';
 import { MiniBrowserPage } from '@/features/mini-browser';
 import PluginSessionDetailPage from '@/features/coding/agent_cli/pages/PluginSessionDetailPage';
 import {
@@ -264,6 +264,15 @@ export const PAGE_ROUTES: RouteEntry[] = [
     path: '/plugins',
     routePath: '/plugins/*',
     component: PluginsPage,
+    chrome: { contentPadding: 'none' },
+  },
+  // One KeepAlive shell serves every plugin custom tab. The page reads
+  // `:pluginId/:tabId` from the pathname and keeps each visited tab alive
+  // inside its own pool, so switching tabs must not remount the route.
+  {
+    path: '/workbench',
+    routePath: '/workbench/:pluginId/:tabId',
+    component: PluginWorkbenchPage,
     chrome: { contentPadding: 'none' },
   },
   { path: '/mini-browser', component: MiniBrowserPage },

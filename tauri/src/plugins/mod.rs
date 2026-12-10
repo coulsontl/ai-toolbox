@@ -21,6 +21,10 @@ pub mod commands;
 pub mod credential_schedule;
 pub mod custom_channels;
 pub mod dist;
+pub mod extension_fs;
+pub mod extension_net;
+pub mod extension_tray;
+pub mod extension_webview;
 pub mod gateway_bridge;
 pub mod installer;
 pub mod market;
@@ -34,6 +38,7 @@ pub mod paths;
 pub mod personas;
 pub mod provider_test;
 pub mod reader;
+pub mod sqlite_read;
 pub mod store;
 pub mod test_runs;
 pub mod tools_mcp;
@@ -315,6 +320,31 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_page_bridge_save_image,
         commands::plugins_page_bridge_kv,
         commands::plugins_page_bridge_files,
+        // Extension tabs, file/sqlite grants, allow-listed net and webviews
+        commands::plugins_list_tabs,
+        commands::plugins_open_tab,
+        commands::plugins_close_tab,
+        commands::plugins_extension_list_grants,
+        commands::plugins_extension_list_declared_roots,
+        commands::plugins_extension_approve_declared_root,
+        commands::plugins_extension_register_picked_grant,
+        commands::plugins_extension_revoke_grant,
+        commands::plugins_extension_fs_op,
+        commands::plugins_extension_sqlite_op,
+        commands::plugins_extension_net_fetch,
+        commands::plugins_extension_webview_mount,
+        commands::plugins_extension_webview_set_bounds,
+        commands::plugins_extension_webview_set_visible,
+        commands::plugins_extension_webview_navigate,
+        commands::plugins_extension_webview_reload,
+        commands::plugins_extension_webview_destroy,
+        commands::plugins_extension_webview_open_window,
+        commands::plugins_extension_webview_destroy_for_plugin,
+        // Extension plugin system-tray shortcut menus (`aiToolbox.tray`)
+        commands::plugins_extension_tray_set_items,
+        commands::plugins_extension_tray_clear_items,
+        commands::plugins_extension_tray_get_items,
+        commands::plugins_extension_tray_trigger_item,
         // Built-in model router: routes, policy and endpoint
         model_router::plugins_model_routes_list,
         // User-defined custom channels (direct HTTP, no Bun host)

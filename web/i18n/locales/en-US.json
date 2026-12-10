@@ -6730,7 +6730,7 @@
       "unknown": "Unknown type",
       "page": "Page plugin",
       "agent": "Agent plugin",
-      "reader": "Source reader"
+      "extension": "Extension"
     },
     "source": {
       "npm": "npm",
@@ -6750,7 +6750,7 @@
         "middleware": "Gateway middleware",
         "page": "Pages",
         "agent": "Agents",
-        "reader": "Readers"
+        "extension": "Extensions"
       },
       "searchPlaceholder": "Search plugin name or package",
       "count": "{{count}} plugins",
@@ -6777,6 +6777,8 @@
         "options": "Options",
         "uninstall": "Uninstall",
         "openPage": "Open page",
+        "openWorkbench": "Open workbench",
+        "grants": "Folder access",
         "enable": "Enable",
         "disable": "Disable",
         "update": "Update"
@@ -6827,8 +6829,11 @@
       },
       "bunReady": "Plugins run on Bun {{version}}",
       "bunMissing": "Bun runtime is not ready",
-      "readerBunNotRequired": "Source readers do not need the Bun runtime",
+      "extensionBunNotRequired": "Extensions do not need the Bun runtime",
       "readerSummary": "{{count}} reader(s)",
+      "tabsSummary": "{{count}} workbench tab(s)",
+      "traySummary": "{{count}} tray shortcut(s)",
+      "extensionSummary": "Extension plugin",
       "viewRuntime": "View runtime environment",
       "checkUpdates": "Check updates",
       "updateAvailable": "New v{{version}}",
@@ -7663,7 +7668,8 @@
         "provider": "Channels",
         "middleware": "Middleware",
         "page": "Pages",
-        "agent": "Agents"
+        "agent": "Agents",
+        "extension": "Extensions"
       },
       "allMarkets": "All markets",
       "marketDisabledSuffix": " (disabled)",
@@ -8048,6 +8054,48 @@
       "retry": "Retry",
       "navigationBlockedTitle": "Page navigated away",
       "navigationBlockedDetail": "The page navigated away from the plugin entry point. The bridge was disconnected to protect your data; reload to return to the original page."
+    },
+    "grants": {
+      "title": "Folder access · {{name}}",
+      "intro": "The plugin can only reach folders or files you explicitly approve. Check the path and scope before approving.",
+      "loadFailed": "Failed to load folder access: {{error}}",
+      "refresh": "Refresh",
+      "declaredTitle": "Declared paths",
+      "declaredHint": "The plugin may read or write this path only after you approve it.",
+      "declaredEmpty": "This plugin declares no preset paths.",
+      "grantedTitle": "Granted paths",
+      "grantedHint": "Revoking removes the plugin's access immediately.",
+      "grantedEmpty": "No path has been granted yet.",
+      "kindDir": "Folder",
+      "kindFile": "File",
+      "modeRead": "Read only",
+      "modeReadWrite": "Read & write",
+      "reason": "Reason: {{reason}}",
+      "missing": "Path not found",
+      "approved": "Approved",
+      "approve": "Approve",
+      "revoke": "Revoke",
+      "sourceDeclared": "Preset",
+      "sourcePicked": "Picked",
+      "approveSuccess": "Approved {{path}}",
+      "approveFailed": "Failed to approve: {{error}}",
+      "revokeSuccess": "Access revoked",
+      "revokeFailed": "Failed to revoke access: {{error}}",
+      "requestTitle": "File access request",
+      "requestNotice": "The plugin \"{{plugin}}\" asks for access to the path below. If you deny it, the plugin cannot read or write it.",
+      "label": "Purpose",
+      "path": "Path",
+      "kind": "Type",
+      "mode": "Access",
+      "reasonLabel": "Declared reason",
+      "allow": "Allow",
+      "deny": "Deny"
+    },
+    "workbench": {
+      "loadFailed": "Failed to load the workbench: {{error}}",
+      "emptyTitle": "Workbench unavailable",
+      "emptyDesc": "This plugin tab could not be found. The plugin may be disabled or uninstalled.",
+      "openPlugins": "Open plugin center"
     },
     "panels": {
       "loadFailed": "Failed to load the panel"

@@ -103,6 +103,33 @@ export const getPluginsCustomPagePath = (pluginId: string, pageId?: string | nul
   return pageId ? `${basePath}/${encodeURIComponent(pageId)}` : basePath;
 };
 
+const WORKBENCH_PREFIX = '/workbench/';
+
+/** Deep-link to one plugin tab in the full-window workbench. */
+export const getPluginsWorkbenchPath = (pluginId: string, tabId: string) =>
+  `${WORKBENCH_PREFIX}${encodeURIComponent(pluginId)}/${encodeURIComponent(tabId)}`;
+
+export interface WorkbenchRoute {
+  pluginId: string;
+  tabId: string;
+}
+
+/** Resolve `/workbench/:pluginId/:tabId`, or null for any other path. */
+export const resolveWorkbenchRoute = (pathname: string): WorkbenchRoute | null => {
+  if (!pathname.startsWith(WORKBENCH_PREFIX)) {
+    return null;
+  }
+  const rest = pathname.slice(WORKBENCH_PREFIX.length).replace(/\/+$/, '');
+  const [rawPluginId = '', rawTabId = ''] = rest.split('/');
+  if (!rawPluginId || !rawTabId) {
+    return null;
+  }
+  return {
+    pluginId: decodePathPart(rawPluginId),
+    tabId: decodePathPart(rawTabId),
+  };
+};
+
 const decodePathPart = (value: string): string => {
   try {
     return decodeURIComponent(value);

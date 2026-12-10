@@ -44,8 +44,8 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
         ? t('plugins.kind.page')
         : category === 'agent'
           ? t('plugins.kind.agent')
-          : category === 'reader'
-            ? t('plugins.kind.reader')
+          : category === 'extension'
+            ? t('plugins.kind.extension')
             : category === 'unknown'
               ? t('plugins.kind.unknown')
               : t('plugins.kind.provider');

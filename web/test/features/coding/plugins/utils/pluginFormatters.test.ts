@@ -7,11 +7,13 @@ import {
   buildPluginQuotaRows,
   getPluginKindCategory,
   getPluginPageTitle,
+  getPluginTabTitle,
+  hasExtensionCapabilities,
   isAgentPluginKind,
   isChinaMirrorRegistry,
+  isExtensionPluginKind,
   isMeaningfulExpiryDate,
   isProviderPluginKind,
-  isReaderPluginKind,
   pluginModelSupportsChat,
   redactPluginLog,
 } from '../../../../../features/coding/plugins/utils/pluginFormatters.ts';
@@ -177,17 +179,69 @@ test('getPluginKindCategory treats an empty market kind as provider', () => {
   assert.equal(getPluginKindCategory('page'), 'page');
 });
 
-test('getPluginKindCategory recognizes reader plugins', () => {
-  assert.equal(getPluginKindCategory('reader'), 'reader');
-  assert.equal(getPluginKindCategory(' Reader '), 'reader');
+test('getPluginKindCategory recognizes exactly the extension category', () => {
+  assert.equal(getPluginKindCategory('extension'), 'extension');
+  assert.equal(getPluginKindCategory(' Extension '), 'extension');
   assert.equal(getPluginKindCategory('unknown'), 'unknown');
 });
 
-test('reader kind helpers stay mutually exclusive with legacy kinds', () => {
-  assert.equal(isReaderPluginKind('reader'), true);
-  assert.equal(isReaderPluginKind('provider'), false);
-  assert.equal(isAgentPluginKind('reader'), false);
-  assert.equal(isProviderPluginKind('reader'), false);
+test('extension kind helpers stay exclusive with legacy kinds', () => {
+  assert.equal(isExtensionPluginKind('extension'), true);
+  assert.equal(isExtensionPluginKind('provider'), false);
+  assert.equal(isAgentPluginKind('extension'), false);
+  assert.equal(isProviderPluginKind('extension'), false);
+});
+
+test('hasExtensionCapabilities covers kind, tabs and readers', () => {
+  assert.equal(hasExtensionCapabilities({ kind: 'extension' }), true);
+  assert.equal(hasExtensionCapabilities({
+    kind: 'provider',
+    tabs: [{ id: 'board' } as never],
+  }), true);
+  assert.equal(hasExtensionCapabilities({
+    kind: 'page',
+    readers: [{ id: 'reader' } as never],
+  }), true);
+  assert.equal(hasExtensionCapabilities({
+    kind: 'provider',
+    tabs: [],
+    readers: [],
+  }), false);
+});
+
+test('hasExtensionCapabilities treats a declared tray menu as an extension', () => {
+  assert.equal(hasExtensionCapabilities({
+    kind: 'provider',
+    contributions: { hasTray: true },
+  }), true);
+  assert.equal(hasExtensionCapabilities({
+    kind: 'provider',
+    tray: {
+      title: 'Demo',
+      titles: {},
+      items: [{
+        kind: 'item',
+        id: 'run',
+        title: 'Run',
+        titles: {},
+        enabled: true,
+        checked: false,
+        action: 'event',
+        tabId: null,
+        openTab: false,
+        url: null,
+        profile: null,
+        width: null,
+        height: null,
+        children: [],
+      }],
+    },
+  }), true);
+  assert.equal(hasExtensionCapabilities({
+    kind: 'provider',
+    contributions: { hasTray: false },
+    tray: { title: '', titles: {}, items: [] },
+  }), false);
 });
 
 test('getPluginPageTitle uses the language, its family, then the plain title', () => {
@@ -195,4 +249,15 @@ test('getPluginPageTitle uses the language, its family, then the plain title', (
   assert.equal(getPluginPageTitle({ title: 'Fallback', titles }, 'zh-CN'), '控制台');
   assert.equal(getPluginPageTitle({ title: 'Fallback', titles }, 'zh-TW'), '控制台简');
   assert.equal(getPluginPageTitle({ title: 'Fallback', titles: {} }, 'fr-FR'), 'Fallback');
+});
+
+test('getPluginTabTitle reuses the page title fallback', () => {
+  const tab = { title: 'Fallback', titles: { 'zh-CN': '看板', en: 'Board' } };
+  assert.equal(getPluginTabTitle(tab, 'zh-CN'), '看板');
+  assert.equal(getPluginTabTitle(tab, 'en-US'), 'Board');
+  assert.equal(getPluginTabTitle({ title: 'Plain' }, 'en-US'), 'Plain');
+  assert.equal(
+    getPluginTabTitle({ title: 'Plain', titles: { zh: '中文' } }, 'zh-TW'),
+    '中文',
+  );
 });

@@ -321,7 +321,10 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 /// Bring the main window forward and navigate it to `path`. In lightweight
 /// mode the window is rebuilt, so the target is also left as a pending route
 /// for the freshly mounted frontend to drain.
-fn navigate_from_tray<R: Runtime>(app: &AppHandle<R>, path: &str) {
+///
+/// Shared by the host's own tray entries and plugin extension tray menus
+/// (`plugins::extension_tray`).
+pub(crate) fn navigate_main_window_to_route<R: Runtime>(app: &AppHandle<R>, path: &str) {
     if crate::lightweight::is_lightweight_mode() {
         mark_tray_navigation_pending(path);
     }
@@ -411,9 +414,9 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             } else if event_id == crate::tray_usage::TRAY_GATEWAY_USAGE_MENU_ID {
                 // The menu line is itself the navigation: open the statistics
                 // tab without a second click.
-                navigate_from_tray(app, GATEWAY_STATISTICS_PATH);
+                navigate_main_window_to_route(app, GATEWAY_STATISTICS_PATH);
             } else if event_id == TRAY_PLUGINS_ACCOUNTS_MENU_ID {
-                navigate_from_tray(app, PLUGINS_ACCOUNTS_PATH);
+                navigate_main_window_to_route(app, PLUGINS_ACCOUNTS_PATH);
             } else if event_id == TRAY_PERSONA_TOGGLE_ENABLED_MENU_ID {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -461,7 +464,7 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = refresh_tray_menus(&app_handle).await;
                 });
             } else if event_id == TRAY_PERSONA_OPEN_PAGE_MENU_ID {
-                navigate_from_tray(app, PLUGINS_PERSONAS_PATH);
+                navigate_main_window_to_route(app, PLUGINS_PERSONAS_PATH);
             } else if event_id == TRAY_LIGHTWEIGHT_MENU_ID {
                 if crate::lightweight::is_lightweight_mode() {
                     if let Err(e) = crate::lightweight::exit_lightweight_mode(app) {
@@ -482,6 +485,21 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else if event_id == TRAY_QUIT_MENU_ID {
                 request_app_exit(app);
+            } else if crate::plugins::extension_tray::is_extension_tray_menu_id(&event_id) {
+                // Plugin extension tray entries are fully described by the
+                // registry built with the menu; dispatch off the main thread
+                // because opening a tab or window can wait on native calls.
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = crate::plugins::extension_tray::handle_tray_menu_click(
+                        &app_handle,
+                        &event_id,
+                    )
+                    .await
+                    {
+                        eprintln!("Failed to run a plugin tray entry: {error}");
+                    }
+                });
             } else if let Some(config_id) = event_id.strip_prefix("omo_config_") {
                 let config_id = config_id.to_string();
                 let app_handle = app.clone();
@@ -1613,6 +1631,20 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
         agent_menu_sections.push((header, provider_submenu, prompt_submenu));
     }
 
+    // Plugin extension tray menus (`aiToolbox.tray` and the runtime
+    // `aiToolbox.tray.setItems` override). Rebuilt from the database on every
+    // tray refresh; a broken plugin menu hides itself instead of failing the
+    // host's own tray.
+    let extension_tray_submenus = match
+        crate::plugins::extension_tray::build_extension_tray_submenus(app, language)
+    {
+        Ok(submenus) => submenus,
+        Err(error) => {
+            log::warn!("Failed to build plugin tray menus: {error}");
+            Vec::new()
+        }
+    };
+
     // Build flat menu - all menu items created in same scope to ensure valid lifetime
     let quit_item = MenuItem::with_id(app, TRAY_QUIT_MENU_ID, texts.quit, true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -2558,6 +2590,14 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
             menu.append(submenu).map_err(|e| e.to_string())?;
         }
         if let Some(submenu) = prompt_submenu {
+            menu.append(submenu).map_err(|e| e.to_string())?;
+        }
+        append_separator(&menu)?;
+    }
+    // Plugin extension tray menus come last in the plugin block, separated
+    // from the host's own sections.
+    if !extension_tray_submenus.is_empty() {
+        for submenu in &extension_tray_submenus {
             menu.append(submenu).map_err(|e| e.to_string())?;
         }
         append_separator(&menu)?;

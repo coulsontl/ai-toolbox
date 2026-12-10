@@ -1747,7 +1747,7 @@ rl.on("line", (line) => {
                 package_name: "reader-test".to_string(),
                 display_name: "Reader Test".to_string(),
                 version: "1.0.0".to_string(),
-                kind: PluginKind::Reader,
+                kind: PluginKind::Extension,
                 enabled: true,
                 source_type: "local".to_string(),
                 local_path: reader_package.to_string_lossy().to_string(),
@@ -1959,7 +1959,7 @@ rl.on("line", (line) => {
                 package_name: "reader-plugin".to_string(),
                 display_name: "Reader Plugin".to_string(),
                 version: "1.0.0".to_string(),
-                kind: PluginKind::Reader,
+                kind: PluginKind::Extension,
                 enabled: true,
                 source_type: "local".to_string(),
                 readers: vec![PluginReaderManifest {

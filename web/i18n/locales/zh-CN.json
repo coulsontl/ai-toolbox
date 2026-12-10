@@ -6727,7 +6727,7 @@
       "unknown": "未知类型",
       "page": "页面插件",
       "agent": "Agent 插件",
-      "reader": "数据源读取器"
+      "extension": "扩展"
     },
     "source": {
       "npm": "npm",
@@ -6747,7 +6747,7 @@
         "middleware": "网关中间件",
         "page": "页面",
         "agent": "Agent",
-        "reader": "读取器"
+        "extension": "扩展"
       },
       "searchPlaceholder": "搜索插件名称或包名",
       "count": "{{count}} 个插件",
@@ -6774,6 +6774,8 @@
         "options": "配置选项",
         "uninstall": "卸载",
         "openPage": "打开页面",
+        "openWorkbench": "打开工作台",
+        "grants": "目录权限",
         "enable": "启用",
         "disable": "停用",
         "update": "更新"
@@ -6824,8 +6826,11 @@
       },
       "bunReady": "插件运行在 Bun {{version}} 上",
       "bunMissing": "Bun 运行时未就绪",
-      "readerBunNotRequired": "数据源读取器不依赖 Bun 运行时",
+      "extensionBunNotRequired": "扩展插件不依赖 Bun 运行时",
       "readerSummary": "{{count}} 个读取器",
+      "tabsSummary": "{{count}} 个工作台 Tab",
+      "traySummary": "{{count}} 个托盘快捷项",
+      "extensionSummary": "扩展插件",
       "viewRuntime": "查看运行环境",
       "checkUpdates": "检查更新",
       "updateAvailable": "有新版 v{{version}}",
@@ -7660,7 +7665,8 @@
         "provider": "渠道",
         "middleware": "中间件",
         "page": "页面",
-        "agent": "Agent"
+        "agent": "Agent",
+        "extension": "扩展"
       },
       "allMarkets": "全部市场",
       "marketDisabledSuffix": "（已停用）",
@@ -8045,6 +8051,48 @@
       "retry": "重试",
       "navigationBlockedTitle": "页面发生外部跳转",
       "navigationBlockedDetail": "页面发生了外部跳转，已自动断开桥接以保护数据安全。重新加载可恢复原始插件页。"
+    },
+    "grants": {
+      "title": "目录权限 · {{name}}",
+      "intro": "插件只能访问你明确批准的目录或文件。批准前请确认路径与权限范围。",
+      "loadFailed": "加载目录权限失败：{{error}}",
+      "refresh": "刷新",
+      "declaredTitle": "插件声明的路径",
+      "declaredHint": "批准后插件才能读取或写入该路径。",
+      "declaredEmpty": "该插件没有声明预设路径。",
+      "grantedTitle": "已授权路径",
+      "grantedHint": "撤销后插件立即失去访问权限。",
+      "grantedEmpty": "尚未授权任何路径。",
+      "kindDir": "目录",
+      "kindFile": "文件",
+      "modeRead": "只读",
+      "modeReadWrite": "读写",
+      "reason": "原因：{{reason}}",
+      "missing": "路径不存在",
+      "approved": "已批准",
+      "approve": "批准",
+      "revoke": "撤销",
+      "sourceDeclared": "预设",
+      "sourcePicked": "自选",
+      "approveSuccess": "已批准 {{path}}",
+      "approveFailed": "批准失败：{{error}}",
+      "revokeSuccess": "已撤销授权",
+      "revokeFailed": "撤销失败：{{error}}",
+      "requestTitle": "文件访问请求",
+      "requestNotice": "插件「{{plugin}}」请求访问下面的路径。拒绝后插件无法读取或写入它。",
+      "label": "用途",
+      "path": "路径",
+      "kind": "类型",
+      "mode": "权限",
+      "reasonLabel": "声明原因",
+      "allow": "允许",
+      "deny": "拒绝"
+    },
+    "workbench": {
+      "loadFailed": "加载工作台失败：{{error}}",
+      "emptyTitle": "工作台不可用",
+      "emptyDesc": "找不到这个插件 Tab，插件可能已停用或卸载。",
+      "openPlugins": "前往插件中心"
     },
     "panels": {
       "loadFailed": "面板加载失败"

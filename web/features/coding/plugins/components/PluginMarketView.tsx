@@ -5,12 +5,12 @@ import {
   Check,
   Combine,
   Download,
-  FileSearch,
   Layers,
   Loader2,
   MoreHorizontal,
   PanelsTopLeft,
   PlugZap,
+  Puzzle,
   RefreshCw,
   Search,
   Settings2,
@@ -40,7 +40,7 @@ import PluginMarketDetailModal from './PluginMarketDetailModal';
 import MarketRegistryModal from './MarketRegistryModal';
 import styles from './PluginMarketView.module.less';
 
-type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent';
+type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'extension';
 
 interface PluginMarketViewProps {
   refreshKey: number;
@@ -196,6 +196,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     middleware: t('plugins.market.filter.middleware'),
     page: t('plugins.market.filter.page'),
     agent: t('plugins.market.filter.agent'),
+    extension: t('plugins.market.filter.extension'),
   };
 
   const kindBadge = (kind: string) => {
@@ -212,8 +213,8 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     if (category === 'agent') {
       return { text: t('plugins.kind.agent'), category };
     }
-    if (category === 'reader') {
-      return { text: t('plugins.kind.reader'), category };
+    if (category === 'extension') {
+      return { text: t('plugins.kind.extension'), category };
     }
     if (category === 'unknown') {
       return { text: t('plugins.kind.unknown'), category };
@@ -234,8 +235,8 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     if (category === 'agent') {
       return <Bot size={12} aria-hidden="true" />;
     }
-    if (category === 'reader') {
-      return <FileSearch size={12} aria-hidden="true" />;
+    if (category === 'extension') {
+      return <Puzzle size={12} aria-hidden="true" />;
     }
     return <PlugZap size={12} aria-hidden="true" />;
   };
@@ -336,7 +337,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     <div className={styles.view}>
       <div className={styles.toolbar}>
         <div className={styles.segmented}>
-          {(['all', 'provider', 'middleware', 'page', 'agent'] as MarketKindFilter[]).map((key) => (
+          {(['all', 'provider', 'middleware', 'page', 'agent', 'extension'] as MarketKindFilter[]).map((key) => (
             <button
               key={key}
               type="button"

@@ -11,6 +11,10 @@ use super::bun_host::auth::{self, PluginAccountSummary};
 use super::bun_host::{BunHostStatus, RuntimeLogEntry};
 use super::bun_runtime::{BunPathProbe, BunRuntimeStatus};
 use super::credential_schedule::{schedule_strategy_or_default, DEFAULT_SCHEDULE_STRATEGY};
+use super::extension_fs::{self, ExtensionFsRequest, ExtensionSqliteRequest};
+use super::extension_net::{self, ExtensionNetRequest};
+use super::extension_tray;
+use super::extension_webview::{self, ExtensionWebviewBounds};
 use super::gateway_bridge;
 use super::installer;
 use super::market;
@@ -21,11 +25,13 @@ use super::reader;
 use super::store;
 use super::tools_mcp;
 use super::types::{
-    empty_json_object, GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing,
-    MarketSourceRecord, PluginAccountMetaRecord, PluginKind, PluginPageSession,
-    PluginProviderOptionValue, PluginSettings, PluginToolDto, PluginToolsSummaryDto,
-    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe, RegisteredPluginAction,
-    RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader,
+    empty_json_object, DeclaredFsRootStatus, ExtensionFsGrant, ExtensionTrayItemsSnapshot,
+    GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing, MarketSourceRecord,
+    PluginAccountMetaRecord, PluginKind, PluginPageSession, PluginProviderOptionValue,
+    PluginSettings, PluginToolDto, PluginToolsSummaryDto, PluginTrayMenuItem,
+    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe,
+    RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader,
+    RegisteredPluginTab,
 };
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
@@ -170,6 +176,18 @@ async fn reload_runtimes_inner(
     }
 }
 
+/// Rebuild the system tray in the background after a plugin's menu changed.
+/// A tray rebuild reads the database and creates native menu handles, so it
+/// must never block install/enable/uninstall/reload.
+fn refresh_tray_after_plugin_change(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = crate::tray::refresh_tray_menus(&app).await {
+            log::warn!("Failed to refresh tray menus after a plugin change: {error}");
+        }
+    });
+}
+
 /// Atomic reload shared by the desktop command and the control API.
 ///
 /// Rescans installed manifests, recompiles middleware, re-syncs page tokens,
@@ -200,6 +218,21 @@ pub async fn reload_plugins(
         }
     };
     reload_runtimes_inner(manager, id, force_bun).await;
+    // A reload re-reads the manifest; native webviews created by the previous
+    // revision must not keep running with nothing controlling them.
+    match id {
+        Some(id) => {
+            extension_webview::destroy_for_plugin(app, id).await;
+            extension_tray::clear_for_plugin(id);
+        }
+        None => {
+            extension_webview::destroy_all(app).await;
+            if let Err(error) = extension_tray::clear_stale_dynamic_items(manager.db()) {
+                log::warn!("Failed to clean up stale plugin tray menus: {error}");
+            }
+        }
+    }
+    refresh_tray_after_plugin_change(app);
     let _ = app.emit("plugins-changed", json!({ "id": id }));
     Ok(records)
 }
@@ -351,6 +384,7 @@ pub async fn plugins_install(
     reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
     // Install from the desktop, Control API or a plugin update all funnel into
     // this command, so open pages must learn about the new provider entry.
+    refresh_tray_after_plugin_change(&app);
     let _ = app.emit("plugins-changed", json!({ "id": record.id }));
     Ok(record)
 }
@@ -407,15 +441,22 @@ pub async fn plugins_uninstall(
     let released_agents = release_plugin_agents(&manager, &id)?;
     manager.readers().cancel_for_plugin(&id);
     installer::uninstall_plugin(manager.db(), manager.paths(), manager.bun(), &id).await?;
+    // The plugin is gone from the database; its native webviews and tray menu
+    // must go with it before any stale label or menu id can be reused.
+    extension_webview::destroy_for_plugin(&app, &id).await;
+    extension_tray::clear_for_plugin(&id);
     let purge_result = if purge_data.unwrap_or(false) {
         // The record is gone already; a stale data folder is harmless, a
         // failed purge must still be reported — after the runtimes have been
         // reloaded, so the plugin can never keep serving with revoked tokens.
-        page_storage::purge_plugin_data(manager.paths(), &id)
+        let data_result = page_storage::purge_plugin_data(manager.paths(), &id);
+        let grants_result = extension_fs::purge_plugin_grants(manager.paths(), &id);
+        data_result.and(grants_result)
     } else {
         Ok(())
     };
     reload_runtimes_for_plugin(&manager, Some(&id)).await;
+    refresh_tray_after_plugin_change(&app);
     let _ = app.emit("plugins-changed", json!({ "id": id }));
     if contributes_agents || !released_agents.is_empty() {
         // The tray renders agent providers/prompts from live discovery; the
@@ -445,8 +486,13 @@ pub async fn plugins_set_enabled(
     };
     let record = store::set_plugin_enabled(manager.db(), &id, enabled)?;
     reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
+    if !enabled {
+        extension_webview::destroy_for_plugin(&app, &record.id).await;
+        extension_tray::clear_for_plugin(&record.id);
+    }
     // Provider entry visibility changes with the enabled flag; pages keeping
     // the model-route picker open must refresh without a manual reload.
+    refresh_tray_after_plugin_change(&app);
     let _ = app.emit("plugins-changed", json!({ "id": record.id }));
     if contributes_agents || !released_agents.is_empty() {
         let _ = app.emit("config-changed", "plugins");
@@ -555,6 +601,308 @@ pub async fn plugins_close_page(
         .page_server()
         .revoke_plugin_page(&plugin_id, &page_id);
     Ok(())
+}
+
+// ---- extension tabs (`aiToolbox.tabs`) --------------------------------------
+
+#[tauri::command]
+pub fn plugins_list_tabs(
+    manager: State<'_, PluginManagerState>,
+) -> Result<Vec<RegisteredPluginTab>, String> {
+    page_bridge::list_registered_tabs(manager.db(), manager.paths())
+}
+
+#[tauri::command]
+pub async fn plugins_open_tab(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    tab_id: String,
+) -> Result<PluginPageSession, String> {
+    let manager = manager.inner().clone();
+    page_bridge::open_tab(&manager, &plugin_id, &tab_id).await
+}
+
+#[tauri::command]
+pub async fn plugins_close_tab(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    tab_id: String,
+) -> Result<(), String> {
+    page_bridge::close_tab(manager.inner(), &plugin_id, &tab_id)
+}
+
+// ---- extension file/sqlite grants (`aiToolbox.fsRoots`) --------------------
+
+#[tauri::command]
+pub fn plugins_extension_list_grants(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<Vec<ExtensionFsGrant>, String> {
+    extension_fs::list_grants(manager.db(), manager.paths(), &plugin_id)
+}
+
+#[tauri::command]
+pub fn plugins_extension_list_declared_roots(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<Vec<DeclaredFsRootStatus>, String> {
+    extension_fs::list_declared_roots_status(manager.db(), manager.paths(), &plugin_id)
+}
+
+#[tauri::command]
+pub fn plugins_extension_approve_declared_root(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    declared_id: String,
+) -> Result<ExtensionFsGrant, String> {
+    extension_fs::approve_declared_root(
+        manager.db(),
+        manager.paths(),
+        &plugin_id,
+        &declared_id,
+    )
+}
+
+#[tauri::command]
+pub fn plugins_extension_register_picked_grant(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    path: String,
+    kind: String,
+    mode: String,
+    label: Option<String>,
+) -> Result<ExtensionFsGrant, String> {
+    extension_fs::register_picked_grant(
+        manager.db(),
+        manager.paths(),
+        &plugin_id,
+        &path,
+        &kind,
+        &mode,
+        label.as_deref().unwrap_or_default(),
+    )
+}
+
+#[tauri::command]
+pub fn plugins_extension_revoke_grant(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    grant_id: String,
+) -> Result<bool, String> {
+    extension_fs::revoke_grant(manager.paths(), &plugin_id, &grant_id)
+}
+
+#[tauri::command]
+pub fn plugins_extension_fs_op(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    request: ExtensionFsRequest,
+) -> Result<Value, String> {
+    extension_fs::fs_op(manager.db(), manager.paths(), &plugin_id, &request)
+}
+
+#[tauri::command]
+pub fn plugins_extension_sqlite_op(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    request: ExtensionSqliteRequest,
+) -> Result<Value, String> {
+    extension_fs::sqlite_op(manager.db(), manager.paths(), &plugin_id, &request)
+}
+
+// ---- extension network (`aiToolbox.net.allowHosts`) ------------------------
+
+#[tauri::command]
+pub async fn plugins_extension_net_fetch(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    request: ExtensionNetRequest,
+) -> Result<Value, String> {
+    let manager = manager.inner().clone();
+    extension_net::net_fetch(&manager, &plugin_id, &request).await
+}
+
+// ---- extension native webviews (`webview:embed`) ---------------------------
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn plugins_extension_webview_mount(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+    url: String,
+    profile: Option<String>,
+    bounds: ExtensionWebviewBounds,
+    visible: Option<bool>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::mount_embedded(
+        &app,
+        &manager,
+        &plugin_id,
+        &slot_id,
+        &url,
+        profile.as_deref(),
+        bounds,
+        visible.unwrap_or(true),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn plugins_extension_webview_set_bounds(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+    bounds: ExtensionWebviewBounds,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::ensure_allowed(manager.db(), &plugin_id)?;
+    extension_webview::set_bounds(&app, &plugin_id, &slot_id, bounds).await
+}
+
+#[tauri::command]
+pub async fn plugins_extension_webview_set_visible(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+    visible: bool,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::ensure_allowed(manager.db(), &plugin_id)?;
+    extension_webview::set_visible(&app, &plugin_id, &slot_id, visible).await
+}
+
+#[tauri::command]
+pub async fn plugins_extension_webview_navigate(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+    url: String,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::ensure_allowed(manager.db(), &plugin_id)?;
+    extension_webview::navigate(&app, &plugin_id, &slot_id, &url).await
+}
+
+#[tauri::command]
+pub async fn plugins_extension_webview_reload(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::ensure_allowed(manager.db(), &plugin_id)?;
+    extension_webview::reload(&app, &plugin_id, &slot_id).await
+}
+
+#[tauri::command]
+pub async fn plugins_extension_webview_destroy(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::ensure_allowed(manager.db(), &plugin_id)?;
+    extension_webview::destroy(&app, &plugin_id, &slot_id).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn plugins_extension_webview_open_window(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    slot_id: String,
+    url: String,
+    title: Option<String>,
+    profile: Option<String>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    extension_webview::open_window(
+        &app,
+        &manager,
+        &plugin_id,
+        &slot_id,
+        &url,
+        title.as_deref(),
+        profile.as_deref(),
+        width,
+        height,
+    )
+    .await
+}
+
+/// Cleanup path: removes every native webview of one plugin even when its
+/// record is already gone, so it intentionally does not check permissions.
+#[tauri::command]
+pub async fn plugins_extension_webview_destroy_for_plugin(
+    app: AppHandle,
+    plugin_id: String,
+) -> Result<(), String> {
+    extension_webview::destroy_for_plugin(&app, &plugin_id).await;
+    Ok(())
+}
+
+// ---- extension plugin system-tray shortcut menus (`aiToolbox.tray`) ---------
+
+/// Replace one plugin's tray menu at runtime. Requires `tray:menu`; the menu
+/// is validated with the same rules as a static `aiToolbox.tray` manifest.
+#[tauri::command]
+pub async fn plugins_extension_tray_set_items(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    items: Vec<PluginTrayMenuItem>,
+) -> Result<ExtensionTrayItemsSnapshot, String> {
+    let manager = manager.inner().clone();
+    let snapshot = extension_tray::set_dynamic_items(manager.db(), &plugin_id, items)?;
+    refresh_tray_after_plugin_change(&app);
+    Ok(snapshot)
+}
+
+/// Drop the runtime override so the static `aiToolbox.tray` menu is effective
+/// again (or no menu at all when the package declared none).
+#[tauri::command]
+pub async fn plugins_extension_tray_clear_items(
+    app: AppHandle,
+    _manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<(), String> {
+    // A disabled plugin may still clear its stale override; the command does
+    // not need the manifest permission for cleanup.
+    extension_tray::clear_dynamic_items(&plugin_id);
+    refresh_tray_after_plugin_change(&app);
+    Ok(())
+}
+
+/// The tray menu one plugin currently shows.
+#[tauri::command]
+pub fn plugins_extension_tray_get_items(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<ExtensionTrayItemsSnapshot, String> {
+    extension_tray::get_effective_items(manager.db(), &plugin_id)
+}
+
+/// Run one tray item as if the user clicked it. Shares the click dispatch
+/// chain, including check-state flips and `openTab` navigation.
+#[tauri::command]
+pub async fn plugins_extension_tray_trigger_item(
+    app: AppHandle,
+    _manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    item_id: String,
+) -> Result<(), String> {
+    extension_tray::trigger_tray_item_by_id(&app, &plugin_id, &item_id).await
 }
 
 // ---- plugin menus and panels (`magpie.actions` / `magpie.panels`) -----------
@@ -2703,7 +3051,7 @@ mod tests {
             package_name: "reader-plugin".to_string(),
             display_name: "Reader Plugin".to_string(),
             version: "1.2.3".to_string(),
-            kind: PluginKind::Reader,
+            kind: PluginKind::Extension,
             enabled: true,
             source_type: "local".to_string(),
             readers: vec![crate::plugins::types::PluginReaderManifest {
