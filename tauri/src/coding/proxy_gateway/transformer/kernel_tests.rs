@@ -14346,6 +14346,315 @@ fn chat_stream_usage_reads_top_level_prompt_cache_hit_tokens() {
     assert_eq!(values[0]["usageMetadata"]["cachedContentTokenCount"], 9);
 }
 
+/// Issue #487: LiteLLM-style relays report the final usage in a chunk whose
+/// `choices` is non-empty (`[{"index":0,"delta":{}}]`, no `finish_reason`)
+/// instead of `choices: []`. Every target must still receive the counts, both
+/// when the chunk and `[DONE]` are separated by a blank line and when a
+/// single newline glues them into one SSE block.
+#[test]
+fn chat_trailing_usage_with_non_empty_choices_completes_all_targets() {
+    const ISSUE_USAGE: &str = r#"{"completion_tokens":2,"prompt_tokens":5766,"total_tokens":5768,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens_details":{"cached_tokens":5632},"cost":0.00050928}"#;
+    let start = r#"data: {"id":"chat_issue_487","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}"#;
+    let finish = r#"data: {"id":"chat_issue_487","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+    let usage_line = format!(
+        r#"data: {{"id":"chat_issue_487","model":"model-a","choices":[{{"index":0,"delta":{{}}}}],"usage":{ISSUE_USAGE}}}"#
+    );
+    let expected_anthropic_usage = json!({
+        "input_tokens": 134,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 5632,
+        "output_tokens": 2
+    });
+
+    for glued in [false, true] {
+        let tail_separator = if glued { "\n" } else { "\n\n" };
+        let source = format!("{start}\n\n{finish}\n\n{usage_line}{tail_separator}data: [DONE]\n\n");
+        for target in PROTOCOLS {
+            let output = collect_stream(
+                ConversionRoute::new(AiProtocol::OpenAiChat, target),
+                source.clone(),
+            );
+            let values = sse_data_values(&output);
+            match target {
+                AiProtocol::AnthropicMessages => {
+                    let message_delta = values
+                        .iter()
+                        .find(|value| value["type"] == "message_delta")
+                        .unwrap_or_else(|| panic!("message_delta missing: {output}"));
+                    assert_eq!(message_delta["usage"], expected_anthropic_usage);
+                    assert_eq!(occurrence_count(&output, "event: message_delta"), 1);
+                    assert_eq!(occurrence_count(&output, "event: message_stop"), 1);
+                    let delta_at = output.find("event: message_delta").unwrap();
+                    let stop_at = output.find("event: message_stop").unwrap();
+                    assert!(stop_at > delta_at, "message_stop must follow: {output}");
+                }
+                AiProtocol::OpenAiResponses => {
+                    let completed: Vec<_> = values
+                        .iter()
+                        .filter(|value| value["type"] == "response.completed")
+                        .collect();
+                    assert_eq!(completed.len(), 1, "{output}");
+                    let usage = &completed[0]["response"]["usage"];
+                    assert_eq!(usage["input_tokens"], 5766);
+                    assert_eq!(usage["output_tokens"], 2);
+                    assert_eq!(usage["total_tokens"], 5768);
+                    assert_eq!(usage["input_tokens_details"]["cached_tokens"], 5632);
+                }
+                AiProtocol::GeminiNative => {
+                    let finished = values
+                        .iter()
+                        .find(|value| value["candidates"][0]["finishReason"] == "STOP")
+                        .unwrap_or_else(|| panic!("Gemini finish missing: {output}"));
+                    let usage = &finished["usageMetadata"];
+                    assert_eq!(usage["promptTokenCount"], 5766);
+                    assert_eq!(usage["candidatesTokenCount"], 2);
+                    assert_eq!(usage["cachedContentTokenCount"], 5632);
+                    assert_eq!(usage["totalTokenCount"], 5768);
+                }
+                AiProtocol::OpenAiChat => {
+                    // Chat -> Chat is an identity route; the raw usage tail is
+                    // passed through untouched, which is what Chat clients
+                    // read. Assert the counts survive verbatim either way the
+                    // upstream glued the events.
+                    let usage_chunk = values
+                        .iter()
+                        .find(|value| value["usage"]["prompt_tokens"] == 5766)
+                        .unwrap_or_else(|| panic!("Chat usage tail missing: {output}"));
+                    assert_eq!(usage_chunk["usage"]["completion_tokens"], 2);
+                    assert_eq!(usage_chunk["usage"]["total_tokens"], 5768);
+                    assert_eq!(
+                        usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"],
+                        5632
+                    );
+                    assert_eq!(occurrence_count(&output, "[DONE]"), 1);
+                }
+            }
+        }
+    }
+}
+
+/// A non-empty `choices` tail carrying an all-zero placeholder must not end the
+/// stream or consume the staged finish reason; the real usage tail still
+/// completes it.
+#[test]
+fn chat_non_empty_zero_usage_tail_does_not_end_stream() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::AnthropicMessages,
+    ));
+    push_stream_chunk(
+        &mut kernel,
+        "data: {\"id\":\"chat_zero_tail\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n",
+    );
+    let finish = push_stream_chunk(
+        &mut kernel,
+        "data: {\"id\":\"chat_zero_tail\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    assert!(!finish.contains("event: message_delta"));
+
+    let placeholder = push_stream_chunk(
+        &mut kernel,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n",
+    );
+    assert!(!placeholder.contains("event: message_delta"));
+    assert!(!placeholder.contains("event: message_stop"));
+
+    let tail = push_stream_chunk(
+        &mut kernel,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":5766,\"completion_tokens\":2,\"total_tokens\":5768,\"prompt_tokens_details\":{\"cached_tokens\":5632}}}\n\n",
+    );
+    let values = sse_data_values(&tail);
+    assert_eq!(values[0]["type"], "message_delta");
+    assert_eq!(values[0]["usage"]["input_tokens"], 134);
+    assert_eq!(values[0]["usage"]["cache_read_input_tokens"], 5632);
+    assert_eq!(values[0]["usage"]["output_tokens"], 2);
+    assert_eq!(values[1]["type"], "message_stop");
+}
+
+/// A later generic `stop` carrying the usage tail must not overwrite an
+/// earlier, more specific `length`.
+#[test]
+fn chat_later_generic_stop_keeps_specific_finish_reason_across_targets() {
+    let source = concat!(
+        "data: {\"id\":\"chat_multi_finish\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n",
+        "data: {\"id\":\"chat_multi_finish\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        "data: {\"id\":\"chat_multi_finish\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let anthropic = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        source.to_string(),
+    );
+    let values = sse_data_values(&anthropic);
+    let message_delta = values
+        .iter()
+        .find(|value| value["type"] == "message_delta")
+        .unwrap_or_else(|| panic!("message_delta missing: {anthropic}"));
+    assert_eq!(message_delta["delta"]["stop_reason"], "max_tokens");
+    assert_eq!(message_delta["usage"]["input_tokens"], 10);
+    assert_eq!(message_delta["usage"]["output_tokens"], 2);
+
+    let gemini = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        source.to_string(),
+    );
+    let values = sse_data_values(&gemini);
+    let finished = values
+        .iter()
+        .find(|value| value["candidates"][0]["finishReason"].is_string())
+        .unwrap_or_else(|| panic!("Gemini finish missing: {gemini}"));
+    assert_eq!(finished["candidates"][0]["finishReason"], "MAX_TOKENS");
+    assert_eq!(finished["usageMetadata"]["promptTokenCount"], 10);
+
+    let responses = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        source.to_string(),
+    );
+    let values = sse_data_values(&responses);
+    let incomplete: Vec<_> = values
+        .iter()
+        .filter(|value| value["type"] == "response.incomplete")
+        .collect();
+    assert_eq!(incomplete.len(), 1, "{responses}");
+    assert_eq!(
+        incomplete[0]["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+}
+
+/// The upstream can report real usage before `finish_reason`; the terminal
+/// event at `[DONE]` / EOF must still carry those counts.
+#[test]
+fn chat_usage_before_finish_survives_done_across_targets() {
+    let source = concat!(
+        "data: {\"id\":\"chat_usage_first\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":5766,\"completion_tokens\":2,\"total_tokens\":5768,\"prompt_tokens_details\":{\"cached_tokens\":5632}}}\n\n",
+        "data: {\"id\":\"chat_usage_first\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let anthropic = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        source.to_string(),
+    );
+    let values = sse_data_values(&anthropic);
+    let message_delta = values
+        .iter()
+        .find(|value| value["type"] == "message_delta")
+        .unwrap_or_else(|| panic!("message_delta missing: {anthropic}"));
+    assert_eq!(message_delta["usage"]["input_tokens"], 134);
+    assert_eq!(message_delta["usage"]["cache_read_input_tokens"], 5632);
+    assert_eq!(message_delta["usage"]["output_tokens"], 2);
+    assert_eq!(occurrence_count(&anthropic, "event: message_stop"), 1);
+
+    let gemini = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        source.to_string(),
+    );
+    let values = sse_data_values(&gemini);
+    let finished = values
+        .iter()
+        .find(|value| value["candidates"][0]["finishReason"] == "STOP")
+        .unwrap_or_else(|| panic!("Gemini finish missing: {gemini}"));
+    assert_eq!(finished["usageMetadata"]["cachedContentTokenCount"], 5632);
+    assert_eq!(finished["usageMetadata"]["candidatesTokenCount"], 2);
+}
+
+/// Relays hardcode early cache slots to `0` while the real count sits later
+/// (cc-switch #8041). Stream and non-stream extraction must share the same
+/// positive-only fallback order.
+#[test]
+fn chat_usage_stub_zero_cache_fields_fall_back_for_stream_and_json() {
+    let stream = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        concat!(
+            "data: {\"id\":\"chat_stub_zero\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":2,\"total_tokens\":302,\"prompt_tokens_details\":{\"cached_tokens\":0},\"prompt_cache_hit_tokens\":200}}\n\n",
+        )
+        .to_string(),
+    );
+    let values = sse_data_values(&stream);
+    let message_delta = values
+        .iter()
+        .find(|value| value["type"] == "message_delta")
+        .unwrap_or_else(|| panic!("message_delta missing: {stream}"));
+    assert_eq!(message_delta["usage"]["cache_read_input_tokens"], 200);
+    assert_eq!(message_delta["usage"]["input_tokens"], 100);
+
+    let responses = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        concat!(
+            "data: {\"id\":\"chat_stub_zero\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":2,\"total_tokens\":302,\"prompt_tokens_details\":{\"cached_tokens\":0},\"prompt_cache_hit_tokens\":200}}\n\n",
+        )
+        .to_string(),
+    );
+    let values = sse_data_values(&responses);
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .unwrap_or_else(|| panic!("response.completed missing: {responses}"));
+    assert_eq!(
+        completed["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+        200
+    );
+
+    let converted = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "id": "chat_stub_zero",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 300,
+                "completion_tokens": 4,
+                "total_tokens": 304,
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0
+                },
+                "cache_read_input_tokens": 200,
+                "cache_write_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 0},
+                "reasoning_tokens": 7
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(converted["usage"]["cache_read_input_tokens"], 200);
+    assert_eq!(converted["usage"]["cache_creation_input_tokens"], 5);
+    assert_eq!(converted["usage"]["input_tokens"], 95);
+    assert_eq!(
+        converted["usage"]["output_tokens_details"]["thinking_tokens"],
+        7
+    );
+
+    // All-zero / absent slots still resolve to zero.
+    let all_zero = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "id": "chat_stub_zero",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 300,
+                "completion_tokens": 4,
+                "total_tokens": 304,
+                "prompt_tokens_details": {"cached_tokens": 0}
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(all_zero["usage"]["cache_read_input_tokens"], 0);
+    assert_eq!(all_zero["usage"]["input_tokens"], 300);
+}
+
 #[test]
 fn gemini_response_omits_empty_response_id_and_model_version() {
     let empty = convert_response_value(

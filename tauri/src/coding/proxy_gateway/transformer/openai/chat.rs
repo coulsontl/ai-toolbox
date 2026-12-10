@@ -985,29 +985,34 @@ pub fn openai_usage_to_llm(usage: Option<&Value>) -> Usage {
         .unwrap_or(0);
     // Detail objects are the canonical shape, but some providers only emit a
     // top-level counter: Moonshot/Kimi use `cached_tokens`, DeepSeek uses
-    // `prompt_cache_hit_tokens`.
-    let cached = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.get("cached_tokens"))
-        .or_else(|| usage.get("prompt_cache_hit_tokens"))
-        .and_then(Value::as_u64)
+    // `prompt_cache_hit_tokens`, and Anthropic-style compatible endpoints use
+    // `cache_read_input_tokens`. Some relays also hardcode the earlier fields
+    // to `0`, so fall through absent/non-positive slots (cc-switch #8041).
+    let positive = |path: &str| {
+        usage
+            .pointer(path)
+            .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
+    };
+    let cached = positive("/prompt_tokens_details/cached_tokens")
+        .or_else(|| positive("/input_tokens_details/cached_tokens"))
+        .or_else(|| positive("/cache_read_input_tokens"))
+        .or_else(|| positive("/cached_tokens"))
+        .or_else(|| positive("/prompt_cache_hit_tokens"))
         .unwrap_or(0);
     // Responses API (AxonHub 94704784) and some Chat providers surface cache writes
     // under input/prompt token details.
-    let cache_write = usage
-        .pointer("/prompt_tokens_details/cache_write_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
-        .or_else(|| usage.pointer("/prompt_tokens_details/cache_creation_tokens"))
-        .or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens"))
-        .and_then(Value::as_u64)
+    let cache_write = positive("/prompt_tokens_details/cache_write_tokens")
+        .or_else(|| positive("/input_tokens_details/cache_write_tokens"))
+        .or_else(|| positive("/prompt_tokens_details/cache_creation_tokens"))
+        .or_else(|| positive("/input_tokens_details/cache_creation_tokens"))
+        .or_else(|| positive("/cache_creation_input_tokens"))
+        .or_else(|| positive("/cache_write_tokens"))
         .unwrap_or(0);
     // SGLang exposes reasoning tokens as a top-level counter.
-    let reasoning_tokens = usage
-        .pointer("/completion_tokens_details/reasoning_tokens")
-        .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
-        .or_else(|| usage.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
+    let reasoning_tokens = positive("/completion_tokens_details/reasoning_tokens")
+        .or_else(|| positive("/output_tokens_details/reasoning_tokens"))
+        .or_else(|| positive("/reasoning_tokens"))
         .unwrap_or(0);
     Usage {
         prompt_tokens: prompt,

@@ -213,15 +213,52 @@ impl StreamKernel {
             return Vec::new();
         }
         if parsed.data.trim() == "[DONE]" {
-            self.done_received = true;
-            let mut out = self.finish_source();
-            out.extend(self.target.finish(target));
+            return self.handle_done();
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(&parsed.data) {
+            return self.convert_json_value(parsed.event.as_deref(), value);
+        }
+        // Issue #487: some upstreams omit the blank line between the final
+        // usage chunk and `data: [DONE]`, so the block's joined payload is
+        // `"{...}\n[DONE]"` and fails to parse as one JSON value. Replay each
+        // `data:` line only when the standard whole-block parse failed, which
+        // keeps multi-line pretty-printed JSON on the normal path.
+        if parsed.data_lines.len() > 1 {
+            let mut out = Vec::new();
+            for line in &parsed.data_lines {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if line.trim() == "[DONE]" {
+                    out.extend(self.handle_done());
+                    break;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                out.extend(self.convert_json_value(parsed.event.as_deref(), value));
+                if self.terminated_by_error || self.done_received {
+                    break;
+                }
+            }
             return out;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&parsed.data) else {
-            return Vec::new();
-        };
-        if let Some((code, message)) = stream_error_from_value(parsed.event.as_deref(), &value) {
+        Vec::new()
+    }
+
+    /// `[DONE]` / EOF-equivalent source terminator. Split out so a glued
+    /// multi-`data:` block can terminate mid-block.
+    fn handle_done(&mut self) -> Vec<Vec<u8>> {
+        self.done_received = true;
+        let target = self.target_protocol();
+        let mut out = self.finish_source();
+        out.extend(self.target.finish(target));
+        out
+    }
+
+    fn convert_json_value(&mut self, event_name: Option<&str>, value: Value) -> Vec<Vec<u8>> {
+        let target = self.target_protocol();
+        if let Some((code, message)) = stream_error_from_value(event_name, &value) {
             self.terminated_by_error = true;
             return self
                 .target
@@ -234,7 +271,7 @@ impl StreamKernel {
             self.confirmed_service_tier = Some(tier.to_string());
         }
         let source = self.source_protocol();
-        let events = self.source.parse(source, parsed.event.as_deref(), value);
+        let events = self.source.parse(source, event_name, value);
         if events
             .iter()
             .any(|event| matches!(event, UnifiedStreamEvent::Finish { .. }))
@@ -317,6 +354,10 @@ struct SourceStreamState {
     gemini_next_tool_index: usize,
     gemini_pending_tool_parts: Vec<Value>,
     pending_chat_finish_reason: Option<String>,
+    /// Real Chat usage seen before any `finish_reason` (or without a staged
+    /// reason). Held for `finish_chat` instead of ending the stream early; a
+    /// later trusted usage tail replaces it (last-wins).
+    last_chat_usage: Option<Value>,
     chat_emitted_finish: bool,
     pending_anthropic_usage: Option<Value>,
     /// Input/cache usage keys whose `message_start` value was absent, null, or
@@ -469,24 +510,12 @@ impl SourceStreamState {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // Some OpenAI-compatible upstreams (LiteLLM, relays) send their final
+        // usage chunk with a non-empty `choices` array (e.g.
+        // `[{"index":0,"delta":{}}]`) instead of `choices: []`. Handle both
+        // shapes through the same tail path.
         let usage = trusted_chat_stream_usage(&value);
-
-        if choices.is_empty() {
-            // Keep the pending reason until a chunk carries real usage: a
-            // zero-valued placeholder must not consume it, or the final
-            // `Finish` would be lost when the real usage arrives.
-            if let Some(usage) = usage {
-                if let Some(reason) = self.pending_chat_finish_reason.take() {
-                    out.push(UnifiedStreamEvent::Finish {
-                        reason: Some(reason),
-                        usage: Some(usage),
-                        service_tier: None,
-                    });
-                    self.chat_emitted_finish = true;
-                }
-            }
-            return out;
-        }
+        let mut emitted_finish_in_chunk = false;
 
         for choice in choices {
             let delta = choice.get("delta").unwrap_or(&Value::Null);
@@ -647,22 +676,49 @@ impl SourceStreamState {
                 out.extend(self.flush_chat_inline_think_at_boundary());
                 // Flush any remaining ready tools in order before finish.
                 out.extend(self.flush_ready_tool_calls_force());
+                // Merge with a reason staged by an earlier finish chunk so a
+                // later generic `stop` cannot overwrite `tool_calls`/`length`.
+                let reason = merge_chat_finish_reason(
+                    self.pending_chat_finish_reason.take(),
+                    Some(finish_reason),
+                );
                 if let Some(usage) = usage.clone() {
+                    self.last_chat_usage = None;
                     self.pending_chat_finish_reason = None;
                     out.push(UnifiedStreamEvent::Finish {
-                        reason: Some(finish_reason),
+                        reason,
                         usage: Some(usage),
                         service_tier: None,
                     });
                 } else {
-                    self.pending_chat_finish_reason = Some(finish_reason.clone());
+                    // Wait for a possible final usage tail; do not consume an
+                    // earlier `last_chat_usage` yet.
+                    self.pending_chat_finish_reason = reason.clone();
                     out.push(UnifiedStreamEvent::Finish {
-                        reason: Some(finish_reason),
+                        reason,
                         usage: None,
                         service_tier: None,
                     });
                 }
+                emitted_finish_in_chunk = true;
                 self.chat_emitted_finish = true;
+            }
+        }
+        if !emitted_finish_in_chunk {
+            if let Some(usage) = usage {
+                if let Some(reason) = self.pending_chat_finish_reason.take() {
+                    out.extend(self.flush_chat_inline_think_at_boundary());
+                    out.extend(self.flush_ready_tool_calls_force());
+                    self.last_chat_usage = None;
+                    self.chat_emitted_finish = true;
+                    out.push(UnifiedStreamEvent::Finish {
+                        reason: Some(reason),
+                        usage: Some(usage),
+                        service_tier: None,
+                    });
+                } else {
+                    self.last_chat_usage = Some(usage);
+                }
             }
         }
         out
@@ -767,6 +823,25 @@ impl SourceStreamState {
     fn finish_chat(&mut self) -> Vec<UnifiedStreamEvent> {
         let mut out = self.flush_chat_inline_think_at_boundary();
         out.extend(self.flush_ready_tool_calls_force());
+        if let Some(usage) = self.last_chat_usage.take() {
+            // The upstream reported real usage before its `finish_reason` (or
+            // never sent one). Emit it now so the terminal event still carries
+            // the counts instead of losing them at EOF / `[DONE]`.
+            let reason = self.pending_chat_finish_reason.take().unwrap_or_else(|| {
+                if self.chat_seen_tool_call {
+                    "tool_calls".to_string()
+                } else {
+                    "stop".to_string()
+                }
+            });
+            self.chat_emitted_finish = true;
+            out.push(UnifiedStreamEvent::Finish {
+                reason: Some(reason),
+                usage: Some(usage),
+                service_tier: None,
+            });
+            return out;
+        }
         if !self.chat_emitted_finish {
             self.chat_emitted_finish = true;
             out.push(UnifiedStreamEvent::Finish {
@@ -1924,24 +1999,32 @@ fn unified_value_to_usage(usage: &Value) -> Usage {
         .get("total_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
-    let cached_tokens = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.get("cached_tokens"))
-        .or_else(|| usage.get("prompt_cache_hit_tokens"))
-        .and_then(Value::as_u64)
+    // Some relays hardcode the earlier cache fields to `0` while the real
+    // count sits in a later slot (cc-switch #8041). Only fall through on
+    // absent or non-positive values so a genuine `0` still wins when every
+    // slot is zero.
+    let positive = |path: &str| {
+        usage
+            .pointer(path)
+            .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
+    };
+    let cached_tokens = positive("/prompt_tokens_details/cached_tokens")
+        .or_else(|| positive("/input_tokens_details/cached_tokens"))
+        .or_else(|| positive("/cache_read_input_tokens"))
+        .or_else(|| positive("/cached_tokens"))
+        .or_else(|| positive("/prompt_cache_hit_tokens"))
         .unwrap_or(0);
-    let cache_write_tokens = usage
-        .pointer("/prompt_tokens_details/cache_write_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
-        .or_else(|| usage.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
+    let cache_write_tokens = positive("/prompt_tokens_details/cache_write_tokens")
+        .or_else(|| positive("/input_tokens_details/cache_write_tokens"))
+        .or_else(|| positive("/prompt_tokens_details/cache_creation_tokens"))
+        .or_else(|| positive("/input_tokens_details/cache_creation_tokens"))
+        .or_else(|| positive("/cache_creation_input_tokens"))
+        .or_else(|| positive("/cache_write_tokens"))
         .unwrap_or(0);
-    let reasoning_tokens = usage
-        .pointer("/completion_tokens_details/reasoning_tokens")
-        .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
-        .or_else(|| usage.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
+    let reasoning_tokens = positive("/completion_tokens_details/reasoning_tokens")
+        .or_else(|| positive("/output_tokens_details/reasoning_tokens"))
+        .or_else(|| positive("/reasoning_tokens"))
         .unwrap_or(0);
     Usage {
         prompt_tokens,
@@ -2239,25 +2322,30 @@ fn chat_usage_to_responses(usage: Option<&Value>) -> Value {
         .get("total_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    let cached_tokens = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.get("cached_tokens"))
-        .or_else(|| usage.get("prompt_cache_hit_tokens"))
-        .and_then(Value::as_u64)
+    // Same positive-only fallback order as `unified_value_to_usage` so the
+    // Responses target never bills a stubbed `0` over a real later slot.
+    let positive = |path: &str| {
+        usage
+            .pointer(path)
+            .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
+    };
+    let cached_tokens = positive("/prompt_tokens_details/cached_tokens")
+        .or_else(|| positive("/input_tokens_details/cached_tokens"))
+        .or_else(|| positive("/cache_read_input_tokens"))
+        .or_else(|| positive("/cached_tokens"))
+        .or_else(|| positive("/prompt_cache_hit_tokens"))
         .unwrap_or(0);
-    let cache_write_tokens = usage
-        .pointer("/prompt_tokens_details/cache_write_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
-        .or_else(|| usage.pointer("/prompt_tokens_details/cache_creation_tokens"))
-        .or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens"))
-        .and_then(Value::as_u64)
+    let cache_write_tokens = positive("/prompt_tokens_details/cache_write_tokens")
+        .or_else(|| positive("/input_tokens_details/cache_write_tokens"))
+        .or_else(|| positive("/prompt_tokens_details/cache_creation_tokens"))
+        .or_else(|| positive("/input_tokens_details/cache_creation_tokens"))
+        .or_else(|| positive("/cache_creation_input_tokens"))
+        .or_else(|| positive("/cache_write_tokens"))
         .unwrap_or(0);
-    let reasoning_tokens = usage
-        .pointer("/completion_tokens_details/reasoning_tokens")
-        .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
-        .or_else(|| usage.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
+    let reasoning_tokens = positive("/completion_tokens_details/reasoning_tokens")
+        .or_else(|| positive("/output_tokens_details/reasoning_tokens"))
+        .or_else(|| positive("/reasoning_tokens"))
         .unwrap_or(0);
 
     let mut input_details = json!({

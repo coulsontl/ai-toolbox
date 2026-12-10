@@ -10908,8 +10908,31 @@ impl OpenAiChatSseAggregate {
         if data.trim() == "[DONE]" {
             return;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        if self.push_data(&data) {
             return;
+        }
+        // Issue #487: recover a block that glued several `data:` events
+        // together because the upstream omitted the blank line. Only replay
+        // per-line after the whole payload failed to parse, so legitimate
+        // multi-line pretty-printed JSON keeps the standard path.
+        let data_lines = sse_data_lines(&block_text);
+        if data_lines.len() <= 1 {
+            return;
+        }
+        for line in data_lines {
+            if line.trim() == "[DONE]" {
+                break;
+            }
+            self.push_data(&line);
+        }
+    }
+
+    /// Parse and aggregate one `data:` payload. Returns `false` when the
+    /// payload is not valid JSON so the caller can fall back to per-line
+    /// recovery of a glued block.
+    fn push_data(&mut self, data: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return false;
         };
         self.capture_top_level_fields(&value);
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
@@ -10918,12 +10941,12 @@ impl OpenAiChatSseAggregate {
         if let Some(tier) = served_service_tier(data.as_bytes()) {
             self.service_tier = Some(tier.to_string());
         }
-        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
-            return;
-        };
-        for choice in choices {
-            self.push_choice(choice);
+        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                self.push_choice(choice);
+            }
         }
+        true
     }
 
     fn capture_top_level_fields(&mut self, value: &Value) {
@@ -11780,14 +11803,18 @@ fn find_sse_block_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn sse_data_payload(block: &str) -> Option<String> {
-    let mut lines = Vec::new();
-    for line in block.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        lines.push(data.trim_start().to_string());
-    }
+    let lines = sse_data_lines(block);
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Per-line `data:` values of an SSE block. Callers use this to recover
+/// several events glued together by a missing blank line (issue #487).
+fn sse_data_lines(block: &str) -> Vec<String> {
+    block
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| data.trim_start().to_string())
+        .collect()
 }
 
 fn sse_data_json(value: &Value) -> Vec<u8> {
@@ -26307,6 +26334,34 @@ data: {data}\r\n\r\n"
             value["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             "{\"query\":\"rust\"}"
         );
+    }
+
+    #[tokio::test]
+    async fn openai_chat_sse_aggregate_recovers_data_lines_glued_without_blank_line() {
+        // Issue #487: the final usage chunk and `data: [DONE]` can be glued
+        // with a single newline. The joined payload is not valid JSON, so the
+        // aggregate must replay the individual `data:` lines.
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":123,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":123,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":123,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":5766,\"completion_tokens\":2,\"total_tokens\":5768}}\n",
+            "data: [DONE]\n\n"
+        );
+        let stream = Box::pin(futures_util::stream::iter(vec![Ok(sse
+            .as_bytes()
+            .to_vec())]));
+
+        let (raw, body) = aggregate_openai_chat_sse_stream(stream, None)
+            .await
+            .expect("glued Chat SSE must aggregate");
+        let value: Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(raw, sse.as_bytes());
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+        assert_eq!(value["choices"][0]["message"]["content"], "hi");
+        assert_eq!(value["usage"]["prompt_tokens"], 5766);
+        assert_eq!(value["usage"]["completion_tokens"], 2);
+        assert_eq!(value["usage"]["total_tokens"], 5768);
     }
 
     #[tokio::test]

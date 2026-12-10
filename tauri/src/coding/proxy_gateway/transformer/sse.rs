@@ -218,6 +218,7 @@ pub(crate) fn parse_sse_block(block: &str) -> ParsedSseBlock {
     ParsedSseBlock {
         event,
         data: data_parts.join("\n"),
+        data_lines: data_parts,
     }
 }
 
@@ -241,12 +242,23 @@ pub(crate) fn sse_done() -> Vec<u8> {
 
 pub(crate) struct ParsedSseBlock {
     pub(crate) event: Option<String>,
+    /// All `data:` lines joined with `\n`, the standard SSE event payload.
     pub(crate) data: String,
+    /// Per-line `data:` values, kept so a missing blank line between events
+    /// can be recovered after the joined payload fails to parse (issue #487).
+    pub(crate) data_lines: Vec<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{append_utf8_safe, take_sse_block, SseBlocks, SseBuffer};
+    use super::{append_utf8_safe, parse_sse_block, take_sse_block, SseBlocks, SseBuffer};
+
+    #[test]
+    fn parse_sse_block_keeps_each_data_line_for_glued_event_recovery() {
+        let parsed = parse_sse_block("data: {\"a\":1}\ndata: {\"b\":2}\ndata: [DONE]");
+        assert_eq!(parsed.data, "{\"a\":1}\n{\"b\":2}\n[DONE]");
+        assert_eq!(parsed.data_lines, vec!["{\"a\":1}", "{\"b\":2}", "[DONE]"]);
+    }
 
     #[test]
     fn parser_uses_the_earliest_mixed_line_ending_delimiter() {

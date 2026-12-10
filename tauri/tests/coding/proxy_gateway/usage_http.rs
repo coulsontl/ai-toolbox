@@ -1,5 +1,8 @@
 use super::support::*;
-use ai_toolbox_lib::coding::proxy_gateway::{types::GatewayRequestLogFilters, usage_stats};
+use ai_toolbox_lib::coding::proxy_gateway::{
+    types::{GatewayRequestLogFilters, GatewayStreamOutcome},
+    usage_stats,
+};
 use ai_toolbox_lib::http_client;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -180,4 +183,102 @@ async fn anthropic_smaller_delta_input_replaces_context_estimate_in_sqlite() {
     assert_eq!(row.output_tokens, 200);
     assert_eq!(row.cache_read_tokens, 51968);
     assert_eq!(row.total_tokens, 6737 + 51968 + 200);
+}
+
+/// Issue #487 end to end: a Claude client (`stream: true`) is served by an
+/// OpenAI Chat upstream whose final usage chunk has non-empty `choices` and is
+/// glued to `data: [DONE]` with a single newline. The client must see the real
+/// `message_delta.usage`, and SQLite must bill the same counts, with body
+/// logging both enabled and disabled.
+#[tokio::test]
+async fn chat_trailing_usage_with_non_empty_choices_survives_http_and_sqlite() {
+    for logging in [BodyLogging::Enabled, BodyLogging::Disabled] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let gateway = RunningGateway::new_for_claude_with_api_format(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            logging,
+            "openai_chat",
+        );
+        let upstream = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let request = read_mock_request(&mut socket, "/v1/chat/completions").await;
+            assert_eq!(request["stream"], true);
+            let body = concat!(
+                "data: {\"id\":\"chatcmpl_487\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl_487\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"id\":\"chatcmpl_487\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"completion_tokens\":2,\"prompt_tokens\":5766,\"total_tokens\":5768,\"completion_tokens_details\":{\"reasoning_tokens\":0},\"prompt_tokens_details\":{\"cached_tokens\":5632},\"cost\":0.00050928}}\n",
+                "data: [DONE]\n\n",
+            );
+            write_mock_reply(&mut socket, 200, body.as_bytes(), true).await;
+        });
+        let client = http_client::create_client_no_proxy(10).unwrap();
+        let response = client
+            .post(&gateway.url)
+            .json(&json!({
+                "model":"fixture-model", "stream":true, "max_tokens":32,
+                "messages":[{"role":"user","content":"say hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        upstream.await.unwrap();
+        let values: Vec<Value> = body
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("data: ")
+                    .and_then(|data| serde_json::from_str(data).ok())
+            })
+            .collect();
+        let message_delta: Vec<_> = values
+            .iter()
+            .filter(|value| value["type"] == "message_delta")
+            .collect();
+        assert_eq!(message_delta.len(), 1, "{body}");
+        assert_eq!(
+            message_delta[0]["usage"],
+            json!({
+                "input_tokens": 134,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 5632,
+                "output_tokens": 2
+            })
+        );
+        assert_eq!(
+            values
+                .iter()
+                .filter(|value| value["type"] == "message_stop")
+                .count(),
+            1,
+            "{body}"
+        );
+
+        let row = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let page = usage_stats::request_logs(
+                    &gateway.db,
+                    &GatewayRequestLogFilters::default(),
+                    0,
+                    10,
+                    false,
+                )
+                .unwrap();
+                if let Some(row) = page.data.into_iter().next() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Issue #487 usage must be persisted");
+        assert_eq!(row.input_tokens, 134);
+        assert_eq!(row.output_tokens, 2);
+        assert_eq!(row.cache_read_tokens, 5632);
+        assert_eq!(row.total_tokens, 5768);
+        assert_eq!(row.stream_outcome, Some(GatewayStreamOutcome::Completed));
+    }
 }

@@ -104,6 +104,25 @@ impl RunningGateway {
         )
     }
 
+    /// A gateway whose Claude route (`/anthropic/v1/messages`) forwards to an
+    /// upstream that speaks the given protocol, used to exercise Anthropic
+    /// Messages -> OpenAI Chat conversion over real HTTP.
+    pub(super) fn new_for_claude_with_api_format(
+        upstream_url: &str,
+        logging: BodyLogging,
+        api_format: &str,
+    ) -> Self {
+        Self::start(
+            FixtureCli::Claude,
+            upstream_url,
+            "custom",
+            logging,
+            api_format,
+            |_| {},
+            None,
+        )
+    }
+
     /// A gateway with one Grok provider that speaks OpenAI Responses, served
     /// at `/grok/v1/responses`.
     ///
@@ -165,6 +184,21 @@ impl RunningGateway {
                 )?;
             }
             match cli {
+                FixtureCli::Claude => db_create(
+                    connection,
+                    DbTable::CliProvider(Cli::Claude),
+                    &json!({
+                        "name": "Claude fixture", "category": "custom",
+                        "is_applied": true, "is_disabled": false,
+                        "settings_config": json!({
+                            "env": {
+                                "ANTHROPIC_BASE_URL": upstream_url,
+                                "ANTHROPIC_AUTH_TOKEN": "fixture-key"
+                            }
+                        }).to_string(),
+                        "meta": {"apiFormat": api_format, "providerType": provider_type}
+                    }),
+                ),
                 FixtureCli::Codex => db_create(
                     connection,
                     DbTable::CliProvider(Cli::Codex),
@@ -231,6 +265,7 @@ impl RunningGateway {
             )
             .unwrap();
         let url_path = match cli {
+            FixtureCli::Claude => "/anthropic/v1/messages",
             FixtureCli::Codex => "/openai/v1/responses",
             FixtureCli::Grok => "/grok/v1/responses",
         };
@@ -248,6 +283,7 @@ impl RunningGateway {
 
 #[derive(Clone, Copy)]
 enum FixtureCli {
+    Claude,
     Codex,
     Grok,
 }
