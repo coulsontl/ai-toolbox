@@ -95,6 +95,53 @@ const POSIX_SHELL_PROBE: &str = "[ 1 -eq 1 ] && echo __AI_TOOLBOX_POSIX_SHELL__"
 const POWERSHELL_PROBE: &str = "$PSVersionTable.PSVersion.ToString()";
 const CMD_PROBE: &str = "cmd /c ver";
 
+/// macOS `EHOSTUNREACH` errno value returned by NECP when Local Network Privacy blocks a LAN socket.
+const MACOS_EHOSTUNREACH: i32 = 65;
+
+const HEALTH_CHECK_BASE_SECS: u64 = 60;
+const HEALTH_CHECK_MAX_SECS: u64 = 600;
+
+/// Compute the wait interval before the next background SSH health check.
+///
+/// Uses 60s when healthy, and backs off exponentially up to 10 minutes on
+/// consecutive reconnect failures so persistent blocks (e.g. macOS Local Network
+/// Privacy or an offline LAN host) do not spam reconnect logs every minute.
+pub fn next_health_check_delay(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.min(4);
+    let secs = HEALTH_CHECK_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(HEALTH_CHECK_MAX_SECS);
+    Duration::from_secs(secs)
+}
+
+fn format_connect_error(host: &str, port: u16, error: &russh::Error) -> String {
+    format_connect_error_for_platform(host, port, error, cfg!(target_os = "macos"))
+}
+
+fn format_connect_error_for_platform(
+    host: &str,
+    port: u16,
+    error: &russh::Error,
+    is_macos: bool,
+) -> String {
+    let is_local_network_block = is_macos
+        && matches!(
+            error,
+            russh::Error::IO(io_err)
+                if io_err.raw_os_error() == Some(MACOS_EHOSTUNREACH)
+                    || io_err.kind() == std::io::ErrorKind::HostUnreachable
+        );
+
+    if is_local_network_block {
+        format!(
+            "连接到 {}:{} 失败（可能被 macOS 本地网络权限拦截）: {}",
+            host, port, error
+        )
+    } else {
+        format!("连接到 {}:{} 失败: {}", host, port, error)
+    }
+}
+
 /// SSH 会话状态
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionStatus {
@@ -259,7 +306,7 @@ impl SshSession {
         )
         .await
         .map_err(|_| format!("连接超时: {}:{}", conn.host, conn.port))?
-        .map_err(|e| format!("连接到 {}:{} 失败: {}", conn.host, conn.port, e))?;
+        .map_err(|e| format_connect_error(&conn.host, conn.port, &e))?;
 
         authenticate(&mut session, conn).await?;
 
@@ -553,7 +600,7 @@ pub async fn probe_connection(conn: &SSHConnection) -> Result<RemoteConnectionPr
     )
     .await
     .map_err(|_| format!("连接超时: {}:{}", conn.host, conn.port))?
-    .map_err(|e| format!("连接到 {}:{} 失败: {}", conn.host, conn.port, e))?;
+    .map_err(|e| format_connect_error(&conn.host, conn.port, &e))?;
 
     authenticate(&mut session, conn).await?;
 
@@ -964,11 +1011,13 @@ impl Drop for SshSession {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_remote_text, is_excluded_dir_name, looks_like_powershell_version,
-        parse_remote_uid, relative_upload_path,
+        decode_remote_text, format_connect_error_for_platform, is_excluded_dir_name,
+        looks_like_powershell_version, next_health_check_delay, parse_remote_uid,
+        relative_upload_path, MACOS_EHOSTUNREACH,
     };
     use std::collections::HashSet;
     use std::path::Path;
+    use std::time::Duration;
 
     #[test]
     fn decodes_gbk_windows_diagnostics() {
@@ -1029,5 +1078,45 @@ mod tests {
         let file = Path::new("/tmp/plugins/marketplace/cache.json");
 
         assert_eq!(relative_upload_path(base, file), "marketplace/cache.json");
+    }
+
+    #[test]
+    fn annotates_macos_ehostunreach_as_local_network_privacy_block() {
+        let err = russh::Error::IO(std::io::Error::from_raw_os_error(MACOS_EHOSTUNREACH));
+
+        let macos_msg = format_connect_error_for_platform("192.168.1.224", 22, &err, true);
+        assert!(
+            macos_msg.starts_with(
+                "连接到 192.168.1.224:22 失败（可能被 macOS 本地网络权限拦截）: "
+            ),
+            "unexpected macOS error message: {macos_msg}"
+        );
+
+        let non_macos_msg = format_connect_error_for_platform("192.168.1.224", 22, &err, false);
+        assert!(
+            non_macos_msg.starts_with("连接到 192.168.1.224:22 失败: "),
+            "unexpected non-macOS error message: {non_macos_msg}"
+        );
+    }
+
+    #[test]
+    fn keeps_other_macos_connect_errors_unmodified() {
+        let err = russh::Error::IO(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "Connection refused",
+        ));
+
+        let msg = format_connect_error_for_platform("192.168.1.224", 22, &err, true);
+        assert_eq!(msg, "连接到 192.168.1.224:22 失败: Connection refused");
+    }
+
+    #[test]
+    fn backs_off_health_check_interval_on_consecutive_failures() {
+        assert_eq!(next_health_check_delay(0), Duration::from_secs(60));
+        assert_eq!(next_health_check_delay(1), Duration::from_secs(120));
+        assert_eq!(next_health_check_delay(2), Duration::from_secs(240));
+        assert_eq!(next_health_check_delay(3), Duration::from_secs(480));
+        assert_eq!(next_health_check_delay(4), Duration::from_secs(600));
+        assert_eq!(next_health_check_delay(20), Duration::from_secs(600));
     }
 }

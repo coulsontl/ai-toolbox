@@ -450,6 +450,53 @@ jobs:
           CONFIG_PATH="$(node -e "process.stdout.write(process.cwd().split(String.fromCharCode(92)).join('/') + '/tauri/tauri.cli-bundle.json')")"
           echo "TAURI_CLI_BUNDLE_CONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
 
+      - name: Prepare Apple code signing (optional)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_RAW: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD_RAW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_RAW: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_RAW: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER_RAW: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_CONTENT_RAW: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          APPLE_ID_RAW: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD_RAW: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID_RAW: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # Only export non-empty Apple signing variables so an unconfigured
+          # repository falls back cleanly to `bundle.macOS.signingIdentity: "-"`
+          # in tauri.conf.json (an empty APPLE_SIGNING_IDENTITY would override it).
+          if [ -z "$APPLE_CERTIFICATE_RAW" ]; then
+            echo "⏭️ No APPLE_CERTIFICATE provided, falling back to ad-hoc bundle signing"
+            exit 0
+          fi
+
+          echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE_RAW" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_CERTIFICATE_PASSWORD_RAW" ]; then
+            echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD_RAW" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$APPLE_SIGNING_IDENTITY_RAW" ]; then
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY_RAW" >> "$GITHUB_ENV"
+          else
+            echo "::warning::APPLE_CERTIFICATE is set without APPLE_SIGNING_IDENTITY; set APPLE_SIGNING_IDENTITY to override tauri.conf.json's ad-hoc fallback."
+          fi
+
+          if [ -n "$APPLE_API_KEY_RAW" ] && [ -n "$APPLE_API_ISSUER_RAW" ] && [ -n "$APPLE_API_KEY_CONTENT_RAW" ]; then
+            KEY_FILE="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_RAW}.p8"
+            printf '%s\n' "$APPLE_API_KEY_CONTENT_RAW" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            echo "APPLE_API_KEY=$APPLE_API_KEY_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
+          elif [ -n "$APPLE_ID_RAW" ] && [ -n "$APPLE_PASSWORD_RAW" ] && [ -n "$APPLE_TEAM_ID_RAW" ]; then
+            echo "APPLE_ID=$APPLE_ID_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_PASSWORD=$APPLE_PASSWORD_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID_RAW" >> "$GITHUB_ENV"
+          fi
+          echo "✅ Apple code signing environment prepared"
+
       - name: Build Tauri App
         uses: tauri-apps/tauri-action@v0
         env:

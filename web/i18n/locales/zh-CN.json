@@ -1418,6 +1418,7 @@
       "sshConnectionFailed": "SSH 连接失败：{{detail}}",
       "connectionTimeout": "连接超时：{{host}}:{{port}}",
       "connectToHostFailed": "连接到 {{host}}:{{port}} 失败：{{detail}}",
+      "connectToHostMacosLocalNetworkBlocked": "连接到 {{host}}:{{port}} 失败（{{detail}}）。这通常是 macOS 本地网络权限拦截所致：请先检查「系统设置 → 隐私与安全性 → 本地网络」是否已允许 AI Toolbox；若已开启仍被拦截（未公证/无 Team ID 版本在部分 macOS 上可能触发），可尝试完全退出后从终端直接启动 \"/Applications/AI Toolbox.app/Contents/MacOS/ai-toolbox\"。",
       "noSshConnectionConfig": "没有可用的 SSH 连接配置",
       "sshSessionNotEstablished": "SSH 会话未建立",
       "passwordAuthRejected": "密码认证失败：用户名或密码错误",

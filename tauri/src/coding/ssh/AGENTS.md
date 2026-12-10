@@ -71,6 +71,7 @@ sequenceDiagram
 - bump `ssh_defaults_version` 新增默认映射时，只能 backfill 本版本新加的 mapping id。不要把所有缺失的默认 mapping 重新插回去，否则会恢复用户之前主动删除的旧默认映射；新安装空列表仍应一次性创建完整默认集合。
 - OpenCode Markdown Agent 的规范目录是复数 `~/.config/opencode/agents`（单数 `agent` 仅为旧版别名，不再作为默认映射同步）。把它作为一个独立目录映射即可；不要用整个 OpenCode 配置目录替代，否则 SSH 同步会意外接管无关文件。
 - SSH `auth_method = "none"` 是显式的 SSH none authentication，不等同于空密码的 password authentication。UI 仍必须要求 username；后端应调用 `authenticate_none(username)`，不要通过“密码为空”自动推断成 none。
+- macOS 15+ 本地网络隐私（Local Network Privacy / NECP）拦截局域网直连 SSH 时会返回 `EHOSTUNREACH`（`os error 65`）。`session.rs::format_connect_error` 在 `#[cfg(target_os = "macos")]` 下对 errno 65 / `HostUnreachable` 显式标注本地网络权限拦截提示，前端经 `syncMessageTranslator` 的 `connectToHostMacosLocalNetworkBlocked` 翻译；后台 SSH 健康检查在连续重连失败时按 `next_health_check_delay` 从 60 秒指数退避至 600 秒，避免持续拦截时每分钟刷屏。macOS 打包通过 `tauri/Info.plist` 声明 `NSLocalNetworkUsageDescription`、`tauri/Entitlements.plist` 声明 `com.apple.security.cs.disable-library-validation`（保护 Hardened Runtime 下按需下载的 `libonnxruntime.dylib` 动态加载）并在 `tauri.conf.json` 默认 `signingIdentity: "-"`；CI 仅在配置了 `APPLE_CERTIFICATE` 时才向 `GITHUB_ENV` 导出 Apple 签名变量，避免空字符串覆盖回退配置。
 
 ## 跨模块依赖
 

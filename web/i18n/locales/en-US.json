@@ -1418,6 +1418,7 @@
       "sshConnectionFailed": "SSH connection failed: {{detail}}",
       "connectionTimeout": "Connection timeout: {{host}}:{{port}}",
       "connectToHostFailed": "Failed to connect to {{host}}:{{port}}: {{detail}}",
+      "connectToHostMacosLocalNetworkBlocked": "Failed to connect to {{host}}:{{port}} ({{detail}}). This is commonly caused by macOS Local Network privacy blocking LAN access: check System Settings → Privacy & Security → Local Network and enable AI Toolbox. If it is already enabled and still blocked (a known limitation for ad-hoc/unsigned builds without an Apple Team ID on recent macOS), quit the app completely and launch \"/Applications/AI Toolbox.app/Contents/MacOS/ai-toolbox\" from Terminal as a workaround.",
       "noSshConnectionConfig": "No SSH connection is configured",
       "sshSessionNotEstablished": "SSH session is not established",
       "passwordAuthRejected": "Password authentication failed: invalid username or password",

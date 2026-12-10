@@ -235,6 +235,25 @@ test('unsupported remote shell preflight is translated with the detected shell',
   );
 });
 
+test('macOS local network privacy block diagnostic is translated directly and when wrapped', () => {
+  const direct =
+    '连接到 192.168.1.224:22 失败（可能被 macOS 本地网络权限拦截）: No route to host (os error 65)';
+  const expectedDirect =
+    'settings.syncMessages.connectToHostMacosLocalNetworkBlocked?' +
+    JSON.stringify({
+      host: '192.168.1.224',
+      port: '22',
+      detail: 'No route to host (os error 65)',
+    });
+
+  assert.equal(translateSyncMessage(direct, 'ssh', stubT), expectedDirect);
+  assert.equal(
+    translateSyncMessage(`SSH 连接失败: ${direct}`, 'ssh', stubT),
+    'settings.syncMessages.sshConnectionFailed?' +
+      JSON.stringify({ detail: expectedDirect }),
+  );
+});
+
 test('ZCode default mapping names translate to their own i18n keys', () => {
   // A regression here silently falls back to the raw Chinese Rust default name
   // in the sync modal, which is how the missing keys would surface.

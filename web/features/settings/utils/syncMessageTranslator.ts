@@ -420,6 +420,17 @@ export const translateSyncMessage = (
 				t("settings.syncMessages.connectionTimeout", { host, port }),
 		],
 		[
+			/^连接到 (.+):(\d+) 失败（可能被 macOS 本地网络权限拦截）: (.+)$/,
+			(host, port, detail) =>
+				withDetail(
+					"settings.syncMessages.connectToHostMacosLocalNetworkBlocked",
+					detail,
+					mode,
+					t,
+					{ host, port },
+				),
+		],
+		[
 			/^连接到 ([^:]+):(\d+) 失败: (.+)$/,
 			(host, port, detail) =>
 				withDetail(

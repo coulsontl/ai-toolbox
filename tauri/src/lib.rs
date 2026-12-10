@@ -1978,33 +1978,57 @@ pub fn run() {
             // SSH sync listeners (all platforms)
             {
                 // SSH sync request listeners (module-specific)
-                // SSH: 定时健康检查（每60秒）
+                // SSH: 定时健康检查（正常 60 秒；连续重连失败指数退避至最多 10 分钟）
                 let app_ssh_health = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     // 等待启动同步完成
                     tokio::time::sleep(Duration::from_secs(10)).await;
 
+                    let mut consecutive_failures: u32 = 0;
+                    let mut last_failed_conn_id: Option<String> = None;
+
                     loop {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let wait = coding::ssh::next_health_check_delay(consecutive_failures);
+                        tokio::time::sleep(wait).await;
 
                         let session_state = app_ssh_health.state::<coding::ssh::SshSessionState>();
                         let mut session = session_state.0.lock().await;
 
                         // 只在有配置的连接时检查
-                        if session.conn().is_none() {
+                        let Some(current_conn_id) = session.conn().map(|c| c.id.clone()) else {
+                            consecutive_failures = 0;
+                            last_failed_conn_id = None;
                             continue;
+                        };
+
+                        if last_failed_conn_id.as_deref() != Some(current_conn_id.as_str()) {
+                            consecutive_failures = 0;
                         }
 
                         if !session.is_alive() {
                             log::info!("SSH 健康检查：连接已断开，尝试重连...");
                             if let Err(e) = session.ensure_connected().await {
-                                log::warn!("SSH 重连失败: {}", e);
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                last_failed_conn_id = Some(current_conn_id);
+                                let next_wait =
+                                    coding::ssh::next_health_check_delay(consecutive_failures);
+                                log::warn!(
+                                    "SSH 重连失败（连续 {} 次，{} 秒后重试）: {}",
+                                    consecutive_failures,
+                                    next_wait.as_secs(),
+                                    e
+                                );
                                 let _ =
                                     app_ssh_health.emit("ssh-connection-status", "disconnected");
                             } else {
+                                consecutive_failures = 0;
+                                last_failed_conn_id = None;
                                 log::info!("SSH 重连成功");
                                 let _ = app_ssh_health.emit("ssh-connection-status", "connected");
                             }
+                        } else {
+                            consecutive_failures = 0;
+                            last_failed_conn_id = None;
                         }
                     }
                 });
