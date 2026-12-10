@@ -1742,7 +1742,9 @@
       "codingTabs": "左侧",
       "otherModules": "右侧",
       "sort": "排序",
-      "antigravityMovedToPlugins": "Antigravity / Antigravity CLI 已迁移至插件管理，是否显示请在「插件」中安装或启用对应插件。"
+      "antigravityMovedToPlugins": "Antigravity / Antigravity CLI 已迁移至插件管理，是否显示请在「插件」中安装或启用对应插件。",
+      "pluginTabHint": "由插件提供，无法在此关闭，点击前往「插件」管理停用或卸载",
+      "pluginsEntryHiddenHint": "请先在下方右侧开启「插件」入口，再前往插件管理停用或卸载"
     },
     "proxy": {
       "modeLabel": "代理模式",

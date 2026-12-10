@@ -1742,7 +1742,9 @@
       "codingTabs": "Left",
       "otherModules": "Right",
       "sort": "Sort",
-      "antigravityMovedToPlugins": "Antigravity / Antigravity CLI has moved to Plugins. Install or enable it in Plugins to control whether its tab is shown."
+      "antigravityMovedToPlugins": "Antigravity / Antigravity CLI has moved to Plugins. Install or enable it in Plugins to control whether its tab is shown.",
+      "pluginTabHint": "Provided by a plugin and cannot be hidden here. Click to disable or uninstall it in Plugins.",
+      "pluginsEntryHiddenHint": "Enable the Plugins entry on the right row below before opening Plugins."
     },
     "proxy": {
       "modeLabel": "Proxy Mode",

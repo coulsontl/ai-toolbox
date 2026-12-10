@@ -5,8 +5,10 @@ import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { CodeOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons';
 import { platform } from '@tauri-apps/plugin-os';
-import { listPluginCliTargets, takePendingTrayNavigation } from '@/services';
+import { takePendingTrayNavigation } from '@/services';
 import { MODULES, type SubTab } from '@/constants';
+import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
+import { resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
 import { useAppStore, useSettingsStore } from '@/stores';
 import { useThemeStore } from '@/stores/themeStore';
 import { WSLStatusIndicator } from '@/features/settings/components/WSLStatusIndicator';
@@ -176,64 +178,29 @@ const MainLayout: React.FC = () => {
   // Plugin CLI agents are runtime tabs: installing/enabling an agent adds its
   // entry without a static MODULES change. They follow the agent's own enabled
   // switch rather than `visibleTabs`, which the plugin center owns.
-  const [agentTabs, setAgentTabs] = React.useState<SubTab[]>([]);
-  React.useEffect(() => {
-    let disposed = false;
-    const loadAgentTabs = async () => {
-      try {
-        const targets = await listPluginCliTargets();
-        if (disposed) {
-          return;
-        }
-        setAgentTabs(
-          targets
-            .filter((target) => target.mode === 'agent_cli' && target.supported)
-            .map((target) => ({
-              key: target.cliKey,
-              // The resolved label is always present; this fallback keeps the
-              // static-key scanner from seeing an empty translation key.
-              labelKey: 'agentCli.sourcePlugin',
-              label: target.label,
-              icon: target.icon
-                ? <ToolIcon toolKey={target.icon} label={target.label} size={16} />
-                : undefined,
-              path: `/coding/agent/${encodeURIComponent(target.cliKey.slice('agent:'.length))}`,
-            })),
-        );
-      } catch {
-        // The static tabs must keep working when the plugin backend is
-        // unavailable; the next `config-changed` retries.
-      }
-    };
-    void loadAgentTabs();
-    const unlisteners: Array<() => void> = [];
-    void (async () => {
-      for (const eventName of ['config-changed', 'plugins-updated']) {
-        const dispose = await listen(eventName, () => {
-          void loadAgentTabs();
-        });
-        if (disposed) {
-          dispose();
-          return;
-        }
-        unlisteners.push(dispose);
-      }
-    })();
-    return () => {
-      disposed = true;
-      unlisteners.forEach((dispose) => dispose());
-    };
-  }, []);
+  const pluginAgentTabs = usePluginAgentTabs();
+  const agentTabs = React.useMemo<SubTab[]>(
+    () =>
+      pluginAgentTabs.map((pluginTab) => ({
+        key: pluginTab.key,
+        // The resolved label is always present; this fallback keeps the
+        // static-key scanner from seeing an empty translation key.
+        labelKey: 'agentCli.sourcePlugin',
+        label: pluginTab.label,
+        icon: pluginTab.iconKey ? (
+          <ToolIcon toolKey={pluginTab.iconKey} label={pluginTab.label} size={16} />
+        ) : undefined,
+        path: pluginTab.path,
+      })),
+    [pluginAgentTabs],
+  );
 
-  // Get coding module's subTabs, filtered and ordered by visibility settings
+  // Get coding module's subTabs, gated by visibility settings. Plugin agent
+  // tabs are positioned by `visibleTabs` when it has a slot for them and are
+  // appended at the end otherwise.
   const codingModule = MODULES.find((m) => m.key === 'coding');
   const subTabs = React.useMemo(
-    () => [
-      ...visibleTabs
-        .map((key) => (codingModule?.subTabs || []).find((tab) => tab.key === key))
-        .filter((tab): tab is NonNullable<typeof tab> => tab != null),
-      ...agentTabs,
-    ],
+    () => resolveOrderedCodingSubTabs(codingModule?.subTabs || [], agentTabs, visibleTabs),
     [agentTabs, codingModule?.subTabs, visibleTabs]
   );
 

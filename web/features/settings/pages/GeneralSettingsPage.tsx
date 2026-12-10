@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Typography, Button, Select, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox } from 'antd';
+import { App, Typography, Button, Select, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
 import {
   Bot as AgentIcon,
   Database as DatabaseIcon,
@@ -7,6 +7,7 @@ import {
   Globe as NetworkIcon,
   Info as AboutIcon,
   LayoutGrid as ModulesIcon,
+  Puzzle,
   Settings as GeneralIcon,
 } from 'lucide-react';
 import {
@@ -27,6 +28,7 @@ import {
   DragOutlined
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 import {
   DndContext,
   closestCenter,
@@ -89,6 +91,15 @@ import {
   resolveUpdateMirrorSelectValue,
 } from '@/utils/updateGithubMirror';
 import { restartApp } from '@/services/settingsApi';
+import {
+  usePluginAgentTabs,
+  type PluginAgentTabDescriptor,
+} from '@/features/coding/shared/plugins/usePluginAgentTabs';
+import {
+  buildCodingTabOrder,
+  rebuildVisibleTabsAfterCodingReorder,
+  rebuildVisibleTabsAfterCodingToggle,
+} from '@/utils/codingTabOrder';
 import { listen } from '@tauri-apps/api/event';
 import { open as openFolderDialog } from '@tauri-apps/plugin-dialog';
 import styles from './GeneralSettingsPage.module.less';
@@ -121,6 +132,9 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
   workbuddy: 'subModules.workbuddy',
   codebuddy: 'subModules.codebuddy',
 };
+
+/** Built-in coding tabs rendered on the left row (order is the default order). */
+const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
 
 /** Local mutable holder so Modal.confirm content can toggle without reopening. */
 const createSkipCliCustomRootsHolder = () => {
@@ -174,9 +188,23 @@ interface SortableCodingChipProps {
   checked: boolean;
   onToggle: (checked: boolean) => void;
   reorderMode: boolean;
+  /** Plugin-provided tab: always active, click navigates to Plugins instead of toggling. */
+  isPlugin?: boolean;
+  /** Explanation shown on hover; suppressed while dragging so it cannot cover the drop target. */
+  tooltip?: string;
+  onPluginClick?: () => void;
 }
 
-const SortableCodingChip: React.FC<SortableCodingChipProps> = ({ id, label, checked, onToggle, reorderMode }) => {
+const SortableCodingChip: React.FC<SortableCodingChipProps> = ({
+  id,
+  label,
+  checked,
+  onToggle,
+  reorderMode,
+  isPlugin = false,
+  tooltip,
+  onPluginClick,
+}) => {
   const {
     attributes,
     listeners,
@@ -187,27 +215,36 @@ const SortableCodingChip: React.FC<SortableCodingChipProps> = ({ id, label, chec
   } = useSortable({ id, disabled: !reorderMode });
 
   const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
+    transform: CSS.Translate.toString(transform),
     transition,
     zIndex: isDragging ? 10 : undefined,
     opacity: isDragging ? 0.85 : 1,
   };
 
   return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className={`${styles.tabPill} ${checked ? styles.tabPillActive : styles.tabPillInactive}`}
-      data-dragging={isDragging || undefined}
-      onClick={() => onToggle(!checked)}
-    >
-      {reorderMode && (
-        <span className={styles.dragHandle} {...attributes} {...listeners} onClick={(e) => e.stopPropagation()}>
-          <HolderOutlined />
-        </span>
-      )}
-      <span>{label}</span>
-    </div>
+    <Tooltip title={tooltip} open={isDragging ? false : undefined}>
+      <div
+        ref={setNodeRef}
+        style={style}
+        className={`${styles.tabPill} ${checked ? styles.tabPillActive : styles.tabPillInactive}`}
+        data-dragging={isDragging || undefined}
+        onClick={() => {
+          if (isPlugin) {
+            onPluginClick?.();
+            return;
+          }
+          onToggle(!checked);
+        }}
+      >
+        {reorderMode && (
+          <span className={styles.dragHandle} {...attributes} {...listeners} onClick={(e) => e.stopPropagation()}>
+            <HolderOutlined />
+          </span>
+        )}
+        <span>{label}</span>
+        {isPlugin && <Puzzle size={11} className={styles.pluginChipIcon} aria-hidden="true" />}
+      </div>
+    </Tooltip>
   );
 };
 
@@ -221,7 +258,19 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   onSectionChange,
 }) => {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { modal } = App.useApp();
+  const pluginAgentTabs = usePluginAgentTabs();
+  const pluginAgentTabMap = React.useMemo(
+    () => new Map<string, PluginAgentTabDescriptor>(
+      pluginAgentTabs.map((pluginTab) => [pluginTab.key, pluginTab]),
+    ),
+    [pluginAgentTabs],
+  );
+  const activeAgentTabKeys = React.useMemo(
+    () => pluginAgentTabs.map((pluginTab) => pluginTab.key),
+    [pluginAgentTabs],
+  );
   const { languagePreference, setLanguage } = useAppStore();
   const { mode: themeMode, setMode: setThemeMode } = useThemeStore();
   const {
@@ -1045,7 +1094,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     </div>
   );
 
-  const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
   // Order here drives the chip order in the "right side" row; keep it in the same
   // order as the header toolbar. The browser entry is opt-in and absent from the
   // backend default `visible_tabs`, so a fresh install shows no browser tab.
@@ -1053,27 +1101,21 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   const [reorderMode, setReorderMode] = React.useState(false);
 
-  // Full coding tab order: visible ones keep their order from visibleTabs,
-  // invisible ones stay in their original relative position among coding tabs.
-  const [codingTabOrder, setCodingTabOrder] = React.useState<string[]>(() => {
-    const fromVisible = visibleTabs.filter((k) => (CODING_TABS as readonly string[]).includes(k));
-    const missing = CODING_TABS.filter((k) => !fromVisible.includes(k));
-    // Interleave missing tabs back into their default positions
-    const result: string[] = [...fromVisible];
-    for (const key of missing) {
-      const defaultIdx = CODING_TABS.indexOf(key as typeof CODING_TABS[number]);
-      // Insert at the position closest to its default index
-      let insertAt = result.length;
-      for (let i = 0; i < result.length; i++) {
-        if (CODING_TABS.indexOf(result[i] as typeof CODING_TABS[number]) > defaultIdx) {
-          insertAt = i;
-          break;
-        }
-      }
-      result.splice(insertAt, 0, key);
-    }
-    return result;
-  });
+  // Full coding tab order: all built-in tabs plus active plugin tabs. Visible
+  // ones keep their order from visibleTabs; hidden built-in tabs stay in their
+  // original relative position. Active plugin tabs absent from visibleTabs are
+  // appended and only get a persisted slot once the user drags them.
+  const [codingTabOrder, setCodingTabOrder] = React.useState<string[]>(() =>
+    buildCodingTabOrder(CODING_TABS, activeAgentTabKeys, visibleTabs),
+  );
+
+  // Keep the chip order in sync while the page is kept alive: plugin tabs can be
+  // enabled/disabled in Plugins, and toggling or dragging must not jump chips.
+  React.useEffect(() => {
+    setCodingTabOrder((previousOrder) =>
+      buildCodingTabOrder(CODING_TABS, activeAgentTabKeys, visibleTabs, previousOrder),
+    );
+  }, [activeAgentTabKeys, visibleTabs]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
@@ -1084,23 +1126,43 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     if (!over || active.id === over.id) return;
     const oldIndex = codingTabOrder.indexOf(active.id as string);
     const newIndex = codingTabOrder.indexOf(over.id as string);
+    if (oldIndex === -1 || newIndex === -1) return;
     const newOrder = arrayMove(codingTabOrder, oldIndex, newIndex);
     setCodingTabOrder(newOrder);
-    // Rebuild visibleTabs: visible coding tabs in new order + other tabs
-    const visibleCoding = newOrder.filter((k) => visibleTabs.includes(k));
-    const visibleOther = OTHER_TABS.filter((k) => visibleTabs.includes(k));
-    setVisibleTabs([...visibleCoding, ...visibleOther]);
+    setVisibleTabs(
+      rebuildVisibleTabsAfterCodingReorder(
+        newOrder,
+        visibleTabs,
+        CODING_TABS,
+        activeAgentTabKeys,
+        OTHER_TABS,
+      ),
+    );
   };
 
   const handleCodingTabToggle = (key: string, checked: boolean) => {
-    if (checked) {
-      // Add: coding tabs in codingTabOrder that are now visible + other tabs
-      const visibleCoding = codingTabOrder.filter((k) => visibleTabs.includes(k) || k === key);
-      const visibleOther = OTHER_TABS.filter((k) => visibleTabs.includes(k));
-      setVisibleTabs([...visibleCoding, ...visibleOther]);
-    } else {
-      setVisibleTabs(visibleTabs.filter((k) => k !== key));
+    setVisibleTabs(
+      rebuildVisibleTabsAfterCodingToggle(
+        codingTabOrder,
+        visibleTabs,
+        key,
+        checked,
+        CODING_TABS,
+        activeAgentTabKeys,
+        OTHER_TABS,
+      ),
+    );
+  };
+
+  // Plugin tabs cannot be hidden here: their visibility follows the plugin's
+  // enabled switch. Send the user to Plugins instead, but never rewrite
+  // `visibleTabs` for the right-side Plugins entry on their behalf.
+  const handlePluginChipClick = () => {
+    if (visibleTabs.includes('plugins')) {
+      navigate('/plugins');
+      return;
     }
+    message.info(t('settings.tabVisibility.pluginsEntryHiddenHint'));
   };
 
   const handleOtherTabToggle = (key: string, checked: boolean) => {
@@ -1256,16 +1318,22 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           >
             <SortableContext items={codingTabOrder} strategy={rectSortingStrategy}>
               <div className={styles.sortableChipList}>
-                {codingTabOrder.map((key) => (
-                  <SortableCodingChip
-                    key={key}
-                    id={key}
-                    label={t(`subModules.${key}`)}
-                    checked={visibleTabs.includes(key)}
-                    onToggle={(checked) => handleCodingTabToggle(key, checked)}
-                    reorderMode={reorderMode}
-                  />
-                ))}
+                {codingTabOrder.map((key) => {
+                  const pluginTab = pluginAgentTabMap.get(key);
+                  return (
+                    <SortableCodingChip
+                      key={key}
+                      id={key}
+                      label={pluginTab ? pluginTab.label : t(`subModules.${key}`)}
+                      checked={pluginTab ? true : visibleTabs.includes(key)}
+                      onToggle={(checked) => handleCodingTabToggle(key, checked)}
+                      reorderMode={reorderMode}
+                      isPlugin={Boolean(pluginTab)}
+                      tooltip={pluginTab ? t('settings.tabVisibility.pluginTabHint') : undefined}
+                      onPluginClick={pluginTab ? handlePluginChipClick : undefined}
+                    />
+                  );
+                })}
               </div>
             </SortableContext>
           </DndContext>

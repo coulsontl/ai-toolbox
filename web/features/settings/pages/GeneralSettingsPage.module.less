@@ -110,21 +110,26 @@
 }
 
 .tabPillActive {
-  background: rgba(24, 144, 255, 0.1);
-  border-color: #1890ff;
-  color: #1890ff;
+  background: color-mix(in srgb, var(--ant-color-primary) 10%, transparent);
+  border-color: var(--ant-color-primary);
+  color: var(--ant-color-primary);
 }
 
 .tabPillInactive {
   background: transparent;
   border-style: dashed;
-  border-color: #b0b0b0;
+  border-color: var(--color-border-secondary);
   color: var(--color-text-secondary);
 
   &:hover {
-    border-color: #1890ff;
-    color: #1890ff;
+    border-color: var(--ant-color-primary);
+    color: var(--ant-color-primary);
   }
+}
+
+.pluginChipIcon {
+  flex-shrink: 0;
+  opacity: 0.72;
 }
 
 .dragHandle {
