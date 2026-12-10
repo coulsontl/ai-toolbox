@@ -13,6 +13,7 @@ import {
   convertModelRouteTargetWhenDraftToSingleGroup,
   countAvailableRouteChannels,
   countModelRouteConditions,
+  countRouteChannelAvailability,
   createEmptyModelRouteTargetWhenDraft,
   decideGlobalPricingMutation,
   DEFAULT_MODEL_ROUTE_CARD,
@@ -45,9 +46,11 @@ import {
   pricingDraftFromResolved,
   pricingDraftsEqual,
   resolveModelRouteDeveloper,
+  resolveModelRouteTargetChannelStatus,
   sortModelRouteTargets,
   targetWhenFromDraft,
   validateModelRouteTargetWhen,
+  type ModelRouteChannelAvailability,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
 
 test('inferModelFamily classifies mainstream model IDs by vendor', () => {
@@ -511,6 +514,91 @@ test('countAvailableRouteChannels treats accountless custom channels as usable',
       new Set(['custom-enabled', 'custom-disabled']),
     ),
     0,
+  );
+});
+
+const channelAvailabilityFixture = (): ModelRouteChannelAvailability => ({
+  providerIdSet: new Set(['plugin-ready', 'plugin-no-accounts', 'custom-on', 'custom-off']),
+  disabledCustomChannelIds: new Set(['custom-off']),
+  enabledCustomChannelIds: new Set(['custom-on']),
+  enabledAccountCountByProvider: { 'plugin-ready': 2, 'plugin-no-accounts': 0 },
+});
+
+test('resolveModelRouteTargetChannelStatus covers available, disabled, empty and missing channels', () => {
+  const availability = channelAvailabilityFixture();
+
+  assert.equal(resolveModelRouteTargetChannelStatus('plugin-ready', availability), 'available');
+  assert.equal(resolveModelRouteTargetChannelStatus('custom-on', availability), 'available');
+  assert.equal(
+    resolveModelRouteTargetChannelStatus('custom-off', availability),
+    'channel_disabled',
+  );
+  assert.equal(
+    resolveModelRouteTargetChannelStatus('plugin-no-accounts', availability),
+    'no_enabled_accounts',
+  );
+  assert.equal(resolveModelRouteTargetChannelStatus('plugin-gone', availability), 'missing');
+  // A disabled custom channel stays "disabled" even after it drops out of the
+  // merged list (e.g. the plugin host stopped returning it).
+  assert.equal(
+    resolveModelRouteTargetChannelStatus('custom-off', {
+      ...availability,
+      providerIdSet: new Set(['plugin-ready']),
+    }),
+    'channel_disabled',
+  );
+});
+
+test('countRouteChannelAvailability deduplicates channels and ignores disabled rules', () => {
+  const availability = channelAvailabilityFixture();
+  const targets = [
+    { providerId: 'plugin-ready', enabled: true },
+    { providerId: 'plugin-ready', enabled: true },
+    { providerId: 'custom-on', enabled: true },
+    { providerId: 'custom-off', enabled: true },
+    { providerId: 'plugin-no-accounts', enabled: true },
+    { providerId: 'plugin-gone', enabled: true },
+    { providerId: 'plugin-gone', enabled: false },
+    { providerId: 'plugin-no-accounts', enabled: false },
+  ];
+
+  assert.deepEqual(countRouteChannelAvailability(targets, availability), {
+    availableCount: 2,
+    unavailableChannelCount: 3,
+  });
+  assert.deepEqual(countRouteChannelAvailability([], availability), {
+    availableCount: 0,
+    unavailableChannelCount: 0,
+  });
+});
+
+test('computePriorityWeightPreview excludes inactive channels from the weight share', () => {
+  const targets = [
+    { id: 'active-heavy', priority: 0, weight: 300, enabled: true, providerId: 'a' },
+    { id: 'active-light', priority: 0, weight: 100, enabled: true, providerId: 'a' },
+    { id: 'channel-down', priority: 0, weight: 600, enabled: true, providerId: 'b' },
+    { id: 'rule-off', priority: 0, weight: 800, enabled: false, providerId: 'a' },
+  ];
+  const isActive = (target: (typeof targets)[number]) => target.providerId === 'a';
+
+  const groups = computePriorityWeightPreview(targets, isActive);
+
+  assert.equal(groups[0].totalEnabledWeight, 400);
+  assert.deepEqual(
+    groups[0].entries.map((entry) => [entry.target.id, entry.percent]),
+    [
+      ['active-heavy', 75],
+      ['active-light', 25],
+      ['channel-down', null],
+      ['rule-off', null],
+    ],
+  );
+
+  const allInactive = computePriorityWeightPreview(targets, () => false);
+  assert.equal(allInactive[0].totalEnabledWeight, 0);
+  assert.deepEqual(
+    allInactive[0].entries.map((entry) => entry.percent),
+    [null, null, null, null],
   );
 });
 

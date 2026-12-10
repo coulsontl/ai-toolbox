@@ -7399,7 +7399,9 @@
       "links": {
         "channels": "可用渠道",
         "channelsTooltip": "{{count}} 个已启用且已登录账号的渠道",
-        "channelsNone": "没有已启用且已登录账号的渠道"
+        "channelsNone": "没有已启用且已登录账号的渠道",
+        "channelsTooltipUnavailable": "{{count}} 个可用渠道（另有 {{unavailable}} 个渠道已停用或不可用）",
+        "channelsNoneUnavailable": "无可用渠道（{{unavailable}} 个关联渠道已停用或不可用）"
       },
       "batch": {
         "label": "批量操作",
@@ -7417,6 +7419,11 @@
       },
       "rule": {
         "disabled": "停用"
+      },
+      "previewStatus": {
+        "channelDisabled": "渠道已停用",
+        "noEnabledAccounts": "无启用账号",
+        "channelMissing": "渠道未找到"
       },
       "emptyTitle": "还没有模型路由",
       "emptyDesc": "把多个插件渠道组合成一个模型 ID，客户端只需连接统一入口，路由会按策略自动选择上游。",
@@ -7458,8 +7465,14 @@
         "weightRange": "权重必须在 1 到 1000 之间",
         "modelIdChangedHint": "修改模型 ID 后，需要在已接入的 CLI 卡片上点击「同步插件模型」。",
         "allRulesDisabledHint": "所有渠道规则均已停用。该模型将从目录隐藏，请求会返回 404，直到至少启用一条规则。",
+        "channelStatusDisabled": "渠道已停用，请求时将跳过此规则",
+        "channelStatusNoAccounts": "该渠道暂无启用中的账号，请求时将跳过此规则",
+        "channelStatusMissing": "未找到该渠道（可能已停用插件或已删除），请求时将跳过此规则",
+        "customChannelDisabled": "自定义渠道 · 已停用",
+        "customChannelEnabled": "自定义渠道 · 已启用",
+        "noEnabledAccounts": "无启用账号",
         "previewTitle": "实时路由预览",
-        "previewHint": "随编辑实时更新；停用的规则不计入权重占比。",
+        "previewHint": "随编辑实时更新；停用的规则与已停用或不可用的渠道均不计入权重占比。",
         "previewEmpty": "添加渠道规则后可预览路由拓扑。",
         "save": "保存",
         "saving": "保存中…",
@@ -7653,6 +7666,7 @@
         "saveSuccess": "模型关联已保存",
         "saveFailed": "保存关联失败：{{error}}",
         "emptyRulesHint": "该模型已启用，但没有任何渠道规则。保存后它不会出现在模型目录中，请求会返回 404。",
+        "allChannelsUnavailableHint": "所有启用规则指向的渠道均已停用或不可用，该模型将从目录隐藏且请求会失败。",
         "noRules": "还没有渠道规则。该模型不会进入模型目录。",
         "previewFilterPlaceholder": "按渠道名称筛选...",
         "previewFilterEmpty": "没有匹配的渠道",

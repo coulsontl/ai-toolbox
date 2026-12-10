@@ -853,24 +853,138 @@ pub fn import_model_routes(
     })
 }
 
-/// Every enabled route that has at least one enabled target.
+/// Channel availability snapshot used while publishing routes.
 ///
-/// A route whose targets are all disabled (or that has no targets yet) can
-/// only answer `model_not_found`, so it never reaches a CLI catalog or an
-/// Agent CLI model list.
+/// Only enabled channels may keep a route visible: a custom channel must still
+/// exist and be enabled, an installed plugin channel must not be disabled, and
+/// a provider whose every signed-in account is turned off cannot serve. The
+/// snapshot is built once per catalog read; it never starts the Bun host.
+struct RouteChannelAvailability {
+    /// Custom channel id -> enabled.
+    custom_channels: HashMap<String, bool>,
+    /// Installed plugin spec / package name -> enabled.
+    installed_plugins: HashMap<String, bool>,
+    /// Provider id -> (total signed-in accounts, enabled accounts).
+    provider_accounts: HashMap<String, (usize, usize)>,
+}
+
+impl RouteChannelAvailability {
+    fn load(db: &SqliteDbState, manager: Option<&PluginManagerState>) -> Result<Self, String> {
+        let custom_channels = super::custom_channels::list_custom_channel_records(db)?
+            .into_iter()
+            .map(|record| (record.id, record.enabled))
+            .collect();
+        let mut installed_plugins = HashMap::new();
+        for plugin in store::list_installed_plugins(db)? {
+            let spec = plugin.spec.trim();
+            if !spec.is_empty() {
+                installed_plugins.insert(spec.to_string(), plugin.enabled);
+            }
+            let package_name = plugin.package_name.trim();
+            if !package_name.is_empty() {
+                installed_plugins.insert(package_name.to_string(), plugin.enabled);
+            }
+        }
+        // A broken auth file must not hide every route, so read failures fall
+        // back to "no accounts" instead of failing the catalog.
+        let accounts = match manager {
+            Some(manager) => {
+                super::gateway_bridge::list_account_summaries(manager).unwrap_or_else(|error| {
+                    log::warn!("Failed to read plugin accounts for model routes: {error}");
+                    Vec::new()
+                })
+            }
+            None => Vec::new(),
+        };
+        let mut provider_accounts: HashMap<String, (usize, usize)> = HashMap::new();
+        for account in accounts {
+            let entry = provider_accounts
+                .entry(account.provider.trim().to_string())
+                .or_insert((0, 0));
+            entry.0 += 1;
+            if account.enabled {
+                entry.1 += 1;
+            }
+        }
+        Ok(Self {
+            custom_channels,
+            installed_plugins,
+            provider_accounts,
+        })
+    }
+
+    fn target_available(&self, target: &ModelRouteTarget) -> bool {
+        if !target.enabled {
+            return false;
+        }
+        let provider_id = target.provider_id.trim();
+        if super::custom_channels::is_custom_provider(
+            provider_id,
+            Some(target.plugin_spec.as_str()),
+        ) {
+            return self
+                .custom_channels
+                .get(provider_id)
+                .copied()
+                .unwrap_or(false);
+        }
+        let plugin_spec = target.plugin_spec.trim();
+        if !plugin_spec.is_empty()
+            && self.installed_plugins.get(plugin_spec).copied() == Some(false)
+        {
+            return false;
+        }
+        !self
+            .provider_accounts
+            .get(provider_id)
+            .is_some_and(|(total, enabled)| *total > 0 && *enabled == 0)
+    }
+}
+
+/// Every enabled route that has at least one enabled target whose channel is
+/// still available.
+///
+/// A route whose targets are all disabled, removed or disabled channels (or
+/// that has no targets yet) can only answer `model_not_found`, so it never
+/// reaches a CLI catalog or an Agent CLI model list.
 pub fn list_enabled_routable_routes(
     db: &SqliteDbState,
 ) -> Result<Vec<PluginModelRouteRecord>, String> {
+    list_enabled_routable_routes_with_manager(db, None)
+}
+
+/// Same as [`list_enabled_routable_routes`], additionally hiding routes whose
+/// only remaining targets belong to channels that are currently unusable.
+pub fn list_enabled_routable_routes_with_manager(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+) -> Result<Vec<PluginModelRouteRecord>, String> {
+    let availability = RouteChannelAvailability::load(db, manager)?;
     Ok(list_model_routes(db)?
         .into_iter()
-        .filter(|route| route.enabled && route.targets.iter().any(|target| target.enabled))
+        .filter(|route| {
+            route.enabled
+                && route
+                    .targets
+                    .iter()
+                    .any(|target| availability.target_available(target))
+        })
         .collect())
 }
 
-/// Every enabled route with at least one enabled target as a gateway model
+/// Every enabled route with at least one available target as a gateway model
 /// catalog entry.
 pub fn list_enabled_model_infos(db: &SqliteDbState) -> Result<Vec<PluginModelInfo>, String> {
-    Ok(list_enabled_routable_routes(db)?
+    list_enabled_model_infos_with_manager(db, None)
+}
+
+/// Same as [`list_enabled_model_infos`], with channel availability checks that
+/// need the plugin manager (signed-in account state).
+pub fn list_enabled_model_infos_with_manager(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+) -> Result<Vec<PluginModelInfo>, String> {
+    Ok(list_enabled_routable_routes_with_manager(db, manager)?
         .into_iter()
         .filter_map(|route| {
             let model_id = route.model_id.trim().to_string();
@@ -896,7 +1010,16 @@ pub fn list_enabled_model_infos(db: &SqliteDbState) -> Result<Vec<PluginModelInf
 /// The virtual plugin provider row the CLI integration publishes for the
 /// router. Errors when no enabled route would be offered.
 pub fn provider_row_from_enabled_routes(db: &SqliteDbState) -> Result<PluginProviderRow, String> {
-    let models = list_enabled_model_infos(db)?;
+    provider_row_from_enabled_routes_with_manager(db, None)
+}
+
+/// Same as [`provider_row_from_enabled_routes`], with channel availability
+/// checks that need the plugin manager.
+pub fn provider_row_from_enabled_routes_with_manager(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+) -> Result<PluginProviderRow, String> {
+    let models = list_enabled_model_infos_with_manager(db, manager)?;
     if models.is_empty() {
         return Err("请先在模型路由中至少启用一个模型".to_string());
     }
@@ -2097,6 +2220,279 @@ mod tests {
 
         let error = provider_row_from_enabled_routes(&db).unwrap_err();
         assert!(error.contains("至少启用一个模型"), "{error}");
+    }
+
+    fn create_test_custom_channel(db: &SqliteDbState, name: &str) -> String {
+        crate::plugins::custom_channels::create_custom_channel(
+            db,
+            crate::plugins::custom_channels::CustomChannelCreateInput {
+                name: name.to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://channel.example.com/v1".to_string(),
+                api_key: "sk-test-channel".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                models: Vec::new(),
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: Some(true),
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id
+    }
+
+    fn set_test_custom_channel_enabled(db: &SqliteDbState, id: &str, enabled: bool) {
+        crate::plugins::custom_channels::update_custom_channel(
+            db,
+            crate::plugins::custom_channels::CustomChannelUpdateInput {
+                id: id.to_string(),
+                name: None,
+                protocol: None,
+                base_url: None,
+                api_key: None,
+                api_keys: None,
+                disabled_api_keys: None,
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                models: None,
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: Some(enabled),
+                remark: None,
+            },
+        )
+        .expect("update custom channel");
+    }
+
+    fn target_with_spec(provider_id: &str, plugin_spec: &str) -> ModelRouteTargetInput {
+        ModelRouteTargetInput {
+            plugin_spec: Some(plugin_spec.to_string()),
+            provider_id: provider_id.to_string(),
+            target_model: "upstream".to_string(),
+            ..ModelRouteTargetInput::default()
+        }
+    }
+
+    fn published_model_ids(db: &SqliteDbState) -> Vec<String> {
+        list_enabled_model_infos(db)
+            .expect("enabled model infos")
+            .into_iter()
+            .map(|model| model.id)
+            .collect()
+    }
+
+    #[test]
+    fn routes_pointing_only_to_a_disabled_custom_channel_are_hidden() {
+        let db = test_db();
+        let channel_id = create_test_custom_channel(&db, "Primary channel");
+        upsert_model_route(
+            &db,
+            route_input(
+                "custom-model",
+                vec![target_with_spec(
+                    &channel_id,
+                    crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                )],
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(published_model_ids(&db), vec!["custom-model"]);
+
+        set_test_custom_channel_enabled(&db, &channel_id, false);
+        assert!(list_enabled_routable_routes(&db).unwrap().is_empty());
+        assert!(list_enabled_model_infos(&db).unwrap().is_empty());
+
+        set_test_custom_channel_enabled(&db, &channel_id, true);
+        assert_eq!(published_model_ids(&db), vec!["custom-model"]);
+    }
+
+    #[test]
+    fn routes_pointing_to_a_deleted_custom_channel_are_hidden() {
+        let db = test_db();
+        let channel_id = create_test_custom_channel(&db, "Deleted channel");
+        upsert_model_route(
+            &db,
+            route_input(
+                "deleted-model",
+                vec![target_with_spec(
+                    &channel_id,
+                    crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                )],
+            ),
+        )
+        .unwrap();
+        assert_eq!(published_model_ids(&db), vec!["deleted-model"]);
+
+        crate::plugins::custom_channels::delete_custom_channel(&db, &channel_id).unwrap();
+
+        assert!(list_enabled_routable_routes(&db).unwrap().is_empty());
+        assert!(list_enabled_model_infos(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_stays_published_while_one_custom_channel_is_usable() {
+        let db = test_db();
+        let disabled_channel = create_test_custom_channel(&db, "Disabled channel");
+        let enabled_channel = create_test_custom_channel(&db, "Enabled channel");
+        set_test_custom_channel_enabled(&db, &disabled_channel, false);
+        upsert_model_route(
+            &db,
+            route_input(
+                "mixed-custom-model",
+                vec![
+                    target_with_spec(
+                        &disabled_channel,
+                        crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                    ),
+                    target_with_spec(
+                        &enabled_channel,
+                        crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(published_model_ids(&db), vec!["mixed-custom-model"]);
+        assert_eq!(
+            list_enabled_routable_routes(&db).unwrap().len(),
+            1,
+            "one usable channel keeps the route published"
+        );
+    }
+
+    #[test]
+    fn routes_pointing_to_a_disabled_installed_plugin_are_hidden() {
+        use crate::plugins::types::InstalledPluginRecord;
+
+        let db = test_db();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "demo-plugin".to_string(),
+                spec: "demo-plugin@1.0.0".to_string(),
+                package_name: "demo-plugin".to_string(),
+                enabled: false,
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        upsert_model_route(
+            &db,
+            route_input(
+                "plugin-model",
+                vec![target_with_spec("demo-provider", "demo-plugin@1.0.0")],
+            ),
+        )
+        .unwrap();
+        // The package name matches the installed record too.
+        upsert_model_route(
+            &db,
+            route_input(
+                "plugin-package-model",
+                vec![target_with_spec("demo-provider-2", "demo-plugin")],
+            ),
+        )
+        .unwrap();
+
+        assert!(list_enabled_routable_routes(&db).unwrap().is_empty());
+        assert!(list_enabled_model_infos(&db).unwrap().is_empty());
+
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "demo-plugin".to_string(),
+                spec: "demo-plugin@1.0.0".to_string(),
+                package_name: "demo-plugin".to_string(),
+                enabled: true,
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        let mut ids = published_model_ids(&db);
+        ids.sort();
+        assert_eq!(ids, vec!["plugin-model", "plugin-package-model"]);
+    }
+
+    #[test]
+    fn routes_to_channels_with_every_account_disabled_are_hidden() {
+        use crate::plugins::types::PluginAccountMetaRecord;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = test_db();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            serde_json::json!({
+                "demo-provider": { "type": "api", "key": "sk-first" },
+                "demo-provider#2": { "type": "api", "key": "sk-second" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for account in ["demo-provider", "demo-provider#2"] {
+            store::upsert_account_meta(
+                &db,
+                &PluginAccountMetaRecord {
+                    id: account.to_string(),
+                    plugin_id: "demo-plugin".to_string(),
+                    provider_id: "demo-provider".to_string(),
+                    enabled: false,
+                    ..PluginAccountMetaRecord::default()
+                },
+            )
+            .unwrap();
+        }
+        upsert_model_route(
+            &db,
+            route_input("account-model", vec![target("demo-provider", "upstream")]),
+        )
+        .unwrap();
+
+        assert!(
+            list_enabled_routable_routes_with_manager(&db, Some(&manager))
+                .unwrap()
+                .is_empty(),
+            "every signed-in account is disabled, so the route cannot serve"
+        );
+        assert!(list_enabled_model_infos_with_manager(&db, Some(&manager))
+            .unwrap()
+            .is_empty());
+
+        // Enabling one account makes the channel usable again.
+        store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "demo-provider#2".to_string(),
+                plugin_id: "demo-plugin".to_string(),
+                provider_id: "demo-provider".to_string(),
+                enabled: true,
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            list_enabled_routable_routes_with_manager(&db, Some(&manager))
+                .unwrap()
+                .len(),
+            1
+        );
+        let ids = list_enabled_model_infos_with_manager(&db, Some(&manager))
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["account-model"]);
     }
 
     #[test]

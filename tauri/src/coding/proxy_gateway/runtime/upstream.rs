@@ -1330,6 +1330,7 @@ async fn route_agent_models_request(
         db,
         &agent.provider_scope(),
         agent.ui.supports_failover,
+        Some(manager),
     ) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -1450,6 +1451,7 @@ fn agent_model_catalog(
     db: &SqliteDbState,
     scope: &str,
     supports_failover: bool,
+    plugin_manager: Option<&crate::plugins::PluginManagerState>,
 ) -> Result<
     (
         Vec<crate::plugins::agent_rt::store::AgentModelRecord>,
@@ -1491,7 +1493,10 @@ fn agent_model_catalog(
             let live = match live_router_models.as_ref() {
                 Some(live) => live,
                 None => {
-                    live_router_models = Some(model_router::list_enabled_model_infos(db)?);
+                    live_router_models = Some(model_router::list_enabled_model_infos_with_manager(
+                        db,
+                        plugin_manager,
+                    )?);
                     live_router_models.as_ref().expect("live router models")
                 }
             };
@@ -1591,7 +1596,10 @@ async fn route_local_openai_models(
         .iter()
         .any(is_model_router_upstream_provider)
     {
-        let mut response = match model_router::list_enabled_model_infos(db) {
+        let mut response = match model_router::list_enabled_model_infos_with_manager(
+            db,
+            context.plugin_manager.as_ref(),
+        ) {
             Ok(models) => model_router_models_response(route, &models, false),
             Err(error) => plugin_failure_response(route, 502, "model_router_unavailable", &error),
         };
@@ -2395,7 +2403,10 @@ async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
-            return match model_router::list_enabled_model_infos(db) {
+            return match model_router::list_enabled_model_infos_with_manager(
+                db,
+                context.plugin_manager.as_ref(),
+            ) {
                 Ok(models) => model_router_models_response(&route, &models, gemini),
                 Err(error) => {
                     plugin_failure_response(&route, 502, "model_router_unavailable", &error)
@@ -32529,7 +32540,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         insert_agent_test_route(&db, "live");
 
         let (models, default_model) =
-            agent_model_catalog(&db, "agent:demo", true).expect("agent catalog");
+            agent_model_catalog(&db, "agent:demo", true, None).expect("agent catalog");
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, vec!["shared", "direct", "live"]);
         assert_eq!(default_model.as_deref(), Some("shared"));
@@ -32557,7 +32568,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         insert_agent_test_route(&db, "live");
 
         let (models, default_model) =
-            agent_model_catalog(&db, "agent:demo", false).expect("agent catalog");
+            agent_model_catalog(&db, "agent:demo", false, None).expect("agent catalog");
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, vec!["direct"]);
         assert_eq!(default_model.as_deref(), Some("direct"));

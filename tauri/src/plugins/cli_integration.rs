@@ -1944,7 +1944,10 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     };
     let virtual_row;
     let row = if is_model_router {
-        virtual_row = model_router::provider_row_from_enabled_routes(&db)?;
+        virtual_row = model_router::provider_row_from_enabled_routes_with_manager(
+            &db,
+            Some(manager.inner()),
+        )?;
         &virtual_row
     } else if is_custom {
         virtual_row = custom_channels::provider_row_for_cli(&db, &input.provider_id)?;
@@ -1998,7 +2001,10 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     let plugin_origin = plugin_root_url(&origin, &row.id);
     let endpoint = plugin_direct_base_url(&origin, &row.id);
     let route_records = if is_model_router {
-        Some(model_router::list_enabled_routable_routes(&db)?)
+        Some(model_router::list_enabled_routable_routes_with_manager(
+            &db,
+            Some(manager.inner()),
+        )?)
     } else {
         None
     };
@@ -2499,7 +2505,10 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
     };
     let virtual_row;
     let row = if is_model_router {
-        virtual_row = model_router::provider_row_from_enabled_routes(&db)?;
+        virtual_row = model_router::provider_row_from_enabled_routes_with_manager(
+            &db,
+            Some(manager.inner()),
+        )?;
         &virtual_row
     } else if is_custom {
         virtual_row = custom_channels::provider_row_for_cli(&db, &plugin_provider_id)?;
@@ -2517,7 +2526,10 @@ pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
     let settings = load_settings_from_sqlite_state(&db)?;
     let (origin, _) = gateway_origin(&settings, Some(&gateway));
     let route_records = if is_model_router {
-        Some(model_router::list_enabled_routable_routes(&db)?)
+        Some(model_router::list_enabled_routable_routes_with_manager(
+            &db,
+            Some(manager.inner()),
+        )?)
     } else {
         None
     };

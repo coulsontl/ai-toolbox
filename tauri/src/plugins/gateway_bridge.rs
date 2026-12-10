@@ -30,7 +30,7 @@ use serde_json::{json, Map as JsonMap, Value};
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::db::SqliteDbState;
 
-use super::bun_host::auth::list_accounts;
+use super::bun_host::auth::{list_accounts, PluginAccountSummary};
 use super::bun_host::protocol::CapturedWireRequest;
 use super::credential_schedule::{ChannelScheduleStrategy, CredentialSlotRouter};
 use super::store;
@@ -765,6 +765,15 @@ fn account_model_ids<'a>(
     row.accounts
         .iter()
         .find_map(|key| row.account_models.get(key))
+}
+
+/// Every signed-in account, read from `plugin-auth.json` plus the SQLite
+/// account metadata. This never starts the Bun host, so callers on the model
+/// catalog path can inspect account state without paying for a runtime.
+pub fn list_account_summaries(
+    manager: &PluginManagerState,
+) -> Result<Vec<PluginAccountSummary>, String> {
+    list_accounts(manager.db(), manager.paths())
 }
 
 /// The enabled account keys of one plugin provider, in display order.

@@ -7402,7 +7402,9 @@
       "links": {
         "channels": "Available channels",
         "channelsTooltip": "{{count}} enabled channels with a signed-in account",
-        "channelsNone": "No enabled channel with a signed-in account"
+        "channelsNone": "No enabled channel with a signed-in account",
+        "channelsTooltipUnavailable": "{{count}} available channels ({{unavailable}} more disabled or unavailable)",
+        "channelsNoneUnavailable": "No available channels ({{unavailable}} linked channels disabled or unavailable)"
       },
       "batch": {
         "label": "Batch actions",
@@ -7420,6 +7422,11 @@
       },
       "rule": {
         "disabled": "Off"
+      },
+      "previewStatus": {
+        "channelDisabled": "Channel off",
+        "noEnabledAccounts": "No enabled accounts",
+        "channelMissing": "Channel not found"
       },
       "emptyTitle": "No model routes yet",
       "emptyDesc": "Combine several plugin channels behind one model ID. Clients connect to the unified endpoint and the router picks an upstream by policy.",
@@ -7461,8 +7468,14 @@
         "weightRange": "Weight must be between 1 and 1000",
         "modelIdChangedHint": "Changing the model ID requires clicking \"Sync plugin models\" on each CLI card that already added this route.",
         "allRulesDisabledHint": "All channel rules are off. This model disappears from the catalog and requests for it return 404 until at least one rule is enabled.",
+        "channelStatusDisabled": "This channel is off. Requests will skip this rule.",
+        "channelStatusNoAccounts": "This channel has no enabled account. Requests will skip this rule.",
+        "channelStatusMissing": "Channel not found (plugin disabled or channel deleted). Requests will skip this rule.",
+        "customChannelDisabled": "Custom channel · Disabled",
+        "customChannelEnabled": "Custom channel · Enabled",
+        "noEnabledAccounts": "No enabled accounts",
         "previewTitle": "Live routing preview",
-        "previewHint": "Updates as you edit. Disabled rules do not count toward the weight share.",
+        "previewHint": "Updates as you edit. Disabled rules and disabled or unavailable channels do not count toward the weight share.",
         "previewEmpty": "Add a channel rule to preview the routing topology.",
         "save": "Save",
         "saving": "Saving…",
@@ -7656,6 +7669,7 @@
         "saveSuccess": "Model associations saved",
         "saveFailed": "Failed to save associations: {{error}}",
         "emptyRulesHint": "This model is enabled but has no channel rules. After saving it stays out of the catalog and requests return 404.",
+        "allChannelsUnavailableHint": "Every enabled rule points at a disabled or unavailable channel. This model will be hidden from the catalog and its requests will fail.",
         "noRules": "No channel rules yet. This model will not appear in the catalog.",
         "previewFilterPlaceholder": "Filter by channel name...",
         "previewFilterEmpty": "No channels match the filter",

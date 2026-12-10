@@ -518,10 +518,17 @@ export function getNextModelRouteTargetDefaults(
  *
  * Disabled rules render at `null` percent and never contribute to the
  * denominator, matching the router's "disabled rules are not selected" rule.
+ * An optional `isTargetActive` predicate lets callers exclude rules whose
+ * channel can no longer serve traffic (disabled custom channel, no enabled
+ * account, removed channel) from the same denominator.
  */
 export function computePriorityWeightPreview<T extends ModelRouteWeightedTarget>(
   targets: readonly T[],
+  isTargetActive?: (target: T) => boolean,
 ): Array<ModelRoutePriorityPreviewGroup<T>> {
+  const countsTowardWeight = (target: T): boolean => (
+    target.enabled && (isTargetActive ? isTargetActive(target) : true)
+  );
   const groups = new Map<number, T[]>();
   for (const target of targets) {
     const bucket = groups.get(target.priority);
@@ -535,7 +542,7 @@ export function computePriorityWeightPreview<T extends ModelRouteWeightedTarget>
     .sort(([leftPriority], [rightPriority]) => leftPriority - rightPriority)
     .map(([priority, priorityTargets]) => {
       const totalEnabledWeight = priorityTargets.reduce(
-        (sum, target) => (target.enabled ? sum + normalizeWeight(target.weight) : sum),
+        (sum, target) => (countsTowardWeight(target) ? sum + normalizeWeight(target.weight) : sum),
         0,
       );
       return {
@@ -543,7 +550,7 @@ export function computePriorityWeightPreview<T extends ModelRouteWeightedTarget>
         totalEnabledWeight,
         entries: priorityTargets.map((target) => ({
           target,
-          percent: target.enabled && totalEnabledWeight > 0
+          percent: countsTowardWeight(target) && totalEnabledWeight > 0
             ? Math.round((normalizeWeight(target.weight) / totalEnabledWeight) * 100)
             : null,
         })),
@@ -609,6 +616,92 @@ export function countAvailableRouteChannels(
     reachable.add(target.providerId);
   }
   return reachable.size;
+}
+
+/** Where one rule's upstream channel currently stands. */
+export type ModelRouteTargetChannelStatus =
+  | 'available'
+  | 'channel_disabled'
+  | 'no_enabled_accounts'
+  | 'missing';
+
+/**
+ * Channel lists the router needs to judge whether a rule can serve traffic.
+ *
+ * Custom channels are accountless: they are usable exactly while enabled, and
+ * disappear from the merged provider list when the plugin host is unavailable.
+ */
+export interface ModelRouteChannelAvailability {
+  /** Every channel id currently listed (plugin channels + custom channels). */
+  providerIdSet: ReadonlySet<string>;
+  /** User-defined channels that are switched off. */
+  disabledCustomChannelIds: ReadonlySet<string>;
+  /** User-defined channels that are switched on. */
+  enabledCustomChannelIds: ReadonlySet<string>;
+  /** Signed-in and enabled account counts keyed by plugin provider id. */
+  enabledAccountCountByProvider: Readonly<Record<string, number>>;
+}
+
+/**
+ * Resolve the availability of one rule's channel.
+ *
+ * A disabled custom channel is reported as disabled even when it is no longer
+ * in the merged list, so the list and pickers can explain why instead of
+ * treating it as deleted. Plugin channels need at least one enabled account.
+ */
+export function resolveModelRouteTargetChannelStatus(
+  providerId: string,
+  availability: ModelRouteChannelAvailability,
+): ModelRouteTargetChannelStatus {
+  if (availability.disabledCustomChannelIds.has(providerId)) {
+    return 'channel_disabled';
+  }
+  if (availability.enabledCustomChannelIds.has(providerId)) {
+    return 'available';
+  }
+  if (!availability.providerIdSet.has(providerId)) {
+    return 'missing';
+  }
+  if ((availability.enabledAccountCountByProvider[providerId] ?? 0) > 0) {
+    return 'available';
+  }
+  return 'no_enabled_accounts';
+}
+
+export interface ModelRouteChannelAvailabilityCounts {
+  /** Distinct channels of enabled rules that can currently serve traffic. */
+  availableCount: number;
+  /** Distinct channels of enabled rules that are disabled or unusable. */
+  unavailableChannelCount: number;
+}
+
+/**
+ * Count distinct channels of enabled rules by availability.
+ *
+ * Duplicate rules pointing at the same channel count once, and disabled rules
+ * are ignored entirely: they never reach the router, so they must not inflate
+ * either side of the list badge.
+ */
+export function countRouteChannelAvailability(
+  targets: ReadonlyArray<Pick<ModelRouteTarget, 'providerId' | 'enabled'>>,
+  availability: ModelRouteChannelAvailability,
+): ModelRouteChannelAvailabilityCounts {
+  const available = new Set<string>();
+  const unavailable = new Set<string>();
+  for (const target of targets) {
+    if (!target.enabled) {
+      continue;
+    }
+    if (resolveModelRouteTargetChannelStatus(target.providerId, availability) === 'available') {
+      available.add(target.providerId);
+    } else {
+      unavailable.add(target.providerId);
+    }
+  }
+  return {
+    availableCount: available.size,
+    unavailableChannelCount: unavailable.size,
+  };
 }
 
 // ---- global pricing draft ---------------------------------------------------

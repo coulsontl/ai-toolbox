@@ -42,16 +42,18 @@ import {
   type PluginProviderModel,
   type PluginProviderRow,
 } from '@/services';
-import { customChannelToProviderRow } from '../utils/customChannelHelpers';
+import { customChannelToProviderRow, isCustomChannelProvider } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
-  countAvailableRouteChannels,
+  countRouteChannelAvailability,
   filterModelRoutes,
   groupModelRoutesByFamily,
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
+  resolveModelRouteTargetChannelStatus,
+  type ModelRouteChannelAvailability,
   type ModelRouteStatusFilter,
 } from '../utils/modelRouteHelpers';
 import AddPluginToCliModal from './AddPluginToCliModal';
@@ -150,7 +152,22 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     [providers],
   );
 
+  // Only enabled accounts can serve requests; a disabled account must not make
+  // an otherwise empty channel look usable in the list or the pickers.
   const accountCountByProvider = React.useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const account of accounts) {
+      if (!account.enabled) {
+        continue;
+      }
+      counts[account.provider] = (counts[account.provider] ?? 0) + 1;
+    }
+    return counts;
+  }, [accounts]);
+
+  // Total (enabled + disabled) accounts let the import picker hide channels
+  // that have accounts but none of them enabled.
+  const totalAccountCountByProvider = React.useMemo(() => {
     const counts: Record<string, number> = {};
     for (const account of accounts) {
       counts[account.provider] = (counts[account.provider] ?? 0) + 1;
@@ -158,22 +175,33 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     return counts;
   }, [accounts]);
 
+  const disabledCustomChannelIds = React.useMemo(
+    () => new Set(
+      customChannels.filter((channel) => !channel.enabled).map((channel) => channel.id),
+    ),
+    [customChannels],
+  );
+
   // Custom channels have no sign-in accounts; an enabled channel is usable on
-  // its own. They still read as one "account" in pickers and tooltips.
-  const accountlessProviderIds = React.useMemo(
+  // its own.
+  const enabledCustomChannelIds = React.useMemo(
     () => new Set(
       customChannels.filter((channel) => channel.enabled).map((channel) => channel.id),
     ),
     [customChannels],
   );
 
-  const channelAccountCounts = React.useMemo(() => {
-    const counts = { ...accountCountByProvider };
-    for (const channel of customChannels) {
-      counts[channel.id] = channel.enabled ? 1 : 0;
-    }
-    return counts;
-  }, [accountCountByProvider, customChannels]);
+  const channelAvailability = React.useMemo<ModelRouteChannelAvailability>(() => ({
+    providerIdSet,
+    disabledCustomChannelIds,
+    enabledCustomChannelIds,
+    enabledAccountCountByProvider: accountCountByProvider,
+  }), [
+    accountCountByProvider,
+    disabledCustomChannelIds,
+    enabledCustomChannelIds,
+    providerIdSet,
+  ]);
 
   const loadAll = React.useCallback(async (manual: boolean) => {
     if (manual) {
@@ -271,9 +299,10 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     providersRequestSeqRef.current = providersSeq;
     setProvidersReloading(true);
     try {
-      const [pluginRows, customRows] = await Promise.allSettled([
+      const [pluginRows, customRows, accountRows] = await Promise.allSettled([
         hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
         listCustomChannels(),
+        listPluginAccounts(),
       ]);
       if (providersSeq !== providersRequestSeqRef.current) {
         return;
@@ -290,6 +319,9 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
         mergedProviders.push(...customRows.value.map(customChannelToProviderRow));
       } else {
         providerErrors.push(formatPluginError(customRows.reason));
+      }
+      if (accountRows.status === 'fulfilled') {
+        setAccounts(accountRows.value);
       }
       setProviders(mergedProviders);
       setProvidersLoadError(
@@ -420,25 +452,21 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     && selectedFilteredRoutes.length === filteredRouteIds.length;
   const someVisibleSelected = selectedFilteredRoutes.length > 0 && !allVisibleSelected;
 
-  const availableChannelCountByRoute = React.useMemo(() => {
-    const counts = new Map<string, number>();
+  const channelCountsByRoute = React.useMemo(() => {
+    const counts = new Map<string, ReturnType<typeof countRouteChannelAvailability>>();
     for (const route of routes) {
-      counts.set(
-        route.id,
-        countAvailableRouteChannels(
-          route.targets,
-          providerIdSet,
-          accountCountByProvider,
-          accountlessProviderIds,
-        ),
-      );
+      counts.set(route.id, countRouteChannelAvailability(route.targets, channelAvailability));
     }
     return counts;
-  }, [accountCountByProvider, accountlessProviderIds, providerIdSet, routes]);
+  }, [channelAvailability, routes]);
 
   const enabledModels = React.useMemo<PluginProviderModel[]>(
     () => routes
-      .filter((route) => route.enabled && route.targets.some((target) => target.enabled))
+      .filter((route) => route.enabled && route.targets.some((target) => (
+        target.enabled && (providersLoadError
+          ? true
+          : resolveModelRouteTargetChannelStatus(target.providerId, channelAvailability) === 'available')
+      )))
       .map((route) => {
         const card = normalizeModelRouteCard(route.modelCard);
         return {
@@ -470,7 +498,27 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
           also: [],
         };
       }),
-    [routes],
+    [channelAvailability, providersLoadError, routes],
+  );
+
+  const importableProviders = React.useMemo(
+    () => providers.filter((provider) => {
+      if (disabledCustomChannelIds.has(provider.id)) {
+        return false;
+      }
+      if (isCustomChannelProvider(provider)) {
+        return true;
+      }
+      const totalAccountCount = totalAccountCountByProvider[provider.id] ?? 0;
+      const enabledAccountCount = accountCountByProvider[provider.id] ?? 0;
+      return !(totalAccountCount > 0 && enabledAccountCount === 0);
+    }),
+    [
+      accountCountByProvider,
+      disabledCustomChannelIds,
+      providers,
+      totalAccountCountByProvider,
+    ],
   );
 
   const virtualProvider = React.useMemo<PluginProviderRow>(() => ({
@@ -732,12 +780,27 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     const displayName = route.displayName.trim() || route.modelId;
     const { strategy: strategyText, sticky: stickyText } = formatRouteStrategy(route);
     const enabledTargetCount = route.targets.filter((target) => target.enabled).length;
-    const availableChannelCount = availableChannelCountByRoute.get(route.id) ?? 0;
-    const channelsTooltip = providersLoadError
-      ? t('plugins.routes.providersUnavailable')
-      : availableChannelCount === 0
+    const { availableCount, unavailableChannelCount } = channelCountsByRoute.get(route.id) ?? {
+      availableCount: 0,
+      unavailableChannelCount: 0,
+    };
+    let channelsTooltip: string;
+    if (providersLoadError) {
+      channelsTooltip = t('plugins.routes.providersUnavailable');
+    } else if (unavailableChannelCount > 0) {
+      channelsTooltip = availableCount > 0
+        ? t('plugins.routes.links.channelsTooltipUnavailable', {
+          count: availableCount,
+          unavailable: unavailableChannelCount,
+        })
+        : t('plugins.routes.links.channelsNoneUnavailable', {
+          unavailable: unavailableChannelCount,
+        });
+    } else {
+      channelsTooltip = availableCount === 0
         ? t('plugins.routes.links.channelsNone')
-        : t('plugins.routes.links.channelsTooltip', { count: availableChannelCount });
+        : t('plugins.routes.links.channelsTooltip', { count: availableCount });
+    }
     const associationTooltip = `${channelsTooltip} · ${
       t('plugins.routes.channels.countTooltip', {
         enabled: enabledTargetCount,
@@ -773,12 +836,12 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                 type="button"
                 className={styles.channelPill}
                 aria-label={`${t('plugins.routes.links.channels')}: ${
-                  providersLoadError ? '—' : availableChannelCount
+                  providersLoadError ? '—' : availableCount
                 }`}
                 onClick={() => openAssociations(route)}
               >
                 <Link2 size={13} className={styles.channelPillIcon} aria-hidden="true" />
-                <span>{providersLoadError ? '—' : availableChannelCount}</span>
+                <span>{providersLoadError ? '—' : availableCount}</span>
               </button>
             </Tooltip>
           </div>
@@ -1165,7 +1228,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
         route={associationsTarget}
         providers={providers}
         providersReloading={providersReloading}
-        accountCounts={channelAccountCounts}
+        channelAvailability={channelAvailability}
         onClose={closeAssociations}
         onSaved={(saved) => {
           applySavedRoute(saved);
@@ -1175,7 +1238,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       />
       <ImportChannelModelsModal
         open={importOpen}
-        providers={providers}
+        providers={importableProviders}
         existingModelIds={existingModelIds}
         onClose={() => setImportOpen(false)}
         onImported={() => {

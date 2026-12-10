@@ -529,6 +529,24 @@
   opacity: 0.55;
 }
 
+/* One-line reason under an enabled rule whose channel cannot serve traffic. */
+.targetStatusHint {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 4px;
+  padding: 0 2px;
+  color: var(--pl-warning);
+  font-size: 10px;
+  line-height: 1.45;
+
+  & > svg {
+    flex: 0 0 auto;
+    margin-top: 1px;
+  }
+}
+
 .targetModelCell {
   min-width: 0;
 }
@@ -939,6 +957,20 @@
   justify-self: end;
   line-height: 15px;
   white-space: nowrap;
+}
+
+/* Channel gone or switched off: neutral, matches the disabled rule tone. */
+.previewStatusDisabled {
+  border: 1px solid var(--pl-border-strong);
+  background: var(--pl-surface);
+  color: var(--pl-text-muted);
+}
+
+/* Channel exists but cannot serve traffic; needs attention, not an error. */
+.previewStatusWarning {
+  border: 1px solid var(--pl-warning-border);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
 }
 
 .addRuleButton {

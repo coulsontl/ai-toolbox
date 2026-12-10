@@ -12,6 +12,7 @@ import {
   type PluginModelRouteRecord,
   type PluginProviderRow,
 } from '@/services';
+import { isCustomChannelProvider } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   computePriorityWeightPreview,
@@ -36,13 +37,16 @@ import {
   modelRouteConditionOperatorLabel,
   modelRouteDeveloperLabel,
   resolveModelRouteDeveloper,
+  resolveModelRouteTargetChannelStatus,
   sortModelRouteTargets,
   targetWhenFromDraft,
   validateModelRouteTargetWhen,
+  type ModelRouteChannelAvailability,
   type ModelRouteConditionDraft,
   type ModelRouteConditionFieldKey,
   type ModelRouteTargetWhenDraft,
   type ModelRouteTargetWhenValidationError,
+  type ModelRouteTargetChannelStatus,
 } from '../utils/modelRouteHelpers';
 import PluginIcon from './PluginIcon';
 import modalStyles from './PluginModals.module.less';
@@ -72,6 +76,8 @@ interface DraftTarget {
   /** Stable React key; never written to the backend. */
   key: string;
   id: string | null;
+  /** Stored plugin spec, kept so a missing channel does not lose it on save. */
+  pluginSpec: string;
   providerId: string;
   targetModel: string;
   priority: number;
@@ -87,8 +93,11 @@ interface ModelRouteAssociationsModalProps {
   providers: PluginProviderRow[];
   /** True while the opener refreshes channels; the picker shows progress. */
   providersReloading?: boolean;
-  /** Signed-in account counts, keyed by plugin provider id. */
-  accountCounts: Record<string, number>;
+  /**
+   * Channel enablement, account counts and the merged channel id set. Rules
+   * referencing unusable channels stay editable but are flagged and skipped.
+   */
+  channelAvailability: ModelRouteChannelAvailability;
   onClose: () => void;
   onSaved: (route: PluginModelRouteRecord) => void;
 }
@@ -399,7 +408,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   route,
   providers,
   providersReloading = false,
-  accountCounts,
+  channelAvailability,
   onClose,
   onSaved,
 }) => {
@@ -442,6 +451,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     setTargets(sortModelRouteTargets(route.targets.map((target) => ({
       key: nextKey(),
       id: target.id,
+      pluginSpec: target.pluginSpec,
       providerId: target.providerId,
       targetModel: target.targetModel,
       priority: target.priority,
@@ -467,8 +477,10 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   );
 
   const availableProviders = React.useMemo(
-    () => providers.filter((provider) => (accountCounts[provider.id] ?? 0) > 0),
-    [accountCounts, providers],
+    () => providers.filter((provider) => (
+      resolveModelRouteTargetChannelStatus(provider.id, channelAvailability) === 'available'
+    )),
+    [channelAvailability, providers],
   );
 
   const availableProviderIds = React.useMemo(
@@ -476,9 +488,24 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     [availableProviders],
   );
 
+  const resolveChannelStatus = React.useCallback(
+    (providerId: string): ModelRouteTargetChannelStatus => (
+      resolveModelRouteTargetChannelStatus(providerId, channelAvailability)
+    ),
+    [channelAvailability],
+  );
+
   const previewGroups = React.useMemo(
-    () => computePriorityWeightPreview(targets),
-    [targets],
+    () => computePriorityWeightPreview(targets, (target) => {
+      // A channel that is missing only because the list is still reloading is
+      // provisional, not unavailable; keep it in the weight denominator.
+      const provider = providerById.get(target.providerId);
+      if (!provider && providersReloading) {
+        return true;
+      }
+      return resolveChannelStatus(target.providerId) === 'available';
+    }),
+    [providerById, providersReloading, resolveChannelStatus, targets],
   );
 
   const filteredPreviewGroups = React.useMemo(
@@ -488,8 +515,17 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
 
   const allRulesDisabled = targets.length > 0
     && targets.every((target) => !target.enabled);
+  const enabledTargets = targets.filter((target) => target.enabled);
   const showEmptyRulesHint = Boolean(route?.enabled) && targets.length === 0;
   const showAllDisabledHint = Boolean(route?.enabled) && allRulesDisabled;
+  // Enabled rules whose channels are all disabled/unusable cannot serve any
+  // request; saving now hides the model from the catalog and fails calls.
+  const showAllChannelsUnavailableHint = Boolean(route?.enabled)
+    && enabledTargets.some((target) => target.providerId.trim().length > 0)
+    && !providersReloading
+    && enabledTargets.every(
+      (target) => !target.providerId.trim() || resolveChannelStatus(target.providerId) !== 'available',
+    );
 
   const baseProviderOptions = React.useMemo(
     () => availableProviders.map((provider) => ({
@@ -587,6 +623,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       return [...current, {
         key: nextKey(),
         id: null,
+        pluginSpec: availableProviders[0]?.spec ?? '',
         providerId: availableProviders[0]?.id ?? '',
         targetModel: '',
         priority: defaults.priority,
@@ -713,7 +750,12 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
         stickyMode,
         targets: orderedTargets.map((target) => ({
           id: target.id,
-          pluginSpec: providerById.get(target.providerId)?.spec || undefined,
+          // Prefer the live row's spec; fall back to the stored one so saving a
+          // rule whose plugin channel is temporarily missing keeps its spec and
+          // the backend can still hide disabled-plugin routes.
+          pluginSpec: providerById.has(target.providerId)
+            ? (providerById.get(target.providerId)?.spec || undefined)
+            : (target.pluginSpec || undefined),
           providerId: target.providerId,
           targetModel: target.targetModel.trim(),
           priority: target.priority,
@@ -822,6 +864,13 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
             </div>
           ) : null}
 
+          {showAllChannelsUnavailableHint ? (
+            <div className={styles.inlineWarning} role="status">
+              <TriangleAlert size={13} aria-hidden="true" />
+              <span>{t('plugins.routes.associations.allChannelsUnavailableHint')}</span>
+            </div>
+          ) : null}
+
           {targets.length === 0 ? (
             <div className={modalStyles.inlineEmpty}>
               {t('plugins.routes.associations.noRules')}
@@ -878,6 +927,15 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                 const conditionCount = target.when.nested
                   ? countModelRouteConditions(target.when.original)
                   : target.when.conditions.length;
+                const hasProviderId = target.providerId.trim().length > 0;
+                const channelStatus = resolveChannelStatus(target.providerId);
+                // Missing while the opener is refreshing is provisional; do
+                // not flash a "channel removed" warning during a reload.
+                const providerLoading = hasProviderId && !provider && providersReloading;
+                const channelUnavailable = target.enabled
+                  && hasProviderId
+                  && !providerLoading
+                  && channelStatus !== 'available';
                 const isConditionPanelOpen = expandedConditionKeys.has(target.key);
                 const conditionButtonClassName = target.when.enabled
                   ? `${styles.conditionButton} ${styles.conditionButtonActive}`
@@ -897,6 +955,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       showSearch
                       loading={providersReloading}
                       optionFilterProp="label"
+                      status={channelUnavailable ? 'warning' : undefined}
                       value={target.providerId || undefined}
                       options={rowProviderOptions}
                       placeholder={t('plugins.routes.editor.channelPlaceholder')}
@@ -920,6 +979,35 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                             </span>
                           );
                         }
+                        const optionStatus = resolveChannelStatus(optionProvider.id);
+                        const optionMeta = isCustomChannelProvider(optionProvider)
+                          ? (
+                            <span className={optionStatus === 'channel_disabled'
+                              ? styles.providerOptionWarning
+                              : styles.providerOptionMeta}
+                            >
+                              {optionStatus === 'channel_disabled'
+                                ? t('plugins.routes.editor.customChannelDisabled')
+                                : t('plugins.routes.editor.customChannelEnabled')}
+                            </span>
+                          )
+                          : (channelAvailability.enabledAccountCountByProvider[
+                            optionProvider.id
+                          ] ?? 0) === 0
+                            ? (
+                              <span className={styles.providerOptionWarning}>
+                                {t('plugins.routes.editor.noEnabledAccounts')}
+                              </span>
+                            )
+                            : (
+                              <span className={styles.providerOptionMeta}>
+                                {t('plugins.routes.editor.accountCount', {
+                                  count: channelAvailability.enabledAccountCountByProvider[
+                                    optionProvider.id
+                                  ] ?? 0,
+                                })}
+                              </span>
+                            );
                         return (
                           <span className={styles.providerOption}>
                             <PluginIcon
@@ -932,11 +1020,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                               <span className={styles.providerOptionName}>
                                 {optionProvider.name || optionProvider.id}
                               </span>
-                              <span className={styles.providerOptionMeta}>
-                                {t('plugins.routes.editor.accountCount', {
-                                  count: accountCounts[optionProvider.id] ?? 0,
-                                })}
-                              </span>
+                              {optionMeta}
                             </span>
                           </span>
                         );
@@ -1026,6 +1110,18 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       </span>
                     </Tooltip>
                     </div>
+                    {channelUnavailable ? (
+                      <div className={styles.targetStatusHint} role="status">
+                        <TriangleAlert size={12} aria-hidden="true" />
+                        <span>
+                          {channelStatus === 'channel_disabled'
+                            ? t('plugins.routes.editor.channelStatusDisabled')
+                            : channelStatus === 'missing'
+                              ? t('plugins.routes.editor.channelStatusMissing')
+                              : t('plugins.routes.editor.channelStatusNoAccounts')}
+                        </span>
+                      </div>
+                    ) : null}
                     {isConditionPanelOpen ? (
                       <TargetConditionPanel
                         id={`condition-panel-${target.key}`}
@@ -1097,19 +1193,51 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                     <div className={styles.previewRows}>
                       {group.entries.map(({ target, percent }) => {
                         const provider = providerById.get(target.providerId);
+                        const hasProviderId = target.providerId.trim().length > 0;
                         // A channel that is missing only because the list is
                         // still reloading is not a missing channel yet.
-                        const providerLoading = !provider && providersReloading;
+                        const providerLoading = hasProviderId && !provider && providersReloading;
+                        const channelStatus = resolveChannelStatus(target.providerId);
+                        const channelUnavailable = target.enabled
+                          && hasProviderId
+                          && !providerLoading
+                          && channelStatus !== 'available';
                         const protocol = inferPluginProtocolLabel(provider, target.targetModel);
                         const savedWhen = targetWhenFromDraft(target.when);
                         const conditionCount = savedWhen?.enabled
                           ? countModelRouteConditions(savedWhen.condition)
                           : 0;
+                        let weightClassName = styles.previewWeight;
+                        let weightContent: React.ReactNode;
+                        if (!target.enabled) {
+                          weightContent = t('plugins.routes.rule.disabled');
+                        } else if (!hasProviderId) {
+                          weightContent = '—';
+                        } else if (channelUnavailable) {
+                          // Semantic badge instead of a misleading percentage:
+                          // this rule can never be selected in its current state.
+                          weightClassName = `${styles.previewWeight} ${
+                            channelStatus === 'channel_disabled'
+                              ? styles.previewStatusDisabled
+                              : styles.previewStatusWarning
+                          }`;
+                          weightContent = channelStatus === 'channel_disabled'
+                            ? t('plugins.routes.previewStatus.channelDisabled')
+                            : channelStatus === 'missing'
+                              ? t('plugins.routes.previewStatus.channelMissing')
+                              : t('plugins.routes.previewStatus.noEnabledAccounts');
+                        } else {
+                          weightContent = percent != null
+                            ? `${percent}%`
+                            : t('plugins.routes.rule.disabled');
+                        }
                         return (
                           <div
                             key={target.key}
                             className={`${styles.previewRow} ${
-                              target.enabled ? '' : styles.previewRowDisabled
+                              target.enabled && !channelUnavailable
+                                ? ''
+                                : styles.previewRowDisabled
                             }`}
                           >
                             <span className={styles.previewChannel}>
@@ -1128,11 +1256,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                                 {provider?.name || target.providerId || '—'}
                               </span>
                             </span>
-                            <span className={styles.previewWeight}>
-                              {target.enabled && percent != null
-                                ? `${percent}%`
-                                : t('plugins.routes.rule.disabled')}
-                            </span>
+                            <span className={weightClassName}>{weightContent}</span>
                             <span className={styles.previewRouteLine}>
                               {providerLoading ? (
                                 <span className={styles.previewChannelLoading}>

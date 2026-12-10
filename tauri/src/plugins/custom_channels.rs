@@ -2438,6 +2438,7 @@ pub fn plugins_create_custom_channel<R: tauri::Runtime>(
 ) -> Result<CustomChannelView, String> {
     let view = create_custom_channel(db.inner(), input)?;
     let _ = app.emit("config-changed", "window");
+    let _ = app.emit("config-changed", "custom-channels");
     Ok(view)
 }
 
@@ -2449,6 +2450,7 @@ pub fn plugins_update_custom_channel<R: tauri::Runtime>(
 ) -> Result<CustomChannelView, String> {
     let view = update_custom_channel(db.inner(), input)?;
     let _ = app.emit("config-changed", "window");
+    let _ = app.emit("config-changed", "custom-channels");
     Ok(view)
 }
 
@@ -2460,6 +2462,7 @@ pub fn plugins_delete_custom_channel<R: tauri::Runtime>(
 ) -> Result<DeleteCustomChannelResult, String> {
     let result = delete_custom_channel(db.inner(), &id)?;
     let _ = app.emit("config-changed", "window");
+    let _ = app.emit("config-changed", "custom-channels");
     Ok(result)
 }
 
