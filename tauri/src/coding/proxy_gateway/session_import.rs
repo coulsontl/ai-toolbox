@@ -3191,9 +3191,9 @@ fn sync_sources_core_with_qoder_contexts(
                         now,
                     ),
                     if *cli_key == GatewayUsageTool::QoderIde {
-                        "Qoder IDE"
+                        "Qoder"
                     } else {
-                        "Qoder CN IDE"
+                        "Qoder CN"
                     },
                 ),
                 _ => (

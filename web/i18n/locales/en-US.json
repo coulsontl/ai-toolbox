@@ -1182,10 +1182,10 @@
         "workbuddy_ai": "WorkBuddy Intl.",
         "codebuddy": "CodeBuddy",
         "minimax": "MiniMax Code",
-        "qoder_ide": "Qoder Desktop",
-        "qoder_ide_cn": "Qoder CN Desktop",
+        "qoder_ide": "Qoder",
+        "qoder_ide_cn": "Qoder CN",
         "qodercli": "Qoder CLI",
-        "qodercli_cn": "Qoder CN",
+        "qodercli_cn": "Qoder CN CLI",
         "agent": "Agent",
         "workbuddy_desktop": "WorkBuddy",
         "codebuddy_cli": "CodeBuddy"
