@@ -16,15 +16,18 @@ const readSource = (relativePath: string) =>
 test('the recovery screen can force the beta channel past the unreadable setting', async () => {
   const backend = await readSource('../../../tauri/src/update.rs');
 
-  // Both entry points must take the flag: the install path re-selects the
-  // channel on the backend, so a beta check followed by a stable-only install
-  // only rediscovers the stable release and fails with "No update available".
+  // Both entry points must take the flag and mirror override: the install path
+  // re-selects the channel on the backend, so a beta check followed by a
+  // stable-only install only rediscovers the stable release and fails with
+  // "No update available".
   assert.match(backend, /pub async fn check_for_updates\([\s\S]{0,200}force_beta: Option<bool>/);
   assert.match(backend, /pub async fn install_update\([\s\S]{0,200}force_beta: Option<bool>/);
+  assert.match(backend, /pub async fn check_for_updates\([\s\S]{0,260}mirror_override: Option<String>/);
+  assert.match(backend, /pub async fn install_update\([\s\S]{0,260}mirror_override: Option<String>/);
 
-  // The flag has to reach the shared selector from both paths.
-  assert.match(backend, /select_update_candidate\(&app, force_beta\.unwrap_or\(false\)\)/);
-  assert.match(backend, /run_updater_download\(&app, force_beta\.unwrap_or\(false\)\)/);
+  // Both flags have to reach the shared selector and downloader from both paths.
+  assert.match(backend, /select_update_candidate\(&app, force_beta\.unwrap_or\(false\), &mirror\)/);
+  assert.match(backend, /run_updater_download\(&app, force_beta\.unwrap_or\(false\), &mirror\)/);
 
   // A forced beta fetch must fail loudly. Degrading to the stable candidate
   // would render "already up to date" while no in-app alternative is left.
@@ -34,8 +37,14 @@ test('the recovery screen can force the beta channel past the unreadable setting
 test('the recovery screen keeps one beta flag across check, retry, and install', async () => {
   const screen = await readSource('../../app/RecoveryApp.tsx');
 
-  assert.match(screen, /checkForUpdates\(\{ forceBeta: withBeta \}\)/);
-  assert.match(screen, /installUpdate\(\{ forceBeta \}\)/);
+  assert.match(
+    screen,
+    /checkForUpdates\(\{\s*forceBeta: withBeta,\s*mirrorOverride: resolved\.mirror,\s*\}\)/,
+  );
+  assert.match(
+    screen,
+    /installUpdate\(\{ forceBeta, mirrorOverride: resolved\.mirror \}\)/,
+  );
 
   // Retry must not silently downgrade a failed beta check back to stable-only.
   assert.match(screen, /runCheck\(forceBeta\)/);
@@ -62,9 +71,9 @@ test('the install callback is not memoized away from the beta flag', async () =>
     screen.indexOf('}, [', screen.indexOf('const startInstall = React.useCallback')),
   );
 
-  assert.match(startInstall, /installUpdate\(\{ forceBeta \}\)/);
+  assert.match(startInstall, /installUpdate\(\{ forceBeta, mirrorOverride: resolved\.mirror \}\)/);
   assert.match(
     screen.slice(screen.indexOf('const startInstall = React.useCallback')),
-    /^\s*\}, \[forceBeta\]\);/m,
+    /^\s*\}, \[forceBeta, mirrorSelectValue, customMirrorInput, resolveActiveMirror\]\);/m,
   );
 });

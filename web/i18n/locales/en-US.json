@@ -1783,7 +1783,14 @@
       "receiveBetaUpdates": "Receive beta updates",
       "releaseNotes": "Release notes",
       "releaseNotesEmpty": "No release notes yet. Check for updates to load the latest release notes.",
-      "receiveBetaUpdatesHelp": "When enabled, update checks compare both the stable and the rolling beta build (e.g. 1.2.1-beta.261024a) and always offer the newer one: beta users are also notified when a stable ships, then follow beta again once a newer beta appears. Scoop / deb installs ignore this switch; they upgrade only through their package manager."
+      "receiveBetaUpdatesHelp": "When enabled, update checks compare both the stable and the rolling beta build (e.g. 1.2.1-beta.261024a) and always offer the newer one: beta users are also notified when a stable ships, then follow beta again once a newer beta appears. Scoop / deb installs ignore this switch; they upgrade only through their package manager.",
+      "updateMirror": "Update download source",
+      "updateMirrorHelp": "Applies only to checking and downloading app updates; plugins and other features are unaffected.\n- Downloaded installers are still verified against the built-in official public key.\n- Public mirrors can become unavailable at any time. If an update fails, switch to another preset or enter a working node (e.g. from github.akams.cn) under Custom mirror.",
+      "updateMirrorDirect": "GitHub Official (Direct)",
+      "updateMirrorCustom": "Custom mirror",
+      "updateMirrorPlaceholder": "https://gh-proxy.com or a template with {url}",
+      "updateMirrorInvalidProtocol": "Only https:// mirror URLs are supported",
+      "updateMirrorInvalidUrl": "Enter a valid mirror URL (e.g. https://gh-proxy.com)"
     },
     "dataDir": {
       "title": "Data Directory",
@@ -6396,7 +6403,9 @@
     "debUpdateHint": "New version {{version}} is available. This app was installed from a .deb package and cannot self-update; reinstall the new .deb or switch to the AppImage build, then restart the app.",
     "updateFailedReason": "Reason",
     "tryBeta": "Try beta",
-    "betaUpdateFailed": "Beta check failed. The stable build cannot open this database — the beta build is the only channel that can — so retry or install manually from the download page."
+    "betaUpdateFailed": "Beta check failed. The stable build cannot open this database — the beta build is the only channel that can — so retry or install manually from the download page.",
+    "updateMirrorLabel": "Download source",
+    "checkFailedReason": "Reason"
   },
   "providerModelRewrites": {
     "title": "Model rewrites",

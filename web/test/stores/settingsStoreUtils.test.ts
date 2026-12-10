@@ -55,6 +55,7 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     last_auto_backup_time: null,
     auto_check_update: true,
     receive_beta_updates: false,
+    update_github_mirror: '',
     visible_tabs: ['opencode', 'claudecode', 'codex', 'geminicli', 'openclaw', 'pi', 'oh_my_pi', 'gateway', 'image', 'ssh', 'wsl'],
     sidebar_hidden_by_page: {
       opencode: false,

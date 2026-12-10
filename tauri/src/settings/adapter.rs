@@ -53,6 +53,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         last_auto_backup_time: get_opt_str(&value, "last_auto_backup_time"),
         auto_check_update: get_bool(&value, "auto_check_update", true),
         receive_beta_updates: get_bool(&value, "receive_beta_updates", false),
+        update_github_mirror: get_str(&value, "update_github_mirror", ""),
         visible_tabs: normalize_visible_tabs_order(get_string_array(
             &value,
             "visible_tabs",
@@ -1670,5 +1671,16 @@ mod tests {
                 "page {page_key} should default to visible",
             );
         }
+    }
+
+    #[test]
+    fn update_github_mirror_defaults_to_empty_and_round_trips() {
+        let legacy = from_db_value(json!({}));
+        assert_eq!(legacy.update_github_mirror, "");
+
+        let mut settings = super::AppSettings::default();
+        settings.update_github_mirror = "https://gh-proxy.com".to_string();
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert_eq!(round_tripped.update_github_mirror, "https://gh-proxy.com");
     }
 }

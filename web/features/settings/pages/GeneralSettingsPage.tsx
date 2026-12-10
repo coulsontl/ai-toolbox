@@ -82,6 +82,12 @@ import {
   setAppDataDirOverride,
 } from '@/services';
 import { formatUpdateFailureReason } from '@/utils/updateFailureReason';
+import {
+  UPDATE_GITHUB_MIRROR_CUSTOM_VALUE,
+  UPDATE_GITHUB_MIRROR_PRESETS,
+  normalizeUpdateGithubMirror,
+  resolveUpdateMirrorSelectValue,
+} from '@/utils/updateGithubMirror';
 import { restartApp } from '@/services/settingsApi';
 import { listen } from '@tauri-apps/api/event';
 import { open as openFolderDialog } from '@tauri-apps/plugin-dialog';
@@ -249,6 +255,8 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setAutoCheckUpdate,
     receiveBetaUpdates,
     setReceiveBetaUpdates,
+    updateGithubMirror,
+    setUpdateGithubMirror,
     visibleTabs,
     setVisibleTabs,
   } = useSettingsStore();
@@ -293,6 +301,17 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   // Proxy settings states
   const [proxyInput, setProxyInput] = React.useState(proxyUrl);
   const [proxyTesting, setProxyTesting] = React.useState(false);
+
+  // Update GitHub mirror states
+  const [mirrorSelectValue, setMirrorSelectValue] = React.useState<string>(() =>
+    resolveUpdateMirrorSelectValue(updateGithubMirror),
+  );
+  const [customMirrorInput, setCustomMirrorInput] = React.useState<string>(() =>
+    resolveUpdateMirrorSelectValue(updateGithubMirror) === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE
+      ? updateGithubMirror
+      : '',
+  );
+  const [customMirrorError, setCustomMirrorError] = React.useState<string | null>(null);
 
   // Version and update states
   const [appVersion, setAppVersion] = React.useState<string>('');
@@ -385,9 +404,72 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setProxyInput(proxyUrl);
   }, [proxyUrl]);
 
+  // Sync update mirror UI state with store
+  React.useEffect(() => {
+    const nextSelect = resolveUpdateMirrorSelectValue(updateGithubMirror);
+    setMirrorSelectValue(nextSelect);
+    if (nextSelect === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE) {
+      setCustomMirrorInput(updateGithubMirror);
+    }
+    setCustomMirrorError(null);
+  }, [updateGithubMirror]);
+
   const isCustomProxyMode = proxyMode === 'custom';
+  const isCustomUpdateMirror = mirrorSelectValue === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE;
+
+  const updateMirrorOptions = React.useMemo(
+    () => [
+      { value: '', label: t('settings.about.updateMirrorDirect') },
+      ...UPDATE_GITHUB_MIRROR_PRESETS.map((preset) => ({
+        value: preset.value,
+        label: preset.label,
+      })),
+      { value: UPDATE_GITHUB_MIRROR_CUSTOM_VALUE, label: t('settings.about.updateMirrorCustom') },
+    ],
+    [t],
+  );
+
+  const handleUpdateMirrorSelectChange = async (value: string) => {
+    setCustomMirrorError(null);
+    setMirrorSelectValue(value);
+    if (value === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE) {
+      if (resolveUpdateMirrorSelectValue(updateGithubMirror) !== UPDATE_GITHUB_MIRROR_CUSTOM_VALUE) {
+        setCustomMirrorInput('');
+      }
+      return;
+    }
+    await setUpdateGithubMirror(value);
+  };
+
+  const commitCustomUpdateMirror = async (): Promise<boolean> => {
+    const normalized = normalizeUpdateGithubMirror(customMirrorInput);
+    if (!normalized.ok) {
+      setCustomMirrorError(
+        normalized.error === 'insecureProtocol'
+          ? t('settings.about.updateMirrorInvalidProtocol')
+          : t('settings.about.updateMirrorInvalidUrl'),
+      );
+      return false;
+    }
+
+    setCustomMirrorError(null);
+    setCustomMirrorInput(normalized.value);
+    const nextSelect = resolveUpdateMirrorSelectValue(normalized.value);
+    setMirrorSelectValue(nextSelect);
+    if (normalized.value !== updateGithubMirror) {
+      await setUpdateGithubMirror(normalized.value);
+    }
+    return true;
+  };
 
   const handleCheckUpdate = async (silent = false) => {
+    if (!silent && isCustomUpdateMirror) {
+      const committed = await commitCustomUpdateMirror();
+      if (!committed) {
+        return;
+      }
+    }
+
     setCheckingUpdate(true);
     setUpdateInfo(null);
     try {
@@ -407,7 +489,10 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     } catch (error) {
       console.error('Check update failed:', error);
       if (!silent) {
-        message.error(t('settings.about.checkFailed'));
+        const reason = formatUpdateFailureReason(error);
+        message.error(
+          reason ? `${t('settings.about.checkFailed')}: ${reason}` : t('settings.about.checkFailed'),
+        );
       }
     } finally {
       setCheckingUpdate(false);
@@ -1397,6 +1482,44 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             checked={receiveBetaUpdates}
             onChange={setReceiveBetaUpdates}
           />
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <Space size={4} style={{ flexShrink: 0 }}>
+              <Text>{t('settings.about.updateMirror')}</Text>
+              <FieldHelp text={t('settings.about.updateMirrorHelp')} />
+            </Space>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, flex: '1 1 360px', minWidth: 0, flexWrap: 'wrap' }}>
+              {isCustomUpdateMirror ? (
+                <Input
+                  value={customMirrorInput}
+                  status={customMirrorError ? 'error' : undefined}
+                  onChange={(e) => {
+                    setCustomMirrorInput(e.target.value);
+                    if (customMirrorError) {
+                      setCustomMirrorError(null);
+                    }
+                  }}
+                  onBlur={() => void commitCustomUpdateMirror()}
+                  onPressEnter={() => void commitCustomUpdateMirror()}
+                  placeholder={t('settings.about.updateMirrorPlaceholder')}
+                  allowClear
+                  style={{ flex: '1 1 220px', maxWidth: 320, minWidth: 160 }}
+                />
+              ) : null}
+              <Select
+                value={mirrorSelectValue}
+                onChange={(value: string) => void handleUpdateMirrorSelectChange(value)}
+                style={{ width: 220, flexShrink: 0 }}
+                options={updateMirrorOptions}
+              />
+            </div>
+          </div>
+          {isCustomUpdateMirror && customMirrorError ? (
+            <Text type="danger" role="alert" style={{ fontSize: 12, textAlign: 'right' }}>
+              {customMirrorError}
+            </Text>
+          ) : null}
         </div>
         <Space wrap>
           <Button

@@ -71,24 +71,140 @@ fn beta_channel_enabled(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-async fn fetch_latest_release(app: &tauri::AppHandle, url: &str) -> Result<LatestRelease, String> {
+fn configured_update_github_mirror(app: &tauri::AppHandle) -> String {
+    app.try_state::<SqliteDbState>()
+        .and_then(|state| {
+            crate::settings::store::load_settings_from_sqlite_state(&state)
+                .map(|settings| settings.update_github_mirror)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+fn is_query_prefix_mirror(mirror: &str) -> bool {
+    mirror.contains('?') && mirror.ends_with('=')
+}
+
+fn percent_encode_url_component(value: &str) -> String {
+    let mut output = String::new();
+    for byte in value.bytes() {
+        let allowed = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if allowed {
+            output.push(byte as char);
+        } else {
+            output.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    output
+}
+
+/// Normalize and validate an update GitHub mirror URL.
+///
+/// Empty input means direct GitHub. Release builds of `tauri-plugin-updater`
+/// require `https://` endpoints, so non-HTTPS schemes are rejected upfront.
+pub(crate) fn normalize_update_github_mirror(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let validation_target = candidate
+        .replace("{encodedUrl}", "https://github.com/")
+        .replace("{url}", "https://github.com/");
+    let parsed = url::Url::parse(&validation_target)
+        .map_err(|_| format!("Invalid update mirror URL: {trimmed}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Update mirror URL must use https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("Invalid update mirror URL: {trimmed}"));
+    }
+
+    if candidate.contains("{url}")
+        || candidate.contains("{encodedUrl}")
+        || is_query_prefix_mirror(&candidate)
+    {
+        return Ok(candidate);
+    }
+
+    Ok(candidate.trim_end_matches('/').to_string())
+}
+
+/// Apply a normalized GitHub mirror base/template to a target GitHub URL.
+pub(crate) fn apply_update_github_mirror(target: &str, mirror: &str) -> String {
+    let base = mirror.trim();
+    if base.is_empty() {
+        return target.to_string();
+    }
+    if base.contains("{encodedUrl}") {
+        return base.replace("{encodedUrl}", &percent_encode_url_component(target));
+    }
+    if base.contains("{url}") {
+        return base.replace("{url}", target);
+    }
+    let normalized_base = base.trim_end_matches('/');
+    if target == normalized_base || target.starts_with(&format!("{normalized_base}/")) {
+        return target.to_string();
+    }
+    if is_query_prefix_mirror(base) {
+        return format!("{base}{}", percent_encode_url_component(target));
+    }
+    format!("{normalized_base}/{target}")
+}
+
+fn resolve_update_github_mirror(
+    app: &tauri::AppHandle,
+    mirror_override: Option<&str>,
+) -> Result<String, String> {
+    match mirror_override {
+        Some(raw) => normalize_update_github_mirror(raw),
+        None => normalize_update_github_mirror(&configured_update_github_mirror(app)),
+    }
+}
+
+fn format_mirror_suffix(mirror: &str) -> String {
+    if mirror.is_empty() {
+        String::new()
+    } else {
+        format!(" (mirror: {mirror})")
+    }
+}
+
+async fn fetch_latest_release(
+    app: &tauri::AppHandle,
+    url: &str,
+    mirror: &str,
+) -> Result<LatestRelease, String> {
+    let effective_url = apply_update_github_mirror(url, mirror);
+    let mirror_suffix = format_mirror_suffix(mirror);
+
     // Prefer DB-backed proxy client; in recovery mode (DB not managed) use
     // an env-proxy client.
     let response = match app.try_state::<SqliteDbState>() {
         Some(state) => {
             let client = http_client::client(&state).await?;
-            client.get(url).send().await
+            client.get(&effective_url).send().await
         }
         None => {
             let client = http_client::create_client_with_env_proxy(30)?;
-            client.get(url).send().await
+            client.get(&effective_url).send().await
         }
     }
-    .map_err(|e| format!("Failed to fetch latest.json: {}", e))?;
+    .map_err(|e| format!("Failed to fetch latest.json{mirror_suffix}: {e}"))?;
 
     if !response.status().is_success() {
         return Err(format!(
-            "Failed to fetch latest.json: HTTP {}",
+            "Failed to fetch latest.json{mirror_suffix}: HTTP {}",
             response.status()
         ));
     }
@@ -96,7 +212,7 @@ async fn fetch_latest_release(app: &tauri::AppHandle, url: &str) -> Result<Lates
     response
         .json()
         .await
-        .map_err(|e| format!("Failed to parse latest.json: {}", e))
+        .map_err(|e| format!("Failed to parse latest.json{mirror_suffix}: {e}"))
 }
 
 /// One channel's latest.json plus which channel it came from.
@@ -126,8 +242,9 @@ struct UpdateCandidate {
 async fn select_update_candidate(
     app: &tauri::AppHandle,
     force_beta: bool,
+    mirror: &str,
 ) -> Result<UpdateCandidate, String> {
-    let stable = fetch_latest_release(app, STABLE_LATEST_JSON_URL).await?;
+    let stable = fetch_latest_release(app, STABLE_LATEST_JSON_URL, mirror).await?;
     if !force_beta && !beta_channel_enabled(app) {
         return Ok(UpdateCandidate {
             release: stable,
@@ -135,7 +252,7 @@ async fn select_update_candidate(
         });
     }
 
-    match fetch_latest_release(app, BETA_LATEST_JSON_URL).await {
+    match fetch_latest_release(app, BETA_LATEST_JSON_URL, mirror).await {
         Ok(beta) => {
             let beta_version = beta.version.trim_start_matches('v');
             let stable_version = stable.version.trim_start_matches('v');
@@ -192,21 +309,9 @@ fn resolve_release_notes(release_body: Option<String>, manifest_notes: Option<St
         .unwrap_or_default()
 }
 
-async fn fetch_release_body(app: &tauri::AppHandle, release_tag: &str) -> Option<String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/tags/{}",
-        GITHUB_REPO, release_tag
-    );
-
-    // Prefer the DB-backed proxy client; in recovery mode (DB not managed) use
-    // an env-proxy client, mirroring `fetch_latest_release`.
-    let client = match app.try_state::<SqliteDbState>() {
-        Some(state) => http_client::client(&state).await.ok()?,
-        None => http_client::create_client_with_env_proxy(30).ok()?,
-    };
-
+async fn fetch_release_body_from_url(client: &reqwest::Client, url: &str) -> Option<String> {
     let response = client
-        .get(&url)
+        .get(url)
         // GitHub rejects requests without a User-Agent header.
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "ai-toolbox-updater")
@@ -221,10 +326,41 @@ async fn fetch_release_body(app: &tauri::AppHandle, release_tag: &str) -> Option
     release_body_from_payload(&payload)
 }
 
+async fn fetch_release_body(
+    app: &tauri::AppHandle,
+    release_tag: &str,
+    mirror: &str,
+) -> Option<String> {
+    let direct_url = format!(
+        "https://api.github.com/repos/{}/releases/tags/{}",
+        GITHUB_REPO, release_tag
+    );
+
+    // Prefer the DB-backed proxy client; in recovery mode (DB not managed) use
+    // an env-proxy client, mirroring `fetch_latest_release`.
+    let client = match app.try_state::<SqliteDbState>() {
+        Some(state) => http_client::client(&state).await.ok()?,
+        None => http_client::create_client_with_env_proxy(30).ok()?,
+    };
+
+    // Some download-only mirrors (e.g. ghfast.top / ghproxy.net) return 403 for
+    // `api.github.com`; fall back to direct API once so release notes stay
+    // best-effort without blocking update checks.
+    if !mirror.is_empty() {
+        let mirrored_url = apply_update_github_mirror(&direct_url, mirror);
+        if let Some(body) = fetch_release_body_from_url(&client, &mirrored_url).await {
+            return Some(body);
+        }
+    }
+
+    fetch_release_body_from_url(&client, &direct_url).await
+}
+
 #[tauri::command]
 pub async fn check_for_updates(
     app: tauri::AppHandle,
     force_beta: Option<bool>,
+    mirror_override: Option<String>,
 ) -> Result<UpdateCheckResult, String> {
     // Get current version from package info
     let current_version = app.package_info().version.to_string();
@@ -232,7 +368,8 @@ pub async fn check_for_updates(
     // Detect current platform
     let current_platform = detect_current_platform();
 
-    let candidate = select_update_candidate(&app, force_beta.unwrap_or(false)).await?;
+    let mirror = resolve_update_github_mirror(&app, mirror_override.as_deref())?;
+    let candidate = select_update_candidate(&app, force_beta.unwrap_or(false), &mirror).await?;
     let release = candidate.release;
     let is_beta_channel = candidate.beta_channel;
 
@@ -240,8 +377,12 @@ pub async fn check_for_updates(
 
     // The release page body is the real changelog; the manifest notes are a
     // workflow placeholder, so they only serve as the offline fallback.
-    let release_body =
-        fetch_release_body(&app, &github_release_tag(&latest_version, is_beta_channel)).await;
+    let release_body = fetch_release_body(
+        &app,
+        &github_release_tag(&latest_version, is_beta_channel),
+        &mirror,
+    )
+    .await;
 
     // Defense against a partial manifest (a build round still uploading, or
     // any channel publishing for other platforms only): a version whose
@@ -431,19 +572,26 @@ fn detect_current_platform() -> String {
 async fn run_updater_download(
     app: &tauri::AppHandle,
     force_beta: bool,
+    mirror: &str,
 ) -> Result<bool, String> {
+    let mirror_suffix = format_mirror_suffix(mirror);
     // Re-run the channel selection instead of caching the check result:
     // another channel may have published between check and install. The
     // plugin's own endpoint list is failover, not newest-wins, so exactly one
     // endpoint — the winning channel's — is configured here.
-    let candidate = select_update_candidate(app, force_beta).await?;
-    let updater = if candidate.beta_channel {
-        let endpoint = BETA_LATEST_JSON_URL
+    let candidate = select_update_candidate(app, force_beta, mirror).await?;
+    let updater = if candidate.beta_channel || !mirror.is_empty() {
+        let base_manifest_url = if candidate.beta_channel {
+            BETA_LATEST_JSON_URL
+        } else {
+            STABLE_LATEST_JSON_URL
+        };
+        let endpoint = apply_update_github_mirror(base_manifest_url, mirror)
             .parse()
-            .map_err(|e| format!("Invalid beta update endpoint: {e}"))?;
+            .map_err(|e| format!("Invalid update endpoint{mirror_suffix}: {e}"))?;
         app.updater_builder()
             .endpoints(vec![endpoint])
-            .map_err(|e| format!("Failed to configure the beta update endpoint: {e}"))?
+            .map_err(|e| format!("Failed to configure the update endpoint{mirror_suffix}: {e}"))?
             .build()
             .map_err(|e| format!("Failed to build the updater: {e}"))?
     } else {
@@ -452,10 +600,21 @@ async fn run_updater_download(
     let update = updater
         .check()
         .await
-        .map_err(|e| format!("Failed to check for updates: {}", e))?;
+        .map_err(|e| format!("Failed to check for updates{mirror_suffix}: {e}"))?;
 
     match update {
-        Some(update) => {
+        Some(mut update) => {
+            // `latest.json` always publishes direct github.com asset URLs.
+            // Rewrite `download_url` to go through the chosen mirror while
+            // keeping `tauri-plugin-updater`'s built-in minisign signature check.
+            if !mirror.is_empty() {
+                let mirrored_download =
+                    apply_update_github_mirror(update.download_url.as_str(), mirror);
+                update.download_url = mirrored_download
+                    .parse()
+                    .map_err(|e| format!("Invalid mirrored download URL{mirror_suffix}: {e}"))?;
+            }
+
             // Emit download started event
             let _ = app.emit(
                 "update-download-progress",
@@ -540,7 +699,7 @@ async fn run_updater_download(
                     Ok(true)
                 }
                 Err(e) => {
-                    let error_msg = format!("Failed to install update: {}", e);
+                    let error_msg = format!("Failed to install update{mirror_suffix}: {e}");
                     // `tauri-plugin-updater`'s own records are filtered out of the
                     // app log file (see `setup_logging`), so keep the reason on a
                     // target the file accepts. Without this a failed auto-update
@@ -566,6 +725,7 @@ async fn run_updater_download(
 pub async fn install_update(
     app: tauri::AppHandle,
     force_beta: Option<bool>,
+    mirror_override: Option<String>,
 ) -> Result<bool, String> {
     if is_scoop_install() {
         return Err(
@@ -577,6 +737,8 @@ pub async fn install_update(
             "deb-managed installations must be updated by reinstalling the .deb package or by switching to the AppImage build".to_string(),
         );
     }
+
+    let mirror = resolve_update_github_mirror(&app, mirror_override.as_deref())?;
     // Snapshot proxy-related env vars so we can always restore them, regardless
     // of whether we touched them (no-op restore in recovery mode).
     let old_http_proxy = std::env::var("HTTP_PROXY").ok();
@@ -613,7 +775,7 @@ pub async fn install_update(
     // The flag has to survive the install path too: `run_updater_download`
     // re-selects the channel, and without it a forced beta check would be
     // followed by a stable-only install that fails with "No update available".
-    let result = run_updater_download(&app, force_beta.unwrap_or(false)).await;
+    let result = run_updater_download(&app, force_beta.unwrap_or(false), &mirror).await;
 
     // Restore original environment variables
     if let old @ Some(_) = old_http_proxy {
@@ -896,5 +1058,66 @@ mod tests {
         assert_eq!(cmp("1.2.2-beta.261024a", "1.2.3"), -1);
         // The `v` prefix and stray whitespace are tolerated.
         assert_eq!(cmp("v1.2.1", " 1.2.0 "), 1);
+    }
+
+    #[test]
+    fn normalizes_update_github_mirror_and_rejects_insecure_schemes() {
+        use super::normalize_update_github_mirror as norm;
+
+        assert_eq!(norm("").unwrap(), "");
+        assert_eq!(norm("   ").unwrap(), "");
+        assert_eq!(norm("gh-proxy.com").unwrap(), "https://gh-proxy.com");
+        assert_eq!(norm("https://gh-proxy.org///").unwrap(), "https://gh-proxy.org");
+        assert_eq!(
+            norm("https://mirror.example/proxy?url=").unwrap(),
+            "https://mirror.example/proxy?url="
+        );
+        assert_eq!(
+            norm("https://mirror.example/fetch/{url}").unwrap(),
+            "https://mirror.example/fetch/{url}"
+        );
+        assert_eq!(
+            norm("https://mirror.example/fetch?target={encodedUrl}").unwrap(),
+            "https://mirror.example/fetch?target={encodedUrl}"
+        );
+
+        assert!(norm("http://gh-proxy.com").is_err());
+        assert!(norm("ftp://gh-proxy.com").is_err());
+        assert!(norm("https://").is_err());
+        assert!(norm("not a valid url").is_err());
+    }
+
+    #[test]
+    fn applies_update_github_mirror_across_supported_formats() {
+        use super::apply_update_github_mirror as apply;
+
+        let target = "https://github.com/coulsontl/ai-toolbox/releases/latest/download/latest.json";
+
+        assert_eq!(apply(target, ""), target);
+        assert_eq!(
+            apply(target, "https://gh-proxy.com"),
+            format!("https://gh-proxy.com/{target}")
+        );
+        assert_eq!(
+            apply(target, "https://gh-proxy.com/"),
+            format!("https://gh-proxy.com/{target}")
+        );
+        // Avoid double-prefixing if target already carries the mirror.
+        assert_eq!(
+            apply(&format!("https://gh-proxy.com/{target}"), "https://gh-proxy.com"),
+            format!("https://gh-proxy.com/{target}")
+        );
+        assert_eq!(
+            apply(target, "https://mirror.example/get/{url}"),
+            format!("https://mirror.example/get/{target}")
+        );
+        assert_eq!(
+            apply(target, "https://mirror.example/get?u={encodedUrl}"),
+            "https://mirror.example/get?u=https%3A%2F%2Fgithub.com%2Fcoulsontl%2Fai-toolbox%2Freleases%2Flatest%2Fdownload%2Flatest.json"
+        );
+        assert_eq!(
+            apply(target, "https://mirror.example/?url="),
+            "https://mirror.example/?url=https%3A%2F%2Fgithub.com%2Fcoulsontl%2Fai-toolbox%2Freleases%2Flatest%2Fdownload%2Flatest.json"
+        );
     }
 }

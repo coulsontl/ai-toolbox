@@ -119,6 +119,7 @@ interface SettingsState extends KeepAwakeSettingsState {
   // Update settings
   autoCheckUpdate: boolean;
   receiveBetaUpdates: boolean;
+  updateGithubMirror: string;
 
   // Tab visibility settings
   visibleTabs: string[];
@@ -179,6 +180,7 @@ interface SettingsState extends KeepAwakeSettingsState {
   setLastAutoBackupTime: (time: string) => void;
   setAutoCheckUpdate: (enabled: boolean) => Promise<void>;
   setReceiveBetaUpdates: (enabled: boolean) => Promise<void>;
+  setUpdateGithubMirror: (mirror: string) => Promise<void>;
   setVisibleTabs: (tabs: string[]) => Promise<void>;
   setSidebarHidden: (page: SidebarPageKey, hidden: boolean) => Promise<void>;
   setOpencodeAllowClearAppliedOhMyConfig: (enabled: boolean) => Promise<void>;
@@ -278,6 +280,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   lastAutoBackupTime: null,
   autoCheckUpdate: true,
   receiveBetaUpdates: false,
+  updateGithubMirror: '',
   visibleTabs: defaultSettings.visible_tabs,
   sidebarHiddenByPage: normalizeSidebarHiddenByPage(),
   opencodeAllowClearAppliedOhMyConfig: false,
@@ -328,6 +331,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         lastAutoBackupTime: settings.last_auto_backup_time ?? null,
         autoCheckUpdate: settings.auto_check_update ?? true,
         receiveBetaUpdates: settings.receive_beta_updates ?? false,
+        updateGithubMirror: settings.update_github_mirror ?? '',
         visibleTabs: settings.visible_tabs ?? defaultSettings.visible_tabs,
         sidebarHiddenByPage: normalizeSidebarHiddenByPage(settings.sidebar_hidden_by_page),
         opencodeAllowClearAppliedOhMyConfig: settings.opencode_allow_clear_applied_oh_my_config ?? false,
@@ -523,6 +527,17 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
     const newSettings: AppSettings = {
       ...currentSettings,
       receive_beta_updates: enabled,
+    };
+    await saveSettings(newSettings);
+  },
+
+  setUpdateGithubMirror: async (mirror) => {
+    set({ updateGithubMirror: mirror });
+
+    const currentSettings = await getSettings();
+    const newSettings: AppSettings = {
+      ...currentSettings,
+      update_github_mirror: mirror,
     };
     await saveSettings(newSettings);
   },

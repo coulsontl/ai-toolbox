@@ -1,5 +1,5 @@
 import React from 'react';
-import { ConfigProvider, App, Spin, Modal, Typography, Button, Space } from 'antd';
+import { ConfigProvider, App, Spin, Modal, Typography, Button, Space, Select, Input } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import enUS from 'antd/locale/en_US';
 import { theme as antdTheme } from 'antd';
@@ -14,6 +14,11 @@ import {
 } from '@/services';
 import { restartApp } from '@/services/settingsApi';
 import { formatUpdateFailureReason } from '@/utils/updateFailureReason';
+import {
+  UPDATE_GITHUB_MIRROR_CUSTOM_VALUE,
+  UPDATE_GITHUB_MIRROR_PRESETS,
+  normalizeUpdateGithubMirror,
+} from '@/utils/updateGithubMirror';
 import UpdateProgressModal from '@/components/common/UpdateProgressModal';
 
 const { Title, Paragraph } = Typography;
@@ -127,6 +132,7 @@ const RecoveryUpdateScreen: React.FC<{ errorMessage: string }> = ({ errorMessage
   const [latestVersion, setLatestVersion] = React.useState<string>('');
   const [scoopManaged, setScoopManaged] = React.useState(false);
   const [debManaged, setDebManaged] = React.useState(false);
+  const [checkError, setCheckError] = React.useState('');
   const [installError, setInstallError] = React.useState('');
   // `forceBeta` is only ever true when the user pressed "Try beta" here. The
   // `receive_beta_updates` preference lives in the database this screen cannot
@@ -135,42 +141,105 @@ const RecoveryUpdateScreen: React.FC<{ errorMessage: string }> = ({ errorMessage
   // the channel on the backend.
   const [forceBeta, setForceBeta] = React.useState(false);
   const [betaCheckFailed, setBetaCheckFailed] = React.useState(false);
+  // Similarly, the persisted `update_github_mirror` setting is unreadable in
+  // recovery mode; keep an ephemeral selection in component state and forward
+  // it to both check and install via `mirrorOverride`.
+  const [mirrorSelectValue, setMirrorSelectValue] = React.useState<string>('');
+  const [customMirrorInput, setCustomMirrorInput] = React.useState<string>('');
+  const [customMirrorError, setCustomMirrorError] = React.useState<string | null>(null);
 
-  const runCheck = React.useCallback(async (withBeta = false) => {
-    setForceBeta(withBeta);
-    setBetaCheckFailed(false);
-    setPhase('checking');
-    try {
-      const info = await checkForUpdates({ forceBeta: withBeta });
-      if (info.hasUpdate && info.signature && info.url) {
-        setLatestVersion(info.latestVersion);
-        setPhase('ready');
-      } else {
-        // Package-managed installs (Scoop / deb) report hasUpdate but no
-        // installer payload (dropped by the backend); surface a package-specific
-        // hint instead of the misleading "already latest" message.
-        setScoopManaged(Boolean(info.hasUpdate && info.scoopInstall));
-        setDebManaged(Boolean(info.hasUpdate && info.debInstall));
-        setPhase('noUpdate');
+  const mirrorOptions = React.useMemo(
+    () => [
+      { value: '', label: i18n.t('settings.about.updateMirrorDirect') },
+      ...UPDATE_GITHUB_MIRROR_PRESETS.map((preset) => ({
+        value: preset.value,
+        label: preset.label,
+      })),
+      { value: UPDATE_GITHUB_MIRROR_CUSTOM_VALUE, label: i18n.t('settings.about.updateMirrorCustom') },
+    ],
+    [],
+  );
+
+  const resolveActiveMirror = React.useCallback(
+    (selectValue: string, customValue: string): { ok: true; mirror: string } | { ok: false } => {
+      if (selectValue !== UPDATE_GITHUB_MIRROR_CUSTOM_VALUE) {
+        setCustomMirrorError(null);
+        return { ok: true, mirror: selectValue };
       }
-    } catch (error) {
-      console.error('Recovery update check failed:', error);
-      // A forced beta fetch fails loudly on purpose: falling back to "already
-      // up to date" would tell the user there is nothing left to try while the
-      // stable channel is known to be unable to open their data.
-      setBetaCheckFailed(withBeta);
-      setPhase('checkFailed');
-    }
-  }, []);
 
-  // Check for updates on mount — do NOT auto-start the install. The user must
-  // explicitly click "Upgrade now" so we never download/replace the app
+      const normalized = normalizeUpdateGithubMirror(customValue);
+      if (!normalized.ok) {
+        setCustomMirrorError(
+          normalized.error === 'insecureProtocol'
+            ? i18n.t('settings.about.updateMirrorInvalidProtocol')
+            : i18n.t('settings.about.updateMirrorInvalidUrl'),
+        );
+        return { ok: false };
+      }
+
+      setCustomMirrorError(null);
+      setCustomMirrorInput(normalized.value);
+      return { ok: true, mirror: normalized.value };
+    },
+    [],
+  );
+
+  const runCheck = React.useCallback(
+    async (withBeta = false) => {
+      const resolved = resolveActiveMirror(mirrorSelectValue, customMirrorInput);
+      if (!resolved.ok) {
+        return;
+      }
+
+      setForceBeta(withBeta);
+      setBetaCheckFailed(false);
+      setCheckError('');
+      setPhase('checking');
+      try {
+        const info = await checkForUpdates({
+          forceBeta: withBeta,
+          mirrorOverride: resolved.mirror,
+        });
+        if (info.hasUpdate && info.signature && info.url) {
+          setLatestVersion(info.latestVersion);
+          setPhase('ready');
+        } else {
+          // Package-managed installs (Scoop / deb) report hasUpdate but no
+          // installer payload (dropped by the backend); surface a package-specific
+          // hint instead of the misleading "already latest" message.
+          setScoopManaged(Boolean(info.hasUpdate && info.scoopInstall));
+          setDebManaged(Boolean(info.hasUpdate && info.debInstall));
+          setPhase('noUpdate');
+        }
+      } catch (error) {
+        console.error('Recovery update check failed:', error);
+        // A forced beta fetch fails loudly on purpose: falling back to "already
+        // up to date" would tell the user there is nothing left to try while the
+        // stable channel is known to be unable to open their data.
+        setBetaCheckFailed(withBeta);
+        setCheckError(formatUpdateFailureReason(error));
+        setPhase('checkFailed');
+      }
+    },
+    [resolveActiveMirror, mirrorSelectValue, customMirrorInput],
+  );
+
+  // Check for updates once on mount — do NOT auto-start the install. The user
+  // must explicitly click "Upgrade now" so we never download/replace the app
   // without consent.
+  const hasInitialChecked = React.useRef(false);
   React.useEffect(() => {
-    void runCheck();
+    if (hasInitialChecked.current) return;
+    hasInitialChecked.current = true;
+    void runCheck(false);
   }, [runCheck]);
 
   const startInstall = React.useCallback(async () => {
+    const resolved = resolveActiveMirror(mirrorSelectValue, customMirrorInput);
+    if (!resolved.ok) {
+      return;
+    }
+
     setModalOpen(true);
     setProgress(0);
     setStatus('started');
@@ -179,7 +248,7 @@ const RecoveryUpdateScreen: React.FC<{ errorMessage: string }> = ({ errorMessage
     setTotal(0);
     setPhase('downloading');
     try {
-      await installUpdate({ forceBeta });
+      await installUpdate({ forceBeta, mirrorOverride: resolved.mirror });
       setModalOpen(false);
       Modal.success({
         title: i18n.t('settings.about.updateComplete'),
@@ -193,10 +262,9 @@ const RecoveryUpdateScreen: React.FC<{ errorMessage: string }> = ({ errorMessage
       setInstallError(formatUpdateFailureReason(error));
       setPhase('installFailed');
     }
-    // `forceBeta` is a real dependency: it flips to true when the user presses
-    // "Try beta", and a stale `false` here would send the install back down the
-    // stable-only path that just reported there was nothing to install.
-  }, [forceBeta]);
+    // `forceBeta` and the active mirror state are real dependencies: flipping
+    // either before clicking "Upgrade now" must reach the backend install call.
+  }, [forceBeta, mirrorSelectValue, customMirrorInput, resolveActiveMirror]);
 
   return (
     <div
@@ -247,13 +315,18 @@ const RecoveryUpdateScreen: React.FC<{ errorMessage: string }> = ({ errorMessage
       )}
 
       {phase === 'checkFailed' && (
-        <Paragraph type="warning" style={{ textAlign: 'center', marginBottom: 0 }}>
+        <Paragraph type="warning" style={{ textAlign: 'center', marginBottom: 0, maxWidth: 560 }}>
           {betaCheckFailed ? i18n.t('recovery.betaUpdateFailed') : i18n.t('recovery.checkFailed')}
+          {checkError && (
+            <span style={{ display: 'block', marginTop: 8, wordBreak: 'break-word' }}>
+              {i18n.t('recovery.checkFailedReason')}: {checkError}
+            </span>
+          )}
         </Paragraph>
       )}
 
       {phase === 'installFailed' && (
-        <Paragraph type="danger" style={{ textAlign: 'center', marginBottom: 0 }}>
+        <Paragraph type="danger" style={{ textAlign: 'center', marginBottom: 0, maxWidth: 560 }}>
           {i18n.t('recovery.updateFailedMessage')}
           {installError && (
             <span style={{ display: 'block', marginTop: 8, wordBreak: 'break-word' }}>
@@ -262,6 +335,61 @@ const RecoveryUpdateScreen: React.FC<{ errorMessage: string }> = ({ errorMessage
           )}
         </Paragraph>
       )}
+
+      <div
+        style={{
+          width: '100%',
+          maxWidth: 560,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 4,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          <Typography.Text type="secondary" style={{ flexShrink: 0 }}>
+            {i18n.t('recovery.updateMirrorLabel')}
+          </Typography.Text>
+          {mirrorSelectValue === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE && (
+            <Input
+              value={customMirrorInput}
+              disabled={phase === 'checking' || modalOpen}
+              status={customMirrorError ? 'error' : undefined}
+              onChange={(e) => {
+                setCustomMirrorInput(e.target.value);
+                if (customMirrorError) {
+                  setCustomMirrorError(null);
+                }
+              }}
+              placeholder={i18n.t('settings.about.updateMirrorPlaceholder')}
+              allowClear
+              style={{ width: 240, minWidth: 160 }}
+            />
+          )}
+          <Select
+            value={mirrorSelectValue}
+            disabled={phase === 'checking' || modalOpen}
+            onChange={(value: string) => {
+              setMirrorSelectValue(value);
+              setCustomMirrorError(null);
+            }}
+            style={{ width: 220, flexShrink: 0 }}
+            options={mirrorOptions}
+          />
+        </div>
+        {mirrorSelectValue === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE && customMirrorError && (
+          <Typography.Text type="danger" role="alert" style={{ fontSize: 12, textAlign: 'center' }}>
+            {customMirrorError}
+          </Typography.Text>
+        )}
+      </div>
 
       <Space>
         {(phase === 'ready' || phase === 'installFailed') && (

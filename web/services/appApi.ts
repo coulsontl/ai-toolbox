@@ -66,10 +66,15 @@ export const getAppVersion = async (): Promise<string> => {
  */
 export const checkForUpdates = async (options?: {
   forceBeta?: boolean;
+  mirrorOverride?: string;
 }): Promise<UpdateInfo> => {
-  const result = await invoke<UpdateCheckResult>('check_for_updates', {
+  const payload: { forceBeta: boolean; mirrorOverride?: string } = {
     forceBeta: options?.forceBeta ?? false,
-  });
+  };
+  if (options?.mirrorOverride !== undefined) {
+    payload.mirrorOverride = options.mirrorOverride;
+  }
+  const result = await invoke<UpdateCheckResult>('check_for_updates', payload);
 
   return {
     hasUpdate: result.has_update,
@@ -94,8 +99,15 @@ export const checkForUpdates = async (options?: {
  */
 export const installUpdate = async (options?: {
   forceBeta?: boolean;
+  mirrorOverride?: string;
 }): Promise<boolean> => {
-  return await invoke('install_update', { forceBeta: options?.forceBeta ?? false });
+  const payload: { forceBeta: boolean; mirrorOverride?: string } = {
+    forceBeta: options?.forceBeta ?? false,
+  };
+  if (options?.mirrorOverride !== undefined) {
+    payload.mirrorOverride = options.mirrorOverride;
+  }
+  return await invoke('install_update', payload);
 };
 
 /**

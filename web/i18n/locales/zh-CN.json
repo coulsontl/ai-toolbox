@@ -1783,7 +1783,14 @@
       "receiveBetaUpdates": "接收 Beta 更新",
       "releaseNotes": "更新日志",
       "releaseNotesEmpty": "暂无更新日志，点击「检查更新」获取最新发布说明。",
-      "receiveBetaUpdatesHelp": "开启后检查更新会同时比较正式版与滚动 Beta 版（形如 1.2.1-beta.261024a，日期到秒级构建号），始终提示较新的那个：正式版发布后 Beta 用户也会收到正式版提醒，之后 Beta 再次更新时继续跟随 Beta。Scoop / deb 安装不受此开关影响，它们只能通过各自包管理器升级正式版。"
+      "receiveBetaUpdatesHelp": "开启后检查更新会同时比较正式版与滚动 Beta 版（形如 1.2.1-beta.261024a，日期到秒级构建号），始终提示较新的那个：正式版发布后 Beta 用户也会收到正式版提醒，之后 Beta 再次更新时继续跟随 Beta。Scoop / deb 安装不受此开关影响，它们只能通过各自包管理器升级正式版。",
+      "updateMirror": "更新下载源",
+      "updateMirrorHelp": "仅用于检查和下载软件本体更新，不影响插件或其他功能。\n- 安装包仍会经过内置官方公钥的签名校验，不会被第三方镜像篡改。\n- 公益镜像节点可能随时失效，如遇下载失败请切换其他节点，或前往 github.akams.cn 等站点获取可用节点后选择「自定义镜像」填入。",
+      "updateMirrorDirect": "GitHub 官方（直连）",
+      "updateMirrorCustom": "自定义镜像",
+      "updateMirrorPlaceholder": "https://gh-proxy.com 或包含 {url} 的模板",
+      "updateMirrorInvalidProtocol": "仅支持 https:// 开头的镜像地址",
+      "updateMirrorInvalidUrl": "请输入有效的镜像地址（如 https://gh-proxy.com）"
     },
     "dataDir": {
       "title": "数据目录",
@@ -6393,7 +6400,9 @@
     "debUpdateHint": "发现新版本 {{version}}。当前应用由 deb 包安装，无法在应用内升级，请下载新的 .deb 重新安装，或改用 AppImage 版本后重启应用",
     "updateFailedReason": "失败原因",
     "tryBeta": "尝试 Beta 版",
-    "betaUpdateFailed": "Beta 版检查失败：正式版已无法读取当前数据库，Beta 版是唯一可以打开现有数据的通道，请重试或前往下载页手动安装。"
+    "betaUpdateFailed": "Beta 版检查失败：正式版已无法读取当前数据库，Beta 版是唯一可以打开现有数据的通道，请重试或前往下载页手动安装。",
+    "updateMirrorLabel": "下载源",
+    "checkFailedReason": "失败原因"
   },
   "providerModelRewrites": {
     "title": "模型改写",

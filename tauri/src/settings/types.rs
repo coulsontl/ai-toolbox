@@ -262,6 +262,9 @@ pub struct AppSettings {
     /// prerelease published on the fixed `beta` tag and always offer the
     /// newer of the stable and beta builds (default: false)
     pub receive_beta_updates: bool,
+    /// Optional GitHub mirror base URL (or template) used only when checking
+    /// for and downloading app updates. Empty string means direct GitHub.
+    pub update_github_mirror: String,
     /// Visible tabs in the tab bar (default: all tabs shown)
     pub visible_tabs: Vec<String>,
     /// Sidebar hidden state by page
@@ -379,6 +382,7 @@ impl Default for AppSettings {
             last_auto_backup_time: None,
             auto_check_update: true,
             receive_beta_updates: false,
+            update_github_mirror: String::new(),
             visible_tabs: vec![
                 "opencode".to_string(),
                 "claudecode".to_string(),
