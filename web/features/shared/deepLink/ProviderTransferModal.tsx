@@ -1,7 +1,8 @@
 import React from 'react';
-import { Alert, App, Button, Input, Modal, Select } from 'antd';
+import { App, Button, Input, Modal, Select } from 'antd';
 import { Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import { previewDeepLinkImport, type DeepLinkImportPreview, type DeepLinkImportRequest, type ImportConflictPolicy } from '@/services/deeplinkApi';
 import { buildProviderShareUrl } from './providerShareUrl';
 import { importDeepLinkRequest } from './deeplinkImportAction';
@@ -162,24 +163,24 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
           <p className={styles.hint}>{t('common.deepLink.transferScope')}</p>
         </div>
         <div className={styles.feedback} aria-live="polite">
-          {legacyConfig && <Alert type="info" showIcon title={t('common.deepLink.legacyConfigHint')} />}
+          {legacyConfig && <InlineNotice type="info" title={t('common.deepLink.legacyConfigHint')} />}
           {legacyConfig && <details>
             <summary>{t('common.deepLink.legacyConfigPreview')}</summary>
             <Input.TextArea aria-label={t('common.deepLink.legacyConfigPreview')} value={[draft.config, draft.extra].filter(Boolean).join('\n\n')} readOnly autoSize={{ minRows: 3, maxRows: 12 }} />
           </details>}
-          {missingCredential && <Alert type="warning" showIcon title={t('common.deepLink.credentialUnavailable')} />}
-          {missingFormat && <Alert type="info" showIcon title={t('common.deepLink.selectApiFormat')} />}
-          {preview?.requiresGateway && <Alert type="info" showIcon title={t('common.deepLink.requiresGateway')} />}
-          {preview && preview.ignoredRoles.length > 0 && <Alert type="warning" showIcon title={t('common.deepLink.ignoredRoles', { roles: preview.ignoredRoles.join(', ') })} />}
+          {missingCredential && <InlineNotice type="warning" title={t('common.deepLink.credentialUnavailable')} />}
+          {missingFormat && <InlineNotice type="info" title={t('common.deepLink.selectApiFormat')} />}
+          {preview?.requiresGateway && <InlineNotice type="info" title={t('common.deepLink.requiresGateway')} />}
+          {preview && preview.ignoredRoles.length > 0 && <InlineNotice type="warning" title={t('common.deepLink.ignoredRoles', { roles: preview.ignoredRoles.join(', ') })} />}
           {preview?.baseUrl && preview.baseUrl !== draft.baseUrl && <p className={styles.hint}>{t('common.deepLink.adaptedBaseUrl', { url: preview.baseUrl })}</p>}
           {preview && <p className={styles.hint}>{t(preview.writesRuntimeFiles ? 'common.deepLink.runtimeImportHint' : 'common.deepLink.savedImportHint')}</p>}
           {draft.gatewayProfile && preview && !preview.profilePreserved && <p className={styles.hint}>{t('common.deepLink.genericProfileHint')}</p>}
-          {error && <Alert type="error" showIcon title={error} />}
+          {error && <InlineNotice type="error" title={error} />}
         </div>
         {mode === 'share' && <div className={styles.shareLink}>
           <Input.TextArea aria-label={t('common.deepLink.shareLink')} value={shareUrl} readOnly rows={3} />
           <p className={styles.hint}>{t('common.deepLink.shareWarning')}</p>
-          {linkTooLong && <Alert type="warning" showIcon title={t('common.deepLink.linkTooLong')} />}
+          {linkTooLong && <InlineNotice type="warning" title={t('common.deepLink.linkTooLong')} />}
         </div>}
         <div className={styles.footer}>
           <Button disabled={importing} onClick={onClose}>{t('common.cancel')}</Button>

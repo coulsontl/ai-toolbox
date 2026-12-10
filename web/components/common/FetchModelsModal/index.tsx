@@ -1,6 +1,7 @@
 import React from 'react';
-import { Modal, Table, Radio, Button, Space, Typography, message, Alert, Input, Tooltip, Checkbox, Tag } from 'antd';
+import { Modal, Table, Radio, Button, Space, Typography, message, Input, Tooltip, Checkbox, Tag } from 'antd';
 import { CloudDownloadOutlined, ReloadOutlined, SearchOutlined, UndoOutlined } from '@ant-design/icons';
+import InlineNotice from '@/components/common/InlineNotice';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import type { FetchModelsModalProps, FetchedModel, ApiType, FetchModelsResponse } from './types';
@@ -357,11 +358,10 @@ const FetchModelsModal: React.FC<FetchModelsModalProps> = ({
           )}
 
           {error && (
-            <Alert
+            <InlineNotice
               type="error"
-              message={t('opencode.fetchModels.fetchFailed')}
+              title={t('opencode.fetchModels.fetchFailed')}
               description={error}
-              showIcon
               closable
               onClose={() => setError(null)}
             />

@@ -8481,7 +8481,6 @@
     },
     "commonConfigTitle": "Common config",
     "commonConfigDescription": "Only fields not owned by the gateway are editable. Fields managed by AI Toolbox are hidden and are not overwritten by this save.",
-    "commonConfigPath": "Config file",
     "commonConfigInvalidJson": "The config must be a JSON object",
     "commonConfigLoadFailed": "Failed to load the common config: {{error}}",
     "commonConfigSaveFailed": "Failed to save the common config: {{error}}"

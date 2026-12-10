@@ -1,5 +1,6 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Space, Button, Alert, message, Typography } from 'antd';
+import { Modal, Form, Input, Select, Space, Button, message, Typography } from 'antd';
+import InlineNotice from '@/components/common/InlineNotice';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import ImeSafeInput from '@/components/common/ImeSafeInput';
 import {
@@ -1399,8 +1400,8 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
         </Form.Item>
 
         {selectedProvider && (
-          <Alert
-            message={t('grok.import.importInfo')}
+          <InlineNotice
+            title={t('grok.import.importInfo')}
             description={
               <Space direction="vertical" size={4}>
                 <div>{t('grok.import.providerName')}: {selectedProvider.name}</div>
@@ -1409,7 +1410,6 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
               </Space>
             }
             type="success"
-            showIcon
             style={{ marginBottom: 16 }}
           />
         )}
@@ -1428,10 +1428,9 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
 
         {availableModels.length > 0 && (
           <>
-            <Alert
-              message={t('grok.model.selectFromProvider')}
+            <InlineNotice
+              title={t('grok.model.selectFromProvider')}
               type="info"
-              showIcon
               style={{ marginBottom: 16 }}
             />
 

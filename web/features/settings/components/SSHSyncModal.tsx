@@ -5,9 +5,10 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Modal, Switch, Select, Button, List, Space, Typography, Alert, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, Divider, theme } from 'antd';
+import { Modal, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, Divider, theme } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, ApiOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import { useSSHSync } from '@/features/settings/hooks/useSSHSync';
 import {
   isBuiltInDefaultMappingName,
@@ -904,10 +905,9 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
               </div>
             )}
             {status?.lastSyncError && (
-              <Alert
+              <InlineNotice
                 type="error"
                 title={translateSyncMessage(status.lastSyncError, 'ssh', t)}
-                showIcon
                 style={{ marginTop: 12 }}
               />
             )}

@@ -1,9 +1,10 @@
 import React from 'react';
-import { Alert, Button, Checkbox, Modal, Switch, Tooltip, message } from 'antd';
+import { Button, Checkbox, Modal, Switch, Tooltip, message } from 'antd';
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import { useSkillsStore } from '../../stores/skillsStore';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import * as api from '../../services/skillsApi';
@@ -423,11 +424,10 @@ export const SkillsAutoSyncModal: React.FC<SkillsAutoSyncModalProps> = ({
       </div>
 
       {result && (
-        <Alert
+        <InlineNotice
           className={styles.result}
           type={result.errors.length > 0 ? 'warning' : 'success'}
-          showIcon
-          message={t('skills.autoSync.runSummary', {
+          title={t('skills.autoSync.runSummary', {
             adopted: result.adopted,
             refreshed: result.refreshed,
             synced: result.synced_targets,

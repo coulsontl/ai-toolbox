@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Alert, Button, Checkbox, message } from 'antd';
+import { Modal, Button, Checkbox, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { parse as parseToml } from 'smol-toml';
 import {
@@ -9,6 +9,7 @@ import {
   saveGrokLocalConfig,
 } from '@/services/grokApi';
 import TomlEditor from '@/components/common/TomlEditor';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   getGrokIgnoredCommonConfigKeys,
   isGrokPrivacyProtectionEnabled,
@@ -190,10 +191,9 @@ const GrokCommonConfigModal: React.FC<GrokCommonConfigModalProps> = ({
     >
       <div className={styles.content}>
         {isLocalProvider && (
-          <Alert
-            message={t('grok.localConfigHint')}
+          <InlineNotice
+            title={t('grok.localConfigHint')}
             type="warning"
-            showIcon
           />
         )}
         <div className={styles.editorSection}>
@@ -213,21 +213,19 @@ const GrokCommonConfigModal: React.FC<GrokCommonConfigModalProps> = ({
             height={400}
           />
           {ignoredCommonConfigKeys.length > 0 && (
-            <Alert
-              message={t('grok.commonConfig.protectedWarningTitle')}
+            <InlineNotice
+              title={t('grok.commonConfig.protectedWarningTitle')}
               description={t('grok.commonConfig.protectedWarningDescription', {
                 keys: ignoredCommonConfigKeys.join(', '),
               })}
               type="warning"
-              showIcon
             />
           )}
         </div>
 
-        <Alert
-          message={t('grok.commonConfig.description')}
+        <InlineNotice
+          title={t('grok.commonConfig.description')}
           type="info"
-          showIcon
         />
       </div>
     </Modal>

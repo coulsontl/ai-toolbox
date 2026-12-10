@@ -1,7 +1,8 @@
 import React from 'react';
-import { Modal, Form, Button, Select, Collapse, Input, Alert } from 'antd';
+import { Modal, Form, Button, Select, Collapse, Input } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
 import { OH_MY_OPENAGENT_AGENTS } from '@/types/ohMyOpenAgent';
 import { getOpenAgentDisplayName } from '@/services/ohMyOpenAgentApi';
@@ -190,11 +191,10 @@ const OhMyOpenAgentGlobalConfigModal: React.FC<OhMyOpenAgentGlobalConfigModalPro
     >
       <div className={styles.content}>
         {isLocal && (
-          <Alert
+          <InlineNotice
             className={styles.alert}
-            message={t('opencode.ohMyOpenCode.localConfigHint')}
+            title={t('opencode.ohMyOpenCode.localConfigHint')}
             type="warning"
-            showIcon
           />
         )}
         <Form

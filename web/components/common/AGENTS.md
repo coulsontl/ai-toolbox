@@ -13,6 +13,7 @@
 - 普通 `Input` 只有在**没人从外部回写它的值**时才是 IME 安全的。若某字段的 value 会在每次按键被「清洗/派生 → `form.setFieldsValue` 回写」（Codex 的 base url / api key：`onValuesChange` → `useCodexConfigState` 的 `trim()` → effect 回写），一旦回写值与组合中间态不一致（中文输入法在中文模式下上屏英文时带的那个空格会被 `trim()` 掉），WKWebView 会像 rc-select 那条路径一样打断组合（issue #409 的残留报告）。这类字段改用 `ImeSafeInput`（`web/components/common/ImeSafeInput`，`ImeSafeAutoComplete` 也复用它）：组合期间自己持有渲染值、不把 preedit 交给表单，`compositionend` 才上报一次。**只给这类字段用，其余普通字段仍用 antd `Input`**，不要无脑全局替换。
 - Monaco 的 `editorDidMount`（`react-monaco-editor` 的 prop，`lib/editor.js`）只在挂载时调用一次，所以在 `onDidBlurEditorText` / `onDidFocusEditorText` 里注册的回调会**永久冻结**在首次渲染的闭包上；`onChange` / `options` 不受影响（react-monaco-editor 每次渲染都用 ref / effect 同步它们）。挂载期注册的编辑器回调必须在调用点经 ref 取最新 prop：`JsonEditor`（`onBlur` / `onRawBlur`）、`JsoncEditor`、`TomlEditor`、`MarkdownEditor` 均已按此转发（issue #406：OpenCode“其他配置”失焦自动保存拿到的是面板展开那一刻的配置，整份回退掉 MCP 页刚写入的 server）。**新增编辑器或给现有编辑器加挂载期回调时沿用同一模式，不要裸捕获 prop。**
 - `MarkdownEditor` 的 `fillHeight` 模式把编辑/预览区改为 `flex: 1` 撑满父容器剩余高度并隐藏 resize 拖拽条；调用方必须把它放进有确定高度的纵向 flex 容器（父级 `flex: 1; min-height: 0`），不要与 `height` / `minHeight` / `maxHeight` / `resizable` 混用。未启用时固定高度模式行为不变。
+- `InlineNotice` 是弹窗内（及被弹窗直接挂载的子组件）唯一的紧凑提示条组件，用于替代体积过大的 antd `<Alert>`（尤其是带 `description` 时 antd 的 24px 巨型图标和大内边距）。颜色全部走 `web/App.css` 中的 `--color-status-{info,warning,error,success}*` CSS 变量，不得硬编码亮/暗色；`.description` 默认 `white-space: pre-line` 以支持多行报错/列表。由 `scripts/verify-modal-alert.mjs`（`pnpm run test:modal-alert`）机械守护。
 
 ## 易错点与历史坑（Gotchas）
 

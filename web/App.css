@@ -23,8 +23,15 @@
   --color-primary: #1890ff;
 
   /* Semantic status colors */
+  --color-status-info: #0958d9;
+  --color-status-info-bg: rgba(9, 88, 217, 0.06);
+  --color-status-info-border: rgba(9, 88, 217, 0.2);
   --color-status-success: #16a34a;
+  --color-status-success-bg: rgba(22, 163, 74, 0.07);
+  --color-status-success-border: rgba(22, 163, 74, 0.24);
   --color-status-warning: #d97706;
+  --color-status-warning-bg: rgba(217, 119, 6, 0.08);
+  --color-status-warning-border: rgba(217, 119, 6, 0.26);
   --color-status-error: #dc2626;
   --color-status-error-bg: rgba(220, 38, 38, 0.08);
   --color-status-error-border: rgba(220, 38, 38, 0.28);
@@ -68,8 +75,15 @@
   --color-primary: #1668dc;
 
   /* Semantic status colors */
+  --color-status-info: #60a5fa;
+  --color-status-info-bg: rgba(96, 165, 250, 0.12);
+  --color-status-info-border: rgba(96, 165, 250, 0.28);
   --color-status-success: #22c55e;
+  --color-status-success-bg: rgba(34, 197, 94, 0.12);
+  --color-status-success-border: rgba(34, 197, 94, 0.3);
   --color-status-warning: #f59e0b;
+  --color-status-warning-bg: rgba(245, 158, 11, 0.12);
+  --color-status-warning-border: rgba(245, 158, 11, 0.3);
   --color-status-error: #f87171;
   --color-status-error-bg: rgba(248, 113, 113, 0.12);
   --color-status-error-border: rgba(248, 113, 113, 0.32);

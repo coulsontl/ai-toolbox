@@ -8478,7 +8478,6 @@
     },
     "commonConfigTitle": "通用配置",
     "commonConfigDescription": "只编辑网关未接管的字段：由 AI Toolbox 接管的字段不会显示，也不会被这里的保存覆盖。",
-    "commonConfigPath": "配置文件",
     "commonConfigInvalidJson": "配置必须是 JSON 对象",
     "commonConfigLoadFailed": "通用配置加载失败：{{error}}",
     "commonConfigSaveFailed": "通用配置保存失败：{{error}}"

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, App, Button, Input, Modal, Spin, Typography } from 'antd';
+import { App, Button, Input, Modal, Spin, Typography } from 'antd';
 import {
   CopyOutlined,
   ExportOutlined,
@@ -7,6 +7,7 @@ import {
   ScanOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import { openExternalUrl } from '@/services/appApi';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { AgentOfficialLoginStart } from '@/services/pluginAgentsApi';
@@ -178,10 +179,9 @@ const AgentOfficialLoginModal: React.FC<AgentOfficialLoginModalProps> = ({
           </div>
         ) : null}
         {detectedValue ? (
-          <Alert
+          <InlineNotice
             type="success"
-            showIcon
-            message={t('agentCli.officialAccounts.loginClipboardDetected')}
+            title={t('agentCli.officialAccounts.loginClipboardDetected')}
             description={(
               <Text code style={{ fontSize: 11, wordBreak: 'break-all' }}>
                 {detectedValue}
@@ -225,7 +225,7 @@ const AgentOfficialLoginModal: React.FC<AgentOfficialLoginModalProps> = ({
           </div>
         </div>
         {validationError || error ? (
-          <Alert type="error" showIcon message={validationError ?? error} />
+          <InlineNotice type="error" title={validationError ?? error} />
         ) : null}
         <div className={styles.footerRow}>
           {statusLine}
@@ -242,7 +242,7 @@ const AgentOfficialLoginModal: React.FC<AgentOfficialLoginModalProps> = ({
             {t('agentCli.officialAccounts.loginReopenTerminal')}
           </Button>
         </div>
-        {error ? <Alert type="error" showIcon message={error} /> : null}
+        {error ? <InlineNotice type="error" title={error} /> : null}
         <div className={styles.footerRow}>
           {statusLine}
           <Button onClick={onCancel}>{t('common.cancel')}</Button>
@@ -258,7 +258,7 @@ const AgentOfficialLoginModal: React.FC<AgentOfficialLoginModalProps> = ({
             {t('agentCli.officialAccounts.loginOpenDesktop')}
           </Button>
         </div>
-        {error ? <Alert type="error" showIcon message={error} /> : null}
+        {error ? <InlineNotice type="error" title={error} /> : null}
         <div className={styles.footerRow}>
           {statusLine}
           <Button onClick={onCancel}>{t('common.cancel')}</Button>

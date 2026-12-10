@@ -4,12 +4,12 @@ import {
   Form,
   Input,
   Select,
-  Alert,
   Button,
   Tooltip,
   Typography,
   message,
 } from 'antd';
+import InlineNotice from '@/components/common/InlineNotice';
 import { InfoCircleOutlined } from '@ant-design/icons';
 import { FileCode2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -470,10 +470,9 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
         {/* Official Provider Notice */}
         {isOfficial ? (
           <Form.Item wrapperCol={sectionWrapperCol}>
-            <Alert
+            <InlineNotice
               type="info"
-              showIcon
-              message={t('kimi.providerForm.officialNoticeTitle')}
+              title={t('kimi.providerForm.officialNoticeTitle')}
               description={t('kimi.providerForm.officialNoticeDesc')}
               style={{ marginBottom: 0 }}
             />
@@ -517,10 +516,9 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
             {/* Bundled-catalog preset hint (custom providers only). */}
             {!isOfficial && presetModels.length > 0 && (
               <Form.Item wrapperCol={sectionWrapperCol}>
-                <Alert
+                <InlineNotice
                   type="info"
-                  showIcon
-                  message={t('kimi.providerForm.presetMatch', { count: presetModels.length })}
+                  title={t('kimi.providerForm.presetMatch', { count: presetModels.length })}
                   action={
                     <Button size="small" onClick={handleImportPresetModels}>
                       {t('kimi.providerForm.presetImport')}

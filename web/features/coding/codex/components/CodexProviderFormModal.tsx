@@ -1,5 +1,6 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Space, Button, Alert, message, Typography, Switch } from 'antd';
+import { Modal, Form, Input, Select, Space, Button, message, Typography, Switch } from 'antd';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   CloudDownloadOutlined,
   EyeInvisibleOutlined,
@@ -1567,8 +1568,8 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         </Form.Item>
 
         {selectedProvider && (
-          <Alert
-            message={t('codex.import.importInfo')}
+          <InlineNotice
+            title={t('codex.import.importInfo')}
             description={
               <Space direction="vertical" size={4}>
                 <div>{t('codex.import.providerName')}: {selectedProvider.name}</div>
@@ -1577,7 +1578,6 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
               </Space>
             }
             type="success"
-            showIcon
             style={{ marginBottom: 16 }}
           />
         )}
@@ -1596,10 +1596,9 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
 
         {availableModels.length > 0 && (
           <>
-            <Alert
-              message={t('codex.model.selectFromProvider')}
+            <InlineNotice
+              title={t('codex.model.selectFromProvider')}
               type="info"
-              showIcon
               style={{ marginBottom: 16 }}
             />
 
@@ -1720,10 +1719,9 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
               {t('codex.provider.nativeMemoriesHelp')}
             </p>
             {unsupportedShape && (
-              <Alert
+              <InlineNotice
                 type="warning"
-                showIcon
-                message={t(MEMORIES_UNSUPPORTED_MESSAGE_KEYS[unsupportedShape])}
+                title={t(MEMORIES_UNSUPPORTED_MESSAGE_KEYS[unsupportedShape])}
               />
             )}
             <div className={styles.nativeMemoriesRow}>

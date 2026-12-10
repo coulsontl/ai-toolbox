@@ -1,9 +1,10 @@
 import React from 'react';
-import { Modal, InputNumber, Button, Checkbox, message, Form, Input, Space, Tooltip, Switch, Radio, Alert } from 'antd';
+import { Modal, InputNumber, Button, Checkbox, message, Form, Input, Space, Tooltip, Switch, Radio } from 'antd';
 import { FolderOpenOutlined, DeleteOutlined, PlusOutlined, ClearOutlined, ReloadOutlined, SwapOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import type { ToolInfo, CustomTool, SkillViewMode, CentralRepoPathPreview, CentralRepoScan } from '../../types';
 import * as api from '../../services/skillsApi';
 import { useSkillsStore } from '../../stores/skillsStore';
@@ -545,11 +546,10 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
             </Button>
           </Space>
           {pathWarning && (
-            <Alert
+            <InlineNotice
               className={styles.inlineAlert}
               type="warning"
-              showIcon
-              message={pathWarning}
+              title={pathWarning}
             />
           )}
           <p className={styles.hint}>{t('skills.skillsStorageHint')}</p>
@@ -921,18 +921,17 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
             </div>
 
             {pathPreview.blocking_errors.length > 0 && (
-              <Alert
+              <InlineNotice
                 type="error"
-                showIcon
-                message={t('skills.globalDir.blockingErrors')}
+                title={t('skills.globalDir.blockingErrors')}
                 description={pathPreview.blocking_errors.join('\n')}
               />
             )}
             {pathPreview.root_skill_warning && (
-              <Alert type="warning" showIcon message={pathPreview.root_skill_warning} />
+              <InlineNotice type="warning" title={pathPreview.root_skill_warning} />
             )}
             {pathPreview.path_warnings.map((warning) => (
-              <Alert key={warning} type="warning" showIcon message={warning} />
+              <InlineNotice key={warning} type="warning" title={warning} />
             ))}
 
             <div className={styles.summaryGrid}>
@@ -1049,10 +1048,9 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
             )}
 
             {pathPreview.affected_targets.length > 0 && (
-              <Alert
+              <InlineNotice
                 type="info"
-                showIcon
-                message={t('skills.globalDir.resyncHint', { count: pathPreview.affected_targets.length })}
+                title={t('skills.globalDir.resyncHint', { count: pathPreview.affected_targets.length })}
               />
             )}
           </div>
@@ -1079,13 +1077,12 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
               </div>
             </div>
             {scanResult.root_skill_warning && (
-              <Alert type="warning" showIcon message={scanResult.root_skill_warning} />
+              <InlineNotice type="warning" title={scanResult.root_skill_warning} />
             )}
             {scanResult.conflicts.length > 0 && (
-              <Alert
+              <InlineNotice
                 type="error"
-                showIcon
-                message={t('skills.globalDir.conflicts')}
+                title={t('skills.globalDir.conflicts')}
                 description={scanResult.conflicts.map((item) => `${item.name}: ${item.paths.join(', ')}`).join('\n')}
               />
             )}
@@ -1147,7 +1144,7 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
             )}
 
             {scanResult.unmanaged_detected.length === 0 && scanResult.repair_candidates.length === 0 && (
-              <Alert type="success" showIcon message={t('skills.globalDir.scanEmpty')} />
+              <InlineNotice type="success" title={t('skills.globalDir.scanEmpty')} />
             )}
           </div>
         )}

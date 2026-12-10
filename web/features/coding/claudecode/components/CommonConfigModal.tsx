@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Alert, Button, Checkbox, message } from 'antd';
+import { Modal, Button, Checkbox, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import {
   extractClaudeCommonConfigFromCurrentFile,
@@ -8,6 +8,7 @@ import {
   saveClaudeLocalConfig,
 } from '@/services/claudeCodeApi';
 import JsonEditor from '@/components/common/JsonEditor';
+import InlineNotice from '@/components/common/InlineNotice';
 import { isJsonObject } from '@/utils/json';
 import {
   COMMON_CONFIG_EXTRACT_TIMEOUT_MS,
@@ -205,10 +206,9 @@ const CommonConfigModal: React.FC<CommonConfigModalProps> = ({
     >
       <div className={styles.content}>
         {isLocalProvider && (
-          <Alert
-            message={t('claudecode.localConfigHint')}
+          <InlineNotice
+            title={t('claudecode.localConfigHint')}
             type="warning"
-            showIcon
           />
         )}
         <div className={styles.editorSection}>
@@ -263,10 +263,9 @@ const CommonConfigModal: React.FC<CommonConfigModalProps> = ({
           />
         </div>
 
-        <Alert
-          message={t('claudecode.commonConfig.combinedHint')}
+        <InlineNotice
+          title={t('claudecode.commonConfig.combinedHint')}
           type="info"
-          showIcon
         />
       </div>
     </Modal>

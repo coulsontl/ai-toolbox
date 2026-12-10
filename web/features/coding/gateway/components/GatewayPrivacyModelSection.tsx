@@ -1,7 +1,8 @@
 import React from 'react';
-import { Alert, Button, Progress, Select, Slider, Switch, Tag, Typography } from 'antd';
+import { Button, Progress, Select, Slider, Switch, Tag, Typography } from 'antd';
 import { Download, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   DEFAULT_GATEWAY_PRIVACY_MODEL,
   DEFAULT_GATEWAY_PRIVACY_MODEL_SCORE,
@@ -272,9 +273,8 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
       )}
 
       {catalogError && (
-        <Alert
+        <InlineNotice
           type="error"
-          showIcon
           title={t('gateway.privacy.model.catalogFailed', { error: catalogError })}
           action={(
             <Button size="small" disabled={disabled} onClick={() => { void refreshCatalog(); }}>
@@ -285,17 +285,15 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
       )}
 
       {catalog && catalog.errors.length > 0 && (
-        <Alert
+        <InlineNotice
           type="warning"
-          showIcon
           title={t('gateway.privacy.model.catalogErrors', { errors: catalog.errors.join('; ') })}
         />
       )}
 
       {selectedUnavailable && (
-        <Alert
+        <InlineNotice
           type="error"
-          showIcon
           title={t('gateway.privacy.model.selectedUnavailable')}
         />
       )}
@@ -306,9 +304,8 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
           : (
             <>
               {statusError && (
-                <Alert
+                <InlineNotice
                   type="error"
-                  showIcon
                   title={t('gateway.privacy.model.statusFailed', { error: statusError })}
                   action={(
                     <Button size="small" disabled={disabled} onClick={() => { void retryStatus(); }}>
@@ -333,9 +330,8 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
                     <p className={styles.helper}>{t('gateway.privacy.model.readyHint')}</p>
                   )}
                   {status.state === 'error' && status.error && !downloadError && (
-                    <Alert
+                    <InlineNotice
                       type="error"
-                      showIcon
                       title={t('gateway.privacy.model.downloadFailed', { error: status.error })}
                     />
                   )}
@@ -369,19 +365,18 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
                     </Button>
                   )}
                   {status.state === 'runtime_missing' && (
-                    <Alert
+                    <InlineNotice
                       type="warning"
-                      showIcon
                       title={t(status.runtimeDownloadSupported
                         ? 'gateway.privacy.model.runtimeUnavailable'
                         : 'gateway.privacy.model.runtimeManualRequired')}
                     />
                   )}
                   {status.state === 'ready' && !status.runtimeAvailable && (
-                    <Alert type="warning" showIcon title={t('gateway.privacy.model.runtimeUnavailable')} />
+                    <InlineNotice type="warning" title={t('gateway.privacy.model.runtimeUnavailable')} />
                   )}
                   {model.enabled && status.state !== 'ready' && !isDownloading && (
-                    <Alert type="warning" showIcon title={t('gateway.privacy.model.notReady')} />
+                    <InlineNotice type="warning" title={t('gateway.privacy.model.notReady')} />
                   )}
                 </div>
               )}
@@ -412,12 +407,11 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
             </div>
           )}
           {!selectedEntry.runtimeAvailable && (
-            <Alert type="info" showIcon title={t('gateway.privacy.model.pluginNotWired')} />
+            <InlineNotice type="info" title={t('gateway.privacy.model.pluginNotWired')} />
           )}
           {selectedEntry.state === 'error' && (
-            <Alert
+            <InlineNotice
               type="error"
-              showIcon
               title={t('gateway.privacy.model.weightsMissing')}
               description={selectedEntry.error ?? undefined}
             />
@@ -426,9 +420,8 @@ const GatewayPrivacyModelSection: React.FC<Props> = ({
       )}
 
       {downloadError && (
-        <Alert
+        <InlineNotice
           type="error"
-          showIcon
           title={t('gateway.privacy.model.downloadFailed', { error: downloadError })}
         />
       )}

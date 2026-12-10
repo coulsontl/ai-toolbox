@@ -1,6 +1,7 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Space, Button, Alert, message, Checkbox, Dropdown, Tooltip } from 'antd';
+import { Modal, Form, Input, Select, Space, Button, message, Checkbox, Dropdown, Tooltip } from 'antd';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
+import InlineNotice from '@/components/common/InlineNotice';
 import { EyeInvisibleOutlined, EyeOutlined, CloudDownloadOutlined, DownOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -1434,8 +1435,8 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
         </Form.Item>
 
         {selectedProvider && (
-          <Alert
-            message={t('claudecode.import.importInfo')}
+          <InlineNotice
+            title={t('claudecode.import.importInfo')}
             description={
               <Space orientation="vertical" size={4}>
                 <div>• {t('claudecode.import.providerName')}: {selectedProvider.name}</div>
@@ -1444,7 +1445,6 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
               </Space>
             }
             type="success"
-            showIcon
             style={{ marginBottom: 16 }}
           />
         )}
@@ -1466,10 +1466,9 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
         </Form.Item>
 
         {availableModels.length > 0 && (
-          <Alert
-            message={t('claudecode.model.selectFromProvider')}
+          <InlineNotice
+            title={t('claudecode.model.selectFromProvider')}
             type="info"
-            showIcon
             style={{ marginBottom: 16 }}
           />
         )}

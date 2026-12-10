@@ -1,7 +1,8 @@
 import React from 'react';
-import { Alert, Checkbox } from 'antd';
+import { Checkbox } from 'antd';
 import { ShieldOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
 
 interface SkipPrivacySectionProps {
@@ -38,7 +39,7 @@ const SkipPrivacySection: React.FC<SkipPrivacySectionProps> = ({ checked, onChan
       <Checkbox checked={checked} onChange={(event) => onChange(event.target.checked)}>
         {t('providerSkipPrivacy.label')}
       </Checkbox>
-      <Alert type="warning" showIcon title={t('providerSkipPrivacy.warning')} />
+      <InlineNotice type="warning" title={t('providerSkipPrivacy.warning')} />
     </ProviderConfigCollapse>
   );
 };

@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Alert,
   Button,
   Form,
   Input,
@@ -8,6 +7,7 @@ import {
   Select,
   Typography,
 } from 'antd';
+import InlineNotice from '@/components/common/InlineNotice';
 import { DownOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
@@ -235,7 +235,7 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
         </Form.Item>
         {authNotice && (
           <Form.Item label=" " colon={false}>
-            <Alert type="warning" showIcon title={authNotice} />
+            <InlineNotice type="warning" title={authNotice} />
           </Form.Item>
         )}
         {!isBuiltInChannel && (

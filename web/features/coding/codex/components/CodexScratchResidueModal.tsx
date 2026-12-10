@@ -1,6 +1,7 @@
 import React from 'react';
-import { Alert, App, Button, Checkbox, Empty, Modal, Spin, Tag, Typography } from 'antd';
+import { App, Button, Checkbox, Empty, Modal, Spin, Tag, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 
 import type {
   CodexHistorySourceMode,
@@ -206,10 +207,9 @@ const CodexScratchResidueModal: React.FC<CodexScratchResidueModalProps> = ({
           ) : null}
 
           {report && !report.unavailable && !scanComplete ? (
-            <Alert
+            <InlineNotice
               type="warning"
-              showIcon
-              message={t('codex.scratchResidue.scanIncomplete')}
+              title={t('codex.scratchResidue.scanIncomplete')}
             />
           ) : null}
 
@@ -378,10 +378,9 @@ const CodexScratchResidueModal: React.FC<CodexScratchResidueModalProps> = ({
           ) : null}
 
           {lastResult && (lastResult.failures.length > 0 || lastResult.skipped.length > 0) ? (
-            <Alert
+            <InlineNotice
               type="warning"
-              showIcon
-              message={t('codex.scratchResidue.partialHint')}
+              title={t('codex.scratchResidue.partialHint')}
               description={
                 <div className={styles.detailList}>
                   {lastResult.failures.map((failure) => (

@@ -5,9 +5,10 @@
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { Modal, Form, Switch, Select, Button, List, Space, Typography, Alert, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress } from 'antd';
+import { Modal, Form, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, CodeOutlined, FolderOpenOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import { useWSLSync } from '@/features/settings/hooks/useWSLSync';
 import { useSettingsStore } from '@/stores';
 import {
@@ -546,10 +547,9 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
       >
         <Spin spinning={loading}>
           {loadError && (
-            <Alert
+            <InlineNotice
               type="error"
-              showIcon
-              message={loadError}
+              title={loadError}
               style={{ marginBottom: 16 }}
             />
           )}
@@ -680,10 +680,9 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
                       ) : labelContent,
                       disabled,
                       children: disabled ? (
-                        <Alert
+                        <InlineNotice
                           type="info"
-                          showIcon
-                          message={getModuleDisabledReason(moduleKey)}
+                          title={getModuleDisabledReason(moduleKey)}
                         />
                       ) : renderMappingList(config?.fileMappings || [], moduleKey),
                     };
@@ -728,10 +727,9 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
                 </div>
               )}
               {status?.lastSyncError && (
-                <Alert
+                <InlineNotice
                   type="error"
-                  message={translateSyncMessage(status.lastSyncError, 'wsl', t)}
-                  showIcon
+                  title={translateSyncMessage(status.lastSyncError, 'wsl', t)}
                   style={{ marginTop: 12 }}
                 />
               )}

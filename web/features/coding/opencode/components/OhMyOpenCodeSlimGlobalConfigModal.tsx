@@ -1,6 +1,7 @@
 import React from 'react';
-import { Alert, Button, Collapse, Form, Modal, Select, message } from 'antd';
+import { Button, Collapse, Form, Modal, Select, message } from 'antd';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
 import { SLIM_AGENT_TYPES, type OhMyOpenCodeSlimGlobalConfig, type OhMyOpenCodeSlimGlobalConfigInput } from '@/types/ohMyOpenCodeSlim';
 import OhMyOpenCodeSlimCouncilForm, {
@@ -203,11 +204,10 @@ const OhMyOpenCodeSlimGlobalConfigModal: React.FC<OhMyOpenCodeSlimGlobalConfigMo
     >
       <div className={styles.content}>
         {isLocal && (
-          <Alert
+          <InlineNotice
             className={styles.alert}
-            message={t('opencode.ohMyOpenCode.localConfigHint')}
+            title={t('opencode.ohMyOpenCode.localConfigHint')}
             type="warning"
-            showIcon
           />
         )}
 

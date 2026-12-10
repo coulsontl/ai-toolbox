@@ -1,8 +1,9 @@
 import React from 'react';
-import { Alert, Button, Input, Modal, Select, Spin, Table, message } from 'antd';
+import { Button, Input, Modal, Select, Spin, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   deleteModelPricing,
   fetchRemoteModelPricing,
@@ -365,7 +366,7 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
       onCancel={onClose}
     >
       <div className={styles.content}>
-        {error ? <Alert type="error" showIcon message={error} /> : null}
+        {error ? <InlineNotice type="error" title={error} /> : null}
 
         <section className={styles.sectionCard}>
           <div className={styles.sectionHeader}>

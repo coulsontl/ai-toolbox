@@ -1,6 +1,7 @@
 import React from 'react';
-import { Alert, App, Button, Modal, Spin } from 'antd';
+import { App, Button, Modal, Spin } from 'antd';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
 import { isJsonObject } from '@/utils/json';
 import { getAgentCommonConfig, saveAgentCommonConfig } from '@/services/pluginAgentsApi';
@@ -30,7 +31,6 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [configValue, setConfigValue] = React.useState<unknown>({});
-  const [configPath, setConfigPath] = React.useState('');
   const [loadError, setLoadError] = React.useState('');
 
   const loadConfig = React.useCallback(async () => {
@@ -39,7 +39,6 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
     try {
       const config = await getAgentCommonConfig(agentId);
       setConfigValue(config.value ?? {});
-      setConfigPath(config.path);
     } catch (error) {
       setLoadError(t('agentCli.commonConfigLoadFailed', {
         error: error instanceof Error ? error.message : String(error),
@@ -100,10 +99,9 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
       {loadError ? (
         // A blocking failure replaces the editor, so it stays above it: there
         // is nothing below to explain.
-        <Alert
+        <InlineNotice
           type="error"
-          showIcon
-          message={loadError}
+          title={loadError}
           action={(
             <Button size="small" onClick={() => void loadConfig()}>
               {t('common.retry')}
@@ -125,14 +123,10 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
           </Spin>
           {/* Non-blocking explanation belongs below what it explains; above
               the editor it reads as a banner to dismiss (SOP §4.0.2). */}
-          <Alert
+          <InlineNotice
             type="info"
-            showIcon
             style={{ marginTop: 12 }}
-            message={t('agentCli.commonConfigDescription')}
-            description={configPath
-              ? `${t('agentCli.commonConfigPath')}: ${configPath}`
-              : undefined}
+            title={t('agentCli.commonConfigDescription')}
           />
         </>
       )}

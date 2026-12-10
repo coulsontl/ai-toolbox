@@ -1,8 +1,9 @@
 import React from 'react';
-import { Alert, Button, Modal } from 'antd';
+import { Button, Modal } from 'antd';
 import type { editor } from 'monaco-editor';
 import MonacoEditor from 'react-monaco-editor';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 
 import { useThemeStore } from '@/stores/themeStore';
 
@@ -69,7 +70,7 @@ const OpenCodeAgentMarkdownAdvancedModal: React.FC<OpenCodeAgentMarkdownAdvanced
             ? 'opencode.agentSettings.markdownRepairHint'
             : 'opencode.agentSettings.markdownAdvancedHint')}
         </div>
-        {error ? <Alert className={styles.error} type="error" showIcon message={error} /> : null}
+        {error ? <InlineNotice className={styles.error} type="error" title={error} /> : null}
         <MonacoEditor
           value={draft}
           language={editFullFile ? 'markdown' : 'yaml'}

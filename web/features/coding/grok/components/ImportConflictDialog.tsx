@@ -1,6 +1,7 @@
 import React from 'react';
-import { Modal, Radio, Space, Typography, Alert } from 'antd';
+import { Modal, Radio, Space, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import type { ImportConflictInfo, ImportConflictAction } from '@/types/grok';
 
 const { Text } = Typography;
@@ -55,10 +56,9 @@ const ImportConflictDialog: React.FC<ImportConflictDialogProps> = ({
       width={500}
     >
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
-        <Alert
-          message={t('grok.conflict.message', { name: conflictInfo.newProviderName })}
+        <InlineNotice
+          title={t('grok.conflict.message', { name: conflictInfo.newProviderName })}
           type="warning"
-          showIcon
         />
 
         <div>

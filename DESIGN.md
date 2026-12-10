@@ -173,6 +173,8 @@ antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-
 
 可折叠弹窗分区必须看起来像一个完整 section，而不是多个嵌套卡片。折叠内容不能只通过 `opacity`、`max-height` 或 `overflow` 隐藏后仍保留可聚焦控件。
 
+弹窗内（含被弹窗直接挂载的子组件）**禁止使用 Ant Design `<Alert>`**：antd `<Alert>` 在带 `description` 时会切换为 24px 巨型图标和大号内边距，显著侵占编辑器和表单的垂直空间；单行形态也偏松散。弹窗内的信息/警告/错误/成功提示条一律使用自绘紧凑组件 `web/components/common/InlineNotice`（14px `lucide-react` 图标、`padding: 8px 10px`、`border-radius: 6px`、`12px` 主文 + `11px` 辅助说明、全量使用 `var(--color-status-*)` 语义变量）。本规则由 `scripts/verify-modal-alert.mjs`（`pnpm run test:modal-alert`）机械守护。
+
 ## 表单
 
 弹窗表单默认优先横向布局：左侧 label，右侧输入或值。

@@ -1,6 +1,7 @@
 import React from 'react';
-import { Alert, Button, Modal } from 'antd';
+import { Button, Modal } from 'antd';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 
 import JsonEditor from '@/components/common/JsonEditor';
 import type { OpenCodeAgentConfig } from '@/types/opencode';
@@ -88,11 +89,10 @@ const OpenCodeAgentAdvancedModal: React.FC<OpenCodeAgentAdvancedModalProps> = ({
           {t('opencode.agentSettings.advancedHint')}
         </div>
         {validationKey ? (
-          <Alert
+          <InlineNotice
             className={styles.error}
             type="error"
-            showIcon
-            message={t(`opencode.agentSettings.validation.${validationKey}`)}
+            title={t(`opencode.agentSettings.validation.${validationKey}`)}
           />
         ) : null}
         <JsonEditor

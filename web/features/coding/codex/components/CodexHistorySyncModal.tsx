@@ -1,6 +1,7 @@
 import React from 'react';
-import { Alert, Button, Checkbox, Descriptions, Modal, Segmented, Space, Spin, Table, Tag, Typography, message } from 'antd';
+import { Button, Checkbox, Descriptions, Modal, Segmented, Space, Spin, Table, Tag, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import InlineNotice from '@/components/common/InlineNotice';
 import { DatabaseOutlined, FolderOpenOutlined, ReloadOutlined, SyncOutlined, UndoOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -230,7 +231,7 @@ const CodexHistorySyncModal: React.FC<CodexHistorySyncModalProps> = ({
             })}
           </span>
           {crossUpstreamSelected ? (
-            <Alert type="warning" showIcon description={t('codex.historySync.crossUpstreamWarning')} />
+            <InlineNotice type="warning" description={t('codex.historySync.crossUpstreamWarning')} />
           ) : null}
         </div>
       ),
@@ -375,7 +376,7 @@ const CodexHistorySyncModal: React.FC<CodexHistorySyncModalProps> = ({
     }
     return (
       <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <Alert type="info" showIcon description={t('codex.historySync.description')} />
+        <InlineNotice type="info" description={t('codex.historySync.description')} />
         {showSourceSwitcher ? (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <Text type="secondary">{t('codex.historySync.source')}</Text>
@@ -414,7 +415,7 @@ const CodexHistorySyncModal: React.FC<CodexHistorySyncModalProps> = ({
           />
           <Text type="secondary" style={{ fontSize: 10 }}>{t('codex.historySync.selectionHint')}</Text>
           {crossUpstreamSelected ? (
-            <Alert type="warning" showIcon description={t('codex.historySync.crossUpstreamWarning')} />
+            <InlineNotice type="warning" description={t('codex.historySync.crossUpstreamWarning')} />
           ) : null}
         </div>
         <Descriptions size="small" bordered column={2} title={t('codex.historySync.historyState')}>

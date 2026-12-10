@@ -1,11 +1,12 @@
 import React from 'react';
-import { Modal, Button, Alert, message } from 'antd';
+import { Modal, Button, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import {
   getClaudeDesktopCommonConfig,
   saveClaudeDesktopCommonConfig,
 } from '@/services/claudeDesktopApi';
 import JsonEditor from '@/components/common/JsonEditor';
+import InlineNotice from '@/components/common/InlineNotice';
 import { isJsonObject } from '@/utils/json';
 import styles from '../../claudecode/components/CommonConfigModal.module.less';
 
@@ -134,10 +135,9 @@ const ClaudeDesktopCommonConfigModal: React.FC<ClaudeDesktopCommonConfigModalPro
             placeholder={`{\n  "mcpServers": {}\n}`}
           />
         </div>
-        <Alert
-          message="此为基础配置文件（如 mcpServers 等），保存后会自动重新应用当前已应用的供应商配置。"
+        <InlineNotice
+          title="此为基础配置文件（如 mcpServers 等），保存后会自动重新应用当前已应用的供应商配置。"
           type="info"
-          showIcon
         />
       </div>
     </Modal>

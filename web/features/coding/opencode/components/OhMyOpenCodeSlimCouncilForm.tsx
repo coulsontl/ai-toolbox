@@ -1,7 +1,8 @@
 import React from 'react';
-import { Alert, Button, Collapse, Divider, Form, Input, InputNumber, Select, Switch, message } from 'antd';
+import { Button, Collapse, Divider, Form, Input, InputNumber, Select, Switch, message } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
 import type { OhMyOpenCodeSlimCouncilExecutionMode } from '@/types/ohMyOpenCodeSlim';
 import {
@@ -435,11 +436,10 @@ const OhMyOpenCodeSlimCouncilForm: React.FC<SlimCouncilFormSectionProps> = ({
               </div>
 
               {councilEnabled ? renderEnabledContent() : (
-                <Alert
+                <InlineNotice
                   className={styles.disabledState}
                   type="info"
-                  showIcon
-                  message={t('opencode.ohMyOpenCodeSlim.councilDisabledHint')}
+                  title={t('opencode.ohMyOpenCodeSlim.councilDisabledHint')}
                 />
               )}
             </div>

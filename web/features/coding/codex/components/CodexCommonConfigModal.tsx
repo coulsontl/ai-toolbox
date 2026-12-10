@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Alert, Button, Checkbox, message } from 'antd';
+import { Modal, Button, Checkbox, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { parse as parseToml } from 'smol-toml';
 import {
@@ -9,6 +9,7 @@ import {
   saveCodexLocalConfig,
 } from '@/services/codexApi';
 import TomlEditor from '@/components/common/TomlEditor';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   canToggleCodexRemoteCompaction,
   getCodexIgnoredCommonConfigKeys,
@@ -207,10 +208,9 @@ const CodexCommonConfigModal: React.FC<CodexCommonConfigModalProps> = ({
     >
       <div className={styles.content}>
         {isLocalProvider && (
-          <Alert
-            message={t('codex.localConfigHint')}
+          <InlineNotice
+            title={t('codex.localConfigHint')}
             type="warning"
-            showIcon
           />
         )}
         <div className={styles.editorSection}>
@@ -237,21 +237,19 @@ const CodexCommonConfigModal: React.FC<CodexCommonConfigModalProps> = ({
             height={400}
           />
           {ignoredCommonConfigKeys.length > 0 && (
-            <Alert
-              message={t('codex.commonConfig.protectedWarningTitle')}
+            <InlineNotice
+              title={t('codex.commonConfig.protectedWarningTitle')}
               description={t('codex.commonConfig.protectedWarningDescription', {
                 keys: ignoredCommonConfigKeys.join(', '),
               })}
               type="warning"
-              showIcon
             />
           )}
         </div>
 
-        <Alert
-          message={t('codex.commonConfig.description')}
+        <InlineNotice
+          title={t('codex.commonConfig.description')}
           type="info"
-          showIcon
         />
       </div>
     </Modal>

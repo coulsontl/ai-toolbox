@@ -1,5 +1,6 @@
 import React from 'react';
-import { Alert, Button, Form, Input, message, Modal, Select, Typography } from 'antd';
+import { Button, Form, Input, message, Modal, Select, Typography } from 'antd';
+import InlineNotice from '@/components/common/InlineNotice';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { CloudDownloadOutlined, EyeInvisibleOutlined, EyeOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
@@ -964,10 +965,9 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
           </Form.Item>
 
           {!settingsConfigValid && (
-            <Alert
+            <InlineNotice
               type="error"
-              showIcon
-              message={t('geminicli.provider.settingsConfigInvalid')}
+              title={t('geminicli.provider.settingsConfigInvalid')}
               style={{ marginBottom: 16 }}
             />
           )}

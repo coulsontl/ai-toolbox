@@ -1,7 +1,8 @@
 import React from 'react';
-import { Alert, Button, Modal, message } from 'antd';
+import { Button, Modal, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   extractGeminiCliCommonConfigFromCurrentFile,
   getGeminiCliCommonConfig,
@@ -146,10 +147,9 @@ const GeminiCliCommonConfigModal: React.FC<GeminiCliCommonConfigModalProps> = ({
       ]}
     >
       {isLocalProvider && (
-        <Alert
-          message={t('geminicli.localConfigHint')}
+        <InlineNotice
+          title={t('geminicli.localConfigHint')}
           type="warning"
-          showIcon
           style={{ marginBottom: 16 }}
         />
       )}
@@ -163,10 +163,9 @@ const GeminiCliCommonConfigModal: React.FC<GeminiCliCommonConfigModalProps> = ({
         height={400}
       />
 
-      <Alert
-        message={t('geminicli.commonConfig.description')}
+      <InlineNotice
+        title={t('geminicli.commonConfig.description')}
         type="info"
-        showIcon
         style={{ marginTop: 12 }}
       />
     </Modal>

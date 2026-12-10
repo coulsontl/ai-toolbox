@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Form, Modal, Select, Switch, Tabs, message } from 'antd';
+import { Form, Modal, Select, Switch, Tabs, message } from 'antd';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import TomlEditor from '@/components/common/TomlEditor';
 import type { KimiCommonConfig, KimiCommonConfigInput } from '@/types/kimi';
 import { buildKimiCommonConfigSubmitValues } from '../utils/commonConfigForm';
@@ -99,10 +100,9 @@ const KimiCommonConfigModal: React.FC<KimiCommonConfigModalProps> = ({
 
   const swarmTab = (
     <Form layout="vertical">
-      <Alert
+      <InlineNotice
         type="info"
-        showIcon
-        message={t('kimi.commonConfig.swarmHint')}
+        title={t('kimi.commonConfig.swarmHint')}
         style={{ marginBottom: 16 }}
       />
 
@@ -157,7 +157,7 @@ const KimiCommonConfigModal: React.FC<KimiCommonConfigModalProps> = ({
         />
       </Form.Item>
 
-      <Alert type="warning" showIcon message={t('kimi.commonConfig.swarmGatewayNote')} />
+      <InlineNotice type="warning" title={t('kimi.commonConfig.swarmGatewayNote')} />
     </Form>
   );
 

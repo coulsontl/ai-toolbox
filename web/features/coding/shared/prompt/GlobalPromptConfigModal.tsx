@@ -1,7 +1,8 @@
 import React from 'react';
-import { Alert, Button, Form, Input, Modal, Select, Typography } from 'antd';
+import { Button, Form, Input, Modal, Select, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { LOCAL_CONFIG_ID } from '../localConfig';
+import InlineNotice from '@/components/common/InlineNotice';
 import MarkdownEditor from '@/components/common/MarkdownEditor';
 import type {
   GlobalPromptConfig,
@@ -114,10 +115,9 @@ const GlobalPromptConfigModal: React.FC<GlobalPromptConfigModalProps> = ({
     >
       <div className={styles.modalBody}>
         {initialValues?.id === LOCAL_CONFIG_ID && (
-          <Alert
-            message={t('common.prompt.localConfigHint', { file: promptFileName })}
+          <InlineNotice
+            title={t('common.prompt.localConfigHint', { file: promptFileName })}
             type="warning"
-            showIcon
             style={{ marginBottom: 16 }}
           />
         )}

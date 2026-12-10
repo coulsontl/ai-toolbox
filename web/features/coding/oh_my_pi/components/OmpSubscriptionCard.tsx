@@ -1,5 +1,6 @@
 import React from 'react';
 import { Alert, Button, Modal, Space, Typography, message } from 'antd';
+import InlineNotice from '@/components/common/InlineNotice';
 import { CopyOutlined, ReloadOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
@@ -342,7 +343,7 @@ const OmpSubscriptionCard: React.FC<Props> = ({ rootPath, provider, defaultModel
         closable={!mutating}
         mask={{ closable: !mutating }}
       >
-        <Alert type="warning" showIcon title={t('ohMyPi.subscription.privateAuthWarning')} />
+        <InlineNotice type="warning" title={t('ohMyPi.subscription.privateAuthWarning')} />
         <Typography.Paragraph style={{ marginTop: 12 }}>{t('ohMyPi.subscription.importHint')}</Typography.Paragraph>
         <Typography.Text code style={{ overflowWrap: 'anywhere' }}>{rootPath}</Typography.Text>
       </Modal>
@@ -362,7 +363,7 @@ const OmpSubscriptionCard: React.FC<Props> = ({ rootPath, provider, defaultModel
         <Typography.Paragraph>{t('ohMyPi.subscription.switchHint')}</Typography.Paragraph>
         {switchTarget && <Typography.Paragraph strong style={{ overflowWrap: 'anywhere' }}>{accountLabel(switchTarget)} · {switchTarget.accountId ?? switchTarget.id}</Typography.Paragraph>}
         <Typography.Paragraph code style={{ overflowWrap: 'anywhere' }}>{rootPath}</Typography.Paragraph>
-        <Alert type="warning" showIcon title={t('ohMyPi.subscription.restartHint')} />
+        <InlineNotice type="warning" title={t('ohMyPi.subscription.restartHint')} />
       </Modal>
       <Modal
         open={loginOpen}
@@ -384,7 +385,7 @@ const OmpSubscriptionCard: React.FC<Props> = ({ rootPath, provider, defaultModel
                 () => message.error(t('common.error')),
               )}>{t('common.copy')}</Button>
             </>
-          ) : <Alert type="warning" showIcon title={t('ohMyPi.subscription.loginUnavailable')} />}
+          ) : <InlineNotice type="warning" title={t('ohMyPi.subscription.loginUnavailable')} />}
           <Typography.Paragraph type="secondary">{t('ohMyPi.subscription.credentialHint')}</Typography.Paragraph>
         </Space>
       </Modal>
