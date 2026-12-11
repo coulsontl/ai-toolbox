@@ -302,10 +302,12 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             bundle: nsis,msi
-          - platform: macos-latest
+          # macos-26 is the arm64 image; the x64 leg cross-compiles there
+          # instead of using the slower Intel runner.
+          - platform: macos-26
             target: x86_64-apple-darwin
             bundle: dmg,app
-          - platform: macos-latest
+          - platform: macos-26
             target: aarch64-apple-darwin
             bundle: dmg,app
           - platform: ubuntu-22.04
