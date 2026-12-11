@@ -129,6 +129,31 @@ windows-sys = { version = "0.61", features = [
 # Reaches the same macOS Keychain items `agy` itself writes (service
 # `gemini`, account `antigravity`).
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+# Styles the macOS status bar usage title with a negative baseline offset so
+# all-caps/numeric text aligns vertically with the template icon. Already in
+# the dependency tree via tray-icon.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSAttributedString",
+    "NSButton",
+    "NSControl",
+    "NSFont",
+    "NSResponder",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSAttributedString",
+    "NSDictionary",
+    "NSObject",
+    "NSString",
+    "NSThread",
+    "NSValue",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Secret Service entries use the `gemini:antigravity` label/attribute pair.

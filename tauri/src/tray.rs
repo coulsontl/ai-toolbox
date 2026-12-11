@@ -2760,12 +2760,69 @@ fn apply_status_bar_title<R: Runtime>(app: &AppHandle<R>, title: Option<&str>) {
     };
     match tray.set_title(title) {
         Ok(()) => {
+            // `set_title` is what updates tray-icon's cached title and the
+            // TrayTarget hit-area width, so the attributed override has to run
+            // after it. Clearing (`title == None`) needs no styling.
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(text) = title {
+                    style_macos_status_bar_title(&tray, text);
+                }
+            }
             if let Ok(mut last) = LAST_STATUS_BAR_TITLE.lock() {
                 *last = Some(title.map(str::to_string));
             }
         }
         // Leave the cache untouched so the next refresh retries.
         Err(error) => log::warn!("Failed to set the status bar usage title: {error}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn style_macos_status_bar_title(tray: &tauri::tray::TrayIcon, title: &str) {
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSBaselineOffsetAttributeName, NSFont, NSFontAttributeName};
+    use objc2_foundation::{
+        NSAttributedString, NSAttributedStringKey, NSDictionary, NSNumber, NSString,
+    };
+
+    // Negative baseline offset nudges all-caps/numeric text (e.g. `1.5M`) down
+    // by 1pt so its visual center aligns with the template icon in the menu bar.
+    const BASELINE_OFFSET_PT: f64 = -1.0;
+
+    let title = title.to_string();
+    if let Err(error) = tray.with_inner_tray_icon(move |inner| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(status_item) = inner.ns_status_item() else {
+            return;
+        };
+        let Some(button) = status_item.button(mtm) else {
+            return;
+        };
+        let font = button
+            .font()
+            .unwrap_or_else(|| NSFont::menuBarFontOfSize(0.0));
+        let offset = NSNumber::numberWithDouble(BASELINE_OFFSET_PT);
+        let keys: [&NSAttributedStringKey; 2] =
+            unsafe { [NSFontAttributeName, NSBaselineOffsetAttributeName] };
+        let values: [&AnyObject; 2] = [font.as_ref(), offset.as_ref()];
+        let attributes = NSDictionary::from_slices(&keys, &values);
+        let text = NSString::from_str(&title);
+        // SAFETY: `keys` are standard AppKit attribute keys paired with their
+        // documented value types (`NSFont` and `NSNumber`).
+        let attributed = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &text,
+                Some(&attributes),
+            )
+        };
+        button.setAttributedTitle(&attributed);
+    }) {
+        log::warn!("Failed to style the macOS status bar usage title: {error}");
     }
 }
 
