@@ -235,6 +235,11 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       return haystack.includes(needle);
     });
     return [...matched].sort((left, right) => {
+      // Disabled plugins always sink below enabled ones; name ordering applies
+      // within each group so the sort-direction toggle keeps working.
+      if (left.enabled !== right.enabled) {
+        return left.enabled ? -1 : 1;
+      }
       const leftName = left.displayName || left.packageName || left.spec;
       const rightName = right.displayName || right.packageName || right.spec;
       const order = leftName.localeCompare(rightName, i18n.language, { sensitivity: 'base' });
@@ -852,6 +857,12 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                       {plugin.displayName || plugin.packageName}
                     </span>
                     <span className={styles.rowVersion}>v{plugin.version || '—'}</span>
+                    {plugin.enabled ? null : (
+                      <span className={styles.rowDisabledTag}>
+                        <PowerOff size={11} aria-hidden="true" />
+                        <span>{t('plugins.installed.disabledTag')}</span>
+                      </span>
+                    )}
                     {unsupportedFeatures.length > 0 ? (
                       <Tooltip
                         title={(
@@ -885,11 +896,6 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                         {sourceLabel(plugin.sourceType)}
                       </span>
                     ) : null}
-                    {plugin.enabled ? null : (
-                      <span className={styles.rowDisabledTag}>
-                        {t('plugins.installed.disabledTag')}
-                      </span>
-                    )}
                     <span className={styles.rowKind}>
                       {kindIcon(category)}
                       <span>{kindLabel(category)}</span>
@@ -996,7 +1002,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                       )}
                       <button
                         type="button"
-                        className={styles.textButton}
+                        className={`${styles.textButton} ${
+                          plugin.enabled ? '' : styles.textButtonAccent
+                        }`}
                         disabled={busy}
                         onClick={() => void handleToggle(plugin, !plugin.enabled)}
                       >

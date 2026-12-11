@@ -168,8 +168,18 @@
 }
 
 .rowDisabled {
-  &:hover {
-    background: var(--pl-surface);
+  .rowIcon {
+    filter: grayscale(1);
+    opacity: 0.45;
+  }
+
+  .rowStatus {
+    opacity: 0.55;
+  }
+
+  .rowVersion,
+  .rowKind {
+    opacity: 0.7;
   }
 }
 
@@ -215,7 +225,7 @@
 }
 
 .rowNameDisabled {
-  color: var(--pl-text-secondary);
+  color: var(--pl-text-muted);
 }
 
 .rowVersion {
@@ -296,10 +306,12 @@
   display: inline-flex;
   min-height: 18px;
   align-items: center;
+  gap: 4px;
   padding: 0 6px;
+  border: 1px solid var(--pl-border-strong);
   border-radius: var(--pl-radius-tag);
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-muted);
+  background: var(--pl-surface-hover);
+  color: var(--pl-text-secondary);
   font-size: 11px;
   line-height: 16px;
   white-space: nowrap;
