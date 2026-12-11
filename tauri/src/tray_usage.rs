@@ -83,6 +83,61 @@ pub fn format_token_amount(tokens: u64) -> String {
     }
 }
 
+/// Format a token count for the macOS menu bar title.
+///
+/// At most one decimal, trailing zeros trimmed, unit adapted to magnitude:
+/// `850`, `1K`, `12.3K`, `1M`, `823.5M`, `1.2B`. Rounding to one decimal can
+/// promote a value to `1000.0` of a unit; that is shown in the next unit
+/// instead (`999_950` tokens renders as `1M`, not `1000K`).
+pub fn format_status_bar_token_amount(tokens: u64) -> String {
+    const KILO: u128 = 1_000;
+    const MEGA: u128 = 1_000_000;
+    const GIGA: u128 = 1_000_000_000;
+
+    if tokens < KILO as u64 {
+        return tokens.to_string();
+    }
+
+    let (tenths, unit) = if tokens < MEGA as u64 {
+        (scaled_tenths(tokens, KILO), 'K')
+    } else if tokens < GIGA as u64 {
+        (scaled_tenths(tokens, MEGA), 'M')
+    } else {
+        (scaled_tenths(tokens, GIGA), 'B')
+    };
+
+    let (tenths, unit) = match (unit, tenths) {
+        ('K', 10_000) => (10, 'M'),
+        ('M', 10_000) => (10, 'B'),
+        _ => (tenths, unit),
+    };
+
+    let whole = tenths / 10;
+    let fraction = tenths % 10;
+    if fraction == 0 {
+        format!("{whole}{unit}")
+    } else {
+        format!("{whole}.{fraction}{unit}")
+    }
+}
+
+/// `tokens / unit` rounded half up to one decimal, expressed in tenths.
+fn scaled_tenths(tokens: u64, unit: u128) -> u128 {
+    (u128::from(tokens) * 10 + unit / 2) / unit
+}
+
+/// The status bar title: [`format_status_bar_token_amount`] with an optional
+/// leading space. macOS needs it so the text does not touch the template
+/// icon; Linux's AppIndicator label already sits apart from the icon.
+pub fn format_status_bar_title(tokens: u64, with_leading_space: bool) -> String {
+    let amount = format_status_bar_token_amount(tokens);
+    if with_leading_space {
+        format!(" {amount}")
+    } else {
+        amount
+    }
+}
+
 /// Format the cost for the parenthesised suffix. `None` means "omit the
 /// parentheses" — the caller decides that from the rounded value, so a
 /// sub-cent day never renders as `($0.00)`.
@@ -184,6 +239,40 @@ mod tests {
         assert_eq!(format_token_amount(1_000_000_000), "1B");
         assert_eq!(format_token_amount(1_234_000_000), "1.23B");
         assert_eq!(format_token_amount(12_300_000_000), "12.3B");
+    }
+
+    #[test]
+    fn status_bar_amounts_adapt_the_unit_and_keep_at_most_one_decimal() {
+        assert_eq!(format_status_bar_token_amount(0), "0");
+        assert_eq!(format_status_bar_token_amount(850), "850");
+        assert_eq!(format_status_bar_token_amount(999), "999");
+        assert_eq!(format_status_bar_token_amount(1_000), "1K");
+        assert_eq!(format_status_bar_token_amount(1_250), "1.3K");
+        assert_eq!(format_status_bar_token_amount(12_300), "12.3K");
+        assert_eq!(format_status_bar_token_amount(999_949), "999.9K");
+        assert_eq!(format_status_bar_token_amount(1_000_000), "1M");
+        assert_eq!(format_status_bar_token_amount(823_500_000), "823.5M");
+        assert_eq!(format_status_bar_token_amount(1_000_000_000), "1B");
+        assert_eq!(format_status_bar_token_amount(1_234_000_000), "1.2B");
+        assert_eq!(format_status_bar_token_amount(12_300_000_000), "12.3B");
+    }
+
+    #[test]
+    fn status_bar_amounts_promote_a_rounded_1000_to_the_next_unit() {
+        assert_eq!(format_status_bar_token_amount(999_950), "1M");
+        assert_eq!(format_status_bar_token_amount(999_950_000), "1B");
+    }
+
+    #[test]
+    fn status_bar_title_spacing_follows_the_platform_convention() {
+        assert_eq!(format_status_bar_title(0, true), " 0");
+        assert_eq!(format_status_bar_title(823_500_000, true), " 823.5M");
+        assert_eq!(format_status_bar_title(1_234_000_000, true), " 1.2B");
+
+        // Linux's AppIndicator label already separates the icon and the text.
+        assert_eq!(format_status_bar_title(0, false), "0");
+        assert_eq!(format_status_bar_title(823_500_000, false), "823.5M");
+        assert_eq!(format_status_bar_title(1_234_000_000, false), "1.2B");
     }
 
     #[test]

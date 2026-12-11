@@ -189,6 +189,10 @@ pub async fn proxy_gateway_update_settings(
     let previous = settings::load_settings_from_sqlite_state(&sqlite_state)?;
     let saved = settings::save_settings(&sqlite_state, settings)?;
     let websocket_gate_changed = saved.codex_websocket_enabled != previous.codex_websocket_enabled;
+    // The status bar title and the usage range both live in the tray; refresh
+    // immediately instead of waiting for the periodic tick.
+    let tray_usage_changed = saved.show_usage_in_status_bar != previous.show_usage_in_status_bar
+        || saved.session_usage_enabled != previous.session_usage_enabled;
     if running {
         let mut manager = gateway_state
             .manager
@@ -213,6 +217,13 @@ pub async fn proxy_gateway_update_settings(
             Err(error) => log::warn!(
                 "Failed to project the Codex WebSocket setting onto the taken-over config: {error}"
             ),
+        }
+    }
+    // The settings are already saved; a tray refresh failure is reported as a
+    // warning rather than rolling back a valid save.
+    if tray_usage_changed {
+        if let Err(error) = crate::tray::refresh_tray_menus(&app).await {
+            log::warn!("Failed to refresh tray after updating gateway settings: {error}");
         }
     }
     Ok(saved)

@@ -249,12 +249,55 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_usage_defaults_to_off_and_round_trips_without_resetting_other_settings() {
+        // A settings record written before `show_usage_in_status_bar` existed
+        // must load with the toggle off.
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::ProxyGatewaySettings,
+                SETTINGS_ID,
+                &json!({
+                    "listen_port": 38126,
+                    "metrics_enabled": false,
+                    "session_usage_enabled": false,
+                    "app_configs": {"codex": {"streaming_first_byte_timeout_secs": 42}}
+                }),
+            )
+        })
+        .unwrap();
+
+        let mut settings = load_settings_from_sqlite_state(&db).unwrap();
+        assert!(!settings.show_usage_in_status_bar);
+
+        for enabled in [true, false, true] {
+            settings.show_usage_in_status_bar = enabled;
+            let saved = save_settings_to_sqlite_state(&db, settings).unwrap();
+            settings = load_settings_from_sqlite_state(&db).unwrap();
+            assert_eq!(settings.show_usage_in_status_bar, enabled);
+            assert_eq!(settings, saved);
+            // Unrelated settings must survive the toggle round trip.
+            assert_eq!(settings.listen_port, 38126);
+            assert!(!settings.metrics_enabled);
+            assert!(!settings.session_usage_enabled);
+            assert_eq!(
+                settings
+                    .effective_app_config(GatewayCliKey::Codex)
+                    .streaming_first_byte_timeout_secs,
+                42
+            );
+        }
+    }
+
+    #[test]
     fn missing_settings_fields_use_defaults() {
         let settings = settings_from_value(json!({})).unwrap();
         assert_eq!(settings.listen_host, "127.0.0.1");
         assert_eq!(settings.listen_port, 37123);
         assert!(settings.metrics_enabled);
         assert!(settings.session_usage_enabled);
+        assert!(!settings.show_usage_in_status_bar);
         assert!(!settings.enabled_on_startup);
         assert!(!settings.codex_websocket_enabled);
         assert!(settings.codex_compaction_native_passthrough_enabled);

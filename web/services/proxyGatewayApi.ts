@@ -152,6 +152,8 @@ export interface ProxyGatewaySettings {
   metrics_enabled: boolean;
   /** Whether locally imported CLI session usage shows up in stats and requests. */
   session_usage_enabled: boolean;
+  /** Show selected-range Token usage in the macOS/Linux status bar; hidden on Windows. */
+  show_usage_in_status_bar: boolean;
   /** Skip candidates whose model catalog does not list the requested model (issue #414). */
   skip_undeclared_models: boolean;
   store_request_body: boolean;

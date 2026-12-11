@@ -233,6 +233,15 @@ static TRAY_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 /// replaces the native popup menu (and its click subclass) on Windows, so doing
 /// it unconditionally every minute races clicks on "Quit".
 static LAST_USAGE_TEXT: Mutex<Option<String>> = Mutex::new(None);
+/// Title last applied to the status bar (macOS menu bar / Linux AppIndicator
+/// label). The outer `Option` is "an apply has happened"; the inner one is the
+/// title itself (`None` = cleared). Only written on macOS/Linux, but kept on
+/// every platform so the judgment stays testable.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+static LAST_STATUS_BAR_TITLE: Mutex<Option<Option<String>>> = Mutex::new(None);
 const TRAY_SHOW_MENU_ID: &str = "show";
 const TRAY_QUIT_MENU_ID: &str = "app_quit";
 const TRAY_LIGHTWEIGHT_MENU_ID: &str = "lightweight_mode";
@@ -990,11 +999,15 @@ pub async fn refresh_tray_usage_if_changed<R: Runtime>(app: &AppHandle<R>) -> Re
         return Ok(());
     };
     let language = effective_language(&settings.language);
-    let Some(text) = load_usage_text(app, language).await else {
+    let Some(snapshot) = load_tray_usage(app, language).await else {
         return Ok(());
     };
 
-    if usage_text_is_unchanged(&text) {
+    // `set_title` only updates the menu bar text — it does not rebuild the
+    // popup menu — so applying it is safe even while the menu is open.
+    apply_status_bar_title(app, snapshot.status_bar_title.as_deref());
+
+    if usage_text_is_unchanged(&snapshot.menu_text) {
         return Ok(());
     }
 
@@ -1124,8 +1137,11 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
     // Built first: it awaits the database, and every menu handle created below
     // is `!Send`. Holding one across this await would make the whole menu
     // future `!Send` and break every `spawn(refresh_tray_menus)` caller.
-    let usage_text = load_usage_text(app, language).await;
-    let usage_item = match usage_text.as_deref() {
+    let usage_snapshot = load_tray_usage(app, language).await;
+    let usage_item = match usage_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.menu_text.as_str())
+    {
         Some(text) => Some(
             MenuItem::with_id(
                 app,
@@ -2616,18 +2632,37 @@ async fn refresh_tray_menus_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
     // rebuilds. Recorded after `set_menu` succeeds: on failure the next tick
     // must still see a difference and retry.
     if let Ok(mut last) = LAST_USAGE_TEXT.lock() {
-        *last = usage_text;
+        *last = usage_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.menu_text.clone());
+    }
+
+    // A failed usage read leaves the title untouched instead of clearing it.
+    if let Some(snapshot) = usage_snapshot.as_ref() {
+        apply_status_bar_title(app, snapshot.status_bar_title.as_deref());
     }
 
     Ok(())
 }
 
-/// Render the "current usage" menu line: the statistics page's selected range,
-/// all CLIs combined, as `{title}  {tokens} ({cost})`.
+/// Where the usage block is rendered: the menu line, and — when the gateway
+/// setting is on — the macOS menu bar / Linux AppIndicator title.
+struct TrayUsageSnapshot {
+    menu_text: String,
+    status_bar_title: Option<String>,
+}
+
+/// Read the "current usage" block: the statistics page's selected range, all
+/// CLIs combined. The menu line is `{title}  {tokens} ({cost})`; the status bar
+/// title carries the token count alone.
 ///
 /// Returns `None` when the range or the summary cannot be read — a failed read
-/// must not render as "0M", which would read as a real zero-usage day.
-async fn load_usage_text<R: Runtime>(app: &AppHandle<R>, language: &str) -> Option<String> {
+/// must not render as "0M", which would read as a real zero-usage day, nor
+/// clear an existing status bar title.
+async fn load_tray_usage<R: Runtime>(
+    app: &AppHandle<R>,
+    language: &str,
+) -> Option<TrayUsageSnapshot> {
     let sqlite_state = (*app.state::<crate::SqliteDbState>()).clone();
     let texts = crate::tray_usage::usage_texts(language);
     let loaded = tauri::async_runtime::spawn_blocking(move || {
@@ -2645,10 +2680,16 @@ async fn load_usage_text<R: Runtime>(app: &AppHandle<R>, language: &str) -> Opti
             None,
             gateway_settings.session_usage_enabled,
         )?;
-        Ok::<_, String>((settings.gateway_usage_range, summary, start_date, end_date))
+        Ok::<_, String>((
+            settings.gateway_usage_range,
+            summary,
+            start_date,
+            end_date,
+            gateway_settings.show_usage_in_status_bar,
+        ))
     })
     .await;
-    let (selection, summary, start_date, end_date) = match loaded {
+    let (selection, summary, start_date, end_date, show_in_status_bar) = match loaded {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => {
             log::warn!("Failed to load tray usage summary: {error}");
@@ -2659,15 +2700,77 @@ async fn load_usage_text<R: Runtime>(app: &AppHandle<R>, language: &str) -> Opti
             return None;
         }
     };
-    Some(crate::tray_usage::format_usage_menu_text(
-        texts,
-        &selection,
-        summary.total_tokens,
-        &summary.total_cost_usd,
-        start_date,
-        end_date,
-    ))
+    Some(TrayUsageSnapshot {
+        menu_text: crate::tray_usage::format_usage_menu_text(
+            texts,
+            &selection,
+            summary.total_tokens,
+            &summary.total_cost_usd,
+            start_date,
+            end_date,
+        ),
+        status_bar_title: show_in_status_bar.then(|| {
+            crate::tray_usage::format_status_bar_title(
+                summary.total_tokens,
+                // macOS' status item text needs a gap from the template icon;
+                // the Linux AppIndicator label already has one.
+                cfg!(target_os = "macos"),
+            )
+        }),
+    })
 }
+
+/// Whether `next` differs from the title last applied to the status bar.
+///
+/// The outer `Option` records whether an apply has happened at all, so the
+/// first refresh writes even when the setting is off; the inner `Option` is
+/// the title itself. Turning the setting off (`Some(_)` → `None`) must also
+/// count as a change, or the old title would stay on screen forever.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+fn status_bar_title_needs_update(
+    last: &Option<Option<String>>,
+    next: Option<&str>,
+) -> bool {
+    match last {
+        None => true,
+        Some(current) => current.as_deref() != next,
+    }
+}
+
+/// Apply the status bar title, skipping redundant writes.
+///
+/// Windows has no status bar title slot and never calls `TrayIcon::set_title`.
+/// Linux support depends on the desktop environment rendering AppIndicator
+/// labels, but the call itself is harmless when it does not.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn apply_status_bar_title<R: Runtime>(app: &AppHandle<R>, title: Option<&str>) {
+    let needs_update = LAST_STATUS_BAR_TITLE
+        .lock()
+        .map(|last| status_bar_title_needs_update(&last, title))
+        .unwrap_or(true);
+    if !needs_update {
+        return;
+    }
+
+    let Some(tray) = app.try_state::<tauri::tray::TrayIcon>() else {
+        return;
+    };
+    match tray.set_title(title) {
+        Ok(()) => {
+            if let Ok(mut last) = LAST_STATUS_BAR_TITLE.lock() {
+                *last = Some(title.map(str::to_string));
+            }
+        }
+        // Leave the cache untouched so the next refresh retries.
+        Err(error) => log::warn!("Failed to set the status bar usage title: {error}"),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn apply_status_bar_title<R: Runtime>(_app: &AppHandle<R>, _title: Option<&str>) {}
 
 /// Build a model selection submenu from tray data
 async fn build_model_submenu<R: Runtime>(
@@ -4426,6 +4529,25 @@ mod tests {
         PENDING_EXIT_REQUEST.store(true, Ordering::SeqCst);
         note_exit_committed();
         assert!(!PENDING_EXIT_REQUEST.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn status_bar_title_updates_on_first_apply_and_when_the_value_changes() {
+        // First refresh always writes, including the "no title" case, so an
+        // enabling later is detected as a change.
+        assert!(status_bar_title_needs_update(&None, None));
+        assert!(status_bar_title_needs_update(&None, Some(" 1.2M")));
+
+        let applied = Some(Some(" 1.2M".to_string()));
+        assert!(!status_bar_title_needs_update(&applied, Some(" 1.2M")));
+        assert!(status_bar_title_needs_update(&applied, Some(" 1.3M")));
+
+        let cleared = Some(None);
+        assert!(!status_bar_title_needs_update(&cleared, None));
+        assert!(status_bar_title_needs_update(&cleared, Some(" 1.2M")));
+
+        // Turning the setting off must actively clear an existing title.
+        assert!(status_bar_title_needs_update(&applied, None));
     }
 
     #[test]

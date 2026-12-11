@@ -237,7 +237,10 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
   onDraftSettingsChange,
 }) => {
   const { t } = useTranslation();
-  const isWindows = React.useMemo(() => platform() === 'windows', []);
+  const currentPlatform = React.useMemo(() => platform(), []);
+  const isWindows = currentPlatform === 'windows';
+  const isLinux = currentPlatform === 'linux';
+  const supportsStatusBarUsage = currentPlatform === 'macos' || currentPlatform === 'linux';
   const [savedSettings, setSavedSettings] = React.useState<ProxyGatewaySettings | null>(null);
   const [draftSettings, setDraftSettings] = React.useState<ProxyGatewaySettings | null>(null);
   const [status, setStatus] = React.useState<ProxyGatewayStatus | null>(null);
@@ -1236,6 +1239,28 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
                   onChange={(checked) => updateDraftAndSave('session_usage_enabled', checked)}
                 />
               </FieldRow>
+              {supportsStatusBarUsage && (
+                <FieldRow
+                  label={t('settings.gateway.fields.showUsageInStatusBar')}
+                  description={t('settings.gateway.hints.showUsageInStatusBar')}
+                  help={
+                    isLinux
+                      ? t('settings.gateway.hints.showUsageInStatusBarLinuxNote')
+                      : undefined
+                  }
+                  wide
+                >
+                  <SwitchControl
+                    checked={Boolean(draftSettings.show_usage_in_status_bar)}
+                    label={
+                      draftSettings.show_usage_in_status_bar
+                        ? t('common.enabled')
+                        : t('common.disabled')
+                    }
+                    onChange={(checked) => updateDraftAndSave('show_usage_in_status_bar', checked)}
+                  />
+                </FieldRow>
+              )}
               <div className={styles.logParts} aria-label={t('settings.gateway.fields.detailStorage')}>
                 <label className={styles.checkItem}>
                   <input

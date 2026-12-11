@@ -795,6 +795,11 @@ pub struct ProxyGatewaySettings {
     /// Whether locally-imported CLI session usage (requests that bypassed the
     /// gateway) participates in usage statistics and the request list.
     pub session_usage_enabled: bool,
+    /// Show the selected usage range's token count in the status bar, next to
+    /// the tray icon. Takes effect on macOS and Linux (Linux depends on the
+    /// desktop environment rendering AppIndicator labels); Windows ignores
+    /// it. Off by default.
+    pub show_usage_in_status_bar: bool,
     pub store_request_body: bool,
     pub store_headers: bool,
     pub store_response_body: bool,
@@ -883,6 +888,7 @@ impl Default for ProxyGatewaySettings {
             request_log_level: "summary".to_string(),
             metrics_enabled: true,
             session_usage_enabled: true,
+            show_usage_in_status_bar: false,
             store_request_body: false,
             store_headers: false,
             store_response_body: false,
