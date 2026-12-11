@@ -1,10 +1,12 @@
 import React from 'react';
-import { DatePicker, Empty, Select, Table } from 'antd';
+import { DatePicker, Empty, Select, Switch, Table, Tooltip } from 'antd';
+import { platform } from '@tauri-apps/plugin-os';
 import dayjs from 'dayjs';
 import type { ColumnsType } from 'antd/es/table';
 import {
   AlertCircle,
   CalendarDays,
+  CircleHelp,
   Clock,
   DollarSign,
   FolderTree,
@@ -20,10 +22,12 @@ import {
   getProxyGatewayModelStats,
   getProxyGatewayProjectStats,
   getProxyGatewayProviderStats,
+  getProxyGatewaySettings,
   getProxyGatewayUsageSummary,
   getProxyGatewayUsageTools,
   getProxyGatewayUsageTrends,
   saveGatewayUsageRange,
+  updateProxyGatewaySettings,
   type GatewayDynamicUsageTool,
   type GatewayUsageRangeValue,
   type GatewayUsageTool,
@@ -167,6 +171,11 @@ const providerDisplayMeta = (
 
 const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKey = 0, gatewayStatus }) => {
   const { t, i18n } = useTranslation();
+  // The status bar usage toggle only exists on platforms with a supported
+  // status bar; Windows skips the control and its settings read entirely.
+  const currentPlatform = React.useMemo(() => platform(), []);
+  const isLinux = currentPlatform === 'linux';
+  const supportsStatusBarUsage = currentPlatform === 'macos' || currentPlatform === 'linux';
   const [cliFilter, setCliFilter] = React.useState<GatewayCliFilter>('all');
   const [range, setRange] = React.useState<GatewayUsageRangeSelection>({ preset: 'today' });
   // The saved range is restored before the first query so the page never
@@ -186,6 +195,10 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const [heatmapTrends, setHeatmapTrends] = React.useState<GatewayUsageTrendPoint[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [statusBarUsageEnabled, setStatusBarUsageEnabled] = React.useState(false);
+  const [statusBarUsageLoaded, setStatusBarUsageLoaded] = React.useState(false);
+  const [statusBarUsageSaving, setStatusBarUsageSaving] = React.useState(false);
+  const statusBarUsageSavingRef = React.useRef(false);
   const statisticsRequestIdRef = React.useRef(0);
   const heatmapRequestIdRef = React.useRef(0);
 
@@ -219,6 +232,29 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       disposed = true;
     };
   }, [refreshKey]);
+
+  // The status bar toggle is a secondary control: a failed read leaves it
+  // disabled instead of surfacing an error banner over the statistics page.
+  // It also never re-reads while a save is in flight, so a slow read cannot
+  // overwrite the optimistic switch state.
+  React.useEffect(() => {
+    if (!supportsStatusBarUsage || statusBarUsageSavingRef.current) {
+      return undefined;
+    }
+    let disposed = false;
+    void getProxyGatewaySettings()
+      .then((settings) => {
+        if (disposed || statusBarUsageSavingRef.current) return;
+        setStatusBarUsageEnabled(Boolean(settings.show_usage_in_status_bar));
+        setStatusBarUsageLoaded(true);
+      })
+      .catch(() => {
+        // Silent degradation: without a loaded value the switch stays disabled.
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [supportsStatusBarUsage, refreshKey]);
 
   const loadStatistics = React.useCallback(async () => {
     const requestId = ++statisticsRequestIdRef.current;
@@ -294,6 +330,32 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       // secondary view whose own range is not part of the main filter.
     }
   }, [effectiveCliKey]);
+
+  const handleToggleStatusBarUsage = async (checked: boolean) => {
+    if (statusBarUsageSavingRef.current) return;
+    const previousValue = statusBarUsageEnabled;
+    statusBarUsageSavingRef.current = true;
+    setStatusBarUsageSaving(true);
+    setStatusBarUsageEnabled(checked);
+    try {
+      // Read the latest settings right before writing: saving a stale snapshot
+      // would silently revert settings changed elsewhere (settings tab, tray).
+      const latestSettings = await getProxyGatewaySettings();
+      const savedSettings = await updateProxyGatewaySettings({
+        ...latestSettings,
+        show_usage_in_status_bar: checked,
+      });
+      setStatusBarUsageEnabled(Boolean(savedSettings.show_usage_in_status_bar));
+    } catch (saveError) {
+      setStatusBarUsageEnabled(previousValue);
+      setError(
+        t('settings.gateway.notice.saveFailed', { error: formatGatewayError(saveError) }),
+      );
+    } finally {
+      statusBarUsageSavingRef.current = false;
+      setStatusBarUsageSaving(false);
+    }
+  };
 
   // Restore the persisted range once, before the first statistics query. The
   // effect below only saves ranges the user actually picked, so this read-back
@@ -827,6 +889,40 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
         metric={heatmapMetric}
         onMetricChange={setHeatmapMetric}
       />
+
+      {supportsStatusBarUsage ? (
+        <section className={styles.statusBarSettingPanel}>
+          <div className={styles.statusBarSettingMeta}>
+            <span className={styles.statusBarSettingTitleRow}>
+              <span className={styles.statusBarSettingTitle}>
+                {t('settings.gateway.fields.showUsageInStatusBar')}
+              </span>
+              {isLinux ? (
+                <Tooltip title={t('settings.gateway.hints.showUsageInStatusBarLinuxNote')}>
+                  <button
+                    type="button"
+                    className={styles.statusBarHelpIcon}
+                    aria-label={t('settings.gateway.hints.showUsageInStatusBarLinuxNote')}
+                  >
+                    <CircleHelp size={13} aria-hidden="true" />
+                  </button>
+                </Tooltip>
+              ) : null}
+            </span>
+            <span className={styles.statusBarSettingDesc}>
+              {t('settings.gateway.hints.showUsageInStatusBar')}
+            </span>
+          </div>
+          <Switch
+            size="small"
+            checked={statusBarUsageEnabled}
+            loading={statusBarUsageSaving}
+            disabled={!statusBarUsageLoaded || statusBarUsageSaving}
+            aria-label={t('settings.gateway.fields.showUsageInStatusBar')}
+            onChange={(checked) => void handleToggleStatusBarUsage(checked)}
+          />
+        </section>
+      ) : null}
 
       <ModelPricingModal
         open={showPricingModal}

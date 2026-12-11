@@ -282,6 +282,69 @@
   padding: 12px 20px 10px;
 }
 
+/* Compact one-line setting card, matching `.chartPanel` / `.dataPanel` chrome.
+   It sits below the 365-day heatmap and stays visually secondary to the stats. */
+.statusBarSettingPanel {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 20px;
+  border-radius: 16px;
+  background: var(--color-bg-container);
+  border: 1px solid var(--color-border-card);
+  box-shadow: var(--shadow-card-sm);
+}
+
+.statusBarSettingMeta {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.statusBarSettingTitleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.statusBarSettingTitle {
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+/* Linux-only AppIndicator note. A real button keeps it keyboard reachable,
+   unlike a bare icon with a native title. */
+.statusBarHelpIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--color-text-secondary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+.statusBarSettingDesc {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
 /* Tooltip value: keep it in the normal text colour instead of inheriting the
    series colour, which made the number hard to read on the elevated surface. */
 .tooltipValue {
@@ -374,6 +437,10 @@
 
   .panelHeader {
     padding-inline: 14px;
+  }
+
+  .statusBarSettingPanel {
+    padding: 12px 14px;
   }
 }
 
