@@ -1551,6 +1551,35 @@ mod tests {
         assert!(!repair_strict_tool_history(&mut body));
     }
 
+    /// Codex maps its `persistent` reasoning tier to
+    /// `reasoning.effort="disabled"` before the request leaves the client
+    /// (openai/codex#40799). The third-party native Responses passthrough must
+    /// keep that value and the summary untouched: the continuous-work behavior
+    /// belongs to Codex, and rewriting the tier here would change its meaning.
+    #[test]
+    fn third_party_native_responses_passthrough_keeps_disabled_reasoning_effort() {
+        let mut body = json!({
+            "model": "gpt-5.6-sol",
+            "reasoning": { "effort": "disabled", "summary": "auto" },
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [ { "type": "input_text", "text": "hi" } ]
+                }
+            ]
+        });
+
+        let changed = apply_third_party_native_responses_request_compat(&mut body, None);
+
+        assert!(
+            !changed,
+            "a clean native Responses request must stay untouched"
+        );
+        assert_eq!(body["reasoning"]["effort"], "disabled");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+    }
+
     #[test]
     fn dedup_responses_function_call_arguments_keeps_last_value_and_skips_clean_strings() {
         let mut body = json!({

@@ -7,7 +7,9 @@ import { readFileSync } from 'node:fs';
 import {
   importModelsIntoCatalog,
   fillCodexCatalogModelFromPreset,
+  fromCodexCatalogModelFormValues,
   normalizeCodexCatalogModels,
+  toCodexCatalogModelFormValues,
 } from '../../../../../features/coding/codex/utils/codexCatalogModels.ts';
 import { buildCodexSettingsConfig } from '../../../../../features/coding/codex/utils/codexSettingsConfig.ts';
 import { findPresetModelById, updatePresetModels, type PresetModel } from '../../../../../constants/presetModels.ts';
@@ -213,6 +215,47 @@ test('preset reasoning supports OpenAI, Anthropic and Gemini effort fields in ca
   });
   assert.deepEqual(row.reasoningLevels, ['low', 'medium', 'high', 'max']);
   assert.equal(row.defaultReasoningLevel, 'high');
+});
+
+// Preset JSON arrives untyped at runtime; the bundled OpenCodeModelVariant
+// union has not caught up with upstream's `persistent` effort, so these
+// literals are asserted to PresetModel explicitly.
+test('preset reasoning keeps persistent out of the implicit default level', () => {
+  const row = fillCodexCatalogModelFromPreset({ model: 'persistent-model' }, {
+    id: 'persistent-model', name: 'Persistent Model', reasoning: true,
+    variants: {
+      persistent: { reasoningEffort: 'persistent' },
+      quick: { effort: 'low' },
+    },
+  } as unknown as PresetModel);
+  assert.deepEqual(row.reasoningLevels, ['low', 'persistent']);
+  assert.equal(row.defaultReasoningLevel, 'low');
+});
+
+test('persistent-only presets keep persistent as the default level', () => {
+  const row = fillCodexCatalogModelFromPreset({ model: 'persistent-only' }, {
+    id: 'persistent-only', name: 'Persistent Only', reasoning: true,
+    variants: { persistent: { reasoningEffort: 'persistent' } },
+  } as unknown as PresetModel);
+  assert.deepEqual(row.reasoningLevels, ['persistent']);
+  assert.equal(row.defaultReasoningLevel, 'persistent');
+});
+
+test('model form round-trips persistent alongside depth levels', () => {
+  const row = fromCodexCatalogModelFormValues({
+    model: 'm',
+    reasoningLevels: ['high', 'persistent'],
+    defaultReasoningLevel: 'persistent',
+  });
+  assert.deepEqual(row, {
+    model: 'm',
+    reasoningLevels: ['high', 'persistent'],
+    defaultReasoningLevel: 'persistent',
+  });
+
+  const formValues = toCodexCatalogModelFormValues(row);
+  assert.deepEqual(formValues.reasoningLevels, ['high', 'persistent']);
+  assert.equal(formValues.defaultReasoningLevel, 'persistent');
 });
 
 test('reasoning-only presets retain manual defaults while unknown models keep API names', () => {

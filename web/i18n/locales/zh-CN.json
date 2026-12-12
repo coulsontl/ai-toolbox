@@ -3653,7 +3653,7 @@
       "contextWindow": "上下文窗口",
       "contextWindowPlaceholder": "如 272000（可选）",
       "reasoningLevels": "支持的思考档位",
-      "reasoningLevelsHint": "写入 supported_reasoning_levels，决定 Codex 的思考档位菜单。",
+      "reasoningLevelsHint": "写入 supported_reasoning_levels，决定 Codex 的思考档位菜单。persistent 是持续工作模式，不是比 ultra 更高的档位。",
       "reasoningLevelsPlaceholder": "选择支持的档位",
       "defaultReasoningLevel": "默认思考档位",
       "defaultReasoningLevelHint": "写入该模型的默认档位，必须属于已选档位。",

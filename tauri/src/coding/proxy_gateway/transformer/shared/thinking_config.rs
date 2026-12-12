@@ -361,6 +361,25 @@ mod thinking_plan_tests {
         );
     }
 
+    /// Codex's `persistent` tier reaches the wire as `reasoning.effort="disabled"`
+    /// (openai/codex#40799). It is the same "no thinking" intent as `none`, so
+    /// both generations must plan it identically instead of dropping or
+    /// forwarding the raw alias.
+    #[test]
+    fn disabled_reasoning_effort_plans_like_none_on_legacy_and_adaptive_models() {
+        for model in ["claude-sonnet-4-5-20250929", "claude-opus-5-5"] {
+            assert_eq!(plan(model, "disabled"), plan(model, "none"), "{model}");
+        }
+        assert_eq!(
+            plan("claude-sonnet-4-5-20250929", "disabled"),
+            Some(AnthropicThinkingPlan::Disabled)
+        );
+        assert_eq!(
+            plan("claude-opus-5-5", "disabled"),
+            Some(AnthropicThinkingPlan::EffortOnly { effort: "low" })
+        );
+    }
+
     #[test]
     fn unknown_efforts_write_no_thinking_field() {
         assert_eq!(plan("claude-opus-5-5", "turbo"), None);

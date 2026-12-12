@@ -3656,7 +3656,7 @@
       "contextWindow": "Context window",
       "contextWindowPlaceholder": "e.g., 272000 (optional)",
       "reasoningLevels": "Supported reasoning levels",
-      "reasoningLevelsHint": "Writes supported_reasoning_levels and drives the Codex reasoning menu.",
+      "reasoningLevelsHint": "Writes supported_reasoning_levels and drives the Codex reasoning menu. persistent is a continuous work mode, not a level above ultra.",
       "reasoningLevelsPlaceholder": "Select supported levels",
       "defaultReasoningLevel": "Default reasoning level",
       "defaultReasoningLevelHint": "Default level for this model; must be one of the selected levels.",

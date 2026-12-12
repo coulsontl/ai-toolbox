@@ -9,8 +9,31 @@ export const CODEX_FALLBACK_REASONING_EFFORT = 'xhigh';
 
 /** Canonical efforts understood by the Codex catalog generator. */
 export const CODEX_REASONING_LEVELS = [
-  'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
+  'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent',
 ] as const;
+
+/**
+ * Implicit default level for a preset-filled catalog row.
+ *
+ * `persistent` is a continuous work mode, not a deeper level than `ultra`, so it
+ * must never win just by sorting last. Prefer `high`; otherwise take the deepest
+ * real level. Rows that only declare `persistent` fall back to it because it is
+ * then the only choice.
+ */
+export function pickCodexImplicitDefaultReasoningLevel(
+  levels: string[],
+): string | undefined {
+  if (levels.includes('high')) {
+    return 'high';
+  }
+  for (let index = levels.length - 1; index >= 0; index -= 1) {
+    const level = levels[index];
+    if (level !== 'persistent') {
+      return level;
+    }
+  }
+  return levels.length > 0 ? 'persistent' : undefined;
+}
 
 /** Fill empty mapping fields using the same preset rules for typing and import. */
 export function fillCodexCatalogModelFromPreset(
@@ -56,7 +79,7 @@ export function fillCodexCatalogModelFromPreset(
     if (levels.length > 0) {
       model.reasoningLevels = levels;
       if (!model.defaultReasoningLevel) {
-        model.defaultReasoningLevel = levels.includes('high') ? 'high' : levels[levels.length - 1];
+        model.defaultReasoningLevel = pickCodexImplicitDefaultReasoningLevel(levels);
       }
     }
   }

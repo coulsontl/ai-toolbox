@@ -961,6 +961,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - **非 Claude 模型名一律保持旧写法**：DeepSeek / GLM / Kimi / MiMo 等中转的 `/anthropic` 兼容端点模仿的是旧版 Messages API，不能被当成新版 Claude。判断条件是 `is_claude_model_id(model)`（模型 id 含 `claude`），不含就属于这一类；同时无签名 reasoning 剥离与无签名工具历史关闭 thinking 的降级门控也仅对 Claude 模型生效，非 Claude `/anthropic` 端点保留无签名 thinking 块且在工具续轮继续开启 thinking。
 - 目标模型匹配旧模型白名单（`LEGACY_THINKING_BUDGET_MODEL_MARKERS`，覆盖 4.5 及更早、以及 2.x/Instant）时，`reasoning_effort` 写 `thinking.type=enabled` + `budget_tokens`；`none` 写 `disabled`。
 - 其余所有 Claude 模型（4.6 起，含未来新 id）写 `thinking.type=adaptive` + `display=summarized` + `output_config.effort`；`none` 改为只写 `output_config.effort=low` 并省略 `thinking`（`EffortOnly`），因为 5.5 代拒绝 `disabled`；`adjust_thinking_plan_for_unsigned_history` 绝不把 `EffortOnly` 改写成 `Disabled`。
+- `none` / `off` / `disabled` 在 `normalize_reasoning_effort` 中是同一语义的线上别名；Codex 的 `persistent` 档位到达网关时就是 `reasoning.effort="disabled"`（openai/codex#40799），上述两条分代规则对三者一致。
 - **开启 thinking 时剥离采样参数**：Anthropic 出站只要最终 `thinking_plan` 启用思考（`Budget` 或 `Adaptive`），即剥离 `temperature` 与 `top_p`（Anthropic 端点会因两者并存报 400）；`Disabled`、`EffortOnly` 或未启用思考时照常透传。
 - **消息规范化**：Anthropic 出站会合并相邻同 role 消息（`user` 保持 `tool_result` 在文本/图片前、`assistant` 保持 `thinking`/`redacted_thinking` 在前）并裁剪末尾 assistant 文本块的尾随空白。
 - `xhigh` 在 4.6 上降级为 `high`（该代尚不支持），`minimal` 一律收敛为 `low`。
@@ -981,6 +982,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `openai_reasoning_effort_maps_to_adaptive_thinking_on_claude_4_6_and_later`（transformer kernel；覆盖 issue #437 的 adaptive 写法与 4.6 的 `xhigh` 降级）
 - `openai_reasoning_effort_maps_to_anthropic_budget_tokens_on_legacy_models`（4.5 及更早仍走旧式 budget）
 - `disabling_thinking_on_claude_5_omits_the_field_instead_of_sending_disabled`
+- `disabled_reasoning_effort_plans_like_none_on_legacy_and_adaptive_models`
 
 ### 5.16 Gemini Direct / Vertex
 
@@ -1166,6 +1168,7 @@ disabled 行为：
 - disabled 时删除顶层 `reasoning_effort`。
 - 如果 effortParam 是 `reasoning.effort`，写 `reasoning:{effort:none}`。
 - `supportsEffort=false` 时删除 `reasoning_effort`。
+- Codex 客户端的 `persistent` 档位在发出请求前已映射为 `reasoning.effort="disabled"`（openai/codex#40799）；原生 Responses 直通原样保留该值，持续工作行为由 Codex 自己处理。网关不得把任意其它档位改写成 `disabled`，也不得把 `disabled` 改写成别的档位；Chat / Anthropic / Gemini 目标继续沿用上面的既有 disabled 语义。
 
 effort 映射：
 
@@ -1206,6 +1209,9 @@ inferred provider：
 - `provider_compat_siliconflow_uses_enable_thinking_without_reasoning_effort`
 - `provider_compat_stepfun_uses_per_model_effort_tiers`
 - `provider_compat_minimax_uses_reasoning_split_and_reasoning_details_output`
+- `codex_chat_reasoning_config_maps_disabled_effort_to_disabled_thinking`
+- `codex_official_responses_compat_preserves_disabled_reasoning_effort`
+- `third_party_native_responses_passthrough_keeps_disabled_reasoning_effort`
 
 ## 7. Header、path、auth 兼容
 

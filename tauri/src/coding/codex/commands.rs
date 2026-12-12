@@ -3467,9 +3467,12 @@ struct CodexCatalogModelSpec {
     input_modalities: Option<Vec<String>>,
 }
 
-/// Canonical reasoning effort levels Codex understands, in ascending depth
-/// order, with the descriptions the official gpt-5.6 template uses. `none`
-/// disables thinking. Source: codex-rs/models-manager/models.json.
+/// Canonical reasoning effort levels Codex understands, with the descriptions
+/// the official models.json uses. `none` disables thinking. `persistent` is a
+/// continuous work mode (Codex maps ordinary requests to
+/// `reasoning.effort="disabled"`), not a depth tier above `ultra`, so it is
+/// listed last but must never be picked as an implicit default. Source:
+/// codex-rs/models-manager/models.json.
 const CODEX_REASONING_LEVEL_DESCRIPTIONS: &[(&str, &str)] = &[
     ("none", "Disable Thinking"),
     ("minimal", "Minimal reasoning"),
@@ -3482,6 +3485,7 @@ const CODEX_REASONING_LEVEL_DESCRIPTIONS: &[(&str, &str)] = &[
     ("xhigh", "Extra high reasoning depth for complex problems"),
     ("max", "Maximum reasoning depth for the hardest problems"),
     ("ultra", "Maximum reasoning with automatic task delegation"),
+    ("persistent", "Continue working until put to sleep"),
 ];
 
 fn codex_reasoning_level_description(effort: &str) -> Option<&'static str> {
@@ -3544,6 +3548,19 @@ fn codex_supported_reasoning_levels(levels: &[String]) -> Value {
     serde_json::json!(entries)
 }
 
+/// Pick the implicit default reasoning level when neither an explicit user
+/// default nor the template default applies. `persistent` is a continuous
+/// work mode, not a depth tier, so the highest real level wins; it is only
+/// used when it is the sole declared level. Empty input yields `None`.
+fn codex_implicit_default_reasoning_level<'a>(canonical: &[&'a str]) -> Option<&'a str> {
+    canonical
+        .iter()
+        .rev()
+        .find(|level| **level != "persistent")
+        .copied()
+        .or_else(|| canonical.last().copied())
+}
+
 /// Apply a per-model reasoning-level override onto a catalog entry. Returns
 /// true when the override was applied. `template_default` is the base entry's
 /// `default_reasoning_level` (from the neutral template or an official vendor
@@ -3565,14 +3582,15 @@ fn apply_codex_reasoning_level_override(
 
     // Default: explicit user value wins; otherwise keep the template default
     // when it is still supported; otherwise fall back to the highest supported
-    // level in canonical order. All candidates are validated against the
-    // canonical set so the default can never reference a dropped effort.
+    // depth (skipping `persistent`, which is a mode rather than a depth tier).
+    // All candidates are validated against the canonical set so the default
+    // can never reference a dropped effort.
     let default_level = spec
         .default_reasoning_level
         .as_deref()
         .filter(|level| canonical.contains(level))
         .or_else(|| template_default.filter(|level| canonical.contains(level)))
-        .or_else(|| canonical.last().copied());
+        .or_else(|| codex_implicit_default_reasoning_level(&canonical));
     if let Some(default_level) = default_level {
         entry_obj.insert(
             "default_reasoning_level".to_string(),
@@ -7188,6 +7206,22 @@ wire_api = "chat"
                         "displayName": "Mapped C",
                         "reasoningLevels": ["low", "high"],
                         "defaultReasoningLevel": "max"
+                    },
+                    {
+                        // `persistent` is a mode, not a depth tier → the
+                        // implicit default must land on the highest real level
+                        // instead of sorting last.
+                        "model": "mapped-d",
+                        "displayName": "Mapped D",
+                        "reasoningLevels": ["high", "persistent"]
+                    },
+                    {
+                        // Only `persistent` declared, no explicit default →
+                        // the implicit fallback still picks it because there
+                        // is no other choice.
+                        "model": "mapped-e",
+                        "displayName": "Mapped E",
+                        "reasoningLevels": ["persistent"]
                     }
                 ]
             }
@@ -7259,6 +7293,40 @@ wire_api = "chat"
                 .get("default_reasoning_level")
                 .and_then(|v| v.as_str()),
             Some("high")
+        );
+
+        // Row 3: `persistent` is declared but never wins the implicit default;
+        // the highest real level ("high") does.
+        let entry_d = &catalog["models"][3];
+        let efforts_d: Vec<&str> = entry_d["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|level| level.get("effort").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(efforts_d, vec!["high", "persistent"]);
+        assert_eq!(
+            entry_d
+                .get("default_reasoning_level")
+                .and_then(|v| v.as_str()),
+            Some("high")
+        );
+
+        // Row 4: the sole declared level is `persistent`, so it is also the
+        // only possible default.
+        let entry_e = &catalog["models"][4];
+        let efforts_e: Vec<&str> = entry_e["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|level| level.get("effort").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(efforts_e, vec!["persistent"]);
+        assert_eq!(
+            entry_e
+                .get("default_reasoning_level")
+                .and_then(|v| v.as_str()),
+            Some("persistent")
         );
     }
 
@@ -11224,7 +11292,9 @@ model = "deepseek-v4-flash"
                             "input": ["text", " "],
                             "output": ["text"]
                         },
-                        "reasoningLevels": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                        "reasoningLevels": [
+                            "low", "medium", "high", "xhigh", "max", "ultra", "persistent"
+                        ],
                         "defaultReasoningLevel": "high"
                     },
                     {
@@ -11272,7 +11342,9 @@ model = "deepseek-v4-flash"
                     "input": ["text"],
                     "output": ["text"]
                 },
-                "reasoningLevels": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                "reasoningLevels": [
+                    "low", "medium", "high", "xhigh", "max", "ultra", "persistent"
+                ],
                 "defaultReasoningLevel": "high"
             }))
         );

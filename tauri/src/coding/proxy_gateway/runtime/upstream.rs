@@ -25715,6 +25715,30 @@ data: {data}\r\n\r\n"
         assert_eq!(value["reasoning"]["summary"], "auto");
     }
 
+    /// Codex's `persistent` tier already travels as
+    /// `reasoning.effort="disabled"` (openai/codex#40799). The official
+    /// adapter may fill `reasoning.summary`, but it must never rewrite the
+    /// effort the client chose.
+    #[test]
+    fn codex_official_responses_compat_preserves_disabled_reasoning_effort() {
+        let body = json!({
+            "model": "gpt-5.6-sol",
+            "input": "hi",
+            "reasoning": { "effort": "disabled" }
+        });
+        let body = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&body).unwrap(),
+            None,
+            AiProtocol::OpenAiResponses,
+            "openai-codex",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(value["reasoning"]["effort"], "disabled");
+        assert_eq!(value["reasoning"]["summary"], "auto");
+    }
+
     #[test]
     fn codex_official_scrub_drops_unreadable_replayed_state() {
         let mut object = serde_json::Map::new();
@@ -26878,6 +26902,43 @@ data: {data}\r\n\r\n"
         assert_eq!(map_deepseek_reasoning_effort("high"), Some("high"));
         assert_eq!(map_deepseek_reasoning_effort("xhigh"), Some("high"));
         assert_eq!(map_deepseek_reasoning_effort("max"), Some("max"));
+    }
+
+    /// `disabled` is the wire spelling Codex emits for its `persistent` tier
+    /// (openai/codex#40799); on a Chat target it keeps its long-standing
+    /// "do not think" meaning instead of becoming an unrecognized effort.
+    #[test]
+    fn codex_chat_reasoning_config_maps_disabled_effort_to_disabled_thinking() {
+        let body = br#"{
+            "model":"deepseek-reasoner",
+            "reasoning_effort":"disabled",
+            "messages":[{"role":"user","content":"hi"}]
+        }"#;
+        let meta = ProviderGatewayMeta {
+            provider_type: Some("deepseek".to_string()),
+            codex_chat_reasoning: Some(CodexChatReasoningMeta {
+                supports_thinking: Some(true),
+                supports_effort: Some(true),
+                thinking_param: Some("thinking".to_string()),
+                effort_param: Some("reasoning_effort".to_string()),
+                effort_value_mode: Some("deepseek".to_string()),
+                output_format: Some("reasoning_content".to_string()),
+            }),
+            ..ProviderGatewayMeta::default()
+        };
+
+        let converted = apply_outbound_adapter_compat_for_provider(
+            body.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&converted).unwrap();
+
+        assert_eq!(value["thinking"]["type"], "disabled");
+        assert!(value.get("reasoning_effort").is_none());
+        assert!(value.get("reasoning").is_none());
     }
 
     #[test]

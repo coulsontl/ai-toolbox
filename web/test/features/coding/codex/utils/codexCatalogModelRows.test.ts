@@ -120,9 +120,12 @@ test('resolves the config.toml reasoning effort from the primary catalog row', (
     { model: 'gpt-5.5', displayName: 'GPT-5.5', defaultReasoningLevel: 'high' },
     { model: 'deepseek-v4-flash' },
     { model: 'glm-5.3', defaultReasoningLevel: '  max  ' },
+    { model: 'persistent-only', displayName: 'Persistent Only', defaultReasoningLevel: 'persistent' },
   ];
 
   assert.equal(resolveCodexDefaultReasoningEffort(catalog, 'gpt-5.5'), 'high');
+  // An explicit persistent default must be projected verbatim into config.toml.
+  assert.equal(resolveCodexDefaultReasoningEffort(catalog, 'persistent-only'), 'persistent');
   assert.equal(resolveCodexDefaultReasoningEffort(catalog, ' glm-5.3 '), 'max');
   // A main model without a declared default level falls back to xhigh.
   assert.equal(resolveCodexDefaultReasoningEffort(catalog, 'deepseek-v4-flash'), 'xhigh');

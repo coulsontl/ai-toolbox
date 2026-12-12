@@ -77,8 +77,19 @@ const PI_THINKING_LEVEL_KEYS: &[&str] =
     &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const OMP_THINKING_EFFORT_KEYS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 const GROK_REASONING_EFFORT_KEYS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+/// Keep in sync with `coding::codex::commands::CODEX_REASONING_LEVEL_DESCRIPTIONS`
+/// and `web/features/coding/codex/utils/codexCatalogModels.ts`. `persistent` is
+/// a continuous work mode, not a depth tier above `ultra`.
 const CODEX_REASONING_LEVELS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 const WORKBUDDY_REASONING_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -1059,10 +1070,17 @@ fn codex_catalog_entry(profile: &ResolvedCliModelProfile) -> Value {
     }
     if let Some(levels) = codex_reasoning_levels(profile) {
         entry.insert("reasoningLevels".to_string(), json!(levels));
+        // `persistent` is a continuous work mode, not a depth tier, so it can
+        // only be the implicit default when it is the sole declared level.
         let default_level = if levels.iter().any(|level| level == "high") {
             "high".to_string()
         } else {
-            levels[levels.len() - 1].clone()
+            levels
+                .iter()
+                .rev()
+                .find(|level| level.as_str() != "persistent")
+                .unwrap_or_else(|| levels.last().expect("levels is non-empty"))
+                .clone()
         };
         entry.insert("defaultReasoningLevel".to_string(), json!(default_level));
     }
@@ -4059,6 +4077,44 @@ mod tests {
         assert_eq!(
             kimi["capabilities"],
             json!(["image_in", "tool_use", "thinking"])
+        );
+    }
+
+    #[test]
+    fn codex_catalog_default_reasoning_level_skips_persistent_mode() {
+        let mut variants = Map::new();
+        variants.insert("low".to_string(), json!({}));
+        variants.insert("persistent".to_string(), json!({}));
+        let profile = ResolvedCliModelProfile {
+            id: "persistent-model".to_string(),
+            name: "Persistent Model".to_string(),
+            reasoning: Some(true),
+            variants: Some(variants),
+            ..Default::default()
+        };
+
+        let entry = codex_catalog_entry(&profile);
+        assert_eq!(entry["reasoningLevels"], json!(["low", "persistent"]));
+        assert_eq!(
+            entry["defaultReasoningLevel"], "low",
+            "persistent must not win the implicit default just by sorting last"
+        );
+
+        let mut variants = Map::new();
+        variants.insert("persistent".to_string(), json!({}));
+        let profile = ResolvedCliModelProfile {
+            id: "persistent-only".to_string(),
+            name: "Persistent Only".to_string(),
+            reasoning: Some(true),
+            variants: Some(variants),
+            ..Default::default()
+        };
+
+        let entry = codex_catalog_entry(&profile);
+        assert_eq!(entry["reasoningLevels"], json!(["persistent"]));
+        assert_eq!(
+            entry["defaultReasoningLevel"], "persistent",
+            "a sole persistent level is the only possible default"
         );
     }
 
