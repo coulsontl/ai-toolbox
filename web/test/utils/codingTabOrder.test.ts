@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   buildCodingTabOrder,
+  buildPluginCustomTabKey,
   isPluginAgentTabKey,
   isPluginCustomTabKey,
   isPluginDynamicTabKey,
@@ -33,6 +34,25 @@ test('isPluginDynamicTabKey matches both plugin tab families', () => {
   assert.equal(isPluginDynamicTabKey('agent:foo'), true);
   assert.equal(isPluginDynamicTabKey('tab:demo:notes'), true);
   assert.equal(isPluginDynamicTabKey('opencode'), false);
+});
+
+test('buildPluginCustomTabKey keeps Windows local-path plugin ids CSS-selector safe', () => {
+  const key = buildPluginCustomTabKey('\\\\?\\D:\\GitHub\\FanDesk\\aitoolbox-plugin', 'notes');
+
+  assert.ok(key.startsWith('tab:'));
+  assert.equal(key.includes('\\'), false);
+  assert.equal(key.includes('"'), false);
+});
+
+test('buildPluginCustomTabKey keeps existing slug keys unchanged', () => {
+  assert.equal(buildPluginCustomTabKey('demo-plugin', 'notes'), 'tab:demo-plugin:notes');
+});
+
+test('buildPluginCustomTabKey separates local-path plugins that differ by one segment', () => {
+  const first = buildPluginCustomTabKey('\\\\?\\D:\\GitHub\\FanDesk\\aitoolbox-plugin', 'notes');
+  const second = buildPluginCustomTabKey('\\\\?\\D:\\GitHub\\FanDesk\\other-plugin', 'notes');
+
+  assert.notEqual(first, second);
 });
 
 test('resolveOrderedCodingSubTabs appends plugin tabs that have no visible slot', () => {

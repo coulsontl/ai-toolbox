@@ -6,14 +6,14 @@ import type { SubTab } from '@/constants';
 import PluginPageGlyph from '@/features/coding/plugins/components/PluginPageGlyph';
 import { getPluginTabTitle } from '@/features/coding/plugins/utils/pluginFormatters';
 import { getPluginsWorkbenchPath } from '@/features/coding/plugins/utils/pluginNavigation';
-import { PLUGIN_CUSTOM_TAB_PREFIX } from '@/utils/codingTabOrder';
+import { buildPluginCustomTabKey } from '@/utils/codingTabOrder';
 
 export { isPluginCustomTabKey } from '@/utils/codingTabOrder';
 
 /** Stable top-bar key of one plugin tab. */
 export const getPluginCustomTabKey = (
   tab: Pick<RegisteredPluginTab, 'pluginId' | 'tabId'>,
-): string => `${PLUGIN_CUSTOM_TAB_PREFIX}${tab.pluginId}:${tab.tabId}`;
+): string => buildPluginCustomTabKey(tab.pluginId, tab.tabId);
 
 interface PluginCustomTabsState {
   tabs: RegisteredPluginTab[];

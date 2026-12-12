@@ -1,6 +1,16 @@
 export const PLUGIN_AGENT_TAB_PREFIX = 'agent:';
 export const PLUGIN_CUSTOM_TAB_PREFIX = 'tab:';
 
+/**
+ * Stable top-bar key of one plugin custom workbench tab. Both ids are
+ * percent-encoded so the key stays safe inside the `data-node-key` CSS
+ * attribute selector rc-tabs uses to measure tab offsets; a raw Windows
+ * local-path plugin id (`\\?\D:\...`) otherwise breaks that selector and the
+ * indicator falls back to the previous tab's position.
+ */
+export const buildPluginCustomTabKey = (pluginId: string, tabId: string): string =>
+  `${PLUGIN_CUSTOM_TAB_PREFIX}${encodeURIComponent(pluginId)}:${encodeURIComponent(tabId)}`;
+
 export const isPluginAgentTabKey = (key: string): boolean =>
   key.startsWith(PLUGIN_AGENT_TAB_PREFIX);
 
