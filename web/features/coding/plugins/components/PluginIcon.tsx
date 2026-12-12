@@ -63,6 +63,11 @@ interface PluginIconProps {
   size?: number;
   className?: string;
   /**
+   * Shown only when there is no remote icon (and none failed to load) and no
+   * brand match, replacing the default `getPluginInitials` text.
+   */
+  fallbackIcon?: React.ReactNode;
+  /**
    * Render a neutral gray mark on a plain tile instead of the brand colour.
    * Model Routes use this so brand chrome never competes with model names.
    */
@@ -310,6 +315,7 @@ const PluginIcon: React.FC<PluginIconProps> = ({
   name,
   size = 36,
   className,
+  fallbackIcon,
   monochrome = false,
 }) => {
   const [imageFailed, setImageFailed] = React.useState(false);
@@ -357,7 +363,7 @@ const PluginIcon: React.FC<PluginIconProps> = ({
           Math.round(size * 0.56),
         )
       ) : (
-        <span>{getPluginInitials(name)}</span>
+        fallbackIcon ?? <span>{getPluginInitials(name)}</span>
       )}
     </span>
   );

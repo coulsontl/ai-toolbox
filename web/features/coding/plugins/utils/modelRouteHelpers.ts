@@ -17,9 +17,17 @@ import type {
   ModelRouteTarget,
   ModelRouteTargetWhen,
   PluginModelRouteCard,
+  PluginModelRouteRecord,
   PluginModelRouteResolvedPricing,
   PluginProviderModel,
+  PluginProviderRow,
 } from '@/services';
+
+/** Must match `MODEL_ROUTER_PROVIDER_ID` in `@/services/pluginsApi`. */
+const MODEL_ROUTER_PROVIDER_ID = 'model-router';
+
+/** Must match `MODEL_ROUTER_PLUGIN_SPEC` in `@/services/pluginsApi`. */
+const MODEL_ROUTER_PLUGIN_SPEC = 'builtin:model-router';
 
 /** Built-in model developer (vendor) a route is grouped under. */
 export type ModelRouteDeveloper =
@@ -1718,4 +1726,84 @@ export function validateModelRouteTargetWhen(
     }
   }
   return null;
+}
+
+// ---- virtual model router provider row --------------------------------------
+
+/** Project one enabled route into the provider model the CLI import reads. */
+function modelRouterProviderModel(route: PluginModelRouteRecord): PluginProviderModel {
+  const card = normalizeModelRouteCard(route.modelCard);
+  return {
+    id: route.modelId,
+    name: route.displayName.trim() || route.modelId,
+    npm: '@ai-sdk/openai-compatible',
+    url: '',
+    apiId: route.modelId,
+    context: card.contextLimit ?? 0,
+    input: 0,
+    output: card.maxOutputTokens ?? 0,
+    reasoning: card.reasoning,
+    image: card.vision,
+    imageSaid: true,
+    inputs: card.inputModalities,
+    inputsSaid: true,
+    outputs: card.outputModalities,
+    outputsSaid: true,
+    temperature: card.temperature,
+    released: '',
+    variants: [],
+    free: false,
+    rate: 0,
+    rateWas: 0,
+    fast: false,
+    serviceTiers: [],
+    decides: false,
+    searches: false,
+    also: [],
+  };
+}
+
+/**
+ * Build the virtual `model-router` provider row used by the import dialog.
+ *
+ * Only routes that are enabled and still have at least one enabled upstream
+ * rule are exposed: the rest never reach the router, so importing them would
+ * produce a CLI model that always 404s. Route order is preserved. With no
+ * importable route the row is omitted entirely (`null`) so the dialog does not
+ * offer an empty channel. Values mirror the virtual row the routes view builds.
+ */
+export function buildModelRouterProviderRow(
+  routerName: string,
+  routes: readonly PluginModelRouteRecord[],
+): PluginProviderRow | null {
+  const enabledRoutes = routes.filter((route) => (
+    route.enabled && route.targets.some((target) => target.enabled)
+  ));
+  if (enabledRoutes.length === 0) {
+    return null;
+  }
+  return {
+    id: MODEL_ROUTER_PROVIDER_ID,
+    spec: MODEL_ROUTER_PLUGIN_SPEC,
+    name: routerName,
+    npm: '@ai-sdk/openai-compatible',
+    api: '',
+    methods: [],
+    single: false,
+    icon: '',
+    usage: false,
+    checkin: false,
+    calls: false,
+    renews: false,
+    renewLead: 0,
+    rotating: false,
+    options: [],
+    signedIn: false,
+    authType: '',
+    accountId: '',
+    fellBack: false,
+    listError: '',
+    accounts: [],
+    models: enabledRoutes.map(modelRouterProviderModel),
+  };
 }

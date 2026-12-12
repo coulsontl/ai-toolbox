@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CircleAlert,
   PlugZap,
+  Route,
   Search,
   TriangleAlert,
 } from 'lucide-react';
@@ -12,7 +13,9 @@ import { useNavigate } from 'react-router-dom';
 import {
   addPluginProviderToCli,
   listCustomChannels,
+  listPluginModelRoutes,
   listPluginProviders,
+  MODEL_ROUTER_PROVIDER_ID,
   type AddPluginProviderToCliResult,
   type PluginProviderRow,
 } from '@/services';
@@ -20,6 +23,7 @@ import {
   customChannelToProviderRow,
   isCustomChannelProvider,
 } from '../utils/customChannelHelpers';
+import { buildModelRouterProviderRow } from '../utils/modelRouteHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { getPluginCliPath } from '../utils/pluginCliRoutes';
 import PluginIcon from './PluginIcon';
@@ -66,9 +70,10 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
   const loadProviders = React.useCallback(async () => {
     setLoading(true);
     setLoadError(null);
-    const [pluginResult, customResult] = await Promise.allSettled([
+    const [pluginResult, customResult, routeResult] = await Promise.allSettled([
       listPluginProviders(),
       listCustomChannels(),
+      listPluginModelRoutes(),
     ]);
 
     const rows: PluginProviderRow[] = [];
@@ -87,13 +92,26 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
     } else {
       errors.push(formatPluginError(customResult.reason));
     }
+    // The model router is a virtual accountless channel: with at least one
+    // enabled route it is importable, and it stays first in the list. A failed
+    // route read only omits it; it never counts as a page-level error because
+    // the channel sources above may still have loaded.
+    if (routeResult.status === 'fulfilled') {
+      const routerRow = buildModelRouterProviderRow(
+        t('plugins.routes.virtualProviderName'),
+        routeResult.value,
+      );
+      if (routerRow) {
+        rows.unshift(routerRow);
+      }
+    }
 
     setProviders(rows);
     // One source failing must not hide the other; only a total failure is a
     // page-level error.
     setLoadError(rows.length === 0 && errors.length > 0 ? errors.join(' · ') : null);
     setLoading(false);
-  }, []);
+  }, [t]);
 
   React.useEffect(() => {
     if (!open) {
@@ -226,6 +244,9 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
                         icon={provider.icon}
                         name={provider.name || provider.id}
                         size={30}
+                        fallbackIcon={provider.id === MODEL_ROUTER_PROVIDER_ID
+                          ? <Route size={17} aria-hidden="true" />
+                          : undefined}
                       />
                       <span className={styles.providerOptionBody}>
                         <span className={styles.providerOptionName}>
