@@ -1,0 +1,1751 @@
+//! The in-process QuickJS-NG sandbox that runs declarative task scripts.
+//!
+//! Every run gets a fresh runtime: 32 MiB of memory, a 512 KiB stack and an
+//! interrupt handler that turns the task's `abort` flag into an immediate stop
+//! (including `while (true) {}`). Scripts never touch the filesystem, the
+//! environment or host processes; the only host capabilities are the small
+//! `ctx` surface built below.
+//!
+//! Network access is deny-by-default: the task's domain allow-list is checked
+//! for every URL, and even a `*` wildcard never reaches a loopback, private,
+//! link-local or unspecified address. Redirects are followed by hand (at most
+//! five hops) so each hop is re-checked, and the response body is capped at
+//! 2 MiB.
+//!
+//! The host functions are async where they need to be (`http`, `sleep`,
+//! `notify`), so the QuickJS runtime keeps servicing timers while Rust awaits
+//! I/O. A `sleep` wakes immediately when the task is stopped.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+use reqwest::Method;
+use rquickjs::function::Async;
+use rquickjs::{AsyncContext, AsyncRuntime, Function, Promise};
+use serde_json::{json, Value};
+use tokio::sync::Notify;
+use url::Url;
+
+use crate::plugins::paths::PluginPaths;
+
+use super::notify;
+use super::types::{TaskExecutionOutcome, TaskNotifySettingsRecord};
+
+const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+const STACK_LIMIT: usize = 512 * 1024;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+const MAX_STORAGE_KEYS: usize = 256;
+const MAX_STORAGE_BYTES: usize = 256 * 1024;
+const MAX_OUTPUT_CHARS: usize = 64 * 1024;
+const MAX_MESSAGE_CHARS: usize = 1000;
+const MAX_STATUS_ENTRIES: usize = 32;
+const MAX_PATCH_FORM_ENTRIES: usize = 32;
+const MAX_QR_TEXT_CHARS: usize = 4096;
+const MAX_IMAGE_DATA_URL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 256 * 1024;
+
+/// Headers the HTTP stack owns; a task may never set or forward them.
+const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// Host services a sandbox run may use for notifications.
+#[derive(Clone, Default)]
+pub struct SandboxNotifyContext {
+    pub app: Option<tauri::AppHandle>,
+    pub client: Option<reqwest::Client>,
+    pub paths: Option<PluginPaths>,
+    pub settings: Option<TaskNotifySettingsRecord>,
+}
+
+/// One sandbox execution request.
+#[derive(Clone)]
+pub struct SandboxInput {
+    pub task_id: String,
+    pub task_name: String,
+    pub plugin_id: Option<String>,
+    /// `schedule` | `manual` | `action` | `preview`.
+    pub trigger: String,
+    pub action_id: Option<String>,
+    /// Merged form values: defaults, saved values, decrypted secrets and any
+    /// draft overrides of a custom action.
+    pub form_values: BTreeMap<String, Value>,
+    pub initial_storage: BTreeMap<String, String>,
+    pub domains: Vec<String>,
+    pub declares_notify: bool,
+    pub notify_allowed: bool,
+    pub proxy_url: String,
+    pub timeout_secs: u32,
+    pub preview_mode: bool,
+    pub script_body: String,
+    pub notify: SandboxNotifyContext,
+    pub abort: Arc<AtomicBool>,
+    pub abort_notify: Arc<Notify>,
+}
+
+impl Default for SandboxInput {
+    fn default() -> Self {
+        Self {
+            task_id: String::new(),
+            task_name: String::new(),
+            plugin_id: None,
+            trigger: "manual".to_string(),
+            action_id: None,
+            form_values: BTreeMap::new(),
+            initial_storage: BTreeMap::new(),
+            domains: Vec::new(),
+            declares_notify: false,
+            notify_allowed: true,
+            proxy_url: String::new(),
+            timeout_secs: 60,
+            preview_mode: false,
+            script_body: String::new(),
+            notify: SandboxNotifyContext::default(),
+            abort: Arc::new(AtomicBool::new(false)),
+            abort_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StorageState {
+    map: BTreeMap<String, String>,
+    dirty: bool,
+}
+
+struct OutputBuffer {
+    lines: Vec<String>,
+    total_chars: usize,
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        Self {
+            lines: Vec::new(),
+            total_chars: 0,
+        }
+    }
+
+    fn push(&mut self, level: &str, message: &str) {
+        if self.total_chars >= MAX_OUTPUT_CHARS {
+            return;
+        }
+        let redacted = crate::plugins::bun_host::redact_secrets(message);
+        let line = format!("[{level}] {redacted}");
+        let remaining = MAX_OUTPUT_CHARS - self.total_chars;
+        let clipped: String = line.chars().take(remaining).collect();
+        self.total_chars += clipped.chars().count() + 1;
+        self.lines.push(clipped);
+    }
+
+    fn take(&self) -> String {
+        self.lines.join("\n")
+    }
+}
+
+#[derive(Clone)]
+struct SandboxHost {
+    task_id: String,
+    task_name: String,
+    plugin_id: String,
+    domains: Vec<String>,
+    declares_notify: bool,
+    notify_allowed: bool,
+    proxy_url: String,
+    timeout: Duration,
+    preview_mode: bool,
+    abort: Arc<AtomicBool>,
+    abort_notify: Arc<Notify>,
+    notify: SandboxNotifyContext,
+    logs: Arc<Mutex<OutputBuffer>>,
+    storage: Arc<Mutex<StorageState>>,
+}
+
+impl SandboxHost {
+    fn append_log(&self, level: &str, message: &str) {
+        if let Ok(mut buffer) = self.logs.lock() {
+            buffer.push(level, message);
+        }
+    }
+
+    fn take_logs(&self) -> String {
+        self.logs
+            .lock()
+            .map(|buffer| buffer.take())
+            .unwrap_or_default()
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.abort.load(Ordering::SeqCst)
+    }
+
+    fn storage_get(&self, key: &str) -> Result<Option<String>, String> {
+        let guard = self
+            .storage
+            .lock()
+            .map_err(|_| "The task storage lock is unavailable".to_string())?;
+        Ok(guard.map.get(key).cloned())
+    }
+
+    fn storage_set(&self, key: &str, value: &str) -> Result<(), String> {
+        if key.is_empty() || key.chars().count() > 128 {
+            return Err("Storage keys must be 1-128 characters long".to_string());
+        }
+        let mut guard = self
+            .storage
+            .lock()
+            .map_err(|_| "The task storage lock is unavailable".to_string())?;
+        if !guard.map.contains_key(key) && guard.map.len() >= MAX_STORAGE_KEYS {
+            return Err(format!("A task may store at most {MAX_STORAGE_KEYS} keys"));
+        }
+        let other_bytes: usize = guard
+            .map
+            .iter()
+            .filter(|(existing, _)| existing.as_str() != key)
+            .map(|(existing, value)| existing.len() + value.len())
+            .sum();
+        if other_bytes + key.len() + value.len() > MAX_STORAGE_BYTES {
+            return Err("The task storage exceeds its 256 KiB limit".to_string());
+        }
+        guard.map.insert(key.to_string(), value.to_string());
+        guard.dirty = true;
+        Ok(())
+    }
+
+    fn storage_delete(&self, key: &str) -> Result<(), String> {
+        let mut guard = self
+            .storage
+            .lock()
+            .map_err(|_| "The task storage lock is unavailable".to_string())?;
+        if guard.map.remove(key).is_some() {
+            guard.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn storage_keys(&self) -> Result<Vec<String>, String> {
+        let guard = self
+            .storage
+            .lock()
+            .map_err(|_| "The task storage lock is unavailable".to_string())?;
+        Ok(guard.map.keys().cloned().collect())
+    }
+
+    fn storage_snapshot(&self) -> (bool, BTreeMap<String, String>) {
+        self.storage
+            .lock()
+            .map(|guard| (guard.dirty, guard.map.clone()))
+            .unwrap_or_else(|_| (false, BTreeMap::new()))
+    }
+
+    async fn sleep_ms(&self, ms: u64) -> Result<(), String> {
+        if self.is_aborted() {
+            return Err("The task was stopped".to_string());
+        }
+        let duration = Duration::from_millis(ms.min(30_000));
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => Ok(()),
+            _ = self.abort_notify.notified() => Err("The task was stopped".to_string()),
+        }
+    }
+
+    async fn notify_send(&self, title: &str, body: &str, data: Value) -> Result<Value, String> {
+        if !self.declares_notify {
+            return Err("This task does not declare the 'tasks:notify' permission".to_string());
+        }
+        if !self.notify_allowed {
+            self.append_log("warn", "Notifications are disabled for this task; skipping");
+            return Ok(json!({ "sent": false, "reason": "disabled_by_user" }));
+        }
+        let title: String = title.trim().chars().take(120).collect();
+        let body: String = body.trim().chars().take(2000).collect();
+        if title.is_empty() && body.is_empty() {
+            return Err("The notification title and body cannot both be empty".to_string());
+        }
+        if self.preview_mode {
+            self.append_log("info", &format!("Preview notification: [{title}] {body}"));
+            return Ok(json!({ "sent": true, "preview": true }));
+        }
+        let (Some(client), Some(paths), Some(settings)) = (
+            self.notify.client.as_ref(),
+            self.notify.paths.as_ref(),
+            self.notify.settings.as_ref(),
+        ) else {
+            return Err("Notification channels are not available in this context".to_string());
+        };
+        let payload = json!({
+            "taskId": self.task_id,
+            "pluginId": self.plugin_id,
+            "extra": data,
+        });
+        let display_title = if title.is_empty() {
+            self.task_name.as_str()
+        } else {
+            title.as_str()
+        };
+        let results = tokio::select! {
+            results = notify::dispatch_notification(
+                self.notify.app.as_ref(),
+                client,
+                paths,
+                settings,
+                "task",
+                display_title,
+                &body,
+                &payload,
+            ) => results,
+            _ = self.abort_notify.notified() => return Err("The task was stopped".to_string()),
+        };
+        let mut sent_channels = Vec::new();
+        let mut errors = Vec::new();
+        for (channel, result) in results {
+            match result {
+                Ok(()) => {
+                    self.append_log("info", &format!("Notification sent via {channel}"));
+                    sent_channels.push(channel);
+                }
+                Err(error) => {
+                    self.append_log("warn", &format!("{channel} notification failed: {error}"));
+                    errors.push(format!("{channel}: {error}"));
+                }
+            }
+        }
+        Ok(json!({
+            "sent": !sent_channels.is_empty(),
+            "channels": sent_channels,
+            "errors": errors,
+        }))
+    }
+
+    /// Validate a URL against the scheme, the SSRF guard and the allow-list.
+    fn validate_url(&self, raw: &str) -> Result<Url, String> {
+        let url = Url::parse(raw.trim()).map_err(|_| format!("Invalid request URL: {raw}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("Only http and https URLs can be requested".to_string());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("URLs with embedded credentials are not allowed".to_string());
+        }
+        let host = url
+            .host_str()
+            .map(|host| {
+                host.trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase()
+            })
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| "The URL is missing a host".to_string())?;
+        if is_blocked_host(&host) {
+            return Err(format!("Host '{host}' is a loopback or private address"));
+        }
+        if self.domains.is_empty() {
+            return Err("This task declares no allowed network domains".to_string());
+        }
+        if !host_matches_allow_list(&self.domains, &host) {
+            return Err(format!(
+                "Host '{host}' is not in this task's domain allow-list"
+            ));
+        }
+        Ok(url)
+    }
+
+    /// Resolve the host and refuse any address the SSRF guard rejects. The
+    /// literal check above already covers IP URLs; this catches names that
+    /// resolve to loopback or private ranges.
+    async fn verify_public_dns(&self, url: &Url) -> Result<(), String> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| "The URL is missing a host".to_string())?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return if is_blocked_ip(ip) {
+                Err(format!(
+                    "Host '{host}' resolves to a loopback or private address"
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|error| format!("Could not resolve '{host}': {error}"))?;
+        let mut seen = false;
+        for address in addresses {
+            seen = true;
+            if is_blocked_ip(address.ip()) {
+                return Err(format!(
+                    "Host '{host}' resolves to a loopback or private address"
+                ));
+            }
+        }
+        if !seen {
+            return Err(format!("Host '{host}' did not resolve"));
+        }
+        Ok(())
+    }
+
+    fn build_http_client(&self) -> Result<reqwest::Client, String> {
+        let timeout = self
+            .timeout
+            .clamp(Duration::from_millis(1000), Duration::from_secs(60));
+        let mut builder = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(timeout);
+        let proxy = self.proxy_url.trim();
+        if !proxy.is_empty() {
+            let proxy = reqwest::Proxy::all(proxy)
+                .map_err(|error| format!("Invalid app proxy URL: {error}"))?;
+            builder = builder.proxy(proxy);
+        }
+        builder
+            .build()
+            .map_err(|error| format!("Failed to build the network client: {error}"))
+    }
+
+    async fn http_request(&self, payload: Value) -> Result<Value, String> {
+        let raw_url = payload["url"]
+            .as_str()
+            .ok_or_else(|| "The request has no url".to_string())?;
+        let mut url = self.validate_url(raw_url)?;
+        let mut method = parse_method(payload["method"].as_str())?;
+        let mut headers = forwardable_headers(payload.get("headers"));
+        let mut body = request_body(&payload)?;
+        let client = self.build_http_client()?;
+
+        let mut redirects = 0usize;
+        loop {
+            if self.is_aborted() {
+                return Err("The task was stopped".to_string());
+            }
+            self.verify_public_dns(&url).await?;
+
+            let mut builder = client
+                .request(method.clone(), url.clone())
+                .headers(headers.clone());
+            if !matches!(method, Method::GET | Method::HEAD) {
+                if let Some(bytes) = &body {
+                    builder = builder.body(bytes.clone());
+                }
+            }
+            let response = tokio::select! {
+                result = builder.send() => result.map_err(|error| describe_network_error(&error))?,
+                _ = self.abort_notify.notified() => return Err("The task was stopped".to_string()),
+            };
+
+            let status = response.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = response.headers().get(reqwest::header::LOCATION) {
+                    if redirects >= MAX_REDIRECTS {
+                        return Err(format!("Too many redirects (at most {MAX_REDIRECTS})"));
+                    }
+                    let location = location
+                        .to_str()
+                        .map_err(|_| "The redirect Location is not valid UTF-8".to_string())?;
+                    let next = url
+                        .join(location)
+                        .map_err(|error| format!("Invalid redirect target: {error}"))?;
+                    let next = self.validate_url(next.as_str())?;
+                    redirects += 1;
+                    if status.as_u16() == 303
+                        || ((status.as_u16() == 301 || status.as_u16() == 302)
+                            && method != Method::GET
+                            && method != Method::HEAD)
+                    {
+                        method = Method::GET;
+                        body = None;
+                        headers.remove(reqwest::header::CONTENT_TYPE);
+                        headers.remove(reqwest::header::CONTENT_ENCODING);
+                    }
+                    url = next;
+                    continue;
+                }
+            }
+
+            if let Some(length) = response.content_length() {
+                if length > MAX_RESPONSE_BYTES as u64 {
+                    return Err("The response body exceeds 2 MB".to_string());
+                }
+            }
+            let mut headers_map = serde_json::Map::new();
+            let mut set_cookies = Vec::new();
+            for (name, value) in response.headers() {
+                let Ok(text) = value.to_str() else { continue };
+                let key = name.as_str().to_ascii_lowercase();
+                if key == "set-cookie" {
+                    set_cookies.push(Value::String(text.to_string()));
+                }
+                if let Some(existing) = headers_map.get(&key).and_then(Value::as_str) {
+                    let combined = format!("{existing}, {text}");
+                    headers_map.insert(key, Value::String(combined));
+                } else {
+                    headers_map.insert(key, Value::String(text.to_string()));
+                }
+            }
+
+            let mut response = response;
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = tokio::select! {
+                    next = response.chunk() => next.map_err(|error| format!("Failed to read the response body: {error}"))?,
+                    _ = self.abort_notify.notified() => return Err("The task was stopped".to_string()),
+                };
+                let Some(chunk) = chunk else { break };
+                if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    return Err("The response body exceeds 2 MB".to_string());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+
+            return Ok(json!({
+                "ok": status.is_success(),
+                "status": status.as_u16(),
+                "statusText": status.canonical_reason().unwrap_or(""),
+                "url": response.url().as_str(),
+                "headers": headers_map,
+                "setCookies": set_cookies,
+                "body": String::from_utf8_lossy(&bytes).into_owned(),
+            }));
+        }
+    }
+}
+
+fn describe_network_error(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "the request timed out"
+    } else if error.is_connect() {
+        "the connection failed"
+    } else if error.is_request() {
+        "the request could not be built or sent"
+    } else {
+        "the network request failed"
+    }
+}
+
+fn parse_method(raw: Option<&str>) -> Result<Method, String> {
+    let method = raw.unwrap_or("GET").trim().to_ascii_uppercase();
+    match method.as_str() {
+        "GET" => Ok(Method::GET),
+        "POST" => Ok(Method::POST),
+        "PUT" => Ok(Method::PUT),
+        "PATCH" => Ok(Method::PATCH),
+        "DELETE" => Ok(Method::DELETE),
+        "HEAD" => Ok(Method::HEAD),
+        _ => Err(format!("Unsupported HTTP method '{method}'")),
+    }
+}
+
+fn forwardable_headers(raw: Option<&Value>) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    let Some(object) = raw.and_then(Value::as_object) else {
+        return map;
+    };
+    for (name, value) in object {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        let Ok(name) = HeaderName::from_bytes(lower.as_bytes()) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Null => continue,
+            _ => value.to_string(),
+        };
+        let Ok(value) = HeaderValue::from_str(&text) else {
+            continue;
+        };
+        map.insert(name, value);
+    }
+    map
+}
+
+fn request_body(payload: &Value) -> Result<Option<Vec<u8>>, String> {
+    match payload.get("body") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            if text.len() > MAX_REQUEST_BYTES {
+                return Err("The request body exceeds 2 MB".to_string());
+            }
+            Ok(Some(text.as_bytes().to_vec()))
+        }
+        Some(other) => {
+            let text = other.to_string();
+            if text.len() > MAX_REQUEST_BYTES {
+                return Err("The request body exceeds 2 MB".to_string());
+            }
+            Ok(Some(text.into_bytes()))
+        }
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+/// Whether `host` matches one allow-list entry. `*` matches any public host
+/// (the SSRF guard still runs first); `*.example.com` matches subdomains but
+/// not the bare domain.
+pub fn host_matches_allow_list(allow_list: &[String], host: &str) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return false;
+    }
+    allow_list.iter().any(|entry| {
+        let entry = normalize_host(entry);
+        if entry == "*" {
+            true
+        } else if let Some(domain) = entry.strip_prefix("*.") {
+            !domain.is_empty()
+                && host.len() > domain.len() + 1
+                && host.ends_with(&format!(".{domain}"))
+        } else {
+            host == entry
+        }
+    })
+}
+
+fn is_blocked_host(host: &str) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => is_blocked_ip(ip),
+        Err(_) => false,
+    }
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_v4(v4);
+            }
+            let segment = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segment & 0xfe00) == 0xfc00
+                || (segment & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+}
+
+/// The Rust half of `ctx.crypto`.
+fn crypto_helper(operation: &str, first: &str, second: &str) -> Result<String, String> {
+    match operation {
+        "md5" => Ok(hex::encode(md5::compute(first.as_bytes()).0)),
+        "sha1" => Ok(hex::encode(ring::digest::digest(
+            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            first.as_bytes(),
+        ))),
+        "sha256" => {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(first.as_bytes());
+            Ok(hex::encode(hasher.finalize()))
+        }
+        "hmacSha256" => {
+            use ring::hmac;
+            let key = hmac::Key::new(hmac::HMAC_SHA256, first.as_bytes());
+            let tag = hmac::sign(&key, second.as_bytes());
+            Ok(hex::encode(tag.as_ref()))
+        }
+        "base64Encode" => Ok(BASE64.encode(first.as_bytes())),
+        "base64Decode" => {
+            let bytes = BASE64
+                .decode(first.trim())
+                .map_err(|_| "The base64 input is invalid".to_string())?;
+            String::from_utf8(bytes)
+                .map_err(|_| "The decoded base64 is not valid UTF-8".to_string())
+        }
+        "randomHex" => {
+            use ring::rand::{SecureRandom, SystemRandom};
+            let length = first.trim().parse::<usize>().unwrap_or(16).clamp(1, 64);
+            let mut buffer = vec![0u8; length];
+            SystemRandom::new()
+                .fill(&mut buffer)
+                .map_err(|_| "Failed to generate random bytes".to_string())?;
+            Ok(hex::encode(buffer))
+        }
+        _ => Err(format!("Unsupported crypto operation: {operation}")),
+    }
+}
+
+const JS_BOOTSTRAP: &str = r#"
+(() => {
+  const hostHttp = globalThis.__host_http;
+  const hostSleep = globalThis.__host_sleep;
+  const hostNotify = globalThis.__host_notify;
+  const hostLog = globalThis.__host_log;
+  const hostStorageGet = globalThis.__host_storage_get;
+  const hostStorageSet = globalThis.__host_storage_set;
+  const hostStorageDel = globalThis.__host_storage_del;
+  const hostStorageKeys = globalThis.__host_storage_keys;
+  const hostCrypto = globalThis.__host_crypto;
+  delete globalThis.__host_http;
+  delete globalThis.__host_sleep;
+  delete globalThis.__host_notify;
+  delete globalThis.__host_log;
+  delete globalThis.__host_storage_get;
+  delete globalThis.__host_storage_set;
+  delete globalThis.__host_storage_del;
+  delete globalThis.__host_storage_keys;
+  delete globalThis.__host_crypto;
+
+  function printable(value) {
+    if (typeof value === 'string') return value;
+    if (value instanceof Error) return value.stack || value.message || String(value);
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
+  function logLine(level, args) {
+    try { hostLog(level, args.map(printable).join(' ')); } catch {}
+  }
+  const logger = Object.freeze({
+    log: (...args) => logLine('log', args),
+    info: (...args) => logLine('info', args),
+    warn: (...args) => logLine('warn', args),
+    error: (...args) => logLine('error', args),
+  });
+  Object.defineProperty(globalThis, 'console', { value: logger, writable: false, configurable: false });
+
+  class SandboxResponse {
+    constructor(raw) {
+      this.ok = Boolean(raw.ok);
+      this.status = Number(raw.status || 0);
+      this.statusText = String(raw.statusText || '');
+      this.url = String(raw.url || '');
+      this.headers = Object.freeze({ ...(raw.headers || {}) });
+      this.setCookies = Object.freeze(Array.isArray(raw.setCookies) ? raw.setCookies.map(String) : []);
+      this.body = String(raw.body || '');
+      Object.freeze(this);
+    }
+    async text() { return this.body; }
+    async json() { return JSON.parse(this.body); }
+  }
+
+  function normalizeBody(body) {
+    if (body === undefined || body === null) return null;
+    if (typeof body === 'string') return body;
+    try { return JSON.stringify(body); } catch { return String(body); }
+  }
+
+  async function doRequest(url, init = {}) {
+    const req = {
+      url: String(url),
+      method: String((init && init.method) || 'GET'),
+      headers: init && typeof init.headers === 'object' && init.headers !== null ? init.headers : {},
+      body: normalizeBody(init ? init.body : undefined),
+    };
+    const raw = await hostHttp(JSON.stringify(req));
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.__err) throw new Error(parsed.__err);
+    return new SandboxResponse(parsed);
+  }
+
+  async function doSleep(ms) {
+    const message = await hostSleep(Number(ms) || 0);
+    if (message) throw new Error(message);
+  }
+
+  Object.defineProperty(globalThis, 'fetch', {
+    value: (url, init) => doRequest(url, init),
+    writable: false,
+    configurable: false,
+  });
+  Object.defineProperty(globalThis, 'sleep', {
+    value: (ms) => doSleep(ms),
+    writable: false,
+    configurable: false,
+  });
+
+  function unwrapSync(raw) {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.__err) throw new Error(parsed.__err);
+    return parsed.v;
+  }
+
+  const httpHelper = Object.freeze({
+    request: (url, init) => doRequest(url, init),
+    get: (url, init = {}) => doRequest(url, { ...init, method: 'GET' }),
+    post: (url, body, init = {}) => {
+      const headers = { ...(init && init.headers ? init.headers : {}) };
+      if (body !== undefined && body !== null && typeof body !== 'string' && !Object.keys(headers).some((key) => key.toLowerCase() === 'content-type')) {
+        headers['Content-Type'] = 'application/json';
+      }
+      return doRequest(url, { ...init, method: 'POST', headers, body });
+    },
+    put: (url, body, init = {}) => doRequest(url, { ...init, method: 'PUT', body }),
+    patch: (url, body, init = {}) => doRequest(url, { ...init, method: 'PATCH', body }),
+    delete: (url, init = {}) => doRequest(url, { ...init, method: 'DELETE' }),
+    async getText(url, init = {}) {
+      const response = await doRequest(url, { ...init, method: 'GET' });
+      return response.body;
+    },
+    async getJson(url, init = {}) {
+      const response = await doRequest(url, { ...init, method: 'GET' });
+      return JSON.parse(response.body);
+    },
+    async postJson(url, body, init = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(init && init.headers ? init.headers : {}) };
+      const response = await doRequest(url, { ...init, method: 'POST', headers, body });
+      return JSON.parse(response.body);
+    },
+  });
+
+  const storageHelper = Object.freeze({
+    async get(key) { return unwrapSync(hostStorageGet(String(key))); },
+    async set(key, value) {
+      const text = typeof value === 'string' ? value : JSON.stringify(value);
+      unwrapSync(hostStorageSet(String(key), text));
+    },
+    async delete(key) { unwrapSync(hostStorageDel(String(key))); },
+    async keys() { return unwrapSync(hostStorageKeys()); },
+  });
+
+  const notifyHelper = Object.freeze({
+    async send(title, body, data = null) {
+      const raw = await hostNotify(JSON.stringify({ title: String(title || ''), body: String(body || ''), data }));
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.__err) throw new Error(parsed.__err);
+      return parsed;
+    },
+  });
+
+  const cryptoHelper = Object.freeze({
+    md5: (value) => unwrapSync(hostCrypto('md5', String(value ?? ''), '')),
+    sha1: (value) => unwrapSync(hostCrypto('sha1', String(value ?? ''), '')),
+    sha256: (value) => unwrapSync(hostCrypto('sha256', String(value ?? ''), '')),
+    hmacSha256: (key, message) => unwrapSync(hostCrypto('hmacSha256', String(key ?? ''), String(message ?? ''))),
+    base64Encode: (value) => unwrapSync(hostCrypto('base64Encode', String(value ?? ''), '')),
+    base64Decode: (value) => unwrapSync(hostCrypto('base64Decode', String(value ?? ''), '')),
+    randomHex: (length = 16) => unwrapSync(hostCrypto('randomHex', String(length), '')),
+  });
+
+  globalThis.__buildCtx = (metaJson) => {
+    const meta = JSON.parse(metaJson);
+    return {
+      form: Object.freeze({ ...(meta.form || {}) }),
+      task: Object.freeze({ ...(meta.task || {}) }),
+      http: httpHelper,
+      storage: storageHelper,
+      notify: notifyHelper,
+      crypto: cryptoHelper,
+      sleep: (ms) => doSleep(ms),
+      log: (...args) => logLine('log', args),
+    };
+  };
+})();
+"#;
+
+/// Turn `export async function onSchedule` style declarations into plain ones
+/// so the same file can be evaluated as a script (both ESM and script styles
+/// are accepted).
+fn normalize_script_exports(script: &str) -> String {
+    let mut output = String::with_capacity(script.len());
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("export async function ")
+            .map(|rest| format!("async function {rest}"))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("export function ")
+                    .map(|rest| format!("function {rest}"))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("export const ")
+                    .map(|rest| format!("const {rest}"))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("export let ")
+                    .map(|rest| format!("let {rest}"))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("export var ")
+                    .map(|rest| format!("var {rest}"))
+            })
+        {
+            output.push_str(&rest);
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    output
+}
+
+fn format_js_error(ctx: &rquickjs::Ctx<'_>, error: rquickjs::Error) -> String {
+    if matches!(error, rquickjs::Error::Exception) {
+        let caught = ctx.catch();
+        if let Some(exception) = caught.as_exception() {
+            let message = exception
+                .message()
+                .unwrap_or_else(|| "The task script threw an exception".to_string());
+            if let Some(stack) = exception.stack() {
+                let first_frame = stack.lines().next().unwrap_or("").trim();
+                if !first_frame.is_empty() {
+                    return format!("{message} ({first_frame})");
+                }
+            }
+            return message;
+        }
+    }
+    error.to_string()
+}
+
+/// Execute one sandbox run and never panic outward.
+pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
+    let started = Instant::now();
+    let timeout_secs = input.timeout_secs.clamp(1, 300);
+    let timeout = Duration::from_millis(u64::from(timeout_secs) * 1000);
+    let host = SandboxHost {
+        task_id: input.task_id.clone(),
+        task_name: input.task_name.clone(),
+        plugin_id: input.plugin_id.clone().unwrap_or_default(),
+        domains: input.domains.clone(),
+        declares_notify: input.declares_notify,
+        notify_allowed: input.notify_allowed,
+        proxy_url: input.proxy_url.clone(),
+        timeout,
+        preview_mode: input.preview_mode,
+        abort: input.abort.clone(),
+        abort_notify: input.abort_notify.clone(),
+        notify: input.notify.clone(),
+        logs: Arc::new(Mutex::new(OutputBuffer::new())),
+        storage: Arc::new(Mutex::new(StorageState {
+            map: input.initial_storage.clone(),
+            dirty: false,
+        })),
+    };
+
+    let meta_json = serde_json::to_string(&json!({
+        "form": input.form_values,
+        "task": {
+            "id": input.task_id,
+            "name": input.task_name,
+            "pluginId": input.plugin_id,
+            "trigger": input.trigger,
+            "action": input.action_id,
+            "triggerTime": chrono::Local::now().to_rfc3339(),
+        },
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    let action_json =
+        serde_json::to_string(&input.action_id).unwrap_or_else(|_| "null".to_string());
+    let script = normalize_script_exports(&input.script_body);
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let watchdog_abort = input.abort.clone();
+    let watchdog_notify = input.abort_notify.clone();
+    let watchdog_flag = timed_out.clone();
+    let watchdog = tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        watchdog_flag.store(true, Ordering::SeqCst);
+        watchdog_abort.store(true, Ordering::SeqCst);
+        watchdog_notify.notify_waiters();
+    });
+
+    let host_for_thread = host.clone();
+    let eval_result = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("Failed to start the task sandbox: {error}"))?;
+        let local = tokio::task::LocalSet::new();
+        runtime.block_on(local.run_until(run_in_quickjs(
+            &script,
+            &meta_json,
+            &action_json,
+            &host_for_thread,
+        )))
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("The task sandbox thread failed: {error}")));
+    watchdog.abort();
+
+    let duration_ms = started.elapsed().as_millis() as i64;
+    let output = host.take_logs();
+    let (storage_dirty, new_storage) = host.storage_snapshot();
+
+    match eval_result {
+        Ok(value) => {
+            let mut outcome = TaskExecutionOutcome {
+                success: true,
+                status: "success".to_string(),
+                duration_ms,
+                output,
+                storage_dirty,
+                new_storage,
+                ..TaskExecutionOutcome::default()
+            };
+            apply_script_return(&mut outcome, value);
+            outcome
+        }
+        Err(error) => {
+            let (status, message) = if timed_out.load(Ordering::SeqCst) {
+                (
+                    "failed",
+                    format!("The task exceeded its {timeout_secs} second timeout"),
+                )
+            } else if input.abort.load(Ordering::SeqCst) {
+                ("cancelled", "The task was stopped".to_string())
+            } else {
+                ("failed", error)
+            };
+            TaskExecutionOutcome {
+                success: false,
+                status: status.to_string(),
+                duration_ms,
+                output,
+                error: Some(message.clone()),
+                message: Some(message),
+                level: Some(
+                    if status == "cancelled" {
+                        "warning"
+                    } else {
+                        "error"
+                    }
+                    .to_string(),
+                ),
+                storage_dirty,
+                new_storage,
+                ..TaskExecutionOutcome::default()
+            }
+        }
+    }
+}
+
+/// Preview a script without persisting anything or sending real
+/// notifications; `ctx.notify.send` only writes to the run log.
+pub async fn preview_script(mut input: SandboxInput) -> TaskExecutionOutcome {
+    input.preview_mode = true;
+    execute_sandbox(input).await
+}
+
+async fn run_in_quickjs(
+    script: &str,
+    meta_json: &str,
+    action_json: &str,
+    host: &SandboxHost,
+) -> Result<Value, String> {
+    let runtime = AsyncRuntime::new()
+        .map_err(|error| format!("Failed to initialize the task sandbox: {error}"))?;
+    runtime.set_memory_limit(MEMORY_LIMIT).await;
+    runtime.set_max_stack_size(STACK_LIMIT).await;
+    let interrupt_flag = host.abort.clone();
+    runtime
+        .set_interrupt_handler(Some(Box::new(move || {
+            interrupt_flag.load(Ordering::SeqCst)
+        })))
+        .await;
+    let context = AsyncContext::full(&runtime)
+        .await
+        .map_err(|error| format!("Failed to create the task sandbox context: {error}"))?;
+
+    let host = host.clone();
+    let meta_json = meta_json.to_string();
+    let action_json = action_json.to_string();
+    let wrapped = format!(
+        r#"(async () => {{
+  "use strict";
+  const ctx = globalThis.__buildCtx(globalThis.__meta_json);
+  const __action = JSON.parse(globalThis.__action_json);
+  delete globalThis.__buildCtx;
+  delete globalThis.__meta_json;
+  delete globalThis.__action_json;
+  const __topResult = await (async () => {{
+{script}
+    if (__action !== null) {{
+      if (typeof onAction !== 'function') {{
+        throw new Error('The task script does not define onAction(action, ctx)');
+      }}
+      return await onAction(__action, ctx);
+    }}
+    if (typeof onSchedule === 'function') {{
+      return await onSchedule(ctx);
+    }}
+    return undefined;
+  }})();
+  return JSON.stringify(__topResult === undefined ? null : __topResult);
+}})()"#
+    );
+
+    let outcome: Result<String, String> = context
+        .async_with(async |js| {
+            let globals = js.globals();
+
+            let log_host = host.clone();
+            let log = Function::new(js.clone(), move |level: String, message: String| {
+                log_host.append_log(&level, &message);
+            })
+            .map_err(|error| format!("Failed to register the log bridge: {error}"))?;
+            globals
+                .set("__host_log", log)
+                .map_err(|error| error.to_string())?;
+
+            let storage_get_host = host.clone();
+            let storage_get = Function::new(js.clone(), move |key: String| -> String {
+                match storage_get_host.storage_get(&key) {
+                    Ok(value) => json!({ "v": value }).to_string(),
+                    Err(error) => json!({ "__err": error }).to_string(),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_storage_get", storage_get)
+                .map_err(|error| error.to_string())?;
+
+            let storage_set_host = host.clone();
+            let storage_set =
+                Function::new(js.clone(), move |key: String, value: String| -> String {
+                    match storage_set_host.storage_set(&key, &value) {
+                        Ok(()) => json!({ "v": true }).to_string(),
+                        Err(error) => json!({ "__err": error }).to_string(),
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_storage_set", storage_set)
+                .map_err(|error| error.to_string())?;
+
+            let storage_del_host = host.clone();
+            let storage_del = Function::new(js.clone(), move |key: String| -> String {
+                match storage_del_host.storage_delete(&key) {
+                    Ok(()) => json!({ "v": true }).to_string(),
+                    Err(error) => json!({ "__err": error }).to_string(),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_storage_del", storage_del)
+                .map_err(|error| error.to_string())?;
+
+            let storage_keys_host = host.clone();
+            let storage_keys = Function::new(js.clone(), move || -> String {
+                match storage_keys_host.storage_keys() {
+                    Ok(keys) => json!({ "v": keys }).to_string(),
+                    Err(error) => json!({ "__err": error }).to_string(),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_storage_keys", storage_keys)
+                .map_err(|error| error.to_string())?;
+
+            let crypto = Function::new(
+                js.clone(),
+                |operation: String, first: String, second: String| -> String {
+                    match crypto_helper(&operation, &first, &second) {
+                        Ok(value) => json!({ "v": value }).to_string(),
+                        Err(error) => json!({ "__err": error }).to_string(),
+                    }
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_crypto", crypto)
+                .map_err(|error| error.to_string())?;
+
+            let http_host = host.clone();
+            let http = Function::new(
+                js.clone(),
+                Async(move |request_json: String| {
+                    let http_host = http_host.clone();
+                    async move {
+                        let Ok(payload) = serde_json::from_str::<Value>(&request_json) else {
+                            return json!({ "__err": "The HTTP request is not valid JSON" })
+                                .to_string();
+                        };
+                        match http_host.http_request(payload).await {
+                            Ok(value) => value.to_string(),
+                            Err(error) => json!({ "__err": error }).to_string(),
+                        }
+                    }
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_http", http)
+                .map_err(|error| error.to_string())?;
+
+            let sleep_host = host.clone();
+            let sleep = Function::new(
+                js.clone(),
+                Async(move |ms: f64| {
+                    let sleep_host = sleep_host.clone();
+                    async move {
+                        let millis = if ms.is_finite() && ms > 0.0 {
+                            ms as u64
+                        } else {
+                            0
+                        };
+                        match sleep_host.sleep_ms(millis).await {
+                            Ok(()) => String::new(),
+                            Err(error) => error,
+                        }
+                    }
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_sleep", sleep)
+                .map_err(|error| error.to_string())?;
+
+            let notify_host = host.clone();
+            let notify = Function::new(
+                js.clone(),
+                Async(move |request_json: String| {
+                    let notify_host = notify_host.clone();
+                    async move {
+                        let Ok(payload) = serde_json::from_str::<Value>(&request_json) else {
+                            return json!({ "__err": "The notification is not valid JSON" })
+                                .to_string();
+                        };
+                        let title = payload["title"].as_str().unwrap_or("");
+                        let body = payload["body"].as_str().unwrap_or("");
+                        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+                        match notify_host.notify_send(title, body, data).await {
+                            Ok(value) => value.to_string(),
+                            Err(error) => json!({ "__err": error }).to_string(),
+                        }
+                    }
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_notify", notify)
+                .map_err(|error| error.to_string())?;
+
+            js.eval::<(), _>(JS_BOOTSTRAP)
+                .map_err(|error| format_js_error(&js, error))?;
+            globals
+                .set("__meta_json", meta_json.clone())
+                .map_err(|error| error.to_string())?;
+            globals
+                .set("__action_json", action_json.clone())
+                .map_err(|error| error.to_string())?;
+
+            let promise: Promise = js
+                .eval(wrapped.clone())
+                .map_err(|error| format_js_error(&js, error))?;
+            let resolved: String = promise
+                .into_future::<String>()
+                .await
+                .map_err(|error| format_js_error(&js, error))?;
+            Ok(resolved)
+        })
+        .await;
+
+    runtime.idle().await;
+    let text = outcome?;
+    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+fn apply_script_return(outcome: &mut TaskExecutionOutcome, value: Value) {
+    let Some(object) = value.as_object() else {
+        if let Some(text) = value.as_str() {
+            if !text.trim().is_empty() {
+                outcome.message = Some(text.chars().take(MAX_MESSAGE_CHARS).collect());
+            }
+        }
+        return;
+    };
+    if let Some(message) = object.get("message").and_then(Value::as_str) {
+        outcome.message = Some(message.chars().take(MAX_MESSAGE_CHARS).collect());
+    }
+    if let Some(level) = object.get("level").and_then(Value::as_str) {
+        if matches!(level, "success" | "info" | "warning" | "error") {
+            outcome.level = Some(level.to_string());
+        }
+    }
+    if let Some(qr_text) = object.get("qrText").and_then(Value::as_str) {
+        let trimmed = qr_text.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() <= MAX_QR_TEXT_CHARS {
+            outcome.qr_text = Some(trimmed.to_string());
+        }
+    }
+    if let Some(image) = object.get("imageDataUrl").and_then(Value::as_str) {
+        if is_safe_image_data_url(image) {
+            outcome.image_data_url = Some(image.to_string());
+        }
+    }
+    // `statusPatch` is the documented alias used by editor examples; accept it
+    // as well as `status`. When both are present `status` wins on shared keys.
+    let mut status_map = BTreeMap::new();
+    for source in ["statusPatch", "status"] {
+        let Some(entries) = object.get(source).and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, value) in entries {
+            if status_map.len() >= MAX_STATUS_ENTRIES && !status_map.contains_key(key) {
+                continue;
+            }
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Null => continue,
+                other => other.to_string(),
+            };
+            status_map.insert(key.clone(), text.chars().take(200).collect());
+        }
+    }
+    if !status_map.is_empty() {
+        outcome.status_patch = Some(status_map);
+    }
+    if let Some(patch) = object.get("patchForm").and_then(Value::as_object) {
+        let mut map = BTreeMap::new();
+        for (key, value) in patch.iter().take(MAX_PATCH_FORM_ENTRIES) {
+            map.insert(key.clone(), value.clone());
+        }
+        if !map.is_empty() {
+            outcome.patch_form = Some(map);
+        }
+    }
+}
+
+fn is_safe_image_data_url(raw: &str) -> bool {
+    if raw.len() > MAX_IMAGE_DATA_URL_BYTES {
+        return false;
+    }
+    [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+    ]
+    .iter()
+    .any(|prefix| raw.starts_with(prefix))
+}
+
+/// Read a manifest task's entry script from inside its plugin package.
+///
+/// The path is normalized and canonicalized; the result must stay under the
+/// canonical package root, be a regular file and fit the 256 KiB cap.
+pub fn read_manifest_script(root: &Path, entry: &str) -> Result<String, String> {
+    let entry = normalize_task_entry(entry)?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|error| format!("Failed to resolve the plugin directory: {error}"))?;
+    let joined = canonical_root.join(&entry);
+    let resolved = joined.canonicalize().map_err(|error| {
+        format!(
+            "Failed to resolve the task script '{}': {error}",
+            joined.display()
+        )
+    })?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err("The task script entry escapes the plugin package".to_string());
+    }
+    let metadata = std::fs::metadata(&resolved)
+        .map_err(|error| format!("Failed to read '{}': {error}", resolved.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("'{}' is not a file", resolved.display()));
+    }
+    if metadata.len() > MAX_SCRIPT_BYTES as u64 {
+        return Err("The task script exceeds the 256 KiB limit".to_string());
+    }
+    std::fs::read_to_string(&resolved)
+        .map_err(|error| format!("Failed to read '{}': {error}", resolved.display()))
+}
+
+fn normalize_task_entry(entry: &str) -> Result<String, String> {
+    let normalized = entry.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return Err("The sandbox task entry is empty".to_string());
+    }
+    if normalized.starts_with('/') || normalized.as_bytes().get(1) == Some(&b':') {
+        return Err("Absolute task script paths are not allowed".to_string());
+    }
+    if normalized.contains('\0') {
+        return Err("The task script path contains a NUL byte".to_string());
+    }
+    if normalized
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("The task script must stay inside the plugin package".to_string());
+    }
+    Ok(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(script: &str) -> SandboxInput {
+        SandboxInput {
+            task_id: "task-1".to_string(),
+            task_name: "Demo task".to_string(),
+            plugin_id: Some("demo-plugin".to_string()),
+            trigger: "schedule".to_string(),
+            script_body: script.to_string(),
+            ..SandboxInput::default()
+        }
+    }
+
+    fn fast_timeout(mut value: SandboxInput) -> SandboxInput {
+        value.timeout_secs = 5;
+        value
+    }
+
+    #[tokio::test]
+    async fn on_schedule_receives_form_and_returns_a_result() {
+        let mut task = fast_timeout(input(
+            r#"
+export async function onSchedule(ctx) {
+  ctx.log('account', ctx.form.account);
+  return {
+    message: 'checked in',
+    level: 'success',
+    status: { balance: 42, plan: 'pro' },
+    qrText: 'demo-qr',
+    patchForm: { account: 'alice' },
+  };
+}
+"#,
+        ));
+        task.form_values
+            .insert("account".to_string(), Value::String("alice".to_string()));
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(outcome.status, "success");
+        assert_eq!(outcome.message.as_deref(), Some("checked in"));
+        assert_eq!(outcome.level.as_deref(), Some("success"));
+        assert_eq!(
+            outcome
+                .status_patch
+                .as_ref()
+                .and_then(|patch| patch.get("balance"))
+                .map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(outcome.qr_text.as_deref(), Some("demo-qr"));
+        assert_eq!(
+            outcome
+                .patch_form
+                .as_ref()
+                .and_then(|patch| patch.get("account"))
+                .and_then(Value::as_str),
+            Some("alice")
+        );
+        assert!(
+            outcome.output.contains("account alice"),
+            "{}",
+            outcome.output
+        );
+    }
+
+    #[tokio::test]
+    async fn status_patch_alias_is_written_to_the_outcome() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            r#"
+export async function onSchedule() {
+  return { statusPatch: { rows: 7, plan: 'pro' } };
+}
+"#,
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let patch = outcome.status_patch.expect("statusPatch should be applied");
+        assert_eq!(patch.get("rows").map(String::as_str), Some("7"));
+        assert_eq!(patch.get("plan").map(String::as_str), Some("pro"));
+    }
+
+    #[tokio::test]
+    async fn on_action_receives_the_action_id() {
+        let mut task = fast_timeout(input(
+            r#"
+export async function onAction(action, ctx) {
+  return action + ':' + ctx.form.account;
+}
+"#,
+        ));
+        task.trigger = "action".to_string();
+        task.action_id = Some("refresh".to_string());
+        task.form_values
+            .insert("account".to_string(), Value::String("alice".to_string()));
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(outcome.message.as_deref(), Some("refresh:alice"));
+    }
+
+    #[tokio::test]
+    async fn a_plain_top_level_script_still_runs() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            r#"
+console.log('top level');
+await sleep(1);
+"#,
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.output.contains("top level"), "{}", outcome.output);
+    }
+
+    #[tokio::test]
+    async fn storage_round_trips_and_marks_the_outcome_dirty() {
+        let mut task = fast_timeout(input(
+            r#"
+await ctx.storage.set('cookie', 'session=abc');
+const value = await ctx.storage.get('cookie');
+const keys = await ctx.storage.keys();
+await ctx.storage.delete('gone');
+return { message: value + '|' + keys.join(',') };
+"#,
+        ));
+        task.initial_storage
+            .insert("counter".to_string(), "3".to_string());
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.storage_dirty);
+        assert_eq!(
+            outcome.new_storage.get("cookie").map(String::as_str),
+            Some("session=abc")
+        );
+        assert_eq!(
+            outcome.new_storage.get("counter").map(String::as_str),
+            Some("3")
+        );
+        assert!(outcome.message.as_deref().unwrap().contains("session=abc"));
+    }
+
+    #[tokio::test]
+    async fn crypto_helpers_match_the_known_digests() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            r#"
+const md5 = ctx.crypto.md5('abc');
+const sha256 = ctx.crypto.sha256('abc');
+const decoded = ctx.crypto.base64Decode(ctx.crypto.base64Encode('hi'));
+return { message: md5 + '|' + sha256 + '|' + decoded };
+"#,
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(
+            outcome.message.as_deref(),
+            Some(
+                "900150983cd24fb0d6963f7d28e17f72|\
+                 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|hi"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn sleep_wakes_up_when_the_task_is_stopped() {
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_notify = Arc::new(Notify::new());
+        let stopping = abort.clone();
+        let notifier = abort_notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stopping.store(true, Ordering::SeqCst);
+            notifier.notify_waiters();
+        });
+
+        let mut task = input("await ctx.sleep(30000); return { message: 'finished' };");
+        task.timeout_secs = 30;
+        task.abort = abort;
+        task.abort_notify = abort_notify;
+
+        let outcome = execute_sandbox(task).await;
+        assert_eq!(outcome.status, "cancelled");
+        assert!(!outcome.success);
+        assert!(outcome.message.unwrap().contains("stopped"));
+    }
+
+    #[tokio::test]
+    async fn an_infinite_loop_is_interrupted_by_the_timeout() {
+        let mut task = input("while (true) {}");
+        task.timeout_secs = 1;
+
+        let started = Instant::now();
+        let outcome = execute_sandbox(task).await;
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.error.unwrap().contains("timeout"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn loopback_and_private_targets_are_blocked_even_with_a_wildcard() {
+        let mut task = fast_timeout(input(
+            r#"
+try {
+  await ctx.http.get('http://127.0.0.1:9/secret');
+  return { message: 'allowed' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#,
+        ));
+        task.domains = vec!["*".to_string()];
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(
+            outcome.message.unwrap().contains("loopback or private"),
+            "expected the SSRF guard to fire"
+        );
+
+        let mut task = fast_timeout(input(
+            r#"
+try {
+  await ctx.http.get('https://evil.example.com/steal');
+  return { message: 'allowed' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#,
+        ));
+        task.domains = vec!["api.example.com".to_string(), "*.example.org".to_string()];
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(
+            outcome
+                .message
+                .unwrap()
+                .contains("not in this task's domain allow-list"),
+            "expected the allow-list to fire"
+        );
+    }
+
+    #[test]
+    fn allow_list_wildcards_do_not_match_the_bare_domain() {
+        let hosts = vec![
+            "api.example.com".to_string(),
+            "*.example.org".to_string(),
+            "*".to_string(),
+        ];
+        assert!(host_matches_allow_list(&hosts, "api.example.com"));
+        assert!(host_matches_allow_list(&hosts, "a.example.org"));
+        assert!(!host_matches_allow_list(&hosts[..2], "example.org"));
+        assert!(host_matches_allow_list(&hosts, "anything.test"));
+        assert!(!host_matches_allow_list(&[], "api.example.com"));
+    }
+
+    #[tokio::test]
+    async fn preview_notifications_are_logged_not_sent() {
+        let mut task = fast_timeout(input(
+            r#"
+const result = await ctx.notify.send('Title', 'Body');
+return { message: JSON.stringify(result) };
+"#,
+        ));
+        task.declares_notify = true;
+        task.notify_allowed = true;
+        task.preview_mode = true;
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.message.unwrap().contains("\"preview\":true"));
+        assert!(
+            outcome.output.contains("Preview notification"),
+            "{}",
+            outcome.output
+        );
+    }
+
+    #[tokio::test]
+    async fn notifications_require_the_declared_permission() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            r#"
+try {
+  await ctx.notify.send('Title', 'Body');
+  return { message: 'sent' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#,
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome
+            .message
+            .unwrap()
+            .contains("does not declare the 'tasks:notify' permission"));
+    }
+
+    #[tokio::test]
+    async fn a_thrown_error_becomes_a_failed_outcome() {
+        let outcome = execute_sandbox(fast_timeout(input("throw new Error('boom');"))).await;
+        assert_eq!(outcome.status, "failed");
+        assert!(!outcome.success);
+        assert!(outcome.error.unwrap().contains("boom"));
+    }
+
+    #[test]
+    fn manifest_scripts_stay_inside_the_plugin_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::write(root.join("tasks/demo.js"), "return 1;").unwrap();
+
+        assert_eq!(
+            read_manifest_script(root, "tasks/demo.js").unwrap(),
+            "return 1;"
+        );
+        assert!(read_manifest_script(root, "../evil.js").is_err());
+        assert!(read_manifest_script(root, "tasks/../../evil.js").is_err());
+        assert!(read_manifest_script(root, "missing.js").is_err());
+        assert!(read_manifest_script(root, "/etc/passwd").is_err());
+        assert!(read_manifest_script(root, "tasks/demo.txt").is_err());
+    }
+
+    #[test]
+    fn script_exports_are_normalized_for_plain_evaluation() {
+        let normalized = normalize_script_exports(
+            "export async function onSchedule(ctx) {\n  return 1;\n}\nexport const helper = 2;\n",
+        );
+        assert!(normalized.contains("async function onSchedule(ctx)"));
+        assert!(normalized.contains("const helper = 2"));
+        assert!(!normalized.contains("export "));
+    }
+}

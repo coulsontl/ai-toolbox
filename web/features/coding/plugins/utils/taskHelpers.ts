@@ -1,0 +1,330 @@
+/**
+ * Pure helpers behind the scheduled-task workspace.
+ *
+ * The Rust task engine owns persistence, secrets and scheduling. This module
+ * only mirrors the declarative form semantics and produces deterministic
+ * labels/summaries so the table, the config drawer and the stage-5 script
+ * editor can share one implementation without React or Tauri.
+ */
+
+import type { TFunction } from 'i18next';
+import type {
+  InstalledPluginRecord,
+  PluginTaskActionDef,
+  PluginTaskFieldDef,
+  PluginTaskRunner,
+  PluginTaskSchedule,
+  PluginTaskScript,
+  PluginTaskSource,
+  PluginTaskStatusFieldDef,
+  PluginTaskView,
+} from '@/services';
+
+/** Ready-made cron expressions shown in the schedule editor. */
+export type TaskCronPresetId =
+  | 'dailyNine'
+  | 'dailyFiveAfterMidnight'
+  | 'hourly'
+  | 'everyThirtyMinutes'
+  | 'mondayNine';
+
+export interface TaskCronPreset {
+  id: TaskCronPresetId;
+  expr: string;
+}
+
+export const TASK_CRON_PRESETS: TaskCronPreset[] = [
+  { id: 'dailyNine', expr: '0 9 * * *' },
+  { id: 'dailyFiveAfterMidnight', expr: '5 0 * * *' },
+  { id: 'hourly', expr: '0 * * * *' },
+  { id: 'everyThirtyMinutes', expr: '*/30 * * * *' },
+  { id: 'mondayNine', expr: '0 9 * * 1' },
+];
+
+export type TaskSourceFilter = 'all' | PluginTaskSource;
+export type TaskStatusFilter = 'all' | 'enabled' | 'running' | 'error';
+
+/**
+ * Seed form values from field declarations.
+ *
+ * Secret defaults are intentionally ignored: the backend strips them, and a
+ * password must never be prefilled into a plain form value.
+ */
+export const defaultValuesForFields = (
+  fields: PluginTaskFieldDef[],
+): Record<string, unknown> => {
+  const values: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (field.secret) continue;
+    if (field.defaultValue !== undefined && field.defaultValue !== null) {
+      values[field.key] = field.defaultValue;
+      continue;
+    }
+    if (field.type === 'switch') {
+      values[field.key] = false;
+    } else if (field.type === 'multiselect') {
+      values[field.key] = [];
+    } else if (field.type === 'segmented' && field.options?.length) {
+      values[field.key] = field.options[0].value;
+    }
+  }
+  return values;
+};
+
+/** Whether a field should render for the current values (`when` linkage). */
+export const isFieldVisible = (
+  field: PluginTaskFieldDef,
+  values: Record<string, unknown>,
+): boolean => {
+  if (!field.when) return true;
+  return String(values[field.when.key] ?? '') === field.when.equals;
+};
+
+const hasFieldValue = (
+  field: PluginTaskFieldDef,
+  values: Record<string, unknown>,
+  savedSecrets: Record<string, boolean>,
+): boolean => {
+  if (field.secret && savedSecrets[field.key]) return true;
+  const value = values[field.key];
+  if (field.type === 'switch') return value !== undefined && value !== null;
+  if (field.type === 'multiselect') return Array.isArray(value) && value.length > 0;
+  if (field.type === 'number') {
+    if (typeof value === 'number') return Number.isFinite(value);
+    return typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
+  }
+  if (value === undefined || value === null) return false;
+  return String(value).trim() !== '';
+};
+
+/**
+ * Keys of visible required fields that have no value.
+ *
+ * `savedSecrets` must already reflect the current draft: add keys the user just
+ * typed and remove keys the user marked for clearing.
+ */
+export const validateDeclarativeFields = (
+  fields: PluginTaskFieldDef[],
+  values: Record<string, unknown>,
+  savedSecrets: Record<string, boolean>,
+): string[] => fields
+  .filter((field) => field.required && isFieldVisible(field, values))
+  .filter((field) => !hasFieldValue(field, values, savedSecrets))
+  .map((field) => field.key);
+
+const padTimePart = (value: number): string => String(value).padStart(2, '0');
+
+/** Human-readable schedule summary for tables and script cards. */
+export const formatTaskScheduleSummary = (
+  schedule: PluginTaskSchedule,
+  t: TFunction,
+): string => {
+  if (schedule.kind === 'interval') {
+    return t('plugins.tasks.schedule.intervalSummary', { minutes: schedule.minutes });
+  }
+  const parts = schedule.expr.trim().split(/\s+/);
+  if (parts.length === 5) {
+    const [minute, hour, dayOfMonth, month, dayOfWeek] = parts;
+    const fixedDay = /^\d{1,2}$/.test(minute)
+      && /^\d{1,2}$/.test(hour)
+      && Number(minute) <= 59
+      && Number(hour) <= 23;
+    if (fixedDay && dayOfMonth === '*' && month === '*' && dayOfWeek === '*') {
+      return t('plugins.tasks.schedule.dailyAt', {
+        time: `${padTimePart(Number(hour))}:${padTimePart(Number(minute))}`,
+      });
+    }
+    if (minute === '0' && hour === '*' && dayOfMonth === '*' && month === '*' && dayOfWeek === '*') {
+      return t('plugins.tasks.schedule.hourly');
+    }
+    const everyMinutes = minute.match(/^\*\/(\d{1,3})$/);
+    if (everyMinutes && hour === '*' && dayOfMonth === '*' && month === '*' && dayOfWeek === '*') {
+      return t('plugins.tasks.schedule.everyMinutes', { minutes: Number(everyMinutes[1]) });
+    }
+  }
+  return t('plugins.tasks.schedule.cronSummary', { expr: schedule.expr.trim() });
+};
+
+/** Compact, locale-neutral duration for dense table cells. */
+export const formatTaskDuration = (milliseconds: number | null | undefined): string => {
+  if (milliseconds === null || milliseconds === undefined || !Number.isFinite(milliseconds) || milliseconds < 0) {
+    return '—';
+  }
+  if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
+  if (milliseconds < 60_000) {
+    return `${(milliseconds / 1000).toFixed(1).replace(/\.0$/, '')} s`;
+  }
+  const totalSeconds = Math.round(milliseconds / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  return remainingMinutes ? `${hours}h ${remainingMinutes}m` : `${hours}h`;
+};
+
+/** Localized absolute timestamp; empty for missing/invalid input. */
+export const formatTaskTimestamp = (
+  milliseconds: number | null | undefined,
+  language?: string,
+): string => {
+  if (milliseconds === null || milliseconds === undefined || !Number.isFinite(milliseconds)) {
+    return '';
+  }
+  const date = new Date(milliseconds);
+  if (Number.isNaN(date.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat(language || undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(date);
+  } catch {
+    return date.toLocaleString();
+  }
+};
+
+/** Query + source + status filter for the task-instance table. */
+export const filterScheduledTasks = (
+  tasks: PluginTaskView[],
+  query: string,
+  sourceFilter: TaskSourceFilter,
+  statusFilter: TaskStatusFilter,
+): PluginTaskView[] => {
+  const needle = query.trim().toLowerCase();
+  return tasks.filter((task) => {
+    if (sourceFilter !== 'all' && task.source !== sourceFilter) return false;
+    if (statusFilter === 'enabled' && !task.enabled) return false;
+    if (statusFilter === 'running' && task.lastStatus !== 'running') return false;
+    if (statusFilter === 'error' && task.lastStatus !== 'failed') return false;
+    if (!needle) return true;
+    const haystack = [
+      task.name,
+      task.description,
+      task.id,
+      task.scriptId ?? '',
+      task.pluginId ?? '',
+      task.pluginTaskId ?? '',
+      task.entry ?? '',
+    ].join('\n').toLowerCase();
+    return haystack.includes(needle);
+  });
+};
+
+/** Query filter for the task-script table. */
+export const filterTaskScripts = (
+  scripts: PluginTaskScript[],
+  query: string,
+): PluginTaskScript[] => {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return scripts;
+  return scripts.filter((script) => [
+    script.name,
+    script.id,
+    script.description ?? '',
+    script.version ?? '',
+    (script.domains ?? []).join(' '),
+  ].join('\n').toLowerCase().includes(needle));
+};
+
+export interface ResolvedTaskDefinition {
+  fields: PluginTaskFieldDef[];
+  actions: PluginTaskActionDef[];
+  statusFields: PluginTaskStatusFieldDef[];
+  script: PluginTaskScript | null;
+  plugin: InstalledPluginRecord | null;
+}
+
+/**
+ * Resolve a task's declarative definition from its source: a local/imported
+ * script, a package manifest task, or a page-registered dynamic task (which
+ * declares no form fields).
+ */
+export const resolveTaskFieldsAndActions = (
+  task: PluginTaskView,
+  scripts: PluginTaskScript[],
+  installedPlugins: InstalledPluginRecord[],
+): ResolvedTaskDefinition => {
+  const script = task.scriptId
+    ? scripts.find((candidate) => candidate.id === task.scriptId) ?? null
+    : null;
+  const plugin = task.pluginId
+    ? installedPlugins.find((candidate) => (
+      candidate.id === task.pluginId || candidate.spec === task.pluginId
+    )) ?? null
+    : null;
+  const manifestTask = task.pluginTaskId
+    ? plugin?.tasks?.find((candidate) => candidate.id === task.pluginTaskId) ?? null
+    : null;
+
+  if (task.source === 'script') {
+    return {
+      fields: script?.fields ?? [],
+      actions: script?.actions ?? [],
+      statusFields: script?.statusFields ?? [],
+      script,
+      plugin: null,
+    };
+  }
+  if (task.source === 'manifest') {
+    return {
+      fields: manifestTask?.fields ?? [],
+      actions: manifestTask?.actions ?? [],
+      statusFields: manifestTask?.statusFields ?? [],
+      script: null,
+      plugin,
+    };
+  }
+  return { fields: [], actions: [], statusFields: [], script: null, plugin };
+};
+
+export const taskSourceLabel = (source: PluginTaskSource, t: TFunction): string => {
+  switch (source) {
+    case 'script':
+      return t('plugins.tasks.source.script');
+    case 'manifest':
+      return t('plugins.tasks.source.manifest');
+    default:
+      return t('plugins.tasks.source.dynamic');
+  }
+};
+
+export const taskRunnerLabel = (runner: PluginTaskRunner, t: TFunction): string => {
+  switch (runner) {
+    case 'sandbox':
+      return t('plugins.tasks.runner.sandbox');
+    case 'host':
+      return t('plugins.tasks.runner.host');
+    default:
+      return t('plugins.tasks.runner.event');
+  }
+};
+
+export const taskStatusLabel = (status: string | null, t: TFunction): string => {
+  switch (status) {
+    case 'running':
+      return t('plugins.tasks.status.running');
+    case 'success':
+      return t('plugins.tasks.status.success');
+    case 'failed':
+      return t('plugins.tasks.status.failed');
+    case 'cancelled':
+      return t('plugins.tasks.status.cancelled');
+    case 'skipped':
+      return t('plugins.tasks.status.skipped');
+    default:
+      return t('plugins.tasks.status.never');
+  }
+};
+
+export const taskTriggerLabel = (trigger: string, t: TFunction): string => {
+  switch (trigger) {
+    case 'schedule':
+      return t('plugins.tasks.trigger.schedule');
+    case 'action':
+      return t('plugins.tasks.trigger.action');
+    case 'manual':
+      return t('plugins.tasks.trigger.manual');
+    default:
+      return trigger;
+  }
+};

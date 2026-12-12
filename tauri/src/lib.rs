@@ -1305,9 +1305,10 @@ pub fn run() {
                 // Populate the process-wide runtime tool snapshot once at cold
                 // start, so the Skills/MCP pages show plugin-declared tools
                 // immediately instead of after the first plugin command.
+                let tools_manager_for_snapshot = tools_manager_for_startup.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(
-                        &tools_manager_for_startup,
+                        &tools_manager_for_snapshot,
                     );
                 });
 
@@ -1404,6 +1405,13 @@ pub fn run() {
 
                 // Shared official-account OAuth refresh: startup pass + per-tool intervals.
                 coding::auth_refresh::start(app_handle.clone());
+
+                // Plugin scheduled tasks: 15-second dispatch loop. Only due
+                // `runner: "host"` tasks may start Bun; sandbox/event tasks run
+                // in-process or through a plugin page.
+                tools_manager_for_startup
+                    .tasks()
+                    .start(app_handle.clone(), tools_manager_for_startup.clone());
 
                 // Local CLI usage is independent of gateway startup/takeover.
                 coding::proxy_gateway::session_import::start(app_handle.clone());

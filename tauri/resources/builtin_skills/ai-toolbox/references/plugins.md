@@ -13,11 +13,11 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 | 菜单动作 | `magpie.actions` | 宿主菜单 + 插件页面 Bridge | 从渠道/Agent 菜单打开插件页面并携带动作 |
 | 内嵌面板 | `magpie.panels` | 宿主页面插槽 + 沙箱 iframe | 在渠道或设置页里嵌入轻量信息面板 |
 | CLI Agent 插件（`magpie.agent`） | `magpie.agent`（包内入口 JS，或单文件 `*.agent.js` / `*.agent.mjs`） | 按需 `rquickjs` 只读沙箱，不依赖 Bun | 把 AI Toolbox 未原生接入的 CLI 接入供应商/模型/网关接管；声明 `sessions` 后还提供会话浏览与用量采集，并可与 `aiToolbox.readers` 组合 |
-| 扩展插件（Extension，`kind: "extension"`） | `aiToolbox.tabs[]` + `aiToolbox.readers[]` + `aiToolbox.tray` | Tab / 托盘：宿主进程内构建，不依赖 Bun；Reader：短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 自定义全屏顶栏工作台 Tab；系统托盘快捷菜单（静态清单 + 运行时覆盖）；私有 KV/文件、授权目录读写、只读 SQLite、域名白名单 HTTP、隔离原生子 Webview；只读枚举与读取 CLI 的本地会话转录、标签目录（覆盖内置 CLI 与声明了目录会话根的动态 `agent:<id>`） |
+| 扩展插件（Extension，`kind: "extension"`） | `aiToolbox.tabs[]` + `aiToolbox.readers[]` + `aiToolbox.tray` + `aiToolbox.tasks[]` | Tab / 托盘 / sandbox·event 任务：宿主进程内，不依赖 Bun；host 任务按需启动 Bun；Reader：短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 自定义全屏顶栏工作台 Tab；系统托盘快捷菜单（静态清单 + 运行时覆盖）；插件定时任务（`sandbox` / `event` / `host` 三种 runner）；私有 KV/文件、授权目录读写、只读 SQLite、域名白名单 HTTP、隔离原生子 Webview；只读枚举与读取 CLI 的本地会话转录、标签目录（覆盖内置 CLI 与声明了目录会话根的动态 `agent:<id>`） |
 | 插件工具（MCP） | Provider 插件入口导出的 `tool` 钩子 | 按需 Bun 宿主 + 网关 MCP 服务端 | 把插件工具通过 Streamable HTTP MCP 提供给任意 Agent |
 | 复合插件 | 上述任意组合 | 按需组合 | Provider + 页面、Provider + 中间件 + 工具等 |
 
-纯页面、纯 panel、纯扩展插件（`aiToolbox.tabs` / `aiToolbox.tray`，以及 `runtime` 为 `node` / `binary` 的 `aiToolbox.readers`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。
+纯页面、纯 panel、纯扩展插件（`aiToolbox.tabs` / `aiToolbox.tray` / `aiToolbox.tasks`，以及 `runtime` 为 `node` / `binary` 的 `aiToolbox.readers`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。`aiToolbox.tasks` 中只有 `runner: "host"` 的任务会在到期或手动触发时按需调用 Bun；纯 `sandbox` / `event` 任务既不启动也不下载 Bun。
 
 ## 2. 安装、市场与 CLI 接入
 
@@ -1393,15 +1393,15 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 
 示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 原生不递归；`listFilesPage` 默认递归，可用 `recursive:false` 只取直接子项）、跨切片的不完整行、解析失败的行，以及用量记录的稳定 `recordId`。
 
-## 8. 编写扩展插件（`aiToolbox.tabs` / `aiToolbox.readers` / `aiToolbox.tray`）
+## 8. 编写扩展插件（`aiToolbox.tabs` / `aiToolbox.readers` / `aiToolbox.tray` / `aiToolbox.tasks`）
 
-扩展插件（`kind: "extension"`）把「自定义顶栏工作台 Tab」「只读数据源读取器」和「系统托盘快捷菜单」统一到同一插件类型：`aiToolbox.tabs` 注册全屏工作台页面，`aiToolbox.readers` 声明可选的只读 sidecar 读取器（协议见 §7），`aiToolbox.tray` 在系统托盘挂一个插件自己的快捷菜单。Tab 页面由宿主本机静态服务托管在沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用宿主能力；它不能直接访问文件系统、数据库或网络。
+扩展插件（`kind: "extension"`）把「自定义顶栏工作台 Tab」「只读数据源读取器」「系统托盘快捷菜单」与「插件定时任务」统一到同一插件类型：`aiToolbox.tabs` 注册全屏工作台页面，`aiToolbox.readers` 声明可选的只读 sidecar 读取器（协议见 §7），`aiToolbox.tray` 在系统托盘挂一个插件自己的快捷菜单，`aiToolbox.tasks` 声明由宿主调度的定时/手动任务（§8.8）。Tab 页面由宿主本机静态服务托管在沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用宿主能力；它不能直接访问文件系统、数据库或网络。
 
 分类规则：
 
-- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.readers` 或非空 `aiToolbox.tray.items`，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
-- 包仍有 provider / middleware / hooks / agent → 保留原 kind；`tabs` / `readers` / `tray` 作为附加能力继续生效。
-- 纯 Extension 包不启动 Bun；只有 `runtime: "bun"` 的 reader 在作业启动时才解析既有 Bun 可执行文件。非法 tab / reader / tray 条目会被跳过并记录；如果包没有其它可用能力，安装失败并逐项点名错误。
+- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.readers`、非空 `aiToolbox.tray.items` 或合法 `aiToolbox.tasks`，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
+- 包仍有 provider / middleware / hooks / agent → 保留原 kind；`tabs` / `readers` / `tray` / `tasks` 作为附加能力继续生效。
+- 纯 Extension 包不启动 Bun；只有 `runtime: "bun"` 的 reader 在作业启动时、或 `runner: "host"` 的任务到期/手动触发时才按需启动 Bun。非法 tab / reader / tray / task 条目会被跳过并记录；如果包没有其它可用能力，安装失败并逐项点名错误。
 
 ### 8.1 清单与字段约束
 
@@ -1510,6 +1510,9 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `usage:summary` | `magpie.read('usage:summary')` 用量汇总 | 只读；字段见 §5.4 |
 | `usage:day` | `magpie.read('usage:day')` 按日用量 | 只读；字段见 §5.4 |
 | `providers:list` | `magpie.read('providers:list')` 供应商 id / 名称 / 启用状态 | 不返回 Key、token、header 或账号凭据 |
+| `tasks:notify` | 沙箱任务通过 `ctx.notify.send` 发送系统通知 | 通知渠道与模板由用户在任务设置中启用；预览运行只写日志、不真正发送 |
+| `tasks:read` | `window.aiToolbox.tasks` 的 `list` / `get` / `getRuns` | 只返回本插件自己的任务；全部只读 |
+| `tasks:manage` | `register` / `update` / `unregister` / `runNow` / `stop`（并蕴含 `tasks:read`） | 写操作；单插件动态任务上限 32 条；`unregister` 只允许删除动态任务 |
 
 `storage:*`、`usage:*` 与 `providers:list` 沿用普通页面 Bridge；Tab 页面和普通页面使用同一套权限校验。
 
@@ -1972,6 +1975,578 @@ console.log(await aiToolbox.tray.getItems());
   6. 嵌入 Webview 能跟随元素缩放；切换 Tab 或打开弹窗时原生 Webview 自动隐藏、不留悬浮遮挡，离开 Tab 时页面调用 `unmount`。
   7. 托盘出现插件子菜单；点击 `openTab` 项能打开工作台并触发 `onClick`，点击 `check` 项勾选态立即翻转，`setItems([])` 后子菜单消失，`clear()` 后恢复静态清单。
   8. 禁用插件：Tab 消失、Webview 被销毁、托盘菜单立即消失，所有 `fs.*` / `sqlite.*` / `net.fetch` 调用被拒绝；重新启用并重新授权后恢复。
+
+### 8.8 插件定时任务（`aiToolbox.tasks`）
+
+插件定时任务有两个入口，共用同一套任务实例：`package.json` 的 `aiToolbox.tasks[]`（清单任务），以及桌面端「插件中心 → 定时任务」（`/plugins/tasks`）里的「任务实例 / 任务脚本」双视图。任务实例按来源分为 `script` / `manifest` / `dynamic` 三种；只有 `dynamic` 任务由插件页面在运行时创建。
+
+- 「任务实例」视图：搜索与来源/状态筛选、启用停用、改排期与超时、填写声明式表单、立即运行、查看/清空运行记录、配置通知渠道。`manifest` 任务由清单同步，界面不提供删除。
+- 「任务脚本」视图：新建/编辑 `.task.js` 单文件脚本、导入/导出 `.task.js`、可视化 ↔ 代码双向同步、沙箱试跑。试跑不写任务实例、不真实外发通知。
+
+#### 8.8.1 三种来源与生命周期
+
+| 来源 | 创建方式 | 关键语义 |
+| --- | --- | --- |
+| `script` | 在「任务脚本」创建 `.task.js`，再创建实例引用它（`scriptId`） | 实例保存自己的启用状态、排期、表单值、密钥与运行历史；编辑脚本正文/字段不会回写这些实例状态 |
+| `manifest` | `package.json` 的 `aiToolbox.tasks[]`，安装或 `plugin reload` 时同步 | 按 `(pluginId, pluginTaskId)` 幂等匹配；清单删掉的任务连同运行记录与任务存储一起删除 |
+| `dynamic` | 插件页面调用 `window.aiToolbox.tasks.register(spec)` | 单插件最多 32 条；只有动态任务可以 `unregister` |
+
+`script` 任务的细节：
+
+- 实例创建时若没有单独填写 `domains`，会把脚本当时的 `permissions.domains` 复制进实例；之后修改脚本的 `domains` 不会回写已有实例。脚本正文、字段定义与 `permissions.notify` 在每次运行时重新读取。
+- 脚本被禁用（`enabled=false`）时它的实例不会运行；脚本本身的启停与通知开关在「任务脚本」编辑器里维护，`plugin tasks set` 只改任务实例。
+- 删除脚本会先停止由它创建的运行中实例，再级联删除实例、运行记录与加密任务存储。
+
+`manifest` 同步的保留/重置规则（对应 `store::sync_manifest_tasks_for_plugin`）：
+
+| 字段 | 安装 / `plugin reload` 时 |
+| --- | --- |
+| `name` / `description` / `runner` / `entry` / `tabId` / `timeoutSecs` / `domains` | 用清单当前值覆盖；`timeoutSecs` clamp 到 `1..=300`，`domains` 取插件当前的 `net.allowHosts` |
+| `enabled` / `schedule` / `values` / `secretsEnc` / `notifyAllowed` | 保留用户值 |
+| `statusSummary` / `lastRunAt` / `nextRunAt` / `lastStatus` / `lastDurationMs` / `lastMessage` / `lastError` / `createdAt` | 保留 |
+| 新建任务 | `enabled = defaultEnabled`、`schedule = defaultSchedule`、`notifyAllowed = true`，表单值与密钥为空 |
+| 清单中已删除的任务 | 删除任务记录、运行日志与任务存储 |
+
+清单任务在运行时的域名列表：实例的 `domains` 非空时，会与插件当前的 `net.allowHosts` 取交集；实例为空时直接用插件当前的 allow-list。因此插件收紧 `net.allowHosts` 后，旧任务也不会再访问被移除的 host。
+
+清单中单条任务校验失败时，该条任务跳过并记录原因；混合插件继续安装其它能力，纯任务包若没有任何合法任务则安装失败。
+
+`dynamic` 的细节：
+
+- `register` 创建的任务 `source = "dynamic"`。`unregister` 只接受动态任务：对 `manifest` 任务返回 `Only dynamic tasks can be unregistered; manifest task '<id>' is managed by package.json`，对 `script` 任务返回 `Only dynamic tasks can be unregistered; task '<id>' is not a dynamic task`。
+- 卸载插件总会删除该插件的任务记录；是否保留运行日志与加密任务存储由卸载时的「清除数据」决定。禁用插件会停止运行中的任务，任务记录保留。
+
+#### 8.8.2 清单字段（`aiToolbox.tasks[]`）
+
+最多 32 条；`id` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$` 且在插件内唯一。
+
+| 字段 | 约束 |
+| --- | --- |
+| `id` | 必填；`^[a-z0-9][a-z0-9_-]{0,39}$`；插件内唯一 |
+| `title` / `titles` / `description` | 任务中心展示文案；`title` 为空时回退 `id`；`titles` 是语言代码到标题的映射 |
+| `runner` | `sandbox` / `event` / `host` |
+| `entry` | `sandbox` 必填；包内相对 `.js` / `.mjs`，≤ 256 KiB；拒绝绝对路径、`..`、反斜杠与 symlink 逃逸 |
+| `tabId` | `event` 可选；接收任务回传的目标 Tab id；省略时发给该插件任一已打开的页面 |
+| `defaultSchedule` | 默认排期；省略时为 `{ "kind": "cron", "expr": "0 9 * * *" }`；安装时写入任务，用户可再修改 |
+| `defaultEnabled` | 默认 `true`；任务仍受插件启用状态约束 |
+| `timeoutSecs` | 默认 60；`0` 归一为 60，最终 clamp 到 `1..=300` |
+| `fields[]` | 任务表单字段，最多 64 条；见 §8.8.3 |
+| `actions[]` | 手动动作，最多 16 条；见 §8.8.3 |
+| `statusFields[]` | 状态摘要字段，最多 16 条；见 §8.8.3 |
+
+`defaultSchedule` 只有两种形状：
+
+```json
+{ "kind": "cron", "expr": "0 9 * * *", "timezone": "Asia/Shanghai" }
+{ "kind": "interval", "minutes": 30 }
+```
+
+- `cron` 的 `expr` 必须恰好是 5 段（分 时 日 月 周），默认按本机本地时区计算；`timezone` 可选，非空时必须是合法 IANA 时区名。
+- `interval` 的 `minutes` 必须在 `1..=43200`（30 天）内，表示固定间隔。
+- `nextRunAt` 由后端计算；修改 `schedule` 或重新启用后会重算。
+
+#### 8.8.3 表单字段、动作与状态字段
+
+`fields[].type` 只接受 8 种值：
+
+| `type` | 说明 |
+| --- | --- |
+| `text` | 单行文本 |
+| `password` | 密码；会强制 `secret=true`，并丢弃 `defaultValue` |
+| `textarea` | 多行文本 |
+| `number` | 数字；可用 `min` / `max` / `unit` |
+| `switch` | 布尔开关 |
+| `select` | 下拉单选；`options` 必填 |
+| `segmented` | 分段单选；`options` 必填 |
+| `multiselect` | 多选；`options` 必填 |
+
+字段通用属性：`key`、`label`、`placeholder`、`description`、`required`、`secret`、`group`、`defaultValue`、`min`、`max`、`unit`、`options`、`when`。
+
+- `key` 必须以字母或 `_` 开头，只含字母、数字、`_`、`-`，最长 64；保留字 `__proto__` / `prototype` / `constructor` / `signal` 会被拒绝，重复 key 也拒绝。
+- `group` 只认 `basic`（默认）与 `advanced`；其它值归一为 `basic`。`advanced` 在表单里默认折叠。
+- `options` 是 `[{ "value": "...", "label": "..." }]`；`value` 非空且不重复，`label` 为空时回退 `value`。
+- `when` 是单条件联动 `{ "key": "<另一个字段>", "equals": "<值>" }`，`key` 必须引用已声明字段。
+- `secret` 字段的值只以 AES-256-GCM 密文落盘，视图只返回 `savedSecrets[key] = true`；`ctx.form` 里是解密后的明文。
+
+`actions[]`：
+
+| 字段 | 约束 |
+| --- | --- |
+| `id` / `label` | `id` 必填且唯一（标识符规则同字段 key）；`label` 为空时回退 `id` |
+| `variant` | `default` / `outline` / `destructive`；省略或未知值归一为 `outline` |
+| `placement` | `footer`（默认）/ `inline`；其它值归一为 `footer` |
+| `attachToField` | 仅 `placement = "inline"` 时生效，必须是已声明字段；未知字段会退回 `footer` |
+| `confirm` | 可选二次确认文案 |
+| `cooldownSeconds` | 可选防连点秒数，超过 3600 会截到 3600 |
+
+`statusFields[]` 只声明状态摘要的键与展示名（`key` / `label`，最多 16 条）；任务返回的 `status` / `statusPatch` 里同名键会显示在任务卡片上。
+
+#### 8.8.4 runner 语义
+
+| runner | 执行位置 | 何时启动 Bun |
+| --- | --- | --- |
+| `sandbox` | 宿主进程内的 QuickJS-NG 沙箱 | 不启动 |
+| `event` | 插件页面（扩展 Tab 或 `magpie.page`） | 不启动 |
+| `host` | Bun 宿主 | 任务到期或手动触发时按需启动 |
+
+`sandbox`：
+
+- 每次运行创建全新的运行时：32 MiB 内存、512 KiB 栈；超时 `1..=300` 秒，超时会中断 `while (true) {}`。脚本不能访问文件系统、环境变量或宿主进程。
+- 脚本可导出 `onSchedule(ctx)` / `onAction(action, ctx)`，也可以只写顶层语句；`export function` / `export const` 等写法会被归一化后执行。
+- `onAction(action, ctx)` 的第 1 个参数 `action` 是**动作 id 字符串**（不是对象）；`ctx.task.action` 也是同一个字符串。
+- 网络只允许 `http` / `https`，同时受任务域名 allow-list 与 SSRF 守卫约束；重定向最多 5 跳且逐跳重新校验，响应正文 ≤ 2 MiB。
+
+`event`：
+
+- 任务到期时向插件页面派发 `plugin-task-trigger`。`tabId` 匹配该 Tab；`tabId = null` 时该插件的所有存活页面都能收到，但只有第一个回传的结果会完成本次运行。
+- 页面未打开、没有订阅者或 `timeoutSecs` 内未回传时，本次运行记为 `skipped` 且 `level = "warning"`，不会卡住调度。
+- 页面通过 `window.aiToolbox.tasks.onTrigger(fn)` 接收；注册前的触发会缓冲（最多 32 条，30 秒 TTL），握手/注册完成后按 `seq` 补发。
+- 回调结束后 Bridge 自动把结果回传给宿主；页面不要手工调用底层完成接口。
+
+`host`：
+
+- Bun 宿主执行插件模块导出的 `tasks[id]`。允许两种导出形状：
+  - `export const tasks = { <id>: async (ctx, runtime) => ... }`
+  - `export const tasks = { <id>: { run: async (ctx, runtime) => ... } }`
+- `id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；不合法或不含 `run` 的条目会被忽略。
+- 入参：`ctx = { form, task }`，`task = { id, name, pluginId, trigger, triggerTime }`；`runtime = { abort, signal, directory, worktree }`。`signal` 是 `AbortSignal`，超时或用户停止时触发。
+- 返回值可以是字符串（作为 `message`），或对象 `{ message?, level?, output?, status? }`；`status` 是字符串到字符串的摘要 map。
+- 纯任务包可以只导出 `tasks`；但 Bridge 动态注册 `runner: "host"` 仍要求插件有 provider 或 `magpie.hooks` 入口。清单任务没有这个注册期检查，运行期若插件无法被 Bun 加载则记 `failed`。
+
+#### 8.8.5 `sandbox` 的 `ctx` API
+
+| 成员 | 签名 | 说明 |
+| --- | --- | --- |
+| `ctx.form` | `Record<string, unknown>` | 合并后的表单值：字段默认值 → 已保存 `values` → 解密后的 `secrets` → 本次草稿覆盖（自定义动作） |
+| `ctx.task` | `{ id, name, pluginId, trigger, action, triggerTime }` | `id` 是数据库任务 UUID；`trigger` 为 `schedule` / `manual` / `action` / `preview`；`action` 只在动作运行时存在；`triggerTime` 是本地 ISO 时间 |
+| `ctx.http.request(url, init?)` | `async` → `SandboxResponse` | `init = { method?, headers?, body? }`；方法限 `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD`；`body` 非字符串会 JSON.stringify |
+| `ctx.http.get(url, init?)` | `async` → `SandboxResponse` | `GET` |
+| `ctx.http.post(url, body, init?)` | `async` → `SandboxResponse` | `POST`；body 是对象且未显式给 `Content-Type` 时自动加 `application/json` |
+| `ctx.http.put(url, body, init?)` | `async` → `SandboxResponse` | `PUT` |
+| `ctx.http.patch(url, body, init?)` | `async` → `SandboxResponse` | `PATCH` |
+| `ctx.http.delete(url, init?)` | `async` → `SandboxResponse` | `DELETE` |
+| `ctx.http.getText(url, init?)` | `async` → `string` | `GET` 并返回 `body` |
+| `ctx.http.getJson(url, init?)` | `async` → `unknown` | `GET` 并 `JSON.parse(body)` |
+| `ctx.http.postJson(url, body, init?)` | `async` → `unknown` | `POST` JSON 并解析响应 JSON |
+| `ctx.storage.get(key)` | `async` → `string \| null` | 读取本任务的加密 KV |
+| `ctx.storage.set(key, value)` | `async` → `void` | 写入；非字符串会 JSON.stringify |
+| `ctx.storage.delete(key)` | `async` → `void` | 删除键 |
+| `ctx.storage.keys()` | `async` → `string[]` | 列出键 |
+| `ctx.notify.send(title, body, data?)` | `async` → `{ sent, channels?, errors?, reason?, preview? }` | 发送通知；见 §8.8.6 |
+| `ctx.crypto.md5(value)` | `string` | MD5 十六进制 |
+| `ctx.crypto.sha1(value)` | `string` | SHA-1 十六进制 |
+| `ctx.crypto.sha256(value)` | `string` | SHA-256 十六进制 |
+| `ctx.crypto.hmacSha256(key, message)` | `string` | HMAC-SHA256 十六进制 |
+| `ctx.crypto.base64Encode(value)` | `string` | Base64 编码 |
+| `ctx.crypto.base64Decode(value)` | `string` | Base64 解码；非法输入抛错 |
+| `ctx.crypto.randomHex(length?)` | `string` | 随机十六进制；`length` 1–64，默认 16 |
+| `ctx.sleep(ms)` | `async` → `void` | 单次最多 30 秒；任务被停止时立即抛错 |
+| `ctx.log(...args)` | `void` | 追加一行 `[log] ...` 到运行输出；参数非字符串会安全序列化 |
+| `console.log/info/warn/error(...args)` | `void` | 与 `ctx.log` 同一输出缓冲 |
+| `fetch(url, init?)` / `sleep(ms)` | 全局函数 | 分别等价于 `ctx.http.request` / `ctx.sleep` |
+
+`sandbox` 网络与存储边界：
+
+- URL 只允许 `http` / `https`，不能带 userinfo；目标 host 必须命中任务的域名 allow-list。`*` 通配仍会先经过 SSRF 守卫，环回、私网、链路本地、未指定与组播地址一律拒绝。
+- 请求头里的 `host`、`connection`、`content-length`、`transfer-encoding`、`proxy-authorization`、`te`、`trailer`、`upgrade` 会被丢弃；请求体与响应体各最多 2 MiB；单次请求超时取任务超时并 clamp 到 1–60 秒。
+- `303` 与非 `GET`/`HEAD` 的 `301`/`302` 会改为 `GET` 并丢弃请求体；每一跳都重新做协议、allow-list 与 SSRF 校验。
+- `ctx.storage` 的 key 必须 1–128 字符；单任务最多 256 个键、总大小 256 KiB；底层文件是 AES-256-GCM 密文。只有本次运行确实写入/删除过（`storageDirty`）才在运行结束后落盘。
+- `ctx.log` / `console.*` 的每一行都会经过共享 `redact_secrets` 脱敏，总输出上限 64 KiB；**它只能兜底常见凭据形态，不能替代你避免打印 `ctx.form` 里的自定义 secret**。
+
+#### 8.8.6 返回值、状态与通知
+
+`sandbox` 的 `onSchedule` / `onAction` 可以返回：
+
+```ts
+{
+  message?: string;
+  level?: "success" | "info" | "warning" | "error";
+  status?: Record<string, unknown>;      // 推荐
+  statusPatch?: Record<string, unknown>; // 兼容别名
+  qrText?: string;
+  qrSvg?: string;                        // 预留字段，当前 sandbox 不消费
+  imageDataUrl?: string;
+  patchForm?: Record<string, unknown>;
+}
+```
+
+- 返回字符串等价于 `{ message: string }`；返回 `undefined` 表示成功但没有消息。
+- `status` 与 `statusPatch` 都是状态摘要 map，键值会写入 `statusSummary`；两者同时存在时同名键以 `status` 为准。最多 32 项，值转成字符串（`null` 丢弃），每个值截到 200 字符。
+- `message` 截到 1000 字符；`level` 只接受上表四个值，未知值忽略。
+- `qrText` 最长 4096 字符；`imageDataUrl` 只接受 `data:image/png|jpeg|webp|gif;base64,` 且不超过 2 MiB；`patchForm` 最多 32 项，会在运行结束后写回实例表单值。
+- `qrSvg` 存在于 `TaskExecutionOutcome` DTO 中，但当前 sandbox 返回值不读取它；需要展示二维码时返回 `qrText`，桌面端会在本地生成 SVG（不向外部服务发送）。
+
+`event` 的 `onTrigger` 返回值：
+
+- 字符串 → `{ success: true, status: "success", message: <string> }`。
+- 对象 → 作为部分 `TaskExecutionOutcome`；Bridge 会补 `success: true` 与 `status: "success"`（除非你显式给了合法 `status`）。可返回 `message`、`level`、`status`、`statusPatch`、`qrText`、`qrSvg`、`imageDataUrl`、`patchForm`、`output`。
+- 抛错 / Promise reject → `{ success: false, status: "failed", error: <message> }`；不会误记成功。
+- 宿主收到后会把 `status` 限定在 `success` / `failed` / `cancelled` / `skipped`，`level` 限定在 `success` / `info` / `warning` / `error`。
+
+通知：
+
+- 需要在 `aiToolbox.permissions`（或 `magpie.permissions`）声明 `tasks:notify`，并在任务设置里打开「允许通知」（`notifyAllowed`）。`script` 任务还要求脚本头部 `permissions.notify = true`。
+- 没有权限时 `ctx.notify.send` 抛错；用户关闭通知时返回 `{ sent: false, reason: "disabled_by_user" }` 并在输出里记一行 warn。
+- 预览/试跑只写一行 `Preview notification: [title] body` 到运行输出，返回 `{ sent: true, preview: true }`，**不请求任何外部渠道**。
+- 真正发送时返回 `{ sent: boolean, channels: string[], errors: string[] }`；`title` 最多 120 字符，`body` 最多 2000 字符，二者不能同时为空。通知渠道在「插件中心 → 定时任务 → 通知渠道」统一配置：桌面系统通知、企业微信、钉钉（可选加签）、自定义 Webhook（自定义 Headers）、Telegram、Bark；密钥与请求头经 AES-256-GCM 加密存储。
+
+#### 8.8.7 任务 Bridge（`window.aiToolbox.tasks`）
+
+插件页面（扩展 Tab 与 `magpie.page` 页面）可以在运行时管理自己的动态任务。每次调用都由 Rust 重新读取插件记录，校验插件已启用、拥有对应权限，并确认目标任务的 `pluginId` 就是调用方；跨插件的任务 id 一律按不存在处理。
+
+| 方法 | 权限 | 说明 |
+| --- | --- | --- |
+| `list()` | `tasks:read` | 返回本插件的 `ScheduledTaskView[]`；运行中的任务 `lastStatus = "running"` |
+| `get(taskId)` | `tasks:read` | 返回单个任务；不属于本插件时返回 `null` |
+| `getRuns(taskId, { limit? })` | `tasks:read` | 最近运行记录，默认 30 条；服务端上限 200，磁盘实际只保留最近 50 条 |
+| `register(spec)` | `tasks:manage` | 创建一个动态任务并返回 `ScheduledTaskView` |
+| `update(taskId, patch)` | `tasks:manage` | 修改 `name` / `description` / `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` / `domains` / `values` / `secrets` / `clearSecrets` |
+| `unregister(taskId)` | `tasks:manage` | 只允许删除 `source = "dynamic"` 的任务；先停止运行中的实例 |
+| `runNow(taskId)` | `tasks:manage` | 立即运行一次，返回 `{ outcome, task }`；`event` 任务会等待页面回传或超时；页面侧调用超时 330 秒 |
+| `stop(taskId)` | `tasks:manage` | 停止运行中的任务；空闲任务同样成功 |
+| `onTrigger(fn)` | — | 接收 `event` runner 的 `taskTrigger`；注册前的触发会缓冲 |
+| `onStatusChange(fn)` | — | 接收本插件任务的 `taskStatusChange` |
+
+`register(spec)` 的字段：
+
+| 字段 | 约束 |
+| --- | --- |
+| `name` | 必填；trim 后 1–100 字符 |
+| `description` | 可选，最多 2000 字符 |
+| `runner` | `sandbox` / `host` / `event`，默认 `event` |
+| `entry` | `sandbox` 必填；必须是插件包内 `.js` / `.mjs`，≤ 256 KiB，不能逃出包根 |
+| `tabId` | `event` 可选；扩展 Tab 中缺省为当前 Tab，普通页面中缺省为当前页面 id；都没有时发给该插件任一已打开页面 |
+| `schedule` | 默认 `{ "kind": "cron", "expr": "0 9 * * *" }`；形状同 §8.8.2 |
+| `timeoutSecs` | 默认 60，clamp 到 `1..=300` |
+| `enabled` | 默认 `true` |
+| `notifyAllowed` | 省略时等于「插件是否声明 `tasks:notify`」；显式 `true` 但没权限会被拒绝 |
+| `domains` | 只能收窄插件的 `aiToolbox.net.allowHosts`；非空时必须同时声明 `net:fetch` |
+| `values` / `secrets` | 表单值与明文密钥；密钥会被移到加密存储 |
+| `pluginTaskId` | 可选；缺省由宿主生成 UUID；显式值必须匹配 `^[a-z0-9][a-z0-9_-]{0,39}$` |
+
+动态任务的边界：
+
+- `sandbox` 的 `entry` 必须通过包内路径校验（存在、`.js` / `.mjs`、≤ 256 KiB、拒绝绝对路径 / `..` / symlink 逃逸）。
+- `host` 要求插件本身有 provider 或 `magpie.hooks` 入口；清单任务可以只导出 `tasks`。
+- `domains` 只能收窄、不能扩大插件的 `aiToolbox.net.allowHosts`：未声明 `net:fetch` 或任一条不在插件允许列表内都直接拒绝；`*.example.com` 不能从精确主机 `example.com` 扩大出来，`*` 同样不能凭空扩大。
+- 同一插件最多 32 条动态任务；清单任务（`aiToolbox.tasks`）不计入这个上限，也不能通过 `unregister` 删除。
+- 本地目录插件的 `id` 是安装目录的绝对路径（Windows 形如 `C:\Users\me\my-plugin`）。打开插件页时用 `/workbench/${encodeURIComponent(pluginId)}/${encodeURIComponent(tabId)}`；不要把未编码的 Windows 路径手工拼进 URL。
+
+`runNow` 的 `outcome` 与定时运行使用同一份 `TaskExecutionOutcome`；返回 `outcome.success = false` 不是 Bridge 调用失败，而是任务本身失败/跳过。需要判断「调用是否成功」时看 Promise 是否 reject。
+
+`onTrigger` 收到的事件 payload：
+
+```json
+{
+  "runId": "8f...",
+  "seq": 12,
+  "pluginId": "my-extension",
+  "taskId": "3a...",
+  "pluginTaskId": "refresh",
+  "tabId": "board",
+  "trigger": "schedule",
+  "actionId": null,
+  "params": { "account": "alice" }
+}
+```
+
+- `taskId` 是数据库 UUID；`pluginTaskId` 是清单/动态任务的逻辑 id（脚本任务为 `null`）。
+- `params` 是本次运行的合并表单值（含解密后的密钥）；不要把它写进日志或持久化到非加密位置。
+- `trigger` 为 `schedule` / `manual` / `action` / `preview`；`actionId` 只在自定义动作运行时有值。
+
+`onStatusChange` 收到的事件 payload：
+
+```json
+{ "pluginId": "my-extension", "taskId": "3a...", "status": "success", "change": "run", "error": null }
+```
+
+- `change` 常见值：`registered` / `saved` / `patched` / `deleted` / `duplicated` / `run` / `stop` / `runs-cleared` / `unregistered` / `notify-settings`。
+- `status` 可能是 `running` / `success` / `failed` / `skipped` / `cancelled`；`error` 只在宿主启动运行失败等场景出现，通常为 `null`。
+- 状态事件只在页面存活且已注册 `onStatusChange` 时送达，不做补发；需要最终状态时用 `get(taskId)` 或 `getRuns(taskId)` 兜底。
+
+底层 `completeEvent`（Bridge 内部方法 `extension.tasks.completeEvent`）同样要求 `tasks:read`，仅作为扩展页面的兜底通道；`onTrigger` 会自动调用它，普通插件不要直接调用。
+
+```js
+await aiToolbox.ready;
+
+if (!(await aiToolbox.tasks.list()).length) {
+  await aiToolbox.tasks.register({
+    name: "Refresh board",
+    runner: "event",
+    schedule: { kind: "cron", expr: "*/30 * * * *" },
+  });
+}
+
+aiToolbox.tasks.onTrigger(async ({ taskId, params }) => {
+  const data = await loadBoard(params);
+  return { message: `loaded ${data.length} rows`, statusPatch: { rows: String(data.length) } };
+});
+
+aiToolbox.tasks.onStatusChange(({ taskId, status, change }) => {
+  console.log(taskId, status, change);
+});
+```
+
+#### 8.8.8 数据形状
+
+`ScheduledTaskView`（`list` / `get` / `save` / `patch` / `run` 返回）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 数据库任务 UUID；所有 CLI / Bridge 操作使用它 |
+| `source` | `script` / `manifest` / `dynamic` |
+| `runner` | `sandbox` / `host` / `event` |
+| `pluginId` / `pluginTaskId` / `scriptId` | 归属；脚本任务没有 `pluginId` / `pluginTaskId`，清单/动态任务没有 `scriptId` |
+| `entry` / `tabId` | sandbox 入口脚本；event 目标 Tab |
+| `name` / `description` | 展示文案 |
+| `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` | 运行配置 |
+| `domains` | 当前任务允许的网络域名 |
+| `values` / `savedSecrets` | 非密钥表单值；密钥只返回键存在标记 `{ "<key>": true }` |
+| `statusSummary` | `status` / `statusPatch` 累积的状态摘要 |
+| `lastRunAt` / `nextRunAt` / `lastStatus` / `lastDurationMs` / `lastMessage` / `lastError` | 最近运行与下一次运行信息 |
+| `createdAt` / `updatedAt` | 毫秒时间戳 |
+
+`TaskExecutionOutcome`（运行结果）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `success` | 布尔；`status = "success"` 时为 `true` |
+| `status` | `success` / `failed` / `cancelled` / `skipped` |
+| `durationMs` | 运行耗时 |
+| `output` | `ctx.log` / `console` 的运行输出，已脱敏并截断 |
+| `error` / `message` / `level` | 错误、消息与级别 |
+| `qrText` / `qrSvg` / `imageDataUrl` | 二维码/图片附加结果；`qrSvg` 目前是 DTO 预留字段 |
+| `statusPatch` / `patchForm` | 状态摘要补丁与表单回写 |
+
+`storageDirty` / `newStorage` 是内部字段，不会序列化到运行或动作响应；任务存储由宿主在运行结束后自行落盘。
+
+`TaskRunRecord`（运行记录）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` / `taskId` | 运行 id 与任务 UUID |
+| `trigger` | `schedule` / `manual` / `action` |
+| `actionId` | 动作运行的 action id；其它为 `null` |
+| `startedAt` / `finishedAt` / `durationMs` | 时间信息（毫秒） |
+| `status` | `success` / `failed` / `cancelled` / `skipped` |
+| `level` / `message` / `error` / `output` | 与 `TaskExecutionOutcome` 对应；`output` 已脱敏并按 64 KiB 截断 |
+
+每个任务只保留最近 50 条运行记录。
+
+#### 8.8.9 单文件定时任务脚本（`.task.js` 与内置编辑器）
+
+除在插件 `package.json` 中声明 `aiToolbox.tasks` 外，用户也可在「插件中心 → 定时任务 → 编写脚本任务 / 导入 `.task.js`」直接创建或导入单文件脚本任务。
+
+文件形状：
+
+```js
+/* @ai-toolbox-task-plugin
+{
+  "id": "demo-checkin",
+  "name": "Demo check-in",
+  "version": "0.1.0",
+  "defaultSchedule": { "kind": "cron", "expr": "0 9 * * *" },
+  "defaultTimeoutSecs": 60,
+  "permissions": { "domains": ["api.example.com"], "notify": true },
+  "fields": [],
+  "actions": [],
+  "statusFields": []
+}
+*/
+
+export async function onSchedule(ctx) {
+  return { message: "ok" };
+}
+```
+
+- 头部标记同时接受 `@ai-toolbox-task-plugin` 与 `@agent2api-task-plugin`，导出时统一写前者。
+- 头部必须是文件中的 `/* ... */` 块；JSON 字符串里出现 `*/`（例如 `*/15 * * * *`）时解析器会继续尝试后续 `*/`，直到 JSON 解析成功，所以不必手工转义 cron。
+- 头部字段：`id`（slug）、`name`（必需）、`version`（默认 `0.1.0`）、`description`、`icon`、`defaultSchedule`、`defaultTimeoutSecs`、`permissions.domains`、`permissions.notify`、`fields`、`actions`、`statusFields`。
+- 兼容旧格式：`defaultCron` / `defaultTimezone` / `defaultTimeout`，以及顶层 `domains` / `declaresNotify`。
+- 正文可导出 `onSchedule(ctx)` / `onAction(action, ctx)`，也可以直接写顶层语句；`export` 前缀会被剥离后执行。
+- 导出 `.task.js` 时只写声明形状，**不会**包含任何实例表单值、密钥或运行状态；导入会重新校验并保存为新的任务脚本，不会自动创建实例（编辑器里可勾选「保存后同步创建一条默认定时任务」）。
+- 内置编辑器支持可视化字段/动作/状态指标编辑、8 种控件、`options`、`when` 联动、Cron/间隔、域名与通知开关，以及「从代码同步到可视化」；试跑不会写库、不会真实发送通知。
+
+#### 8.8.10 最小可运行示例
+
+**A. `aiToolbox.tasks` 扩展插件（最小）**
+
+`package.json`：
+
+```json
+{
+  "name": "my-task-extension",
+  "version": "0.1.0",
+  "type": "module",
+  "aiToolbox": {
+    "tabs": [{ "id": "board", "title": "My Board", "entry": "tab.html" }],
+    "permissions": ["tasks:read", "tasks:notify"],
+    "net": { "allowHosts": ["api.example.com"] },
+    "tasks": [
+      {
+        "id": "checkin",
+        "title": "Check in",
+        "runner": "sandbox",
+        "entry": "tasks/sandbox.js",
+        "defaultSchedule": { "kind": "cron", "expr": "0 9 * * *" },
+        "timeoutSecs": 60,
+        "fields": [
+          { "key": "account", "label": "Account", "type": "text", "required": true },
+          { "key": "token", "label": "Token", "type": "password", "required": true }
+        ],
+        "actions": [
+          { "id": "refresh", "label": "Refresh", "variant": "outline", "placement": "footer" }
+        ],
+        "statusFields": [{ "key": "balance", "label": "Balance" }]
+      }
+    ]
+  }
+}
+```
+
+`tasks/sandbox.js`：
+
+```js
+export async function onSchedule(ctx) {
+  const result = await ctx.http.postJson("https://api.example.com/checkin", {
+    account: ctx.form.account,
+    token: ctx.form.token,
+  });
+  await ctx.storage.set("lastCheckedAt", new Date().toISOString());
+  return {
+    message: "checked in",
+    level: "success",
+    status: { balance: String(result.balance ?? "") },
+  };
+}
+
+export async function onAction(action, ctx) {
+  if (action !== "refresh") throw new Error(`unknown action: ${action}`);
+  return onSchedule(ctx);
+}
+```
+
+`tab.html`（读取本插件任务）：
+
+```html
+<!doctype html>
+<script src="_magpie/bridge.js"></script>
+<script>
+  (async () => {
+    await aiToolbox.ready;
+    const tasks = await aiToolbox.tasks.list(); // 需要 tasks:read
+    console.log(tasks.map((task) => task.id));
+  })();
+</script>
+```
+
+**B. `host` runner 的任务导出（最小）**
+
+`package.json`：
+
+```json
+{
+  "name": "my-host-task",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.js",
+  "aiToolbox": {
+    "tasks": [
+      {
+        "id": "sync",
+        "title": "Sync",
+        "runner": "host",
+        "defaultSchedule": { "kind": "interval", "minutes": 30 },
+        "timeoutSecs": 120
+      }
+    ]
+  }
+}
+```
+
+`index.js`：
+
+```js
+export const tasks = {
+  async sync(ctx, runtime) {
+    if (runtime.signal.aborted) throw new Error("cancelled");
+    return {
+      message: `synced ${Object.keys(ctx.form).length} field(s)`,
+      output: "host task finished",
+      status: { lastSync: new Date().toISOString() },
+    };
+  },
+};
+```
+
+**C. 完整 `.task.js`**
+
+```js
+/* @ai-toolbox-task-plugin
+{
+  "id": "demo-checkin",
+  "name": "Demo check-in",
+  "version": "0.1.0",
+  "description": "Log in and record the balance",
+  "defaultSchedule": { "kind": "cron", "expr": "0 9 * * *", "timezone": "Asia/Shanghai" },
+  "defaultTimeoutSecs": 60,
+  "permissions": { "domains": ["api.example.com"], "notify": true },
+  "fields": [
+    { "key": "account", "label": "Account", "type": "text", "required": true },
+    { "key": "password", "label": "Password", "type": "password", "required": true },
+    { "key": "channel", "label": "Notify", "type": "switch", "defaultValue": true, "group": "advanced" }
+  ],
+  "actions": [
+    { "id": "refresh", "label": "Refresh", "variant": "outline", "placement": "footer" },
+    { "id": "logout", "label": "Log out", "variant": "destructive", "confirm": "Clear the saved session?" }
+  ],
+  "statusFields": [
+    { "key": "balance", "label": "Balance" },
+    { "key": "lastCheckedAt", "label": "Last checked" }
+  ]
+}
+*/
+
+export async function onSchedule(ctx) {
+  const session = await ctx.http.postJson("https://api.example.com/login", {
+    account: ctx.form.account,
+    password: ctx.form.password,
+  });
+  await ctx.storage.set("session", session.token);
+
+  if (ctx.form.channel) {
+    await ctx.notify.send("Check-in", `balance: ${session.balance}`);
+  }
+
+  return {
+    message: "checked in",
+    level: "success",
+    status: {
+      balance: String(session.balance),
+      lastCheckedAt: ctx.task.triggerTime,
+    },
+  };
+}
+
+export async function onAction(action, ctx) {
+  if (action === "refresh") return onSchedule(ctx);
+  if (action === "logout") {
+    await ctx.storage.delete("session");
+    return { message: "session cleared", level: "info" };
+  }
+  throw new Error(`unknown action: ${action}`);
+}
+```
+
+#### 8.8.11 安全与排障
+
+- 运行记录会持久化 `message`、`error` 与 `output`；`ctx.log` 只做通用凭据脱敏。**不要打印 `ctx.form` 里的 `password` / 自定义 secret 字段**，也不要把它们放进 `status` 或 `patchForm`。
+- `savedSecrets` 只返回键存在标记；保存时 `values` 里的 secret 字段会被自动移到加密存储，`secrets` 里的空字符串不会覆盖旧值，`clearSecrets` 才删除。
+- `event` 任务记 `skipped`：确认目标页面存活、`tasks.onTrigger` 已注册、`tabId` 正确；页面未打开时等满 `timeoutSecs` 后按 `skipped`（`level=warning`）记录。
+- 状态摘要为空：脚本/页面返回的对象没有 `status` / `statusPatch`，或键值被 `null` 丢弃；先在编辑器试跑里看 `outcome.statusPatch`。
+- 拿 `pluginTaskId` 调用 CLI/Bridge 报 `not_found`：改用 `list --json` 里的数据库 `id`。
+- 脚本保存/解析失败：检查头部标记、`*/` 闭合、`id` slug、8 种字段类型与 `options` 唯一性；解析失败时编辑器保留原代码，不要反复保存坏头部。
+- 卸载/删除边界：卸载插件默认保留任务日志与任务存储，只有「清除数据」才删除；删除任务脚本则总是级联删除实例、运行记录与任务存储。
 
 ## 9. 本地调试闭环（Agent 优先用 `aitoolbox`）
 

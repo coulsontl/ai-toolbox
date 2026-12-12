@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::plugins::tasks::types::{
+    TaskActionDef, TaskFieldDef, TaskRunner, TaskSchedule, TaskStatusFieldDef,
+};
+
 /// What a plugin contributes to the gateway.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,10 +165,7 @@ impl PluginReaderManifest {
             return false;
         }
         self.supports.iter().any(|support| {
-            support
-                .source_kind
-                .trim()
-                .eq_ignore_ascii_case(source_kind)
+            support.source_kind.trim().eq_ignore_ascii_case(source_kind)
                 && support.tools.iter().any(|tool| {
                     let tool = tool.trim();
                     !tool.is_empty()
@@ -231,6 +232,70 @@ impl Default for PluginTabManifest {
             entry_file: String::new(),
             icon_file: None,
             keep_alive: true,
+        }
+    }
+}
+
+/// One scheduled task a package declares (`aiToolbox.tasks[]`).
+///
+/// The installer validates and normalizes every entry; the task store then
+/// materializes one `ScheduledTaskRecord` per manifest task. A `sandbox` task
+/// must name a package-relative `.js` / `.mjs` entry that never escapes the
+/// package.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginTaskManifest {
+    /// Lower-case letters, digits, dashes and underscores
+    /// (`^[a-z0-9][a-z0-9_-]{0,39}$`).
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub description: String,
+    /// `sandbox` | `host` | `event`.
+    pub runner: TaskRunner,
+    /// Package-relative script path (`sandbox`) or export entry hint.
+    #[serde(default)]
+    pub entry: String,
+    /// Custom tab whose page receives `event` runner dispatches.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub default_schedule: TaskSchedule,
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+    #[serde(default = "default_task_timeout_secs")]
+    pub timeout_secs: u32,
+    #[serde(default)]
+    pub fields: Vec<TaskFieldDef>,
+    #[serde(default)]
+    pub actions: Vec<TaskActionDef>,
+    #[serde(default)]
+    pub status_fields: Vec<TaskStatusFieldDef>,
+}
+
+fn default_task_timeout_secs() -> u32 {
+    crate::plugins::tasks::types::DEFAULT_TIMEOUT_SECS
+}
+
+impl Default for PluginTaskManifest {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            titles: BTreeMap::new(),
+            description: String::new(),
+            runner: TaskRunner::Sandbox,
+            entry: String::new(),
+            tab_id: None,
+            default_schedule: TaskSchedule::default(),
+            default_enabled: true,
+            timeout_secs: default_task_timeout_secs(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            status_fields: Vec::new(),
         }
     }
 }
@@ -662,6 +727,9 @@ pub struct PluginContributions {
     /// Whether the package declared a non-empty `aiToolbox.tray` menu.
     #[serde(default)]
     pub has_tray: bool,
+    /// Whether the package declared at least one valid `aiToolbox.tasks` entry.
+    #[serde(default)]
+    pub has_tasks: bool,
     /// Whether the package declared a valid `privacyModels` launcher. The
     /// launcher itself is kept even while inference is not implemented yet.
     #[serde(default)]
@@ -718,6 +786,9 @@ pub struct InstalledPluginRecord {
     /// System-tray shortcut menu the package declares (`aiToolbox.tray`).
     #[serde(default)]
     pub tray: Option<PluginTrayManifest>,
+    /// Scheduled tasks the package declares (`aiToolbox.tasks`).
+    #[serde(default)]
+    pub tasks: Vec<PluginTaskManifest>,
     /// Directories and files the package asks the user to grant
     /// (`aiToolbox.fsRoots`).
     #[serde(default)]
@@ -751,6 +822,14 @@ pub struct InstalledPluginRecord {
 }
 
 impl InstalledPluginRecord {
+    /// Whether the package declares at least one task that must run inside the
+    /// Bun host (`runner: "host"`). Sandbox and event tasks never need it.
+    pub fn has_host_tasks(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| task.runner == TaskRunner::Host)
+    }
+
     /// A package that is only UI: it has no provider entry, no middleware, no
     /// asynchronous gateway hooks and no page declares a local service, so
     /// nothing of it belongs in the Bun host.
@@ -762,6 +841,7 @@ impl InstalledPluginRecord {
             || !self.panels.is_empty()
             || !self.tabs.is_empty()
             || !self.readers.is_empty()
+            || !self.tasks.is_empty()
             || self
                 .tray
                 .as_ref()
@@ -1165,10 +1245,7 @@ mod tests {
         );
         assert_eq!(PluginKind::from_listing_kind("page"), PluginKind::Page);
         assert_eq!(PluginKind::Page.as_str(), "page");
-        assert_eq!(
-            PluginKind::from_listing_kind("READER"),
-            PluginKind::Unknown
-        );
+        assert_eq!(PluginKind::from_listing_kind("READER"), PluginKind::Unknown);
         assert_eq!(
             PluginKind::from_listing_kind("extension"),
             PluginKind::Extension
@@ -1364,6 +1441,7 @@ mod tests {
             has_readers: false,
             has_tabs: false,
             has_tray: false,
+            has_tasks: false,
             has_privacy_models: true,
             privacy_models: Some(PluginPrivacyModelsLauncher {
                 command: "node".to_string(),
@@ -1485,6 +1563,7 @@ mod tests {
             readers: Vec::new(),
             tabs: Vec::new(),
             tray: None,
+            tasks: Vec::new(),
             fs_roots: Vec::new(),
             net_allow_hosts: Vec::new(),
             permissions: Vec::new(),

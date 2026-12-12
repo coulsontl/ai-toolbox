@@ -26,6 +26,7 @@ use super::page_bridge;
 use super::page_storage;
 use super::reader;
 use super::store;
+use super::tasks;
 use super::tools_mcp;
 use super::types::{
     empty_json_object, DeclaredFsRootStatus, ExtensionFsGrant, ExtensionProcessGrant,
@@ -179,6 +180,29 @@ async fn reload_runtimes_inner(
     }
 }
 
+/// Keep the scheduled tasks materialized from `aiToolbox.tasks` in sync with
+/// the installed records. A sync failure must never block an install or a
+/// reload: the package itself is still valid, only its tasks are stale.
+fn sync_manifest_tasks(
+    manager: &PluginManagerState,
+    records: &[InstalledPluginRecord],
+    only: Option<&str>,
+) {
+    for record in records {
+        if only.is_some_and(|id| record.id != id) {
+            continue;
+        }
+        if let Err(error) =
+            tasks::store::sync_manifest_tasks_for_plugin(manager.db(), manager.paths(), record)
+        {
+            log::warn!(
+                "Failed to sync scheduled tasks for plugin {}: {error}",
+                record.id
+            );
+        }
+    }
+}
+
 /// Rebuild the system tray in the background after a plugin's menu changed.
 /// A tray rebuild reads the database and creates native menu handles, so it
 /// must never block install/enable/uninstall/reload.
@@ -211,6 +235,8 @@ pub async fn reload_plugins(
         None
     };
     let records = installer::refresh_installed_plugins(manager.db(), manager.paths())?;
+    // A manifest refresh may have added, changed or removed `aiToolbox.tasks`.
+    sync_manifest_tasks(manager, &records, id);
     // Reloading one pure reader/agent/middleware/page plugin must neither kill
     // unrelated readers nor restart Bun; reloading a Bun-hosted plugin or all
     // plugins forces a drained restart so edits to transitive local files apply.
@@ -384,6 +410,9 @@ pub async fn plugins_install(
         market_id,
     )
     .await?;
+    // The package may declare `aiToolbox.tasks`; materialize them immediately so
+    // the tasks page shows the new entries without waiting for a reload.
+    sync_manifest_tasks(&manager, std::slice::from_ref(&record), None);
     reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
     // Install from the desktop, Control API or a plugin update all funnel into
     // this command, so open pages must learn about the new provider entry.
@@ -440,15 +469,25 @@ pub async fn plugins_uninstall(
 ) -> Result<(), String> {
     let manager = manager.inner().clone();
     let _update_guard = manager.update_lock.lock().await;
+    let purge_data = purge_data.unwrap_or(false);
     let contributes_agents = plugin_contributes_agents(&manager, &id)?;
     let released_agents = release_plugin_agents(&manager, &id)?;
     manager.readers().cancel_for_plugin(&id);
+    // Stop the plugin's running tasks before its code disappears.
+    tasks::scheduler::stop_tasks_for_plugin(&manager, &id);
     installer::uninstall_plugin(manager.db(), manager.paths(), manager.bun(), &id).await?;
+    // Task records must never outlive their plugin; run logs and storage only
+    // go when the user asked to purge this plugin's data.
+    if let Err(error) =
+        tasks::store::delete_tasks_for_plugin(manager.db(), manager.paths(), &id, purge_data)
+    {
+        log::warn!("Failed to delete the scheduled tasks of plugin {id}: {error}");
+    }
     // The plugin is gone from the database; its native webviews and tray menu
     // must go with it before any stale label or menu id can be reused.
     extension_webview::destroy_for_plugin(&app, &id).await;
     extension_tray::clear_for_plugin(&id);
-    let purge_result = if purge_data.unwrap_or(false) {
+    let purge_result = if purge_data {
         // The record is gone already; a stale data folder is harmless, a
         // failed purge must still be reported — after the runtimes have been
         // reloaded, so the plugin can never keep serving with revoked tokens.
@@ -486,6 +525,8 @@ pub async fn plugins_set_enabled(
         // Disabling a plugin revokes its reader workers immediately, before
         // any new caller can open a session against stale code.
         manager.readers().cancel_for_plugin(&id);
+        // A disabled plugin must not keep running tasks.
+        tasks::scheduler::stop_tasks_for_plugin(&manager, &id);
         release_plugin_agents(&manager, &id)?
     };
     let record = store::set_plugin_enabled(manager.db(), &id, enabled)?;
@@ -659,12 +700,7 @@ pub fn plugins_extension_approve_declared_root(
     plugin_id: String,
     declared_id: String,
 ) -> Result<ExtensionFsGrant, String> {
-    extension_fs::approve_declared_root(
-        manager.db(),
-        manager.paths(),
-        &plugin_id,
-        &declared_id,
-    )
+    extension_fs::approve_declared_root(manager.db(), manager.paths(), &plugin_id, &declared_id)
 }
 
 #[tauri::command]
@@ -1524,19 +1560,14 @@ pub fn plugins_save_settings(
 // ---- read-only source readers ----------------------------------------------
 
 pub(crate) fn normalize_reader_selector(value: &str, field: &str) -> Result<String, String> {
-    reader::normalize_selector(value).ok_or_else(|| {
-        format!(
-            "Invalid {field} '{value}': expected ^[a-z0-9][a-z0-9_-]{{0,39}}$"
-        )
-    })
+    reader::normalize_selector(value)
+        .ok_or_else(|| format!("Invalid {field} '{value}': expected ^[a-z0-9][a-z0-9_-]{{0,39}}$"))
 }
 
 /// Tool-key validation: the built-in CLI shape or a dynamic `agent:<id>`.
 pub(crate) fn normalize_reader_tool_key(value: &str, field: &str) -> Result<String, String> {
     reader::normalize_tool_key_selector(value).ok_or_else(|| {
-        format!(
-            "Invalid {field} '{value}': expected ^[a-z0-9][a-z0-9_-]{{0,39}}$ or agent:<id>"
-        )
+        format!("Invalid {field} '{value}': expected ^[a-z0-9][a-z0-9_-]{{0,39}}$ or agent:<id>")
     })
 }
 
@@ -1565,9 +1596,7 @@ pub(crate) fn validate_host_reader_target(
         let agent = agents
             .into_iter()
             .find(|agent| agent.cli_key() == tool_key)
-            .ok_or_else(|| {
-                format!("Agent CLI '{agent_id}' is not installed or not enabled")
-            })?;
+            .ok_or_else(|| format!("Agent CLI '{agent_id}' is not installed or not enabled"))?;
         if crate::plugins::agent_sessions::agent_dir_reader_roots(&agent).is_empty() {
             return Err(format!(
                 "Unsupported reader target '{tool_key}/transcript': agent '{}' declares no \
@@ -3182,11 +3211,9 @@ mod tests {
             ("qodercli", "unknown_source"),
             ("not_a_tool", "transcript"),
         ] {
-            let error = validate_probe_reader_target(
-                &manager,
-                &reader_probe_input(tool_key, source_kind),
-            )
-            .unwrap_err();
+            let error =
+                validate_probe_reader_target(&manager, &reader_probe_input(tool_key, source_kind))
+                    .unwrap_err();
             assert!(
                 error.contains("Unsupported"),
                 "{tool_key}/{source_kind}: {error}"
@@ -3219,11 +3246,9 @@ mod tests {
             }],
         );
 
-        let error = validate_probe_reader_target(
-            &manager,
-            &reader_probe_input("qodercli", "transcript"),
-        )
-        .unwrap_err();
+        let error =
+            validate_probe_reader_target(&manager, &reader_probe_input("qodercli", "transcript"))
+                .unwrap_err();
         assert!(
             error.contains("exact target"),
             "an undeclared tool must be rejected: {error}"
@@ -3242,11 +3267,9 @@ mod tests {
                 tools: Vec::new(),
             }],
         );
-        let error = validate_probe_reader_target(
-            &manager,
-            &reader_probe_input("claude", "transcript"),
-        )
-        .unwrap_err();
+        let error =
+            validate_probe_reader_target(&manager, &reader_probe_input("claude", "transcript"))
+                .unwrap_err();
         assert!(error.contains("exact target"), "{error}");
 
         // A wildcard tools list never auto-routes and cannot be probed as one.
@@ -3257,20 +3280,16 @@ mod tests {
                 tools: vec!["*".to_string()],
             }],
         );
-        let error = validate_probe_reader_target(
-            &manager,
-            &reader_probe_input("claude", "transcript"),
-        )
-        .unwrap_err();
+        let error =
+            validate_probe_reader_target(&manager, &reader_probe_input("claude", "transcript"))
+                .unwrap_err();
         assert!(error.contains("exact target"), "{error}");
 
         // A disabled plugin and a missing reader stay diagnosable errors.
         store::set_plugin_enabled(&db, "reader-plugin", false).unwrap();
-        let error = validate_probe_reader_target(
-            &manager,
-            &reader_probe_input("claude", "transcript"),
-        )
-        .unwrap_err();
+        let error =
+            validate_probe_reader_target(&manager, &reader_probe_input("claude", "transcript"))
+                .unwrap_err();
         assert!(error.contains("is disabled"), "{error}");
     }
 
@@ -3478,13 +3497,13 @@ mod tests {
             "qodercli"
         );
         for bad in ["agent:", "agent:Bad ID", "agent:-x", "Bad Key"] {
-            assert!(
-                normalize_reader_tool_key(bad, "toolKey").is_err(),
-                "{bad}"
-            );
+            assert!(normalize_reader_tool_key(bad, "toolKey").is_err(), "{bad}");
         }
         // A bare `agent` is still a syntactically valid built-in selector; the
         // host-target gate rejects it as an unknown tool.
-        assert_eq!(normalize_reader_tool_key("agent", "toolKey").unwrap(), "agent");
+        assert_eq!(
+            normalize_reader_tool_key("agent", "toolKey").unwrap(),
+            "agent"
+        );
     }
 }

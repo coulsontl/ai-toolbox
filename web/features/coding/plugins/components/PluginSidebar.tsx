@@ -1,6 +1,7 @@
 import React from 'react';
 import { Tooltip } from 'antd';
 import {
+  Clock,
   Loader2,
   PackageCheck,
   PanelLeftClose,
@@ -26,6 +27,7 @@ const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
   accounts: <Users size={15} aria-hidden="true" />,
   routes: <Route size={15} aria-hidden="true" />,
   personas: <UserCog size={15} aria-hidden="true" />,
+  tasks: <Clock size={15} aria-hidden="true" />,
   market: <Store size={15} aria-hidden="true" />,
   runtime: <Terminal size={15} aria-hidden="true" />,
   logs: <ScrollText size={15} aria-hidden="true" />,

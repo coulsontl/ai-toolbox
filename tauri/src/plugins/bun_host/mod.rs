@@ -642,13 +642,19 @@ impl BunHost {
         let mut items = Vec::new();
         let mut fingerprints = Vec::new();
         for record in records {
-            // The Bun host loads a provider entry and/or an asynchronous
-            // gateway hook. A pure rquickjs middleware, a page or a panel has
-            // nothing to load here and must never start Bun.
-            if !record.enabled || !(record.has_provider_entry || record.contributions.has_hooks) {
+            // The Bun host loads a provider entry, an asynchronous gateway
+            // hook, or a plugin whose `runner: "host"` task may be called. A
+            // pure rquickjs middleware, a page or a panel has nothing to load
+            // here and must never start Bun. Including a host-task package
+            // only prepares the item: nothing starts Bun until `runTask`.
+            if !record.enabled
+                || !(record.has_provider_entry
+                    || record.contributions.has_hooks
+                    || record.has_host_tasks())
+            {
                 continue;
             }
-            if record.is_page_only() {
+            if record.is_page_only() && !record.has_host_tasks() {
                 continue;
             }
             let target = installer::plugin_target_path(&self.paths, &record);
@@ -901,8 +907,50 @@ impl BunHost {
     // ---- RPC ---------------------------------------------------------------
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(method, params, RPC_TIMEOUT).await
+    }
+
+    /// Call one RPC with an explicit timeout.
+    ///
+    /// Scheduled tasks bound the host by their own `timeoutSecs`, which may be
+    /// shorter or longer than [`RPC_TIMEOUT`]; everything else keeps using
+    /// [`Self::call`].
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.ensure_running().await?;
-        self.send_call(method, params, RPC_TIMEOUT).await
+        self.send_call(method, params, timeout).await
+    }
+
+    /// Run one plugin-declared scheduled task inside the Bun host.
+    ///
+    /// Only a due `runner: "host"` task calls this, so a package that just
+    /// declares sandbox/event tasks never starts Bun. The host bounds the run
+    /// itself with `timeout_ms`; the RPC budget leaves room for that reply.
+    pub async fn run_task(
+        &self,
+        spec: &str,
+        task_id: &str,
+        ctx: Value,
+        proxy: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+        self.call_with_timeout(
+            "runTask",
+            json!({
+                "spec": spec,
+                "taskId": task_id,
+                "ctx": ctx,
+                "proxy": proxy,
+                "ms": timeout_ms,
+            }),
+            rpc_timeout,
+        )
+        .await
     }
 
     async fn send_call(
@@ -1671,7 +1719,8 @@ fn plugin_content_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::types::InstalledPluginRecord;
+    use crate::plugins::tasks::types::TaskRunner;
+    use crate::plugins::types::{InstalledPluginRecord, PluginTaskManifest};
 
     fn test_host() -> (tempfile::TempDir, BunHost) {
         let root = tempfile::tempdir().unwrap();
@@ -2038,7 +2087,10 @@ mod tests {
         host.notify_plugins_changed().await.unwrap();
 
         let inner = host.inner.lock().await;
-        assert!(inner.process.is_none(), "an empty plugin set must not start Bun");
+        assert!(
+            inner.process.is_none(),
+            "an empty plugin set must not start Bun"
+        );
         assert!(inner.loaded_signature.is_none());
         assert!(inner.tools.is_empty());
         assert_ne!(inner.generation, generation_before);
@@ -2159,12 +2211,61 @@ mod tests {
         )
         .unwrap();
 
+        // A host-task-only package is prepared for `runTask`; a sandbox-task
+        // package has nothing for the Bun host and must stay out.
+        let task_target = root.path().join("task-host");
+        std::fs::create_dir_all(&task_target).unwrap();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "task-host".to_string(),
+                spec: "task-host".to_string(),
+                package_name: "task-host".to_string(),
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: task_target.to_string_lossy().to_string(),
+                tasks: vec![PluginTaskManifest {
+                    id: "sync".to_string(),
+                    runner: TaskRunner::Host,
+                    ..PluginTaskManifest::default()
+                }],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "task-sandbox".to_string(),
+                spec: "task-sandbox".to_string(),
+                package_name: "task-sandbox".to_string(),
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: root
+                    .path()
+                    .join("task-sandbox")
+                    .to_string_lossy()
+                    .to_string(),
+                tasks: vec![PluginTaskManifest {
+                    id: "local".to_string(),
+                    runner: TaskRunner::Sandbox,
+                    ..PluginTaskManifest::default()
+                }],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
         let items = host.host_plugin_items().unwrap();
-        assert_eq!(items.len(), 1);
-        let item = &items[0];
-        assert_eq!(item["spec"], "hooks-only");
+        assert_eq!(items.len(), 2);
+        let item = items
+            .iter()
+            .find(|item| item["spec"] == "hooks-only")
+            .expect("hooks item");
         let gateway = item["gateway"].as_str().expect("gateway path");
         assert!(gateway.ends_with("index.hooks.js"), "{gateway}");
+        assert!(items.iter().any(|item| item["spec"] == "task-host"));
+        assert!(!items.iter().any(|item| item["spec"] == "task-sandbox"));
     }
 
     #[test]
@@ -2184,7 +2285,11 @@ mod tests {
 
         // Editing the local hooks file in place (same version & path) also changes it.
         let hooks_file = root.path().join("hooks-up").join("index.hooks.js");
-        std::fs::write(&hooks_file, "export function onRequest() { return null; }\n").unwrap();
+        std::fs::write(
+            &hooks_file,
+            "export function onRequest() { return null; }\n",
+        )
+        .unwrap();
         let (_, sig_edited) = host.desired_host_signature().unwrap();
         assert_ne!(sig_v2, sig_edited);
     }

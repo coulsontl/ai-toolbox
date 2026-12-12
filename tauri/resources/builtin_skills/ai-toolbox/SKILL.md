@@ -35,12 +35,13 @@ aitoolbox cli list --json
 - 写入：新增/修改供应商 → `apply` → `provider test`；改全局配置 → `config set` 后再 `config get` 核对；提示词 → `prompt apply` 后检查 `isApplied`。
 - 网关：`gateway status` / `gateway clis` → `engage` 或 `switch` → `gateway logs --only-failed`；停止前先 `restore`。原生会话与网关代理行疑似重复计数时，用 `gateway dedupe-diagnose [--cli <cliKey>] [--limit <1..=100>]` 做 L0 只读排查。
 - 已被网关接管的 CLI 不要手工 `restore` 再改供应商：直接 `provider update` / `provider apply` / `model add`，后端会恢复直连、写入、再按原模式重新接管。
-- 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。纯扩展（reader / tab）/ Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不进入 Bun 宿主签名，通常 0 重启且不中断在途流；Bun 确需重启时先最多等待 5 秒排空。
+- 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。纯扩展（reader / tab / sandbox·event 任务）/ Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不进入 Bun 宿主签名，通常 0 重启且不中断在途流；Bun 确需重启时先最多等待 5 秒排空。`aiToolbox.tasks` 声明的 `runner: "host"` 任务只在到期/手动触发时按需调用 Bun。
 - 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔、Reader 单文件上限/任务总超时/单步静默超时）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。Reader 限额用 `--reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置：文件上限与任务总超时的 `0` 表示不限制（idle 超时仍兜底），idle 只接受 10–600 秒；保存后下一次同步或探测立即生效。单个文件超限/损坏只会让该文件失败，后续文件按需重建干净 worker（单作业最多 3 次），不会回退原生磁盘读取；单插件变更只取消该插件自己的 Reader worker。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
 - CLI Agent 插件（`magpie.agent`）：用 `sessions.roots` + `sessions.usage`（导出 `collectSessionUsage`）把全新 CLI 的会话浏览与用量采集接入；支持纯会话用量采集模式（省略 `config` / `files`，或在 `agent.ui` 写 `showTab: false`），不新增顶部 CLI Tab，但仍参与 Gateway 统计与 `agent:<id>` 筛选。动态 CLI 键为 `agent:<id>`，Gateway 统计/明细会按插件名称独立展示，可用 `aitoolbox gateway logs --cli agent:<id>` 精确筛选，卸载插件不删历史账本。日志加密或为专有格式时，可声明 `aiToolbox.readers` 并在 `supports[].tools` 中精确列出 `agent:<id>`，插件启用后自动接管会话浏览与用量采集；reader 出错不会回退原生磁盘。`collectSessionUsage` 支持 `cursor` / `pageSize` 分页（返回 `{ records, nextCursor?, done? }` 或兼容旧数组），整轮复用同一个 JS 模块与 Reader worker；宿主原语新增 `host.listFilesPage` 与 `host.readFileSlice`，文件对象带 `mtimeNanos`（十进制字符串）与 `stamp`，适合分段读取超大 JSONL。开发与字段细节见 `references/plugins.md` §7.5。
 - 数据源读取器：`aitoolbox reader list|probe|runtime-probe` 查看 `aiToolbox.readers` 声明的只读 sidecar worker。插件的启用状态就是唯一开关：启用后，其 `supports[].tools` 中精确声明的 `(toolKey, sourceKind)` 自动生效，`*` / `agent:*` 通配不会自动接管；多个启用插件声明同一目标时按已安装顺序先到先得，后来的显示为冲突（`shadowed`）；禁用插件即恢复内置读取。导入、费用核查与会话浏览都走生效的 reader，启动失败不会回退内置读取器。`reader probe` 会握手并可选抽样 `discover`，失败常以 `ok:false` + `errorCode` 返回；`reader runtime-probe node|bun [--path <PATH>]` 在保存前验证运行时可执行文件（5 秒内执行 `--version`），失败同样以 `ok:false` 返回。Node 路径用 `plugin settings --node-path <PATH>` / `--clear-node-path` 设置。
-- 扩展插件（`kind: "extension"`，`aiToolbox.tabs` / `aiToolbox.readers` / `aiToolbox.tray`）：同一个插件包可以在主顶栏注册全屏自定义工作台 Tab（`aiToolbox.tabs`，最多 32 个，`keepAlive` 默认 `true`），组合只读数据源读取器，并在系统托盘挂一个插件自己的快捷菜单（`aiToolbox.tray`，最多 64 项；声明 `tray:menu` 后可用 `window.aiToolbox.tray.setItems/clear/getItems/onClick` 在运行时替换）。Tab 页面运行在宿主本机静态服务 + 沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用私有 KV/文件（`storage:kv` / `storage:files`）、经用户授权的本机文件读写（`aiToolbox.fsRoots`，最多 64 条；`fs:read` / `fs:write`；支持声明式预设根与运行时选目录/文件）、只读 SQLite（`aiToolbox.sqlite` / `sqlite:read`）、域名白名单外部 HTTP（`aiToolbox.net.fetch` / `net:fetch`，`allowHosts` 最多 256 个）以及隔离的原生子 Webview 嵌入/独立窗口（`aiToolbox.webview` / `webview:embed`，每插件最多 64 个）以及本机可执行文件启动/执行（`window.aiToolbox.process` / `process:spawn`：每次启动需用户逐次确认或记住相同组合，不经过 shell，Windows 提权走 UAC）。纯扩展包不启动 Bun；完整清单、权限、目录授权、托盘菜单与 Bridge API 见 `references/plugins.md` §8。
+- 扩展插件（`kind: "extension"`，`aiToolbox.tabs` / `aiToolbox.readers` / `aiToolbox.tray` / `aiToolbox.tasks`）：同一个插件包可以在主顶栏注册全屏自定义工作台 Tab（`aiToolbox.tabs`，最多 32 个，`keepAlive` 默认 `true`），组合只读数据源读取器，在系统托盘挂一个插件自己的快捷菜单（`aiToolbox.tray`，最多 64 项；声明 `tray:menu` 后可用 `window.aiToolbox.tray.setItems/clear/getItems/onClick` 在运行时替换），并声明由宿主调度的定时/手动任务（`aiToolbox.tasks`，最多 32 条；`sandbox` / `event` / `host` 三种 runner，只有 `host` 会按需启动 Bun；`sandbox` 任务的通知需 `tasks:notify`）。页面可用 `window.aiToolbox.tasks` 管理自己的动态任务（`list` / `get` / `getRuns` 需 `tasks:read`，`register` / `update` / `unregister` / `runNow` / `stop` 需 `tasks:manage`；单插件动态任务上限 32 条），`event` 任务通过 `tasks.onTrigger` 接收并自动回传结果。Tab 页面运行在宿主本机静态服务 + 沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用私有 KV/文件（`storage:kv` / `storage:files`）、经用户授权的本机文件读写（`aiToolbox.fsRoots`，最多 64 条；`fs:read` / `fs:write`；支持声明式预设根与运行时选目录/文件）、只读 SQLite（`aiToolbox.sqlite` / `sqlite:read`）、域名白名单外部 HTTP（`aiToolbox.net.fetch` / `net:fetch`，`allowHosts` 最多 256 个）、隔离的原生子 Webview 嵌入/独立窗口（`aiToolbox.webview` / `webview:embed`，每插件最多 64 个）以及本机可执行文件启动/执行（`window.aiToolbox.process` / `process:spawn`：每次启动需用户逐次确认或记住相同组合，不经过 shell，Windows 提权走 UAC）。纯扩展包不启动 Bun；完整清单、权限、目录授权、托盘菜单、定时任务与 Bridge API 见 `references/plugins.md` §8。
+- 定时任务操作：`aitoolbox plugin tasks list --json` 返回的 `id` 是宿主数据库 UUID，`get` / `runs` / `set` / `run` / `stop` 和 `window.aiToolbox.tasks` 都传它；`pluginTaskId` 只是清单/动态任务的逻辑标识，拿来当参数会 `not_found`。`plugin tasks run` 的退出码 `0` 只代表请求完成，必须看 `outcome.status` / `outcome.success`（`skipped` / `failed` 同样是 0）。沙箱任务通知需要脚本或插件声明 `tasks:notify`；新建清单任务默认 `notifyAllowed=true`，但用户在任务设置里关掉或试跑时 `ctx.notify.send` 只写日志、不真实外发。`.task.js` 可在「任务脚本」与内置编辑器之间双向编辑（可视化 ↔ 代码），导出后再导入即可复用；完整字段、`ctx` API 与示例见 `references/plugins.md` §8.8。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由）；`aitoolbox channel list|get|create|update|delete|fetch-models|test` 管理 OpenAI/Anthropic/Gemini 自定义上游。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
@@ -74,7 +75,7 @@ aitoolbox cli list --json
 | 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录；插件 Agent（`agent:<id>`）通过 `magpie.agent` 的 `sessions` 提供只读浏览，动态 CLI 会出现在筛选列表 | 各 CLI Tab 的会话区或 `Session` 入口 |
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
-| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
+| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器）、插件定时任务（`aiToolbox.tasks`、`.task.js` 单文件脚本与内置编辑器、多渠道通知），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
 | 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
 | 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖与模型发现/测试 | 插件中心的自定义渠道，或 `aitoolbox channel` |
@@ -91,6 +92,7 @@ aitoolbox plugin sync-tools-mcp  # 创建/刷新中央 MCP server ai-toolbox-plu
 aitoolbox plugin actions         # magpie.actions 菜单动作
 aitoolbox plugin panels          # magpie.panels 内嵌面板
 aitoolbox plugin hooks           # 异步 magpie.hooks 诊断（calls/failures/avgMillis）
+aitoolbox plugin tasks list      # 定时任务列表（也是 get/runs/set/run/stop 的入口）
 aitoolbox plugin reorder <id>... # 设置插件/中间件执行顺序（L1，#1 最先执行）
 aitoolbox reader list            # 读取器、插件启用状态、运行时与精确目标状态（L0）
 aitoolbox reader probe --plugin-id <id> --reader-id <reader> --tool qodercli --source-kind transcript  # 只读探测（L1）
@@ -262,6 +264,21 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 8. **安全提醒**：`aitoolbox settings` 的 GET 会遮罩 WebDAV/S3 凭据与 URL userinfo；不要拿 GET 结果直接回写。隐私 GET 刻意不脱敏，因为它是用户自己的脱敏配置。
 9. **下一轮报 `privacy_history_missing` / `privacy_history_scope_mismatch`**：确认上一轮与当前轮是否同一 Provider、同一会话，且未超过 30 分钟/2,048 条限制。provider skip 与生效的 `route_to` 在标准 HTTP（含 SSE）成功响应中会按实际 Provider 登记 response ID；WebSocket 的 skip/route_to 暂不登记，换 Provider 或换会话也会按既有规则拒绝。
 
+### 3.11 插件定时任务
+
+入口：插件中心 → 定时任务（`/plugins/tasks`）。页内用「任务实例 / 任务脚本」双视图切换：
+
+- **任务实例**：按来源筛选（`script` 脚本任务 / `manifest` 插件清单 / `dynamic` 插件动态），可启用/停用、改排期与超时、填写声明式表单、立即运行、查看运行记录、配置通知渠道。`manifest` 任务由插件 `package.json` 同步，界面上不能删除，名称/说明/runner/entry/tabId/timeoutSecs/domains 随清单刷新；用户改过的启用状态、排期、表单值、密钥与运行历史保留。
+- **任务脚本**：新建/编辑 `.task.js` 单文件脚本，支持「可视化界面 ↔ 脚本代码」双向同步、导入/导出 `.task.js` 与沙箱试跑。试跑不落库、不真实外发通知；新建时可勾选「保存后同步创建一条默认定时任务」。
+
+三种来源：
+
+- `script`：先在「任务脚本」创建 `.task.js`，再创建实例引用它。编辑脚本正文或字段会在下一次运行时生效，但**不会**自动覆盖已有实例的启用状态、排期、表单值或密钥；删除脚本会级联删除由它创建的实例及其运行记录、任务存储。
+- `manifest`：`package.json` 的 `aiToolbox.tasks[]`，安装/`plugin reload` 时幂等同步；清单里删掉的任务会连同运行记录与任务存储一起删除，`dynamic` 任务不受影响。
+- `dynamic`：插件页面通过 `window.aiToolbox.tasks.register` 创建，只有这类任务可以 `unregister`；`manifest` 任务会提示由 `package.json` 管理，`script` 任务会提示不是动态任务。
+
+安全提醒：`ctx.form` 里的 `password` / `secret` 字段是解密后的明文，**不要把 secret 字段写进 `ctx.log` / `console` / 返回的 `message` 或 `status`**——运行记录的 `output` 与消息会持久化到磁盘。`ctx.log` 会做通用凭据脱敏，但不能替代你自己避免打印自定义 secret。完整字段、`ctx` API、返回值与示例见 `references/plugins.md` §8.8。
+
 ## 4. 常见问题排查
 
 ### 4.1 网关启动失败或端口占用
@@ -289,6 +306,10 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
   - `@ai-sdk/google` / `@ai-sdk/google-vertex` → Gemini Native
 - OAuth 账号过期时，先让插件后台续期或重新登录；不要手工改 `plugin-auth.json`。
 - 只有「添加到 CLI」后仍不通，检查该 CLI 是否已被网关接管，以及它是否读取了正确的配置文件。
+- **`event` 任务总是 `skipped`**：页面没打开、没有订阅者或未在 `timeoutSecs` 内回传。确认 `tasks.onTrigger` 已注册、目标 `tabId` 的 Tab 存活（`keepAlive` 可保留页面）、`plugin-task-trigger` 没有因导航/重载丢失；手动 `plugin tasks run <id>` 复现时最多等 300 秒。
+- **状态摘要一直为空**：脚本/页面返回的对象里没有可用的 `status`（或兼容的 `statusPatch`），或返回的键不在 `statusFields` 中；值会转成字符串，`null` 被丢弃，最多保留 32 项。先在编辑器试跑里看 `outcome.statusPatch`。
+- **拿 `pluginTaskId` 调用 CLI/Bridge 报 `not_found`**：`plugin tasks get|runs|set|run|stop` 和 Bridge 都只接受 `plugin tasks list --json` 里的数据库 `id`（UUID）；`pluginTaskId` 只是清单/动态任务的逻辑标识。
+- **脚本保存/解析失败**：`.task.js` 必须以 `/* @ai-toolbox-task-plugin`（或 `@agent2api-task-plugin`）开头、JSON 头部以 `*/` 结束；`id` 要匹配 slug 规则，字段类型只能是 8 种，`select` / `segmented` / `multiselect` 必须有非空且不重复的 `options`。编辑器解析失败会保留原代码并提示，不要反复保存坏头部；可先用「从代码同步到可视化」定位错误。
 
 ### 4.3 控制面 / aitoolbox 不工作
 

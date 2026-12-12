@@ -260,6 +260,49 @@ pub enum PluginCommand {
         #[arg(long)]
         proxy: Option<String>,
     },
+    /// Inspect and control plugin scheduled tasks
+    Tasks {
+        #[command(subcommand)]
+        command: PluginTasksCommand,
+    },
+}
+
+/// Subcommands of `aitoolbox plugin tasks`.
+#[derive(Debug, Subcommand)]
+pub enum PluginTasksCommand {
+    /// List scheduled tasks
+    List,
+    /// Show one scheduled task
+    Get { id: String },
+    /// Show recent runs of one scheduled task (newest first)
+    Runs {
+        id: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Change one task's enabled state, schedule or timeout
+    Set {
+        id: String,
+        /// Enable the task
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable the task
+        #[arg(long)]
+        disable: bool,
+        /// Replace the schedule with a five-field cron expression
+        #[arg(long, value_name = "EXPR", conflicts_with = "interval")]
+        cron: Option<String>,
+        /// Replace the schedule with a fixed interval in minutes
+        #[arg(long, value_name = "MINUTES", conflicts_with = "cron")]
+        interval: Option<u32>,
+        /// Per-run timeout in seconds (1..=300)
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u32>,
+    },
+    /// Run a task now and wait for its outcome
+    Run { id: String },
+    /// Stop a running task
+    Stop { id: String },
 }
 
 /// Partial update flags for `plugin settings`. No flag (and no `--json-body`)
@@ -1297,6 +1340,78 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn parses_plugin_task_commands() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::List
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "runs",
+            "demo",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Runs { ref id, limit: 5 }
+                }
+            } if id == "demo"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "set",
+            "demo",
+            "--enable",
+            "--cron",
+            "*/5 * * * *",
+            "--timeout-secs",
+            "30",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Set {
+                        ref id,
+                        enable: true,
+                        disable: false,
+                        cron: Some(ref expr),
+                        interval: None,
+                        timeout_secs: Some(30),
+                    }
+                }
+            } if id == "demo" && expr == "*/5 * * * *"
+        ));
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "set",
+            "demo",
+            "--enable",
+            "--disable"
+        ])
+        .is_err());
     }
 
     #[test]

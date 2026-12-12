@@ -53,6 +53,11 @@ import {
 } from '../utils/pluginBridge';
 import { subscribeExtensionTrayClicks } from '../utils/extensionTrayEvents';
 import {
+  subscribeExtensionTaskStatusChanges,
+  subscribeExtensionTaskTriggers,
+} from '../utils/extensionTaskEvents';
+import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
+import {
   formatPluginError,
   getPluginTabTitle,
   pickLocalizedText,
@@ -155,6 +160,7 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
   const slotsRef = React.useRef(new Map<string, WebviewSlot>());
   const boundsTimerRef = React.useRef<number | null>(null);
   const deliveredTraySeqRef = React.useRef(0);
+  const deliveredTaskSeqRef = React.useRef(0);
   const [frameKey, setFrameKey] = React.useState(0);
   const [handshakeDone, setHandshakeDone] = React.useState(false);
   const [bridgeError, setBridgeError] = React.useState<BridgeError | null>(null);
@@ -508,6 +514,37 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       );
     });
   }, [bridgeNonce, handshakeDone, session, tab.pluginId, tab.tabId]);
+
+  // Event-runner triggers and task status changes arrive window-wide; forward
+  // only this plugin tab's events after the page handshake. Triggers queued
+  // before the handshake are drained by the subscription itself.
+  React.useEffect(() => {
+    if (!session || !handshakeDone) {
+      return undefined;
+    }
+    return subscribeExtensionTaskTriggers(tab.pluginId, tab.tabId, (payload) => {
+      if (payload.seq <= deliveredTaskSeqRef.current) {
+        return;
+      }
+      deliveredTaskSeqRef.current = payload.seq;
+      iframeRef.current?.contentWindow?.postMessage(
+        { magpie: 1, nonce: bridgeNonce, event: 'taskTrigger', data: payload },
+        '*',
+      );
+    });
+  }, [bridgeNonce, handshakeDone, session, tab.pluginId, tab.tabId]);
+
+  React.useEffect(() => {
+    if (!session || !handshakeDone) {
+      return undefined;
+    }
+    return subscribeExtensionTaskStatusChanges(tab.pluginId, (payload) => {
+      iframeRef.current?.contentWindow?.postMessage(
+        { magpie: 1, nonce: bridgeNonce, event: 'taskStatusChange', data: payload },
+        '*',
+      );
+    });
+  }, [bridgeNonce, handshakeDone, session, tab.pluginId]);
 
   const settleApproval = React.useCallback((response: PluginBridgeResponse) => {
     const resolver = approvalResolverRef.current;
@@ -1285,8 +1322,18 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
             return { ok: true, result: true };
           }
 
-          default:
+          default: {
+            const taskResponse = await handleExtensionTaskBridgeRequest(
+              tab.pluginId,
+              message.method ?? '',
+              params,
+              { tabId: tab.tabId },
+            );
+            if (taskResponse) {
+              return taskResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
+          }
         }
       };
 

@@ -3,6 +3,7 @@ export type PluginsPageTab =
   | 'accounts'
   | 'routes'
   | 'personas'
+  | 'tasks'
   | 'market'
   | 'runtime'
   | 'logs';
@@ -38,6 +39,11 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
     key: 'personas',
     labelKey: 'plugins.page.tabs.personas',
     path: '/plugins/personas',
+  },
+  {
+    key: 'tasks',
+    labelKey: 'plugins.page.tabs.tasks',
+    path: '/plugins/tasks',
   },
   {
     key: 'market',
@@ -94,6 +100,9 @@ export const getPluginsRoutesPath = () => getPluginsPathForTab('routes');
 
 /** Deep-link to the prompt personas tab. */
 export const getPluginsPersonasPath = () => getPluginsPathForTab('personas');
+
+/** Deep-link to the scheduled tasks tab. */
+export const getPluginsTasksPath = () => getPluginsPathForTab('tasks');
 
 const PLUGINS_PAGE_PREFIX = '/plugins/page/';
 

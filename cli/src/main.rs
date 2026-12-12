@@ -8,9 +8,9 @@ use args::{
     ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
     GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
     PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
-    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PricingCommand, PrivacyCommand,
-    PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields,
-    TakeoverMode,
+    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PluginTasksCommand, PricingCommand,
+    PrivacyCommand, PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand,
+    RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -143,6 +143,10 @@ fn plugin_command_timeout(command: &PluginCommand, base: u64) -> u64 {
             check_only: false,
             id: None,
         } => base.max(1800),
+        // A task run may wait for an event task's full 5-minute timeout.
+        PluginCommand::Tasks {
+            command: PluginTasksCommand::Run { .. },
+        } => base.max(330),
         _ => base,
     }
 }
@@ -425,6 +429,86 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 })),
             )?
             .body),
+        PluginCommand::Tasks { command } => match command {
+            PluginTasksCommand::List => {
+                Ok(client.request(Method::Get, "/v1/plugins/tasks", None)?.body)
+            }
+            PluginTasksCommand::Get { id } => Ok(client
+                .request(
+                    Method::Get,
+                    &format!("/v1/plugins/tasks/{}", encode_segment(id)),
+                    None,
+                )?
+                .body),
+            PluginTasksCommand::Runs { id, limit } => Ok(client
+                .request(
+                    Method::Get,
+                    &format!(
+                        "/v1/plugins/tasks/{}/runs?limit={limit}",
+                        encode_segment(id)
+                    ),
+                    None,
+                )?
+                .body),
+            PluginTasksCommand::Set {
+                id,
+                enable,
+                disable,
+                cron,
+                interval,
+                timeout_secs,
+            } => {
+                let mut patch = Map::new();
+                if *enable {
+                    patch.insert("enabled".to_string(), json!(true));
+                }
+                if *disable {
+                    patch.insert("enabled".to_string(), json!(false));
+                }
+                if let Some(expr) = cron {
+                    patch.insert(
+                        "schedule".to_string(),
+                        json!({ "kind": "cron", "expr": expr }),
+                    );
+                }
+                if let Some(minutes) = interval {
+                    patch.insert(
+                        "schedule".to_string(),
+                        json!({ "kind": "interval", "minutes": minutes }),
+                    );
+                }
+                if let Some(secs) = timeout_secs {
+                    patch.insert("timeoutSecs".to_string(), json!(secs));
+                }
+                if patch.is_empty() {
+                    return Err(Failure::Usage(
+                        "Provide at least one of --enable, --disable, --cron, --interval or --timeout"
+                            .to_string(),
+                    ));
+                }
+                Ok(client
+                    .request(
+                        Method::Patch,
+                        &format!("/v1/plugins/tasks/{}", encode_segment(id)),
+                        Some(&Value::Object(patch)),
+                    )?
+                    .body)
+            }
+            PluginTasksCommand::Run { id } => Ok(client
+                .request(
+                    Method::Post,
+                    &format!("/v1/plugins/tasks/{}/run", encode_segment(id)),
+                    Some(&json!({})),
+                )?
+                .body),
+            PluginTasksCommand::Stop { id } => Ok(client
+                .request(
+                    Method::Post,
+                    &format!("/v1/plugins/tasks/{}/stop", encode_segment(id)),
+                    Some(&json!({})),
+                )?
+                .body),
+        },
     }
 }
 

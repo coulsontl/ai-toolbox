@@ -320,6 +320,7 @@ let prefer = {}
 let chosen = {}
 const hooks = [] // {spec, hooks}
 const gatewayHooks = [] // {spec, options, onRequest}
+const pluginTasks = new Map() // spec → Map(task id → run function)
 const loaded = [] // {spec, id, error}
 const loaders = new Map() // account → options the auth loader returned
 // infos are info's answers a request is given, by account: built once, not
@@ -1614,15 +1615,19 @@ async function loadPlugins(list) {
       if (typeof gateway.onRequest !== "function" && typeof gateway.onSignIn !== "function") throw new Error("magpie.hooks exports no onRequest")
     }
     let fns = []
+    let hasTasks = false
     // A gateway-only package needs no OpenCode entry. Mixed packages
     // still load their provider hooks through the usual entry rules.
     const pkg = readJSON(path.join(p.target, "package.json"))
     const onlyGateway = isPi || (p.gateway && (p.gateway === p.target || (!pkg?.main && !pkg?.exports && !INDEX_FILES.some((f) => fs.existsSync(path.join(p.target, f))))))
     for (const file of onlyGateway ? [] : entries(p.target)) {
-      fns = servers(await import(pathToFileURL(file).href))
+      const mod = await import(pathToFileURL(file).href)
+      // A tasks-only package exports `tasks` and no plugin function.
+      if (recordTasks(p.spec, mod)) hasTasks = true
+      fns = servers(mod)
       if (fns.length) break
     }
-    if (fns.length === 0 && !gateway) throw new Error("exports no OpenCode plugin function")
+    if (fns.length === 0 && !gateway && !hasTasks) throw new Error("exports no OpenCode plugin function")
     const got = []
     for (const fn of fns) got.push({ spec: p.spec, target: p.target, hooks: (await fn(input, p.options)) ?? {} })
     return { got, gateway }
@@ -2044,6 +2049,66 @@ async function runTool({ spec, name, args, ms, agent }) {
   if (typeof out === "string") return { text: out }
   if (out && typeof out === "object" && typeof out.output === "string") return { text: out.output }
   return { text: out === undefined ? "" : JSON.stringify(out) }
+}
+
+// ---- scheduled tasks ----------------------------------------------------------
+//
+// A plugin may export `tasks`: {<id>: run | {run}}. magpie's scheduled-task
+// runner calls one through the `runTask` RPC with the merged form and task
+// description, under the same proxy scope as a provider fetch.
+
+const TASK_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/
+
+function pluginTasksOf(spec) {
+  return pluginTasks.get(spec) ?? new Map()
+}
+
+// recordTasks keeps the tasks a loaded module exports, by spec.
+function recordTasks(spec, mod) {
+  const declared = mod?.tasks
+  if (!declared || typeof declared !== "object" || Array.isArray(declared)) return false
+  const tasks = new Map()
+  for (const [id, def] of Object.entries(declared)) {
+    if (!TASK_ID.test(id)) continue
+    const run = typeof def === "function" ? def : def && typeof def.run === "function" ? def.run : null
+    if (run) tasks.set(id, run)
+  }
+  if (!tasks.size) return false
+  pluginTasks.set(spec, tasks)
+  return true
+}
+
+// taskResult is what a task's return value is sent back as: a string is the
+// message, an object may carry message / level / status / output.
+function taskResult(out) {
+  if (typeof out === "string") return { message: out.slice(0, 1000) }
+  if (!out || typeof out !== "object" || Array.isArray(out)) return {}
+  const result = {}
+  if (typeof out.message === "string") result.message = out.message.slice(0, 1000)
+  if (typeof out.level === "string") result.level = out.level
+  if (typeof out.output === "string") result.output = out.output.slice(0, 65536)
+  if (out.status && typeof out.status === "object" && !Array.isArray(out.status)) {
+    try {
+      result.status = JSON.parse(JSON.stringify(out.status))
+    } catch {}
+  }
+  return result
+}
+
+// runTask runs the plugin spec's scheduled task within ms. A task that never
+// answers is given up on alone; the host stays up for the other plugins.
+async function runTask({ spec, taskId, ctx, proxy, ms }) {
+  const def = pluginTasksOf(spec).get(taskId)
+  if (!def) throw new Error(`${spec} has no task ${taskId}`)
+  const limit = Number.isFinite(ms) && ms > 0 ? ms : 60_000
+  const abort = AbortSignal.timeout(limit)
+  const late = new Promise((_, reject) => abort.addEventListener("abort", () => reject(new Error(`${taskId} took longer than ${took(limit)}`)), { once: true }))
+  late.catch(() => {})
+  const runtime = { abort, signal: abort, directory, worktree: directory }
+  const out = await via.run(proxy ?? "", () =>
+    Promise.race([Promise.resolve().then(() => def(ctx ?? {}, runtime)), late]),
+  )
+  return taskResult(out)
 }
 
 // ---- web search APIs --------------------------------------------------------
@@ -3820,6 +3885,7 @@ const handlers = {
   authorize,
   callback,
   tool: runTool,
+  runTask,
   search: runSearch,
   apiKey,
   importFiles,

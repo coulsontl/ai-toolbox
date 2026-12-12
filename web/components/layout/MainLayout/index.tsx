@@ -23,6 +23,7 @@ import { ImageButton } from '@/features/coding/image';
 import { GatewayButton } from '@/features/coding/gateway';
 import { PluginsButton } from '@/features/coding/plugins';
 import { ensureExtensionTrayClickListener } from '@/features/coding/plugins/utils/extensionTrayEvents';
+import { ensureExtensionTaskTriggerListener } from '@/features/coding/plugins/utils/extensionTaskEvents';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import { MiniBrowserButton } from '@/features/mini-browser';
@@ -88,11 +89,13 @@ const MainLayout: React.FC = () => {
   // SSH modal state
   const [sshModalOpen, setSSHModalOpen] = React.useState(false);
 
-  // Tray clicks for extension plugins are emitted while this window may still
-  // be navigating to /workbench. Keep one window-wide listener mounted so the
-  // event is queued instead of lost before the frame handshakes and subscribes.
+  // Tray clicks and scheduled-task triggers for extension plugins are emitted
+  // while this window may still be navigating to /workbench. Keep one
+  // window-wide listener mounted so events are queued instead of lost before
+  // the frame handshakes and subscribes.
   React.useEffect(() => {
     void ensureExtensionTrayClickListener().catch(() => undefined);
+    void ensureExtensionTaskTriggerListener().catch(() => undefined);
   }, []);
 
   // Listen for WSL settings open event

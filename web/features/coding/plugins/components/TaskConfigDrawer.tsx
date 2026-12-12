@@ -1,0 +1,643 @@
+import React from 'react';
+import {
+  App,
+  Drawer,
+  Input,
+  InputNumber,
+  Segmented,
+  Select,
+  Switch,
+  TimePicker,
+} from 'antd';
+import dayjs from 'dayjs';
+import { Save, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
+import {
+  patchPluginTask,
+  previewPluginTaskCron,
+  runPluginTaskAction,
+  savePluginTask,
+  type InstalledPluginRecord,
+  type PluginTaskCronPreview,
+  type PluginTaskSchedule,
+  type PluginTaskScript,
+  type PluginTaskView,
+} from '@/services';
+import { formatPluginError } from '../utils/pluginFormatters';
+import {
+  TASK_CRON_PRESETS,
+  defaultValuesForFields,
+  formatTaskTimestamp,
+  resolveTaskFieldsAndActions,
+  taskRunnerLabel,
+  taskSourceLabel,
+  validateDeclarativeFields,
+  type TaskCronPresetId,
+} from '../utils/taskHelpers';
+import TaskDeclarativeForm, { type TaskActionFeedback } from './TaskDeclarativeForm';
+import styles from './TaskOverlays.module.less';
+
+export type TaskConfigTarget =
+  | { kind: 'new'; script: PluginTaskScript }
+  | { kind: 'edit'; task: PluginTaskView };
+
+interface TaskConfigDrawerProps {
+  open: boolean;
+  target: TaskConfigTarget | null;
+  scripts: PluginTaskScript[];
+  installedPlugins: InstalledPluginRecord[];
+  onClose: () => void;
+  onSaved: (task: PluginTaskView) => void;
+}
+
+type ScheduleMode = 'daily' | 'interval' | 'cron';
+
+const DAILY_CRON_PATTERN = /^(\d{1,2})[ \t]+(\d{1,2})[ \t]+\*[ \t]+\*[ \t]+\*$/;
+const DEFAULT_CRON = '0 9 * * *';
+
+const padTime = (value: number) => String(value).padStart(2, '0');
+
+const dailyTimeToCron = (time: string): string => {
+  const [hourText = '9', minuteText = '0'] = time.split(':');
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return DEFAULT_CRON;
+  return `${minute} ${hour} * * *`;
+};
+
+const cronToDailyTime = (expression: string): string | null => {
+  const match = expression.trim().match(DAILY_CRON_PATTERN);
+  if (!match) return null;
+  const minute = Number(match[1]);
+  const hour = Number(match[2]);
+  if (minute > 59 || hour > 23) return null;
+  return `${padTime(hour)}:${padTime(minute)}`;
+};
+
+const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
+  open,
+  target,
+  scripts,
+  installedPlugins,
+  onClose,
+  onSaved,
+}) => {
+  const { t, i18n } = useTranslation();
+  const { message } = App.useApp();
+  // Keep the last real target while the drawer plays its close transition:
+  // the parent clears `target` immediately, which would otherwise unmount the
+  // form content and flash the empty-state hint before the drawer disappears.
+  const retainedTargetRef = React.useRef<TaskConfigTarget | null>(target);
+  if (target) retainedTargetRef.current = target;
+  const activeTarget = target ?? retainedTargetRef.current;
+  const targetKey = activeTarget
+    ? activeTarget.kind === 'new'
+      ? `new:${activeTarget.script.id}`
+      : `edit:${activeTarget.task.id}`
+    : '';
+  const initializedKeyRef = React.useRef<string | null>(null);
+  const previewSeqRef = React.useRef(0);
+
+  const [name, setName] = React.useState('');
+  const [description, setDescription] = React.useState('');
+  const [timeoutSecs, setTimeoutSecs] = React.useState(60);
+  const [notifyAllowed, setNotifyAllowed] = React.useState(true);
+  const [values, setValues] = React.useState<Record<string, unknown>>({});
+  const [secretValues, setSecretValues] = React.useState<Record<string, string>>({});
+  const [clearSecrets, setClearSecrets] = React.useState<string[]>([]);
+  const [statusSummary, setStatusSummary] = React.useState<Record<string, string>>({});
+  const [scheduleMode, setScheduleMode] = React.useState<ScheduleMode>('cron');
+  const [dailyTime, setDailyTime] = React.useState('09:00');
+  const [intervalMinutes, setIntervalMinutes] = React.useState(30);
+  const [cronExpr, setCronExpr] = React.useState(DEFAULT_CRON);
+  const [preview, setPreview] = React.useState<PluginTaskCronPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = React.useState(false);
+  const [feedback, setFeedback] = React.useState<TaskActionFeedback | null>(null);
+  const [actionBusyId, setActionBusyId] = React.useState<string | null>(null);
+  const [formError, setFormError] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState(false);
+
+  const editingTask = activeTarget?.kind === 'edit' ? activeTarget.task : null;
+  const newScript = activeTarget?.kind === 'new' ? activeTarget.script : null;
+
+  const resolution = React.useMemo(() => {
+    if (activeTarget?.kind === 'edit') {
+      return resolveTaskFieldsAndActions(activeTarget.task, scripts, installedPlugins);
+    }
+    if (activeTarget?.kind === 'new') {
+      return {
+        fields: activeTarget.script.fields ?? [],
+        actions: activeTarget.script.actions ?? [],
+        statusFields: activeTarget.script.statusFields ?? [],
+        script: activeTarget.script,
+        plugin: null,
+      };
+    }
+    return { fields: [], actions: [], statusFields: [], script: null, plugin: null };
+  }, [activeTarget, installedPlugins, scripts]);
+
+  React.useEffect(() => {
+    if (!open) {
+      initializedKeyRef.current = null;
+      return;
+    }
+    if (!target || initializedKeyRef.current === targetKey) return;
+    initializedKeyRef.current = targetKey;
+
+    const task = target.kind === 'edit' ? target.task : null;
+    const script = target.kind === 'new' ? target.script : null;
+    const initialResolution = task
+      ? resolveTaskFieldsAndActions(task, scripts, installedPlugins)
+      : {
+        fields: script?.fields ?? [],
+        actions: script?.actions ?? [],
+        statusFields: script?.statusFields ?? [],
+        script,
+        plugin: null,
+      };
+    const schedule: PluginTaskSchedule = task?.schedule
+      ?? script?.defaultSchedule
+      ?? { kind: 'cron', expr: DEFAULT_CRON };
+
+    setName(task?.name ?? script?.name ?? '');
+    setDescription(task?.description ?? script?.description ?? '');
+    setTimeoutSecs(task?.timeoutSecs ?? script?.defaultTimeoutSecs ?? 60);
+    setNotifyAllowed(task?.notifyAllowed ?? script?.notifyAllowed ?? true);
+    setValues({
+      ...defaultValuesForFields(initialResolution.fields),
+      ...(task?.values ?? {}),
+    });
+    setSecretValues({});
+    setClearSecrets([]);
+    setStatusSummary(task?.statusSummary ?? {});
+    setFeedback(null);
+    setActionBusyId(null);
+    setFormError(null);
+    setSaving(false);
+
+    if (schedule.kind === 'interval') {
+      setScheduleMode('interval');
+      setIntervalMinutes(schedule.minutes);
+      setCronExpr(DEFAULT_CRON);
+      setDailyTime('09:00');
+    } else {
+      setCronExpr(schedule.expr || DEFAULT_CRON);
+      const fixedTime = cronToDailyTime(schedule.expr);
+      if (fixedTime) {
+        setScheduleMode('daily');
+        setDailyTime(fixedTime);
+      } else {
+        setScheduleMode('cron');
+        setDailyTime('09:00');
+      }
+    }
+  }, [installedPlugins, open, scripts, target, targetKey]);
+
+  const effectiveCron = scheduleMode === 'interval'
+    ? ''
+    : scheduleMode === 'daily'
+      ? dailyTimeToCron(dailyTime)
+      : cronExpr.trim();
+
+  React.useEffect(() => {
+    if (!open || scheduleMode === 'interval' || !effectiveCron) {
+      setPreview(null);
+      setPreviewLoading(false);
+      return undefined;
+    }
+    const sequence = previewSeqRef.current + 1;
+    previewSeqRef.current = sequence;
+    setPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      void previewPluginTaskCron(effectiveCron, 3)
+        .then((result) => {
+          if (previewSeqRef.current !== sequence) return;
+          setPreview(result);
+          setPreviewLoading(false);
+        })
+        .catch((error) => {
+          if (previewSeqRef.current !== sequence) return;
+          setPreview({
+            valid: false,
+            nextRuns: [],
+            error: formatPluginError(error),
+          });
+          setPreviewLoading(false);
+        });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [effectiveCron, open, scheduleMode]);
+
+  const sourceLabel = React.useMemo(() => {
+    if (editingTask) {
+      const sourceText = [
+        taskSourceLabel(editingTask.source, t),
+        taskRunnerLabel(editingTask.runner, t),
+      ].join(' · ');
+      const targetName = resolution.script?.name
+        || resolution.plugin?.displayName
+        || resolution.plugin?.packageName
+        || editingTask.entry
+        || editingTask.pluginTaskId
+        || editingTask.scriptId
+        || t('plugins.tasks.config.unknownSource');
+      return `${sourceText} · ${targetName}`;
+    }
+    if (newScript) {
+      return [
+        taskSourceLabel('script', t),
+        taskRunnerLabel('sandbox', t),
+        newScript.name,
+      ].join(' · ');
+    }
+    return '';
+  }, [editingTask, newScript, resolution, t]);
+
+  const handleSecretChange = (key: string, value: string) => {
+    setSecretValues((current) => ({ ...current, [key]: value }));
+    if (value.trim()) {
+      setClearSecrets((current) => current.filter((item) => item !== key));
+    }
+  };
+
+  const handleClearSecretChange = (key: string, clear: boolean) => {
+    setClearSecrets((current) => (
+      clear ? [...new Set([...current, key])] : current.filter((item) => item !== key)
+    ));
+    if (clear) {
+      setSecretValues((current) => ({ ...current, [key]: '' }));
+    }
+  };
+
+  const handleValueChange = (key: string, value: unknown) => {
+    setValues((current) => ({ ...current, [key]: value }));
+  };
+
+  const handlePresetChange = (presetId: TaskCronPresetId) => {
+    const preset = TASK_CRON_PRESETS.find((candidate) => candidate.id === presetId);
+    if (!preset) return;
+    const fixedTime = cronToDailyTime(preset.expr);
+    if (fixedTime) {
+      setScheduleMode('daily');
+      setDailyTime(fixedTime);
+    } else {
+      setScheduleMode('cron');
+      setCronExpr(preset.expr);
+    }
+    setCronExpr(preset.expr);
+  };
+
+  const cronPresetLabel = (presetId: TaskCronPresetId): string => {
+    switch (presetId) {
+      case 'dailyNine':
+        return t('plugins.tasks.presets.dailyNine');
+      case 'dailyFiveAfterMidnight':
+        return t('plugins.tasks.presets.dailyFiveAfterMidnight');
+      case 'hourly':
+        return t('plugins.tasks.presets.hourly');
+      case 'everyThirtyMinutes':
+        return t('plugins.tasks.presets.everyThirtyMinutes');
+      default:
+        return t('plugins.tasks.presets.mondayNine');
+    }
+  };
+
+  const handleAction = async (actionId: string) => {
+    if (!editingTask) {
+      message.info(t('plugins.tasks.config.saveBeforeAction'));
+      return;
+    }
+    const hasUnsavedSecrets = clearSecrets.length > 0
+      || Object.values(secretValues).some((value) => value.trim() !== '');
+    if (hasUnsavedSecrets) {
+      message.info(t('plugins.tasks.config.saveSecretsBeforeAction'));
+      return;
+    }
+    setActionBusyId(actionId);
+    setFeedback(null);
+    try {
+      const result = await runPluginTaskAction(editingTask.id, actionId, values);
+      const patchedValues = result.outcome.patchForm ?? null;
+      if (patchedValues) {
+        setValues((current) => ({ ...current, ...patchedValues }));
+      }
+      setStatusSummary((current) => ({
+        ...current,
+        ...(result.outcome.statusPatch ?? {}),
+        ...(result.task.statusSummary ?? {}),
+      }));
+      setFeedback({ outcome: result.outcome });
+    } catch (error) {
+      setFeedback({
+        outcome: { success: false, status: 'failed' },
+        error: formatPluginError(error),
+      });
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!target) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setFormError(t('plugins.tasks.config.nameRequired'));
+      return;
+    }
+    if (scheduleMode === 'cron' && !effectiveCron) {
+      setFormError(t('plugins.tasks.config.cronRequired'));
+      return;
+    }
+    const effectiveSecrets: Record<string, boolean> = {
+      ...(editingTask?.savedSecrets ?? {}),
+    };
+    for (const [key, value] of Object.entries(secretValues)) {
+      if (value.trim()) effectiveSecrets[key] = true;
+    }
+    for (const key of clearSecrets) {
+      if (!secretValues[key]?.trim()) delete effectiveSecrets[key];
+    }
+    const missing = validateDeclarativeFields(resolution.fields, values, effectiveSecrets);
+    if (missing.length > 0) {
+      const labels = missing.map((key) => (
+        resolution.fields.find((field) => field.key === key)?.label ?? key
+      ));
+      setFormError(t('plugins.tasks.config.requiredMissing', { fields: labels.join(', ') }));
+      return;
+    }
+
+    const schedule: PluginTaskSchedule = scheduleMode === 'interval'
+      ? { kind: 'interval', minutes: intervalMinutes }
+      : { kind: 'cron', expr: effectiveCron };
+    const secrets = Object.fromEntries(
+      Object.entries(secretValues).filter(([, value]) => value.trim() !== ''),
+    );
+    const clearedKeys = clearSecrets.filter((key) => !secrets[key]);
+    setSaving(true);
+    setFormError(null);
+    try {
+      const saved = target.kind === 'new'
+        ? await savePluginTask({
+          source: 'script',
+          runner: 'sandbox',
+          scriptId: target.script.id,
+          domains: target.script.domains ?? [],
+          name: trimmedName,
+          description: description.trim(),
+          schedule,
+          timeoutSecs,
+          enabled: true,
+          notifyAllowed,
+          values,
+          secrets,
+          clearSecrets: clearedKeys,
+        })
+        : await patchPluginTask(target.task.id, {
+          name: trimmedName,
+          description: description.trim(),
+          schedule,
+          timeoutSecs,
+          notifyAllowed,
+          values,
+          secrets,
+          clearSecrets: clearedKeys,
+        });
+      message.success(t('plugins.tasks.config.saveSuccess'));
+      onSaved(saved);
+      onClose();
+    } catch (error) {
+      setFormError(
+        t('plugins.tasks.config.saveFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClose = () => {
+    if (!saving) onClose();
+  };
+
+  return (
+    <Drawer
+      open={open}
+      size={580}
+      onClose={handleClose}
+      rootClassName={styles.drawerRoot}
+      closable={!saving}
+      mask={{ closable: !saving }}
+      title={activeTarget?.kind === 'new'
+        ? t('plugins.tasks.config.createTitle')
+        : t('plugins.tasks.config.editTitle')}
+      styles={{
+        body: {
+          display: 'flex',
+          flexDirection: 'column',
+        },
+      }}
+      footer={(
+        <div className={styles.footerActions}>
+          <button type="button" className={styles.actionButton} onClick={handleClose} disabled={saving}>
+            <X size={14} aria-hidden="true" />
+            <span>{t('plugins.tasks.config.cancel')}</span>
+          </button>
+          <button
+            type="button"
+            className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
+            onClick={() => void handleSave()}
+            disabled={saving}
+          >
+            <Save size={14} aria-hidden="true" />
+            <span>{saving ? t('plugins.tasks.config.saving') : t('plugins.tasks.config.save')}</span>
+          </button>
+        </div>
+      )}
+    >
+      <div className={styles.drawerContent}>
+        {formError ? <InlineNotice type="error" title={formError} /> : null}
+
+        <section className={styles.sectionCard}>
+          <div className={styles.sectionHeader}>
+            <h3 className={styles.sectionTitle}>{t('plugins.tasks.config.basicSection')}</h3>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.name')}</span>
+            <div className={styles.formControlStack}>
+              <Input
+                value={name}
+                maxLength={100}
+                placeholder={t('plugins.tasks.config.namePlaceholder')}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </div>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.description')}</span>
+            <div className={styles.formControlStack}>
+              <Input.TextArea
+                value={description}
+                maxLength={2000}
+                autoSize={{ minRows: 2, maxRows: 4 }}
+                placeholder={t('plugins.tasks.config.descriptionPlaceholder')}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+            </div>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.source')}</span>
+            <span className={styles.readonlyValue}>{sourceLabel}</span>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.timeout')}</span>
+            <div className={styles.formControlStack}>
+              <InputNumber
+                className={styles.numberInput}
+                min={1}
+                max={300}
+                value={timeoutSecs}
+                suffix={t('plugins.tasks.config.secondsUnit')}
+                onChange={(next) => setTimeoutSecs(next ?? 60)}
+              />
+              <span className={styles.formHelper}>{t('plugins.tasks.config.timeoutHint')}</span>
+            </div>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.notify')}</span>
+            <div className={styles.inlineSwitchRow}>
+              <Switch checked={notifyAllowed} onChange={setNotifyAllowed} />
+              <span className={styles.formHelper}>{t('plugins.tasks.config.notifyHint')}</span>
+            </div>
+          </div>
+        </section>
+
+        <section className={styles.sectionCard}>
+          <div className={styles.sectionHeader}>
+            <h3 className={styles.sectionTitle}>{t('plugins.tasks.config.scheduleSection')}</h3>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.scheduleMode')}</span>
+            <div className={styles.formControlStack}>
+              <Segmented
+                value={scheduleMode}
+                options={[
+                  { value: 'daily', label: t('plugins.tasks.config.modeDaily') },
+                  { value: 'interval', label: t('plugins.tasks.config.modeInterval') },
+                  { value: 'cron', label: t('plugins.tasks.config.modeCron') },
+                ]}
+                onChange={(next) => setScheduleMode(next as ScheduleMode)}
+              />
+            </div>
+          </div>
+          {scheduleMode === 'daily' ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.time')}</span>
+              <div className={styles.formControlStack}>
+                <TimePicker
+                  className={styles.timePicker}
+                  value={dayjs(`2000-01-01T${dailyTime}:00`)}
+                  format="HH:mm"
+                  allowClear={false}
+                  onChange={(value) => {
+                    if (value) setDailyTime(value.format('HH:mm'));
+                  }}
+                />
+                <span className={styles.formHelper}>{t('plugins.tasks.config.dailyHint')}</span>
+              </div>
+            </div>
+          ) : null}
+          {scheduleMode === 'interval' ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.interval')}</span>
+              <div className={styles.formControlStack}>
+                <InputNumber
+                  className={styles.numberInput}
+                  min={1}
+                  max={43200}
+                  value={intervalMinutes}
+                  suffix={t('plugins.tasks.config.minutesUnit')}
+                  onChange={(next) => setIntervalMinutes(next ?? 30)}
+                />
+                <span className={styles.formHelper}>{t('plugins.tasks.config.intervalHint')}</span>
+              </div>
+            </div>
+          ) : null}
+          {scheduleMode === 'cron' ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.cronExpression')}</span>
+              <div className={styles.formControlStack}>
+                <Input
+                  className={styles.cronInput}
+                  value={cronExpr}
+                  placeholder="0 9 * * *"
+                  onChange={(event) => setCronExpr(event.target.value)}
+                />
+                <span className={styles.formHelper}>{t('plugins.tasks.config.cronHint')}</span>
+              </div>
+            </div>
+          ) : null}
+          {scheduleMode !== 'interval' ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.presets')}</span>
+              <div className={styles.formControlStack}>
+                <Select
+                  className={styles.presetSelect}
+                  placeholder={t('plugins.tasks.config.presetsPlaceholder')}
+                  options={TASK_CRON_PRESETS.map((preset) => ({
+                    value: preset.id,
+                    label: cronPresetLabel(preset.id),
+                  }))}
+                  popupMatchSelectWidth={false}
+                  onChange={(value) => handlePresetChange(value as TaskCronPresetId)}
+                />
+              </div>
+            </div>
+          ) : null}
+          {scheduleMode !== 'interval' ? (
+            <div className={styles.schedulePreview}>
+              {previewLoading ? (
+                <span className={styles.previewLoading}>{t('plugins.tasks.config.previewLoading')}</span>
+              ) : preview?.valid ? (
+                <div className={styles.nextRuns}>
+                  <span className={styles.nextRunsLabel}>{t('plugins.tasks.config.nextRuns')}</span>
+                  <span className={styles.nextRunsValues}>
+                    {preview.nextRuns.map((timestamp) => (
+                      formatTaskTimestamp(timestamp, i18n.language)
+                    )).join(' · ')}
+                  </span>
+                </div>
+              ) : preview?.error ? (
+                <InlineNotice type="error" title={preview.error} />
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+
+        <section className={styles.sectionCard}>
+          <div className={styles.sectionHeader}>
+            <h3 className={styles.sectionTitle}>{t('plugins.tasks.config.fieldsSection')}</h3>
+            <span className={styles.sectionHint}>{t('plugins.tasks.config.fieldsHint')}</span>
+          </div>
+          <TaskDeclarativeForm
+            fields={resolution.fields}
+            values={values}
+            onValueChange={handleValueChange}
+            savedSecrets={editingTask?.savedSecrets ?? {}}
+            secretValues={secretValues}
+            clearSecrets={clearSecrets}
+            onSecretChange={handleSecretChange}
+            onClearSecretChange={handleClearSecretChange}
+            actions={resolution.actions}
+            onAction={(action) => handleAction(action.id)}
+            actionBusyId={actionBusyId}
+            statusFields={resolution.statusFields}
+            statusSummary={statusSummary}
+            feedback={feedback}
+          />
+        </section>
+      </div>
+    </Drawer>
+  );
+};
+
+export default TaskConfigDrawer;

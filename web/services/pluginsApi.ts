@@ -365,6 +365,28 @@ export interface PluginExtensionWebviewOpenWindowInput {
   height?: number | null;
 }
 
+/**
+ * One scheduled task a plugin package declares (`aiToolbox.tasks[]`).
+ *
+ * The installer materializes one task instance per declaration; the task page
+ * resolves its declarative form from this shape.
+ */
+export interface PluginTaskManifest {
+  id: string;
+  title: string;
+  titles: Record<string, string>;
+  description: string;
+  runner: PluginTaskRunner;
+  entry: string;
+  tabId?: string | null;
+  defaultSchedule: PluginTaskSchedule;
+  defaultEnabled: boolean;
+  timeoutSecs: number;
+  fields: PluginTaskFieldDef[];
+  actions: PluginTaskActionDef[];
+  statusFields: PluginTaskStatusFieldDef[];
+}
+
 export interface InstalledPluginRecord {
   id: string;
   spec: string;
@@ -402,6 +424,8 @@ export interface InstalledPluginRecord {
   tabs?: PluginTabManifest[];
   /** System-tray shortcut menu the package declares; absent for older records. */
   tray?: PluginTrayManifest | null;
+  /** Scheduled tasks the package declares (`aiToolbox.tasks`); absent for older records. */
+  tasks?: PluginTaskManifest[];
   /** Directories/files the package asks the user to approve. */
   fsRoots?: PluginDeclaredFsRoot[];
   /** Hosts the package may reach through the host's network proxy. */
@@ -2435,3 +2459,470 @@ export const pushPersonaToClis = (
 /** One sandboxed file call for a plugin page (permission checked in Rust). */
 export const invokePluginPageFiles = (input: PluginPageFilesInput): Promise<unknown> =>
   invoke<unknown>('plugins_page_bridge_files', { ...input });
+
+// ---- scheduled-task extension ----------------------------------------------
+
+export type PluginTaskRunner = 'sandbox' | 'host' | 'event';
+export type PluginTaskSource = 'script' | 'manifest' | 'dynamic';
+
+/** Cron (five fields, local timezone) or a fixed interval in minutes. */
+export type PluginTaskSchedule =
+  | { kind: 'cron'; expr: string; timezone?: string | null }
+  | { kind: 'interval'; minutes: number };
+
+export interface PluginTaskFieldOption {
+  value: string;
+  label: string;
+}
+
+export interface PluginTaskFieldCondition {
+  key: string;
+  equals: string;
+}
+
+/** One declarative form field of a task script. */
+export interface PluginTaskFieldDef {
+  key: string;
+  label: string;
+  type: string;
+  placeholder?: string;
+  description?: string;
+  required?: boolean;
+  /** Secret fields are encrypted at rest and returned as presence flags only. */
+  secret?: boolean;
+  group?: string;
+  defaultValue?: unknown;
+  min?: number | null;
+  max?: number | null;
+  unit?: string;
+  options?: PluginTaskFieldOption[];
+  when?: PluginTaskFieldCondition | null;
+}
+
+export interface PluginTaskActionDef {
+  id: string;
+  label: string;
+  variant?: string;
+  placement?: string;
+  attachToField?: string | null;
+  confirm?: string | null;
+  cooldownSeconds?: number | null;
+}
+
+export interface PluginTaskStatusFieldDef {
+  key: string;
+  label: string;
+}
+
+/** A local or imported single-file task script. */
+export interface PluginTaskScript {
+  id: string;
+  name: string;
+  description?: string;
+  version?: string;
+  enabled?: boolean;
+  icon?: string;
+  defaultSchedule?: PluginTaskSchedule;
+  defaultTimeoutSecs?: number;
+  domains?: string[];
+  declaresNotify?: boolean;
+  notifyAllowed?: boolean;
+  fields?: PluginTaskFieldDef[];
+  actions?: PluginTaskActionDef[];
+  statusFields?: PluginTaskStatusFieldDef[];
+  scriptBody?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface PluginTaskFieldValues {
+  [key: string]: unknown;
+}
+
+/** A persisted task instance; secrets are reduced to presence flags. */
+export interface PluginTaskView {
+  id: string;
+  source: PluginTaskSource;
+  runner: PluginTaskRunner;
+  pluginId: string | null;
+  pluginTaskId: string | null;
+  scriptId: string | null;
+  entry: string | null;
+  tabId: string | null;
+  name: string;
+  description: string;
+  schedule: PluginTaskSchedule;
+  timeoutSecs: number;
+  enabled: boolean;
+  notifyAllowed: boolean;
+  domains: string[];
+  values: Record<string, unknown>;
+  savedSecrets: Record<string, boolean>;
+  statusSummary: Record<string, string>;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastStatus: string | null;
+  lastDurationMs: number | null;
+  lastMessage: string | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PluginTaskUpsertInput {
+  id?: string | null;
+  source?: PluginTaskSource;
+  runner?: PluginTaskRunner;
+  pluginId?: string | null;
+  pluginTaskId?: string | null;
+  scriptId?: string | null;
+  entry?: string | null;
+  tabId?: string | null;
+  name: string;
+  description?: string;
+  schedule?: PluginTaskSchedule;
+  timeoutSecs?: number;
+  enabled?: boolean;
+  notifyAllowed?: boolean;
+  domains?: string[];
+  values?: Record<string, unknown>;
+  secrets?: Record<string, string>;
+  clearSecrets?: string[];
+}
+
+export interface PluginTaskPatchInput {
+  name?: string;
+  description?: string;
+  schedule?: PluginTaskSchedule;
+  timeoutSecs?: number;
+  enabled?: boolean;
+  notifyAllowed?: boolean;
+  domains?: string[];
+  values?: Record<string, unknown>;
+  secrets?: Record<string, string>;
+  clearSecrets?: string[];
+}
+
+/** One persisted execution trace. */
+export interface PluginTaskRun {
+  id: string;
+  taskId: string;
+  trigger: string;
+  actionId?: string | null;
+  startedAt: number;
+  finishedAt: number;
+  durationMs: number;
+  status: string;
+  level?: string | null;
+  message?: string | null;
+  error?: string | null;
+  output?: string;
+}
+
+/** Uniform result every task runner returns. */
+export interface PluginTaskOutcome {
+  success: boolean;
+  status: string;
+  /** Optional on page-reported outcomes; the host fills the elapsed time. */
+  durationMs?: number;
+  output?: string;
+  error?: string | null;
+  message?: string | null;
+  level?: string | null;
+  qrText?: string | null;
+  qrSvg?: string | null;
+  imageDataUrl?: string | null;
+  statusPatch?: Record<string, string> | null;
+  patchForm?: Record<string, unknown> | null;
+  storageDirty?: boolean;
+  newStorage?: Record<string, string>;
+}
+
+export type PluginTaskNotifyChannelKind =
+  | 'wecom'
+  | 'dingtalk'
+  | 'webhook'
+  | 'telegram'
+  | 'bark';
+
+/** One persisted push channel; secrets are never returned, only their presence. */
+export interface PluginTaskNotifyChannel {
+  id: string;
+  kind: PluginTaskNotifyChannelKind;
+  name: string;
+  enabled: boolean;
+  url: string;
+  hasSecret: boolean;
+  hasHeaders: boolean;
+  headerNames: string[];
+  chatId: string;
+  apiBase: string;
+  hasBotToken: boolean;
+  serverUrl: string;
+  group: string;
+  sound: string;
+  hasDeviceKey: boolean;
+}
+
+export interface PluginTaskNotifyChannelPatch {
+  id?: string;
+  kind: PluginTaskNotifyChannelKind;
+  name?: string;
+  enabled?: boolean;
+  url?: string;
+  secret?: string;
+  clearSecret?: boolean;
+  headers?: Record<string, string> | null;
+  clearHeaders?: boolean;
+  botToken?: string;
+  clearBotToken?: boolean;
+  chatId?: string;
+  apiBase?: string;
+  serverUrl?: string;
+  deviceKey?: string;
+  clearDeviceKey?: boolean;
+  group?: string;
+  sound?: string;
+}
+
+export interface PluginTaskNotifySettings {
+  desktop: { enabled: boolean };
+  channels: PluginTaskNotifyChannel[];
+}
+
+export interface PluginTaskNotifySettingsPatch {
+  desktop?: { enabled?: boolean };
+  channels?: PluginTaskNotifyChannelPatch[];
+}
+
+export interface PluginTaskScriptParseResult {
+  script: PluginTaskScript;
+  rawScript: string;
+}
+
+export interface PluginTaskScriptExportResult {
+  filename: string;
+  content: string;
+}
+
+export interface PluginTaskPreviewResult {
+  outcome: PluginTaskOutcome;
+  storage: Record<string, string>;
+}
+
+export interface PluginTaskRunResult {
+  outcome: PluginTaskOutcome;
+  task: PluginTaskView;
+}
+
+export interface PluginTaskCronPreview {
+  valid: boolean;
+  nextRuns: number[];
+  error: string | null;
+}
+
+export interface PluginTaskNotifyTestResult {
+  channel: string;
+  ok: boolean;
+  message: string | null;
+}
+
+/** One dynamic task a plugin page registers through `window.aiToolbox.tasks`. */
+export interface BridgeTaskRegisterInput {
+  pluginTaskId?: string | null;
+  name: string;
+  description?: string;
+  runner?: PluginTaskRunner;
+  entry?: string | null;
+  tabId?: string | null;
+  schedule?: PluginTaskSchedule;
+  timeoutSecs?: number;
+  enabled?: boolean;
+  /** Omitted defaults to whether the plugin declares `tasks:notify`. */
+  notifyAllowed?: boolean | null;
+  domains?: string[];
+  values?: Record<string, unknown>;
+  secrets?: Record<string, string>;
+}
+
+// Scripts
+
+export const listTaskScripts = (): Promise<PluginTaskScript[]> =>
+  invoke<PluginTaskScript[]>('plugins_task_scripts_list');
+
+export const getTaskScript = (id: string): Promise<PluginTaskScript | null> =>
+  invoke<PluginTaskScript | null>('plugins_task_scripts_get', { id });
+
+export const saveTaskScript = (script: PluginTaskScript): Promise<PluginTaskScript> =>
+  invoke<PluginTaskScript>('plugins_task_scripts_save', { script });
+
+export const patchTaskScript = (
+  id: string,
+  patch: { enabled?: boolean; notifyAllowed?: boolean },
+): Promise<PluginTaskScript> =>
+  invoke<PluginTaskScript>('plugins_task_scripts_patch', {
+    id,
+    enabled: patch.enabled ?? null,
+    notifyAllowed: patch.notifyAllowed ?? null,
+  });
+
+export const deleteTaskScript = (id: string): Promise<void> =>
+  invoke<void>('plugins_task_scripts_delete', { id });
+
+export const parseTaskScript = (rawScript: string): Promise<PluginTaskScriptParseResult> =>
+  invoke<PluginTaskScriptParseResult>('plugins_task_scripts_parse', { rawScript });
+
+export const exportTaskScript = (id: string): Promise<PluginTaskScriptExportResult> =>
+  invoke<PluginTaskScriptExportResult>('plugins_task_scripts_export', { id });
+
+export const importTaskScript = (rawScript: string): Promise<PluginTaskScript> =>
+  invoke<PluginTaskScript>('plugins_task_scripts_import', { rawScript });
+
+export const previewTaskScript = (
+  script: PluginTaskScript,
+  actionId?: string | null,
+  values?: Record<string, unknown> | null,
+  storage?: Record<string, string> | null,
+): Promise<PluginTaskPreviewResult> =>
+  invoke<PluginTaskPreviewResult>('plugins_task_scripts_preview', {
+    script,
+    actionId: actionId ?? null,
+    values: values ?? null,
+    storage: storage ?? null,
+  });
+
+// Task instances
+
+export const listPluginTasks = (): Promise<PluginTaskView[]> =>
+  invoke<PluginTaskView[]>('plugins_tasks_list');
+
+export const getPluginTask = (id: string): Promise<PluginTaskView | null> =>
+  invoke<PluginTaskView | null>('plugins_tasks_get', { id });
+
+export const savePluginTask = (input: PluginTaskUpsertInput): Promise<PluginTaskView> =>
+  invoke<PluginTaskView>('plugins_tasks_save', { input });
+
+export const patchPluginTask = (
+  id: string,
+  patch: PluginTaskPatchInput,
+): Promise<PluginTaskView> =>
+  invoke<PluginTaskView>('plugins_tasks_patch', { id, patch });
+
+export const deletePluginTask = (id: string): Promise<void> =>
+  invoke<void>('plugins_tasks_delete', { id });
+
+export const duplicatePluginTask = (id: string): Promise<PluginTaskView> =>
+  invoke<PluginTaskView>('plugins_tasks_duplicate', { id });
+
+export const runPluginTask = (id: string): Promise<PluginTaskRunResult> =>
+  invoke<PluginTaskRunResult>('plugins_tasks_run', { id });
+
+export const stopPluginTask = (id: string): Promise<void> =>
+  invoke<void>('plugins_tasks_stop', { id });
+
+export const runPluginTaskAction = (
+  id: string,
+  actionId: string,
+  draftValues?: Record<string, unknown> | null,
+): Promise<PluginTaskRunResult> =>
+  invoke<PluginTaskRunResult>('plugins_tasks_action', {
+    id,
+    actionId,
+    draftValues: draftValues ?? null,
+  });
+
+export const listPluginTaskRuns = (
+  id: string,
+  limit?: number,
+): Promise<PluginTaskRun[]> =>
+  invoke<PluginTaskRun[]>('plugins_tasks_runs_list', { id, limit: limit ?? null });
+
+export const clearPluginTaskRuns = (id: string): Promise<void> =>
+  invoke<void>('plugins_tasks_runs_clear', { id });
+
+export const previewPluginTaskCron = (
+  expr: string,
+  count?: number,
+): Promise<PluginTaskCronPreview> =>
+  invoke<PluginTaskCronPreview>('plugins_tasks_preview_cron', { expr, count: count ?? null });
+
+// Notification settings
+
+export const getPluginTaskNotifySettings = (): Promise<PluginTaskNotifySettings> =>
+  invoke<PluginTaskNotifySettings>('plugins_task_notify_get');
+
+export const savePluginTaskNotifySettings = (
+  patch: PluginTaskNotifySettingsPatch,
+): Promise<PluginTaskNotifySettings> =>
+  invoke<PluginTaskNotifySettings>('plugins_task_notify_save', { patch });
+
+export const testPluginTaskNotifyChannel = (
+  channel: string,
+  channelId?: string | null,
+  draftPatch?: PluginTaskNotifySettingsPatch | null,
+): Promise<PluginTaskNotifyTestResult> =>
+  invoke<PluginTaskNotifyTestResult>('plugins_task_notify_test', {
+    channel,
+    channelId: channelId ?? null,
+    draftPatch: draftPatch ?? null,
+  });
+
+// Bridge commands, used by the host frame in response to page requests.
+
+export const listBridgePluginTasks = (pluginId: string): Promise<PluginTaskView[]> =>
+  invoke<PluginTaskView[]>('plugins_bridge_tasks_list', { pluginId });
+
+export const getBridgePluginTask = (
+  pluginId: string,
+  taskId: string,
+): Promise<PluginTaskView | null> =>
+  invoke<PluginTaskView | null>('plugins_bridge_tasks_get', { pluginId, taskId });
+
+export const registerBridgePluginTask = (
+  pluginId: string,
+  spec: BridgeTaskRegisterInput,
+): Promise<PluginTaskView> =>
+  invoke<PluginTaskView>('plugins_bridge_tasks_register', { pluginId, spec });
+
+export const updateBridgePluginTask = (
+  pluginId: string,
+  taskId: string,
+  patch: PluginTaskPatchInput,
+): Promise<PluginTaskView> =>
+  invoke<PluginTaskView>('plugins_bridge_tasks_update', { pluginId, taskId, patch });
+
+export const unregisterBridgePluginTask = (
+  pluginId: string,
+  taskId: string,
+): Promise<void> =>
+  invoke<void>('plugins_bridge_tasks_unregister', { pluginId, taskId });
+
+export const runBridgePluginTask = (
+  pluginId: string,
+  taskId: string,
+): Promise<PluginTaskRunResult> =>
+  invoke<PluginTaskRunResult>('plugins_bridge_tasks_run', { pluginId, taskId });
+
+export const stopBridgePluginTask = (
+  pluginId: string,
+  taskId: string,
+): Promise<void> =>
+  invoke<void>('plugins_bridge_tasks_stop', { pluginId, taskId });
+
+export const listBridgePluginTaskRuns = (
+  pluginId: string,
+  taskId: string,
+  limit?: number,
+): Promise<PluginTaskRun[]> =>
+  invoke<PluginTaskRun[]>('plugins_bridge_tasks_runs', {
+    pluginId,
+    taskId,
+    limit: limit ?? null,
+  });
+
+export const completeBridgePluginTaskEvent = (
+  pluginId: string,
+  runId: string,
+  outcome: PluginTaskOutcome,
+): Promise<void> =>
+  invoke<void>('plugins_bridge_tasks_complete_event', { pluginId, runId, outcome });

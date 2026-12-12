@@ -18,6 +18,11 @@ import {
   requirePluginBridgeString,
   type PluginBridgeResponse,
 } from '../utils/pluginBridge';
+import {
+  subscribeExtensionTaskStatusChanges,
+  subscribeExtensionTaskTriggers,
+} from '../utils/extensionTaskEvents';
+import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
 import type { PluginBridgeTheme } from '../utils/pluginPageTheme';
 import PluginPageGlyph from './PluginPageGlyph';
@@ -87,6 +92,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   // The latest action seq this frame handed to the page; the same action must
   // not be dispatched twice when the prop object changes identity.
   const deliveredActionSeqRef = React.useRef(0);
+  const deliveredTaskSeqRef = React.useRef(0);
   const [frameKey, setFrameKey] = React.useState(0);
   const [handshakeDone, setHandshakeDone] = React.useState(false);
   const [bridgeError, setBridgeError] = React.useState<BridgeError | null>(null);
@@ -225,6 +231,36 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     );
     onActionDelivered?.(pendingAction.seq);
   }, [bridgeNonce, handshakeDone, onActionDelivered, pendingAction, session]);
+
+  // Scheduled-task triggers target one plugin tab/page. The page id is used as
+  // the tab key so a page can register an event task without naming a tab.
+  React.useEffect(() => {
+    if (!session || !handshakeDone) {
+      return undefined;
+    }
+    return subscribeExtensionTaskTriggers(page.pluginId, page.pageId, (payload) => {
+      if (payload.seq <= deliveredTaskSeqRef.current) {
+        return;
+      }
+      deliveredTaskSeqRef.current = payload.seq;
+      iframeRef.current?.contentWindow?.postMessage(
+        { magpie: 1, nonce: bridgeNonce, event: 'taskTrigger', data: payload },
+        '*',
+      );
+    });
+  }, [bridgeNonce, handshakeDone, page.pageId, page.pluginId, session]);
+
+  React.useEffect(() => {
+    if (!session || !handshakeDone) {
+      return undefined;
+    }
+    return subscribeExtensionTaskStatusChanges(page.pluginId, (payload) => {
+      iframeRef.current?.contentWindow?.postMessage(
+        { magpie: 1, nonce: bridgeNonce, event: 'taskStatusChange', data: payload },
+        '*',
+      );
+    });
+  }, [bridgeNonce, handshakeDone, page.pluginId, session]);
 
   // Attach before the parent paints: an iframe served from the local page
   // server can start talking as soon as it is in the DOM.
@@ -518,8 +554,18 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             liveRef.current.onOpenInstall(packageName);
             return { ok: true, result: true };
           }
-          default:
+          default: {
+            const taskResponse = await handleExtensionTaskBridgeRequest(
+              page.pluginId,
+              message.method ?? '',
+              params,
+              { tabId: page.pageId },
+            );
+            if (taskResponse) {
+              return taskResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
+          }
         }
       };
 

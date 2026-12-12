@@ -89,6 +89,12 @@ aitoolbox plugin sync-tools-mcp
 aitoolbox plugin actions
 aitoolbox plugin panels
 aitoolbox plugin hooks
+aitoolbox plugin tasks list
+aitoolbox plugin tasks get <id>
+aitoolbox plugin tasks runs <id> [--limit 30]
+aitoolbox plugin tasks set <id> [--enable | --disable] [--cron <expr> | --interval <minutes>] [--timeout-secs <secs>]
+aitoolbox plugin tasks run <id>
+aitoolbox plugin tasks stop <id>
 ```
 
 - `plugin settings` 不带修改参数时是 GET，返回 `bunManualPath` / `npmRegistry` / `followAppProxy` / `providerAutoCheckin` / `readerRuntimes` / `readerMaxFileSizeMb` / `readerJobTimeoutSecs` / `readerIdleTimeoutSecs` / `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；带任一参数或 `--json-body` 时是 PUT，只更新传入字段（未传字段保留）。`--china-mirror true|false` 映射到 `https://registry.npmmirror.com` / `https://registry.npmjs.org`；`--clear-bun-path` 把 `bunManualPath` 置空，恢复自动探测。`--node-path <PATH>` / `--clear-node-path` 生成的补丁里 `readerRuntimes` 只含 `node` 一项；服务端按已存设置逐键合并，未提到的运行时保留。`readerRuntimes` 只接受 `node` / `bun` / `binary` 三个键，值为字符串或 `null`（空串同样清除），未知键或非字符串值返回 400。当前运行时解析读取 `node`；Bun 仍由 `bunManualPath` 与自动探测决定，`binary` reader 直接执行包内 entry。`lastAutoUpdateCheckAt` 由后端维护，`--json-body` 传入也不会覆盖；`autoUpdateIntervalHours` 由后端 clamp 到 1–720。
@@ -105,6 +111,30 @@ aitoolbox plugin hooks
 - `plugin sync-tools-mcp`（L1）在中央 MCP 管理里创建或刷新 HTTP server `ai-toolbox-plugins`，指向当前网关端口并触发 MCP 同步，返回 `{ "mcpServerId": "..." }`。网关端口变化后重新执行即可刷新。
 - `plugin actions` / `plugin panels` 分别返回已启用插件声明的 `magpie.actions` 菜单动作与 `magpie.panels` 内嵌面板注册表；只返回启用插件，不返回 token。
 - `plugin hooks` 返回异步 `magpie.hooks` 的诊断（`calls`、`failures`、`avgMillis`、`lastOutcome`、`lastBytes`）。Bun 宿主未运行时直接返回空表，不会为了诊断拉起进程。
+- `plugin tasks list` / `get <id>` / `runs <id> [--limit 30]` 是 L0 只读：分别列出全部任务、读取单个任务、读取最近运行记录（默认 30 条，服务端上限 200；磁盘上每个任务只保留最近 50 条）。`list --json` 每项有两个 id：`id` 是宿主数据库中的任务 UUID，`get` / `runs` / `set` / `run` / `stop` 以及 Bridge 全部用它；`pluginTaskId` 只是清单/动态任务的逻辑标识（`source=script` 时为 `null`），**不能**当作 CLI 参数，否则会得到 `not_found`。`source` 为 `script` / `manifest` / `dynamic`；`lastStatus` 为 `running` / `success` / `failed` / `skipped` / `cancelled`（未运行过为 `null`；运行中的任务由宿主覆盖为 `running`）。任务视图只含 `savedSecrets` 键存在标记，不返回密钥明文。
+- 定时任务的参数校验分两层：CLI 本地校验失败退出码 `2`（clap 参数层），包括 `set` 没有给任何修改项、`--enable` 与 `--disable` 同时出现、`--cron` 与 `--interval` 同时出现、`runs --limit` 不是整数。服务端 400 走退出码 `5`，包括 `runs --limit` 越界 `1..=200`、`set --timeout-secs` 越界 `1..=300`、`set --interval` 越界 `1..=43200`（分钟）、`--cron` 不是合法 5 段表达式，以及 PATCH 字段类型错误。
+- `plugin tasks set <id>` 是 L1：只接受 `--enable` / `--disable`、`--cron <5 段表达式>` / `--interval <分钟>`、`--timeout-secs <1..300 秒>`，至少提供一个（`--timeout` 是全局请求超时，不能用作任务超时）；生成 `PATCH /v1/plugins/tasks/:id` 的 `enabled` / `schedule` / `timeoutSecs` 三个字段，`notifyAllowed` 只能直接调用 Control API 修改。修改后后端会重算 `nextRunAt`。
+- `plugin tasks run <id>` 是 L1：立即执行一次（`trigger = manual`）；返回 `{ outcome, task }`。**命令退出码 `0` 只表示 HTTP 调用完成，不代表任务成功**：`outcome.status` 可能是 `success` / `failed` / `cancelled` / `skipped`，必须同时检查 `outcome.status` 与 `outcome.success`。`event` 任务会等待插件页面回传，最多到任务的 `timeoutSecs`（上限 300 秒）；页面未打开或未回传时记为 `skipped`（`level=warning`）。CLI 为这类运行把本地 socket 超时提高到至少 330 秒，以覆盖任务 300 秒上限。
+- `plugin tasks stop <id>` 是 L1：向运行中的任务发送停止信号；任务已空闲时同样返回成功，避免无意义报错。成功响应是 `{ "id": "<taskId>", "ok": true }`。
+- `plugin tasks list --json` 的单项关键字段（`values` 只含非密钥值，密钥只给 `savedSecrets` 键存在标记）：
+
+  ```json
+  {
+    "id": "3a5c...",
+    "pluginTaskId": "checkin",
+    "scriptId": null,
+    "source": "manifest",
+    "runner": "sandbox",
+    "enabled": true,
+    "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+    "timeoutSecs": 60,
+    "notifyAllowed": true,
+    "lastStatus": "success",
+    "nextRunAt": 1760000000000,
+    "savedSecrets": { "token": true },
+    "statusSummary": { "balance": "42" }
+  }
+  ```
 - 插件 Agent 的 `collectSessionUsage` 按 `{ records, nextCursor, done }` 分页采集（`cursor` 首轮 `null`、`pageSize` 当前固定 2000，单页硬上限 5000）：整轮复用同一个 JS 模块与 Reader worker，单页 15 秒、同步总预算 60 秒、重建预扫描 300 秒、最多 200 页。只读采集在网关写锁之外执行，不阻塞内置 CLI 或手动同步；后台 60 秒同步在上一轮插件采集未完成时只跳过插件部分。任一截断轮保持账本 `pending` 并在下次继续，不会推进水位。
 
 `link-cli` 的 JSON 与桌面「添加到 CLI」弹窗一致。`pluginSpec`、`providerId`、`cliKey` 必填，`displayName` 建议填写；URL 路径里的 provider 必须与 body 的 `providerId` 一致，否则 400：
@@ -464,9 +494,9 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -528,6 +558,12 @@ POST   /v1/plugins/tools/sync-mcp
 GET    /v1/plugins/actions
 GET    /v1/plugins/panels
 GET    /v1/plugins/hooks
+GET    /v1/plugins/tasks
+GET    /v1/plugins/tasks/:id
+GET    /v1/plugins/tasks/:id/runs?limit=
+PATCH  /v1/plugins/tasks/:id
+POST   /v1/plugins/tasks/:id/run
+POST   /v1/plugins/tasks/:id/stop
 GET    /v1/plugins/bun
 POST   /v1/plugins/bun/ensure
 POST   /v1/plugins/bun/probe
@@ -573,9 +609,11 @@ DELETE /v1/plugins/:id?purgeData=true
 
 `PUT /v1/plugins/order` 的 body 是 `{ "pluginIds": ["id1", "id2", ...] }`，必须是非空字符串数组（空数组、非数组或非字符串条目返回 400）；L1 可逆写，成功后立即按新顺序重载中间件。
 
+`PATCH /v1/plugins/tasks/:id` 只接受 `enabled`（布尔）、`schedule`、`timeoutSecs`（`1..=300`）、`notifyAllowed`（布尔），且至少提供一个字段。`schedule` 只能是 `{ "kind": "cron", "expr": "0 9 * * *", "timezone": "Asia/Shanghai" }`（`timezone` 可省略，表达式必须是 5 段）或 `{ "kind": "interval", "minutes": 1..43200 }`。空 body、未知字段、类型错误、越界值或非法 cron 都在授权弹窗前返回 400；成功返回更新后的 `ScheduledTaskView`。`GET /v1/plugins/tasks/:id/runs` 的 `limit` 默认 30、范围 `1..=200`，越界返回 400。
+
 `PUT /v1/plugins/personas/order` 的 body 是 `{ "ids": ["id1", "id2", ...] }`，同样要求非空字符串数组；`POST /v1/plugins/personas/:id/push` 的 body 是 `{ "cliKeys": ["codex", ...] }`，必须是非空字符串数组。`PUT /v1/plugins/personas/:id` 是局部更新：未出现的 `name` / `description` / `body` 保留原值，路径里的 id 优先于 body 里的 `id`；`PUT /v1/plugins/persona-settings` 的 body 必须是 JSON 对象，只更新出现的字段；`applyTarget` 只接受 `gateway_only` / `gateway_and_prompts`，`syncPromptClis` 必须是字符串数组（去空白、去重保序）。
 
-`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`reader-bindings` 已不再是保留命名空间（绑定概念已移除），会按普通插件 id 路由并返回 404。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。
+`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers`、`tasks` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`reader-bindings` 已不再是保留命名空间（绑定概念已移除），会按普通插件 id 路由并返回 404。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。`tasks` 下只支持上表列出的 6 条路由，其余形状返回 404，已存在路径上的错误方法返回 405。
 
 `POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400；省略 `toolKey`/`sourceKind` 时只做握手探测。提供目标时还必须通过 selector 正则与宿主能力矩阵（`transcript` 仅 `qodercli`/`qodercli_cn`/`claude`/`gemini`；`dynamic_model_labels` 仅 `qodercli`/`qodercli_cn`；动态 `agent:<id>` 仅 `transcript`，且 agent 必须已安装/启用并至少声明一个 `kind: "dir"` 的 session root），并且该 reader 必须**精确声明**该目标（通配不算），不支持的组合同样在授权前 400。`POST /v1/plugins/readers/runtime-probe` 是 L0 只读路由，body 只接受必填的 `runtime`（`node` / `bun`，大小写不敏感）与可选字符串 `path`；未知键、其他 runtime、非字符串 `path` 返回 400，不触发授权。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 

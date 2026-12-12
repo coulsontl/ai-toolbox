@@ -12,13 +12,14 @@ interface MonacoEnvironmentConfig {
 }
 
 // Only editor + json workers are registered: every editor in the app uses
-// one of `plaintext`, `markdown`, `yaml`, `toml`, or `json` — the first four
-// fall back to the generic editor worker (Monaco runs their tokenizers on the
-// main thread), and only `json` has a dedicated worker. The css/html/ts
-// workers were previously imported and bundled (~8.7 MB combined) but never
-// loaded — no editor sets `language` to css/html/typescript/javascript — so
-// they only inflated the webview's resident JS heap. Removing them keeps the
-// bundle lean without changing any editor's behaviour.
+// one of `plaintext`, `markdown`, `yaml`, `toml`, `javascript`, or `json` —
+// the first five run their Monarch tokenizers on the main thread (the
+// `javascript` one is registered by `PlainTextEditor` via
+// `basic-languages/javascript/javascript.contribution`), and only `json` has
+// a dedicated worker. The css/html/ts workers were previously imported and
+// bundled (~8.7 MB combined) but never loaded — no editor sets `language` to
+// css/html/typescript — so they only inflated the webview's resident JS heap.
+// Removing them keeps the bundle lean without changing any editor's behaviour.
 const workerFactories: Record<string, MonacoWorkerFactory> = {
   editor: editorWorker,
   json: jsonWorker,

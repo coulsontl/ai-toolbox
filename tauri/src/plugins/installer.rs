@@ -22,11 +22,15 @@ use super::dist;
 use super::market;
 use super::paths::PluginPaths;
 use super::store;
+use super::tasks::types::{
+    TaskRunner, DEFAULT_TIMEOUT_SECS, MAX_ACTIONS as MAX_TASK_ACTIONS,
+    MAX_FIELDS as MAX_TASK_FIELDS, MAX_SCRIPT_BYTES, MAX_STATUS_FIELDS as MAX_TASK_STATUS_FIELDS,
+};
 use super::types::{
     empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
     PluginDeclaredFsRoot, PluginKind, PluginPageManifest, PluginPanelManifest,
     PluginPrivacyModelsLauncher, PluginReaderManifest, PluginReaderSupport, PluginTabManifest,
-    PluginTrayMenuItem, PluginTrayManifest,
+    PluginTaskManifest, PluginTrayManifest, PluginTrayMenuItem,
 };
 
 /// Single-file middleware entries Magpie accepts, in match order.
@@ -49,6 +53,8 @@ const MAX_PANELS: usize = 32;
 const MAX_READERS: usize = 32;
 /// How many custom top-bar tabs one package may declare.
 const MAX_TABS: usize = 32;
+/// How many scheduled tasks one package may declare.
+const MAX_TASKS: usize = 32;
 /// How many declared directories/files one package may ask for.
 const MAX_FS_ROOTS: usize = 64;
 /// How many outbound hosts one package may allow-list.
@@ -274,6 +280,7 @@ pub struct PackageInspection {
     pub readers: Vec<PluginReaderManifest>,
     pub tabs: Vec<PluginTabManifest>,
     pub tray: Option<PluginTrayManifest>,
+    pub tasks: Vec<PluginTaskManifest>,
     pub fs_roots: Vec<PluginDeclaredFsRoot>,
     pub net_allow_hosts: Vec<String>,
     pub permissions: Vec<String>,
@@ -292,6 +299,7 @@ impl PackageInspection {
             || !self.panels.is_empty()
             || !self.tabs.is_empty()
             || !self.readers.is_empty()
+            || !self.tasks.is_empty()
             || self
                 .tray
                 .as_ref()
@@ -416,9 +424,14 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
             path.display()
         );
     }
-    let has_tray = tray
-        .as_ref()
-        .is_some_and(|tray| !tray.items.is_empty());
+    let (tasks, task_errors) = parse_tasks(path, package.ai_toolbox.as_ref());
+    for error in &task_errors {
+        log::warn!(
+            "Skipping a task declaration in plugin '{}': {error}",
+            path.display()
+        );
+    }
+    let has_tray = tray.as_ref().is_some_and(|tray| !tray.items.is_empty());
     let (fs_roots, fs_root_errors) = parse_fs_roots(package.ai_toolbox.as_ref());
     for error in &fs_root_errors {
         log::warn!(
@@ -446,8 +459,14 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         );
     }
     let permissions = dedupe_strings(permissions);
-    let contributions =
-        package_contributions(&magpie, path, !readers.is_empty(), !tabs.is_empty(), has_tray);
+    let contributions = package_contributions(
+        &magpie,
+        path,
+        !readers.is_empty(),
+        !tabs.is_empty(),
+        has_tray,
+        !tasks.is_empty(),
+    );
     let has_hooks = contributions.has_hooks;
 
     // A provider package with gateway hooks is `Both` (it serves a provider
@@ -462,10 +481,12 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         // Agent-only packages never need Bun; a package that also serves a
         // provider or middleware keeps that kind and still exposes the agent.
         (false, false, false) if contributions.has_agent => PluginKind::Agent,
-        // Tabs, readers and tray menus are host extensions. A package that
-        // also declares a Magpie page or panel is still an Extension: the tab
-        // UI wins, and the page keeps working beside it.
-        (false, false, false) if !tabs.is_empty() || !readers.is_empty() || has_tray => {
+        // Tabs, readers, tray menus and scheduled tasks are host extensions.
+        // A package that also declares a Magpie page or panel is still an
+        // Extension: the tab UI wins, and the page keeps working beside it.
+        (false, false, false)
+            if !tabs.is_empty() || !readers.is_empty() || has_tray || !tasks.is_empty() =>
+        {
             PluginKind::Extension
         }
         (false, false, false) if !pages.is_empty() || !panels.is_empty() => PluginKind::Page,
@@ -494,6 +515,13 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
             "Invalid aiToolbox.tray declaration in '{}': {}",
             path.display(),
             tray_errors.join("; ")
+        ));
+    }
+    if kind == PluginKind::Unknown && !task_errors.is_empty() {
+        return Err(format!(
+            "Invalid aiToolbox.tasks declarations in '{}': {}",
+            path.display(),
+            task_errors.join("; ")
         ));
     }
 
@@ -539,6 +567,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         readers,
         tabs,
         tray,
+        tasks,
         fs_roots,
         net_allow_hosts,
         permissions,
@@ -679,6 +708,7 @@ fn package_contributions(
     has_readers: bool,
     has_tabs: bool,
     has_tray: bool,
+    has_tasks: bool,
 ) -> PluginContributions {
     let hooks_marker = magpie_entry(magpie, "hooks");
     let hooks_entry = hooks_marker
@@ -719,6 +749,7 @@ fn package_contributions(
         has_readers,
         has_tabs,
         has_tray,
+        has_tasks,
         has_privacy_models,
         privacy_models,
         unsupported_features,
@@ -1205,7 +1236,9 @@ fn parse_reader(root: &Path, raw: &Value) -> Result<PluginReaderManifest, String
         }
     }
     if capabilities.is_empty() {
-        return Err(format!("reader '{id}' must declare at least one capability"));
+        return Err(format!(
+            "reader '{id}' must declare at least one capability"
+        ));
     }
 
     let mut supports = Vec::new();
@@ -1234,9 +1267,7 @@ fn parse_reader(root: &Path, raw: &Value) -> Result<PluginReaderManifest, String
                 for item in items {
                     let tool = item
                         .as_str()
-                        .ok_or_else(|| {
-                            format!("reader '{id}' has a non-string tools entry")
-                        })?
+                        .ok_or_else(|| format!("reader '{id}' has a non-string tools entry"))?
                         .trim()
                         .to_ascii_lowercase();
                     if tool.is_empty() {
@@ -1259,7 +1290,9 @@ fn parse_reader(root: &Path, raw: &Value) -> Result<PluginReaderManifest, String
         });
     }
     if supports.is_empty() {
-        return Err(format!("reader '{id}' must declare at least one source kind"));
+        return Err(format!(
+            "reader '{id}' must declare at least one source kind"
+        ));
     }
 
     Ok(PluginReaderManifest {
@@ -1287,9 +1320,7 @@ fn is_valid_reader_source_kind(kind: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 40
         && bytes.iter().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(*byte, b'_' | b'-')
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'_' | b'-')
         })
         && bytes[0].is_ascii_alphanumeric()
 }
@@ -1405,6 +1436,168 @@ fn is_valid_tab_id(id: &str) -> bool {
         && bytes[0].is_ascii_alphanumeric()
 }
 
+/// Every scheduled task a package declares (`aiToolbox.tasks`).
+///
+/// A malformed entry is skipped and the reason collected; the caller turns
+/// those reasons into a named install error when the package has no other
+/// capability left. At most [`MAX_TASKS`] entries are read.
+fn parse_tasks(root: &Path, ai_toolbox: Option<&Value>) -> (Vec<PluginTaskManifest>, Vec<String>) {
+    let Some(tasks) = ai_toolbox.and_then(|value| value.get("tasks")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(entries) = tasks.as_array() else {
+        return (
+            Vec::new(),
+            vec!["aiToolbox.tasks must be an array".to_string()],
+        );
+    };
+
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    let mut used_ids = HashSet::new();
+    for (index, entry) in entries.iter().take(MAX_TASKS).enumerate() {
+        match parse_task(root, entry) {
+            Ok(task) => {
+                if !used_ids.insert(task.id.clone()) {
+                    errors.push(format!(
+                        "aiToolbox.tasks[{}]: duplicate task id '{}'",
+                        index, task.id
+                    ));
+                    continue;
+                }
+                parsed.push(task);
+            }
+            Err(error) => errors.push(format!("aiToolbox.tasks[{index}]: {error}")),
+        }
+    }
+    (parsed, errors)
+}
+
+/// A task id: lower-case letters, digits, dashes and underscores, starting
+/// with a letter or digit, at most 40 characters.
+fn is_valid_task_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 40 {
+        return false;
+    }
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+fn parse_task(root: &Path, raw: &Value) -> Result<PluginTaskManifest, String> {
+    let mut task: PluginTaskManifest = serde_json::from_value(raw.clone())
+        .map_err(|error| format!("invalid task declaration: {error}"))?;
+    task.id = task.id.trim().to_string();
+    if !is_valid_task_id(&task.id) {
+        return Err(format!(
+            "invalid task id '{}' (expected ^[a-z0-9][a-z0-9_-]{{0,39}}$)",
+            task.id
+        ));
+    }
+    task.title = task.title.trim().chars().take(100).collect();
+    if task.title.is_empty() {
+        task.title = task.id.clone();
+    }
+    task.description = task.description.trim().chars().take(2000).collect();
+    task.entry = normalize_relative_path(task.entry.trim());
+    task.tab_id = task
+        .tab_id
+        .take()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    task.default_schedule = super::tasks::cron::normalize_schedule(&task.default_schedule)
+        .map_err(|error| format!("task '{}' defaultSchedule: {error}", task.id))?;
+    if task.timeout_secs == 0 {
+        task.timeout_secs = DEFAULT_TIMEOUT_SECS;
+    }
+    task.timeout_secs = task.timeout_secs.clamp(1, 300);
+
+    match task.runner {
+        TaskRunner::Sandbox => {
+            if task.entry.is_empty() {
+                return Err(format!(
+                    "sandbox task '{}' does not name its entry script",
+                    task.id
+                ));
+            }
+            resolve_task_entry(root, &task.entry)
+                .map_err(|error| format!("task '{}' entry '{}': {error}", task.id, task.entry))?;
+        }
+        // An event task without `tabId` broadcasts to any open page of the
+        // plugin; the bridge command still enforces plugin ownership.
+        TaskRunner::Event | TaskRunner::Host => {}
+    }
+
+    if task.fields.len() > MAX_TASK_FIELDS {
+        return Err(format!(
+            "task '{}' declares more than {MAX_TASK_FIELDS} form fields",
+            task.id
+        ));
+    }
+    if task.actions.len() > MAX_TASK_ACTIONS {
+        return Err(format!(
+            "task '{}' declares more than {MAX_TASK_ACTIONS} actions",
+            task.id
+        ));
+    }
+    if task.status_fields.len() > MAX_TASK_STATUS_FIELDS {
+        return Err(format!(
+            "task '{}' declares more than {MAX_TASK_STATUS_FIELDS} status fields",
+            task.id
+        ));
+    }
+    let mut field_keys = HashSet::new();
+    task.fields.retain_mut(|field| {
+        field.key = field.key.trim().to_string();
+        field.label = field.label.trim().chars().take(80).collect();
+        if field.label.is_empty() {
+            field.label = field.key.clone();
+        }
+        !field.key.is_empty() && field_keys.insert(field.key.clone())
+    });
+    let mut action_ids = HashSet::new();
+    task.actions.retain_mut(|action| {
+        action.id = action.id.trim().to_string();
+        action.label = action.label.trim().chars().take(60).collect();
+        if action.label.is_empty() {
+            action.label = action.id.clone();
+        }
+        !action.id.is_empty() && action_ids.insert(action.id.clone())
+    });
+    let mut status_keys = HashSet::new();
+    task.status_fields.retain_mut(|status| {
+        status.key = status.key.trim().to_string();
+        status.label = status.label.trim().chars().take(40).collect();
+        if status.label.is_empty() {
+            status.label = status.key.clone();
+        }
+        !status.key.is_empty() && status_keys.insert(status.key.clone())
+    });
+    Ok(task)
+}
+
+/// Resolve a sandbox task entry to a canonical `.js` / `.mjs` file inside the
+/// package. Absolute paths, `..`, backslashes and links that leave the package
+/// are refused, and the file is capped at 256 KiB.
+fn resolve_task_entry(root: &Path, entry: &str) -> Result<PathBuf, String> {
+    let lower = entry.to_ascii_lowercase();
+    if !(lower.ends_with(".js") || lower.ends_with(".mjs")) {
+        return Err("its entry must be a .js or .mjs file".to_string());
+    }
+    let resolved = resolve_inside_plugin(root, entry)?;
+    let metadata = fs::metadata(&resolved)
+        .map_err(|error| format!("Failed to read '{}': {error}", resolved.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("'{}' is not a file", resolved.display()));
+    }
+    if metadata.len() > MAX_SCRIPT_BYTES as u64 {
+        return Err("its entry exceeds the 256 KiB task script limit".to_string());
+    }
+    Ok(resolved)
+}
+
 /// The system-tray shortcut menu a package declares (`aiToolbox.tray`).
 ///
 /// A malformed menu is collected like a reader or tab error: a package with
@@ -1416,12 +1609,7 @@ fn parse_tray(ai_toolbox: Option<&Value>) -> (Option<PluginTrayManifest>, Vec<St
     };
     let mut tray = match serde_json::from_value::<PluginTrayManifest>(raw.clone()) {
         Ok(tray) => tray,
-        Err(error) => {
-            return (
-                None,
-                vec![format!("aiToolbox.tray is invalid: {error}")],
-            )
-        }
+        Err(error) => return (None, vec![format!("aiToolbox.tray is invalid: {error}")]),
     };
     normalise_tray_items(&mut tray.items);
     if let Err(error) = validate_tray_items(&tray.items) {
@@ -1511,17 +1699,13 @@ fn validate_tray_level(
         }
         if item.kind == "submenu" {
             if depth >= 2 {
-                return Err(format!(
-                    "{path}: submenus nest at most two levels"
-                ));
+                return Err(format!("{path}: submenus nest at most two levels"));
             }
             validate_tray_level(&item.children, depth + 1, Some(&path), total, used_ids)?;
             continue;
         }
         if !item.children.is_empty() {
-            return Err(format!(
-                "{path}: only a submenu item may have children"
-            ));
+            return Err(format!("{path}: only a submenu item may have children"));
         }
         if !is_valid_fs_root_id(&item.id) {
             return Err(format!(
@@ -1653,9 +1837,7 @@ fn is_valid_fs_root_id(id: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 40
         && bytes.iter().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(*byte, b'_' | b'-')
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'_' | b'-')
         })
         && bytes[0].is_ascii_alphanumeric()
 }
@@ -1683,9 +1865,7 @@ fn parse_net_allow_hosts(ai_toolbox: Option<&Value>) -> Vec<String> {
                     hosts.push(host);
                 }
             }
-            None => log::warn!(
-                "Skipping aiToolbox.net.allowHosts[{index}]: invalid host '{raw}'"
-            ),
+            None => log::warn!("Skipping aiToolbox.net.allowHosts[{index}]: invalid host '{raw}'"),
         }
     }
     hosts.truncate(MAX_NET_ALLOW_HOSTS);
@@ -2558,6 +2738,7 @@ fn record_from_inspection(
         readers: inspection.readers,
         tabs: inspection.tabs,
         tray: inspection.tray,
+        tasks: inspection.tasks,
         fs_roots: inspection.fs_roots,
         net_allow_hosts: inspection.net_allow_hosts,
         permissions: inspection.permissions,
@@ -2793,6 +2974,7 @@ pub fn refresh_installed_plugins(
                     readers: inspection.readers,
                     tabs: inspection.tabs,
                     tray: inspection.tray,
+                    tasks: inspection.tasks,
                     fs_roots: inspection.fs_roots,
                     net_allow_hosts: inspection.net_allow_hosts,
                     permissions: inspection.permissions,
@@ -2857,8 +3039,8 @@ pub async fn uninstall_plugin(
         if target.starts_with(paths.packages_dir()) && target.is_dir() {
             let _ = fs::remove_dir_all(target);
         }
-        // Drop any cached `.dist-tarballs/*.tgz` that belonged only to this
-        // uninstalled plugin.
+        // The removed dependency may have been the last reference to a dist
+        // tarball; a later install must not leave it behind.
         dist::prune_unused_tarballs(paths);
     }
 
@@ -3019,6 +3201,129 @@ mod tests {
         // `data:` URL and no fallback that could leak another file.
         assert_eq!(inspection.icon, "../secret.png");
         assert!(!inspection.icon.starts_with("data:"));
+    }
+
+    #[test]
+    fn tasks_only_packages_are_extensions_and_parse_their_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("task-demo");
+        write_package(
+            &dir,
+            r#"{
+                "name": "task-demo",
+                "aiToolbox": {
+                    "net": { "allowHosts": ["api.example.com", "*.example.org"] },
+                    "permissions": ["tasks:notify"],
+                    "tasks": [
+                        {
+                            "id": "daily-checkin",
+                            "title": "Daily check-in",
+                            "description": "Runs the check-in",
+                            "runner": "sandbox",
+                            "entry": "tasks/checkin.js",
+                            "defaultSchedule": { "kind": "cron", "expr": "0 9 * * *" },
+                            "timeoutSecs": 90,
+                            "fields": [{ "key": "account", "label": "Account", "type": "text" }],
+                            "actions": [{ "id": "refresh", "label": "Refresh" }],
+                            "statusFields": [{ "key": "balance", "label": "Balance" }]
+                        },
+                        {
+                            "id": "board-refresh",
+                            "title": "Board refresh",
+                            "runner": "event",
+                            "tabId": "board",
+                            "defaultEnabled": false
+                        }
+                    ]
+                }
+            }"#,
+        );
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(
+            dir.join("tasks/checkin.js"),
+            "export function onSchedule() {}",
+        )
+        .unwrap();
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.contributions.has_tasks);
+        assert!(inspection.is_page_only(), "pure tasks must never start Bun");
+        assert_eq!(inspection.tasks.len(), 2);
+
+        let task = &inspection.tasks[0];
+        assert_eq!(task.id, "daily-checkin");
+        assert_eq!(task.title, "Daily check-in");
+        assert_eq!(task.runner, TaskRunner::Sandbox);
+        assert_eq!(task.entry, "tasks/checkin.js");
+        assert_eq!(task.timeout_secs, 90);
+        assert_eq!(
+            task.default_schedule,
+            crate::plugins::tasks::types::TaskSchedule::Cron {
+                expr: "0 9 * * *".to_string(),
+                timezone: None,
+            }
+        );
+        assert_eq!(task.fields.len(), 1);
+        assert_eq!(task.actions.len(), 1);
+        assert_eq!(task.status_fields.len(), 1);
+        assert!(task.default_enabled);
+
+        let event = &inspection.tasks[1];
+        assert_eq!(event.runner, TaskRunner::Event);
+        assert_eq!(event.tab_id.as_deref(), Some("board"));
+        assert!(!event.default_enabled);
+        assert_eq!(event.timeout_secs, DEFAULT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn invalid_task_declarations_are_skipped_or_named() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("task-bad");
+        write_package(
+            &dir,
+            r#"{
+                "name": "task-bad",
+                "aiToolbox": {
+                    "tasks": [
+                        { "id": "Bad ID", "title": "x", "runner": "sandbox", "entry": "a.js" },
+                        { "id": "no-entry", "runner": "sandbox" },
+                        { "id": "escapes", "runner": "sandbox", "entry": "../evil.js" },
+                        { "id": "wrong-suffix", "runner": "sandbox", "entry": "a.txt" },
+                        { "id": "any-tab", "runner": "event" },
+                        { "id": "dup", "runner": "host" },
+                        { "id": "dup", "runner": "host" },
+                        { "id": "fine", "runner": "host", "entry": "x.js", "defaultSchedule": { "kind": "interval", "minutes": 5 } }
+                    ]
+                }
+            }"#,
+        );
+        fs::write(dir.join("a.js"), "1").unwrap();
+        fs::write(dir.join("a.txt"), "1").unwrap();
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert_eq!(
+            inspection
+                .tasks
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["any-tab", "dup", "fine"]
+        );
+        assert_eq!(
+            inspection.tasks[2].default_schedule,
+            crate::plugins::tasks::types::TaskSchedule::Interval { minutes: 5 }
+        );
+
+        // A package whose only declaration is a bad task gets a named error.
+        let invalid = root.path().join("only-bad-task");
+        write_package(
+            &invalid,
+            r#"{"name":"only-bad-task","aiToolbox":{"tasks":[{"id":"no-entry","runner":"sandbox"}]}}"#,
+        );
+        let error = inspect_installed_package(&invalid).unwrap_err();
+        assert!(error.contains("Invalid aiToolbox.tasks"), "{error}");
     }
 
     #[test]
@@ -3964,7 +4269,11 @@ mod tests {
         assert_eq!(reader.entry, "reader.js");
         assert_eq!(
             reader.capabilities,
-            vec!["read".to_string(), "discover".to_string(), "stat".to_string()]
+            vec![
+                "read".to_string(),
+                "discover".to_string(),
+                "stat".to_string()
+            ]
         );
         assert_eq!(reader.supports.len(), 1);
         assert_eq!(reader.supports[0].source_kind, "qoder-cli");
@@ -4078,9 +4387,12 @@ mod tests {
         ] {
             let dir = root.path().join(format!("invalid-{name}"));
             write_reader_package(&dir, &format!("[{reader}]"), "");
-            let error = inspect_installed_package(&dir)
-                .expect_err(&format!("{name} must be rejected"));
-            assert!(error.contains("Invalid aiToolbox.readers"), "{name}: {error}");
+            let error =
+                inspect_installed_package(&dir).expect_err(&format!("{name} must be rejected"));
+            assert!(
+                error.contains("Invalid aiToolbox.readers"),
+                "{name}: {error}"
+            );
         }
 
         // A reader entry must be a real file inside the package.
@@ -4462,10 +4774,7 @@ mod tests {
         for raw in rejected {
             let mut items: Vec<PluginTrayMenuItem> = serde_json::from_str(raw).unwrap();
             normalise_tray_items(&mut items);
-            assert!(
-                validate_tray_items(&items).is_err(),
-                "must reject: {raw}"
-            );
+            assert!(validate_tray_items(&items).is_err(), "must reject: {raw}");
         }
 
         let long_title = "a".repeat(MAX_TRAY_TITLE_CHARS + 1);

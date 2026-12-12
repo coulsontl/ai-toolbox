@@ -148,6 +148,38 @@ impl PluginPaths {
         self.plugin_data_dir(plugin_id).join("files")
     }
 
+    /// `<app_data>/plugins/task-secrets.key` — the AES-256-GCM key shared by
+    /// scheduled-task secrets and notification channels. Created once and never
+    /// overwritten.
+    pub fn task_secrets_key_path(&self) -> PathBuf {
+        self.root().join("task-secrets.key")
+    }
+
+    /// `<app_data>/plugins/task-runs` — per-task JSONL execution traces.
+    pub fn task_runs_dir(&self) -> PathBuf {
+        self.root().join("task-runs")
+    }
+
+    /// `<app_data>/plugins/task-runs/<sha16>.jsonl`.
+    ///
+    /// The file name is a hash, so a task id can never inject path separators
+    /// or reserved device names.
+    pub fn task_runs_path(&self, task_id: &str) -> PathBuf {
+        self.task_runs_dir()
+            .join(format!("{}.jsonl", task_hash_prefix(task_id)))
+    }
+
+    /// `<app_data>/plugins/task-storage` — encrypted per-task key/value storage.
+    pub fn task_storage_dir(&self) -> PathBuf {
+        self.root().join("task-storage")
+    }
+
+    /// `<app_data>/plugins/task-storage/<sha16>.enc`.
+    pub fn task_storage_path(&self, task_id: &str) -> PathBuf {
+        self.task_storage_dir()
+            .join(format!("{}.enc", task_hash_prefix(task_id)))
+    }
+
     /// Create the directories the plugin system writes into.
     pub fn ensure_dirs(&self) -> Result<(), String> {
         for dir in [
@@ -178,6 +210,14 @@ fn plugin_data_dir_name(plugin_id: &str) -> String {
 pub(crate) fn plugin_hash_prefix(plugin_id: &str) -> String {
     let digest = Sha256::digest(plugin_id.as_bytes());
     hex::encode(&digest[..4])
+}
+
+/// First 16 hex characters of the task id's SHA-256. Task ids come from the
+/// frontend and may contain slashes or other path syntax, so they only ever
+/// reach the filesystem as this digest.
+fn task_hash_prefix(task_id: &str) -> String {
+    let digest = Sha256::digest(task_id.as_bytes());
+    hex::encode(&digest[..8])
 }
 
 fn plugin_slug(plugin_id: &str) -> String {
@@ -255,6 +295,12 @@ mod tests {
         assert_eq!(paths.bun_runtimes_dir(), root.join("runtimes").join("bun"));
         assert_eq!(paths.data_dir(), root.join("data"));
         assert_eq!(
+            paths.task_secrets_key_path(),
+            root.join("task-secrets.key")
+        );
+        assert_eq!(paths.task_runs_dir(), root.join("task-runs"));
+        assert_eq!(paths.task_storage_dir(), root.join("task-storage"));
+        assert_eq!(
             paths.extension_grants_path(),
             root.join("extension-grants.json")
         );
@@ -276,6 +322,31 @@ mod tests {
         assert_eq!(data.file_name().unwrap(), "scope-demo-6b73fbdc");
         assert_eq!(paths.plugin_kv_path("@scope/demo"), data.join("kv.json"));
         assert_eq!(paths.plugin_files_dir("@scope/demo"), data.join("files"));
+    }
+
+    #[test]
+    fn task_paths_are_hash_named_and_cannot_escape_their_directories() {
+        let paths = PluginPaths::new(PathBuf::from("/data/app"));
+        for task_id in ["demo", "../../evil", "..\\..\\evil", "C:/Windows", ""] {
+            let runs = paths.task_runs_path(task_id);
+            let storage = paths.task_storage_path(task_id);
+            assert_eq!(runs.parent(), Some(paths.task_runs_dir().as_path()));
+            assert_eq!(storage.parent(), Some(paths.task_storage_dir().as_path()));
+            let stem = runs.file_stem().unwrap().to_string_lossy().to_string();
+            assert_eq!(stem.len(), 16);
+            assert!(stem.chars().all(|ch| ch.is_ascii_hexdigit()), "{stem}");
+            assert_eq!(
+                storage.file_stem().unwrap().to_string_lossy(),
+                stem,
+                "both files share the task hash"
+            );
+        }
+        assert_eq!(
+            paths.task_runs_path("demo"),
+            paths
+                .task_runs_dir()
+                .join(format!("{}.jsonl", task_hash_prefix("demo")))
+        );
     }
 
     #[test]

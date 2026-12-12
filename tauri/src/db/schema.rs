@@ -290,6 +290,12 @@ pub enum PluginEntityKind {
     Persona,
     /// The singleton persona engine settings record.
     PersonaSettings,
+    /// One locally stored or imported declarative task script.
+    TaskScript,
+    /// One scheduled task instance created from a script, manifest or event.
+    ScheduledTask,
+    /// The singleton scheduled-task notification settings record.
+    TaskNotifySettings,
 }
 
 impl PluginEntityKind {
@@ -305,6 +311,9 @@ impl PluginEntityKind {
             Self::CustomChannel => "custom_channel",
             Self::Persona => "persona",
             Self::PersonaSettings => "persona_settings",
+            Self::TaskScript => "task_script",
+            Self::ScheduledTask => "scheduled_task",
+            Self::TaskNotifySettings => "task_notify_settings",
         }
     }
 }
@@ -917,6 +926,9 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::CustomChannel),
                     DbTable::PluginEntity(PluginEntityKind::Persona),
                     DbTable::PluginEntity(PluginEntityKind::PersonaSettings),
+                    DbTable::PluginEntity(PluginEntityKind::TaskScript),
+                    DbTable::PluginEntity(PluginEntityKind::ScheduledTask),
+                    DbTable::PluginEntity(PluginEntityKind::TaskNotifySettings),
                 ],
             ),
         ];

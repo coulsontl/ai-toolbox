@@ -41,6 +41,7 @@ pub mod provider_test;
 pub mod reader;
 pub mod sqlite_read;
 pub mod store;
+pub mod tasks;
 pub mod test_runs;
 pub mod tools_mcp;
 pub mod types;
@@ -79,6 +80,8 @@ pub struct PluginManager {
     personas: PersonaRuntime,
     /// Read-only source reader workers and their runtime resolution.
     readers: Arc<reader::ReaderManager>,
+    /// Scheduled-task concurrency guard and dispatch loop.
+    tasks: Arc<tasks::TaskScheduler>,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -129,6 +132,7 @@ impl PluginManager {
             agents: agent_rt::AgentRegistry::default(),
             personas,
             readers,
+            tasks: Arc::new(tasks::TaskScheduler::new()),
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
         })
@@ -177,6 +181,11 @@ impl PluginManager {
     /// Read-only source reader workers and runtime resolution.
     pub fn readers(&self) -> &Arc<reader::ReaderManager> {
         &self.readers
+    }
+
+    /// Scheduled-task concurrency guard and dispatch loop.
+    pub fn tasks(&self) -> &Arc<tasks::TaskScheduler> {
+        &self.tasks
     }
 
     /// The lazily started loopback server for plugin pages.
@@ -438,6 +447,41 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         personas::commands::plugins_persona_list_gateway_targets,
         personas::commands::plugins_persona_list_prompt_targets,
         personas::commands::plugins_persona_push_to_clis,
+        // Scheduled-task extension: scripts, task instances, notifications
+        // and the plugin-page/extension-tab Bridge.
+        tasks::commands::plugins_task_scripts_list,
+        tasks::commands::plugins_task_scripts_get,
+        tasks::commands::plugins_task_scripts_save,
+        tasks::commands::plugins_task_scripts_patch,
+        tasks::commands::plugins_task_scripts_delete,
+        tasks::commands::plugins_task_scripts_parse,
+        tasks::commands::plugins_task_scripts_export,
+        tasks::commands::plugins_task_scripts_import,
+        tasks::commands::plugins_task_scripts_preview,
+        tasks::commands::plugins_tasks_list,
+        tasks::commands::plugins_tasks_get,
+        tasks::commands::plugins_tasks_save,
+        tasks::commands::plugins_tasks_patch,
+        tasks::commands::plugins_tasks_delete,
+        tasks::commands::plugins_tasks_duplicate,
+        tasks::commands::plugins_tasks_run,
+        tasks::commands::plugins_tasks_stop,
+        tasks::commands::plugins_tasks_action,
+        tasks::commands::plugins_tasks_runs_list,
+        tasks::commands::plugins_tasks_runs_clear,
+        tasks::commands::plugins_tasks_preview_cron,
+        tasks::commands::plugins_task_notify_get,
+        tasks::commands::plugins_task_notify_save,
+        tasks::commands::plugins_task_notify_test,
+        tasks::commands::plugins_bridge_tasks_list,
+        tasks::commands::plugins_bridge_tasks_get,
+        tasks::commands::plugins_bridge_tasks_register,
+        tasks::commands::plugins_bridge_tasks_update,
+        tasks::commands::plugins_bridge_tasks_unregister,
+        tasks::commands::plugins_bridge_tasks_run,
+        tasks::commands::plugins_bridge_tasks_stop,
+        tasks::commands::plugins_bridge_tasks_runs,
+        tasks::commands::plugins_bridge_tasks_complete_event,
     ];
     handler(invoke)
 }
@@ -453,6 +497,7 @@ mod tests {
         assert_eq!(manager.paths().root(), PathBuf::from("/data/app/plugins"));
         assert!(manager.settings().unwrap().follow_app_proxy);
         assert!(!manager.middleware().has_active_middlewares());
+        assert!(manager.tasks().running_ids().is_empty());
     }
 
     #[test]

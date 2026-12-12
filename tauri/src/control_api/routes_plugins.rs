@@ -86,6 +86,9 @@ pub async fn dispatch(
         return super::routes_plugins_readers::dispatch(context, method, segments, query, &body)
             .await;
     }
+    if super::routes_plugins_tasks::is_task_route(segments) {
+        return super::routes_plugins_tasks::dispatch(context, method, segments, query, &body).await;
+    }
     if let Some(route) = collection_route(method, segments) {
         return list_collection(context, route).await;
     }

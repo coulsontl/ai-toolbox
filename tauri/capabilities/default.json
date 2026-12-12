@@ -13,6 +13,7 @@
     "fs:default",
     "fs:allow-stat",
     "fs:allow-read-text-file",
+    "fs:allow-write-text-file",
     "shell:default",
     "os:default",
     "deep-link:default",

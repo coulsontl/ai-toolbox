@@ -41,6 +41,11 @@
 //   aiToolbox.webview.openWindow(id, opts)   standalone plugin window
 //   aiToolbox.tray.setItems/clear/getItems    the plugin's tray shortcut menu
 //   aiToolbox.tray.onClick(fn)               fn({ seq, pluginId, tabId, itemId, checked })
+//   aiToolbox.tasks.list/get/register/update/unregister/runNow/stop/getRuns
+//                                            the plugin's dynamic scheduled tasks
+//   aiToolbox.tasks.onTrigger(fn)            fn({ runId, taskId, trigger, actionId, params })
+//     — the callback's return value becomes the run result; throwing marks it failed
+//   aiToolbox.tasks.onStatusChange(fn)       fn({ taskId, status, change, error })
 //
 // A page may never reach the network or the host's API itself: the page
 // server's policy allows only the page's own files, and everything that needs
@@ -90,6 +95,9 @@
   const acted = [];
   let trayActing = null;
   const trayActed = [];
+  let taskTriggering = null;
+  const taskTriggered = [];
+  const taskStatusWatched = [];
 
   function report(error) {
     if (!connected) return;
@@ -179,6 +187,26 @@
       else trayActed.push(message.data);
       return;
     }
+    if (message.event === "taskTrigger") {
+      // Buffered like `onAction`: a scheduled run can land before the page has
+      // registered `onTrigger`.
+      if (taskTriggering) actTaskTrigger(message.data);
+      else {
+        taskTriggered.push(message.data);
+        while (taskTriggered.length > 32) taskTriggered.shift();
+      }
+      return;
+    }
+    if (message.event === "taskStatusChange") {
+      for (const fn of taskStatusWatched) {
+        try {
+          fn(message.data);
+        } catch (error) {
+          report(error);
+        }
+      }
+      return;
+    }
 
     const waiter = waiting.get(message.id);
     if (!waiter) return;
@@ -245,6 +273,56 @@
     } catch (error) {
       report(error);
     }
+  }
+
+  function completeTaskRun(runId, outcome) {
+    if (typeof runId !== "string" || !runId) return;
+    call("extension.tasks.completeEvent", { runId, outcome }, 15000).catch(report);
+  }
+
+  // A trigger handler may return nothing, a message string or a partial
+  // outcome object. Every one of those is a success; only a throw is a failure.
+  function taskOutcome(value) {
+    if (typeof value === "string") {
+      return { success: true, status: "success", message: value };
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const outcome = { ...value };
+      outcome.success = true;
+      if (typeof outcome.status !== "string" || !outcome.status) {
+        outcome.status = "success";
+      }
+      return outcome;
+    }
+    return { success: true, status: "success" };
+  }
+
+  function actTaskTrigger(data) {
+    const runId = data && data.runId;
+    if (typeof runId !== "string" || !runId) return;
+    let result;
+    try {
+      result = taskTriggering(data);
+    } catch (error) {
+      report(error);
+      completeTaskRun(runId, {
+        success: false,
+        status: "failed",
+        error: String(error?.message || error),
+      });
+      return;
+    }
+    Promise.resolve(result).then(
+      (value) => completeTaskRun(runId, taskOutcome(value)),
+      (error) => {
+        report(error);
+        completeTaskRun(runId, {
+          success: false,
+          status: "failed",
+          error: String(error?.message || error),
+        });
+      }
+    );
   }
 
   // A page hands a picture over as a canvas's toBlob (a Blob), an
@@ -617,6 +695,40 @@
           },
           20000
         ),
+    },
+    // Host extension: this plugin's dynamic scheduled tasks. Every call is
+    // re-authorized in Rust against the plugin's manifest permissions.
+    tasks: {
+      list: () => call("extension.tasks.list", {}, 15000),
+      get: (taskId) =>
+        call("extension.tasks.get", { taskId: String(taskId) }, 15000),
+      register: (spec) =>
+        call("extension.tasks.register", { spec: spec || {} }, 20000),
+      update: (taskId, patch) =>
+        call(
+          "extension.tasks.update",
+          { taskId: String(taskId), patch: patch || {} },
+          15000
+        ),
+      unregister: (taskId) =>
+        call("extension.tasks.unregister", { taskId: String(taskId) }, 15000),
+      runNow: (taskId) =>
+        call("extension.tasks.run", { taskId: String(taskId) }, 330000),
+      stop: (taskId) =>
+        call("extension.tasks.stop", { taskId: String(taskId) }, 15000),
+      getRuns: (taskId, opts = {}) =>
+        call(
+          "extension.tasks.runs",
+          { taskId: String(taskId), limit: opts.limit },
+          30000
+        ),
+      onTrigger(fn) {
+        taskTriggering = fn;
+        for (const data of taskTriggered.splice(0)) actTaskTrigger(data);
+      },
+      onStatusChange(fn) {
+        taskStatusWatched.push(fn);
+      },
     },
     error: (error) => report(error),
   };

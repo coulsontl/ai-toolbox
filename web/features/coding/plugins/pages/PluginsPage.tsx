@@ -17,6 +17,7 @@ import {
   listPluginActions,
   listPluginMarkets,
   listPluginModelRoutes,
+  listPluginTasks,
   listPersonas,
   listPluginPages,
   listPluginPanels,
@@ -48,6 +49,7 @@ import PluginPageFrame, {
 } from '../components/PluginPageFrame';
 import PluginRuntimeView from '../components/PluginRuntimeView';
 import PluginSidebar from '../components/PluginSidebar';
+import PluginTasksView from '../components/PluginTasksView';
 import {
   formatPluginError,
   NPM_REGISTRY_CHINA,
@@ -104,6 +106,8 @@ const PluginsPage: React.FC = () => {
   const [enabledCustomChannelCount, setEnabledCustomChannelCount] = React.useState(0);
   const [modelRoutesCount, setModelRoutesCount] = React.useState(0);
   const [personasCount, setPersonasCount] = React.useState(0);
+  const [tasksCount, setTasksCount] = React.useState(0);
+  const [tasksRefreshKey, setTasksRefreshKey] = React.useState(0);
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
   const [bunStatus, setBunStatus] = React.useState<BunRuntimeStatus | null>(null);
@@ -167,10 +171,11 @@ const PluginsPage: React.FC = () => {
   }, []);
 
   const loadSharedData = React.useCallback(async (): Promise<boolean> => {
-    // Actions, panels and the model-route count are a separate, silent group:
-    // a backend that does not answer those commands yet must not raise the
-    // page-level load error. Provider rows stay lazy inside the accounts and
-    // model-routes views so opening the installed tab never starts Bun.
+    // Actions, panels and the model-route/persona/task counts are a separate,
+    // silent group: a backend that does not answer those commands yet must not
+    // raise the page-level load error. Provider rows stay lazy inside the
+    // accounts and model-routes views so opening the installed tab never
+    // starts Bun.
     const [results, slotResults] = await Promise.all([
       Promise.allSettled([
         listInstalledPlugins(),
@@ -187,6 +192,7 @@ const PluginsPage: React.FC = () => {
         listPluginModelRoutes(),
         listCustomChannels(),
         listPersonas(),
+        listPluginTasks(),
       ]),
     ]);
     const [
@@ -246,6 +252,13 @@ const PluginsPage: React.FC = () => {
     // clears the sidebar badge.
     setPersonasCount(
       slotResults[4].status === 'fulfilled' ? slotResults[4].value.length : 0,
+    );
+    // Scheduled tasks live behind a newer command group too; only the enabled
+    // instance count feeds the sidebar badge.
+    setTasksCount(
+      slotResults[5].status === 'fulfilled'
+        ? slotResults[5].value.filter((task) => task.enabled).length
+        : 0,
     );
 
     const firstFailure = results.find(
@@ -535,6 +548,7 @@ const PluginsPage: React.FC = () => {
       listPluginModelRoutes(),
       listCustomChannels(),
       listPersonas(),
+      listPluginTasks(),
     ]);
     const [
       installedResult,
@@ -545,6 +559,7 @@ const PluginsPage: React.FC = () => {
       modelRoutesResult,
       customChannelsResult,
       personasResult,
+      tasksResult,
     ] = results;
     if (installedResult.status === 'fulfilled') {
       setInstalledPlugins(installedResult.value);
@@ -573,10 +588,24 @@ const PluginsPage: React.FC = () => {
     if (personasResult.status === 'fulfilled') {
       setPersonasCount(personasResult.value.length);
     }
+    if (tasksResult.status === 'fulfilled') {
+      setTasksCount(tasksResult.value.filter((task) => task.enabled).length);
+    }
     // Keep-alive views reload from this counter when they become visible.
     // Without it a provider installed or enabled elsewhere stays missing from
     // the model-route channel picker until the page-level refresh button.
     setRefreshKey((current) => current + 1);
+  }, []);
+
+  // Task runs and edits emit `plugin-tasks-changed` very often; refresh only
+  // the badge and the tasks view's local signal, never the whole workspace.
+  const refreshTaskCount = React.useCallback(async () => {
+    try {
+      const tasks = await listPluginTasks();
+      setTasksCount(tasks.filter((task) => task.enabled).length);
+    } catch {
+      setTasksCount(0);
+    }
   }, []);
 
   React.useEffect(() => {
@@ -612,6 +641,17 @@ const PluginsPage: React.FC = () => {
     subscribe(listen<{ id?: string | null }>('plugins-changed', () => {
       void refreshAfterPluginUpdate();
     }));
+    // Scheduled-task mutations carry scriptId/taskId/status; the task page is
+    // the only consumer that needs an immediate reload.
+    subscribe(listen<{
+      taskId?: string | null;
+      pluginId?: string | null;
+      status?: string | null;
+      change?: string;
+    }>('plugin-tasks-changed', () => {
+      void refreshTaskCount();
+      setTasksRefreshKey((current) => current + 1);
+    }));
     // Persona changes also land as `config-changed`; keep the sidebar badge and
     // shared settings in sync without raising page-level errors.
     subscribe(listen<string>('config-changed', (event) => {
@@ -630,7 +670,7 @@ const PluginsPage: React.FC = () => {
         stop();
       }
     };
-  }, [refreshAfterPluginUpdate]);
+  }, [refreshAfterPluginUpdate, refreshTaskCount]);
 
   const handleBunClick = async () => {
     if (bunStatus?.available || bunStatus?.downloading) {
@@ -761,6 +801,7 @@ const PluginsPage: React.FC = () => {
     accounts: accounts.length + enabledCustomChannelCount,
     routes: modelRoutesCount,
     personas: personasCount,
+    tasks: tasksCount,
     market: marketCount ?? markets.reduce((sum, market) => sum + market.pluginCount, 0),
     runtime: middlewareStates.length,
   };
@@ -933,6 +974,16 @@ const PluginsPage: React.FC = () => {
                 active={keepAliveActive && !isPageRoute && activeTab === 'personas'}
                 refreshKey={refreshKey}
                 onPersonasCountChange={setPersonasCount}
+              />
+            </div>
+          ) : null}
+          {visitedTabs.has('tasks') ? (
+            <div style={{ display: activeTab === 'tasks' ? undefined : 'none' }}>
+              <PluginTasksView
+                active={keepAliveActive && !isPageRoute && activeTab === 'tasks'}
+                installedPlugins={installedPlugins}
+                refreshKey={refreshKey + tasksRefreshKey}
+                onCountChange={setTasksCount}
               />
             </div>
           ) : null}
