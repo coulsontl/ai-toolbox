@@ -76,6 +76,23 @@ impl TokenUsage {
                 // 1.6x 1h rate.
                 self.cache_creation_1h_tokens = other.cache_creation_1h_tokens.or(Some(0));
             }
+        } else if other.input_tokens == Some(current_input) && current_input > 0 {
+            // An uncorrected block that repeats the authoritative start input
+            // is normally ignored (it may be a stale snapshot), but Vertex
+            // reports the cache counters only in that trailing block while the
+            // start carries empty buckets. Fill only empty buckets; a real
+            // start measurement is never overwritten.
+            if self.cache_read_tokens.unwrap_or(0) == 0
+                && other.cache_read_tokens.is_some_and(|tokens| tokens > 0)
+            {
+                self.cache_read_tokens = other.cache_read_tokens;
+            }
+            if self.cache_creation_tokens.unwrap_or(0) == 0
+                && other.cache_creation_tokens.is_some_and(|tokens| tokens > 0)
+            {
+                self.cache_creation_tokens = other.cache_creation_tokens;
+                self.cache_creation_1h_tokens = other.cache_creation_1h_tokens.or(Some(0));
+            }
         }
         // Output is cumulative and non-decreasing; a lower snapshot is stale.
         if let Some(output) = other.output_tokens {
@@ -98,6 +115,44 @@ impl TokenUsage {
             max_option(self.cache_creation_tokens, other.cache_creation_tokens);
         self.cache_creation_1h_tokens =
             max_option(self.cache_creation_1h_tokens, other.cache_creation_1h_tokens);
+        if self.envelope_id.is_none() {
+            self.envelope_id = other.envelope_id;
+        }
+    }
+
+    /// Merge a non-Anthropic usage event as a whole snapshot.
+    ///
+    /// Chat/Responses/Gemini streams report cumulative totals, but the split
+    /// between fresh and cached input may change between chunks: an early
+    /// chunk can report `fresh=1000, cached=0` and the tail `fresh=200,
+    /// cached=800`. Field-wise `merge_max` would keep 1000 fresh and add 800
+    /// cached, double-counting the prompt. Replacing the whole input side with
+    /// the latest snapshot keeps fresh + cached consistent; output stays a
+    /// running max because some providers only report it in the tail.
+    ///
+    /// A snapshot whose input side is absent or all-zero is a placeholder (or
+    /// carries no measurement) and must not erase real counters already seen.
+    pub(crate) fn merge_non_anthropic_snapshot(&mut self, other: TokenUsage) {
+        let self_input_total = self
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_read_tokens.unwrap_or(0))
+            .saturating_add(self.cache_creation_tokens.unwrap_or(0));
+        let other_input_total = other
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(other.cache_read_tokens.unwrap_or(0))
+            .saturating_add(other.cache_creation_tokens.unwrap_or(0));
+        let other_has_input_side = other.input_tokens.is_some()
+            || other.cache_read_tokens.is_some()
+            || other.cache_creation_tokens.is_some();
+        if other_has_input_side && (other_input_total > 0 || self_input_total == 0) {
+            self.input_tokens = other.input_tokens;
+            self.cache_read_tokens = other.cache_read_tokens;
+            self.cache_creation_tokens = other.cache_creation_tokens;
+            self.cache_creation_1h_tokens = other.cache_creation_1h_tokens;
+        }
+        self.output_tokens = max_option(self.output_tokens, other.output_tokens);
         if self.envelope_id.is_none() {
             self.envelope_id = other.envelope_id;
         }
@@ -460,8 +515,15 @@ impl SseUsageCollector {
                 self.anthropic_input_from_delta,
                 self.anthropic_start_input_placeholder,
             );
-        } else {
+        } else if matches!(
+            cli_key,
+            GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop
+        ) {
             self.usage.merge_max(parsed);
+        } else {
+            // Non-Anthropic streams may change the fresh/cached split between
+            // chunks, so field-wise max-merging would double-count the cache.
+            self.usage.merge_non_anthropic_snapshot(parsed);
         }
     }
 }
@@ -1236,6 +1298,10 @@ fn openai_usage_with_extra_cache_read_paths(
                 "/input_tokens_details/cached_tokens",
                 "/prompt_tokens_details/cached_tokens",
                 "/prompt_cache_hit_tokens",
+                // Some OpenAI-compatible relays surface Anthropic-style cache
+                // counters at the usage root. Never add bare `cached_tokens`
+                // here: that stays Kimi-only via `extra_cache_read_paths`.
+                "/cache_read_input_tokens",
             ],
         ),
         (
@@ -1247,6 +1313,8 @@ fn openai_usage_with_extra_cache_read_paths(
                 "/response/usage/prompt_tokens_details/cached_tokens",
                 "/usage/prompt_cache_hit_tokens",
                 "/response/usage/prompt_cache_hit_tokens",
+                "/usage/cache_read_input_tokens",
+                "/response/usage/cache_read_input_tokens",
             ],
         ),
         (value, extra_cache_read_paths),
@@ -1263,6 +1331,9 @@ fn openai_usage_with_extra_cache_read_paths(
                 "/prompt_tokens_details/cache_write_tokens",
                 "/input_tokens_details/cache_creation_tokens",
                 "/prompt_tokens_details/cache_creation_tokens",
+                // Anthropic-style top-level aliases on OpenAI-compatible relays.
+                "/cache_creation_input_tokens",
+                "/cache_write_tokens",
             ],
         ),
         (
@@ -1276,6 +1347,10 @@ fn openai_usage_with_extra_cache_read_paths(
                 "/usage/prompt_tokens_details/cache_creation_tokens",
                 "/response/usage/input_tokens_details/cache_creation_tokens",
                 "/response/usage/prompt_tokens_details/cache_creation_tokens",
+                "/usage/cache_creation_input_tokens",
+                "/response/usage/cache_creation_input_tokens",
+                "/usage/cache_write_tokens",
+                "/response/usage/cache_write_tokens",
             ],
         ),
     ]);
@@ -1334,7 +1409,7 @@ fn gemini_usage(value: &Value) -> TokenUsage {
         (None, Some(tool)) => Some(tool),
         (None, None) => None,
     };
-    let output_tokens = first_u64_at_paths(
+    let candidates_tokens = first_u64_at_paths(
         usage,
         &[
             "/candidatesTokenCount",
@@ -1351,6 +1426,24 @@ fn gemini_usage(value: &Value) -> TokenUsage {
             ],
         )
     });
+    // Thinking tokens are billed as output but are excluded from
+    // `candidatesTokenCount`; report them as part of the output total.
+    let thoughts_tokens = first_u64_at_paths(usage, &["/thoughtsTokenCount", "/thoughts_tokens"])
+        .or_else(|| {
+            first_u64_at_paths(
+                value,
+                &[
+                    "/usageMetadata/thoughtsTokenCount",
+                    "/response/usageMetadata/thoughtsTokenCount",
+                ],
+            )
+        });
+    let output_tokens = match (candidates_tokens, thoughts_tokens) {
+        (Some(candidates), Some(thoughts)) => Some(candidates.saturating_add(thoughts)),
+        (Some(candidates), None) => Some(candidates),
+        (None, Some(thoughts)) => Some(thoughts),
+        (None, None) => None,
+    };
 
     let cache_read_tokens =
         first_u64_at_paths(usage, &["/cachedContentTokenCount", "/cache_read_tokens"]).or_else(
@@ -1520,6 +1613,63 @@ data: {"type":"message_delta","usage":{"output_tokens":35}}
         assert_eq!(usage.input_tokens, Some(6737));
         assert_eq!(usage.cache_read_tokens, Some(51968));
         assert_eq!(usage.output_tokens, Some(200));
+    }
+
+    #[test]
+    fn sse_usage_collector_equal_delta_input_backfills_zero_start_cache() {
+        // Vertex shape: the start repeats the authoritative input with empty
+        // cache buckets; only the trailing delta reports the real cache
+        // counters. The equal input is not a correction, but it may fill what
+        // the start left empty.
+        let mut collector = SseUsageCollector::default();
+        collector.push_chunk(
+            GatewayCliKey::Claude,
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25979,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}\n\n",
+        );
+        collector.push_chunk(
+            GatewayCliKey::Claude,
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":25979,\"cache_read_input_tokens\":42870,\"output_tokens\":985}}\n\n",
+        );
+        let usage = collector.finish(GatewayCliKey::Claude);
+        assert_eq!(usage.input_tokens, Some(25979));
+        assert_eq!(usage.cache_read_tokens, Some(42870));
+        assert_eq!(usage.output_tokens, Some(985));
+
+        // A real start cache measurement is never overwritten by an equal-input
+        // tail block.
+        let mut collector = SseUsageCollector::default();
+        collector.push_chunk(
+            GatewayCliKey::Claude,
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25979,\"cache_read_input_tokens\":18000}}}\n\n",
+        );
+        collector.push_chunk(
+            GatewayCliKey::Claude,
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":25979,\"cache_read_input_tokens\":100}}\n\n",
+        );
+        let usage = collector.finish(GatewayCliKey::Claude);
+        assert_eq!(usage.input_tokens, Some(25979));
+        assert_eq!(usage.cache_read_tokens, Some(18000));
+    }
+
+    #[test]
+    fn sse_usage_collector_gemini_multi_chunk_replaces_input_without_doubling_cache() {
+        // Gemini reports cumulative prompt tokens where a later chunk can move
+        // tokens from fresh input into the cached bucket. Max-merging would
+        // keep the early fresh count and add the tail cache count, counting the
+        // same prompt twice.
+        let mut collector = SseUsageCollector::default();
+        collector.push_chunk(
+            GatewayCliKey::Gemini,
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":0,\"candidatesTokenCount\":10}}\n\n",
+        );
+        collector.push_chunk(
+            GatewayCliKey::Gemini,
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":800,\"candidatesTokenCount\":50,\"thoughtsTokenCount\":114}}\n\n",
+        );
+        let usage = collector.finish(GatewayCliKey::Gemini);
+        assert_eq!(usage.input_tokens, Some(200));
+        assert_eq!(usage.cache_read_tokens, Some(800));
+        assert_eq!(usage.output_tokens, Some(164));
     }
 
     #[test]
@@ -1742,6 +1892,32 @@ data: {"type":"message_delta","usage":{"output_tokens":35}}
     }
 
     #[test]
+    fn openai_usage_reads_top_level_anthropic_cache_fields() {
+        // Anthropic-style relays expose cache counters at the usage root
+        // instead of OpenAI's `*_tokens_details`. Input stays a
+        // cache-inclusive total, so both counters are deducted from prompt.
+        let usage = from_response_body(
+            GatewayCliKey::Codex,
+            br#"{"id":"resp_cache_alias","usage":{"prompt_tokens":100,"completion_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":8}}"#,
+        );
+        assert_eq!(usage.input_tokens, Some(62));
+        assert_eq!(usage.output_tokens, Some(10));
+        assert_eq!(usage.cache_read_tokens, Some(30));
+        assert_eq!(usage.cache_creation_tokens, Some(8));
+        assert_eq!(usage.total_tokens(), Some(110));
+
+        // `cache_write_tokens` is the Chat-style alias of cache creation.
+        let usage = from_response_body(
+            GatewayCliKey::Codex,
+            br#"{"usage":{"prompt_tokens":50,"completion_tokens":5,"cache_write_tokens":12}}"#,
+        );
+        assert_eq!(usage.input_tokens, Some(38));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cache_read_tokens, None);
+        assert_eq!(usage.cache_creation_tokens, Some(12));
+    }
+
+    #[test]
     fn parses_moonshot_negative_input_cache_discount() {
         let usage = from_response_body_with_provider_type(
             GatewayCliKey::Claude,
@@ -1910,6 +2086,34 @@ data: [DONE]
         assert_eq!(usage.input_tokens, Some(10));
         assert_eq!(usage.output_tokens, None);
         assert_eq!(usage.total_tokens(), Some(10));
+    }
+
+    #[test]
+    fn gemini_usage_adds_thoughts_token_count_to_output() {
+        // Gemini bills thinking tokens as output but excludes them from
+        // `candidatesTokenCount`, so the reported output must include both.
+        let usage = from_response_body(
+            GatewayCliKey::Gemini,
+            br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7,"thoughtsTokenCount":100}}"#,
+        );
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(107));
+
+        // Vertex serializes protobuf int64 counts as JSON strings.
+        let usage = from_response_body(
+            GatewayCliKey::Gemini,
+            br#"{"usageMetadata":{"promptTokenCount":"1000","candidatesTokenCount":"50","thoughtsTokenCount":"114"}}"#,
+        );
+        assert_eq!(usage.input_tokens, Some(1000));
+        assert_eq!(usage.output_tokens, Some(164));
+
+        // A thoughts-only snapshot still reports the thinking output.
+        let usage = from_response_body(
+            GatewayCliKey::Gemini,
+            br#"{"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":25}}"#,
+        );
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(25));
     }
 
     #[test]

@@ -7735,6 +7735,39 @@ data: {"type":"message_stop"}
 }
 
 #[test]
+fn anthropic_equal_delta_input_backfills_zero_start_cache_counters() {
+    // Vertex shape: the start repeats the authoritative input but leaves the
+    // cache bucket empty; the trailing equal-input block carries the real
+    // cache read. The converted usage must take input and cache from this one
+    // snapshot instead of dropping the block as stale.
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat),
+        r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_equal_fill","model":"fixture-model","usage":{"input_tokens":25979,"cache_read_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":25979,"cache_read_input_tokens":42870,"output_tokens":985}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+        .to_string(),
+    );
+    let values = sse_data_values(&output);
+    let usage = &values
+        .iter()
+        .find(|value| value.get("usage").is_some())
+        .unwrap()["usage"];
+    assert_eq!(usage["prompt_tokens"], 25979_u64 + 42870);
+    assert_eq!(usage["completion_tokens"], 985);
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 42870);
+}
+
+#[test]
 fn anthropic_zero_input_delta_keeps_final_cache_counters() {
     // A fully cached turn reports `input_tokens: 0` in the final delta. That is
     // a placeholder, not a stale block, so its cache read is still adopted.

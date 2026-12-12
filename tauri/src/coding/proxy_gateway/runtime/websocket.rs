@@ -2592,9 +2592,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     .observations
                                     .observe_used(AiProtocol::OpenAiResponses, value);
                             }
-                            turn.response
-                                .token_usage
-                                .merge_max(from_response_body(GatewayCliKey::Codex, text.as_bytes()));
+                            turn.response.token_usage.merge_non_anthropic_snapshot(
+                                from_response_body(GatewayCliKey::Codex, text.as_bytes()),
+                            );
                             // Last-wins: the terminal snapshot is the upstream's
                             // final word on the served tier.
                             if let Some(tier) = served_service_tier(text.as_bytes()) {

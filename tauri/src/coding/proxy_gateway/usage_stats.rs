@@ -3205,12 +3205,19 @@ fn query_model_pricing_exact(conn: &Connection, model_id: &str) -> Option<Matche
 }
 
 fn query_model_pricing_prefix(conn: &Connection, model_id: &str) -> Option<MatchedModelPricing> {
-    let like_pattern = format!("{}-%", model_id.to_ascii_lowercase());
+    // Escape LIKE metacharacters so a model id containing `_` or `%` is
+    // matched literally instead of accidentally pricing a different family.
+    let escaped = model_id
+        .to_ascii_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like_pattern = format!("{escaped}-%");
     conn.query_row(
         "SELECT model_id, input_cost_per_million, output_cost_per_million,
                 cache_read_cost_per_million, cache_creation_cost_per_million
          FROM model_pricing
-         WHERE LOWER(model_id) LIKE ?1
+         WHERE LOWER(model_id) LIKE ?1 ESCAPE '\\'
          ORDER BY LENGTH(model_id) ASC
          LIMIT 1",
         [like_pattern],
@@ -5785,6 +5792,28 @@ mod tests {
             None
         );
         assert_eq!(find_model_pricing_lookup(&db, "   ").unwrap(), None);
+    }
+
+    #[test]
+    fn prefix_pricing_lookup_escapes_like_wildcards() {
+        let db = test_db();
+        // `_` is a single-character LIKE wildcard: without escaping the
+        // pattern for `deepseek-my_model-v1` would also match this row.
+        insert_model_pricing(&db, "deepseek-myxmodel-v1-pro", "10", "10");
+
+        assert_eq!(
+            find_model_pricing_lookup(&db, "deepseek-my_model-v1").unwrap(),
+            None
+        );
+
+        insert_model_pricing(&db, "deepseek-my_model-v1-pro", "2", "8");
+
+        let matched = find_model_pricing_lookup(&db, "deepseek-my_model-v1")
+            .unwrap()
+            .expect("literal prefix pricing");
+        assert_eq!(matched.matched_model_id, "deepseek-my_model-v1-pro");
+        assert_eq!(matched.match_kind, ModelPricingMatchKind::Fallback);
+        assert!((matched.input - 2.0).abs() < 1e-9);
     }
 
     #[test]

@@ -842,6 +842,25 @@ fn anthropic_cumulative_delta_usage_replaces_start_estimate() {
 }
 
 #[test]
+fn anthropic_equal_delta_input_backfills_empty_start_cache() {
+    // The privacy tracker folds one payload at a time and shares
+    // `TokenUsage::apply_snapshot`, so an uncorrected equal input must still
+    // fill cache buckets the start left empty.
+    let runtime = runtime();
+    let request = runtime.begin("claude", &[], b"{}", None).unwrap().unwrap();
+    request.observe_usage(
+        br#"{"type":"message_start","message":{"usage":{"input_tokens":25979,"cache_read_input_tokens":0}}}"#,
+    );
+    request.observe_usage(
+        br#"{"type":"message_delta","usage":{"input_tokens":25979,"cache_read_input_tokens":42870,"output_tokens":985}}"#,
+    );
+    let usage = request.usage();
+    assert_eq!(usage.input_tokens, Some(25979));
+    assert_eq!(usage.cache_read_tokens, Some(42870));
+    assert_eq!(usage.output_tokens, Some(985));
+}
+
+#[test]
 fn streamed_tools_restore_nested_json_and_unicode_encoded_placeholders() {
     let request = request(&runtime(), "nested-tools");
     let masked: Value = serde_json::from_slice(

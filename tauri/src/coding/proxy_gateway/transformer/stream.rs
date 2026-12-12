@@ -1910,21 +1910,57 @@ fn merge_anthropic_stream_usage(
     // reports no fresh input, and its cache counters are the real measurement.
     let block_rejected =
         block_input_tokens.is_some_and(|tokens| tokens > 0) && adopted_input_tokens.is_none();
+    // Vertex reports cache counters only in a trailing block that repeats the
+    // authoritative start input. Such a block is neither a correction nor
+    // stale: it may fill cache buckets the start left empty, but never a real
+    // start measurement.
+    let equal_uncorrected_input = block_input_tokens == Some(current_input_tokens)
+        && current_input_tokens > 0
+        && adopted_input_tokens.is_none();
 
     for (key, value) in delta_object {
         if is_anthropic_input_usage_key(key) {
-            if block_rejected || key == "input_tokens" {
+            if (block_rejected && !equal_uncorrected_input) || key == "input_tokens" {
                 continue;
             }
             let replaceable = start.is_none() || replaceable_input_keys.contains(key);
             // `cache_creation` is the TTL breakdown object; the other cache keys
             // are non-negative integers. Anything else (null, negatives, strings)
             // is ignored instead of silently zeroing a valid start count.
-            let legal_snapshot_value = if key == "cache_creation" {
-                value.is_object()
-            } else {
-                value.as_u64().is_some()
-            };
+            if key == "cache_creation" {
+                let creation_tokens_replaceable = start.is_none()
+                    || replaceable_input_keys.contains("cache_creation_input_tokens");
+                let delta_reports_creation = delta_object
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|tokens| tokens > 0)
+                    || ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
+                        .iter()
+                        .any(|field| {
+                            value
+                                .get(*field)
+                                .and_then(Value::as_u64)
+                                .is_some_and(|tokens| tokens > 0)
+                        });
+                let adopt = match adopted_input_tokens {
+                    Some(_) => value.is_object(),
+                    // Equal-input block: adopt the TTL breakdown only when the
+                    // start had no write measurement and this block reports
+                    // positive writes, so a stale or unrelated object cannot
+                    // replace existing 1h detail.
+                    None => {
+                        equal_uncorrected_input
+                            && value.is_object()
+                            && creation_tokens_replaceable
+                            && delta_reports_creation
+                    }
+                };
+                if adopt {
+                    merged_object.insert(key.clone(), value.clone());
+                }
+                continue;
+            }
+            let legal_snapshot_value = value.as_u64().is_some();
             let adopt = match adopted_input_tokens {
                 Some(_) => legal_snapshot_value,
                 // Block without a usable input count: keep the placeholder rule

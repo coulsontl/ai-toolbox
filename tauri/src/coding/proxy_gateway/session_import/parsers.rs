@@ -139,7 +139,11 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // filtering.
         // 8: start a reply at its `requestRef`'s `api-request` send time when
         // that is later than the chain start (a hung request that was resent).
-        GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop => 8,
+        // 9: keep one whole snapshot instead of merging per-bucket maxima. A
+        // translating gateway's opening estimate counts the cached prompt as
+        // plain input while its settled closing snapshot reports those tokens
+        // as `cache_read`, so per-bucket `max` billed the cache twice.
+        GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop => 9,
         // 4: resolve a paginated parent through its whole `history_base` lineage
         // and key each page's events by rollout id, so a child no longer re-bills
         // a copied prefix and a rollover page no longer overwrites its sibling.
@@ -160,6 +164,10 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // 6: derive `first_token_ms` from the earliest chunk in `data.stream`.
         // 7: track `step/start` keyed by `(turn, step)`.
         GatewayUsageTool::Dsh => 7,
+        // 3: keep one whole snapshot per response instead of merging per-bucket
+        // maxima; a later snapshot that carries `cached` would otherwise add
+        // its cache read to the earlier snapshot's undeducted input.
+        GatewayUsageTool::Gemini => 3,
         // 3: subtract the cached part from `input_tokens` (the column includes
         // it), prefer `completed_at`, and re-read old databases to repair the
         // doubled cache totals. 4 adds the exact `started_at`→`completed_at`
@@ -656,6 +664,10 @@ fn parse_generic_from_reader(
     // remembers its own start and first-output timestamp.
     let mut record_starts = HashMap::<String, i64>::new();
     let mut record_first_outputs = HashMap::<String, i64>::new();
+    // Whether the snapshot already merged into `records` for a request id was
+    // settled (`stop_reason` present). A settled snapshot wins over a later,
+    // out-of-order unsettled one.
+    let mut record_settled = HashMap::<String, bool>::new();
     let mut claude_chain = HashMap::<String, ClaudeChainNode>::new();
     // `api-request` id -> send time, read from the same lightweight rows.
     let mut claude_api_requests = HashMap::<String, i64>::new();
@@ -751,6 +763,7 @@ fn parse_generic_from_reader(
                 &mut trigger_ms,
                 &mut record_starts,
                 &mut record_first_outputs,
+                &mut record_settled,
             );
         }
         if is_claude_family && !claude_chain.is_empty() {
@@ -821,6 +834,7 @@ fn parse_generic_from_reader(
             &mut trigger_ms,
             &mut record_starts,
             &mut record_first_outputs,
+            &mut record_settled,
         );
     }
     Ok(ParsedSession {
@@ -847,6 +861,98 @@ fn claude_thinking_first_output_ms(value: &Value, block_end_ms: i64) -> Option<i
         .flatten()
 }
 
+/// Whether a row is a settled snapshot of its response: `stop_reason` is only
+/// written once the reply has finished.
+fn row_has_stop_reason(value: &Value) -> bool {
+    value
+        .pointer("/message/stop_reason")
+        .or_else(|| value.get("stop_reason"))
+        .is_some_and(|stop| !stop.is_null())
+}
+
+/// Input-side total of a snapshot: plain input plus the cached prompt split
+/// from it. A translating gateway may count the whole prompt as `input` in one
+/// snapshot and as `input + cache_read` in another for the same prompt, so this
+/// is what decides whether a snapshot dropped the input it already knew.
+fn input_side_total(usage: &TokenUsage) -> u64 {
+    usage
+        .input_tokens
+        .unwrap_or(0)
+        .saturating_add(usage.cache_read_tokens.unwrap_or(0))
+        .saturating_add(usage.cache_creation_tokens.unwrap_or(0))
+}
+
+fn with_fallback_envelope(mut chosen: TokenUsage, fallback: &TokenUsage) -> TokenUsage {
+    if chosen.envelope_id.is_none() {
+        chosen.envelope_id = fallback.envelope_id.clone();
+    }
+    chosen
+}
+
+/// A trailing snapshot that only reports `output` tokens must not erase the
+/// input and cache counts the opening snapshot already carried.
+fn keep_previous_input_update_output(
+    previous: &TokenUsage,
+    incoming: &TokenUsage,
+) -> TokenUsage {
+    let mut merged = previous.clone();
+    merged.output_tokens = Some(
+        previous
+            .output_tokens
+            .unwrap_or(0)
+            .max(incoming.output_tokens.unwrap_or(0)),
+    );
+    with_fallback_envelope(merged, incoming)
+}
+
+/// Picks one whole snapshot for a repeated `request_id`.
+///
+/// Per-bucket maxima mixed the two halves of a translating gateway's stream:
+/// its opening estimate counts the cached prompt as plain input
+/// (`input: 42493, cache_read: 0`) while the settled closing snapshot reports
+/// the same prompt split correctly (`input: 10581, cache_read: 36352`). Taking
+/// `max` per bucket billed the cache twice (`input: 42493` + `cache_read:
+/// 36352`). Claude/ClaudeDesktop therefore treat the settled snapshot as
+/// authoritative; every other CLI keeps the later, larger-output snapshot.
+fn merge_snapshot_usage(
+    cli_key: GatewayUsageTool,
+    previous: &TokenUsage,
+    previous_settled: bool,
+    incoming: &TokenUsage,
+    incoming_settled: bool,
+) -> (TokenUsage, bool) {
+    let settled = incoming_settled || previous_settled;
+    let keep_previous = || with_fallback_envelope(previous.clone(), incoming);
+    let take_incoming = || with_fallback_envelope(incoming.clone(), previous);
+    let incoming_missing_input =
+        input_side_total(incoming) == 0 && input_side_total(previous) > 0;
+    if matches!(
+        cli_key,
+        GatewayUsageTool::Claude | GatewayUsageTool::ClaudeDesktop
+    ) {
+        if incoming_settled && !previous_settled {
+            if incoming_missing_input {
+                return (keep_previous_input_update_output(previous, incoming), settled);
+            }
+            return (take_incoming(), settled);
+        }
+        // Out-of-order logs: an old settled row followed by a new unsettled
+        // one must not overwrite the real counts.
+        if !incoming_settled && previous_settled {
+            return (keep_previous(), settled);
+        }
+    }
+    let previous_output = previous.output_tokens.unwrap_or(0);
+    let incoming_output = incoming.output_tokens.unwrap_or(0);
+    if incoming_output < previous_output {
+        return (keep_previous(), settled);
+    }
+    if incoming_missing_input {
+        return (keep_previous_input_update_output(previous, incoming), settled);
+    }
+    (take_incoming(), settled)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_values(
     cli_key: GatewayUsageTool,
@@ -860,6 +966,7 @@ fn collect_values(
     trigger_ms: &mut Option<i64>,
     record_starts: &mut HashMap<String, i64>,
     record_first_outputs: &mut HashMap<String, i64>,
+    record_settled: &mut HashMap<String, bool>,
 ) {
     if let Some(id) = string(
         value,
@@ -900,6 +1007,7 @@ fn collect_values(
                 trigger_ms,
                 record_starts,
                 record_first_outputs,
+                record_settled,
             );
         }
         return;
@@ -953,31 +1061,37 @@ fn collect_values(
         .push(format!("SESSION:{:016x}", legacy_hasher.finish()));
     if let Some(previous) = records.get(&record.request_id) {
         // Claude/Gemini may write several snapshots of one response. They are
-        // one invocation, and partial snapshots must not erase known counters.
+        // one invocation: pick one whole snapshot rather than mixing buckets
+        // from two of them, which double-counted cached tokens.
+        let previous_settled = record_settled
+            .get(&record.request_id)
+            .copied()
+            .unwrap_or(false);
+        let incoming_settled = row_has_stop_reason(value);
+        let (usage, next_settled) = merge_snapshot_usage(
+            cli_key,
+            &previous.usage,
+            previous_settled,
+            &record.usage,
+            incoming_settled,
+        );
+        record.usage = usage;
+        record_settled.insert(record.request_id.clone(), next_settled);
         if record.project_path.is_none() {
             record.project_path = previous.project_path.clone();
+        }
+        if record.model == "unknown" && previous.model != "unknown" {
+            record.model = previous.model.clone();
         }
         // The last snapshot is the one closest to the reply finishing, so the
         // larger estimate is the end-to-end duration of the call.
         record.duration_ms = record.duration_ms.max(previous.duration_ms);
         record.first_token_ms = previous.first_token_ms.or(record.first_token_ms);
-        record.usage.input_tokens = record.usage.input_tokens.max(previous.usage.input_tokens);
-        record.usage.output_tokens = record.usage.output_tokens.max(previous.usage.output_tokens);
-        record.usage.cache_read_tokens = record
-            .usage
-            .cache_read_tokens
-            .max(previous.usage.cache_read_tokens);
-        record.usage.cache_creation_tokens = record
-            .usage
-            .cache_creation_tokens
-            .max(previous.usage.cache_creation_tokens);
-        record.usage.cache_creation_1h_tokens = record
-            .usage
-            .cache_creation_1h_tokens
-            .max(previous.usage.cache_creation_1h_tokens);
         record
             .legacy_request_ids
             .extend(previous.legacy_request_ids.iter().cloned());
+    } else {
+        record_settled.insert(record.request_id.clone(), row_has_stop_reason(value));
     }
     if record.first_token_ms.is_none() {
         if let (Some(start), Some(first_output), Some(duration)) = (

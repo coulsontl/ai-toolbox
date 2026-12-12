@@ -2386,8 +2386,15 @@ impl PrivacyUsageTracker {
             self.input_from_delta |=
                 self.usage
                     .apply_snapshot(usage, input_from_delta, start_input_placeholder);
-        } else {
+        } else if matches!(
+            cli_key,
+            GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop
+        ) {
             self.usage.merge_max(usage);
+        } else {
+            // Non-Anthropic streams may change the fresh/cached split between
+            // frames, so field-wise max-merging would double-count the cache.
+            self.usage.merge_non_anthropic_snapshot(usage);
         }
     }
 

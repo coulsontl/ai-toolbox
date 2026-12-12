@@ -10828,6 +10828,25 @@ fn merge_anthropic_delta_usage(
     // stale — it is a placeholder (a fully cached turn reports no fresh input)
     // and its cache counters are still the final measurement.
     let stale_block = reported_input.is_some_and(|tokens| tokens > 0) && !adopt_input;
+    // An uncorrected block that repeats the authoritative start input is
+    // normally ignored (it may be stale), but Vertex reports cache counters
+    // only in that trailing block while the start has empty buckets. Fill only
+    // empty slots; a real start measurement is never overwritten.
+    let equal_uncorrected_input =
+        reported_input == Some(current_input) && current_input > 0 && !adopt_input;
+    // The TTL breakdown object is only adopted together with a cache-write
+    // counter that this block fills from an empty start slot.
+    let adopts_cache_creation_object = equal_uncorrected_input
+        && usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+        && target
+            .as_ref()
+            .and_then(|value| value.get("cache_creation_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0;
 
     let target_value = target.get_or_insert_with(|| json!({}));
     let Some(target_object) = target_value.as_object_mut() else {
@@ -10846,7 +10865,7 @@ fn merge_anthropic_delta_usage(
                 | "cache_creation"
         );
         if is_input_key {
-            if stale_block {
+            if stale_block && !equal_uncorrected_input {
                 continue;
             }
             if key == "input_tokens" {
@@ -10868,16 +10887,20 @@ fn merge_anthropic_delta_usage(
                 // may only fill an empty slot, never clear or shrink a real
                 // measurement carried by an earlier snapshot. The TTL
                 // breakdown object has no numeric form, so it is only adopted
-                // together with an adopted input.
+                // together with an adopted input or an equal-input block that
+                // fills the empty cache-write counter.
                 if key == "cache_creation" {
-                    continue;
-                }
-                let Some(incoming) = value.as_u64() else {
-                    continue;
-                };
-                let current = target_object.get(key).and_then(Value::as_u64).unwrap_or(0);
-                if incoming == 0 || current > 0 {
-                    continue;
+                    if !adopts_cache_creation_object || !value.is_object() {
+                        continue;
+                    }
+                } else {
+                    let Some(incoming) = value.as_u64() else {
+                        continue;
+                    };
+                    let current = target_object.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    if incoming == 0 || current > 0 {
+                        continue;
+                    }
                 }
             }
         }
@@ -30240,6 +30263,78 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         );
         let usage = usage.expect("merged usage");
         assert_eq!(usage["cache_read_input_tokens"], 18000);
+        assert!(!corrected);
+    }
+
+    #[test]
+    fn anthropic_delta_usage_equal_input_backfills_empty_cache_slot() {
+        // Vertex repeats the authoritative input in the tail and only there
+        // reports the cache counters, so an equal input may fill an empty
+        // start bucket (including the TTL breakdown that comes with the write
+        // count).
+        let mut usage = Some(json!({
+            "input_tokens": 25979,
+            "cache_read_input_tokens": 0
+        }));
+        let mut corrected = false;
+        merge_anthropic_delta_usage(
+            &mut usage,
+            &json!({
+                "input_tokens": 25979,
+                "cache_read_input_tokens": 42870,
+                "cache_creation_input_tokens": 10,
+                "cache_creation": {"ephemeral_5m_input_tokens": 10},
+                "output_tokens": 985
+            }),
+            true,
+            &mut corrected,
+        );
+        let usage = usage.expect("merged usage");
+        assert_eq!(usage["input_tokens"], 25979);
+        assert_eq!(usage["cache_read_input_tokens"], 42870);
+        assert_eq!(usage["cache_creation_input_tokens"], 10);
+        assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 10);
+        assert_eq!(usage["output_tokens"], 985);
+        assert!(!corrected);
+
+        // An existing non-zero start cache measurement is never overwritten.
+        let mut usage = Some(json!({
+            "input_tokens": 25979,
+            "cache_read_input_tokens": 18000
+        }));
+        let mut corrected = false;
+        merge_anthropic_delta_usage(
+            &mut usage,
+            &json!({"input_tokens": 25979, "cache_read_input_tokens": 100}),
+            true,
+            &mut corrected,
+        );
+        let usage = usage.expect("merged usage");
+        assert_eq!(usage["input_tokens"], 25979);
+        assert_eq!(usage["cache_read_input_tokens"], 18000);
+        assert!(!corrected);
+
+        // A strictly larger count is still a stale block and is fully
+        // rejected, cache counters included.
+        let mut usage = Some(json!({
+            "input_tokens": 25979,
+            "cache_read_input_tokens": 0
+        }));
+        let mut corrected = false;
+        merge_anthropic_delta_usage(
+            &mut usage,
+            &json!({
+                "input_tokens": 26161,
+                "cache_read_input_tokens": 51968,
+                "output_tokens": 200
+            }),
+            true,
+            &mut corrected,
+        );
+        let usage = usage.expect("merged usage");
+        assert_eq!(usage["input_tokens"], 25979);
+        assert_eq!(usage["cache_read_input_tokens"], 0);
+        assert_eq!(usage["output_tokens"], 200);
         assert!(!corrected);
     }
 

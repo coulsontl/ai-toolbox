@@ -232,6 +232,153 @@ fn claude_message_start_placeholders_are_not_imported() {
     assert_eq!(placeholder.output_tokens, 120);
 }
 
+/// AxonHub opens a stream with an estimate that counts the cached prompt as
+/// plain input and closes it with the settled split. Merging both snapshots
+/// per bucket billed the cache twice; the settled snapshot must replace the
+/// opening estimate as a whole.
+#[test]
+fn claude_translating_gateway_settled_snapshot_replaces_the_opening_estimate() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("axonhub-estimate.jsonl");
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let opening = json!({
+        "type": "assistant", "sessionId": "axonhub-session", "timestamp": THEN,
+        "message": {"id": "msg-axonhub", "role": "assistant", "model": "claude-sonnet-4-5",
+            "stop_reason": null,
+            "usage": {"input_tokens": 42493, "output_tokens": 0,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
+    });
+    let settled = json!({
+        "type": "assistant", "sessionId": "axonhub-session", "timestamp": THEN + 5,
+        "message": {"id": "msg-axonhub", "role": "assistant", "model": "claude-sonnet-4-5",
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10581, "output_tokens": 738,
+                      "cache_read_input_tokens": 36352, "cache_creation_input_tokens": 0}}
+    });
+    write_jsonl(&file, &[opening, settled]);
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Claude, root.path()).inserted_records,
+        1
+    );
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(logs.data.len(), 1);
+    let row = &logs.data[0];
+    assert_eq!(row.input_tokens, 10581);
+    assert_eq!(row.output_tokens, 738);
+    assert_eq!(row.cache_read_tokens, 36352);
+    assert_eq!(row.total_tokens, 47671);
+}
+
+/// Vertex's gateway reports the same `input` in both snapshots and only adds
+/// the cached prompt when the turn settles. The settled snapshot is still the
+/// only correct account; a per-bucket `max` would keep both.
+#[test]
+fn claude_settled_snapshot_adds_cache_without_double_counting_input() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("vertex-cache.jsonl");
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let opening = json!({
+        "type": "assistant", "sessionId": "vertex-session", "timestamp": THEN,
+        "message": {"id": "msg-vertex", "role": "assistant", "model": "claude-haiku-4-5",
+            "stop_reason": null,
+            "usage": {"input_tokens": 25979, "output_tokens": 0,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
+    });
+    let settled = json!({
+        "type": "assistant", "sessionId": "vertex-session", "timestamp": THEN + 5,
+        "message": {"id": "msg-vertex", "role": "assistant", "model": "claude-haiku-4-5",
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 25979, "output_tokens": 985,
+                      "cache_read_input_tokens": 42870, "cache_creation_input_tokens": 0}}
+    });
+    write_jsonl(&file, &[opening, settled]);
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Claude, root.path()).inserted_records,
+        1
+    );
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(logs.data.len(), 1);
+    let row = &logs.data[0];
+    assert_eq!(row.input_tokens, 25979);
+    assert_eq!(row.output_tokens, 985);
+    assert_eq!(row.cache_read_tokens, 42870);
+}
+
+/// A log can hold the settled row first and the opening one after it; the
+/// late unsettled snapshot must not replace the settled counts.
+#[test]
+fn claude_out_of_order_snapshots_keep_the_settled_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("out-of-order.jsonl");
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let settled = json!({
+        "type": "assistant", "sessionId": "reorder-session", "timestamp": THEN,
+        "message": {"id": "msg-reorder", "role": "assistant", "model": "claude-sonnet-4-5",
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 147,
+                      "cache_read_input_tokens": 57824, "cache_creation_input_tokens": 292}}
+    });
+    let mut unsettled = settled.clone();
+    unsettled["timestamp"] = json!(THEN + 5);
+    unsettled["message"]["stop_reason"] = json!(null);
+    unsettled["message"]["usage"]["output_tokens"] = json!(1);
+    write_jsonl(&file, &[settled, unsettled]);
+
+    let parsed = parsers::parse_file(GatewayUsageTool::Claude, &file, NOW).unwrap();
+    assert_eq!(parsed.records.len(), 1);
+    assert_eq!(parsed.records[0].legacy_request_ids.len(), 2);
+
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Claude, root.path()).inserted_records,
+        1
+    );
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(logs.data.len(), 1);
+    assert_eq!(logs.data[0].output_tokens, 147);
+    assert_eq!(logs.data[0].cache_read_tokens, 57824);
+    assert_eq!(logs.data[0].cache_creation_tokens, 292);
+}
+
+/// An older gateway closes the stream with a pure-output snapshot (`in: 0`).
+/// That snapshot must contribute its output without erasing the input/cache
+/// counts the opening snapshot reported.
+#[test]
+fn claude_trailing_output_only_snapshot_keeps_the_opening_input() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("output-only-tail.jsonl");
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let opening = json!({
+        "type": "assistant", "sessionId": "tail-session", "timestamp": THEN,
+        "message": {"id": "msg-tail", "role": "assistant", "model": "claude-sonnet-4-5",
+            "stop_reason": null,
+            "usage": {"input_tokens": 100, "output_tokens": 1,
+                      "cache_read_input_tokens": 40, "cache_creation_input_tokens": 8}}
+    });
+    let tail = json!({
+        "type": "assistant", "sessionId": "tail-session", "timestamp": THEN + 5,
+        "message": {"id": "msg-tail", "role": "assistant", "model": "claude-sonnet-4-5",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 0, "output_tokens": 35,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
+    });
+    write_jsonl(&file, &[opening, tail]);
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Claude, root.path()).inserted_records,
+        1
+    );
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(logs.data.len(), 1);
+    let row = &logs.data[0];
+    assert_eq!(row.input_tokens, 100);
+    assert_eq!(row.cache_read_tokens, 40);
+    assert_eq!(row.cache_creation_tokens, 8);
+    assert_eq!(row.output_tokens, 35);
+}
+
 #[test]
 fn parser_revision_revisits_unchanged_claude_files_without_discarding_the_ledger() {
     let root = tempfile::tempdir().unwrap();
@@ -1314,6 +1461,37 @@ fn gemini_json_and_jsonl_use_fresh_input_and_keep_paid_rewound_messages() {
     assert_eq!(summary.total_input_tokens, 60);
     assert_eq!(summary.total_cache_read_tokens, 240);
     assert_eq!(summary.total_output_tokens, 55);
+}
+
+/// Gemini rewrites one response's snapshot as the stream progresses. The
+/// later snapshot carries the `cached` split the first one omitted; per-bucket
+/// maxima used to add that cache on top of the first snapshot's undeducted
+/// input, billing the cached prompt twice.
+#[test]
+fn gemini_repeated_snapshots_keep_one_cache_split() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("session-stream.jsonl");
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    write_jsonl(
+        &file,
+        &[
+            json!({"$set":{"sessionId":"gemini-stream"}}),
+            json!({"type":"gemini","id":"g1",
+                "tokens":{"input":30958,"output":10,"cached":0,"thoughts":0}}),
+            json!({"type":"gemini","id":"g1",
+                "tokens":{"input":30958,"output":18,"cached":12241,"thoughts":0}}),
+        ],
+    );
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Gemini, root.path()).inserted_records,
+        1
+    );
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(logs.data.len(), 1);
+    assert_eq!(logs.data[0].input_tokens, 18717);
+    assert_eq!(logs.data[0].output_tokens, 18);
+    assert_eq!(logs.data[0].cache_read_tokens, 12241);
 }
 
 /// Gemini CLI also writes a tree beside `~/.gemini/tmp`: the desktop/IDE
