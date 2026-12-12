@@ -61,6 +61,7 @@ import {
   stripClaudeOneMMarker,
   type ClaudeModelRole,
 } from '../utils/claudeModelConfig';
+import { resolveClaudeModelDisplayName } from '../utils/claudeModelDisplayName';
 import styles from './ClaudeProviderFormModal.module.less';
 
 function toExtraSettingsEditorValue(rawConfig?: string): unknown {
@@ -937,6 +938,13 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
     return options;
   }, [fetchedModels, matchedProviderModels]);
 
+  // The same candidates that build the AutoComplete labels: a picked value is
+  // only the id, so the alias shown in the label must be looked up here.
+  const modelCandidates = React.useMemo(
+    () => [...fetchedModels, ...matchedProviderModels],
+    [fetchedModels, matchedProviderModels],
+  );
+
   const filterModelOption = React.useCallback((inputValue: string, option?: { label: unknown; value: unknown }) => {
     const normalizedInput = inputValue.toLowerCase();
     return [option?.label, option?.value]
@@ -953,16 +961,20 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
     const nextModel = setClaudeOneMMarker(row.model, enabled);
     const nextModelBase = stripClaudeOneMMarker(nextModel).trim();
     const displayNameField = row.displayNameField;
+    const nextDisplayName = resolveClaudeModelDisplayName(nextModelBase, modelCandidates);
+    const previousDisplayName = resolveClaudeModelDisplayName(previousModelBase, modelCandidates);
     const shouldSyncDisplayName = displayNameField !== null &&
-      (!row.displayName.trim() || row.displayName.trim() === previousModelBase);
+      (!row.displayName.trim() ||
+        row.displayName.trim() === previousModelBase ||
+        row.displayName.trim() === previousDisplayName);
 
     form.setFieldsValue({
       [row.modelField]: nextModel,
       ...(shouldSyncDisplayName && displayNameField !== null
-        ? { [displayNameField]: nextModelBase }
+        ? { [displayNameField]: nextDisplayName }
         : {}),
     });
-  }, [form]);
+  }, [form, modelCandidates]);
 
   const handleFallbackOneMChange = React.useCallback((enabled: boolean) => {
     const baseModel = stripClaudeOneMMarker(fallbackModel).trim();
@@ -991,12 +1003,15 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
           : sourceModelBase;
         nextValues[row.modelField] = nextModel;
         if (row.displayNameField) {
-          nextValues[row.displayNameField] = stripClaudeOneMMarker(nextModel).trim();
+          nextValues[row.displayNameField] = resolveClaudeModelDisplayName(
+            stripClaudeOneMMarker(nextModel).trim(),
+            modelCandidates,
+          );
         }
       });
     form.setFieldsValue(nextValues);
     message.success(t('claudecode.model.quickSetSuccess'));
-  }, [fableModel, fallbackModel, form, haikuModel, modelRoleRows, opusModel, sonnetModel, t]);
+  }, [fableModel, fallbackModel, form, haikuModel, modelCandidates, modelRoleRows, opusModel, sonnetModel, t]);
 
   const fetchApiTypeMenu = React.useMemo(() => ({
     selectedKeys: [fetchApiType],
@@ -1104,14 +1119,21 @@ const ClaudeProviderFormModal: React.FC<ClaudeProviderFormModalProps> = ({
                       ? setClaudeOneMMarker(nextModelBase, hasClaudeOneMMarker(row.model))
                       : nextModelBase;
                     const displayNameField = row.displayNameField;
+                    const nextDisplayName = resolveClaudeModelDisplayName(nextModelBase, modelCandidates);
+                    const previousDisplayName = resolveClaudeModelDisplayName(previousModelBase, modelCandidates);
+                    // A picked option carries the alias in its label but only the
+                    // id as its value, so the display name follows the alias,
+                    // not the raw id (see `resolveClaudeModelDisplayName`).
                     const shouldSyncDisplayName = displayNameField !== null &&
-                      (!row.displayName.trim() || row.displayName.trim() === previousModelBase);
+                      (!row.displayName.trim() ||
+                        row.displayName.trim() === previousModelBase ||
+                        row.displayName.trim() === previousDisplayName);
 
                     if (displayNameField !== null && shouldSyncDisplayName) {
                       // 使用 setTimeout 确保在下一个事件循环中更新，避免干扰当前输入
                       setTimeout(() => {
                         form.setFieldsValue({
-                          [displayNameField]: nextModelBase,
+                          [displayNameField]: nextDisplayName,
                         });
                       }, 0);
                     }

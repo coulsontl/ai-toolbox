@@ -49,6 +49,7 @@ import {
   parseClaudeSettingsConfig,
   type ClaudeModelRole,
 } from '../../claudecode/utils/claudeModelConfig';
+import { resolveClaudeModelDisplayName } from '../../claudecode/utils/claudeModelDisplayName';
 import styles from './ClaudeDesktopProviderFormModal.module.less';
 
 interface ClaudeDesktopProviderFormModalProps {
@@ -487,14 +488,18 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
     const previousModelBase = stripClaudeOneMMarker(row.model).trim();
     const nextModel = setClaudeOneMMarker(row.model, enabled);
     const nextModelBase = stripClaudeOneMMarker(nextModel).trim();
+    const nextDisplayName = resolveClaudeModelDisplayName(nextModelBase, fetchedModels);
+    const previousDisplayName = resolveClaudeModelDisplayName(previousModelBase, fetchedModels);
     const shouldSyncDisplayName =
-      !row.displayName.trim() || row.displayName.trim() === previousModelBase;
+      !row.displayName.trim() ||
+      row.displayName.trim() === previousModelBase ||
+      row.displayName.trim() === previousDisplayName;
 
     form.setFieldsValue({
       [row.modelField]: nextModel,
-      ...(shouldSyncDisplayName ? { [row.displayNameField]: nextModelBase } : {}),
+      ...(shouldSyncDisplayName ? { [row.displayNameField]: nextDisplayName } : {}),
     });
-  }, [form]);
+  }, [fetchedModels, form]);
 
   const handleQuickSetModels = React.useCallback(() => {
     const sourceModel = fallbackModel || sonnetModel || opusModel || fableModel || haikuModel;
@@ -509,11 +514,14 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
         ? setClaudeOneMMarker(sourceModel, hasClaudeOneMMarker(sourceModel))
         : sourceModelBase;
       nextValues[row.modelField] = nextModel;
-      nextValues[row.displayNameField] = stripClaudeOneMMarker(nextModel).trim();
+      nextValues[row.displayNameField] = resolveClaudeModelDisplayName(
+        stripClaudeOneMMarker(nextModel).trim(),
+        fetchedModels,
+      );
     });
     form.setFieldsValue(nextValues);
     message.success(t('claudecode.model.quickSetSuccess'));
-  }, [fableModel, fallbackModel, form, haikuModel, modelRoleRows, opusModel, sonnetModel, t]);
+  }, [fableModel, fallbackModel, fetchedModels, form, haikuModel, modelRoleRows, opusModel, sonnetModel, t]);
 
   const fetchApiTypeMenu = React.useMemo(() => ({
     selectedKeys: [fetchApiType],
@@ -670,14 +678,20 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
                     const nextModel = row.supportsOneM
                       ? setClaudeOneMMarker(nextModelBase, hasClaudeOneMMarker(row.model))
                       : nextModelBase;
+                    const nextDisplayName = resolveClaudeModelDisplayName(nextModelBase, fetchedModels);
+                    const previousDisplayName = resolveClaudeModelDisplayName(previousModelBase, fetchedModels);
+                    // The picked option's value is the raw id while its label
+                    // carries the alias, so the display name follows the alias.
                     const shouldSyncDisplayName =
-                      !row.displayName.trim() || row.displayName.trim() === previousModelBase;
+                      !row.displayName.trim() ||
+                      row.displayName.trim() === previousModelBase ||
+                      row.displayName.trim() === previousDisplayName;
 
                     if (shouldSyncDisplayName) {
                       // Defer the display-name sync so it does not fight the current input.
                       setTimeout(() => {
                         form.setFieldsValue({
-                          [row.displayNameField]: nextModelBase,
+                          [row.displayNameField]: nextDisplayName,
                         });
                       }, 0);
                     }
