@@ -18,7 +18,9 @@ use super::commands::{
 };
 use super::constants::CODEX_LOCAL_PROVIDER_ID;
 use super::login_stash;
-use super::types::{CodexCredits, CodexOfficialAccount, CodexOfficialAccountContent, CodexProvider};
+use super::types::{
+    CodexCredits, CodexOfficialAccount, CodexOfficialAccountContent, CodexProvider,
+};
 use crate::coding::db_id::db_new_id;
 use crate::db::helpers::{
     db_delete, db_get, db_list, db_patch_fields, db_put, db_query_by_field,
@@ -72,11 +74,7 @@ fn clear_test_endpoints() {
 
 fn codex_usage_url() -> String {
     #[cfg(test)]
-    if let Some((usage_url, _)) = TEST_ENDPOINTS
-        .lock()
-        .expect("test endpoint lock")
-        .as_ref()
-    {
+    if let Some((usage_url, _)) = TEST_ENDPOINTS.lock().expect("test endpoint lock").as_ref() {
         return usage_url.clone();
     }
     CODEX_USAGE_URL.to_string()
@@ -84,11 +82,7 @@ fn codex_usage_url() -> String {
 
 fn codex_oauth_token_url() -> String {
     #[cfg(test)]
-    if let Some((_, token_url)) = TEST_ENDPOINTS
-        .lock()
-        .expect("test endpoint lock")
-        .as_ref()
-    {
+    if let Some((_, token_url)) = TEST_ENDPOINTS.lock().expect("test endpoint lock").as_ref() {
         return token_url.clone();
     }
     CODEX_OAUTH_TOKEN_URL.to_string()
@@ -656,9 +650,10 @@ fn auth_email(auth: &Value) -> Option<String> {
 /// Refresh tokens are compared last on purpose: rotation legitimately changes
 /// them, so an equal account id or email must win.
 fn auth_identities_match(left: &Value, right: &Value) -> bool {
-    if let (Some(left_id), Some(right_id)) =
-        (usage_account_id_from_auth(left), usage_account_id_from_auth(right))
-    {
+    if let (Some(left_id), Some(right_id)) = (
+        usage_account_id_from_auth(left),
+        usage_account_id_from_auth(right),
+    ) {
         return left_id == right_id;
     }
     if let (Some(left_email), Some(right_email)) = (auth_email(left), auth_email(right)) {
@@ -880,10 +875,12 @@ pub(crate) async fn protect_live_official_auth_before_overwrite(
     }
 
     let accounts = db.with_conn(|conn| {
-        Ok(db_list(conn, DbTable::CliOfficialAccount(Cli::Codex), None)?
-            .into_iter()
-            .map(adapter::from_db_value_official_account)
-            .collect::<Vec<_>>())
+        Ok(
+            db_list(conn, DbTable::CliOfficialAccount(Cli::Codex), None)?
+                .into_iter()
+                .map(adapter::from_db_value_official_account)
+                .collect::<Vec<_>>(),
+        )
     })?;
     let managed = accounts
         .iter()
@@ -927,8 +924,7 @@ async fn write_runtime_credential_if_still_applied(
         return Ok(false);
     }
     let current_auth = read_auth_json_from_disk(Some(db)).await?;
-    if !auth_has_official_runtime(&current_auth)
-        || !auth_identities_match(&current_auth, next_auth)
+    if !auth_has_official_runtime(&current_auth) || !auth_identities_match(&current_auth, next_auth)
     {
         return Ok(false);
     }
@@ -982,13 +978,11 @@ fn parse_imported_auth_json(content: &str) -> Result<Value, String> {
 static TEST_AUTH_ROOT: LazyLock<Mutex<Option<std::path::PathBuf>>> =
     LazyLock::new(|| Mutex::new(None));
 
-async fn codex_auth_root(db: Option<&crate::db::SqliteDbState>) -> Result<std::path::PathBuf, String> {
+async fn codex_auth_root(
+    db: Option<&crate::db::SqliteDbState>,
+) -> Result<std::path::PathBuf, String> {
     #[cfg(test)]
-    if let Some(root) = TEST_AUTH_ROOT
-        .lock()
-        .expect("test auth root lock")
-        .clone()
-    {
+    if let Some(root) = TEST_AUTH_ROOT.lock().expect("test auth root lock").clone() {
         return Ok(root);
     }
     match db {
@@ -1750,9 +1744,8 @@ fn parse_usage_snapshot(body: &Value, plan_type: Option<&str>) -> UsageSnapshot 
     } else {
         // Legacy primary windows without durations are weekly for no-5h tiers.
         // Never relabel an explicitly timed 5h window as weekly.
-        weekly_window.or(short_window.filter(|window| {
-            extract_limit_window_seconds(window.value).is_none()
-        }))
+        weekly_window
+            .or(short_window.filter(|window| extract_limit_window_seconds(window.value).is_none()))
     };
 
     UsageSnapshot {
@@ -1924,7 +1917,14 @@ async fn save_official_account(
 ) -> Result<CodexOfficialAccount, String> {
     let account_id = db_new_id();
     let payload = adapter::to_db_value_official_account(content);
-    db.with_conn(|conn| db_put(conn, DbTable::CliOfficialAccount(Cli::Codex), &account_id, &payload))?;
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            DbTable::CliOfficialAccount(Cli::Codex),
+            &account_id,
+            &payload,
+        )
+    })?;
     load_official_account(db, &account_id).await
 }
 
@@ -1945,7 +1945,12 @@ async fn update_official_account_apply_status(
 ) -> Result<(), String> {
     let now = Local::now().to_rfc3339();
     db.with_conn_mut(|conn| {
-        db_update_applied_status(conn, DbTable::CliOfficialAccount(Cli::Codex), account_id, &now)
+        db_update_applied_status(
+            conn,
+            DbTable::CliOfficialAccount(Cli::Codex),
+            account_id,
+            &now,
+        )
     })?;
 
     Ok(())
@@ -2068,11 +2073,22 @@ async fn persist_refreshed_account_snapshot(
     let payload = adapter::to_db_value_official_account(&parsed_content);
     db.with_conn(|conn| {
         let fields = [
-            "email", "auth_snapshot", "auth_mode", "account_id", "plan_type",
-            "last_refresh", "updated_at",
+            "email",
+            "auth_snapshot",
+            "auth_mode",
+            "account_id",
+            "plan_type",
+            "last_refresh",
+            "updated_at",
         ]
         .map(|key| (key, payload.get(key).cloned().unwrap_or(Value::Null)));
-        db_patch_fields(conn, DbTable::CliOfficialAccount(Cli::Codex), &account.id, &fields).map(|_| ())
+        db_patch_fields(
+            conn,
+            DbTable::CliOfficialAccount(Cli::Codex),
+            &account.id,
+            &fields,
+        )
+        .map(|_| ())
     })?;
 
     load_official_account(db, &account.id).await
@@ -2101,7 +2117,9 @@ async fn persist_usage_result(
                 )
                 .map(|_| ())
             })
-            .map_err(|storage_error| format!("{error}; failed to save usage error: {storage_error}"))?;
+            .map_err(|storage_error| {
+                format!("{error}; failed to save usage error: {storage_error}")
+            })?;
             Err(error)
         }
     }
@@ -2162,6 +2180,61 @@ fn assign_provider_id(
     account
 }
 
+/// Make `is_applied` follow the live `auth.json`, the only source of truth
+/// while an official provider is applied. The flags can drift when an external
+/// Codex process rotates credentials or the user signs in outside AI Toolbox.
+///
+/// The in-memory rows are rewritten first; SQLite is synced best-effort so a
+/// read-only list still returns the live truth. A newer runtime credential for
+/// the matched account is absorbed into its snapshot, mirroring
+/// [`protect_live_official_auth_before_overwrite`].
+async fn reconcile_official_accounts_with_live_auth(
+    db: &crate::db::SqliteDbState,
+    accounts: &mut [CodexOfficialAccount],
+    local_auth: &Value,
+) {
+    let matched_idx = if auth_has_official_runtime(local_auth) {
+        accounts
+            .iter()
+            .position(|account| official_account_identity_matches_auth(account, local_auth))
+    } else {
+        None
+    };
+
+    if let Some(index) = matched_idx {
+        if let Ok(stored_auth) = stored_auth_from_account(&accounts[index]) {
+            if runtime_credential_is_newer(local_auth, &stored_auth) {
+                let persisted =
+                    persist_refreshed_account_snapshot(db, &accounts[index], local_auth).await;
+                match persisted {
+                    Ok(updated) => accounts[index] = updated,
+                    Err(error) => log::debug!(
+                        "Failed to absorb the rotated Codex credential for account '{}': {error}",
+                        accounts[index].id
+                    ),
+                }
+            }
+        }
+    }
+
+    let is_consistent = accounts
+        .iter()
+        .enumerate()
+        .all(|(index, account)| account.is_applied == (matched_idx == Some(index)));
+    let matched_id = matched_idx.map(|index| accounts[index].id.clone());
+    for (index, account) in accounts.iter_mut().enumerate() {
+        account.is_applied = matched_idx == Some(index);
+    }
+    if is_consistent {
+        return;
+    }
+    if let Err(error) = update_official_account_apply_status(db, matched_id.as_deref()).await {
+        log::debug!(
+            "Failed to sync the Codex official account applied state from auth.json: {error}"
+        );
+    }
+}
+
 pub async fn list_codex_official_accounts_for_provider(
     db: &crate::db::SqliteDbState,
     provider_id: &str,
@@ -2169,9 +2242,25 @@ pub async fn list_codex_official_accounts_for_provider(
     ensure_persisted_provider_id(provider_id)?;
     let provider = query_provider(db, provider_id).await?;
     let mut accounts = list_persisted_official_accounts(db, provider_id).await?;
-    let local_auth = read_auth_json_from_disk(Some(db)).await?;
-    if provider.category == "official" && should_show_virtual_local_account(&accounts, &local_auth)
-    {
+    let local_auth = match read_auth_json_from_disk(Some(db)).await {
+        Ok(local_auth) => local_auth,
+        Err(error) => {
+            // An unreadable or corrupt auth.json cannot prove which account is
+            // live, so keep the persisted flags instead of clearing them.
+            log::debug!("Failed to read Codex auth.json while listing official accounts: {error}");
+            return Ok(accounts);
+        }
+    };
+    if provider.category != "official" {
+        return Ok(accounts);
+    }
+    // Only an applied official provider may own account `is_applied` flags.
+    // A third-party provider keeps any preserved official login in auth.json
+    // for the virtual-row display, but must never mark a saved account.
+    if provider.is_applied {
+        reconcile_official_accounts_with_live_auth(db, &mut accounts, &local_auth).await;
+    }
+    if should_show_virtual_local_account(&accounts, &local_auth) {
         accounts.push(assign_provider_id(
             build_virtual_local_account(&local_auth),
             provider_id,
@@ -2507,13 +2596,9 @@ async fn run_codex_browser_oauth(
         .map_err(|error| format!("OAuth callback task failed: {error}"))??;
 
         let existing_auth = read_auth_json_from_disk(Some(&db)).await?;
-        let token_response = exchange_authorization_code(
-            &db,
-            &authorization_code,
-            &redirect_uri,
-            &code_verifier,
-        )
-        .await?;
+        let token_response =
+            exchange_authorization_code(&db, &authorization_code, &redirect_uri, &code_verifier)
+                .await?;
         let auth_snapshot = build_auth_snapshot(&token_response, Some(&existing_auth))?;
         let plan_type = usage_plan_type_from_auth(&auth_snapshot);
         let usage_account_id = usage_account_id_from_auth(&auth_snapshot);
@@ -2765,7 +2850,9 @@ pub async fn delete_codex_official_account(
         return Err("The applied official account cannot be deleted".to_string());
     }
 
-    db.with_conn(|conn| db_delete(conn, DbTable::CliOfficialAccount(Cli::Codex), &account_id).map(|_| ()))?;
+    db.with_conn(|conn| {
+        db_delete(conn, DbTable::CliOfficialAccount(Cli::Codex), &account_id).map(|_| ())
+    })?;
 
     let _ = app.emit("config-changed", "window");
     Ok(())
@@ -2780,11 +2867,13 @@ pub async fn refresh_applied_codex_accounts_if_needed(
     app: &tauri::AppHandle,
 ) -> Result<(), String> {
     let accounts = db.with_conn(|conn| {
-        Ok(db_list(conn, DbTable::CliOfficialAccount(Cli::Codex), None)?
-            .into_iter()
-            .map(adapter::from_db_value_official_account)
-            .filter(|account| account.id != LOCAL_OFFICIAL_ACCOUNT_ID)
-            .collect::<Vec<_>>())
+        Ok(
+            db_list(conn, DbTable::CliOfficialAccount(Cli::Codex), None)?
+                .into_iter()
+                .map(adapter::from_db_value_official_account)
+                .filter(|account| account.id != LOCAL_OFFICIAL_ACCOUNT_ID)
+                .collect::<Vec<_>>(),
+        )
     })?;
 
     let mut wrote_runtime = false;
@@ -2832,8 +2921,10 @@ pub async fn refresh_codex_official_account_limits(
         let prepared = refresh_local_account_usage(&db).await?;
         // Built from the credential that answered the request: re-reading the
         // file could pick up a login the user switched to mid-refresh.
-        let mut account =
-            assign_provider_id(build_virtual_local_account(&prepared.credential), &provider_id);
+        let mut account = assign_provider_id(
+            build_virtual_local_account(&prepared.credential),
+            &provider_id,
+        );
         apply_usage_snapshot_to_account(&mut account, &prepared.usage);
         account.last_limits_fetched_at = Some(Local::now().to_rfc3339());
         if prepared.runtime_written {
@@ -2846,8 +2937,7 @@ pub async fn refresh_codex_official_account_limits(
     if account.provider_id != provider_id {
         return Err("Official account does not belong to the selected provider".to_string());
     }
-    let (refreshed, runtime_written) =
-        refresh_persisted_account_usage(&db, &account.id).await?;
+    let (refreshed, runtime_written) = refresh_persisted_account_usage(&db, &account.id).await?;
     if runtime_written {
         emit_runtime_credential_changed(&app);
     }
@@ -2887,9 +2977,7 @@ struct LocalUsageResult {
 async fn refresh_local_account_usage(db: &SqliteDbState) -> Result<LocalUsageResult, String> {
     let auth = read_auth_json_from_disk(Some(db)).await?;
     if !auth_has_official_runtime(&auth) {
-        return Err(
-            "Current local auth.json does not contain an official Codex login".to_string(),
-        );
+        return Err("Current local auth.json does not contain an official Codex login".to_string());
     }
     let (mut credential, mut runtime_written) = prepare_local_credential(db, &auth, false).await?;
     match request_usage_from_local(db, &credential).await {
@@ -3035,16 +3123,15 @@ async fn request_usage_from_prepared(
 ) -> Result<UsageSnapshot, UsageRequestError> {
     // Account id and plan type come from the credential actually used, so a
     // recovered token never travels with the previous login's context.
-    let usage_account_id = usage_account_id_from_auth(&prepared.auth)
-        .or_else(|| prepared.account.account_id.clone());
-    let plan_type = usage_plan_type_from_auth(&prepared.auth)
-        .or_else(|| prepared.account.plan_type.clone());
-    let access_token = access_token_from_auth(&prepared.auth).map_err(|message| {
-        UsageRequestError {
+    let usage_account_id =
+        usage_account_id_from_auth(&prepared.auth).or_else(|| prepared.account.account_id.clone());
+    let plan_type =
+        usage_plan_type_from_auth(&prepared.auth).or_else(|| prepared.account.plan_type.clone());
+    let access_token =
+        access_token_from_auth(&prepared.auth).map_err(|message| UsageRequestError {
             status: None,
             message,
-        }
-    })?;
+        })?;
     request_usage_snapshot(
         db,
         access_token,
@@ -3098,18 +3185,26 @@ mod tests {
     #[test]
     fn codex_credits_parse_strings_numbers_and_preserve_subscription_windows() {
         for balance in [serde_json::json!("62500.25"), serde_json::json!(62500.25)] {
-            let snapshot = parse_usage_snapshot(&serde_json::json!({
-                "rate_limit": {"primary_window": {
-                    "used_percent": 25, "limit_window_seconds": WEEK_WINDOW_SECONDS
-                }},
-                "rate_limit_reset_credits": {"available_count": 2},
-                "credits": {"has_credits": true, "unlimited": false, "balance": balance}
-            }), Some("pro"));
+            let snapshot = parse_usage_snapshot(
+                &serde_json::json!({
+                    "rate_limit": {"primary_window": {
+                        "used_percent": 25, "limit_window_seconds": WEEK_WINDOW_SECONDS
+                    }},
+                    "rate_limit_reset_credits": {"available_count": 2},
+                    "credits": {"has_credits": true, "unlimited": false, "balance": balance}
+                }),
+                Some("pro"),
+            );
             assert_eq!(snapshot.limit_weekly_text.as_deref(), Some("75%"));
             assert_eq!(snapshot.reset_credits_available, Some(2));
-            assert_eq!(snapshot.credits, Some(CodexCredits {
-                has_credits: Some(true), unlimited: Some(false), balance: Some(62500.25)
-            }));
+            assert_eq!(
+                snapshot.credits,
+                Some(CodexCredits {
+                    has_credits: Some(true),
+                    unlimited: Some(false),
+                    balance: Some(62500.25)
+                })
+            );
         }
     }
 
@@ -3117,11 +3212,17 @@ mod tests {
     fn codex_credits_preserve_zero_negative_and_conflicting_availability() {
         for balance in ["0", "-0.25", " 12.5 "] {
             for has_credits in [false, true] {
-                let snapshot = parse_usage_snapshot(&serde_json::json!({
-                    "credits": {"has_credits": has_credits, "unlimited": true, "balance": balance}
-                }), None);
+                let snapshot = parse_usage_snapshot(
+                    &serde_json::json!({
+                        "credits": {"has_credits": has_credits, "unlimited": true, "balance": balance}
+                    }),
+                    None,
+                );
                 let credits = snapshot.credits.expect("credits without rate windows");
-                assert_eq!(credits.balance, Some(balance.trim().parse::<f64>().unwrap()));
+                assert_eq!(
+                    credits.balance,
+                    Some(balance.trim().parse::<f64>().unwrap())
+                );
                 assert_eq!(credits.has_credits, Some(has_credits));
                 assert_eq!(credits.unlimited, Some(true));
             }
@@ -3130,20 +3231,34 @@ mod tests {
 
     #[test]
     fn codex_credits_malformed_fields_do_not_fail_or_invent_a_balance() {
-        for body in [serde_json::json!({}), serde_json::json!({"credits": null}),
-            serde_json::json!({"credits": []}), serde_json::json!({"credits": "bad"}),
-            serde_json::json!({"credits": {"has_credits": "true", "unlimited": 1}})] {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"credits": null}),
+            serde_json::json!({"credits": []}),
+            serde_json::json!({"credits": "bad"}),
+            serde_json::json!({"credits": {"has_credits": "true", "unlimited": 1}}),
+        ] {
             assert_eq!(parse_usage_snapshot(&body, None).credits, None);
         }
-        for balance in [serde_json::json!(null), serde_json::json!(true), serde_json::json!({}),
-            serde_json::json!(""), serde_json::json!("NaN"), serde_json::json!("Infinity"),
-            serde_json::json!("1e999"), serde_json::json!("not-a-number")] {
-            let snapshot = parse_usage_snapshot(&serde_json::json!({
-                "credits": {"has_credits": true, "balance": balance},
-                "rate_limit": {"primary_window": {
-                    "used_percent": 25, "limit_window_seconds": WEEK_WINDOW_SECONDS
-                }}
-            }), Some("pro"));
+        for balance in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("1e999"),
+            serde_json::json!("not-a-number"),
+        ] {
+            let snapshot = parse_usage_snapshot(
+                &serde_json::json!({
+                    "credits": {"has_credits": true, "balance": balance},
+                    "rate_limit": {"primary_window": {
+                        "used_percent": 25, "limit_window_seconds": WEEK_WINDOW_SECONDS
+                    }}
+                }),
+                Some("pro"),
+            );
             assert_eq!(snapshot.credits.unwrap().balance, None);
             assert_eq!(snapshot.limit_weekly_text.as_deref(), Some("75%"));
         }
@@ -3153,13 +3268,18 @@ mod tests {
     async fn codex_credits_round_trip_refresh_clear_and_failure_are_account_scoped() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let auth = serde_json::json!({"tokens": {"account_id": "synthetic-account"}});
-        let snapshot = parse_usage_snapshot(&serde_json::json!({
-            "credits": {"has_credits": true, "unlimited": false, "balance": "42.5"},
-            "rate_limit": {"primary_window": {
-                "used_percent": 25, "limit_window_seconds": WEEK_WINDOW_SECONDS
-            }}
-        }), Some("pro"));
-        let content = build_account_content_from_auth_snapshot("provider-a", &auth, Some(&snapshot), None).unwrap();
+        let snapshot = parse_usage_snapshot(
+            &serde_json::json!({
+                "credits": {"has_credits": true, "unlimited": false, "balance": "42.5"},
+                "rate_limit": {"primary_window": {
+                    "used_percent": 25, "limit_window_seconds": WEEK_WINDOW_SECONDS
+                }}
+            }),
+            Some("pro"),
+        );
+        let content =
+            build_account_content_from_auth_snapshot("provider-a", &auth, Some(&snapshot), None)
+                .unwrap();
         let first = save_official_account(&db, &content).await.unwrap();
         let second = save_official_account(&db, &content).await.unwrap();
         assert_eq!(first.credits.as_ref().unwrap().balance, Some(42.5));
@@ -3176,26 +3296,48 @@ mod tests {
         assert_eq!(stored["credits"]["has_credits"], true);
         assert!(stored["credits"].get("hasCredits").is_none());
 
-        let refreshed = persist_refreshed_account_snapshot(&db, &first, &auth).await.unwrap();
+        let refreshed = persist_refreshed_account_snapshot(&db, &first, &auth)
+            .await
+            .unwrap();
         assert_eq!(refreshed.credits, first.credits);
-        assert_eq!(refreshed.last_limits_fetched_at, first.last_limits_fetched_at);
+        assert_eq!(
+            refreshed.last_limits_fetched_at,
+            first.last_limits_fetched_at
+        );
 
-        let error = persist_usage_result(&db, &first.id, Err("synthetic usage failure".to_string())).await;
+        let error =
+            persist_usage_result(&db, &first.id, Err("synthetic usage failure".to_string())).await;
         assert_eq!(error.unwrap_err(), "synthetic usage failure");
         let failed = load_official_account(&db, &first.id).await.unwrap();
         assert_eq!(failed.credits, None);
         assert_eq!(failed.last_limits_fetched_at, first.last_limits_fetched_at);
         assert_eq!(failed.limit_weekly_text.as_deref(), Some("75%"));
-        assert_eq!(failed.last_error.as_deref(), Some("synthetic usage failure"));
-        assert_eq!(load_official_account(&db, &second.id).await.unwrap().credits, second.credits);
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("synthetic usage failure")
+        );
+        assert_eq!(
+            load_official_account(&db, &second.id)
+                .await
+                .unwrap()
+                .credits,
+            second.credits
+        );
 
-        let recovered = persist_usage_result(&db, &first.id, Ok(snapshot)).await.unwrap();
+        let recovered = persist_usage_result(&db, &first.id, Ok(snapshot))
+            .await
+            .unwrap();
         assert_eq!(recovered.credits, first.credits);
         assert_eq!(recovered.last_error, None);
         let omitted = parse_usage_snapshot(&serde_json::json!({}), None);
-        let cleared = persist_usage_result(&db, &first.id, Ok(omitted)).await.unwrap();
+        let cleared = persist_usage_result(&db, &first.id, Ok(omitted))
+            .await
+            .unwrap();
         assert_eq!(cleared.credits, None);
-        assert_eq!(load_official_account(&db, &first.id).await.unwrap().credits, None);
+        assert_eq!(
+            load_official_account(&db, &first.id).await.unwrap().credits,
+            None
+        );
     }
 
     #[test]
@@ -3205,7 +3347,10 @@ mod tests {
         }));
         assert_eq!(old.credits, None);
         assert_eq!(old.limit_weekly_text.as_deref(), Some("75%"));
-        assert_eq!(build_virtual_local_account(&serde_json::json!({})).credits, None);
+        assert_eq!(
+            build_virtual_local_account(&serde_json::json!({})).credits,
+            None
+        );
     }
 
     #[test]
@@ -3233,17 +3378,25 @@ mod tests {
             .credits
         };
         // Rows written by the current build use snake_case.
-        assert_eq!(read(serde_json::json!({
-            "has_credits": true, "unlimited": false, "balance": 42.5
-        })), Some(CodexCredits {
-            has_credits: Some(true), unlimited: Some(false), balance: Some(42.5)
-        }));
+        assert_eq!(
+            read(serde_json::json!({
+                "has_credits": true, "unlimited": false, "balance": 42.5
+            })),
+            Some(CodexCredits {
+                has_credits: Some(true),
+                unlimited: Some(false),
+                balance: Some(42.5)
+            })
+        );
         // Rows written by the first build of this field stay readable.
-        assert_eq!(read(serde_json::json!({
-            "hasCredits": true, "unlimited": false, "balance": 42.5
-        })), read(serde_json::json!({
-            "has_credits": true, "unlimited": false, "balance": 42.5
-        })));
+        assert_eq!(
+            read(serde_json::json!({
+                "hasCredits": true, "unlimited": false, "balance": 42.5
+            })),
+            read(serde_json::json!({
+                "has_credits": true, "unlimited": false, "balance": 42.5
+            }))
+        );
         assert_eq!(read(serde_json::json!(null)), None);
         assert_eq!(read(serde_json::json!({"balance": "nope"})), None);
     }
@@ -3252,11 +3405,25 @@ mod tests {
     async fn codex_credits_preparation_failure_clears_persisted_balance() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let auth = serde_json::json!({"tokens": {"account_id": "synthetic-account"}});
-        let snapshot = parse_usage_snapshot(&serde_json::json!({
-            "credits": {"has_credits": true, "balance": "42"}
-        }), None);
-        for auth_snapshot in [None, Some("not-json"), Some("{}"), Some(r#"{"tokens":{"access_token":" "}}"#)] {
-            let content = build_account_content_from_auth_snapshot("provider-a", &auth, Some(&snapshot), None).unwrap();
+        let snapshot = parse_usage_snapshot(
+            &serde_json::json!({
+                "credits": {"has_credits": true, "balance": "42"}
+            }),
+            None,
+        );
+        for auth_snapshot in [
+            None,
+            Some("not-json"),
+            Some("{}"),
+            Some(r#"{"tokens":{"access_token":" "}}"#),
+        ] {
+            let content = build_account_content_from_auth_snapshot(
+                "provider-a",
+                &auth,
+                Some(&snapshot),
+                None,
+            )
+            .unwrap();
             let account = save_official_account(&db, &content).await.unwrap();
             // The refresh path re-reads the row, so the bad snapshot must be stored.
             db.with_conn(|conn| {
@@ -3264,7 +3431,12 @@ mod tests {
                     conn,
                     DbTable::CliOfficialAccount(Cli::Codex),
                     &account.id,
-                    &[("auth_snapshot", auth_snapshot.map(|value| Value::String(value.to_string())).unwrap_or(Value::Null))],
+                    &[(
+                        "auth_snapshot",
+                        auth_snapshot
+                            .map(|value| Value::String(value.to_string()))
+                            .unwrap_or(Value::Null),
+                    )],
                 )
                 .map(|_| ())
             })
@@ -3275,7 +3447,10 @@ mod tests {
             let stored = load_official_account(&db, &account.id).await.unwrap();
             assert_eq!(stored.credits, None);
             assert!(stored.last_error.is_some());
-            assert_eq!(stored.last_limits_fetched_at, account.last_limits_fetched_at);
+            assert_eq!(
+                stored.last_limits_fetched_at,
+                account.last_limits_fetched_at
+            );
         }
     }
 
@@ -3283,18 +3458,33 @@ mod tests {
     async fn codex_credits_oauth_refresh_does_not_restore_an_older_usage_snapshot() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let auth = serde_json::json!({"tokens": {"account_id": "synthetic-account"}});
-        let old_usage = parse_usage_snapshot(&serde_json::json!({
-            "credits": {"has_credits": true, "balance": "42"}
-        }), None);
-        let content = build_account_content_from_auth_snapshot("provider-a", &auth, Some(&old_usage), None).unwrap();
+        let old_usage = parse_usage_snapshot(
+            &serde_json::json!({
+                "credits": {"has_credits": true, "balance": "42"}
+            }),
+            None,
+        );
+        let content =
+            build_account_content_from_auth_snapshot("provider-a", &auth, Some(&old_usage), None)
+                .unwrap();
         let old_account = save_official_account(&db, &content).await.unwrap();
-        let new_usage = parse_usage_snapshot(&serde_json::json!({
-            "credits": {"has_credits": false, "balance": "-1.5"}
-        }), None);
-        let latest = persist_usage_result(&db, &old_account.id, Ok(new_usage)).await.unwrap();
-        let refreshed = persist_refreshed_account_snapshot(&db, &old_account, &auth).await.unwrap();
+        let new_usage = parse_usage_snapshot(
+            &serde_json::json!({
+                "credits": {"has_credits": false, "balance": "-1.5"}
+            }),
+            None,
+        );
+        let latest = persist_usage_result(&db, &old_account.id, Ok(new_usage))
+            .await
+            .unwrap();
+        let refreshed = persist_refreshed_account_snapshot(&db, &old_account, &auth)
+            .await
+            .unwrap();
         assert_eq!(refreshed.credits, latest.credits);
-        assert_eq!(refreshed.last_limits_fetched_at, latest.last_limits_fetched_at);
+        assert_eq!(
+            refreshed.last_limits_fetched_at,
+            latest.last_limits_fetched_at
+        );
         assert_eq!(refreshed.last_error, latest.last_error);
     }
 
@@ -3661,7 +3851,10 @@ mod tests {
             assert_eq!(snapshot.limit_weekly_reset_at, Some(12345));
         }
         body["plan_type"] = serde_json::json!("prolite");
-        assert_eq!(parse_usage_snapshot(&body, Some("plus")).limit_5h_text, None);
+        assert_eq!(
+            parse_usage_snapshot(&body, Some("plus")).limit_5h_text,
+            None
+        );
         body["plan_type"] = serde_json::json!("plus");
         let snapshot = parse_usage_snapshot(&body, Some("pro"));
         assert_eq!(snapshot.limit_5h_text.as_deref(), Some("60%"));
@@ -4061,13 +4254,13 @@ mod usage_credential_tests {
     impl MockRequest {
         fn header(&self, name: &str) -> Option<String> {
             let needle = format!("{}:", name.to_ascii_lowercase());
-            self.headers
-                .lines()
-                .find_map(|line| line.to_ascii_lowercase().starts_with(&needle).then(|| {
+            self.headers.lines().find_map(|line| {
+                line.to_ascii_lowercase().starts_with(&needle).then(|| {
                     line.split_once(':')
                         .map(|(_, value)| value.trim().to_string())
                         .unwrap_or_default()
-                }))
+                })
+            })
         }
     }
 
@@ -4152,9 +4345,7 @@ mod usage_credential_tests {
                     };
                     // Accepted sockets inherit the listener's nonblocking mode on
                     // Windows; reads must block or the request looks empty.
-                    socket
-                        .set_nonblocking(false)
-                        .expect("mock socket blocking");
+                    socket.set_nonblocking(false).expect("mock socket blocking");
                     socket
                         .set_read_timeout(Some(Duration::from_secs(10)))
                         .expect("mock read timeout");
@@ -4295,11 +4486,7 @@ mod usage_credential_tests {
         )
     }
 
-    fn auth_with(
-        access_token: &str,
-        refresh_token: &str,
-        account_id: &str,
-    ) -> serde_json::Value {
+    fn auth_with(access_token: &str, refresh_token: &str, account_id: &str) -> serde_json::Value {
         serde_json::json!({
             "auth_mode": "chatgpt",
             "last_refresh": "2026-01-01T00:00:00Z",
@@ -4328,7 +4515,12 @@ mod usage_credential_tests {
             // A direct proxy keeps reqwest from picking up env proxies for the
             // loopback mock server.
             db.with_conn(|conn| {
-                db_put(conn, DbTable::Settings, "app", &serde_json::json!({"proxy_mode": "direct"}))
+                db_put(
+                    conn,
+                    DbTable::Settings,
+                    "app",
+                    &serde_json::json!({"proxy_mode": "direct"}),
+                )
             })
             .expect("settings");
             let provider_id = "provider-a".to_string();
@@ -4363,14 +4555,14 @@ mod usage_credential_tests {
                 .unwrap_or_else(|| serde_json::json!({}))
         }
 
-        async fn save_account(&self, auth: &serde_json::Value, applied: bool) -> CodexOfficialAccount {
-            let mut content = build_account_content_from_auth_snapshot(
-                &self.provider_id,
-                auth,
-                None,
-                None,
-            )
-            .expect("account content");
+        async fn save_account(
+            &self,
+            auth: &serde_json::Value,
+            applied: bool,
+        ) -> CodexOfficialAccount {
+            let mut content =
+                build_account_content_from_auth_snapshot(&self.provider_id, auth, None, None)
+                    .expect("account content");
             content.is_applied = applied;
             save_official_account(&self.db, &content)
                 .await
@@ -4388,6 +4580,31 @@ mod usage_credential_tests {
                 .await
                 .expect("load account");
             auth_json_from_snapshot(account.auth_snapshot.as_deref().unwrap()).expect("snapshot")
+        }
+
+        fn set_provider_applied(&self, applied: bool) {
+            self.db
+                .with_conn(|conn| {
+                    db_patch_fields(
+                        conn,
+                        DbTable::CliProvider(Cli::Codex),
+                        &self.provider_id,
+                        &[("is_applied", serde_json::Value::Bool(applied))],
+                    )
+                    .map(|_| ())
+                })
+                .expect("set provider applied");
+        }
+
+        async fn list_accounts(&self) -> Vec<CodexOfficialAccount> {
+            list_codex_official_accounts_for_provider(&self.db, &self.provider_id)
+                .await
+                .expect("list official accounts")
+        }
+
+        fn write_raw_runtime_auth(&self, content: &str) {
+            std::fs::write(self._root.path().join("auth.json"), content)
+                .expect("write raw runtime auth");
         }
     }
 
@@ -4419,8 +4636,15 @@ mod usage_credential_tests {
         let refreshed = env.refresh(&account.id).await.expect("refresh");
 
         assert_eq!(server.usage_calls(), 1);
-        assert_eq!(server.token_calls(), 0, "no OAuth exchange when the token is fresh");
-        assert_eq!(server.authorization_headers(), vec![format!("Bearer {access}")]);
+        assert_eq!(
+            server.token_calls(),
+            0,
+            "no OAuth exchange when the token is fresh"
+        );
+        assert_eq!(
+            server.authorization_headers(),
+            vec![format!("Bearer {access}")]
+        );
         assert_eq!(refreshed.limit_weekly_text.as_deref(), Some("75%"));
         assert_eq!(refreshed.last_error, None);
         assert!(refreshed.last_limits_fetched_at.is_some());
@@ -4471,7 +4695,11 @@ mod usage_credential_tests {
         let runtime_auth = auth_with(&runtime_access, "refresh-runtime", "account-a");
         let account = env
             .save_account(
-                &auth_with(&token("access-stored", -3600), "refresh-stored", "account-a"),
+                &auth_with(
+                    &token("access-stored", -3600),
+                    "refresh-stored",
+                    "account-a",
+                ),
                 true,
             )
             .await;
@@ -4479,7 +4707,11 @@ mod usage_credential_tests {
 
         env.refresh(&account.id).await.expect("refresh");
 
-        assert_eq!(server.token_calls(), 0, "the runtime credential is used as-is");
+        assert_eq!(
+            server.token_calls(),
+            0,
+            "the runtime credential is used as-is"
+        );
         assert_eq!(
             server.authorization_headers(),
             vec![format!("Bearer {runtime_access}")]
@@ -4575,10 +4807,15 @@ mod usage_credential_tests {
 
         let original_access = token("access-original", 20 * 24 * 60 * 60);
         let account = env
-            .save_account(&auth_with(&original_access, "refresh-original", "account-a"), false)
+            .save_account(
+                &auth_with(&original_access, "refresh-original", "account-a"),
+                false,
+            )
             .await;
 
-        env.refresh(&account.id).await.expect("refresh after recovery");
+        env.refresh(&account.id)
+            .await
+            .expect("refresh after recovery");
 
         assert_eq!(server.usage_calls(), 2, "one retry, not a loop");
         assert_eq!(server.token_calls(), 1);
@@ -4608,12 +4845,19 @@ mod usage_credential_tests {
 
         let account = env
             .save_account(
-                &auth_with(&token("access-original", 20 * 24 * 60 * 60), "refresh-original", "account-a"),
+                &auth_with(
+                    &token("access-original", 20 * 24 * 60 * 60),
+                    "refresh-original",
+                    "account-a",
+                ),
                 false,
             )
             .await;
 
-        let error = env.refresh(&account.id).await.expect_err("still unauthorized");
+        let error = env
+            .refresh(&account.id)
+            .await
+            .expect_err("still unauthorized");
 
         assert!(error.contains(CODEX_REAUTH_REQUIRED_MARKER), "{error}");
         assert_eq!(server.usage_calls(), 2);
@@ -4671,7 +4915,10 @@ mod usage_credential_tests {
             .remove("refresh_token");
 
         let account = env.save_account(&auth, false).await;
-        let error = env.refresh(&account.id).await.expect_err("no refresh token");
+        let error = env
+            .refresh(&account.id)
+            .await
+            .expect_err("no refresh token");
 
         assert!(error.contains(CODEX_REAUTH_REQUIRED_MARKER), "{error}");
         assert_eq!(server.usage_calls(), 0);
@@ -4750,7 +4997,11 @@ mod usage_credential_tests {
             set_test_endpoints(&server.usage_url, &server.token_url);
             let account = env
                 .save_account(
-                    &auth_with(&token("access-a", 20 * 24 * 60 * 60), "refresh-a", "account-a"),
+                    &auth_with(
+                        &token("access-a", 20 * 24 * 60 * 60),
+                        "refresh-a",
+                        "account-a",
+                    ),
                     false,
                 )
                 .await;
@@ -4813,7 +5064,11 @@ mod usage_credential_tests {
         set_test_endpoints(&server.usage_url, &server.token_url);
         let account = env
             .save_account(
-                &auth_with(&token("access-a", 20 * 24 * 60 * 60), "refresh-a", "account-a"),
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
                 false,
             )
             .await;
@@ -4828,7 +5083,11 @@ mod usage_credential_tests {
 
         env.refresh(&account.id).await.expect("refresh");
 
-        assert_eq!(server.token_calls(), 0, "the rotated credential is still fresh");
+        assert_eq!(
+            server.token_calls(),
+            0,
+            "the rotated credential is still fresh"
+        );
         assert_eq!(
             server.authorization_headers(),
             vec![format!("Bearer {rotated_access}")]
@@ -4886,7 +5145,11 @@ mod usage_credential_tests {
         // The row was applied when the request started but is no longer applied.
         let account = env
             .save_account(
-                &auth_with(&token("access-a", 20 * 24 * 60 * 60), "refresh-a", "account-a"),
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
                 false,
             )
             .await;
@@ -4913,7 +5176,11 @@ mod usage_credential_tests {
         ] {
             let account = env
                 .save_account(
-                    &auth_with(&token("access-a", 20 * 24 * 60 * 60), "refresh-a", "account-a"),
+                    &auth_with(
+                        &token("access-a", 20 * 24 * 60 * 60),
+                        "refresh-a",
+                        "account-a",
+                    ),
                     false,
                 )
                 .await;
@@ -4929,7 +5196,10 @@ mod usage_credential_tests {
                 })
                 .unwrap();
 
-            let error = env.refresh(&account.id).await.expect_err("unusable snapshot");
+            let error = env
+                .refresh(&account.id)
+                .await
+                .expect_err("unusable snapshot");
             assert!(!error.is_empty());
         }
 
@@ -4957,7 +5227,11 @@ mod usage_credential_tests {
         set_test_endpoints(&server.usage_url, &server.token_url);
         let account = env
             .save_account(
-                &auth_with(&token("access-a", 20 * 24 * 60 * 60), "refresh-a", "account-a"),
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
                 false,
             )
             .await;
@@ -4970,7 +5244,10 @@ mod usage_credential_tests {
             .filter(|request| !request.path.contains("/oauth/token"))
             .filter_map(|request| request.header("Chatgpt-Account-Id"))
             .collect();
-        assert_eq!(headers, vec!["account-a".to_string(), "account-a".to_string()]);
+        assert_eq!(
+            headers,
+            vec!["account-a".to_string(), "account-a".to_string()]
+        );
     }
 
     /// Scenario 16: a failed refresh stays a failure on the stored row.
@@ -4982,7 +5259,11 @@ mod usage_credential_tests {
         set_test_endpoints(&success.usage_url, &success.token_url);
         let account = env
             .save_account(
-                &auth_with(&token("access-a", 20 * 24 * 60 * 60), "refresh-a", "account-a"),
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
                 false,
             )
             .await;
@@ -4992,7 +5273,10 @@ mod usage_credential_tests {
 
         let failing = MockServer::start(vec![reply(503, "{}")], Vec::new());
         set_test_endpoints(&failing.usage_url, &failing.token_url);
-        let error = env.refresh(&account.id).await.expect_err("second refresh fails");
+        let error = env
+            .refresh(&account.id)
+            .await
+            .expect_err("second refresh fails");
 
         let stored = load_official_account(&env.db, &account.id).await.unwrap();
         assert_eq!(stored.last_error.as_deref(), Some(error.as_str()));
@@ -5015,7 +5299,11 @@ mod usage_credential_tests {
         let env = TestEnv::new();
         let account = env
             .save_account(
-                &auth_with(&token("access-stored", -3600), "refresh-stored", "account-a"),
+                &auth_with(
+                    &token("access-stored", -3600),
+                    "refresh-stored",
+                    "account-a",
+                ),
                 false,
             )
             .await;
@@ -5031,7 +5319,10 @@ mod usage_credential_tests {
             .expect("protect live auth");
 
         let stored = env.stored_snapshot(&account.id).await;
-        assert_eq!(stored["tokens"]["access_token"], runtime["tokens"]["access_token"]);
+        assert_eq!(
+            stored["tokens"]["access_token"],
+            runtime["tokens"]["access_token"]
+        );
         assert_eq!(stored["tokens"]["refresh_token"], "refresh-runtime");
         assert!(!stash_path.exists(), "managed logins never enter the stash");
     }
@@ -5162,5 +5453,217 @@ mod usage_credential_tests {
         .expect("protect live auth");
 
         assert!(!stash_path.exists());
+    }
+
+    /// Listing an applied official provider follows the live auth.json: a drift
+    /// to another saved account moves the applied flag and absorbs the newer
+    /// runtime credential.
+    #[tokio::test]
+    async fn applied_official_list_follows_a_drifted_runtime_account() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        env.set_provider_applied(true);
+
+        let account_a = env
+            .save_account(
+                &auth_with(
+                    &token("access-a", 10 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
+                true,
+            )
+            .await;
+        let account_b = env
+            .save_account(
+                &auth_with(
+                    &token("access-b-old", 20 * 24 * 60 * 60),
+                    "refresh-b-old",
+                    "account-b",
+                ),
+                false,
+            )
+            .await;
+        let runtime_access = token("access-b-new", 30 * 24 * 60 * 60);
+        env.write_runtime_auth(&auth_with(&runtime_access, "refresh-b-new", "account-b"));
+
+        let accounts = env.list_accounts().await;
+
+        assert_eq!(
+            accounts.len(),
+            2,
+            "no virtual row while a saved account is live"
+        );
+        let listed_a = accounts
+            .iter()
+            .find(|account| account.id == account_a.id)
+            .expect("account a");
+        let listed_b = accounts
+            .iter()
+            .find(|account| account.id == account_b.id)
+            .expect("account b");
+        assert!(!listed_a.is_applied);
+        assert!(listed_b.is_applied);
+
+        let stored_b = env.stored_snapshot(&account_b.id).await;
+        assert_eq!(stored_b["tokens"]["access_token"], runtime_access);
+        assert_eq!(stored_b["tokens"]["refresh_token"], "refresh-b-new");
+
+        assert!(
+            !load_official_account(&env.db, &account_a.id)
+                .await
+                .unwrap()
+                .is_applied
+        );
+        assert!(
+            load_official_account(&env.db, &account_b.id)
+                .await
+                .unwrap()
+                .is_applied
+        );
+    }
+
+    /// An unmanaged login in auth.json clears every saved flag and shows the
+    /// virtual `__local__` row.
+    #[tokio::test]
+    async fn applied_official_list_clears_flags_for_an_unmanaged_runtime_login() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        env.set_provider_applied(true);
+        let account_a = env
+            .save_account(
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
+                true,
+            )
+            .await;
+        env.write_runtime_auth(&auth_with(
+            &token("access-c", 20 * 24 * 60 * 60),
+            "refresh-c",
+            "account-c",
+        ));
+
+        let accounts = env.list_accounts().await;
+
+        let listed_a = accounts
+            .iter()
+            .find(|account| account.id == account_a.id)
+            .expect("account a");
+        assert!(!listed_a.is_applied);
+        let virtual_row = accounts.last().expect("virtual row");
+        assert_eq!(virtual_row.id, LOCAL_OFFICIAL_ACCOUNT_ID);
+        assert!(virtual_row.is_virtual);
+        assert!(!virtual_row.is_applied);
+        assert!(
+            !load_official_account(&env.db, &account_a.id)
+                .await
+                .unwrap()
+                .is_applied
+        );
+    }
+
+    /// A logged-out runtime clears every saved flag and shows no virtual row.
+    #[tokio::test]
+    async fn applied_official_list_clears_flags_after_runtime_logout() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        env.set_provider_applied(true);
+        let account_a = env
+            .save_account(
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
+                true,
+            )
+            .await;
+        env.write_runtime_auth(&serde_json::json!({}));
+
+        let accounts = env.list_accounts().await;
+
+        assert_eq!(accounts.len(), 1);
+        assert!(!accounts[0].is_applied);
+        assert!(
+            !load_official_account(&env.db, &account_a.id)
+                .await
+                .unwrap()
+                .is_applied
+        );
+    }
+
+    /// A third-party applied provider keeps the preserved official login in
+    /// auth.json without ever claiming a saved account is applied.
+    #[tokio::test]
+    async fn third_party_applied_provider_never_marks_saved_accounts_applied() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        env.set_provider_applied(false);
+        let account_a = env
+            .save_account(
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
+                false,
+            )
+            .await;
+        env.write_runtime_auth(&auth_with(
+            &token("access-a-new", 30 * 24 * 60 * 60),
+            "refresh-a-new",
+            "account-a",
+        ));
+
+        let accounts = env.list_accounts().await;
+
+        assert_eq!(accounts.len(), 1);
+        assert!(!accounts[0].is_applied);
+        assert!(
+            !load_official_account(&env.db, &account_a.id)
+                .await
+                .unwrap()
+                .is_applied
+        );
+        // The whole reconciliation is gated on the official provider being
+        // applied, so the preserved runtime snapshot is not absorbed either.
+        assert_eq!(
+            env.stored_snapshot(&account_a.id).await["tokens"]["refresh_token"],
+            "refresh-a"
+        );
+    }
+
+    /// A corrupt auth.json downgrades to the persisted flags instead of
+    /// clearing them.
+    #[tokio::test]
+    async fn corrupt_runtime_auth_keeps_the_persisted_applied_flag() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        env.set_provider_applied(true);
+        let account_a = env
+            .save_account(
+                &auth_with(
+                    &token("access-a", 20 * 24 * 60 * 60),
+                    "refresh-a",
+                    "account-a",
+                ),
+                true,
+            )
+            .await;
+        env.write_raw_runtime_auth("{not json");
+
+        let accounts = env.list_accounts().await;
+
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].is_applied);
+        assert!(
+            load_official_account(&env.db, &account_a.id)
+                .await
+                .unwrap()
+                .is_applied
+        );
     }
 }
