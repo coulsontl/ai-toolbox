@@ -1,11 +1,13 @@
 import React from 'react';
-import { Modal, Spin } from 'antd';
+import { Checkbox, Modal, Spin } from 'antd';
 import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   approvePluginDeclaredFsRoot,
+  cancelPluginExtensionProcess,
   clearPluginExtensionTrayItems,
+  confirmPluginExtensionProcess,
   copyPluginPageImage,
   destroyPluginExtensionWebview,
   getPluginExtensionTrayItems,
@@ -16,13 +18,16 @@ import {
   invokePluginPageKv,
   listPluginDeclaredFsRoots,
   listPluginExtensionGrants,
+  listPluginExtensionProcessGrants,
   mountPluginExtensionWebview,
   navigatePluginExtensionWebview,
   openPluginExtensionWebviewWindow,
+  preparePluginExtensionProcess,
   readPluginPageBridge,
   registerPluginPickedFsGrant,
   reloadPluginExtensionWebview,
   revokePluginExtensionGrant,
+  revokePluginExtensionProcessGrant,
   savePluginPageImage,
   setPluginExtensionTrayItems,
   setPluginExtensionWebviewBounds,
@@ -31,10 +36,12 @@ import {
   type DeclaredFsRootStatus,
   type ExtensionFsRequest,
   type ExtensionNetRequest,
+  type ExtensionProcessPrepareInput,
   type ExtensionSqliteRequest,
   type ExtensionWebviewBounds,
   type PluginPageSession,
   type PluginTrayMenuItem,
+  type PreparedProcessRequest,
   type RegisteredPluginTab,
 } from '@/services';
 import InlineNotice from '@/components/common/InlineNotice';
@@ -156,6 +163,18 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
   const approvalResolverRef = React.useRef<
     ((response: PluginBridgeResponse) => void) | null
   >(null);
+  const [approvalProcess, setApprovalProcessState] =
+    React.useState<PreparedProcessRequest | null>(null);
+  const approvalProcessRef = React.useRef<PreparedProcessRequest | null>(null);
+  const processApprovalResolverRef = React.useRef<
+    ((response: PluginBridgeResponse) => void) | null
+  >(null);
+  const [processApprovalBusy, setProcessApprovalBusy] = React.useState(false);
+  const [rememberProcess, setRememberProcess] = React.useState(false);
+  const setApprovalProcess = React.useCallback((value: PreparedProcessRequest | null) => {
+    approvalProcessRef.current = value;
+    setApprovalProcessState(value);
+  }, []);
   // The bridge listener is bound once per iframe; capabilities read the latest
   // props through this ref instead of a stale closure.
   const liveRef = React.useRef({ theme, options, visible, onOptionsChanged });
@@ -163,7 +182,7 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     liveRef.current = { theme, options, visible, onOptionsChanged };
   }, [onOptionsChanged, options, theme, visible]);
   const overlayOpenRef = React.useRef(false);
-  overlayOpenRef.current = approvalRoot !== null;
+  overlayOpenRef.current = approvalRoot !== null || approvalProcess !== null;
   // A bridged page that failed or navigated away owns nothing on screen; its
   // native children must not outlive the iframe they were positioned against.
   const frameBlockedRef = React.useRef(false);
@@ -319,7 +338,17 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     const resolver = approvalResolverRef.current;
     approvalResolverRef.current = null;
     resolver?.({ ok: false, error: 'User denied filesystem access' });
-  }, []);
+    const processResolver = processApprovalResolverRef.current;
+    processApprovalResolverRef.current = null;
+    const pendingProcess = approvalProcessRef.current;
+    approvalProcessRef.current = null;
+    processResolver?.({ ok: false, error: 'User denied process execution' });
+    if (pendingProcess) {
+      void cancelPluginExtensionProcess(tab.pluginId, pendingProcess.approvalToken).catch(
+        () => undefined,
+      );
+    }
+  }, [tab.pluginId]);
 
   // Keep native webviews aligned with layout changes of the host frame.
   React.useEffect(() => {
@@ -346,7 +375,11 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
   // Tab switches, KeepAlive hiding and modal overlays all hide native child
   // webviews; becoming visible again re-applies bounds before showing them.
   React.useEffect(() => {
-    const active = visible && !approvalRoot && !sessionError && !bridgeError;
+    const active = visible
+      && !approvalRoot
+      && !approvalProcess
+      && !sessionError
+      && !bridgeError;
     for (const slot of slotsRef.current.values()) {
       const desired = active && slot.logicalVisible;
       setSlotVisible(slot, desired);
@@ -356,18 +389,40 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
         });
       }
     }
-  }, [approvalRoot, bridgeError, sendSlotBounds, sessionError, setSlotVisible, visible]);
+  }, [
+    approvalProcess,
+    approvalRoot,
+    bridgeError,
+    sendSlotBounds,
+    sessionError,
+    setSlotVisible,
+    visible,
+  ]);
 
   const denyPendingApproval = React.useCallback((error: string) => {
     const resolver = approvalResolverRef.current;
-    if (!resolver) {
-      return;
-    }
     approvalResolverRef.current = null;
-    setApprovalBusy(false);
-    setApprovalRoot(null);
-    resolver({ ok: false, error });
-  }, []);
+    if (resolver) {
+      setApprovalBusy(false);
+      setApprovalRoot(null);
+      resolver({ ok: false, error });
+    }
+    const processResolver = processApprovalResolverRef.current;
+    processApprovalResolverRef.current = null;
+    const pendingProcess = approvalProcessRef.current;
+    if (pendingProcess) {
+      setApprovalProcess(null);
+    }
+    setProcessApprovalBusy(false);
+    if (processResolver) {
+      processResolver({ ok: false, error });
+    }
+    if (pendingProcess) {
+      void cancelPluginExtensionProcess(tab.pluginId, pendingProcess.approvalToken).catch(
+        () => undefined,
+      );
+    }
+  }, [setApprovalProcess, tab.pluginId]);
 
   // A failed page is about to be replaced by the error placeholder; it may not
   // keep a pending approval or native children alive.
@@ -519,6 +574,99 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     }
     settleApproval({ ok: false, error: 'User denied filesystem access' });
   }, [approvalBusy, settleApproval]);
+
+  const settleProcessApproval = React.useCallback((response: PluginBridgeResponse) => {
+    const resolver = processApprovalResolverRef.current;
+    processApprovalResolverRef.current = null;
+    setProcessApprovalBusy(false);
+    setApprovalProcess(null);
+    resolver?.(response);
+  }, [setApprovalProcess]);
+
+  const handleProcessApproval = React.useCallback(async (
+    mode: 'launch' | 'exec',
+    params: Record<string, unknown>,
+  ): Promise<PluginBridgeResponse> => {
+    if (processApprovalResolverRef.current) {
+      return { ok: false, error: 'Another process approval is already pending' };
+    }
+    const request: ExtensionProcessPrepareInput = { mode };
+    if (typeof params.path === 'string') request.path = params.path;
+    if (typeof params.grantId === 'string') request.grantId = params.grantId;
+    if (typeof params.relPath === 'string') request.relPath = params.relPath;
+    if (Array.isArray(params.args)) {
+      request.args = params.args.filter(
+        (arg): arg is string => typeof arg === 'string',
+      );
+    }
+    if (typeof params.cwd === 'string') request.cwd = params.cwd;
+    if (typeof params.cwdGrantId === 'string') request.cwdGrantId = params.cwdGrantId;
+    if (typeof params.cwdRelPath === 'string') request.cwdRelPath = params.cwdRelPath;
+    const timeoutMs = optionalNumber(params.timeoutMs);
+    if (timeoutMs !== undefined) request.timeoutMs = timeoutMs;
+    if (typeof params.reason === 'string') request.reason = params.reason;
+
+    let prepared: PreparedProcessRequest;
+    try {
+      prepared = await preparePluginExtensionProcess(tab.pluginId, request);
+    } catch (error) {
+      return { ok: false, error: describeError(error) };
+    }
+    // Already trusted with this exact executable and args: run without asking.
+    if (prepared.alreadyApproved) {
+      try {
+        const result = await confirmPluginExtensionProcess(
+          tab.pluginId,
+          prepared.approvalToken,
+          false,
+        );
+        return { ok: true, result };
+      } catch (error) {
+        return { ok: false, error: describeError(error) };
+      }
+    }
+
+    // Native child webviews float above this window; hide them before an
+    // in-app confirmation can be covered by the page's own embeds.
+    await hideSlotsForOverlay();
+    setRememberProcess(false);
+    return new Promise<PluginBridgeResponse>((resolve) => {
+      processApprovalResolverRef.current = resolve;
+      setProcessApprovalBusy(false);
+      setApprovalProcess(prepared);
+    });
+  }, [describeError, hideSlotsForOverlay, setApprovalProcess, tab.pluginId]);
+
+  const handleAllowProcessApproval = React.useCallback(async () => {
+    const pending = approvalProcessRef.current;
+    if (!pending) {
+      return;
+    }
+    setProcessApprovalBusy(true);
+    try {
+      const result = await confirmPluginExtensionProcess(
+        tab.pluginId,
+        pending.approvalToken,
+        rememberProcess,
+      );
+      settleProcessApproval({ ok: true, result });
+    } catch (error) {
+      settleProcessApproval({ ok: false, error: describeError(error) });
+    }
+  }, [describeError, rememberProcess, settleProcessApproval, tab.pluginId]);
+
+  const handleDenyProcessApproval = React.useCallback(() => {
+    if (processApprovalBusy) {
+      return;
+    }
+    const pending = approvalProcessRef.current;
+    settleProcessApproval({ ok: false, error: 'User denied process execution' });
+    if (pending) {
+      void cancelPluginExtensionProcess(tab.pluginId, pending.approvalToken).catch(
+        () => undefined,
+      );
+    }
+  }, [processApprovalBusy, settleProcessApproval, tab.pluginId]);
 
   const handlePickGrant = React.useCallback(async (
     isDirectory: boolean,
@@ -956,6 +1104,28 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
             };
           }
 
+          // ---- host extension: approved process launches -------------------
+          case 'extension.process.launch':
+            return handleProcessApproval('launch', params);
+          case 'extension.process.exec':
+            return handleProcessApproval('exec', params);
+          case 'extension.process.listGrants':
+            return {
+              ok: true,
+              result: await listPluginExtensionProcessGrants(tab.pluginId),
+            };
+          case 'extension.process.revokeGrant': {
+            const grantId = requirePluginBridgeString(params.grantId);
+            if (!grantId) {
+              return {
+                ok: false,
+                error: 'extension.process.revokeGrant requires a grantId',
+              };
+            }
+            const revoked = await revokePluginExtensionProcessGrant(tab.pluginId, grantId);
+            return { ok: true, result: { revoked } };
+          }
+
           // ---- host extension: system-tray shortcut menu -------------------
           case 'extension.tray.setItems': {
             if (!Array.isArray(params.items)) {
@@ -1132,6 +1302,7 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     describeError,
     handleApproveDeclaredRoot,
     handlePickGrant,
+    handleProcessApproval,
     physicalBounds,
     sendSlotBounds,
     session,
@@ -1277,6 +1448,76 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
               ) : null}
             </div>
           ) : null}
+        </div>
+      </Modal>
+
+      <Modal
+        open={approvalProcess !== null}
+        title={t('plugins.process.requestTitle')}
+        width={560}
+        okText={t('plugins.process.allow')}
+        cancelText={t('plugins.process.deny')}
+        confirmLoading={processApprovalBusy}
+        closable={!processApprovalBusy}
+        keyboard={!processApprovalBusy}
+        mask={{ closable: !processApprovalBusy }}
+        onOk={() => void handleAllowProcessApproval()}
+        onCancel={handleDenyProcessApproval}
+        rootClassName={styles.modalRoot}
+      >
+        <div className={styles.approvalBody}>
+          <InlineNotice
+            type="warning"
+            title={t('plugins.process.requestNotice', {
+              plugin: tab.pluginName || tab.packageName,
+            })}
+          />
+          {approvalProcess ? (
+            <div className={styles.approvalDetail}>
+              <div className={styles.approvalRow}>
+                <span className={styles.approvalLabel}>
+                  {t('plugins.process.executable')}
+                </span>
+                <code className={styles.approvalPath}>
+                  {approvalProcess.executablePath}
+                </code>
+              </div>
+              {approvalProcess.args.length > 0 ? (
+                <div className={styles.approvalRow}>
+                  <span className={styles.approvalLabel}>{t('plugins.process.args')}</span>
+                  <code className={styles.approvalPath}>
+                    {approvalProcess.args.join(' ')}
+                  </code>
+                </div>
+              ) : null}
+              <div className={styles.approvalRow}>
+                <span className={styles.approvalLabel}>{t('plugins.process.cwd')}</span>
+                <code className={styles.approvalPath}>{approvalProcess.cwd}</code>
+              </div>
+              <div className={styles.approvalRow}>
+                <span className={styles.approvalLabel}>{t('plugins.process.mode')}</span>
+                <span>
+                  {approvalProcess.mode === 'exec'
+                    ? t('plugins.process.modeExec')
+                    : t('plugins.process.modeLaunch')}
+                </span>
+              </div>
+              {approvalProcess.reason ? (
+                <div className={styles.approvalRow}>
+                  <span className={styles.approvalLabel}>
+                    {t('plugins.process.reasonLabel')}
+                  </span>
+                  <span>{approvalProcess.reason}</span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          <Checkbox
+            checked={rememberProcess}
+            onChange={(event) => setRememberProcess(event.target.checked)}
+          >
+            {t('plugins.process.remember')}
+          </Checkbox>
         </div>
       </Modal>
     </div>

@@ -13,6 +13,9 @@ use super::bun_runtime::{BunPathProbe, BunRuntimeStatus};
 use super::credential_schedule::{schedule_strategy_or_default, DEFAULT_SCHEDULE_STRATEGY};
 use super::extension_fs::{self, ExtensionFsRequest, ExtensionSqliteRequest};
 use super::extension_net::{self, ExtensionNetRequest};
+use super::extension_process::{
+    self, ExtensionProcessPrepareRequest, PreparedProcessRequest,
+};
 use super::extension_tray;
 use super::extension_webview::{self, ExtensionWebviewBounds};
 use super::gateway_bridge;
@@ -25,11 +28,11 @@ use super::reader;
 use super::store;
 use super::tools_mcp;
 use super::types::{
-    empty_json_object, DeclaredFsRootStatus, ExtensionFsGrant, ExtensionTrayItemsSnapshot,
-    GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing, MarketSourceRecord,
-    PluginAccountMetaRecord, PluginKind, PluginPageSession, PluginProviderOptionValue,
-    PluginSettings, PluginToolDto, PluginToolsSummaryDto, PluginTrayMenuItem,
-    ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe,
+    empty_json_object, DeclaredFsRootStatus, ExtensionFsGrant, ExtensionProcessGrant,
+    ExtensionTrayItemsSnapshot, GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing,
+    MarketSourceRecord, PluginAccountMetaRecord, PluginKind, PluginPageSession,
+    PluginProviderOptionValue, PluginSettings, PluginToolDto, PluginToolsSummaryDto,
+    PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe,
     RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader,
     RegisteredPluginTab,
 };
@@ -451,7 +454,8 @@ pub async fn plugins_uninstall(
         // reloaded, so the plugin can never keep serving with revoked tokens.
         let data_result = page_storage::purge_plugin_data(manager.paths(), &id);
         let grants_result = extension_fs::purge_plugin_grants(manager.paths(), &id);
-        data_result.and(grants_result)
+        let process_grants_result = extension_process::purge_plugin_grants(manager.paths(), &id);
+        data_result.and(grants_result).and(process_grants_result)
     } else {
         Ok(())
     };
@@ -708,6 +712,64 @@ pub fn plugins_extension_sqlite_op(
     request: ExtensionSqliteRequest,
 ) -> Result<Value, String> {
     extension_fs::sqlite_op(manager.db(), manager.paths(), &plugin_id, &request)
+}
+
+// ---- extension processes (`process:spawn`) ---------------------------------
+
+/// Validate one `extension.process.launch` / `extension.process.exec`
+/// request. Nothing runs until the frontend confirms with the returned token.
+#[tauri::command]
+pub fn plugins_extension_process_prepare(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    request: ExtensionProcessPrepareRequest,
+) -> Result<PreparedProcessRequest, String> {
+    extension_process::prepare_process(manager.db(), manager.paths(), &plugin_id, &request)
+}
+
+/// Consume an approval token and run the prepared process.
+#[tauri::command]
+pub async fn plugins_extension_process_confirm(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    approval_token: String,
+    remember: Option<bool>,
+) -> Result<Value, String> {
+    let manager = manager.inner().clone();
+    extension_process::confirm_and_run_process(
+        manager.db(),
+        manager.paths(),
+        &plugin_id,
+        &approval_token,
+        remember.unwrap_or(false),
+    )
+    .await
+}
+
+/// Drop a pending approval token the user declined.
+#[tauri::command]
+pub fn plugins_extension_process_cancel(
+    plugin_id: String,
+    approval_token: String,
+) -> Result<bool, String> {
+    extension_process::cancel_pending_process(&plugin_id, &approval_token)
+}
+
+#[tauri::command]
+pub fn plugins_extension_process_list_grants(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<Vec<ExtensionProcessGrant>, String> {
+    extension_process::list_process_grants(manager.db(), manager.paths(), &plugin_id)
+}
+
+#[tauri::command]
+pub fn plugins_extension_process_revoke_grant(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    grant_id: String,
+) -> Result<bool, String> {
+    extension_process::revoke_process_grant(manager.paths(), &plugin_id, &grant_id)
 }
 
 // ---- extension network (`aiToolbox.net.allowHosts`) ------------------------

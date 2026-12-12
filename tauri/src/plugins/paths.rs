@@ -106,6 +106,12 @@ impl PluginPaths {
         self.root().join("extension-grants.json")
     }
 
+    /// `<app_data>/plugins/extension-process-grants.json` — remembered
+    /// executable approvals of host extensions.
+    pub fn extension_process_grants_path(&self) -> PathBuf {
+        self.root().join("extension-process-grants.json")
+    }
+
     /// `<app_data>/plugins/webview-profiles` — isolated webview data
     /// directories for plugin extension webviews.
     pub fn webview_profiles_dir(&self) -> PathBuf {
@@ -251,6 +257,10 @@ mod tests {
         assert_eq!(
             paths.extension_grants_path(),
             root.join("extension-grants.json")
+        );
+        assert_eq!(
+            paths.extension_process_grants_path(),
+            root.join("extension-process-grants.json")
         );
         assert_eq!(
             paths.webview_profiles_dir(),

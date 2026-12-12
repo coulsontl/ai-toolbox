@@ -515,6 +515,13 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| package_name.clone());
     let description = package.description.trim().to_string();
+    let icon = resolve_package_icon(
+        path,
+        &magpie,
+        package.ai_toolbox.as_ref(),
+        &pages,
+        &tabs,
+    );
 
     Ok(PackageInspection {
         package_name,
@@ -541,8 +548,68 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
             .filter(|options| options.is_object())
             .cloned()
             .unwrap_or_else(empty_json_object),
-        icon: magpie_string(&magpie, "icon").unwrap_or_default(),
+        icon,
     })
+}
+
+/// The icon the plugin list should show for this package.
+///
+/// `aiToolbox.icon` wins over `magpie.icon`. A remote `http(s)` icon or an
+/// existing `data:image/` URL is kept as declared; a package-relative image
+/// path is turned into a `data:` URL so the list never has to reach the disk
+/// (or the network) itself. Any other string, such as a brand name like
+/// `deepseek`, is returned unchanged. When no top-level icon is declared, the
+/// first tab icon, then the first page icon, stands in. Every conversion
+/// failure falls back silently: a bad icon must never fail an installation.
+fn resolve_package_icon(
+    root: &Path,
+    magpie: &Value,
+    ai_toolbox: Option<&Value>,
+    pages: &[PluginPageManifest],
+    tabs: &[PluginTabManifest],
+) -> String {
+    let declared = ai_toolbox
+        .and_then(|value| value.get("icon"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| magpie_string(magpie, "icon"));
+
+    if let Some(icon) = declared {
+        return resolve_declared_icon(root, &icon);
+    }
+
+    tabs.iter()
+        .filter_map(|tab| tab.icon_file.as_deref())
+        .chain(pages.iter().filter_map(|page| page.icon_file.as_deref()))
+        .find_map(|icon_file| super::page_bridge::read_icon_data_url(root, icon_file))
+        .unwrap_or_default()
+}
+
+/// Keep remote and `data:` icons, embed package-relative images, and pass
+/// everything else through untouched.
+fn resolve_declared_icon(root: &Path, icon: &str) -> String {
+    let icon = icon.trim();
+    let lower = icon.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:image/")
+    {
+        return icon.to_string();
+    }
+    if is_image_file_name(&lower) {
+        if let Some(data_url) = super::page_bridge::read_icon_data_url(root, icon) {
+            return data_url;
+        }
+    }
+    icon.to_string()
+}
+
+fn is_image_file_name(value: &str) -> bool {
+    [".png", ".svg", ".jpg", ".jpeg", ".webp", ".ico"]
+        .iter()
+        .any(|extension| value.ends_with(extension))
 }
 
 fn provider_entry_present(main: &str, exports: &Value) -> bool {
@@ -2851,6 +2918,107 @@ mod tests {
             inspect_installed_package(&unknown).unwrap().kind,
             PluginKind::Unknown
         );
+    }
+
+    #[test]
+    fn package_icon_embeds_an_image_inside_the_package() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("icon-file");
+        write_package(
+            &dir,
+            r#"{
+                "name": "icon-file",
+                "aiToolbox": {
+                    "icon": "assets/logo.png",
+                    "tabs": [{ "id": "board", "title": "Board", "entry": "tab/index.html" }]
+                }
+            }"#,
+        );
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("assets/logo.png"), b"\x89PNG fake bytes").unwrap();
+        fs::create_dir_all(dir.join("tab")).unwrap();
+        fs::write(dir.join("tab/index.html"), "<html></html>").unwrap();
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert!(
+            inspection.icon.starts_with("data:image/png;base64,"),
+            "{}",
+            inspection.icon
+        );
+
+        // A brand name is not a path: it stays exactly as declared.
+        let brand = root.path().join("icon-brand");
+        write_package(
+            &brand,
+            r#"{
+                "name": "icon-brand",
+                "aiToolbox": {
+                    "icon": "deepseek",
+                    "tabs": [{ "id": "brand", "entry": "tab/index.html" }]
+                }
+            }"#,
+        );
+        fs::create_dir_all(brand.join("tab")).unwrap();
+        fs::write(brand.join("tab/index.html"), "<html></html>").unwrap();
+        assert_eq!(
+            inspect_installed_package(&brand).unwrap().icon,
+            "deepseek"
+        );
+    }
+
+    #[test]
+    fn package_icon_falls_back_to_the_first_tab_icon() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("icon-by-tab");
+        write_package(
+            &dir,
+            r#"{
+                "name": "icon-by-tab",
+                "aiToolbox": {
+                    "tabs": [{
+                        "id": "board",
+                        "title": "Board",
+                        "entry": "tab/index.html",
+                        "icon": "tab/icon.svg"
+                    }]
+                }
+            }"#,
+        );
+        fs::create_dir_all(dir.join("tab")).unwrap();
+        fs::write(dir.join("tab/index.html"), "<html></html>").unwrap();
+        fs::write(dir.join("tab/icon.svg"), "<svg></svg>").unwrap();
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert!(
+            inspection.icon.starts_with("data:image/svg+xml;base64,"),
+            "{}",
+            inspection.icon
+        );
+    }
+
+    #[test]
+    fn package_icon_never_reads_outside_the_package() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("icon-escape");
+        write_package(
+            &dir,
+            r#"{
+                "name": "icon-escape",
+                "aiToolbox": {
+                    "icon": "../secret.png",
+                    "tabs": [{ "id": "board", "entry": "tab/index.html" }]
+                }
+            }"#,
+        );
+        fs::create_dir_all(dir.join("tab")).unwrap();
+        fs::write(dir.join("tab/index.html"), "<html></html>").unwrap();
+        fs::write(root.path().join("secret.png"), b"\x89PNG secret").unwrap();
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        // The escape is refused and the declaration is echoed unchanged: no
+        // `data:` URL and no fallback that could leak another file.
+        assert_eq!(inspection.icon, "../secret.png");
+        assert!(!inspection.icon.starts_with("data:"));
     }
 
     #[test]

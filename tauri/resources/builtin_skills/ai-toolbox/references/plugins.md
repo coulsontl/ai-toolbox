@@ -1506,6 +1506,7 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `webview:embed` | `aiToolbox.webview.mount/setBounds/setVisible/navigate/reload/unmount/openWindow` | 只允许 `http` / `https`；每插件最多 64 个 Webview |
 | `tray:menu` | `aiToolbox.tray.setItems/clear/getItems` 运行时托盘菜单 | 只允许已启用插件；静态 `aiToolbox.tray` 清单不需要此权限 |
 | `net:fetch` | `aiToolbox.net.fetch` | 必须同时声明非空 `aiToolbox.net.allowHosts` |
+| `process:spawn` | `aiToolbox.process.launch/exec/listGrants/revokeGrant` | 每次启动/执行都要用户弹窗确认；可记住相同路径+参数；不经过 shell；EXE 必须有执行权限 |
 | `usage:summary` | `magpie.read('usage:summary')` 用量汇总 | 只读；字段见 §5.4 |
 | `usage:day` | `magpie.read('usage:day')` 按日用量 | 只读；字段见 §5.4 |
 | `providers:list` | `magpie.read('providers:list')` 供应商 id / 名称 / 启用状态 | 不返回 Key、token、header 或账号凭据 |
@@ -1558,7 +1559,7 @@ Tab 页面先加载宿主注入的 Bridge，再等待握手完成：
 <script>
   (async () => {
     await aiToolbox.ready; // 同 window.magpie.ready
-    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray
+    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray / process
   })();
 </script>
 ```
@@ -1567,6 +1568,7 @@ Tab 页面先加载宿主注入的 Bridge，再等待握手完成：
 - 所有方法返回 Promise；宿主拒绝时 Promise 以 `Error` reject，页面应自行捕获并展示。
 - Tab 页面的 CSP 是 `connect-src 'none'`，直接 `fetch` / `XMLHttpRequest` / WebSocket 会被浏览器拦截；需要网络时只能走 `aiToolbox.net.fetch`。
 - 页面运行在 `sandbox allow-scripts` 的 opaque origin 中，`localStorage` / `sessionStorage` 不可用；需要持久化时用 `magpie.storage`（`storage:kv`）或 `magpie.files`（`storage:files`）。
+- 需要启动本机可执行文件时用 `aiToolbox.process.launch/exec`（需要 `process:spawn`，每次启动经用户弹窗确认，可记住相同路径+参数+工作目录，不经过 shell）；详见 §8.4.5。
 
 #### 8.4.1 文件 API（`aiToolbox.fs`）
 
@@ -1670,6 +1672,105 @@ await view.unmount();
 - 每个插件 + profile 使用独立数据目录 `<app_data>/plugins/webview-profiles/<plugin sha8>/<profile>/`，不同插件/ profile 的 Cookie、缓存与存储互不共享。
 - 原生子 Webview 浮在宿主页面之上，不参与 iframe 的裁剪与滚动。宿主在 Tab 不可见、打开授权/选择对话框或其他遮罩层时会自动隐藏该 Tab 的原生 Webview；页面无需为切 Tab 自行处理，临时隐藏单个嵌入时用 `setVisible(false)`，销毁用 `unmount`。页面可通过 `magpie.visible` / `magpie.onVisibility` 暂停自己的轮询或动画。
 - 插件禁用、卸载或重载时，宿主自动销毁该插件的全部嵌入与独立 Webview；不要假设跨插件生命周期的 Webview 会保留。
+
+#### 8.4.5 本机进程 API（`aiToolbox.process`）
+
+Tab 页面可以请求宿主启动本机可执行文件（`launch`）或执行一次并收集输出（`exec`）。该能力需要声明 `process:spawn`（写在 `aiToolbox.permissions` 或 `magpie.permissions`）；每次启动/执行都要先由宿主解析目标并弹窗向用户确认（已记住的相同组合除外），用户可勾选「记住相同路径 + 参数 + 工作目录」，之后同一组合不再重复弹窗。
+
+```js
+await aiToolbox.ready;
+
+// 1) 显式路径：启动用户指定的本机程序，不等待退出
+await aiToolbox.process.launch({ path: "C:\\Tools\\FanDesk.exe" });
+
+// 2) grant 相对路径：执行已授权目录内的可执行文件并读取输出
+const grants = await aiToolbox.fs.listGrants();
+const notesGrant = grants.find((item) => item.declaredId === "notes");
+const result = await aiToolbox.process.exec({
+  grantId: notesGrant.id,
+  relPath: "tools/convert.exe",
+  args: ["--input", "board.png", "--output", "board.webp"],
+  cwdGrantId: notesGrant.id,
+  cwdRelPath: "out",
+  timeoutMs: 30000,
+  reason: "导出看板图片"
+});
+console.log(result.exitCode, result.stdout);
+```
+
+**方法**
+
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `launch(opts)` | `opts` 见下表 | 进程已创建即 resolve，不等待退出 |
+| `exec(opts)` | 同上 | 进程结束或超时后 resolve |
+| `listGrants()` | — | `ProcessGrant[]`，当前插件的全部进程授权 |
+| `revokeGrant(grantId)` | 进程授权 id | `{ revoked: boolean }`；撤销后同一组合再次调用会重新弹窗 |
+
+`opts` 字段：
+
+| 字段 | 约束 |
+| --- | --- |
+| `path` | 显式可执行文件路径，支持 `~/`；必须是已存在的普通文件，宿主保存 canonical 绝对路径；与 `grantId` + `relPath` 二选一 |
+| `grantId` | 文件系统 grant id（同 `aiToolbox.fs`）；必须已由用户批准且属于当前插件 |
+| `relPath` | 相对 grant 根的可执行文件路径；逐段校验，拒绝 `..`、绝对路径、盘符、反斜杠与 symlink 逃逸；文件 grant 只能传空串 |
+| `args` | 字符串数组，默认 `[]`；最多 64 项，单项 ≤ 4096 字节，禁止 NUL；按数组直接传给进程，不拼接命令行字符串 |
+| `cwd` | 显式工作目录，支持 `~/`；必须是已存在的目录；与 `cwdGrantId` / `cwdRelPath` 二选一；全部省略时为可执行文件父目录 |
+| `cwdGrantId` / `cwdRelPath` | 用文件系统 grant 的相对路径指定工作目录，路径边界校验同 `relPath` |
+| `timeoutMs` | 仅 `exec`：默认 15000，超出 1000–60000 会被 clamp；超时后终止进程并返回 `timedOut: true` |
+| `reason` | 可选；显示在确认弹窗里的申请理由，超过 500 字符会截断 |
+| `mode` | 由宿主按调用的方法自动设为 `"launch"` / `"exec"`；页面传入会被忽略，不要依赖它 |
+
+**返回结构**
+
+`launch` 在进程创建成功后立即返回：
+
+```json
+{
+  "launched": true,
+  "pid": 20816,
+  "elevated": false
+}
+```
+
+`exec` 在进程结束或超时后返回：
+
+```json
+{
+  "exitCode": 0,
+  "stdout": "...",
+  "stderr": "",
+  "timedOut": false
+}
+```
+
+- `launch` 以 detached 子进程启动，stdin / stdout / stderr 均为空，不等待退出也不捕获输出。
+- `pid` 在 UAC 提权路径下为 `null`（`ShellExecuteW` 不返回进程句柄）；`elevated: true` 表示这次启动走了提权路径。
+- `exitCode` 在进程被信号终止或超时时为 `null`；`timedOut: true` 表示超时后已终止进程。
+- `exec` 的 stdout / stderr 各最多保留 256 KiB，超出部分直接被丢弃（不会报错，也没有截断标记）。
+- `exec` 在 Windows 上以 `CREATE_NO_WINDOW` 启动，避免弹出控制台窗口；`exec` 不做 UAC 回退（提权进程无法重定向输出），需要提权的程序请用 `launch`。
+
+**两段式审批**
+
+1. 页面调用 `launch` / `exec` 后，Bridge 先请求宿主 `prepare`：校验插件已启用且声明 `process:spawn`，解析可执行文件、参数与工作目录，并向宿主前端返回内部结构 `{ approvalToken, executablePath, args, cwd, mode, reason, alreadyApproved }`。`approvalToken` 是 32 位 hex、**120 秒内一次性有效**；相同组合已记住时 `alreadyApproved: true`，宿主跳过弹窗直接执行。
+2. 需要确认时，宿主弹出确认框，展示插件名、可执行文件、参数、工作目录与 `reason`；用户可勾选「记住这个组合」。
+3. 用户确认后 Bridge 调用 `confirm`，宿主再次校验令牌、插件启用状态与 `process:spawn` 权限，然后创建进程；拒绝或关闭弹窗调用 `cancel`，Promise 以 `Error` reject（`User denied process execution`），页面应捕获后正常结束。
+4. 令牌过期、重复使用、跨插件使用或任何输入变化都会导致确认失败，页面需要重新调用方法、重新走审批。
+
+**安全模型**
+
+- **绝不经过 `cmd` / `sh`**：宿主直接 `Command::spawn`，参数按数组传递，没有 shell 展开、通配符或管道语义。
+- 显式 `path` 只接受已存在的普通文件，不搜索 `PATH`、不接受目录；grant 相对路径 canonicalize 后必须仍在已批准 grant 根内，`..`、绝对路径、盘符与任何 symlink 组件一律拒绝。
+- 参数最多 64 项、单项 ≤ 4096 字节且禁止 NUL；`timeoutMs` 会被 clamp 到 1000–60000（默认 15000），超时会终止进程；stdout / stderr 各最多保留 256 KiB。
+- `launch` 不等待退出，也不捕获输出；需要退出码或输出时用 `exec`。
+- Windows 下 `launch` 直接 spawn 返回 `ERROR_ELEVATION_REQUIRED`（错误码 740）时，宿主改用 `ShellExecuteW` 原生触发 UAC，不伪造提权，并以 `elevated: true` 标记；`exec` 不做 UAC 回退。
+- 每次启动/执行（包括已记住的组合）都在 Rust 侧重新校验插件存在、`enabled` 与 `process:spawn`；禁用插件后启动/执行立即失败。
+
+**授权管理**
+
+- 记住的组合持久化在 `<app_data>/plugins/extension-process-grants.json`（Windows 默认 `%APPDATA%/com.ai-toolbox/plugins/`），按 `(pluginId, canonical exe, args, cwd)` 去重；`ProcessGrant`（Rust `ExtensionProcessGrant`）形如 `{ id, pluginId, executablePath, args, cwd, label, grantedAt }`，`cwd` 是批准时解析出的 canonical 工作目录（缺省即可执行文件父目录）。
+- `listGrants()` 返回当前插件的全部进程授权；`revokeGrant(grantId)` 返回 `{ revoked: boolean }`，撤销后同一组合下次调用会重新弹窗。
+- 禁用插件保留授权，但启动/执行调用会被拒绝；卸载时只有显式「清除数据」才会一并删除该插件的进程授权。
 
 ### 8.5 系统托盘快捷菜单（`aiToolbox.tray` 与 `window.aiToolbox.tray`）
 

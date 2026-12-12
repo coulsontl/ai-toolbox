@@ -34,6 +34,8 @@
 //     rename/remove                          operations inside one grant
 //   aiToolbox.sqlite.tables/schema/query     read-only SQLite inside a grant
 //   aiToolbox.net.fetch(url, opts)           allow-listed outbound HTTP
+//   aiToolbox.process.launch/exec/listGrants/revokeGrant
+//                                            user-approved local executables
 //   aiToolbox.webview.mount(id, target, opts)
 //     embeds a native webview and tracks the target element's rectangle
 //   aiToolbox.webview.openWindow(id, opts)   standalone plugin window
@@ -516,6 +518,15 @@
           timeoutMs + 5000
         );
       },
+    },
+    // Host extension: run a local executable (`process:spawn`). Every call
+    // asks the host to show its approval prompt first; `listGrants` and
+    // `revokeGrant` manage the remembered approvals.
+    process: {
+      launch: (opts = {}) => call("extension.process.launch", opts || {}, 120000),
+      exec: (opts = {}) => call("extension.process.exec", opts || {}, 120000),
+      listGrants: () => call("extension.process.listGrants", {}, 15000),
+      revokeGrant: (grantId) => call("extension.process.revokeGrant", { grantId }, 15000),
     },
     // Host extension: the plugin's system-tray shortcut menu. Runtime updates
     // need the `tray:menu` permission; a static `aiToolbox.tray` manifest does

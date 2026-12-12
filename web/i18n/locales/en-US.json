@@ -8138,6 +8138,20 @@
       "allow": "Allow",
       "deny": "Deny"
     },
+    "process": {
+      "requestTitle": "Plugin wants to launch a program",
+      "requestNotice": "The plugin \"{{plugin}}\" wants to launch a program on your computer. Make sure the path and arguments are ones you trust.",
+      "executable": "Executable",
+      "args": "Arguments",
+      "cwd": "Working directory",
+      "mode": "Run mode",
+      "modeLaunch": "Launch in background",
+      "modeExec": "Run and capture output",
+      "reasonLabel": "Reason",
+      "remember": "Remember this program (do not ask again for the same path and arguments)",
+      "allow": "Allow launch",
+      "deny": "Deny"
+    },
     "workbench": {
       "loadFailed": "Failed to load the workbench: {{error}}",
       "emptyTitle": "Workbench unavailable",

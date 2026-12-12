@@ -115,7 +115,7 @@ pub fn list_registered_tabs(
     Ok(tabs)
 }
 
-fn read_icon_data_url(plugin_root: &Path, icon_file: &str) -> Option<String> {
+pub(crate) fn read_icon_data_url(plugin_root: &Path, icon_file: &str) -> Option<String> {
     let canonical_root = fs::canonicalize(plugin_root).ok()?;
     let canonical = fs::canonicalize(canonical_root.join(icon_file)).ok()?;
     if !canonical.starts_with(&canonical_root) {

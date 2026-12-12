@@ -273,6 +273,53 @@ export interface ExtensionNetRequest {
   responseType?: string;
 }
 
+/** One remembered `process:spawn` approval (same executable and args). */
+export interface ExtensionProcessGrant {
+  id: string;
+  pluginId: string;
+  executablePath: string;
+  args: string[];
+  cwd?: string | null;
+  label: string;
+  grantedAt: string;
+}
+
+/** One `extension.process.launch` / `extension.process.exec` prepare request. */
+export interface ExtensionProcessPrepareInput {
+  path?: string;
+  grantId?: string;
+  relPath?: string;
+  args?: string[];
+  cwd?: string;
+  cwdGrantId?: string;
+  cwdRelPath?: string;
+  mode?: 'launch' | 'exec';
+  timeoutMs?: number;
+  reason?: string;
+}
+
+/** A prepared process launch awaiting the user's decision. */
+export interface PreparedProcessRequest {
+  approvalToken: string;
+  executablePath: string;
+  args: string[];
+  cwd: string;
+  mode: string;
+  reason: string;
+  alreadyApproved: boolean;
+}
+
+/** What a confirmed process request returns: launch pid or exec output. */
+export interface ExtensionProcessRunResult {
+  launched?: boolean;
+  pid?: number | null;
+  elevated?: boolean;
+  exitCode?: number | null;
+  stdout?: string;
+  stderr?: string;
+  timedOut?: boolean;
+}
+
 /** Native child-webview rectangle in physical pixels. */
 export interface ExtensionWebviewBounds {
   x: number;
@@ -1909,6 +1956,43 @@ export const revokePluginExtensionGrant = (
   grantId: string,
 ): Promise<boolean> =>
   invoke<boolean>('plugins_extension_revoke_grant', { pluginId, grantId });
+
+export const preparePluginExtensionProcess = (
+  pluginId: string,
+  request: ExtensionProcessPrepareInput,
+): Promise<PreparedProcessRequest> =>
+  invoke<PreparedProcessRequest>('plugins_extension_process_prepare', {
+    pluginId,
+    request,
+  });
+
+export const confirmPluginExtensionProcess = (
+  pluginId: string,
+  approvalToken: string,
+  remember: boolean,
+): Promise<ExtensionProcessRunResult> =>
+  invoke<ExtensionProcessRunResult>('plugins_extension_process_confirm', {
+    pluginId,
+    approvalToken,
+    remember,
+  });
+
+export const cancelPluginExtensionProcess = (
+  pluginId: string,
+  approvalToken: string,
+): Promise<boolean> =>
+  invoke<boolean>('plugins_extension_process_cancel', { pluginId, approvalToken });
+
+export const listPluginExtensionProcessGrants = (
+  pluginId: string,
+): Promise<ExtensionProcessGrant[]> =>
+  invoke<ExtensionProcessGrant[]>('plugins_extension_process_list_grants', { pluginId });
+
+export const revokePluginExtensionProcessGrant = (
+  pluginId: string,
+  grantId: string,
+): Promise<boolean> =>
+  invoke<boolean>('plugins_extension_process_revoke_grant', { pluginId, grantId });
 
 export const invokePluginExtensionFs = (
   pluginId: string,

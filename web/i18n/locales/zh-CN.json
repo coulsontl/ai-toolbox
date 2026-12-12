@@ -8135,6 +8135,20 @@
       "allow": "允许",
       "deny": "拒绝"
     },
+    "process": {
+      "requestTitle": "插件请求启动本机程序",
+      "requestNotice": "插件「{{plugin}}」请求在你的电脑上启动一个程序。请确认路径与参数是你信任的。",
+      "executable": "可执行文件",
+      "args": "启动参数",
+      "cwd": "工作目录",
+      "mode": "运行方式",
+      "modeLaunch": "后台启动",
+      "modeExec": "执行并读取输出",
+      "reasonLabel": "申请理由",
+      "remember": "记住此程序（相同路径与参数下次不再询问）",
+      "allow": "允许启动",
+      "deny": "拒绝"
+    },
     "workbench": {
       "loadFailed": "加载工作台失败：{{error}}",
       "emptyTitle": "工作台不可用",

@@ -401,6 +401,24 @@ pub struct ExtensionFsGrant {
     pub granted_at: String,
 }
 
+/// One remembered `process:spawn` approval, persisted in
+/// `<app_data>/plugins/extension-process-grants.json`.
+///
+/// A grant matches exactly one plugin, executable path, argument list and
+/// working directory; nothing here is trusted without a fresh plugin and
+/// permission check.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtensionProcessGrant {
+    pub id: String,
+    pub plugin_id: String,
+    pub executable_path: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub label: String,
+    pub granted_at: String,
+}
+
 /// One declared root plus its live status, for the permissions UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -719,6 +737,9 @@ pub struct InstalledPluginRecord {
     pub options: Value,
     #[serde(default)]
     pub summary: BTreeMap<String, String>,
+    /// The icon shown in the plugin list: `aiToolbox.icon` / `magpie.icon` as
+    /// declared (a brand name or URL), a `data:image/...` URL derived from a
+    /// package-relative image, or the first tab/page icon as a fallback.
     #[serde(default)]
     pub icon: String,
     #[serde(default)]

@@ -41,7 +41,7 @@ const PluginPageGlyph: React.FC<PluginPageGlyphProps> = ({
   if (imageSource && !imageFailed) {
     return (
       <span
-        className={`${styles.glyph} ${className ?? ''}`}
+        className={`${styles.imageGlyph} ${className ?? ''}`}
         style={{ width: size, height: size }}
         aria-hidden="true"
       >

@@ -139,7 +139,7 @@ fn rename_retrying_sharing_violation(from: &Path, to: &Path) -> std::io::Result<
     Err(last_error.expect("a failed rename always records its error"))
 }
 
-fn find_grant(
+pub(crate) fn find_grant(
     paths: &PluginPaths,
     plugin_id: &str,
     grant_id: &str,
@@ -203,7 +203,7 @@ fn require_fs_write(record: &InstalledPluginRecord) -> Result<(), String> {
 
 // ---- declared / picked grants ----------------------------------------------
 
-fn expand_declared_path(raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn expand_declared_path(raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("The declared path is empty".to_string());
@@ -601,7 +601,7 @@ fn resolve_write_target(root: &Path, segments: &[String]) -> Result<PathBuf, Str
     }
 }
 
-fn resolve_grant_existing(
+pub(crate) fn resolve_grant_existing(
     grant: &ExtensionFsGrant,
     rel_path: &str,
     allow_empty: bool,

@@ -23,6 +23,7 @@ pub mod custom_channels;
 pub mod dist;
 pub mod extension_fs;
 pub mod extension_net;
+pub mod extension_process;
 pub mod extension_tray;
 pub mod extension_webview;
 pub mod gateway_bridge;
@@ -331,6 +332,11 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_extension_revoke_grant,
         commands::plugins_extension_fs_op,
         commands::plugins_extension_sqlite_op,
+        commands::plugins_extension_process_prepare,
+        commands::plugins_extension_process_confirm,
+        commands::plugins_extension_process_cancel,
+        commands::plugins_extension_process_list_grants,
+        commands::plugins_extension_process_revoke_grant,
         commands::plugins_extension_net_fetch,
         commands::plugins_extension_webview_mount,
         commands::plugins_extension_webview_set_bounds,
