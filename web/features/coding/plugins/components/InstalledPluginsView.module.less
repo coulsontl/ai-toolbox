@@ -156,6 +156,7 @@
   gap: 12px;
   padding: 14px 16px;
   border-bottom: 1px solid var(--pl-divider);
+  cursor: pointer;
   transition: background-color 150ms var(--pl-ease);
 
   &:last-child {
@@ -164,6 +165,11 @@
 
   &:hover {
     background: var(--pl-surface-raised);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: -2px;
   }
 }
 

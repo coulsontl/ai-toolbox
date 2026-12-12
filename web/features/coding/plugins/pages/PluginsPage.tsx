@@ -491,6 +491,9 @@ const PluginsPage: React.FC = () => {
     try {
       const succeeded = await loadSharedData();
       if (succeeded) {
+        // Also re-reads the installed view's market index, so names and detail
+        // cards pick up a just-refreshed market source without remounting.
+        setRefreshKey((current) => current + 1);
         message.success(t('plugins.page.notice.refreshed'));
       }
     } finally {
@@ -920,6 +923,7 @@ const PluginsPage: React.FC = () => {
                 checkingUpdates={checkingUpdates}
                 loading={loading}
                 refreshing={installedRefreshing}
+                refreshKey={refreshKey}
                 onRefresh={() => void handleRefreshInstalled()}
                 onCheckUpdates={handleCheckUpdates}
                 onUpdateSummary={handleUpdateSummary}

@@ -29,6 +29,8 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
+  getPluginMarketListings,
+  listPluginMarkets,
   listPluginTools,
   setPluginEnabled,
   syncPluginToolsMcpServer,
@@ -36,6 +38,8 @@ import {
   updatePlugins,
   type BunRuntimeStatus,
   type InstalledPluginRecord,
+  type MarketPluginListing,
+  type MarketSourceRecord,
   type MiddlewareStateView,
   type PluginAccountSummary,
   type PluginKind,
@@ -63,8 +67,13 @@ import {
   isPagePluginKind,
   isProviderPluginKind,
 } from '../utils/pluginFormatters';
+import {
+  resolveInstalledPluginListing,
+  resolveInstalledPluginName,
+} from '../utils/installedPluginMarket';
 import ExtensionGrantsModal from './ExtensionGrantsModal';
 import PluginIcon from './PluginIcon';
+import PluginMarketDetailModal from './PluginMarketDetailModal';
 import styles from './InstalledPluginsView.module.less';
 
 type PluginFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'extension';
@@ -80,6 +89,8 @@ interface InstalledPluginsViewProps {
   checkingUpdates: boolean;
   loading: boolean;
   refreshing?: boolean;
+  /** Bumped by the page refresh; re-reads the optional market index. */
+  refreshKey: number;
   onRefresh?: () => void;
   onCheckUpdates: () => Promise<PluginUpdateSummary>;
   onUpdateSummary: (summary: PluginUpdateSummary) => void;
@@ -103,6 +114,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   checkingUpdates,
   loading,
   refreshing = false,
+  refreshKey,
   onRefresh,
   onCheckUpdates,
   onUpdateSummary,
@@ -139,6 +151,60 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const [grantsTarget, setGrantsTarget] = React.useState<InstalledPluginRecord | null>(null);
   const [toolsSummary, setToolsSummary] = React.useState<PluginToolsSummaryDto | null>(null);
   const [syncingTools, setSyncingTools] = React.useState(false);
+  const [marketListings, setMarketListings] = React.useState<MarketPluginListing[]>([]);
+  const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
+  const [detail, setDetail] = React.useState<{
+    listing: MarketPluginListing;
+    marketName: string;
+  } | null>(null);
+
+  // The market index supplies the human-facing names and the detail card. It
+  // is optional decoration: a failed load only degrades those extras and never
+  // blocks the installed list. The page refresh bumps `refreshKey` to re-read
+  // the index, so a refreshed market source also updates installed names.
+  React.useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const [listingsResult, marketsResult] = await Promise.allSettled([
+        getPluginMarketListings(),
+        listPluginMarkets(),
+      ]);
+      if (cancelled) {
+        return;
+      }
+      if (listingsResult.status === 'fulfilled') {
+        setMarketListings(listingsResult.value);
+      }
+      if (marketsResult.status === 'fulfilled') {
+        setMarkets(marketsResult.value);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshKey]);
+
+  // Built-in agents are listed with `package = "builtin:<id>"` while the
+  // installed record carries the bare `<id>` as its package name, so index
+  // both keys. Every other lookup still goes through the package name.
+  const marketListingByKey = React.useMemo(() => {
+    const byKey = new Map<string, MarketPluginListing>();
+    for (const listing of marketListings) {
+      if (listing.package) {
+        byKey.set(listing.package, listing);
+      }
+      if (listing.builtinAgentId) {
+        byKey.set(listing.builtinAgentId, listing);
+      }
+    }
+    return byKey;
+  }, [marketListings]);
+
+  const marketListingFor = React.useCallback(
+    (plugin: InstalledPluginRecord) =>
+      plugin.packageName ? marketListingByKey.get(plugin.packageName) : undefined,
+    [marketListingByKey],
+  );
 
   // Tools are optional decoration for this page: a failing backend command
   // (older build, host not ready) hides the strip instead of blocking the list.
@@ -227,6 +293,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
         return true;
       }
       const haystack = [
+        resolveInstalledPluginName(plugin, marketListingFor(plugin)),
         plugin.displayName,
         plugin.packageName,
         plugin.spec,
@@ -240,12 +307,12 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       if (left.enabled !== right.enabled) {
         return left.enabled ? -1 : 1;
       }
-      const leftName = left.displayName || left.packageName || left.spec;
-      const rightName = right.displayName || right.packageName || right.spec;
+      const leftName = resolveInstalledPluginName(left, marketListingFor(left));
+      const rightName = resolveInstalledPluginName(right, marketListingFor(right));
       const order = leftName.localeCompare(rightName, i18n.language, { sensitivity: 'base' });
       return sortDirection === 'asc' ? order : -order;
     });
-  }, [filter, i18n.language, plugins, search, sortDirection]);
+  }, [filter, i18n.language, marketListingFor, plugins, search, sortDirection]);
 
   const getMiddlewareState = (plugin: InstalledPluginRecord) =>
     middlewareStates.find((state) => state.pluginId === plugin.id);
@@ -532,6 +599,23 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     if (sourceType === 'github') return t('plugins.source.github');
     if (sourceType === 'local') return t('plugins.source.local');
     return t('plugins.source.npm');
+  };
+
+  // Same source resolution the market page uses: built-in agents first, then
+  // the first known market name, then the community / unknown fallbacks.
+  const marketNameForListing = (listing: MarketPluginListing) => {
+    if (listing.builtinAgentId) {
+      return t('plugins.market.detail.builtinSource');
+    }
+    const marketName = listing.marketIds
+      .map((marketId) => markets.find((market) => market.id === marketId)?.name)
+      .find(Boolean);
+    if (marketName) {
+      return marketName;
+    }
+    return listing.community
+      ? t('plugins.market.communitySource')
+      : t('plugins.market.detail.unknownSource');
   };
 
   // Literal t() calls per known capability: the i18n scanner only sees static
@@ -837,6 +921,21 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
               || hasReaderSummary
               || Boolean(summaryFallback);
             const rowCompact = !hasStatusRow && !plugin.lastError;
+            // The installed record's `displayName` is often empty; the market
+            // index is the authoritative source of the human-facing name.
+            const marketListing = marketListingFor(plugin);
+            const displayName = resolveInstalledPluginName(plugin, marketListing);
+            const detailMarketName = marketListing
+              ? marketNameForListing(marketListing)
+              : sourceLabel(plugin.sourceType);
+            const openDetail = () => {
+              setDetail({
+                listing: resolveInstalledPluginListing(plugin, marketListing, {
+                  description: getPluginSummary(plugin.summary, i18n.language),
+                }),
+                marketName: detailMarketName,
+              });
+            };
 
             return (
               <article
@@ -844,17 +943,30 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                 className={`${styles.row} ${plugin.enabled ? '' : styles.rowDisabled} ${
                   rowCompact ? styles.rowCompact : ''
                 }`}
+                role="button"
+                tabIndex={0}
+                aria-label={displayName}
+                onClick={openDetail}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) {
+                    return;
+                  }
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    openDetail();
+                  }
+                }}
               >
                 <span className={styles.rowIcon}>
-                  <PluginIcon icon={plugin.icon} name={plugin.displayName || plugin.packageName} />
+                  <PluginIcon icon={plugin.icon} name={displayName} />
                 </span>
                 <div className={styles.rowMain}>
                   <div className={styles.rowHeading}>
                     <span
                       className={`${styles.rowName} ${plugin.enabled ? '' : styles.rowNameDisabled}`}
-                      title={plugin.displayName || plugin.packageName}
+                      title={displayName}
                     >
-                      {plugin.displayName || plugin.packageName}
+                      {displayName}
                     </span>
                     <span className={styles.rowVersion}>v{plugin.version || '—'}</span>
                     {plugin.enabled ? null : (
@@ -900,7 +1012,10 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                       {kindIcon(category)}
                       <span>{kindLabel(category)}</span>
                     </span>
-                    <div className={styles.rowActions}>
+                    <div
+                      className={styles.rowActions}
+                      onClick={(event) => event.stopPropagation()}
+                    >
                       {updateItem ? (
                         <button
                           type="button"
@@ -1135,7 +1250,10 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                     </div>
                   ) : null}
                   {plugin.lastError ? (
-                    <details className={styles.errorDetails}>
+                    <details
+                      className={styles.errorDetails}
+                      onClick={(event) => event.stopPropagation()}
+                    >
                       <summary>{t('plugins.installed.viewError')}</summary>
                       <p>{plugin.lastError}</p>
                     </details>
@@ -1222,6 +1340,15 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
         open={Boolean(grantsTarget)}
         plugin={grantsTarget}
         onClose={() => setGrantsTarget(null)}
+      />
+
+      <PluginMarketDetailModal
+        open={detail !== null}
+        listing={detail?.listing ?? null}
+        marketName={detail?.marketName ?? ''}
+        installing={false}
+        onInstall={() => {}}
+        onClose={() => setDetail(null)}
       />
     </div>
   );

@@ -78,10 +78,14 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
             <h3 className={styles.title}>{listing.name || listing.package}</h3>
             <div className={styles.subtitle}>
               <span>{sourceLabel}</span>
-              <span aria-hidden="true">·</span>
-              <span className={styles.packageName} title={listing.package}>
-                {listing.package}
-              </span>
+              {listing.package ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className={styles.packageName} title={listing.package}>
+                    {listing.package}
+                  </span>
+                </>
+              ) : null}
             </div>
           </div>
           <div className={styles.headerAction}>
@@ -181,7 +185,7 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
               </div>
             </div>
           ) : null}
-          {builtin ? null : (
+          {builtin || !listing.package ? null : (
             <div className={styles.installCommand}>
               <span className={styles.installCommandLabel}>
                 {t('plugins.market.detail.installCommand')}
