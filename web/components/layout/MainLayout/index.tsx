@@ -3,7 +3,7 @@ import { Tabs } from 'antd';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
-import { CodeOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons';
+import { RobotOutlined, SettingOutlined } from '@ant-design/icons';
 import { platform } from '@tauri-apps/plugin-os';
 import { takePendingTrayNavigation } from '@/services';
 import { MODULES, type SubTab } from '@/constants';
@@ -368,12 +368,6 @@ const MainLayout: React.FC = () => {
           style={{ top: 0, height: CONTENT_TOP_OFFSET, paddingTop: DRAG_BAR_HEIGHT }}
         >
           <div className={styles.headerContent} data-tauri-drag-region>
-            {/* Left - Logo area */}
-            <div className={styles.logoArea} style={{ WebkitAppRegion: 'no-drag' } as any}>
-              <CodeOutlined className={styles.logoIcon} />
-              <div className={styles.divider} />
-            </div>
-
             {showCodingTabs ? (
               <div className={styles.tabsArea} style={{ WebkitAppRegion: 'no-drag' } as any}>
                 <div className={`${styles.tabsWrapper} ${isNonTabPage ? styles.noActiveTab : ''}`}>
