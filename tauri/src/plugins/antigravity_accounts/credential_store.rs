@@ -363,8 +363,8 @@ mod platform {
 
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{
-        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
-        CRED_TYPE_GENERIC,
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST,
+        CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
 
     use super::ANTIGRAVITY_CREDENTIAL_TARGET;
@@ -373,16 +373,22 @@ mod platform {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn target_name() -> Vec<u16> {
-        wide(ANTIGRAVITY_CREDENTIAL_TARGET)
+    pub(super) fn read(_allow_unlock: bool) -> Result<Option<Vec<u8>>, String> {
+        read_target(ANTIGRAVITY_CREDENTIAL_TARGET)
     }
 
-    pub(super) fn read(_allow_unlock: bool) -> Result<Option<Vec<u8>>, String> {
-        let target = target_name();
+    pub(super) fn read_target(target: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(read_target_with_persist(target)?.map(|(blob, _persist)| blob))
+    }
+
+    pub(super) fn read_target_with_persist(
+        target: &str,
+    ) -> Result<Option<(Vec<u8>, CRED_PERSIST)>, String> {
+        let wide_target = wide(target);
         let mut credential: *mut CREDENTIALW = ptr::null_mut();
-        // SAFETY: `target` is NUL-terminated and lives for the call; on success
-        // the system allocates the credential, which is freed below.
-        let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
+        // SAFETY: `wide_target` is NUL-terminated and lives for the call; on
+        // success the system allocates the credential, which is freed below.
+        let ok = unsafe { CredReadW(wide_target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
         if ok == 0 {
             // SAFETY: read immediately after the failing system call.
             let code = unsafe { GetLastError() };
@@ -394,7 +400,7 @@ mod platform {
             ));
         }
         // SAFETY: CredReadW returned success and `credential` is non-null.
-        let bytes = unsafe {
+        let value = unsafe {
             let blob = &*credential;
             let bytes = if blob.CredentialBlob.is_null() || blob.CredentialBlobSize == 0 {
                 Vec::new()
@@ -402,27 +408,45 @@ mod platform {
                 std::slice::from_raw_parts(blob.CredentialBlob, blob.CredentialBlobSize as usize)
                     .to_vec()
             };
+            let persist = blob.Persist;
             CredFree(credential as *const core::ffi::c_void);
-            bytes
+            (bytes, persist)
         };
-        Ok((!bytes.is_empty()).then_some(bytes))
+        Ok((!value.0.is_empty()).then_some(value))
     }
 
     pub(super) fn write(blob: &[u8]) -> Result<(), String> {
+        write_target(ANTIGRAVITY_CREDENTIAL_TARGET, blob)
+    }
+
+    pub(super) fn write_target(target: &str, blob: &[u8]) -> Result<(), String> {
         if blob.is_empty() || blob.len() > super::WINDOWS_CREDENTIAL_MAX_BLOB_BYTES {
             return Err(
                 "Antigravity credential length exceeds the Windows Credential Manager limit"
                     .to_string(),
             );
         }
-        let mut target = target_name();
+        // Pre-December builds wrote this target with CRED_PERSIST_ENTERPRISE
+        // (the Roaming store). LSASS does not remove that copy when we write
+        // LOCAL_MACHINE, and reloads it after a reboot or wake, rolling the
+        // account back. Purge it (best effort) before writing the real blob.
+        purge_persist_shadow(target, CRED_PERSIST_ENTERPRISE);
+        write_target_with_persist(target, blob, CRED_PERSIST_LOCAL_MACHINE)
+    }
+
+    pub(super) fn write_target_with_persist(
+        target: &str,
+        blob: &[u8],
+        persist: CRED_PERSIST,
+    ) -> Result<(), String> {
+        let mut wide_target = wide(target);
         let mut user = wide(super::ANTIGRAVITY_CREDENTIAL_ACCOUNT);
         let credential = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
-            TargetName: target.as_mut_ptr(),
+            TargetName: wide_target.as_mut_ptr(),
             CredentialBlobSize: blob.len() as u32,
             CredentialBlob: blob.as_ptr() as *mut u8,
-            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            Persist: persist,
             UserName: user.as_mut_ptr(),
             ..Default::default()
         };
@@ -439,10 +463,36 @@ mod platform {
         Ok(())
     }
 
+    /// Best-effort removal of the same target stored under another persistence
+    /// class. `CredWriteW` selects the backing store, so writing a one-byte
+    /// placeholder and deleting it never exposes real credential material.
+    fn purge_persist_shadow(target: &str, persist: CRED_PERSIST) {
+        if let Err(error) = write_target_with_persist(target, b" ", persist) {
+            log::debug!("Skipping Antigravity credential shadow purge ({persist}): {error}");
+            return;
+        }
+        if let Err(error) = delete_target_once(target) {
+            log::debug!("Skipping Antigravity credential shadow delete ({persist}): {error}");
+        }
+    }
+
     pub(super) fn delete() -> Result<(), String> {
-        let target = target_name();
-        // SAFETY: `target` is NUL-terminated and lives for the call.
-        let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        delete_target(ANTIGRAVITY_CREDENTIAL_TARGET)
+    }
+
+    pub(super) fn delete_target(target: &str) -> Result<(), String> {
+        delete_target_once(target)?;
+        // CredDeleteW removes only the active copy; a stale copy in the other
+        // persistence class can survive, so purge both stores.
+        purge_persist_shadow(target, CRED_PERSIST_ENTERPRISE);
+        purge_persist_shadow(target, CRED_PERSIST_LOCAL_MACHINE);
+        Ok(())
+    }
+
+    fn delete_target_once(target: &str) -> Result<(), String> {
+        let wide_target = wide(target);
+        // SAFETY: `wide_target` is NUL-terminated and lives for the call.
+        let ok = unsafe { CredDeleteW(wide_target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok == 0 {
             // SAFETY: read immediately after the failing system call.
             let code = unsafe { GetLastError() };
@@ -689,30 +739,28 @@ mod platform {
             let secrets = SecretService::connect(EncryptionType::Dh)?;
             let collections = candidate_collections(&secrets)?;
             let attrs = attributes();
-            let mut updated = false;
+            let label = format!(
+                "Password for '{ANTIGRAVITY_CREDENTIAL_ACCOUNT}' on '{ANTIGRAVITY_CREDENTIAL_SERVICE}'"
+            );
             for collection in &collections {
                 unlock_collection(collection, true)?;
-                if let Some(item) = collection.search_items(attrs.clone())?.first() {
-                    ensure_unlocked(item, true)?;
-                    item.set_secret(blob, CONTENT_TYPE)?;
-                    updated = true;
-                }
-            }
-            if !updated {
-                // `agy` (go-keyring) reads the `login` collection while the
-                // desktop app reads the default one. With no existing entry,
-                // create it in every candidate collection so both see it.
-                let label = format!(
-                    "Password for '{ANTIGRAVITY_CREDENTIAL_ACCOUNT}' on '{ANTIGRAVITY_CREDENTIAL_SERVICE}'"
-                );
-                for collection in &collections {
-                    collection.create_item(
-                        &label,
-                        attrs.clone(),
-                        blob,
-                        true,
-                        CONTENT_TYPE,
-                    )?;
+                let items = collection.search_items(attrs.clone())?;
+                if let Some((first, duplicates)) = items.split_first() {
+                    ensure_unlocked(first, true)?;
+                    first.set_secret(blob, CONTENT_TYPE)?;
+                    // Remove stale duplicates sharing the same attributes.
+                    for duplicate in duplicates {
+                        if let Err(error) = duplicate.delete() {
+                            log::debug!(
+                                "Skipping Antigravity Secret Service duplicate removal: {error}"
+                            );
+                        }
+                    }
+                } else {
+                    // `agy` (go-keyring) reads the `login` collection while the
+                    // desktop app reads the default one. Create the entry in
+                    // this collection so both sides always hold the credential.
+                    collection.create_item(&label, attrs.clone(), blob, true, CONTENT_TYPE)?;
                 }
             }
             Ok(())
@@ -872,5 +920,196 @@ mod tests {
         assert!(scope.exists());
         clear_desktop_user_scope_in(temp.path()).unwrap();
         assert!(!scope.exists());
+    }
+}
+
+/// Real Windows Credential Manager checks for the legacy
+/// `CRED_PERSIST_ENTERPRISE` shadow that the old `keyring-core` based builds
+/// left in the Roaming store. Every test uses a unique, process-scoped target
+/// and a Drop guard; the real `gemini:antigravity` entry is never touched.
+#[cfg(all(test, target_os = "windows"))]
+mod windows_credential_store_tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE,
+    };
+
+    use super::platform;
+
+    /// The snapshot assertions compare whole credential directories, so the
+    /// tests must not create or delete entries at the same time.
+    static CREDENTIAL_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Removes the test target from both persistence stores when the test ends,
+    /// even if an assertion fails mid-way.
+    struct CredentialCleanup {
+        target: String,
+    }
+
+    impl Drop for CredentialCleanup {
+        fn drop(&mut self) {
+            let _ = platform::delete_target(&self.target);
+        }
+    }
+
+    fn unique_target(test_name: &str) -> String {
+        format!(
+            "ai-toolbox:test-antigravity-persist-shadow-{}-{test_name}",
+            std::process::id()
+        )
+    }
+
+    fn credentials_dir(env_var: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os(env_var).expect("credential env var must be set"))
+            .join("Microsoft")
+            .join("Credentials")
+    }
+
+    /// Credential file names are hash-based, so compare directory snapshots
+    /// before and after an operation instead of guessing the target's hash.
+    fn snapshot(dir: &Path) -> BTreeSet<String> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => panic!("failed to list '{}': {error}", dir.display()),
+        }
+    }
+
+    #[test]
+    fn windows_write_purges_legacy_enterprise_shadow() {
+        let _serial = CREDENTIAL_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = unique_target("write");
+        let _cleanup = CredentialCleanup {
+            target: target.clone(),
+        };
+        let roaming_dir = credentials_dir("APPDATA");
+        let local_dir = credentials_dir("LOCALAPPDATA");
+        let roaming_before = snapshot(&roaming_dir);
+        let local_before = snapshot(&local_dir);
+
+        // Reproduce the legacy layout: the same target saved in both stores,
+        // with the Roaming copy written last so LSASS serves it after a reload.
+        platform::write_target_with_persist(
+            &target,
+            b"legacy-local",
+            CRED_PERSIST_LOCAL_MACHINE,
+        )
+        .expect("seed LOCAL_MACHINE credential");
+        platform::write_target_with_persist(
+            &target,
+            b"legacy-enterprise",
+            CRED_PERSIST_ENTERPRISE,
+        )
+        .expect("seed ENTERPRISE credential");
+        assert_eq!(
+            snapshot(&roaming_dir).len(),
+            roaming_before.len() + 1,
+            "the ENTERPRISE seed must create a Roaming credential file"
+        );
+
+        platform::write_target(&target, b"fresh-payload").expect("write fresh credential");
+
+        let (blob, persist) = platform::read_target_with_persist(&target)
+            .expect("read back credential")
+            .expect("credential must exist");
+        assert_eq!(blob, b"fresh-payload".to_vec());
+        assert_eq!(persist, CRED_PERSIST_LOCAL_MACHINE);
+        assert_eq!(
+            snapshot(&roaming_dir),
+            roaming_before,
+            "no Roaming shadow file may survive the write"
+        );
+        assert!(
+            snapshot(&local_dir)
+                .difference(&local_before)
+                .next()
+                .is_some(),
+            "the LOCAL_MACHINE credential file must be created"
+        );
+    }
+
+    #[test]
+    fn windows_delete_purges_both_local_and_enterprise_shadows() {
+        let _serial = CREDENTIAL_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let local_active_target = unique_target("delete-local-active");
+        let enterprise_active_target = unique_target("delete-enterprise-active");
+        let _local_cleanup = CredentialCleanup {
+            target: local_active_target.clone(),
+        };
+        let _enterprise_cleanup = CredentialCleanup {
+            target: enterprise_active_target.clone(),
+        };
+        let roaming_dir = credentials_dir("APPDATA");
+        let local_dir = credentials_dir("LOCALAPPDATA");
+        let roaming_before = snapshot(&roaming_dir);
+        let local_before = snapshot(&local_dir);
+
+        // Active copy is LOCAL_MACHINE: seed Roaming first, then Local.
+        platform::write_target_with_persist(
+            &local_active_target,
+            b"legacy-enterprise",
+            CRED_PERSIST_ENTERPRISE,
+        )
+        .expect("seed ENTERPRISE credential");
+        platform::write_target_with_persist(
+            &local_active_target,
+            b"active-local",
+            CRED_PERSIST_LOCAL_MACHINE,
+        )
+        .expect("seed LOCAL_MACHINE credential");
+        assert_eq!(
+            platform::read_target(&local_active_target).expect("read seeded credential"),
+            Some(b"active-local".to_vec())
+        );
+        platform::delete_target(&local_active_target).expect("delete credential");
+        assert_eq!(
+            platform::read_target(&local_active_target).expect("read deleted credential"),
+            None
+        );
+
+        // Active copy is ENTERPRISE (the post-reload state behind the account
+        // rollback): seed Local first, then Roaming.
+        platform::write_target_with_persist(
+            &enterprise_active_target,
+            b"legacy-local",
+            CRED_PERSIST_LOCAL_MACHINE,
+        )
+        .expect("seed LOCAL_MACHINE credential");
+        platform::write_target_with_persist(
+            &enterprise_active_target,
+            b"active-enterprise",
+            CRED_PERSIST_ENTERPRISE,
+        )
+        .expect("seed ENTERPRISE credential");
+        assert_eq!(
+            platform::read_target(&enterprise_active_target).expect("read seeded credential"),
+            Some(b"active-enterprise".to_vec())
+        );
+        platform::delete_target(&enterprise_active_target).expect("delete credential");
+        assert_eq!(
+            platform::read_target(&enterprise_active_target).expect("read deleted credential"),
+            None
+        );
+
+        assert_eq!(
+            snapshot(&roaming_dir),
+            roaming_before,
+            "no Roaming credential file may survive the delete"
+        );
+        assert_eq!(
+            snapshot(&local_dir),
+            local_before,
+            "no Local credential file may survive the delete"
+        );
     }
 }
