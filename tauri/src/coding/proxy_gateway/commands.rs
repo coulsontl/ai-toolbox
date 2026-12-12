@@ -193,6 +193,13 @@ pub async fn proxy_gateway_update_settings(
     // immediately instead of waiting for the periodic tick.
     let tray_usage_changed = saved.show_usage_in_status_bar != previous.show_usage_in_status_bar
         || saved.session_usage_enabled != previous.session_usage_enabled;
+    // The local session scanner reads its cadence every round; wake it so a new
+    // interval (or re-enabling collection) applies immediately.
+    if saved.session_usage_sync_interval_secs != previous.session_usage_sync_interval_secs
+        || saved.session_usage_enabled != previous.session_usage_enabled
+    {
+        session_import::notify_schedule_changed();
+    }
     if running {
         let mut manager = gateway_state
             .manager
@@ -385,6 +392,22 @@ pub fn proxy_gateway_status(
         .lock()
         .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
     Ok(manager.status())
+}
+
+/// Read-only snapshot of the gateway's in-flight requests, newest first.
+///
+/// Backed by the in-memory registry only; an empty list means either "nothing
+/// is in flight" or "the gateway is stopped". The same payload is pushed on
+/// `gateway-live-requests-changed`.
+#[tauri::command]
+pub fn proxy_gateway_live_requests(
+    gateway_state: tauri::State<'_, ProxyGatewayState>,
+) -> Result<Vec<super::types::GatewayLiveRequestItem>, String> {
+    let manager = gateway_state
+        .manager
+        .lock()
+        .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
+    Ok(manager.live_requests())
 }
 
 #[tauri::command]

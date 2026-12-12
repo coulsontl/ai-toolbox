@@ -1655,6 +1655,58 @@ fn a_periodic_sync_does_not_touch_the_rebuild_progress_panel() {
     take_rebuild_progress();
 }
 
+/// Saving a new cadence must interrupt an already running wait instead of
+/// letting the old interval (an hour here) run out.
+#[tokio::test]
+async fn a_schedule_change_interrupts_the_wait_before_the_old_interval_elapses() {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (registered_sender, registered_receiver) = tokio::sync::oneshot::channel();
+    let waiter = {
+        let notify = notify.clone();
+        tokio::spawn(async move {
+            wait_for_schedule_round(&notify, || {
+                // Runs after `enable()` registered the waiter, so the signal
+                // also proves `notify_waiters()` cannot race the registration.
+                let _ = registered_sender.send(());
+                3600
+            })
+            .await
+        })
+    };
+    registered_receiver.await.unwrap();
+    notify.notify_waiters();
+    let interrupted = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("notify_waiters must interrupt the pending wait")
+        .unwrap();
+    assert!(interrupted, "a wake-up must ask the caller to re-arrange");
+}
+
+/// A notification that lands after `enable()` but while the interval is being
+/// read must not be lost: without the pre-read registration the scanner would
+/// sleep a full old interval and ignore the saved cadence.
+#[tokio::test]
+async fn a_notify_landing_during_the_interval_read_is_not_lost() {
+    let notify = tokio::sync::Notify::new();
+    let interrupted = wait_for_schedule_round(&notify, || {
+        notify.notify_waiters();
+        3600
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), interrupted)
+            .await
+            .expect("a notification queued before the select must not be lost"),
+        "the queued wake-up must ask the caller to re-arrange"
+    );
+}
+
+/// An interval that elapses without a schedule change asks for a scan.
+#[tokio::test]
+async fn an_elapsed_interval_returns_the_scan_signal() {
+    let notify = tokio::sync::Notify::new();
+    assert!(!wait_for_schedule_round(&notify, || 0).await);
+}
+
 /// Switching tabs unmounts the requests view, so the progress it polls must
 /// live in the backend. A running task stays readable for every poll; a
 /// finished one is handed out once and then cleared, otherwise every later
@@ -2728,9 +2780,14 @@ fn workbuddy_selects_one_usage_source_and_respects_inclusive_totals() {
     let result = run_sync(&db, GatewayUsageTool::Workbuddy, root.path());
     assert_eq!(result.failed_files, 0);
     assert_eq!(result.inserted_records, 2);
-    let summary =
-        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)), true)
-            .unwrap();
+    let summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Workbuddy)),
+        true,
+    )
+    .unwrap();
     assert_eq!(summary.total_input_tokens, 600 + 10);
     assert_eq!(summary.total_output_tokens, 102);
     assert_eq!(summary.total_cache_read_tokens, 405);
@@ -2751,10 +2808,12 @@ fn workbuddy_uses_the_transcript_timestamp_not_the_file_mtime() {
     fs::create_dir_all(&project).unwrap();
     write_jsonl(
         &project.join("wb-session.jsonl"),
-        &[json!({"type":"message","id":"item-1","timestamp":THEN * 1000,
+        &[
+            json!({"type":"message","id":"item-1","timestamp":THEN * 1000,
             "sessionId":"wb-session",
             "message":{"role":"assistant","model":"wb-model",
-                "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}})],
+                "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
+        ],
     );
     // The file was just written, so its mtime is "now" while the transcript
     // says `THEN` (2027) — the two are far enough apart to tell apart.
@@ -2800,7 +2859,8 @@ fn a_gateway_served_workbuddy_call_is_not_imported_a_second_time() {
     fs::create_dir_all(&project).unwrap();
     write_jsonl(
         &project.join("wb-session.jsonl"),
-        &[json!({"type":"message","id":"item-1","timestamp":THEN * 1000,
+        &[
+            json!({"type":"message","id":"item-1","timestamp":THEN * 1000,
             "sessionId":"wb-session",
             "message":{"role":"assistant","model":"wb-model",
                 // Exclusive total (total != input + output) so the buckets are
@@ -2808,7 +2868,8 @@ fn a_gateway_served_workbuddy_call_is_not_imported_a_second_time() {
                 // the cached tokens and the counters would not match the proxy
                 // row this test expects it to recognise.
                 "usage":{"input_tokens":600,"output_tokens":100,"total_tokens":1100,
-                    "cache_read_input_tokens":400}}})],
+                    "cache_read_input_tokens":400}}}),
+        ],
     );
 
     let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -2876,9 +2937,14 @@ fn qwencode_merges_per_request_files_with_the_session_rollup_remainder() {
     let result = run_sync(&db, GatewayUsageTool::Qwencode, root.path());
     assert_eq!(result.failed_files, 0);
     assert_eq!(result.inserted_records, 2);
-    let summary =
-        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Qwencode)), true)
-            .unwrap();
+    let summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Qwencode)),
+        true,
+    )
+    .unwrap();
     // Requests: 600 fresh + 400 cached + 60 out; the rollup adds 500 more prompt.
     assert_eq!(summary.total_input_tokens, 600 + 500);
     assert_eq!(summary.total_cache_read_tokens, 400);
@@ -2928,11 +2994,15 @@ fn project_stats_group_usage_by_the_recorded_working_directory() {
         .is_empty());
 
     // The CLI filter narrows the same aggregation.
-    assert!(
-        usage_stats::project_stats(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Codex)), true)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(usage_stats::project_stats(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Codex)),
+        true
+    )
+    .unwrap()
+    .is_empty());
 }
 
 /// ISO timestamps relative to the real clock. Qoder fixtures must not pin
@@ -3058,13 +3128,23 @@ fn qoder_cn_transcripts_stay_separate_from_the_international_cli() {
     );
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayUsageTool::QoderCliCn, root.path());
-    let summary =
-        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)), true)
-            .unwrap();
+    let summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCli)),
+        true,
+    )
+    .unwrap();
     assert_eq!(summary.total_requests, 0, "the two editions never merge");
-    let summary =
-        usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCliCn)), true)
-            .unwrap();
+    let summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderCliCn)),
+        true,
+    )
+    .unwrap();
     assert_eq!(summary.total_requests, 1);
 }
 
@@ -3110,8 +3190,14 @@ fn qoder_ide_subtracts_the_cached_prompt_and_files_each_edition_apart() {
     );
 
     // The CN edition is a different key, so an international read never sees it.
-    let cn = usage_stats::usage_summary(&db, None, None, Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIdeCn)), true)
-        .unwrap();
+    let cn = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::QoderIdeCn)),
+        true,
+    )
+    .unwrap();
     assert_eq!(cn.total_requests, 0);
 }
 
@@ -3703,10 +3789,14 @@ fn session_importers_persist_first_token_ms_where_supported() {
             "usage": {"input_tokens": 500, "output_tokens": 360}
         }
     });
-    write_jsonl(&root.path().join("claude.jsonl"), &[prompt, thinking_chunk, final_chunk]);
+    write_jsonl(
+        &root.path().join("claude.jsonl"),
+        &[prompt, thinking_chunk, final_chunk],
+    );
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayCliKey::Claude, root.path());
-    let rows = usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    let rows =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 1);
     assert_eq!(rows.data[0].duration_ms, 6_500);
     assert_eq!(rows.data[0].first_token_ms, Some(1_200));
@@ -3732,7 +3822,8 @@ fn session_importers_persist_first_token_ms_where_supported() {
     );
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayCliKey::Codex, &sessions);
-    let rows = usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    let rows =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 1);
     assert_eq!(rows.data[0].duration_ms, 6_200);
     assert_eq!(rows.data[0].first_token_ms, Some(1_300));
@@ -3747,17 +3838,18 @@ fn session_importers_persist_first_token_ms_where_supported() {
             json!({"type":"session","id":"dsh-ttft","version":2}),
             json!({"type":"turn/start","time":THEN * 1000,"data":{"turn":1,"step":1}}),
             json!({"type":"assistant/message","surfaceOp":"append","time":THEN * 1000 + 5_000,
-                "data":{
-                    "turn":1,"step":1,
-                    "message":{"id":"m1","source":{"model":"deepseek-r1"}},
-                    "stream":[{"time0":THEN * 1000 + 1_400},{"time":THEN * 1000 + 2_100}],
-                    "usage":{"inputTokens":400,"outputTokens":280,"cacheReadTokens":0,"cacheWriteTokens":0}
-                }}),
+            "data":{
+                "turn":1,"step":1,
+                "message":{"id":"m1","source":{"model":"deepseek-r1"}},
+                "stream":[{"time0":THEN * 1000 + 1_400},{"time":THEN * 1000 + 2_100}],
+                "usage":{"inputTokens":400,"outputTokens":280,"cacheReadTokens":0,"cacheWriteTokens":0}
+            }}),
         ],
     );
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayUsageTool::Dsh, root.path());
-    let rows = usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    let rows =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 1);
     assert_eq!(rows.data[0].duration_ms, 5_000);
     assert_eq!(rows.data[0].first_token_ms, Some(1_400));
@@ -3777,7 +3869,8 @@ fn session_importers_persist_first_token_ms_where_supported() {
     );
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayUsageTool::Pi, root.path());
-    let rows = usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    let rows =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 1);
     assert_eq!(rows.data[0].duration_ms, 4_000);
     assert_eq!(rows.data[0].first_token_ms, Some(950));
@@ -3806,7 +3899,8 @@ fn session_importers_persist_first_token_ms_where_supported() {
     drop(native);
     let db = SqliteDbState::in_memory_for_test().unwrap();
     run_sync(&db, GatewayUsageTool::Minimax, &db_path);
-    let rows = usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    let rows =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 1);
     assert_eq!(rows.data[0].duration_ms, 5_200);
     assert_eq!(rows.data[0].first_token_ms, Some(1_500));
@@ -3925,8 +4019,16 @@ fn session_timing_fixes_cover_real_world_cli_transcript_shapes() {
     let rows =
         usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 2);
-    let m1 = rows.data.iter().find(|r| r.trace_id.ends_with(":m1")).unwrap();
-    let m2 = rows.data.iter().find(|r| r.trace_id.ends_with(":m2")).unwrap();
+    let m1 = rows
+        .data
+        .iter()
+        .find(|r| r.trace_id.ends_with(":m1"))
+        .unwrap();
+    let m2 = rows
+        .data
+        .iter()
+        .find(|r| r.trace_id.ends_with(":m2"))
+        .unwrap();
     assert_eq!((m1.duration_ms, m1.first_token_ms), (3_000, Some(900)));
     assert_eq!((m2.duration_ms, m2.first_token_ms), (4_500, Some(1_250)));
 
@@ -4032,8 +4134,16 @@ fn session_timing_fixes_cover_real_world_cli_transcript_shapes() {
     let rows =
         usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     assert_eq!(rows.data.len(), 2);
-    let r1 = rows.data.iter().find(|r| r.trace_id.ends_with(":request:req-1")).unwrap();
-    let r2 = rows.data.iter().find(|r| r.trace_id.ends_with(":request:req-2")).unwrap();
+    let r1 = rows
+        .data
+        .iter()
+        .find(|r| r.trace_id.ends_with(":request:req-1"))
+        .unwrap();
+    let r2 = rows
+        .data
+        .iter()
+        .find(|r| r.trace_id.ends_with(":request:req-2"))
+        .unwrap();
     assert_eq!(r1.duration_ms, 4_500);
     assert_eq!(r2.duration_ms, 6_200);
 
@@ -4345,18 +4455,35 @@ fn qoder_resolves_internal_model_keys_and_tracks_runtime_config_in_order() {
     );
 
     let db = SqliteDbState::in_memory_for_test().unwrap();
-    run_sync(&db, GatewayUsageTool::QoderCli, &root.path().join("projects"));
-    let logs = usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    run_sync(
+        &db,
+        GatewayUsageTool::QoderCli,
+        &root.path().join("projects"),
+    );
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
     let by_id: std::collections::HashMap<_, _> = logs
         .data
         .iter()
         .map(|row| (row.trace_id.as_str(), row.upstream_model_id.as_str()))
         .collect();
-    assert_eq!(by_id.get("SESSION:qodercli:s1:request:r1"), Some(&"Kimi-K3"));
-    assert_eq!(by_id.get("SESSION:qodercli:s1:request:r2"), Some(&"Custom-New-Model"));
-    assert_eq!(by_id.get("SESSION:qodercli:s1:request:r3"), Some(&"DeepSeek-Flash"));
+    assert_eq!(
+        by_id.get("SESSION:qodercli:s1:request:r1"),
+        Some(&"Kimi-K3")
+    );
+    assert_eq!(
+        by_id.get("SESSION:qodercli:s1:request:r2"),
+        Some(&"Custom-New-Model")
+    );
+    assert_eq!(
+        by_id.get("SESSION:qodercli:s1:request:r3"),
+        Some(&"DeepSeek-Flash")
+    );
     assert_eq!(by_id.get("SESSION:qodercli:s1:request:r4"), Some(&"auto"));
-    assert_eq!(by_id.get("SESSION:qodercli:s1:request:r5"), Some(&"vendormodel"));
+    assert_eq!(
+        by_id.get("SESSION:qodercli:s1:request:r5"),
+        Some(&"vendormodel")
+    );
 
     // Qoder IDE resolves the same opaque `model_key` through the same catalog.
     let _env_lock = QODER_CONFIG_DIR_TEST_MUTEX
@@ -4411,7 +4538,10 @@ fn qoder_still_reads_the_legacy_texts_catalog_shape() {
     )
     .unwrap();
     let labels = qoder_cli::load_dynamic_model_labels(root.path());
-    assert_eq!(labels.get("qmodel_latest").map(String::as_str), Some("Qwen4-Max"));
+    assert_eq!(
+        labels.get("qmodel_latest").map(String::as_str),
+        Some("Qwen4-Max")
+    );
     assert!(!labels.contains_key("auto"));
 }
 
@@ -4427,21 +4557,21 @@ fn workbuddy_prefers_canonical_model_id_and_preserves_fractional_credits() {
             // Both `model` (canonical ID) and `requestModelName` (display name) present,
             // plus fractional `credit: 0.56`.
             json!({"type":"function_call","timestamp":THEN * 1000 + 3_200,"sessionId":"wb-1","cwd":"D:/work",
-                "providerData":{
-                    "messageId":"msg-1",
-                    "model":"deepseek-v4.1-flash",
-                    "requestModelId":"custom-local:deepseek-v4.1-flash",
-                    "requestModelName":"DeepSeek V4.1 Flash",
-                    "rawUsage":{"prompt_tokens":1000,"completion_tokens":300,"total_tokens":1300,"credit":0.56}
-                }}),
+            "providerData":{
+                "messageId":"msg-1",
+                "model":"deepseek-v4.1-flash",
+                "requestModelId":"custom-local:deepseek-v4.1-flash",
+                "requestModelName":"DeepSeek V4.1 Flash",
+                "rawUsage":{"prompt_tokens":1000,"completion_tokens":300,"total_tokens":1300,"credit":0.56}
+            }}),
             // Credit-only row with fractional credit < 1.0 (must not truncate to 0 and drop).
             json!({"type":"function_call_result","timestamp":THEN * 1000 + 4_000,"sessionId":"wb-1"}),
             json!({"type":"message","role":"assistant","timestamp":THEN * 1000 + 6_500,"sessionId":"wb-1",
-                "providerData":{
-                    "messageId":"msg-2",
-                    "model":"deepseek-v4.1-flash",
-                    "rawUsage":{"input_tokens":0,"output_tokens":0,"credit":0.42}
-                }}),
+            "providerData":{
+                "messageId":"msg-2",
+                "model":"deepseek-v4.1-flash",
+                "rawUsage":{"input_tokens":0,"output_tokens":0,"credit":0.42}
+            }}),
         ],
     );
     let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -4995,7 +5125,10 @@ fn qoder_fork_run_logs_collect_background_usage_with_attribution_and_dedupe() {
     .unwrap();
     assert_eq!(second.inserted_records, 0);
     assert_eq!(second.updated_records, 0);
-    assert_eq!(second.scanned_files, 1, "only the transcript file is enumerated; unchanged fork run is skipped");
+    assert_eq!(
+        second.scanned_files, 1,
+        "only the transcript file is enumerated; unchanged fork run is skipped"
+    );
 }
 
 #[test]
@@ -5057,7 +5190,10 @@ fn qoder_reclassifies_existing_and_archived_history_from_qodercli_to_qoder_ide()
     let parsed_now = parsers::parse_file(GatewayUsageTool::QoderCli, &file, live_ts).unwrap();
     assert_eq!(parsed_now.records.len(), 2);
 
-    let source_id = format!("qodercli:{}", source_identity(GatewayUsageTool::QoderCli, &file));
+    let source_id = format!(
+        "qodercli:{}",
+        source_identity(GatewayUsageTool::QoderCli, &file)
+    );
     let metadata = fs::metadata(&file).unwrap();
     let mut old_state = SourceState {
         parser_revision: 5,
@@ -5086,8 +5222,10 @@ fn qoder_reclassifies_existing_and_archived_history_from_qodercli_to_qoder_ide()
     // Before upgrade: 1 live detail row + 1 archived rollup, both under `qodercli` (2 total).
     let live_rows = |db: &SqliteDbState| -> i64 {
         db.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| row.get(0))
-                .map_err(|error| error.to_string())
+            conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())
         })
         .unwrap()
     };
@@ -5108,8 +5246,16 @@ fn qoder_reclassifies_existing_and_archived_history_from_qodercli_to_qoder_ide()
     let res = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
     assert_eq!(res.inserted_records, 0);
     assert_eq!(res.updated_records, 2);
-    assert_eq!(live_rows(&db), 1, "live row updated in place rather than duplicated");
-    assert_eq!(count(&db), 2, "total count across live + archived remains conserved");
+    assert_eq!(
+        live_rows(&db),
+        1,
+        "live row updated in place rather than duplicated"
+    );
+    assert_eq!(
+        count(&db),
+        2,
+        "total count across live + archived remains conserved"
+    );
 
     let after_cli = usage_stats::usage_summary(
         &db,
@@ -5209,7 +5355,13 @@ fn qoder_single_side_rebuild_preserves_sibling_rows_and_restores_split_rows() {
     // `qoder_ide` row is cleared and re-imported; `qodercli` row stays intact.
     clear_imported_usage(&db, &["qoder_ide".to_string()]).unwrap();
     assert_eq!(count(&db), 1, "only qoder_ide rows should be cleared");
-    sync_sources(&db, &[(GatewayUsageTool::QoderCli, projects.clone())], now, false).unwrap();
+    sync_sources(
+        &db,
+        &[(GatewayUsageTool::QoderCli, projects.clone())],
+        now,
+        false,
+    )
+    .unwrap();
     assert_eq!(count(&db), 2);
     assert_eq!(
         usage_stats::usage_summary(
@@ -5241,4 +5393,16 @@ fn qoder_single_side_rebuild_preserves_sibling_rows_and_restores_split_rows() {
     assert_eq!(count(&db), 1, "only qodercli rows should be cleared");
     sync_sources(&db, &[(GatewayUsageTool::QoderCli, projects)], now, false).unwrap();
     assert_eq!(count(&db), 2);
+}
+
+#[test]
+fn schedule_interval_falls_back_to_thirty_and_clamps_to_the_supported_range() {
+    assert_eq!(clamp_schedule_interval_secs(0), 30);
+    assert_eq!(clamp_schedule_interval_secs(1), 5);
+    assert_eq!(clamp_schedule_interval_secs(4), 5);
+    assert_eq!(clamp_schedule_interval_secs(5), 5);
+    assert_eq!(clamp_schedule_interval_secs(30), 30);
+    assert_eq!(clamp_schedule_interval_secs(3600), 3600);
+    assert_eq!(clamp_schedule_interval_secs(3601), 3600);
+    assert_eq!(clamp_schedule_interval_secs(u64::MAX), 3600);
 }

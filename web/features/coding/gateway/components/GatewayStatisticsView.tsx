@@ -696,7 +696,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
             <Select
               variant="borderless"
               size="small"
-              className={styles.filterSelect}
+              className={styles.refreshSelect}
               popupMatchSelectWidth={false}
               value={refreshIntervalMs}
               options={[

@@ -5,6 +5,7 @@ mod content_encoding;
 mod first_output;
 mod header_preserving_client;
 mod http_io;
+mod live_requests;
 mod middleware;
 mod observability;
 mod observations;
@@ -34,7 +35,6 @@ pub(crate) use self::providers::{
     GatewayProviderSelection, UpstreamProvider,
 };
 
-#[cfg(test)]
 use self::http_io::DebugHttpRequest;
 use self::http_io::{
     decode_inbound_request_body_with_limit, json_response, read_http_request_with_limit,
@@ -43,10 +43,12 @@ use self::http_io::{
 };
 #[cfg(test)]
 use self::http_io::{find_header_end, header_value};
+use self::live_requests::{LiveRequestGuard, LiveRequestInit};
 #[cfg(test)]
 use self::providers::json_object_string;
 #[cfg(test)]
-use self::routes::{build_target_url, match_gateway_route};
+use self::routes::build_target_url;
+use self::routes::{match_gateway_route, AgentRouteKind, PluginRouteKind};
 #[cfg(test)]
 use self::upstream::build_upstream_headers;
 #[cfg(test)]
@@ -60,8 +62,8 @@ use super::types::GatewayConnectivityTestRequest;
 #[cfg(test)]
 use super::types::ProviderGatewayMeta;
 use super::types::{
-    GatewayCliKey, GatewayStreamOutcome, ProxyGatewayHealthCheckResult, ProxyGatewaySettings,
-    ProxyGatewayStatus,
+    GatewayCliKey, GatewayLiveRequestPhase, GatewayRequestKind, GatewayRequestTransport,
+    GatewayStreamOutcome, ProxyGatewayHealthCheckResult, ProxyGatewaySettings, ProxyGatewayStatus,
 };
 use crate::db::SqliteDbState;
 use chrono::Utc;
@@ -450,6 +452,14 @@ impl ProxyGatewayManager {
         }
     }
 
+    /// Snapshot of the gateway's in-flight requests. Empty while stopped.
+    pub fn live_requests(&self) -> Vec<super::types::GatewayLiveRequestItem> {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.context.live_requests.snapshot())
+            .unwrap_or_default()
+    }
+
     pub fn model_health_items(&self) -> Option<Vec<super::types::GatewayModelHealthItem>> {
         self.runtime
             .as_ref()
@@ -587,6 +597,9 @@ impl ProxyGatewayRuntime {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        // A stopped gateway has no in-flight requests; clear the live list so a
+        // stopped UI never keeps showing rows that can no longer finish.
+        self.context.live_requests.clear();
         self.context.save_health_registry_now();
     }
 }
@@ -609,6 +622,8 @@ struct GatewayRuntimeContext {
     app_handle: Option<AppHandle>,
     provider_cache: Arc<Mutex<HashMap<GatewayCliKey, ProviderCacheEntry>>>,
     side_stores: side_stores::GatewaySideStores,
+    /// In-flight requests shown by the gateway live list. Never persisted.
+    live_requests: Arc<live_requests::LiveRequestRegistry>,
     privacy: super::privacy::PrivacyRuntime,
     websocket_shutdown: tokio::sync::watch::Sender<bool>,
     listen_addr: Arc<RwLock<Option<SocketAddr>>>,
@@ -683,6 +698,7 @@ impl GatewayRuntimeContext {
             app_handle: None,
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             side_stores: side_stores::GatewaySideStores::default(),
+            live_requests: Arc::new(live_requests::LiveRequestRegistry::new()),
             websocket_shutdown: tokio::sync::watch::channel(false).0,
             listen_addr: Arc::new(RwLock::new(None)),
             plugin_manager: None,
@@ -723,6 +739,7 @@ impl GatewayRuntimeContext {
                 .try_state::<crate::plugins::PluginManagerState>()
                 .map(|manager| manager.inner().clone());
         }
+        self.live_requests.set_app_handle(app_handle.clone());
         self.app_handle = Some(app_handle);
         self
     }
@@ -1151,16 +1168,25 @@ async fn handle_connection_with_body_limit(
             .await;
     }
 
-    // The plugin tools MCP endpoint executes local tools, so routing needs to
-    // know whether this connection really came from this machine.
-    let gateway_options = GatewayRequestOptions {
-        is_loopback_peer: peer_is_loopback(stream),
-        ..GatewayRequestOptions::default()
-    };
+    // Register the in-flight row before routing so the UI can show the request
+    // immediately. The guard's trace id becomes the final usage id fallback, so
+    // the live row and the persisted row share one identity.
+    let mut live_request: Option<Arc<LiveRequestGuard>> = None;
     // Codex Desktop official-login clients may send zstd-compressed JSON bodies.
     // Decode before routing/JSON parsing so passthrough and conversion both see plain JSON.
     let mut response = match decode_inbound_request_body_with_limit(&mut request, max_body_bytes) {
-        Ok(()) => route_request_with_options(&request, context, &gateway_options).await,
+        Ok(()) => {
+            live_request = begin_live_request(&request, context, &settings);
+            // The plugin tools MCP endpoint executes local tools, so routing
+            // needs to know whether this connection really came from this
+            // machine.
+            let gateway_options = GatewayRequestOptions {
+                is_loopback_peer: peer_is_loopback(stream),
+                live_request: live_request.clone(),
+                ..GatewayRequestOptions::default()
+            };
+            route_request_with_options(&request, context, &gateway_options).await
+        }
         Err(InboundBodyDecodeError::TooLarge {
             encoding,
             compressed_bytes,
@@ -1209,6 +1235,9 @@ async fn handle_connection_with_body_limit(
             response
         }
     };
+    if response.live_request.is_none() {
+        response.live_request = live_request;
+    }
     let write_result = write_response(stream, &mut response, started_instant, &settings).await;
     let ended_at = Utc::now();
     if let Err(error) = &write_result {
@@ -1233,6 +1262,95 @@ async fn handle_connection_with_body_limit(
     amend_health_after_stream(context, &response);
     observability::record_gateway_observability(&request, &response, context, started_at, ended_at);
     write_result
+}
+
+/// Register an in-flight row for a business request.
+///
+/// Skipped exactly where observability is skipped (health checks, CLI/plugin
+/// route probes, the tools MCP endpoint) plus the local `/api/hello` warm-up,
+/// so the live list only ever shows requests that will also be persisted.
+/// Disabling both request logging and metrics turns persistence off, so the
+/// live row is skipped as well.
+fn begin_live_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    settings: &ProxyGatewaySettings,
+) -> Option<Arc<LiveRequestGuard>> {
+    if !settings.request_log_enabled && !settings.metrics_enabled {
+        return None;
+    }
+    let (request_path, _) = self::routes::split_request_target(&request.path);
+    if request_path == crate::plugins::tools_mcp::MCP_PATH
+        || request_path == crate::plugins::tools_mcp::MCP_ALIAS_PATH
+    {
+        return None;
+    }
+    if self::observability::should_skip_observability(&request.method, &request_path) {
+        return None;
+    }
+    if matches!(request.method.as_str(), "GET" | "HEAD") && request_path == "/api/hello" {
+        return None;
+    }
+
+    let (cli_key, route_name, app_type, forwarded_path) =
+        if let Some(agent_route) = self::routes::match_agent_route(&request.path) {
+            match agent_route.kind {
+                AgentRouteKind::Probe | AgentRouteKind::Models | AgentRouteKind::Telemetry => {
+                    return None;
+                }
+                AgentRouteKind::Inference { .. } => (
+                    super::types::GatewayUsageTool::Agent,
+                    "agent".to_string(),
+                    format!("agent:{}", agent_route.agent_id),
+                    agent_route.forwarded_path.clone(),
+                ),
+            }
+        } else if let Some(plugin_route) = self::routes::match_plugin_route(&request.path) {
+            match plugin_route.kind {
+                PluginRouteKind::Probe | PluginRouteKind::Models { .. } => return None,
+                PluginRouteKind::Inference { cli_key, .. } => (
+                    cli_key.into(),
+                    "plugin".to_string(),
+                    cli_key.as_str().to_string(),
+                    plugin_route.forwarded_path.clone(),
+                ),
+            }
+        } else if let Some(route) = match_gateway_route(&request.path) {
+            (
+                route.cli_key.into(),
+                route.route_name.to_string(),
+                route.cli_key.as_str().to_string(),
+                route.forwarded_path.clone(),
+            )
+        } else {
+            return None;
+        };
+
+    // One body parse feeds every hint; the previous helpers each deserialized
+    // the entire payload.
+    let hints = self::live_requests::LiveRequestBodyHints::extract(
+        &request.body,
+        &forwarded_path,
+        &request.path,
+    );
+    let init = LiveRequestInit {
+        // Same id shape the usage log uses as its fallback key; generated once
+        // so the in-flight row and the persisted row cannot diverge.
+        trace_id: format!("gw-{}", crate::coding::db_id::db_new_id()),
+        cli_key: Some(cli_key),
+        app_type,
+        route_name,
+        method: request.method.clone(),
+        path: super::request_log::redact_request_path(&request.path),
+        requested_model: hints.requested_model,
+        reasoning_effort: hints.reasoning_effort,
+        service_tier: hints.service_tier,
+        request_kind: GatewayRequestKind::Request,
+        transport: GatewayRequestTransport::Http,
+        phase: GatewayLiveRequestPhase::Connecting,
+        is_streaming: hints.is_streaming,
+    };
+    Some(context.live_requests.begin(init))
 }
 
 /// Reconcile provider health with the *actual* stream outcome. The first-chunk
@@ -3638,6 +3756,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
                 provider_override_id: Some(provider_id),
                 disable_health_mutation: true,
                 is_loopback_peer: true,
+                live_request: None,
             },
         ));
 
@@ -3707,6 +3826,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             stream_outcome: outcome,
             stream_terminal_delivered: terminal_delivered,
             observations: Default::default(),
+            live_request: None,
         }
     }
 

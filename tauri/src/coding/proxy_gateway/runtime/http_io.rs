@@ -345,6 +345,10 @@ pub(super) struct DebugHttpResponse {
     /// Native-tool and rewrite markers for the detail dialog. Persisted only in
     /// the JSONL detail, never in the SQLite summary.
     pub(super) observations: super::observations::RequestObservations,
+    /// In-flight tracking handle for this request, when one was registered at
+    /// the gateway entrance. Observability finishes it after the row is
+    /// written; dropping it earlier removes the live row.
+    pub(super) live_request: Option<Arc<super::live_requests::LiveRequestGuard>>,
 }
 
 impl DebugHttpResponse {
@@ -687,6 +691,7 @@ pub(super) fn json_response(
         stream_outcome: GatewayStreamOutcome::NotStreaming,
         stream_terminal_delivered: false,
         observations: Default::default(),
+        live_request: None,
     }
 }
 
@@ -747,6 +752,7 @@ pub(super) fn empty_response(
         stream_outcome: GatewayStreamOutcome::NotStreaming,
         stream_terminal_delivered: false,
         observations: Default::default(),
+        live_request: None,
     }
 }
 
@@ -826,6 +832,16 @@ pub(super) async fn write_response(
     if streaming {
         write_streaming_body(stream, response, started_instant, settings).await?;
     } else {
+        // A non-streaming reply from an upstream is already fully received here;
+        // mark it as the "output arrived" stage for the live list. Local errors
+        // never reached an upstream and keep their previous phase.
+        if response.upstream_url.is_some() {
+            if let Some(live) = response.live_request.as_ref() {
+                live.set_phase(
+                    crate::coding::proxy_gateway::types::GatewayLiveRequestPhase::Streaming,
+                );
+            }
+        }
         stream.write_all(&response.body).await?;
     }
     stream.flush().await
@@ -987,12 +1003,14 @@ async fn write_streaming_body(
             continue;
         }
         if response.first_token_ms.is_none() && first_output_probe.observe(&chunk) {
-            response.first_token_ms = Some(
-                started_instant
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-            );
+            let first_token_ms = started_instant
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            response.first_token_ms = Some(first_token_ms);
+            if let Some(live) = response.live_request.as_ref() {
+                live.note_first_token(first_token_ms);
+            }
         }
         response.response_body_bytes = response
             .response_body_bytes
@@ -1592,6 +1610,7 @@ mod tests {
             stream_outcome: GatewayStreamOutcome::NotStreaming,
             stream_terminal_delivered: false,
             observations: Default::default(),
+            live_request: None,
             note: "streaming forwarded to provider id=provider-1 name=Provider One".to_string(),
         }
     }

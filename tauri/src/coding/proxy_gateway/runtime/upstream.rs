@@ -46,8 +46,8 @@ use super::routes::{
 use super::side_stores::{
     record_gemini_sse_stream, record_responses_sse_stream, GeminiShadowSessionKey,
 };
-use super::{GatewayRuntimeContext, ProviderCandidates};
 use super::{cache_injector, thinking_budget};
+use super::{GatewayRuntimeContext, ProviderCandidates};
 use crate::coding::proxy_gateway::model_health::{self, GatewayFailureKind};
 use crate::coding::proxy_gateway::privacy::{PrivacyRequest, PrivacySkip};
 use crate::coding::proxy_gateway::transformer::{
@@ -76,13 +76,13 @@ use crate::plugins::custom_channels::{
 use crate::plugins::gateway_bridge::{
     self, PluginAccountStrategy, PluginGatewayBody, PluginModelInfo, PluginProviderRef,
 };
-use crate::plugins::model_router::{
-    self as model_router, is_model_router_provider, matches_target_when, ModelRouteEvalContext,
-    ModelRouteTarget, ModelRouterPolicy,
-};
 use crate::plugins::middleware_rt::{
     AccountCandidate, AccountOutcome, EventOutcome, EventSession, HeaderMutations, MiddlewareState,
     ProviderTarget, RequestInfo, RequestOutcome,
+};
+use crate::plugins::model_router::{
+    self as model_router, is_model_router_provider, matches_target_when, ModelRouteEvalContext,
+    ModelRouteTarget, ModelRouterPolicy,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -306,6 +306,10 @@ pub(super) struct GatewayRequestOptions {
     /// callers and existing tests default to `true`; the real TCP accept path
     /// fills it from `stream.peer_addr()`.
     pub(super) is_loopback_peer: bool,
+    /// In-flight tracking handle created at the gateway entrance. `None` for
+    /// in-process callers (connectivity tests, benches) so they never publish
+    /// live rows.
+    pub(super) live_request: Option<Arc<super::live_requests::LiveRequestGuard>>,
 }
 
 impl Default for GatewayRequestOptions {
@@ -314,6 +318,7 @@ impl Default for GatewayRequestOptions {
             provider_override_id: None,
             disable_health_mutation: false,
             is_loopback_peer: true,
+            live_request: None,
         }
     }
 }
@@ -1204,8 +1209,7 @@ async fn begin_request_middleware(
             if let Some(protocol) = source_protocol_from_route(route) {
                 let target_key = route.persona_target_key(request);
                 let is_subagent = gateway_hook_kind(request) == "subagent";
-                let requested_model =
-                    extract_requested_model(request, route).unwrap_or_default();
+                let requested_model = extract_requested_model(request, route).unwrap_or_default();
                 if let Some(result) = manager.personas().apply_gateway_persona_rewrite(
                     &target_key,
                     is_subagent,
@@ -1360,10 +1364,9 @@ async fn route_agent_models_request(
                 .max_output_tokens
                 .or_else(|| crate::coding::preset_models::output_limit_for_model_id(&model.id));
             let preset_supports_images =
-                crate::coding::preset_models::input_modalities_for_model_id(&model.id)
-                    .is_some_and(|modalities| {
-                        modalities.iter().any(|modality| modality == "image")
-                    });
+                crate::coding::preset_models::input_modalities_for_model_id(&model.id).is_some_and(
+                    |modalities| modalities.iter().any(|modality| modality == "image"),
+                );
             let supports_images = model.supports_images || preset_supports_images;
             let supports_thinking = model.supports_thinking
                 || crate::coding::preset_models::supports_reasoning_for_model_id(&model.id);
@@ -1387,16 +1390,13 @@ async fn route_agent_models_request(
             })
         })
         .collect();
-    let query_has_format = agent_route
-        .query
-        .as_deref()
-        .is_some_and(|query| {
-            query.split('&').any(|pair| {
-                pair.split('=')
-                    .next()
-                    .is_some_and(|key| key.eq_ignore_ascii_case("format"))
-            })
-        });
+    let query_has_format = agent_route.query.as_deref().is_some_and(|query| {
+        query.split('&').any(|pair| {
+            pair.split('=')
+                .next()
+                .is_some_and(|key| key.eq_ignore_ascii_case("format"))
+        })
+    });
     let formatted = if query_has_format {
         crate::coding::proxy_gateway::cli_proxy::agent::format_models_for_agent(
             agent,
@@ -1424,14 +1424,7 @@ async fn route_agent_models_request(
                 .collect::<Vec<_>>(),
         })
     });
-    let mut response = json_response(
-        200,
-        "OK",
-        value,
-        "agent",
-        None,
-        "local agent model catalog",
-    );
+    let mut response = json_response(200, "OK", value, "agent", None, "local agent model catalog");
     if request.method == "HEAD" {
         response.body.clear();
         response.response_body_bytes = 0;
@@ -1460,7 +1453,7 @@ fn agent_model_catalog(
     String,
 > {
     use crate::plugins::agent_rt::store::{
-        AgentModelRecord, AgentProviderRecord, list_agent_providers_in_scope,
+        list_agent_providers_in_scope, AgentModelRecord, AgentProviderRecord,
     };
 
     let providers = list_agent_providers_in_scope(db, scope)?;
@@ -1732,6 +1725,20 @@ pub(super) async fn route_request_with_options(
     context: &GatewayRuntimeContext,
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
+    let mut response = route_request_with_options_inner(request, context, options).await;
+    // Attach the in-flight handle to every response (success or local error)
+    // so the streaming writer / observability can advance and finish it.
+    if let Some(live) = options.live_request.as_ref() {
+        response.live_request = Some(live.clone());
+    }
+    response
+}
+
+async fn route_request_with_options_inner(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
     let (request_path, _) = split_request_target(&request.path);
     if request.method == "GET" && request_path == "/health" {
         return json_response(
@@ -1753,8 +1760,7 @@ pub(super) async fn route_request_with_options(
     }
 
     if let Some(plugin_route) = match_plugin_route(&request.path) {
-        let response =
-            route_plugin_request(request, context, &plugin_route, options.is_loopback_peer).await;
+        let response = route_plugin_request(request, context, &plugin_route, options).await;
         // Plugin inference shares the privacy policy; notify once per finished
         // request after its response (including the privacy mapping) is built.
         context.notify_privacy_masked(&response);
@@ -1922,9 +1928,7 @@ pub(super) async fn route_request_with_options(
         None => None,
     };
     let (forward_request, forward_route, forward_privacy) = match route_to.as_ref() {
-        Some((rewritten_request, rewritten_route, _)) => {
-            (rewritten_request, rewritten_route, None)
-        }
+        Some((rewritten_request, rewritten_route, _)) => (rewritten_request, rewritten_route, None),
         None => (request, &route, privacy.as_ref()),
     };
     let mut response = forward_to_upstream(
@@ -2020,8 +2024,7 @@ pub(super) async fn route_request_with_options(
                                 .to_string()
                                 .into_bytes();
                         response.response_body_bytes = response.body.len() as u64;
-                        response.headers =
-                            vec![("Content-Type".into(), "application/json".into())];
+                        response.headers = vec![("Content-Type".into(), "application/json".into())];
                         response.error_category = Some("privacy_restore_failed".into());
                         response.note = error;
                     }
@@ -2215,7 +2218,11 @@ async fn model_router_targets_are_safe(
     if !route.enabled {
         return false;
     }
-    let enabled_targets: Vec<_> = route.targets.iter().filter(|target| target.enabled).collect();
+    let enabled_targets: Vec<_> = route
+        .targets
+        .iter()
+        .filter(|target| target.enabled)
+        .collect();
     if enabled_targets.is_empty() {
         return false;
     }
@@ -2344,7 +2351,7 @@ async fn route_plugin_request(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
     plugin_route: &PluginRoute,
-    is_loopback_peer: bool,
+    options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
     let route = plugin_gateway_route(plugin_route);
     if plugin_route.kind == PluginRouteKind::Probe {
@@ -2517,8 +2524,7 @@ async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
-            forward_plugin_inference(request, db, context, &route, plugin_route, is_loopback_peer)
-                .await
+            forward_plugin_inference(request, db, context, &route, plugin_route, options).await
         }
     }
 }
@@ -2800,7 +2806,7 @@ async fn send_resolved_endpoint_request(
         provider,
         requested_model,
         upstream_model_id,
-UpstreamAttemptConfig {
+        UpstreamAttemptConfig {
             thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
             responses_encrypted_content_rectifier_enabled: settings
                 .responses_encrypted_content_rectifier_enabled,
@@ -2888,13 +2894,14 @@ async fn forward_plugin_inference(
     context: &GatewayRuntimeContext,
     route: &GatewayRoute,
     plugin_route: &PluginRoute,
-    is_loopback_peer: bool,
+    options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
+    let live = options.live_request.as_deref();
     let RequestMiddlewareRun {
         state: middleware_state,
         hook_run: gateway_hook_run,
         rewritten_request: middleware_request,
-    } = match begin_request_middleware(context, request, route, is_loopback_peer).await {
+    } = match begin_request_middleware(context, request, route, options.is_loopback_peer).await {
         Ok(run) => run,
         Err(response) => return response,
     };
@@ -2943,6 +2950,7 @@ async fn forward_plugin_inference(
             privacy.as_ref(),
             &middleware_state,
             None,
+            live,
         )
         .await;
         return finish_plugin_inference_response(
@@ -3031,6 +3039,9 @@ async fn forward_plugin_inference(
             .upstream_model_id
             .clone()
             .unwrap_or_else(|| requested_model.clone());
+        if let Some(live) = live {
+            live.note_attempt_start(&provider.id, &provider.name, &upstream_model_id, 1);
+        }
         let response = send_resolved_endpoint_request(
             context,
             request,
@@ -3151,6 +3162,9 @@ async fn forward_plugin_inference(
         .upstream_model_id
         .clone()
         .unwrap_or_else(|| requested_model.clone());
+    if let Some(live) = live {
+        live.note_attempt_start(&provider.id, &provider.name, &upstream_model_id, 1);
+    }
     let response = send_resolved_endpoint_request(
         context,
         request,
@@ -3386,6 +3400,7 @@ async fn forward_model_router_targets(
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
     billing_meta: Option<&ProviderGatewayMeta>,
+    live: Option<&super::live_requests::LiveRequestGuard>,
 ) -> DebugHttpResponse {
     let requested_model = extract_requested_model(request, route)
         .map(|model| model.trim().to_string())
@@ -3439,15 +3454,16 @@ async fn forward_model_router_targets(
     let session_key = model_router::extract_session_key(&request.headers, &request.body);
     // Only routes that actually carry enabled conditions pay for the lazy
     // request inspection (JSON parse, token estimate, feature scan).
-    let mut condition_context = model_router::route_has_enabled_conditions(&route_record).then(|| {
-        ModelRouteEvalContext::from_http_request(
-            source_protocol_from_route(route),
-            &route.forwarded_path,
-            route.query.as_deref(),
-            &request.headers,
-            &request.body,
-        )
-    });
+    let mut condition_context =
+        model_router::route_has_enabled_conditions(&route_record).then(|| {
+            ModelRouteEvalContext::from_http_request(
+                source_protocol_from_route(route),
+                &route.forwarded_path,
+                route.query.as_deref(),
+                &request.headers,
+                &request.body,
+            )
+        });
     let targets = manager.model_router().select_targets_matching(
         &route_record,
         &policy,
@@ -3528,6 +3544,9 @@ async fn forward_model_router_targets(
             Ok(endpoint) => endpoint,
             Err(_) => {
                 manager.model_router().record_failure(&target.id);
+                if let Some(live) = live {
+                    live.note_retrying();
+                }
                 continue;
             }
         };
@@ -3585,6 +3604,14 @@ async fn forward_model_router_targets(
         }
         let health_key = model_router_health_key(route, &target);
         attempt_count += 1;
+        if let Some(live) = live {
+            live.note_attempt_start(
+                &provider.id,
+                &provider.name,
+                &upstream_model_id,
+                attempt_count,
+            );
+        }
         manager.model_router().record_attempt(&target.id);
         let result = send_model_router_target_request(
             context,
@@ -3627,6 +3654,9 @@ async fn forward_model_router_targets(
                         &retryable_status_codes,
                     ) {
                         last_failure = Some(ModelRouterFailure::Http(response));
+                        if let Some(live) = live {
+                            live.note_retrying();
+                        }
                         continue;
                     }
                     return response;
@@ -3667,6 +3697,9 @@ async fn forward_model_router_targets(
                     upstream_model_id,
                     error,
                 ));
+                if let Some(live) = live {
+                    live.note_retrying();
+                }
             }
         }
     }
@@ -3774,7 +3807,7 @@ async fn send_model_router_target_request(
         provider,
         requested_model,
         upstream_model_id,
-UpstreamAttemptConfig {
+        UpstreamAttemptConfig {
             thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
             responses_encrypted_content_rectifier_enabled: settings
                 .responses_encrypted_content_rectifier_enabled,
@@ -5502,6 +5535,9 @@ async fn forward_to_upstream(
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
 ) -> DebugHttpResponse {
+    // In-flight tracking is best-effort UI state: every hook below is a no-op
+    // when the request did not register one (in-process callers, tests).
+    let live = options.live_request.as_deref();
     let requested_model =
         extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
     let aux_task = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
@@ -5626,6 +5662,7 @@ async fn forward_to_upstream(
             privacy,
             middleware_state,
             Some(&providers[0].meta),
+            live,
         )
         .await;
     }
@@ -5771,6 +5808,7 @@ async fn forward_to_upstream(
                 privacy,
                 middleware_state,
                 Some(&provider.meta),
+                live,
             )
             .await;
             if attempted_provider_count > 0 {
@@ -5934,7 +5972,19 @@ async fn forward_to_upstream(
             // to skip, and the marker must not change normal log behavior.
             let privacy_skip = (privacy.is_some() && provider.meta.skip_privacy)
                 .then(|| PrivacySkip::Provider(provider.id.clone()));
-            let attempt_privacy = if privacy_skip.is_some() { None } else { privacy };
+            let attempt_privacy = if privacy_skip.is_some() {
+                None
+            } else {
+                privacy
+            };
+            if let Some(live) = live {
+                live.note_attempt_start(
+                    &provider.id,
+                    &provider.name,
+                    &upstream_model_id,
+                    attempt_count,
+                );
+            }
             match send_upstream_request(
                 context,
                 request,
@@ -5943,7 +5993,7 @@ async fn forward_to_upstream(
                 &mut provider,
                 &requested_model,
                 &upstream_model_id,
-UpstreamAttemptConfig {
+                UpstreamAttemptConfig {
                     thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
                     responses_encrypted_content_rectifier_enabled: settings
                         .responses_encrypted_content_rectifier_enabled,
@@ -6066,6 +6116,9 @@ UpstreamAttemptConfig {
                                                         force_strip_responses_opaque_state =
                                                             Some(opaque_err.clone());
                                                         is_opaque_state_rectifier_retry = true;
+                                                        if let Some(live) = live {
+                                                            live.note_retrying();
+                                                        }
                                                         continue;
                                                     }
                                                     Ok(None) => {
@@ -6086,13 +6139,12 @@ UpstreamAttemptConfig {
                                 }
                                 if unreadable_agent_task {
                                     save_health_registry_if_needed(context, health_changed);
-                                    let terminal =
-                                        unreadable_agent_task_terminal_from_stream(
-                                            route,
-                                            &provider,
-                                            response,
-                                            error.upstream_response_body.clone(),
-                                        );
+                                    let terminal = unreadable_agent_task_terminal_from_stream(
+                                        route,
+                                        &provider,
+                                        response,
+                                        error.upstream_response_body.clone(),
+                                    );
                                     provider_attempts.push(provider_attempt_log(
                                         &terminal,
                                         AttemptTiming::finish(
@@ -6137,10 +6189,16 @@ UpstreamAttemptConfig {
                                     retry_count,
                                     app_config.max_retry_count,
                                 ) {
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
                                     provider_retry_count = provider_retry_count.saturating_add(1);
                                     next_attempt_retry_wait =
                                         wait_before_retry(app_config.retry_interval_secs).await;
                                     continue;
+                                }
+                                if let Some(live) = live {
+                                    live.note_retrying();
                                 }
                                 continue 'providers;
                             }
@@ -6225,9 +6283,7 @@ UpstreamAttemptConfig {
                                     app_config.max_retry_count,
                                 );
                             if explicit_retry_allowed {
-                                if is_rate_limit
-                                    && rate_limit_budget_remaining > Duration::ZERO
-                                {
+                                if is_rate_limit && rate_limit_budget_remaining > Duration::ZERO {
                                     // Budget enabled: failover candidates move
                                     // on immediately; only the final candidate
                                     // may wait. A wait that does not fit the
@@ -6244,6 +6300,9 @@ UpstreamAttemptConfig {
                                                 rate_limit_retry_count.saturating_add(1);
                                             provider_retry_count =
                                                 provider_retry_count.saturating_add(1);
+                                            if let Some(live) = live {
+                                                live.note_retrying();
+                                            }
                                             tokio::time::sleep(wait).await;
                                             rate_limit_budget_remaining =
                                                 rate_limit_budget_remaining.saturating_sub(wait);
@@ -6254,8 +6313,10 @@ UpstreamAttemptConfig {
                                 } else {
                                     // Budget disabled: keep the legacy fixed
                                     // explicit retry interval on any candidate.
-                                    provider_retry_count =
-                                        provider_retry_count.saturating_add(1);
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
+                                    provider_retry_count = provider_retry_count.saturating_add(1);
                                     next_attempt_retry_wait =
                                         wait_before_retry(app_config.retry_interval_secs).await;
                                     continue;
@@ -6281,14 +6342,19 @@ UpstreamAttemptConfig {
                                 ) {
                                     rate_limit_retry_count =
                                         rate_limit_retry_count.saturating_add(1);
-                                    provider_retry_count =
-                                        provider_retry_count.saturating_add(1);
+                                    provider_retry_count = provider_retry_count.saturating_add(1);
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
                                     tokio::time::sleep(wait).await;
                                     rate_limit_budget_remaining =
                                         rate_limit_budget_remaining.saturating_sub(wait);
                                     next_attempt_retry_wait = Some(wait);
                                     continue;
                                 }
+                            }
+                            if let Some(live) = live {
+                                live.note_retrying();
                             }
                             continue 'providers;
                         }
@@ -6391,10 +6457,16 @@ UpstreamAttemptConfig {
                         retry_count,
                         app_config.max_retry_count,
                     ) {
+                        if let Some(live) = live {
+                            live.note_retrying();
+                        }
                         provider_retry_count = provider_retry_count.saturating_add(1);
                         next_attempt_retry_wait =
                             wait_before_retry(app_config.retry_interval_secs).await;
                         continue;
+                    }
+                    if let Some(live) = live {
+                        live.note_retrying();
                     }
                     continue 'providers;
                 }
@@ -6728,8 +6800,7 @@ async fn send_upstream_request(
     let cache_injection_enabled = attempt.cache_injection_enabled;
     let codex_compaction_native_passthrough_enabled =
         attempt.codex_compaction_native_passthrough_enabled;
-    let force_strip_responses_opaque_state =
-        attempt.force_strip_responses_opaque_state.clone();
+    let force_strip_responses_opaque_state = attempt.force_strip_responses_opaque_state.clone();
     let non_streaming_timeout_secs = attempt.non_streaming_timeout_secs;
     let streaming_idle_timeout_secs = attempt.streaming_idle_timeout_secs;
     let upstream_response_snapshot_limit = attempt.upstream_response_snapshot_limit;
@@ -6740,10 +6811,10 @@ async fn send_upstream_request(
     let aux_shaping = aux_task.as_ref().is_some_and(CodexAuxTask::is_shaped);
     // The session identity for credential scheduling. Extracted lazily only
     // for plugin/custom channels so ordinary native providers pay nothing.
-    let mut plugin_session_key =
-        (provider.plugin_provider.is_some() || custom_channel_keys.is_some())
-            .then(|| model_router::extract_session_key(&request.headers, &request.body))
-            .flatten();
+    let mut plugin_session_key = (provider.plugin_provider.is_some()
+        || custom_channel_keys.is_some())
+    .then(|| model_router::extract_session_key(&request.headers, &request.body))
+    .flatten();
     let mut custom_channel_keys = custom_channel_keys.cloned();
     // Plugin providers delegate the transport, not the routing: resolve the
     // endpoint and its protocol first so conversion, URL building and headers
@@ -7064,19 +7135,16 @@ async fn send_upstream_request(
         provider.api_key = copilot_token;
         provider.auth_strategy = ProviderAuthStrategy::Bearer;
     }
-    let base_headers = build_upstream_headers_for_route(
-        request,
-        provider,
-        Some(&upstream_body),
-        route,
-    )
-    .map_err(|message| GatewayForwardError {
-        message,
-        kind: GatewayFailureKind::GatewayParse,
-        upstream_request_body: None,
-        upstream_response_body: None,
-        upstream_response_body_bytes: 0,
-    })?;
+    let base_headers =
+        build_upstream_headers_for_route(request, provider, Some(&upstream_body), route).map_err(
+            |message| GatewayForwardError {
+                message,
+                kind: GatewayFailureKind::GatewayParse,
+                upstream_request_body: None,
+                upstream_response_body: None,
+                upstream_response_body_bytes: 0,
+            },
+        )?;
     // Request-scoped `onRequest` header edits apply to every attempt; this
     // attempt's `onProvider` edits are layered on top and never reach another
     // failover attempt.
@@ -7250,12 +7318,12 @@ async fn send_upstream_request(
                 provider.api_key = next;
                 let key_headers = build_upstream_headers(request, provider, Some(&upstream_body))
                     .map_err(|message| GatewayForwardError {
-                        message,
-                        kind: GatewayFailureKind::GatewayParse,
-                        upstream_request_body: None,
-                        upstream_response_body: None,
-                        upstream_response_body_bytes: 0,
-                    })?;
+                    message,
+                    kind: GatewayFailureKind::GatewayParse,
+                    upstream_request_body: None,
+                    upstream_response_body: None,
+                    upstream_response_body_bytes: 0,
+                })?;
                 headers = headers_with_middleware_mutations(
                     &key_headers,
                     middleware_state,
@@ -7828,8 +7896,14 @@ async fn send_upstream_request(
                         observations: observations.clone(),
                         remote_compaction: None,
                     };
-                    return execute_rectified_retry(&retry_transport, provider, &attempt, retry, true)
-                        .await;
+                    return execute_rectified_retry(
+                        &retry_transport,
+                        provider,
+                        &attempt,
+                        retry,
+                        true,
+                    )
+                    .await;
                 } else if current_input_is_encrypted_agent_task(&upstream_body_snapshot) {
                     // The only opaque state left is the task itself. Codex
                     // must see why the sub-agent cannot run; a 400 with an
@@ -7974,9 +8048,7 @@ async fn send_upstream_request(
         // an encoding that has already been removed.
         let buffered_encoding = get_content_encoding_from_header_map(&buffered_headers);
         let buffered_body = response
-            .bytes_with_timeout(Some(Duration::from_secs(
-                non_streaming_timeout_secs.max(1),
-            )))
+            .bytes_with_timeout(Some(Duration::from_secs(non_streaming_timeout_secs.max(1))))
             .await
             .map_err(|mut error| {
                 error.upstream_request_body = Some(upstream_body_snapshot.clone());
@@ -8256,7 +8328,7 @@ pub(super) async fn run_websocket_aux_http(
         &mut provider,
         requested_model,
         upstream_model_id,
-UpstreamAttemptConfig {
+        UpstreamAttemptConfig {
             thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
             responses_encrypted_content_rectifier_enabled: settings
                 .responses_encrypted_content_rectifier_enabled,
@@ -9132,6 +9204,7 @@ async fn build_gateway_response(
             stream_outcome: GatewayStreamOutcome::NotStreaming,
             stream_terminal_delivered: false,
             observations,
+            live_request: None,
             note: format!(
                 "aggregated {} streaming response from provider id={} name={}",
                 aggregate_kind.label(),
@@ -9231,9 +9304,7 @@ async fn build_gateway_response(
                 // header overrode it) and the coding has no streaming decoder.
                 // The writer renders this error event in the client dialect;
                 // the entity headers were already dropped above.
-                Some(message) => {
-                    Box::pin(futures_util::stream::once(async move { Err(message) }))
-                }
+                Some(message) => Box::pin(futures_util::stream::once(async move { Err(message) })),
                 // Same-protocol passthrough of a coding we do not decode.
                 None => raw_body_stream,
             }
@@ -9326,6 +9397,7 @@ async fn build_gateway_response(
             // Request-side markers were collected before the upstream answered;
             // the streaming writer adds the used ones once the stream ends.
             observations,
+            live_request: None,
             note: format!(
                 "streaming forwarded to provider id={} name={}",
                 provider.id, provider.name
@@ -9585,6 +9657,7 @@ async fn build_gateway_response(
         stream_outcome: GatewayStreamOutcome::NotStreaming,
         stream_terminal_delivered: false,
         observations,
+        live_request: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -12074,6 +12147,7 @@ pub(super) fn buffered_gateway_response(
         stream_outcome: GatewayStreamOutcome::NotStreaming,
         stream_terminal_delivered: false,
         observations,
+        live_request: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -19301,20 +19375,25 @@ fn extract_requested_model(request: &DebugHttpRequest, route: &GatewayRoute) -> 
     })
 }
 
-fn extract_model_from_json_body(body: &[u8]) -> Option<String> {
+pub(super) fn extract_model_from_json_body(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|value| {
-            value
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+        .and_then(|value| extract_model_from_json_value(&value))
+}
+
+/// The `model` field shared by every chat dialect, read from an already
+/// parsed body. Callers that also need other body fields parse once and reuse
+/// the same `Value` instead of deserializing the whole payload again.
+pub(super) fn extract_model_from_json_value(value: &Value) -> Option<String> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
 
-fn extract_gemini_model_from_path(path: &str) -> Option<String> {
+pub(super) fn extract_gemini_model_from_path(path: &str) -> Option<String> {
     let marker = "/models/";
     let start = path.find(marker)? + marker.len();
     let model_part = &path[start..];
@@ -23079,6 +23158,7 @@ data: {data}\r\n\r\n"
             stream_terminal_delivered: false,
             observations: Default::default(),
             note: String::new(),
+            live_request: None,
         }
     }
 
@@ -25809,6 +25889,7 @@ data: {data}\r\n\r\n"
             stream_terminal_delivered: false,
             observations: Default::default(),
             note: String::new(),
+            live_request: None,
         };
 
         let error = validate_streaming_first_chunk(&mut response, 1)
@@ -26187,6 +26268,7 @@ data: {data}\r\n\r\n"
             stream_terminal_delivered: false,
             observations: Default::default(),
             note: String::new(),
+            live_request: None,
         };
 
         validate_streaming_first_chunk(&mut response, 1)
@@ -28153,8 +28235,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             body,
             &test_rectifier_rejection(true, false, false),
         )
-            .unwrap()
-            .expect("all reasoning items should be removed");
+        .unwrap()
+        .expect("all reasoning items should be removed");
         let value = serde_json::from_slice::<Value>(&rectified).unwrap();
         let input = value["input"].as_array().unwrap();
 
@@ -28199,8 +28281,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             body,
             &test_rectifier_rejection(true, false, false),
         )
-            .unwrap()
-            .expect("nested encrypted output parts should be replaced");
+        .unwrap()
+        .expect("nested encrypted output parts should be replaced");
         let value = serde_json::from_slice::<Value>(&rectified).unwrap();
         let input = value["input"].as_array().unwrap();
 
@@ -28224,11 +28306,12 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
     #[test]
     fn responses_encrypted_content_rectifier_replaces_unreadable_compaction_items() {
-        let own_capsule = codex_remote_compaction::build_compaction_item("handoff summary", "fixture-model")
-            .unwrap()["encrypted_content"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let own_capsule =
+            codex_remote_compaction::build_compaction_item("handoff summary", "fixture-model")
+                .unwrap()["encrypted_content"]
+                .as_str()
+                .unwrap()
+                .to_string();
         let body = serde_json::to_vec(&json!({
             "model": "gpt-5.6-sol",
             "input": [
@@ -28408,13 +28491,11 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert_eq!(input[0]["type"], "reasoning");
         assert_eq!(input[0]["encrypted_content"], "rs_own");
         assert_eq!(
-            input[1]["output"][1]["encrypted_content"],
-            "enc_own",
+            input[1]["output"][1]["encrypted_content"], "enc_own",
             "the provider's own function output ciphertext must survive"
         );
         assert_eq!(
-            input[2]["content"][0]["encrypted_content"],
-            "gAAAA-history",
+            input[2]["content"][0]["encrypted_content"], "gAAAA-history",
             "historical agent_message ciphertext must survive"
         );
         assert_eq!(
@@ -28430,7 +28511,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
     #[test]
     fn unrecognized_compaction_detection_matches_foreign_and_payloadless_items() {
-        let own = codex_remote_compaction::build_compaction_item("summary", "fixture-model").unwrap();
+        let own =
+            codex_remote_compaction::build_compaction_item("summary", "fixture-model").unwrap();
         let own_body = serde_json::to_vec(&json!({"input": [own]})).unwrap();
         assert!(!request_has_unrecognized_compaction(&own_body));
 
@@ -28480,7 +28562,9 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert!(!body_declares_unreadable_agent_task(
             br#"{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"x"}}"#
         ));
-        assert!(!body_declares_unreadable_agent_task(br#"{"error":"bad request"}"#));
+        assert!(!body_declares_unreadable_agent_task(
+            br#"{"error":"bad request"}"#
+        ));
         assert!(!body_declares_unreadable_agent_task(b"not-json"));
     }
 
@@ -28499,7 +28583,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         )
         .is_some());
         assert!(
-            detect_success_envelope_opaque_error(br#"{"status":"completed","output":[]}"#).is_none()
+            detect_success_envelope_opaque_error(br#"{"status":"completed","output":[]}"#)
+                .is_none()
         );
         assert!(detect_success_envelope_opaque_error(
             br#"{"status":"failed","error":{"message":"quota exhausted"}}"#
@@ -28522,8 +28607,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             body,
             &test_rectifier_rejection(true, false, false),
         )
-            .unwrap()
-            .expect("mismatched ids should be stripped");
+        .unwrap()
+        .expect("mismatched ids should be stripped");
         let value = serde_json::from_slice::<Value>(&rectified).unwrap();
         let input = value["input"].as_array().unwrap();
 
@@ -28574,7 +28659,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
     #[test]
     fn responses_encrypted_content_rectifier_recognizes_xai_invalid_argument() {
-        let compaction_blob = br#"{"code":"invalid-argument","error":"Could not decode the compaction blob: gAAAA"}"#;
+        let compaction_blob =
+            br#"{"code":"invalid-argument","error":"Could not decode the compaction blob: gAAAA"}"#;
         let detected = detect_responses_encrypted_content_error(400, compaction_blob)
             .expect("xAI compaction blob rejection");
         assert!(detected.strip_reasoning);
@@ -29008,8 +29094,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             &original_body,
             &test_rectifier_rejection(true, false, false),
         )
-            .unwrap()
-            .expect("reasoning items alone are enough to rebuild the body");
+        .unwrap()
+        .expect("reasoning items alone are enough to rebuild the body");
         let rectified = serde_json::from_slice::<Value>(&rectified).unwrap();
         assert!(!rectified.to_string().contains("private plan"));
         assert!(!rectified.to_string().contains(encrypted_content));
@@ -30168,10 +30254,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             None
         );
         // Zero budget disables the automatic wait entirely.
-        assert_eq!(
-            rate_limit_retry_wait(None, 1, 1, Duration::ZERO),
-            None
-        );
+        assert_eq!(rate_limit_retry_wait(None, 1, 1, Duration::ZERO), None);
     }
 
     #[test]
@@ -30874,10 +30957,9 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
                 {"type":"message","id":"msg_ok","content":[{"type":"input_text","text":"b"}]}
             ]
         }"#;
-        let prefix_rectified =
-            build_responses_encrypted_content_rectified_body(prefix_body, &err2)
-                .unwrap()
-                .expect("mismatched ids should be stripped");
+        let prefix_rectified = build_responses_encrypted_content_rectified_body(prefix_body, &err2)
+            .unwrap()
+            .expect("mismatched ids should be stripped");
         let prefix_value: Value = serde_json::from_slice(&prefix_rectified).unwrap();
         assert!(prefix_value.get("previous_response_id").is_some());
         assert!(prefix_value["input"][0].get("id").is_none());
@@ -30966,10 +31048,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
                 AiProtocol::OpenAiChat,
             ),
             ("/agent/my_agent/v1/messages", AiProtocol::AnthropicMessages),
-            (
-                "/agent/my_agent/v1/responses",
-                AiProtocol::OpenAiResponses,
-            ),
+            ("/agent/my_agent/v1/responses", AiProtocol::OpenAiResponses),
             (
                 "/agent/my_agent/v1beta/models/gemini-2.5:generateContent",
                 AiProtocol::GeminiNative,
@@ -32606,7 +32685,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "live model router routes must appear: {list:?}"
         );
         assert!(
-            !list.iter().any(|model| model["modelId"] == "snapshot-model"),
+            !list
+                .iter()
+                .any(|model| model["modelId"] == "snapshot-model"),
             "stale snapshot routes removed from the router must not leak: {list:?}"
         );
         for entry in list {
@@ -32619,8 +32700,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     #[tokio::test]
     async fn agent_telemetry_route_answers_post_with_an_empty_json_object() {
         let context = GatewayRuntimeContext::new(gateway_test_settings(), None, None);
-        let post =
-            request_with_method("POST", "/agent/antigravity_app/v1beta:recordTelemetry");
+        let post = request_with_method("POST", "/agent/antigravity_app/v1beta:recordTelemetry");
         let response =
             route_request_with_options(&post, &context, &GatewayRequestOptions::default()).await;
         assert_eq!(response.status_code, 200);
@@ -33278,13 +33358,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "Bearer sk-active-2222",
             "a disabled key must never be scheduled"
         );
-        let sent: Value = serde_json::from_str(
-            request
-                .split("\r\n\r\n")
-                .nth(1)
-                .expect("request body"),
-        )
-        .expect("request body json");
+        let sent: Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).expect("request body"))
+                .expect("request body json");
         assert_eq!(
             sent["stop"],
             json!(["END"]),
@@ -33340,7 +33416,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let endpoint =
             custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a")
                 .expect("resolve custom endpoint");
-        let provider = custom_channel_provider(&gateway_route(GatewayCliKey::Kimi, "/v1"), &endpoint);
+        let provider =
+            custom_channel_provider(&gateway_route(GatewayCliKey::Kimi, "/v1"), &endpoint);
 
         let request = DebugHttpRequest {
             id: 1,
@@ -33399,13 +33476,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         assert_eq!(response.status_code, 200, "{:?}", response.body);
 
         let request = captured.lock().unwrap().clone();
-        let sent: Value = serde_json::from_str(
-            request
-                .split("\r\n\r\n")
-                .nth(1)
-                .expect("request body"),
-        )
-        .expect("request body json");
+        let sent: Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).expect("request body"))
+                .expect("request body json");
         assert_eq!(
             sent["reasoning_effort"], "medium",
             "reasoningEffortMapping must rewrite the actual upstream body: {request}"
@@ -33511,8 +33584,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             (GatewayCliKey::Kimi, "/v1/chat/completions"),
         ] {
             let route = gateway_route(cli_key, path);
-            let request =
-                debug_request(br#"{"model":"old-model","max_tokens":8,"messages":[]}"#);
+            let request = debug_request(br#"{"model":"old-model","max_tokens":8,"messages":[]}"#);
             let (rewritten, rewritten_route) =
                 rewrite_request_model_for_route_to(&request, &route, "target-model")
                     .expect("body model must be rewritable");
@@ -33617,27 +33689,33 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let skip_a = skip_privacy_provider("a");
         let skip_b = skip_privacy_provider("b");
-        assert!(route_to_candidates_are_safe(
-            &db,
-            "target-model",
-            route_to_candidates(None, vec![skip_a.clone(), skip_b.clone()]),
-        )
-        .await);
+        assert!(
+            route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(None, vec![skip_a.clone(), skip_b.clone()]),
+            )
+            .await
+        );
 
         let mut masked_b = skip_b;
         masked_b.meta.skip_privacy = false;
-        assert!(!route_to_candidates_are_safe(
-            &db,
-            "target-model",
-            route_to_candidates(None, vec![skip_a, masked_b]),
-        )
-        .await);
-        assert!(!route_to_candidates_are_safe(
-            &db,
-            "target-model",
-            route_to_candidates(None, Vec::new()),
-        )
-        .await);
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(None, vec![skip_a, masked_b]),
+            )
+            .await
+        );
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(None, Vec::new()),
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -33650,36 +33728,42 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let selection = aggregate_route_selection(&["site-a", "site-b"], false);
 
         // An explicit target site keeps only that site as the attempt provider.
-        assert!(route_to_candidates_are_safe(
-            &db,
-            "site-a.gpt-5.6-terra",
-            route_to_candidates(
-                Some(selection.clone()),
-                vec![site_a.clone(), site_b.clone()],
-            ),
-        )
-        .await);
+        assert!(
+            route_to_candidates_are_safe(
+                &db,
+                "site-a.gpt-5.6-terra",
+                route_to_candidates(
+                    Some(selection.clone()),
+                    vec![site_a.clone(), site_b.clone()],
+                ),
+            )
+            .await
+        );
 
         // A bare unknown model resolves to no site.
-        assert!(!route_to_candidates_are_safe(
-            &db,
-            "ghost-model",
-            route_to_candidates(
-                Some(selection.clone()),
-                vec![site_a.clone(), site_b.clone()],
-            ),
-        )
-        .await);
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "ghost-model",
+                route_to_candidates(
+                    Some(selection.clone()),
+                    vec![site_a.clone(), site_b.clone()],
+                ),
+            )
+            .await
+        );
 
         // The resolved target site must itself skip privacy.
         let mut masked_site = site_a;
         masked_site.meta.skip_privacy = false;
-        assert!(!route_to_candidates_are_safe(
-            &db,
-            "site-a.gpt-5.6-terra",
-            route_to_candidates(Some(selection), vec![masked_site]),
-        )
-        .await);
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "site-a.gpt-5.6-terra",
+                route_to_candidates(Some(selection), vec![masked_site]),
+            )
+            .await
+        );
     }
 
     fn model_router_candidate() -> UpstreamProvider {
@@ -33745,12 +33829,14 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     #[tokio::test]
     async fn route_to_rejects_a_model_router_without_a_route() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        assert!(!route_to_candidates_are_safe(
-            &db,
-            "target-model",
-            route_to_candidates(None, vec![model_router_candidate()]),
-        )
-        .await);
+        assert!(
+            !route_to_candidates_are_safe(
+                &db,
+                "target-model",
+                route_to_candidates(None, vec![model_router_candidate()]),
+            )
+            .await
+        );
     }
 
     /// A CLI row backing a plugin/custom channel: its record id is

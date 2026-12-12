@@ -1,4 +1,5 @@
 import React from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { Checkbox, DatePicker, Dropdown, Empty, Input, Modal, Pagination, Select, Table } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -23,6 +24,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import {
   exportProxyGatewayRequestLogDetail,
+  getProxyGatewayLiveRequests,
   getProxyGatewayRequestLogDetail,
   getProxyGatewaySessionRebuildProgress,
   getProxyGatewayUsageTools,
@@ -30,6 +32,8 @@ import {
   startProxyGatewaySessionRebuild,
   listProxyGatewayRequestLogs,
   type GatewayDynamicUsageTool,
+  type GatewayLiveRequestItem,
+  type GatewayLiveRequestPhase,
   type GatewaySessionRebuildProgress,
   type GatewayUsageTool,
   type GatewayUsageToolFilter,
@@ -72,6 +76,12 @@ import {
   stringifyDetailValue,
   type GatewayRequestRangeSelection,
 } from '../utils/gatewayFormatters';
+import {
+  filterLiveRequests,
+  formatLiveElapsedDuration,
+  mergeLiveAndLoggedRequests,
+  type GatewayRequestTableRow,
+} from '../utils/gatewayLiveRequests';
 import GatewayRequestPrivacyBlock from './GatewayRequestPrivacyBlock';
 import styles from './GatewayRequestsView.module.less';
 
@@ -111,7 +121,16 @@ const REWRITE_KIND_LABEL_KEYS: Record<string, string> = {
 const EXPORT_NOTICE_DURATION_MS = 3000;
 /** A rebuild is minutes long; one second keeps the phase label responsive. */
 const REBUILD_POLL_INTERVAL_MS = 1000;
+/** Drives the elapsed-time cell of in-flight rows while they are visible. */
+const LIVE_ELAPSED_TICK_MS = 1000;
 const EXCLUDE_MODEL_LIST_STORAGE_KEY = 'gateway.requests.excludeModelList';
+
+const LIVE_PHASE_BADGE_CLASS: Record<GatewayLiveRequestPhase, string> = {
+  connecting: styles.liveStatusConnecting,
+  waiting: styles.liveStatusWaiting,
+  streaming: styles.liveStatusStreaming,
+  retrying: styles.liveStatusRetrying,
+};
 
 const readExcludeModelListPreference = (): boolean => {
   try {
@@ -353,6 +372,11 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
   const [importRefreshRevision, setImportRefreshRevision] = React.useState(0);
   const [logs, setLogs] = React.useState<GatewayRequestLogItem[]>([]);
   const [total, setTotal] = React.useState(0);
+  const [liveRequests, setLiveRequests] = React.useState<GatewayLiveRequestItem[]>([]);
+  const [liveNowMs, setLiveNowMs] = React.useState(() => Date.now());
+  const [documentVisible, setDocumentVisible] = React.useState(
+    () => document.visibilityState !== 'hidden',
+  );
   const [selectedTraceId, setSelectedTraceId] = React.useState<string | null>(null);
   const [detail, setDetail] = React.useState<GatewayRequestLogDetail | null>(null);
   const [activeDetailTab, setActiveDetailTab] = React.useState<RequestDetailTabKey>('record');
@@ -387,6 +411,31 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     [t, i18n.language, dynamicTools],
   );
 
+  // The live snapshot is filtered client-side because it is not a backend
+  // query: it is the full set of running requests, and the same filter bar
+  // must hide rows that a fresh query would not return.
+  const visibleLiveRequests = React.useMemo(
+    () => filterLiveRequests(liveRequests, filters, appliedRange, liveNowMs),
+    [appliedRange, filters, liveNowMs, liveRequests],
+  );
+  const tableRows = React.useMemo(
+    () => mergeLiveAndLoggedRequests(visibleLiveRequests, logs, page),
+    [visibleLiveRequests, logs, page],
+  );
+  const activeLiveCount = visibleLiveRequests.length;
+
+  React.useEffect(() => {
+    // Live rows are merged into the first page only; on later pages there is
+    // no elapsed time on screen, so the per-second tick would only re-render
+    // the whole table for nothing.
+    if (!documentVisible || activeLiveCount === 0 || page !== 1) {
+      return undefined;
+    }
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => setLiveNowMs(Date.now()), LIVE_ELAPSED_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [activeLiveCount, documentVisible, page]);
+
   // Plugin CLIs are discovered from the usage store. A failed read keeps the
   // built-in options only and never blocks the request list.
   React.useEffect(() => {
@@ -402,6 +451,56 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       disposed = true;
     };
   }, [refreshKey]);
+
+  // In-flight rows have two sources: a snapshot on mount (opening the page
+  // while requests are already running must not wait for the next event) and
+  // the backend's change event. Both carry the same shape, so the event simply
+  // replaces the snapshot. A failed read keeps whatever is on screen.
+  React.useEffect(() => {
+    let disposed = false;
+    let receivedEvent = false;
+    let unlisten: (() => void) | null = null;
+
+    void getProxyGatewayLiveRequests()
+      .then((items) => {
+        // An event that already arrived is newer than this snapshot; do not
+        // overwrite it with the mount-time read.
+        if (!disposed && !receivedEvent) {
+          setLiveRequests(items);
+        }
+      })
+      .catch(() => {
+        // The change event still keeps the list current once requests start.
+      });
+
+    void listen<GatewayLiveRequestItem[]>('gateway-live-requests-changed', (event) => {
+      if (!disposed) {
+        receivedEvent = true;
+        setLiveRequests(Array.isArray(event.payload) ? event.payload : []);
+      }
+    }).then((disposeListener) => {
+      if (disposed) {
+        disposeListener();
+      } else {
+        unlisten = disposeListener;
+      }
+    }).catch(() => {
+      // The mount snapshot and manual refresh still work without the event.
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  React.useEffect(() => {
+    const onVisibilityChange = () => {
+      setDocumentVisible(document.visibilityState !== 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   const clearExportNoticeTimer = React.useCallback(() => {
     if (exportNoticeTimerRef.current) {
@@ -1134,17 +1233,106 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     return <CollapsiblePre content={detail.response_body} fallback={detailEmptyMessage} />;
   };
 
-  const columns: ColumnsType<GatewayRequestLogItem> = [
+  const liveCliLabel = (live: GatewayLiveRequestItem) => {
+    if (live.app_type?.startsWith('agent:')) {
+      return formatGatewayUsageToolLabel(
+        t,
+        i18n.language,
+        'agent',
+        live.app_type,
+        dynamicToolsByKey,
+      );
+    }
+    if (live.cli_key) {
+      return formatGatewayUsageToolLabel(t, i18n.language, live.cli_key, null, dynamicToolsByKey);
+    }
+    return live.app_type?.trim() || '-';
+  };
+
+  const liveProviderLabel = (live: GatewayLiveRequestItem) =>
+    live.provider_name || live.provider_id || t('gateway.page.requests.liveRouting');
+
+  // Literal `t()` calls keep every phase key visible to `scripts/i18n-keys.mjs`
+  // (a cross-file key map is invisible to it and can later be pruned).
+  const livePhaseLabel = (phase: GatewayLiveRequestPhase) => {
+    switch (phase) {
+      case 'connecting':
+        return t('gateway.page.requests.livePhase.connecting');
+      case 'waiting':
+        return t('gateway.page.requests.livePhase.waiting');
+      case 'streaming':
+        return t('gateway.page.requests.livePhase.streaming');
+      case 'retrying':
+        return t('gateway.page.requests.livePhase.retrying');
+      default:
+        return t('gateway.page.requests.livePhase.connecting');
+    }
+  };
+
+  const livePhaseHint = (phase: GatewayLiveRequestPhase) => {
+    switch (phase) {
+      case 'connecting':
+        return t('gateway.page.requests.livePhaseHint.connecting');
+      case 'waiting':
+        return t('gateway.page.requests.livePhaseHint.waiting');
+      case 'streaming':
+        return t('gateway.page.requests.livePhaseHint.streaming');
+      case 'retrying':
+        return t('gateway.page.requests.livePhaseHint.retrying');
+      default:
+        return t('gateway.page.requests.livePhaseHint.connecting');
+    }
+  };
+
+  const renderLiveStatus = (live: GatewayLiveRequestItem) => {
+    const phaseLabel = livePhaseLabel(live.phase);
+    const phaseElapsed = formatLiveElapsedDuration(live.phase_started_at_ms, liveNowMs);
+    const tooltipParts = [
+      livePhaseHint(live.phase),
+      t('gateway.page.requests.livePhaseElapsed', { elapsed: phaseElapsed }),
+    ];
+    if (live.attempt_count > 1) {
+      tooltipParts.push(t('gateway.page.requests.liveAttempt', { count: live.attempt_count }));
+    }
+    return (
+      <span
+        className={joinClassNames(styles.liveStatusBadge, LIVE_PHASE_BADGE_CLASS[live.phase])}
+        title={tooltipParts.join(' · ')}
+      >
+        <span className={joinClassNames(styles.liveDot, styles.liveDotBreathing)} aria-hidden="true" />
+        {phaseLabel}
+      </span>
+    );
+  };
+
+  const columns: ColumnsType<GatewayRequestTableRow> = [
     {
       title: t('gateway.page.requests.columns.time'),
       dataIndex: 'created_at',
       width: 170,
-      render: (value: string) => formatDateTime(value),
+      render: (_, row) => row.kind === 'live'
+        ? formatDateTime(new Date(row.live.started_at_ms).toISOString())
+        : formatDateTime(row.logged.created_at),
     },
     {
       title: t('gateway.page.requests.columns.provider'),
       dataIndex: 'provider_name',
-      render: (_, record) => {
+      render: (_, row) => {
+        if (row.kind === 'live') {
+          const live = row.live;
+          return (
+            <div className={styles.tableMainCell}>
+              <strong title={liveProviderLabel(live)}>{liveProviderLabel(live)}</strong>
+              <small>
+                {live.request_kind === 'websocket_warmup'
+                  ? `${t('gateway.page.requests.websocket.warmup')} · `
+                  : ''}
+                {liveCliLabel(live)}
+              </small>
+            </div>
+          );
+        }
+        const record = row.logged;
         // `WS` and `回退 HTTP` are badges in the request column now. Keeping the
         // old `WS ·` prefix here made fallback rows read "WS · … 回退 HTTP",
         // claiming a transport those requests never obtained.
@@ -1159,87 +1347,127 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: t('gateway.page.requests.columns.request'),
       dataIndex: 'requested_model',
-      render: (_, record) => (
-        <div className={styles.tableMainCell}>
-          {(() => {
-            const requestDisplay = deriveGatewayRequestDisplay(record);
-            const requestDisplayTitle = record.data_source === 'session' && !requestDisplay.modelApplicable
-              ? t('gateway.page.requests.localSession')
-              : requestDisplay.titleKey ? t(requestDisplay.titleKey) : requestDisplay.modelText;
-            const tierLabel = serviceTierLabel(record.service_tier);
-            const compactionLabelKey = compactionModeKey(record.compaction_mode);
-            const transportBadgeKey = gatewayTransportBadgeKey(record);
-            const toolBadges = nativeToolBadges(record.native_tools_used);
-            // The badges share one tooltip: the full list in the user's own
-            // words, not the wire-level kind ids.
-            const toolBadgeTitle = toolBadges.labels.length > 0
-              ? t('gateway.page.requests.nativeTools.hint', {
-                  tools: toolBadges.labels.map((labelKey) => t(labelKey)).join(', '),
-                })
-              : undefined;
-            return (
-              <>
-                <div className={styles.modelTitle} title={formatModelQualifiers(requestDisplayTitle, [record.reasoning_effort, tierLabel])}>
-                  <strong>{requestDisplayTitle}</strong>
-                  {requestDisplay.modelApplicable && record.reasoning_effort ? (
-                    <span className={styles.modelEffort} title={t('gateway.page.requests.effortHint')}>
-                      ({record.reasoning_effort})
-                    </span>
-                  ) : null}
-                  {requestDisplay.modelApplicable && tierLabel ? (
-                    <span className={styles.modelBadge} title={t('gateway.page.requests.serviceTierHint')}>
-                      {tierLabel}
-                    </span>
-                  ) : null}
-                  {compactionLabelKey ? (
-                    <span className={styles.modelBadge} title={t('gateway.page.requests.compaction.hint')}>
-                      {t(compactionLabelKey)}
-                    </span>
-                  ) : null}
-                  {record.aux_task ? (
-                    <span className={styles.modelBadge} title={t('gateway.page.requests.auxTask.hint')}>
-                      {t(AUX_TASK_LABEL_KEYS[record.aux_task])}
-                    </span>
-                  ) : null}
-                  {transportBadgeKey ? (
-                    <span className={styles.modelBadge} title={t('gateway.page.requests.transportHint')}>
-                      {t(transportBadgeKey)}
-                    </span>
-                  ) : null}
-                  {toolBadges.keys.map((badgeKey) => (
-                    <span key={badgeKey} className={styles.modelBadge} title={toolBadgeTitle}>
-                      {t(badgeKey)}
-                    </span>
-                  ))}
-                  {toolBadges.hiddenCount > 0 ? (
-                    <span className={styles.modelBadge} title={toolBadgeTitle}>
-                      {t('gateway.page.requests.nativeTools.more', { count: toolBadges.hiddenCount })}
-                    </span>
-                  ) : null}
-                </div>
-                <small title={record.usage_metadata?.incomplete ? t('gateway.page.requests.nativeUsage.incompleteHint') : undefined}>
-                  {requestDisplay.kind === 'model' || record.data_source === 'session'
-                    ? t('gateway.page.requests.tokensShort', {
-                        input: formatCompactInteger(record.input_tokens),
-                        output: formatCompactInteger(record.output_tokens),
-                        cache: formatCompactInteger(record.cache_read_tokens + record.cache_creation_tokens),
-                      })
-                    : requestLineText(record, t('gateway.page.requests.requestPathUnavailable'))}
-                  {record.usage_metadata?.incomplete ? ` · ${t('gateway.page.requests.nativeUsage.incomplete')}` : ''}
-                  {record.extra_tokens ? ` · ${t('gateway.page.requests.nativeUsage.extraShort', { value: formatCompactInteger(record.extra_tokens) })}` : ''}
-                </small>
-              </>
-            );
-          })()}
-        </div>
-      ),
+      render: (_, row) => {
+        if (row.kind === 'live') {
+          const live = row.live;
+          const liveModel = live.requested_model || live.upstream_model || null;
+          const livePath = requestLineText(live, '');
+          const displayTitle = liveModel || livePath || t('gateway.page.requests.liveRouting');
+          const tierLabel = serviceTierLabel(live.service_tier);
+          return (
+            <div className={styles.tableMainCell}>
+              <div
+                className={styles.modelTitle}
+                title={formatModelQualifiers(displayTitle, [live.reasoning_effort, tierLabel])}
+              >
+                <strong>{displayTitle}</strong>
+                {liveModel && live.reasoning_effort ? (
+                  <span className={styles.modelEffort} title={t('gateway.page.requests.effortHint')}>
+                    ({live.reasoning_effort})
+                  </span>
+                ) : null}
+                {liveModel && tierLabel ? (
+                  <span className={styles.modelBadge} title={t('gateway.page.requests.serviceTierHint')}>
+                    {tierLabel}
+                  </span>
+                ) : null}
+                {live.transport === 'websocket' ? (
+                  <span className={styles.modelBadge} title={t('gateway.page.requests.transportHint')}>
+                    {t('gateway.page.requests.websocket.badge')}
+                  </span>
+                ) : null}
+              </div>
+              <small>{livePath || t('gateway.page.requests.liveForwarding')}</small>
+            </div>
+          );
+        }
+        const record = row.logged;
+        return (
+          <div className={styles.tableMainCell}>
+            {(() => {
+              const requestDisplay = deriveGatewayRequestDisplay(record);
+              const requestDisplayTitle = record.data_source === 'session' && !requestDisplay.modelApplicable
+                ? t('gateway.page.requests.localSession')
+                : requestDisplay.titleKey ? t(requestDisplay.titleKey) : requestDisplay.modelText;
+              const tierLabel = serviceTierLabel(record.service_tier);
+              const compactionLabelKey = compactionModeKey(record.compaction_mode);
+              const transportBadgeKey = gatewayTransportBadgeKey(record);
+              const toolBadges = nativeToolBadges(record.native_tools_used);
+              // The badges share one tooltip: the full list in the user's own
+              // words, not the wire-level kind ids.
+              const toolBadgeTitle = toolBadges.labels.length > 0
+                ? t('gateway.page.requests.nativeTools.hint', {
+                    tools: toolBadges.labels.map((labelKey) => t(labelKey)).join(', '),
+                  })
+                : undefined;
+              return (
+                <>
+                  <div className={styles.modelTitle} title={formatModelQualifiers(requestDisplayTitle, [record.reasoning_effort, tierLabel])}>
+                    <strong>{requestDisplayTitle}</strong>
+                    {requestDisplay.modelApplicable && record.reasoning_effort ? (
+                      <span className={styles.modelEffort} title={t('gateway.page.requests.effortHint')}>
+                        ({record.reasoning_effort})
+                      </span>
+                    ) : null}
+                    {requestDisplay.modelApplicable && tierLabel ? (
+                      <span className={styles.modelBadge} title={t('gateway.page.requests.serviceTierHint')}>
+                        {tierLabel}
+                      </span>
+                    ) : null}
+                    {compactionLabelKey ? (
+                      <span className={styles.modelBadge} title={t('gateway.page.requests.compaction.hint')}>
+                        {t(compactionLabelKey)}
+                      </span>
+                    ) : null}
+                    {record.aux_task ? (
+                      <span className={styles.modelBadge} title={t('gateway.page.requests.auxTask.hint')}>
+                        {t(AUX_TASK_LABEL_KEYS[record.aux_task])}
+                      </span>
+                    ) : null}
+                    {transportBadgeKey ? (
+                      <span className={styles.modelBadge} title={t('gateway.page.requests.transportHint')}>
+                        {t(transportBadgeKey)}
+                      </span>
+                    ) : null}
+                    {toolBadges.keys.map((badgeKey) => (
+                      <span key={badgeKey} className={styles.modelBadge} title={toolBadgeTitle}>
+                        {t(badgeKey)}
+                      </span>
+                    ))}
+                    {toolBadges.hiddenCount > 0 ? (
+                      <span className={styles.modelBadge} title={toolBadgeTitle}>
+                        {t('gateway.page.requests.nativeTools.more', { count: toolBadges.hiddenCount })}
+                      </span>
+                    ) : null}
+                  </div>
+                  <small title={record.usage_metadata?.incomplete ? t('gateway.page.requests.nativeUsage.incompleteHint') : undefined}>
+                    {requestDisplay.kind === 'model' || record.data_source === 'session'
+                      ? t('gateway.page.requests.tokensShort', {
+                          input: formatCompactInteger(record.input_tokens),
+                          output: formatCompactInteger(record.output_tokens),
+                          cache: formatCompactInteger(record.cache_read_tokens + record.cache_creation_tokens),
+                        })
+                      : requestLineText(record, t('gateway.page.requests.requestPathUnavailable'))}
+                    {record.usage_metadata?.incomplete ? ` · ${t('gateway.page.requests.nativeUsage.incomplete')}` : ''}
+                    {record.extra_tokens ? ` · ${t('gateway.page.requests.nativeUsage.extraShort', { value: formatCompactInteger(record.extra_tokens) })}` : ''}
+                  </small>
+                </>
+              );
+            })()}
+          </div>
+        );
+      },
     },
     {
       title: t('gateway.page.requests.columns.tokens'),
       dataIndex: 'total_tokens',
       width: 120,
       align: 'right',
-      render: (value: number, record) => {
+      render: (_, row) => {
+        if (row.kind === 'live') {
+          return '-';
+        }
+        const record = row.logged;
         if (!isGatewayRequestUsageApplicable(record)) {
           return '-';
         }
@@ -1250,7 +1478,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         );
         return (
           <div className={styles.tokenCell}>
-            <span>{t('gateway.page.requests.tokenTotalCell', { value: formatInteger(value) })}</span>
+            <span>{t('gateway.page.requests.tokenTotalCell', { value: formatInteger(record.total_tokens) })}</span>
             <small>{hitRate == null
               ? '-'
               : t('gateway.page.requests.cacheHitCell', { rate: formatCacheHitRate(hitRate) })}</small>
@@ -1263,10 +1491,24 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       dataIndex: 'duration_ms',
       width: 148,
       align: 'right',
-      render: (value: number, record) => {
+      render: (_, row) => {
+        if (row.kind === 'live') {
+          const live = row.live;
+          return (
+            <div className={styles.tokenCell}>
+              <small>{t('gateway.page.requests.durationFirstCell', {
+                value: live.first_token_ms != null ? formatDuration(live.first_token_ms) : '-',
+              })}</small>
+              <span>{t('gateway.page.requests.liveElapsedCell', {
+                value: formatLiveElapsedDuration(live.started_at_ms, liveNowMs),
+              })}</span>
+            </div>
+          );
+        }
+        const record = row.logged;
         if (record.data_source === 'session') {
           const firstToken = sessionFirstTokenText(record.first_token_ms);
-          const totalDuration = sessionDurationText(value);
+          const totalDuration = sessionDurationText(record.duration_ms);
           if (firstToken === '-' && totalDuration === '-') {
             return <span title={t('gateway.page.requests.sessionDurationHint')}>-</span>;
           }
@@ -1282,7 +1524,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
             <small>{t('gateway.page.requests.durationFirstCell', {
               value: record.first_token_ms != null ? formatDuration(record.first_token_ms) : '-',
             })}</small>
-            <span>{t('gateway.page.requests.durationTotalCell', { value: formatDuration(value) })}</span>
+            <span>{t('gateway.page.requests.durationTotalCell', { value: formatDuration(record.duration_ms) })}</span>
           </div>
         );
       },
@@ -1292,7 +1534,11 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       dataIndex: 'tps',
       width: 100,
       align: 'right',
-      render: (_, record) => {
+      render: (_, row) => {
+        if (row.kind === 'live') {
+          return '-';
+        }
+        const record = row.logged;
         const value = formatTps(record) ?? '-';
         if (record.data_source !== 'session') {
           return value;
@@ -1308,23 +1554,30 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       dataIndex: 'total_cost_usd',
       width: 110,
       align: 'right',
-      render: (value: string, record) =>
-        isGatewayRequestUsageApplicable(record) ? formatUsd(value, 6) : '-',
+      render: (_, row) => row.kind === 'live'
+        ? '-'
+        : isGatewayRequestUsageApplicable(row.logged) ? formatUsd(row.logged.total_cost_usd, 6) : '-',
     },
     {
       title: t('gateway.page.requests.columns.status'),
       dataIndex: 'status_code',
-      width: 90,
+      // Wide enough for the live phase badge ("Connecting" + dot) without
+      // clipping; final status codes stay right-aligned in the same column.
+      width: 110,
       align: 'right',
       ellipsis: true,
-      render: (value: number, record) => {
+      render: (_, row) => {
+        if (row.kind === 'live') {
+          return renderLiveStatus(row.live);
+        }
+        const record = row.logged;
         if (record.data_source === 'session') {
           return <span title={t('gateway.page.requests.localSessionHint')}>-</span>;
         }
         const statusKey = gatewayWebSocketStatusKey(record);
-        const statusText = statusKey ? t(statusKey) : String(value);
+        const statusText = statusKey ? t(statusKey) : String(record.status_code);
         return (
-          <span title={statusText} className={record.request_kind === 'websocket_handshake' && value === 426
+          <span title={statusText} className={record.request_kind === 'websocket_handshake' && record.status_code === 426
             ? undefined : record.success ? styles.statusCodeSuccess : styles.statusCodeError}>
             {statusText}
           </span>
@@ -1560,10 +1813,22 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
 
       <section className={styles.dataPanel}>
         <div className={styles.panelHeader}>
-          <span>
+          <div className={styles.panelTitleGroup}>
             <Network className={styles.panelIcon} size={14} aria-hidden="true" />
-            {t('gateway.page.requests.records')}
-          </span>
+            <span className={styles.panelTitle}>{t('gateway.page.requests.records')}</span>
+            <span className={styles.panelCount}>
+              {t('gateway.page.requests.totalCount', { total: formatInteger(total) })}
+            </span>
+            {activeLiveCount > 0 ? (
+              <span
+                className={styles.liveCountPill}
+                title={t('gateway.page.requests.liveInProgressCount', { count: activeLiveCount })}
+              >
+                <span className={joinClassNames(styles.liveDot, styles.liveDotBreathing)} aria-hidden="true" />
+                {t('gateway.page.requests.liveInProgressCount', { count: activeLiveCount })}
+              </span>
+            ) : null}
+          </div>
           <div className={styles.panelHeaderActions}>
             <Checkbox
               checked={Boolean(filters.exclude_model_list)}
@@ -1578,27 +1843,28 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
             >
               {t('gateway.page.requests.filters.onlyFailed')}
             </Checkbox>
-            <span className={styles.panelHeaderDivider} aria-hidden="true" />
-            <span className={styles.panelCount}>
-              {t('gateway.page.requests.totalCount', { total: formatInteger(total) })}
-            </span>
           </div>
         </div>
-        <Table
+        <Table<GatewayRequestTableRow>
           rowKey="trace_id"
           size="small"
           tableLayout="fixed"
           columns={columns}
-          dataSource={logs}
+          dataSource={tableRows}
           loading={loading}
           pagination={false}
           scroll={{ x: 960 }}
           locale={{
             emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('gateway.page.requests.empty')} />,
           }}
-          onRow={(record) => ({
-            onClick: () => void loadDetail(record.trace_id),
-          })}
+          onRow={(record) => record.kind === 'live'
+            ? {
+                className: styles.liveRow,
+                title: t('gateway.page.requests.liveRowDetailUnavailable'),
+              }
+            : {
+                onClick: () => void loadDetail(record.trace_id),
+              }}
         />
         <div className={styles.paginationBar}>
           <Pagination

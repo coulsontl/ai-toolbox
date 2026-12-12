@@ -1,4 +1,4 @@
-import type { GatewayCliKey, GatewayDynamicUsageTool, GatewayModelStats, GatewayRequestLogFilters, GatewayUsageTool, GatewayUsageToolFilter, ProxyGatewaySettings, ProxyGatewayStatus } from '@/services';
+import type { GatewayCliKey, GatewayDynamicUsageTool, GatewayModelStats, GatewayRequestKind, GatewayRequestLogFilters, GatewayUsageTool, GatewayUsageToolFilter, ProxyGatewaySettings, ProxyGatewayStatus } from '@/services';
 
 export const joinClassNames = (...classNames: Array<string | false | null | undefined>) =>
   classNames.filter(Boolean).join(' ');
@@ -437,7 +437,7 @@ export type GatewayRequestDisplayKind =
 
 export interface GatewayRequestDisplayInput {
   transport?: 'http' | 'websocket';
-  request_kind?: 'request' | 'websocket_handshake' | 'websocket_warmup';
+  request_kind?: GatewayRequestKind;
   total_tokens?: number | null;
   data_source?: string | null;
   method?: string | null;

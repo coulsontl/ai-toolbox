@@ -200,13 +200,18 @@
   color: var(--color-text-primary);
   font-size: 13px;
   font-weight: 650;
+}
 
-  > span {
-    display: inline-flex;
-    min-width: 0;
-    align-items: center;
-    gap: 6px;
-  }
+.panelTitleGroup {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.panelTitle {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .panelIcon {
@@ -242,6 +247,87 @@
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* Compact in-flight counter next to the total; the breathing dot is the only
+   motion and the pill never grows the header row. */
+.liveCountPill {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--ant-color-primary) 30%, var(--color-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ant-color-primary) 8%, transparent);
+  color: var(--ant-color-primary);
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.liveDot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.liveDotBreathing {
+  animation: gatewayLiveBreath 1.4s ease-in-out infinite;
+}
+
+/* In-flight rows only: clicking is unavailable until the request lands in the
+   log, so the pointer must not advertise an action. */
+.liveRow {
+  cursor: default;
+}
+
+.liveStatusBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--live-phase-color) 32%, var(--color-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--live-phase-color) 10%, transparent);
+  color: var(--live-phase-color);
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.liveStatusConnecting {
+  --live-phase-color: var(--ant-color-primary);
+}
+
+.liveStatusWaiting {
+  --live-phase-color: var(--color-status-warning);
+}
+
+.liveStatusStreaming {
+  --live-phase-color: var(--color-status-success);
+}
+
+.liveStatusRetrying {
+  --live-phase-color: var(--color-status-warning);
+}
+
+@keyframes gatewayLiveBreath {
+  0%,
+  100% {
+    opacity: 0.4;
+    transform: scale(0.8);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .tableMainCell {
@@ -669,8 +755,13 @@
 @media (prefers-reduced-motion: reduce) {
   .iconButton,
   .preAction,
-  .spin {
+  .spin,
+  .liveDotBreathing {
     transition: none;
     animation: none;
+  }
+
+  .liveDotBreathing {
+    opacity: 1;
   }
 }

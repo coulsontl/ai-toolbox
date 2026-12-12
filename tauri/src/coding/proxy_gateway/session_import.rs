@@ -2,6 +2,8 @@ use super::types::{
     GatewaySessionDedupeReportDto, GatewaySessionImportCli, GatewaySessionUsageImportInput,
     GatewaySessionUsageImportResult, GatewayUsageRecordedEvent, GatewayUsageTool,
     GatewayUsageToolFilter, SessionUsageGranularity, SessionUsageMetadata,
+    DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
 };
 use super::usage_parser::TokenUsage;
 use super::usage_stats::{
@@ -25,7 +27,7 @@ use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 use walkdir::WalkDir;
@@ -72,7 +74,66 @@ pub fn diagnose_session_dedupe(
     dedupe_diag::diagnose_session_dedupe(db, cli_key, limit)
 }
 
-const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// Wakes the background scanner when the saved interval / on-off toggle
+/// changes, so a new cadence takes effect without restarting the app.
+static SCHEDULE_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+
+fn schedule_notify() -> Arc<tokio::sync::Notify> {
+    SCHEDULE_NOTIFY
+        .get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+        .clone()
+}
+
+/// Ask the running background scanner to re-read its interval and re-arm.
+pub(super) fn notify_schedule_changed() {
+    schedule_notify().notify_waiters();
+}
+
+fn clamp_schedule_interval_secs(secs: u64) -> u64 {
+    if secs == 0 {
+        DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS
+    } else {
+        secs.clamp(
+            MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+            MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+        )
+    }
+}
+
+fn schedule_interval_secs(db: &SqliteDbState) -> u64 {
+    super::settings::load_settings_from_sqlite_state(db)
+        .map(|settings| clamp_schedule_interval_secs(settings.session_usage_sync_interval_secs))
+        // A settings read failure must not stop local usage collection; keep
+        // the documented default cadence instead.
+        .unwrap_or(DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS)
+}
+
+/// Wait for the next scanner round.
+///
+/// Returns `true` when a schedule change woke the wait (the caller must re-read
+/// the interval and wait again) and `false` when the sleep elapsed and a scan
+/// should run.
+///
+/// The waiter is registered with `Notified::enable()` **before**
+/// `read_interval()` runs. `notify_waiters()` only wakes waiters registered at
+/// that moment, so creating the future after the settings read left a window in
+/// which a save was lost and the scanner kept the old cadence until the next
+/// round. `enable()` closes that window: a notification that lands during the
+/// read is already queued on this future and the `select!` observes it
+/// immediately.
+async fn wait_for_schedule_round(
+    notify: &tokio::sync::Notify,
+    read_interval: impl FnOnce() -> u64,
+) -> bool {
+    let mut notified = std::pin::pin!(notify.notified());
+    notified.as_mut().enable();
+    let seconds = read_interval();
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(seconds)) => false,
+        _ = notified.as_mut() => true,
+    }
+}
+
 const SESSION_SETTLE_SECONDS: i64 = 3;
 const PROXY_MATCH_START_GRACE_SECONDS: i64 = 10;
 const PROXY_MATCH_END_GRACE_SECONDS: i64 = 30;
@@ -810,13 +871,10 @@ fn prune_shared_qoder_state(
             let record_app_type = record.app_type.as_deref().unwrap_or(cli_prefix);
             if record_app_type == target_app_type {
                 if let Some(proxy_id) = record.matched_proxy_id {
-                    preserved
-                        .entry(id.clone())
-                        .or_default()
-                        .insert(
-                            record_id,
-                            serde_json::json!({ "matched_proxy_id": proxy_id }),
-                        );
+                    preserved.entry(id.clone()).or_default().insert(
+                        record_id,
+                        serde_json::json!({ "matched_proxy_id": proxy_id }),
+                    );
                 }
             } else {
                 kept.insert(record_id, record);
@@ -892,13 +950,10 @@ fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), 
                             };
                             for (record_id, record) in state.records {
                                 if let Some(proxy_id) = record.matched_proxy_id {
-                                    preserved
-                                        .entry(id.clone())
-                                        .or_default()
-                                        .insert(
-                                            record_id,
-                                            serde_json::json!({ "matched_proxy_id": proxy_id }),
-                                        );
+                                    preserved.entry(id.clone()).or_default().insert(
+                                        record_id,
+                                        serde_json::json!({ "matched_proxy_id": proxy_id }),
+                                    );
                                 }
                             }
                         }
@@ -932,13 +987,10 @@ fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), 
                         };
                         for (record_id, record) in state.records {
                             if let Some(proxy_id) = record.matched_proxy_id {
-                                preserved
-                                    .entry(id.clone())
-                                    .or_default()
-                                    .insert(
-                                        record_id,
-                                        serde_json::json!({ "matched_proxy_id": proxy_id }),
-                                    );
+                                preserved.entry(id.clone()).or_default().insert(
+                                    record_id,
+                                    serde_json::json!({ "matched_proxy_id": proxy_id }),
+                                );
                             }
                         }
                     }
@@ -964,13 +1016,11 @@ fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), 
                 // match (`retained_proxy_id` handles the archived-proxy case)
                 // instead of inserting a second detail row.
                 insert
-                    .execute(
-                        params![
-                            format!("archived-match:{source_id}"),
-                            serde_json::json!({ "records": records }).to_string(),
-                            timestamp
-                        ],
-                    )
+                    .execute(params![
+                        format!("archived-match:{source_id}"),
+                        serde_json::json!({ "records": records }).to_string(),
+                        timestamp
+                    ])
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -1251,13 +1301,22 @@ async fn collect_and_commit_plugin_agents(
 
 pub fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(SYNC_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let notify = schedule_notify();
+        // Sync once right away (the previous `interval.tick()` semantics), then
+        // wait for the configured interval, re-reading it every round so a
+        // settings change applies without a restart. A change notified during
+        // the wait re-arms the round instead of scanning early.
+        let mut first_run = true;
         loop {
-            interval.tick().await;
             let Some(db) = app.try_state::<SqliteDbState>() else {
                 return;
             };
+            if !first_run
+                && wait_for_schedule_round(&notify, || schedule_interval_secs(db.db())).await
+            {
+                continue;
+            }
+            first_run = false;
             let plugins = app
                 .try_state::<PluginManagerState>()
                 .map(|manager| manager.inner().clone());
@@ -2140,9 +2199,7 @@ fn reader_root_specs(
 /// exact targets their readers declare. A failed read is treated as "no active
 /// readers" because that is exactly the pre-plugin native path, and a corrupt
 /// plugin table must not stop all usage collection.
-fn active_reader_map(
-    db: &SqliteDbState,
-) -> HashMap<(String, String), ActivePluginReader> {
+fn active_reader_map(db: &SqliteDbState) -> HashMap<(String, String), ActivePluginReader> {
     match resolve_active_readers(db) {
         Ok(readers) => readers,
         Err(error) => {
@@ -2238,11 +2295,7 @@ fn scan_rebuild_sources(
                 })?;
                 let mut session = manager
                     .readers()
-                    .open_plugin_session_blocking(
-                        &binding.plugin_id,
-                        &binding.reader_id,
-                        &roots,
-                    )
+                    .open_plugin_session_blocking(&binding.plugin_id, &binding.reader_id, &roots)
                     .map_err(|error| {
                         format!(
                             "Reader plugin '{}' could not open {} transcripts ({}); refusing to \
@@ -2413,9 +2466,7 @@ fn qoder_dynamic_labels_file(
 
 /// Read the Qoder model-label catalog once through the reader that is already
 /// open for the transcript, or through a short-lived labels-only session.
-fn read_dynamic_labels_from_session(
-    session: &mut PluginSourceReader,
-) -> HashMap<String, String> {
+fn read_dynamic_labels_from_session(session: &mut PluginSourceReader) -> HashMap<String, String> {
     match session.open_read(DYNAMIC_MODEL_LABELS_ROOT, "dynamic-texts.json") {
         Ok(mut stream) => {
             let mut text = String::new();
@@ -2513,10 +2564,9 @@ fn load_existing_qoder_index(
                 } else {
                     cli_tool
                 };
-                ownership.entry(sid).or_insert((
-                    owner_tool,
-                    project_path.filter(|p| !p.trim().is_empty()),
-                ));
+                ownership
+                    .entry(sid)
+                    .or_insert((owner_tool, project_path.filter(|p| !p.trim().is_empty())));
             }
         }
         Ok(())
@@ -2771,10 +2821,12 @@ fn sync_sources_core_with_qoder_contexts(
             Some(binding) => match plugins {
                 Some(manager) => {
                     let shares_transcript_worker =
-                        active_reader_for(&active_readers, *tool, "transcript").is_some_and(|transcript| {
-                            transcript.plugin_id == binding.plugin_id
-                                && transcript.reader_id == binding.reader_id
-                        });
+                        active_reader_for(&active_readers, *tool, "transcript").is_some_and(
+                            |transcript| {
+                                transcript.plugin_id == binding.plugin_id
+                                    && transcript.reader_id == binding.reader_id
+                            },
+                        );
                     if shares_transcript_worker {
                         reader_sessions
                             .get_mut(tool)
@@ -3005,10 +3057,9 @@ fn sync_sources_core_with_qoder_contexts(
                         known.insert(raw_rid.to_string());
                     }
                     if !record.session_id.is_empty() {
-                        ownership.entry(record.session_id.clone()).or_insert((
-                            record.cli_key,
-                            record.project_path.clone(),
-                        ));
+                        ownership
+                            .entry(record.session_id.clone())
+                            .or_insert((record.cli_key, record.project_path.clone()));
                     }
                 }
             }
@@ -3625,9 +3676,7 @@ fn match_proxy(
     // use, so the override replaces the built-in spelling table entirely.
     let app_types: Vec<&str> = match record.app_type_override.as_deref() {
         Some(app_type) => vec![app_type],
-        None => crate::coding::proxy_gateway::usage_stats::app_type_filter_values(
-            record.cli_key,
-        ),
+        None => crate::coding::proxy_gateway::usage_stats::app_type_filter_values(record.cli_key),
     };
     if let Some(envelope_id) = &record.usage.envelope_id {
         // 裸 ID 与带作用域的 ID 分别做精确索引查询，避免每次未命中时持有共享连接锁
@@ -3672,10 +3721,9 @@ fn match_proxy(
             let scoped = conn
                 .prepare_cached(SCOPED_PROXY_ENVELOPE_LOOKUP)
                 .map_err(|error| error.to_string())?
-                .query_row(
-                    params![app_type, envelope_id, only_proxy_id],
-                    |row| row.get::<_, String>(0),
-                )
+                .query_row(params![app_type, envelope_id, only_proxy_id], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()
                 .map_err(|error| error.to_string())?;
             if let Some(proxy_id) = scoped {
@@ -3699,9 +3747,7 @@ fn match_proxy(
         ));
     }
     if record.usage.total_tokens().is_none() {
-        return Ok(ProxyMatchOutcome::Unusable(
-            UnusableSessionRow::ZeroTokens,
-        ));
+        return Ok(ProxyMatchOutcome::Unusable(UnusableSessionRow::ZeroTokens));
     }
     // `app_type IN (...)` rather than `= ?1`: see the spelling note above.
     // Also match multi-segment namespace prefixes such as
@@ -3768,7 +3814,9 @@ fn match_proxy(
     params_vec.push(Box::new(record.usage.input_tokens.unwrap_or(0) as i64));
     params_vec.push(Box::new(record.usage.output_tokens.unwrap_or(0) as i64));
     params_vec.push(Box::new(record.usage.cache_read_tokens.unwrap_or(0) as i64));
-    params_vec.push(Box::new(record.usage.cache_creation_tokens.unwrap_or(0) as i64));
+    params_vec.push(Box::new(
+        record.usage.cache_creation_tokens.unwrap_or(0) as i64
+    ));
     params_vec.push(Box::new(record.created_at));
     params_vec.push(Box::new(PROXY_MATCH_START_GRACE_SECONDS));
     params_vec.push(Box::new(only_proxy_id));

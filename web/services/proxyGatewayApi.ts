@@ -152,6 +152,11 @@ export interface ProxyGatewaySettings {
   metrics_enabled: boolean;
   /** Whether locally imported CLI session usage shows up in stats and requests. */
   session_usage_enabled: boolean;
+  /**
+   * Seconds between background local-session scans. Backend default is 30 and
+   * the accepted range is 5–3600; older backend snapshots omit it.
+   */
+  session_usage_sync_interval_secs?: number;
   /** Show selected-range Token usage in the macOS/Linux status bar; hidden on Windows. */
   show_usage_in_status_bar: boolean;
   /** Skip candidates whose model catalog does not list the requested model (issue #414). */
@@ -284,6 +289,55 @@ export interface ProxyGatewayStopPreflight {
 
 export interface ProxyGatewayRequestLogListInput {
   limit?: number | null;
+}
+
+/** Transport a gateway request actually used. */
+export type GatewayRequestTransport = 'http' | 'websocket';
+
+/**
+ * Request kind carried by gateway live rows and logs. `model_list` is accepted
+ * as a superset value for forward compatibility; the backend currently reports
+ * model-list traffic as a plain `request`, so the request view also derives it
+ * from the HTTP method and path.
+ */
+export type GatewayRequestKind =
+  | 'request'
+  | 'websocket_handshake'
+  | 'websocket_warmup'
+  | 'model_list';
+
+/** Forwarding stage of an in-flight gateway request. */
+export type GatewayLiveRequestPhase = 'connecting' | 'waiting' | 'streaming' | 'retrying';
+
+/**
+ * One request currently passing through the gateway.
+ *
+ * Live rows never carry usage, cost or a final status: those only exist after
+ * the request lands in the request log. `started_at_ms` and
+ * `phase_started_at_ms` are epoch milliseconds so the list can tick elapsed
+ * time locally without re-fetching.
+ */
+export interface GatewayLiveRequestItem {
+  trace_id: string;
+  cli_key: GatewayUsageTool | null;
+  app_type: string;
+  provider_id: string | null;
+  provider_name: string | null;
+  route_name: string;
+  method: string;
+  path: string;
+  requested_model: string | null;
+  upstream_model: string | null;
+  reasoning_effort: string | null;
+  service_tier: string | null;
+  request_kind: GatewayRequestKind;
+  transport: GatewayRequestTransport;
+  phase: GatewayLiveRequestPhase;
+  started_at_ms: number;
+  phase_started_at_ms: number;
+  first_token_ms: number | null;
+  attempt_count: number;
+  is_streaming: boolean;
 }
 
 export interface GatewayRequestLogFilters {
@@ -899,6 +953,15 @@ export const listProxyGatewayRequestLogs = async (
     pageSize,
     input,
   });
+};
+
+/**
+ * Snapshot of every request currently in flight. The backend also pushes the
+ * same shape on `gateway-live-requests-changed`; the command exists so a fresh
+ * mount does not have to wait for the next change event.
+ */
+export const getProxyGatewayLiveRequests = async (): Promise<GatewayLiveRequestItem[]> => {
+  return invoke<GatewayLiveRequestItem[]>('proxy_gateway_live_requests');
 };
 
 export const getProxyGatewayRequestLogDetail = async (

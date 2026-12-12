@@ -138,6 +138,34 @@ pub(super) fn record_gateway_observability_with_transport(
     request_kind: super::super::types::GatewayRequestKind,
     websocket: Option<super::super::types::GatewayWebSocketMetadata>,
 ) {
+    record_gateway_observability_inner(
+        request,
+        response,
+        context,
+        started_at,
+        ended_at,
+        transport,
+        request_kind,
+        websocket,
+    );
+    // Remove the live row only after the usage row (and `usage-log-recorded`)
+    // have been published, so the UI can replace it by `trace_id` without a
+    // gap. This also covers every early return above and non-recorded requests.
+    if let Some(live) = response.live_request.as_ref() {
+        live.finish();
+    }
+}
+
+fn record_gateway_observability_inner(
+    request: &DebugHttpRequest,
+    response: &DebugHttpResponse,
+    context: &GatewayRuntimeContext,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    transport: super::super::types::GatewayRequestTransport,
+    request_kind: super::super::types::GatewayRequestKind,
+    websocket: Option<super::super::types::GatewayWebSocketMetadata>,
+) {
     let Some(paths) = context.paths.as_ref() else {
         return;
     };
@@ -197,7 +225,14 @@ pub(super) fn record_gateway_observability_with_transport(
             route_error: None,
         })
     });
-    let fallback_trace_id = process_local_trace_id(request);
+    // The live row pre-generates this id at the gateway entrance, so reusing it
+    // here keeps the in-flight `trace_id` and the persisted one identical.
+    let fallback_trace_id = response
+        .live_request
+        .as_ref()
+        .map(|live| live.trace_id())
+        .filter(|trace_id| !trace_id.is_empty())
+        .unwrap_or_else(|| process_local_trace_id(request));
     let upstream_response_body_snapshot = response.upstream_response_body_snapshot();
     // Prefer upstream envelope id for stable usage keys (cc-switch c9ac6efd).
     // Fallback remains process-local so request-list/detail still have a unique id.
@@ -372,6 +407,9 @@ pub(super) fn record_gateway_observability_with_transport(
             }
             RecordRequestSummaryOutcome::NeedsDetail { request_id } => {
                 // Summary already exists; only retry JSONL detail attachment.
+                if let Some(live) = response.live_request.as_ref() {
+                    live.retag(&request_id);
+                }
                 detail.summary.trace_id = request_id;
                 maybe_write_request_detail(
                     context,
@@ -387,6 +425,11 @@ pub(super) fn record_gateway_observability_with_transport(
                 request_id,
                 collision: _,
             } => {
+                // The usage key can be envelope-derived or a collision fallback;
+                // adopt it before the live row disappears so both rows agree.
+                if let Some(live) = response.live_request.as_ref() {
+                    live.retag(&request_id);
+                }
                 // Keep SQLite request_id and JSONL trace_id identical, including collision keys.
                 detail.summary.trace_id = request_id;
                 maybe_write_request_detail(
@@ -664,7 +707,7 @@ fn emit_usage_recorded_event(context: &GatewayRuntimeContext, summary: &GatewayR
     }
 }
 
-fn should_skip_observability(method: &str, request_path: &str) -> bool {
+pub(super) fn should_skip_observability(method: &str, request_path: &str) -> bool {
     if method == "GET" && request_path == "/health" {
         return true;
     }
@@ -904,6 +947,64 @@ mod tests {
             headers: Vec::new(),
             body: Vec::new(),
         }
+    }
+
+    /// The in-flight row and the persisted row must share one `trace_id`, and
+    /// the live entry must be gone once observability has written the usage row.
+    #[test]
+    fn the_live_request_trace_id_becomes_the_persisted_usage_id() {
+        use super::super::live_requests::LiveRequestInit;
+        use crate::coding::proxy_gateway::types::{
+            GatewayLiveRequestPhase, GatewayRequestKind, GatewayRequestTransport, GatewayUsageTool,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings::default(),
+            Some(db.clone()),
+            Some(paths),
+        );
+        let live = context.live_requests.begin(LiveRequestInit {
+            trace_id: "gw-live-trace".to_string(),
+            cli_key: Some(GatewayUsageTool::Claude),
+            app_type: "claude".to_string(),
+            route_name: "anthropic".to_string(),
+            method: "POST".to_string(),
+            path: "/anthropic/v1/messages".to_string(),
+            requested_model: Some("client-model".to_string()),
+            reasoning_effort: None,
+            service_tier: None,
+            request_kind: GatewayRequestKind::Request,
+            transport: GatewayRequestTransport::Http,
+            phase: GatewayLiveRequestPhase::Waiting,
+            is_streaming: false,
+        });
+        let mut response = response_with_upstream_body(json!({"ok": true}));
+        response.live_request = Some(live.clone());
+
+        let started_at = Utc::now();
+        record_gateway_observability_with_transport(
+            &request_with_id(123),
+            &response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(10),
+            GatewayRequestTransport::Http,
+            GatewayRequestKind::Request,
+            None,
+        );
+
+        assert!(
+            context.live_requests.snapshot().is_empty(),
+            "the live row must be finished after the usage row is written"
+        );
+        let logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
+        assert_eq!(logs.total, 1);
+        assert_eq!(logs.data[0].trace_id, "gw-live-trace");
     }
 
     fn response_with_upstream_body(body: Value) -> DebugHttpResponse {

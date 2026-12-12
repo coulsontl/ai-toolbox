@@ -255,10 +255,14 @@ const GatewayPage: React.FC = () => {
       return;
     }
 
+    // New live rows arrive from their own event, so this debounce only covers
+    // the hand-off from the in-flight row to its logged row. Keep it short:
+    // 120ms is enough to coalesce a burst without leaving the finished row in
+    // its disabled live state.
     usageRefreshTimerRef.current = window.setTimeout(() => {
       usageRefreshTimerRef.current = null;
       bumpUsageRefreshKeys();
-    }, 300);
+    }, 120);
   }, [bumpUsageRefreshKeys]);
 
   React.useEffect(() => {

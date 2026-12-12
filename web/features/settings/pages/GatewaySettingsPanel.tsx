@@ -1,5 +1,5 @@
 import React from 'react';
-import { Switch } from 'antd';
+import { AutoComplete, Switch } from 'antd';
 import { platform } from '@tauri-apps/plugin-os';
 import {
   AlertCircle,
@@ -29,6 +29,11 @@ import {
 } from '@/services';
 import GatewayPrivacySettings from '@/features/coding/gateway/components/GatewayPrivacySettings';
 import GatewayAggregateSettings from '@/features/coding/gateway/components/GatewayAggregateSettings';
+import {
+  DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS,
+  SESSION_USAGE_SYNC_INTERVAL_PRESETS,
+  parseSessionSyncIntervalSecs,
+} from '@/features/coding/gateway/utils/gatewayLiveRequests';
 import SettingsSplitLayout from '@/components/layout/SettingsSplitLayout';
 import styles from './GatewaySettingsPanel.module.less';
 
@@ -93,6 +98,18 @@ const CLI_OPTIONS: CliOption[] = [
     labelKey: 'settings.gateway.cli.claude_desktop',
   },
 ];
+
+/**
+ * Literal keys for the scan-interval presets. `i18n:check` can resolve object
+ * constants in the same file; concatenated `seconds${value}` keys cannot.
+ */
+const SESSION_SYNC_INTERVAL_OPTION_LABEL_KEYS: Record<number, string> = {
+  15: 'settings.gateway.sessionSyncInterval.options.seconds15',
+  30: 'settings.gateway.sessionSyncInterval.options.seconds30',
+  60: 'settings.gateway.sessionSyncInterval.options.seconds60',
+  120: 'settings.gateway.sessionSyncInterval.options.seconds120',
+  300: 'settings.gateway.sessionSyncInterval.options.seconds300',
+};
 
 const joinClassNames = (...classNames: Array<string | false | null | undefined>) =>
   classNames.filter(Boolean).join(' ');
@@ -249,6 +266,44 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
   const saveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveSequenceRef = React.useRef(0);
   const pendingSaveRef = React.useRef(false);
+  const [sessionSyncIntervalInput, setSessionSyncIntervalInput] = React.useState(
+    String(DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS),
+  );
+
+  const savedSessionSyncIntervalSecs = draftSettings?.session_usage_sync_interval_secs
+    ?? DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS;
+
+  // The backend clamps the value, so the input follows the saved draft rather
+  // than holding a second copy that could disagree after a round-trip.
+  React.useEffect(() => {
+    setSessionSyncIntervalInput(String(savedSessionSyncIntervalSecs));
+  }, [savedSessionSyncIntervalSecs]);
+
+  /**
+   * Presets commit immediately; typed values commit on blur / Enter. Invalid
+   * input restores the last valid value instead of saving a rejected number.
+   */
+  const commitSessionSyncInterval = React.useCallback((rawInput: string) => {
+    if (!draftSettings) {
+      return;
+    }
+    const currentSecs = draftSettings.session_usage_sync_interval_secs
+      ?? DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS;
+    const nextSecs = parseSessionSyncIntervalSecs(rawInput, currentSecs) ?? currentSecs;
+    setSessionSyncIntervalInput(String(nextSecs));
+    if (nextSecs === currentSecs) {
+      return;
+    }
+    pendingSaveRef.current = true;
+    setDraftSettings((previousSettings) => previousSettings
+      ? { ...previousSettings, session_usage_sync_interval_secs: nextSecs }
+      : previousSettings);
+  }, [draftSettings]);
+
+  const sessionSyncIntervalOptions = SESSION_USAGE_SYNC_INTERVAL_PRESETS.map((seconds) => ({
+    value: String(seconds),
+    label: t(SESSION_SYNC_INTERVAL_OPTION_LABEL_KEYS[seconds]),
+  }));
 
   const updateDraftSetting = React.useCallback(
     <K extends keyof ProxyGatewaySettings>(key: K, value: ProxyGatewaySettings[K]) => {
@@ -1235,6 +1290,34 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
                   }
                   onChange={(checked) => updateDraftAndSave('session_usage_enabled', checked)}
                 />
+              </FieldRow>
+              <FieldRow
+                label={t('settings.gateway.fields.sessionUsageSyncInterval')}
+                help={t('settings.gateway.hints.sessionUsageSyncInterval')}
+              >
+                <div
+                  className={styles.intervalControl}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      commitSessionSyncInterval(sessionSyncIntervalInput);
+                    }
+                  }}
+                >
+                  <AutoComplete
+                    size="small"
+                    className={styles.intervalInput}
+                    popupMatchSelectWidth={false}
+                    value={sessionSyncIntervalInput}
+                    disabled={!draftSettings.session_usage_enabled}
+                    options={sessionSyncIntervalOptions}
+                    aria-label={t('settings.gateway.fields.sessionUsageSyncInterval')}
+                    onChange={(value) => setSessionSyncIntervalInput(String(value))}
+                    onSelect={(value) => commitSessionSyncInterval(String(value))}
+                    onBlur={() => commitSessionSyncInterval(sessionSyncIntervalInput)}
+                  />
+                  <span className={styles.intervalUnit} aria-hidden="true">s</span>
+                </div>
               </FieldRow>
               <div className={styles.logParts} aria-label={t('settings.gateway.fields.detailStorage')}>
                 <label className={styles.checkItem}>

@@ -13,6 +13,7 @@ use super::compat::provider_kind::ProviderBodyCompat;
 use super::http_io::{
     empty_response, header_value, write_response, DebugHttpRequest, DebugHttpResponse,
 };
+use super::live_requests::LiveRequestInit;
 use super::observability::record_gateway_observability_with_transport;
 use super::providers::{GatewayProviderSelection, UpstreamProvider};
 use super::routes::{match_gateway_route, GatewayRoute};
@@ -21,9 +22,9 @@ use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
 use crate::coding::proxy_gateway::privacy::{PrivacyRequest, PrivacySkip};
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
-    GatewayCliKey, GatewayProviderAttempt, GatewayProxyMode, GatewayRequestKind,
-    GatewayRequestTransport, GatewayStreamOutcome, GatewayWebSocketMetadata, ProviderHealthKey,
-    ProviderModelHealthKey, ProxyGatewaySettings,
+    GatewayCliKey, GatewayLiveRequestPhase, GatewayProviderAttempt, GatewayProxyMode,
+    GatewayRequestKind, GatewayRequestTransport, GatewayStreamOutcome, GatewayUsageTool,
+    GatewayWebSocketMetadata, ProviderHealthKey, ProviderModelHealthKey, ProxyGatewaySettings,
 };
 use crate::coding::proxy_gateway::usage_parser::{
     classify_sse_event_fields, from_response_body, served_service_tier, SseTerminalKind,
@@ -650,8 +651,8 @@ pub(super) async fn handle_upgrade_with_limit(
                 }
                 Err(failure) => {
                     let is_rate_limit = failure.status == 429;
-                    let hard_quota = is_rate_limit
-                        && upstream::is_hard_quota_rate_limit_body(&failure.body);
+                    let hard_quota =
+                        is_rate_limit && upstream::is_hard_quota_rate_limit_body(&failure.body);
                     let retry_after = if is_rate_limit {
                         failure
                             .headers
@@ -701,8 +702,7 @@ pub(super) async fn handle_upgrade_with_limit(
                                 // final candidate returns its original 429.
                                 break;
                             };
-                            rate_limit_retry_count =
-                                rate_limit_retry_count.saturating_add(1);
+                            rate_limit_retry_count = rate_limit_retry_count.saturating_add(1);
                             rate_limit_budget_remaining =
                                 rate_limit_budget_remaining.saturating_sub(wait);
                             next_attempt_retry_wait = Some(wait);
@@ -969,7 +969,11 @@ impl PendingTurn {
         if self.response.first_token_ms.is_none() {
             if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
                 if super::first_output::value_starts_output(AiProtocol::OpenAiResponses, &value) {
-                    self.response.first_token_ms = Some(self.started.elapsed().as_millis() as u64);
+                    let first_token_ms = self.started.elapsed().as_millis() as u64;
+                    self.response.first_token_ms = Some(first_token_ms);
+                    if let Some(live) = self.response.live_request.as_ref() {
+                        live.note_first_token(first_token_ms);
+                    }
                 }
             }
         }
@@ -2098,6 +2102,33 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             &upstream_url,
                             requested_model.clone(),
                         );
+                        // Every business `response.create` turn gets its own
+                        // live row (warmup/handshake traffic does not). The id
+                        // feeds observability's usage-id fallback, so the live
+                        // and persisted rows share one `trace_id`.
+                        if !warmup {
+                            response.live_request =
+                                Some(context.live_requests.begin(LiveRequestInit {
+                                    trace_id: format!(
+                                        "gw-{}",
+                                        crate::coding::db_id::db_new_id()
+                                    ),
+                                    cli_key: Some(GatewayUsageTool::Codex),
+                                    app_type: GatewayCliKey::Codex.as_str().to_string(),
+                                    route_name: response.route_name.clone(),
+                                    method: "WS".to_string(),
+                                    path: crate::coding::proxy_gateway::request_log::redact_request_path(
+                                        &request.path,
+                                    ),
+                                    requested_model: requested_model.clone(),
+                                    reasoning_effort: None,
+                                    service_tier: None,
+                                    request_kind: GatewayRequestKind::Request,
+                                    transport: GatewayRequestTransport::Websocket,
+                                    phase: GatewayLiveRequestPhase::Waiting,
+                                    is_streaming: true,
+                                }));
+                        }
                         // A block rejection never reached the provider, so it
                         // must not be reported as an intentional skip.
                         if provider_skips_privacy && privacy_active && privacy.is_ok() {
@@ -2197,6 +2228,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 .model
                                 .clone();
                             turn.response.upstream_model_id = Some(aux_model.clone());
+                            if let Some(live) = turn.response.live_request.as_ref() {
+                                live.note_attempt_start(&provider.id, &provider.name, &aux_model, 1);
+                            }
                             let http_request = match build_websocket_aux_http_request(
                                 &turn.request,
                                 &value,
@@ -2321,6 +2355,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         });
                         match prepared {
                             Ok((body, model, map, observations)) => {
+                                if let Some(live) = turn.response.live_request.as_ref() {
+                                    live.note_attempt_start(&provider.id, &provider.name, &model, 1);
+                                }
                                 turn.response.upstream_model_id = Some(model);
                                 turn.response.upstream_request_body = Some(body.clone());
                                 turn.restore_map = map;

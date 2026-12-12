@@ -221,6 +221,13 @@
       "requests": {
         "records": "Request details",
         "totalCount": "{{total}} total",
+        "liveInProgressCount": "{{count}} in progress",
+        "liveRouting": "Routing",
+        "liveForwarding": "Forwarding",
+        "liveRowDetailUnavailable": "Details are available after the request completes",
+        "liveElapsedCell": "Elapsed {{value}}",
+        "livePhaseElapsed": "In this phase for {{elapsed}}",
+        "liveAttempt": "Attempt {{count}}",
         "detail": "Request detail",
         "empty": "No request details",
         "detailEmpty": "Select a request to view details",
@@ -446,7 +453,19 @@
         },
         "transportHint": "The transport this request actually used. A refused or downgraded handshake did not use WebSocket.",
         "attemptTiming": "Start {{start}} · took {{duration}}",
-        "attemptTimingWithWait": "Start {{start}} · took {{duration}} · waited {{wait}}"
+        "attemptTimingWithWait": "Start {{start}} · took {{duration}} · waited {{wait}}",
+        "livePhase": {
+          "connecting": "Connecting",
+          "waiting": "Waiting",
+          "streaming": "Streaming",
+          "retrying": "Retrying"
+        },
+        "livePhaseHint": {
+          "connecting": "Request accepted; selecting a route, preparing credentials and connecting upstream.",
+          "waiting": "The upstream request is sent; waiting for the first byte (model thinking time counts here).",
+          "streaming": "The first chunk arrived; upstream content is streaming.",
+          "retrying": "This attempt failed; backing off or switching to the next provider."
+        }
       },
       "requestRateHint": "RPM counts requests entering the gateway for the selected CLI in the last 60 seconds. It refreshes every 5 seconds, is independent of the date filter, and excludes local session imports.",
       "rpm": "RPM"
@@ -1107,7 +1126,8 @@
         "codexWebsocket": "Codex WebSocket",
         "codexCompactionNativePassthrough": "Codex v2 compaction passthrough",
         "skipUndeclaredModels": "Skip sites that don't declare the model",
-        "rateLimitRetryBudget": "429 retry budget"
+        "rateLimitRetryBudget": "429 retry budget",
+        "sessionUsageSyncInterval": "Local session scan interval"
       },
       "fieldHelp": {
         "perProviderRetry": "Extra retries allowed on the same channel after it fails; after this limit, failover mode switches to the next channel and single-channel proxy returns an error.",
@@ -1142,7 +1162,8 @@
         "codexWebsocket": "While off, the takeover writes supports_websockets = false so Codex goes straight to HTTP/SSE instead of opening a WebSocket that would be rejected; it is only written as true once enabled. Toggling takes effect in a new Codex session or after restarting the client. Requests requiring protocol conversion always use HTTP/SSE.",
         "codexCompactionNativePassthroughDefault": "On by default. Only for upstreams using the Responses protocol.",
         "codexCompactionNativePassthrough": "While on, a Codex compaction turn forwards the compaction_trigger to the upstream first: the upstream's own compaction item is relayed as-is (native compaction), otherwise the Gateway rewrites the turn into a summary request and seals its own item, labelled native / fallback / simulated in the request log. While off, every compaction turn is simulated by the Gateway without probing the upstream. Upstreams reached through a protocol conversion are always simulated.",
-        "skipUndeclaredModels": "When on, a site whose model catalog does not list the requested model is skipped outright — no wasted request, no health penalty — instead of being tried and failed. Requires at least one site to maintain a model catalog, otherwise the switch does nothing."
+        "skipUndeclaredModels": "When on, a site whose model catalog does not list the requested model is skipped outright — no wasted request, no health penalty — instead of being tried and failed. Requires at least one site to maintain a model catalog, otherwise the switch does nothing.",
+        "sessionUsageSyncInterval": "How often local CLI session logs are scanned in the background. Defaults to 30 seconds; allowed range is 5–3600 seconds. Changes take effect immediately."
       },
       "perCli": {
         "firstByte": "First byte",
@@ -1230,6 +1251,15 @@
         "portCheckFailed": "Port check failed: {{error}}",
         "restarted": "Gateway restarted",
         "restartFailed": "Failed to restart gateway: {{error}}"
+      },
+      "sessionSyncInterval": {
+        "options": {
+          "seconds15": "15 seconds",
+          "seconds30": "30 seconds · Default",
+          "seconds60": "60 seconds",
+          "seconds120": "2 minutes",
+          "seconds300": "5 minutes"
+        }
       }
     },
     "provider": {

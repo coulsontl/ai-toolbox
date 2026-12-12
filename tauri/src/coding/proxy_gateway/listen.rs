@@ -1,4 +1,7 @@
-use super::types::{ProxyGatewayPortCheckInput, ProxyGatewayPortCheckResult, ProxyGatewaySettings};
+use super::types::{
+    ProxyGatewayPortCheckInput, ProxyGatewayPortCheckResult, ProxyGatewaySettings,
+    MAX_SESSION_USAGE_SYNC_INTERVAL_SECS, MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+};
 use std::net::TcpListener;
 
 const MIN_USER_PORT: u16 = 1024;
@@ -48,6 +51,14 @@ pub fn validate_settings(settings: &ProxyGatewaySettings) -> Result<(String, u16
         return Err(format!(
             "Gateway rate-limit retry budget must be 0-3600 seconds, got {}",
             settings.rate_limit_retry_budget_secs
+        ));
+    }
+    if !(MIN_SESSION_USAGE_SYNC_INTERVAL_SECS..=MAX_SESSION_USAGE_SYNC_INTERVAL_SECS)
+        .contains(&settings.session_usage_sync_interval_secs)
+    {
+        return Err(format!(
+            "Gateway session usage sync interval must be {MIN_SESSION_USAGE_SYNC_INTERVAL_SECS}-{MAX_SESSION_USAGE_SYNC_INTERVAL_SECS} seconds, got {}",
+            settings.session_usage_sync_interval_secs
         ));
     }
     // Streaming/non-streaming timeouts must be positive so the runtime never
@@ -260,15 +271,31 @@ mod tests {
     }
 
     #[test]
+    fn session_usage_sync_interval_rejects_values_outside_five_to_3600() {
+        let mut settings = ProxyGatewaySettings {
+            session_usage_sync_interval_secs: 5,
+            ..ProxyGatewaySettings::default()
+        };
+        assert!(validate_settings(&settings).is_ok());
+
+        settings.session_usage_sync_interval_secs = 3600;
+        assert!(validate_settings(&settings).is_ok());
+
+        for illegal in [0, 4, 3601] {
+            settings.session_usage_sync_interval_secs = illegal;
+            let error = validate_settings(&settings).unwrap_err();
+            assert!(error.contains("5-3600"), "{error}");
+            assert!(error.contains(&illegal.to_string()), "{error}");
+        }
+    }
+
+    #[test]
     fn format_listen_base_url_brackets_bare_ipv6_literals() {
         assert_eq!(
             format_listen_base_url("127.0.0.1", 37123),
             "http://127.0.0.1:37123"
         );
         assert_eq!(format_listen_base_url("::1", 37123), "http://[::1]:37123");
-        assert_eq!(
-            format_listen_base_url("[::1]", 37123),
-            "http://[::1]:37123"
-        );
+        assert_eq!(format_listen_base_url("[::1]", 37123), "http://[::1]:37123");
     }
 }

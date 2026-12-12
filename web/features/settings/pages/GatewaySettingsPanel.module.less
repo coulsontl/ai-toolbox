@@ -399,6 +399,35 @@
   }
 }
 
+/* Compact editable preset selector for the local-session scan interval. */
+.intervalControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.intervalInput {
+  /* The scan interval is at most four digits (5–3600); the preset dropdown is
+     `popupMatchSelectWidth={false}`, so the full preset labels stay readable
+     even though the field itself is this narrow. */
+  width: 84px;
+
+  :global(.ant-select-selector) {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :global(.ant-select-selection-item),
+  :global(.ant-select-selection-search-input) {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.intervalUnit {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+}
+
 .retryableStatusInput {
   flex: 1 1 auto;
   width: 100%;

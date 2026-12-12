@@ -2072,15 +2072,17 @@ pub fn run() {
 
             // Keep the tray usage block current without waiting for a settings
             // or config event. Request counts only move when gateway or session
-            // traffic lands, so a minute is fine. This path is deliberately
-            // "text changed only": rebuilding the native menu every minute
+            // traffic lands; polling every 30 seconds gives roughly the same
+            // freshness as the gateway's live request feed without touching
+            // the DB more than necessary. This path is deliberately
+            // "text changed only": rebuilding the native menu on every poll
             // replaced the popup menu (and its click subclass) underneath the
             // user, which made "Quit" miss clicks.
             {
                 let app_clone = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
                         let _ = tray::refresh_tray_usage_if_changed(&app_clone).await;
                     }
                 });
@@ -2407,6 +2409,7 @@ pub fn run() {
             coding::proxy_gateway::proxy_gateway_stop,
             coding::proxy_gateway::proxy_gateway_restart,
             coding::proxy_gateway::proxy_gateway_status,
+            coding::proxy_gateway::proxy_gateway_live_requests,
             coding::proxy_gateway::proxy_gateway_health_check,
             coding::proxy_gateway::proxy_gateway_check_port_available,
             coding::proxy_gateway::proxy_gateway_supported_cli_keys,

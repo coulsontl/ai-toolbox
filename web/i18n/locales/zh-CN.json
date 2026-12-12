@@ -221,6 +221,13 @@
       "requests": {
         "records": "请求明细",
         "totalCount": "共 {{total}} 条",
+        "liveInProgressCount": "{{count}} 进行中",
+        "liveRouting": "路由中",
+        "liveForwarding": "正在转发",
+        "liveRowDetailUnavailable": "请求完成后可查看详情",
+        "liveElapsedCell": "已耗时 {{value}}",
+        "livePhaseElapsed": "当前阶段已持续 {{elapsed}}",
+        "liveAttempt": "第 {{count}} 次尝试",
         "detail": "请求明细",
         "empty": "暂无请求明细",
         "detailEmpty": "选择请求后查看明细",
@@ -446,7 +453,19 @@
         },
         "transportHint": "这条请求实际使用的传输方式。握手被拒绝或回退的请求不算使用 WebSocket。",
         "attemptTiming": "开始 {{start}} · 耗时 {{duration}}",
-        "attemptTimingWithWait": "开始 {{start}} · 耗时 {{duration}} · 等待 {{wait}}"
+        "attemptTimingWithWait": "开始 {{start}} · 耗时 {{duration}} · 等待 {{wait}}",
+        "livePhase": {
+          "connecting": "连接中",
+          "waiting": "等待响应",
+          "streaming": "响应中",
+          "retrying": "重试中"
+        },
+        "livePhaseHint": {
+          "connecting": "请求已受理，正在选路、准备凭证并建立上游连接。",
+          "waiting": "上游请求已发出，正在等待第一个字节到达（模型的思考时间也在这段）。",
+          "streaming": "首帧已到达，上游内容正在持续下发。",
+          "retrying": "本轮尝试失败，正在退避等待或切换到下一个渠道。"
+        }
       },
       "requestRateHint": "RPM 表示所选 CLI 最近 60 秒进入网关的请求数，每 5 秒刷新，不受日期筛选影响；本地会话用量不计入实时网关速率。",
       "rpm": "RPM"
@@ -1107,7 +1126,8 @@
         "codexWebsocket": "Codex WebSocket",
         "codexCompactionNativePassthrough": "Codex 透传 v2 远程压缩",
         "skipUndeclaredModels": "跳过未声明该模型的站点",
-        "rateLimitRetryBudget": "429 自动等待重试预算"
+        "rateLimitRetryBudget": "429 自动等待重试预算",
+        "sessionUsageSyncInterval": "本地会话扫描间隔"
       },
       "fieldHelp": {
         "perProviderRetry": "当前渠道失败后，最多在同一渠道额外重试多少次；达到后在故障转移模式下切到下一个渠道，单渠道代理则返回错误。",
@@ -1142,7 +1162,8 @@
         "codexWebsocket": "关闭时接管配置会写入 supports_websockets = false，Codex 直接使用 HTTP/SSE，不会先尝试一次注定失败的 WebSocket 握手；开启后才写入 true。切换后需新建 Codex 会话或重启客户端生效。需要协议转换的请求始终走 HTTP/SSE。",
         "codexCompactionNativePassthroughDefault": "默认开启，仅用于 Responses 协议上游。",
         "codexCompactionNativePassthrough": "开启后，Codex 压缩轮次先把 compaction_trigger 原样转发给上游：上游回了自己的 compaction 项就原样返回（原生压缩），否则网关改写为摘要请求自行封装，并在日志里标注 native / fallback / simulated；关闭后所有压缩轮次直接由网关模拟，不再探测上游。需要协议转换的上游始终由网关模拟。",
-        "skipUndeclaredModels": "开启后，模型目录里没有列出本次请求模型的站点会被直接跳过（不产生错误请求、不计入健康度），而不是先试一次再失败。前提是至少有一个站点维护了模型目录，否则该开关不生效。"
+        "skipUndeclaredModels": "开启后，模型目录里没有列出本次请求模型的站点会被直接跳过（不产生错误请求、不计入健康度），而不是先试一次再失败。前提是至少有一个站点维护了模型目录，否则该开关不生效。",
+        "sessionUsageSyncInterval": "后台扫描本地 CLI 会话日志的间隔，默认 30 秒，允许 5–3600 秒；修改后即时生效。"
       },
       "perCli": {
         "firstByte": "首包",
@@ -1230,6 +1251,15 @@
         "portCheckFailed": "端口检查失败：{{error}}",
         "restarted": "网关已重启",
         "restartFailed": "网关重启失败：{{error}}"
+      },
+      "sessionSyncInterval": {
+        "options": {
+          "seconds15": "15 秒",
+          "seconds30": "30 秒 · 默认",
+          "seconds60": "60 秒",
+          "seconds120": "2 分钟",
+          "seconds300": "5 分钟"
+        }
       }
     },
     "provider": {

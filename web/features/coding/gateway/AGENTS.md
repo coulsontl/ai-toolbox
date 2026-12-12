@@ -68,6 +68,10 @@ sequenceDiagram
 - 不要把隐藏 `gateway` 入口理解成停止服务。停止服务必须继续走网关设置里的停止按钮和后端 stop preflight。
 - 明细 Tab 的列表占满主视图，筛选栏顺序为 CLI、时间、来源、状态、搜索、操作；点击记录后再以大弹窗展示“请求记录 / 请求体 / Headers / Response”详情。不要为了列表页一次性拉大 body，也不要把详情文件字段同步进列表 store。
 - 请求列表只展示后端数据库摘要 DTO；点击具体请求后再读取详情文件。不要把 request/response body、完整 headers、attempt 明细或大块 JSON 放进列表状态。
+- **在途实时行**来自独立实时通道：挂载时用 `getProxyGatewayLiveRequests()`（`proxy_gateway_live_requests`）拉快照，随后订阅 `gateway-live-requests-changed`（payload 为 `GatewayLiveRequestItem[]`，按 `started_at_ms` 降序）。纯过滤/合并/计时逻辑固定在 `utils/gatewayLiveRequests.ts`：`filterLiveRequests` 在来源=Session、只看失败或指定具体状态码时返回空（这些条件都要终态），固定历史区间（昨日/上周/上月/过去的自定义结束时间）不包含新请求；`mergeLiveAndLoggedRequests` 只把在途行放进第 1 页，按 `trace_id` 去掉已落库的行并置顶。`liveNowMs` 只在有可见在途行且 `document.visibilityState !== 'hidden'` 时每秒推进，用于「已耗时」与阶段时长；无在途行时必须清掉定时器。
+- 在途行是「请求进行中」的临时视图：时间列用 `started_at_ms`，供应商/请求列只显示实时可得的信息（路由中/正在转发、模型、effort、服务档、WS 徽标），词元/TPS/成本固定 `-`，耗时列显示「首字 / 已耗时」，状态列显示带呼吸点的阶段徽章（连接中/等待响应/响应中/重试中）。在途行禁止点击（不绑定 `onClick`，行 `cursor: default`，`title` 说明请求完成后才能查看详情）；请求落库后由 `usage-log-recorded`（120ms 防抖）刷新成普通终态行，`trace_id` 保持稳定。徽章悬停说明必须同时给出阶段含义、当前阶段已持续时间和（`attempt_count > 1` 时）第几次尝试。
+- 请求明细标题行左侧依次是「请求明细」、`共 X 条` 和在途计数胶囊；右侧只保留「过滤获取模型列表」「只看失败」两个开关（中间一根分隔线）。`共 X 条` 不得放回右侧，否则会与两个开关争抢空间；在途计数用 `N 进行中`，不得改成会触发重排的长文案。
+- 网关设置「日志与统计」的「本地会话扫描间隔」保存 `session_usage_sync_interval_secs`（默认 30，范围 5–3600），是普通网关 settings 的自动保存字段，不是本地状态。控件是「预设下拉 + 手输秒数」：预设（15/30/60/120/300 秒）选中即保存，手输在失焦或回车时校验，非法值回退上次有效值；`session_usage_enabled=false` 时置灰。解析统一走 `utils/gatewayLiveRequests.ts::parseSessionSyncIntervalSecs`，不要在组件里另写 clamp。
 - 请求列表应保持高密度表格展示：时间、供应商、请求摘要、词元、耗时、令牌/秒、成本、状态来自摘要表（成本、状态固定最后两列）；模型生成请求显示模型与用量，模型列表、上下文压缩、连接探测等无模型请求显示脱敏后的方法/路径摘要；尝试次数只放详情记录里，不在列表 badge 里展示，避免误解 provider 内尝试和总尝试。请求/模型列副标题显示紧凑 Token 明细（输入/输出/缓存），「不完整」与「额外 Token」标记追加其后。
 - 详情里的「尝试链路」现在逐条展示开始时间、耗时和可选的等待时间（`started_at` / `duration_ms` / `retry_wait_ms`，来自 JSONL attempt 明细）；这些字段是可选的历史兼容字段，旧记录缺失时直接省略该行，绝不能渲染 `undefined`/`NaN`。WS 握手 attempts 文本可在状态后追加耗时，同样缺字段时省略。
 - Codex 远程压缩 v2 的 `compaction` 徽章（`compactionModeKey`）是用户**唯一**能分辨「上游原生压缩」与「网关自封装」的地方——两者在线路上的 item 形状完全一样，所以后端专门持久化了 `compaction_mode`。四值语义不同不能合并：`native` 上游自己写了该项、`fallback` 先转发过 trigger 被拒才改由网关摘要、`simulated` 协议转换目标根本不可能原生、`local` 是 Codex 自己在普通 `/responses` 上要摘要并自行装入历史（没有 `compaction` item，网关不改写）。**失败轮次没有徽章**（没有任何一侧写出 item，没有「哪一侧」可报），所以前端遇到未知值要静默不渲染，不能在摘要里补一个默认值。
@@ -153,6 +157,7 @@ sequenceDiagram
 
 ## 最小验证
 
+- 在途实时行回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/utils/gatewayLiveRequests.test.ts`，覆盖筛选兼容、分页置顶与 `trace_id` 去重、耗时/阶段格式化、扫描间隔解析。
 - 定价页大小回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/components/ModelPricingPagination.test.ts`。测试从真实 Table 提取分页 props，运行已安装 Ant Design 的真实分页 hook，仅模拟 React state（含组件受控的页码 state），覆盖页大小、当前页越界、总数变更、空结果、反复切换，以及「搜索回到第 1 页但保留已选页大小」；不是浏览器 DOM 或原生桌面验收。
 - 定价搜索回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/components/ModelPricingSearch.test.ts web/test/features/coding/gateway/utils/modelPricing.test.ts`。前者从组件源码提取搜索框 `onChange`、Table `dataSource` / `locale` / `pagination` 并真实执行，后者覆盖大小写、trim、空关键词返回原数组、无结果和「价格字段不可搜」。
 

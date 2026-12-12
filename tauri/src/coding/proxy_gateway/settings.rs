@@ -1,5 +1,9 @@
 use super::listen::validate_settings;
-use super::types::{configured_gateway_listen_port_override, ProxyGatewaySettings};
+use super::types::{
+    configured_gateway_listen_port_override, ProxyGatewaySettings,
+    DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+};
 use crate::db::helpers::{db_get, db_put};
 use crate::db::schema::DbTable;
 use crate::db::SqliteDbState;
@@ -62,7 +66,7 @@ fn normalize_loaded_settings(
     mut settings: ProxyGatewaySettings,
 ) -> Result<ProxyGatewaySettings, String> {
     normalize_common_settings(&mut settings)?;
-    clamp_zero_timeouts_for_legacy_settings(&mut settings);
+    clamp_legacy_settings_defaults(&mut settings);
     validate_settings(&settings)?;
     Ok(settings)
 }
@@ -77,7 +81,22 @@ fn normalize_common_settings(settings: &mut ProxyGatewaySettings) -> Result<(), 
     Ok(())
 }
 
-fn clamp_zero_timeouts_for_legacy_settings(settings: &mut ProxyGatewaySettings) {
+/// Normalize legacy defaults on load: pre-interval records deserialize the
+/// session scan cadence to 0, and old records may carry zero timeouts. Neither
+/// was ever chosen by the user, so both converge on usable values.
+fn clamp_legacy_settings_defaults(settings: &mut ProxyGatewaySettings) {
+    // Records written before the interval existed deserialize to 0; the user
+    // never chose that, so fall back to the default instead of failing the load.
+    // Anything else outside the accepted range is clamped too: a hand-edited or
+    // corrupted value must not make the whole gateway settings unreadable.
+    settings.session_usage_sync_interval_secs = if settings.session_usage_sync_interval_secs == 0 {
+        DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS
+    } else {
+        settings.session_usage_sync_interval_secs.clamp(
+            MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+            MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+        )
+    };
     if settings.streaming_first_byte_timeout_secs == 0 {
         settings.streaming_first_byte_timeout_secs = 1;
     }
@@ -190,7 +209,10 @@ mod tests {
 
         let settings = load_settings_from_sqlite_state(&db).unwrap();
         // The reset would show up as the default port, not the persisted one.
-        assert_eq!(settings.listen_port, 38124, "settings were reset to defaults");
+        assert_eq!(
+            settings.listen_port, 38124,
+            "settings were reset to defaults"
+        );
         assert_eq!(
             settings.default_cost_multiplier_for(GatewayCliKey::Workbuddy),
             "1.5"
@@ -287,6 +309,67 @@ mod tests {
                     .streaming_first_byte_timeout_secs,
                 42
             );
+        }
+    }
+
+    #[test]
+    fn legacy_settings_without_the_session_interval_default_to_thirty_seconds() {
+        let settings = settings_from_value(json!({})).unwrap();
+        assert_eq!(settings.session_usage_sync_interval_secs, 30);
+
+        // A persisted record written before the field existed behaves the same
+        // and must not reset any other setting.
+        let db = SqliteDbState::in_memory_for_test().expect("sqlite");
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::ProxyGatewaySettings,
+                SETTINGS_ID,
+                &json!({"listen_port": 38127, "metrics_enabled": false}),
+            )
+        })
+        .expect("seed legacy settings");
+        let loaded = load_settings_from_sqlite_state(&db).expect("load legacy settings");
+        assert_eq!(loaded.session_usage_sync_interval_secs, 30);
+        assert_eq!(loaded.listen_port, 38127);
+        assert!(!loaded.metrics_enabled);
+    }
+
+    #[test]
+    fn legacy_zero_session_interval_is_clamped_to_the_default_on_load() {
+        let db = SqliteDbState::in_memory_for_test().expect("sqlite");
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::ProxyGatewaySettings,
+                SETTINGS_ID,
+                &json!({"listen_port": 38128, "session_usage_sync_interval_secs": 0}),
+            )
+        })
+        .expect("seed legacy settings");
+
+        let loaded = load_settings_from_sqlite_state(&db).expect("load settings");
+        assert_eq!(loaded.session_usage_sync_interval_secs, 30);
+        assert_eq!(loaded.listen_port, 38128);
+    }
+
+    #[test]
+    fn session_interval_round_trips_within_bounds_and_rejects_illegal_saves() {
+        let db = SqliteDbState::in_memory_for_test().expect("sqlite");
+        let mut settings = load_settings_from_sqlite_state(&db).expect("defaults");
+        for secs in [5_u64, 30, 600, 3600] {
+            settings.session_usage_sync_interval_secs = secs;
+            save_settings_to_sqlite_state(&db, settings).expect("save settings");
+            let loaded = load_settings_from_sqlite_state(&db).expect("reload settings");
+            assert_eq!(loaded.session_usage_sync_interval_secs, secs);
+            settings = loaded;
+        }
+
+        for illegal in [1_u64, 4, 3601] {
+            let mut invalid = settings.clone();
+            invalid.session_usage_sync_interval_secs = illegal;
+            let error = normalize_settings(invalid).expect_err("illegal interval must be rejected");
+            assert!(error.contains("5-3600"), "{error}");
         }
     }
 

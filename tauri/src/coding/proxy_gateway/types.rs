@@ -800,6 +800,11 @@ pub struct ProxyGatewaySettings {
     /// desktop environment rendering AppIndicator labels); Windows ignores
     /// it. Off by default.
     pub show_usage_in_status_bar: bool,
+    /// How often the local session-usage scanner runs, in seconds. Bounded to
+    /// [`MIN_SESSION_USAGE_SYNC_INTERVAL_SECS`]..=[`MAX_SESSION_USAGE_SYNC_INTERVAL_SECS`];
+    /// a saved change takes effect without restarting the gateway
+    /// (`session_import::notify_schedule_changed`).
+    pub session_usage_sync_interval_secs: u64,
     pub store_request_body: bool,
     pub store_headers: bool,
     pub store_response_body: bool,
@@ -841,6 +846,13 @@ pub struct ProxyGatewaySettings {
 
 const DEFAULT_GATEWAY_LISTEN_PORT: u16 = 37123;
 const GATEWAY_LISTEN_PORT_ENV: &str = "AI_TOOLBOX_GATEWAY_PORT";
+
+/// Default cadence of the local session-usage scanner.
+pub const DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 30;
+/// Smallest accepted session-usage scan interval.
+pub const MIN_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 5;
+/// Largest accepted session-usage scan interval.
+pub const MAX_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 3600;
 
 #[cfg(test)]
 fn configured_gateway_listen_port(value: Option<&str>) -> u16 {
@@ -889,6 +901,7 @@ impl Default for ProxyGatewaySettings {
             metrics_enabled: true,
             session_usage_enabled: true,
             show_usage_in_status_bar: false,
+            session_usage_sync_interval_secs: DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS,
             store_request_body: false,
             store_headers: false,
             store_response_body: false,
@@ -1098,6 +1111,57 @@ impl ProxyGatewayStatus {
             last_error,
         }
     }
+}
+
+/// Stage of an in-flight gateway request, as shown by the live request list.
+///
+/// The live list is a pure in-memory view: entries appear when a business
+/// request enters routing and disappear once it has been written to
+/// `proxy_request_logs` (or when it is cancelled / the gateway stops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayLiveRequestPhase {
+    /// Registered at the gateway entrance, before provider selection.
+    Connecting,
+    /// Waiting for (or awaiting the first byte of) the selected upstream.
+    Waiting,
+    /// The upstream is producing output; `first_token_ms` may be known.
+    Streaming,
+    /// About to retry the same provider or fail over to the next candidate.
+    Retrying,
+}
+
+/// One in-flight gateway request.
+///
+/// `trace_id` is the same value the finished request is written under in
+/// SQLite (`proxy_request_logs.request_id`), so the UI can replace the live row
+/// with the persisted one without a flicker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GatewayLiveRequestItem {
+    pub trace_id: String,
+    pub cli_key: Option<GatewayUsageTool>,
+    pub app_type: String,
+    pub provider_id: Option<String>,
+    pub provider_name: Option<String>,
+    pub route_name: String,
+    pub method: String,
+    /// Client path after credential redaction (`request_log::redact_request_path`).
+    pub path: String,
+    pub requested_model: Option<String>,
+    pub upstream_model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub service_tier: Option<String>,
+    pub request_kind: GatewayRequestKind,
+    pub transport: GatewayRequestTransport,
+    pub phase: GatewayLiveRequestPhase,
+    /// Unix epoch milliseconds when this request entered the gateway.
+    pub started_at_ms: i64,
+    /// Unix epoch milliseconds when `phase` last changed.
+    pub phase_started_at_ms: i64,
+    pub first_token_ms: Option<u64>,
+    pub attempt_count: u32,
+    pub is_streaming: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
