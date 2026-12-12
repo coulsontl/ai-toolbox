@@ -40,6 +40,10 @@ croner = "3"
 uuid = { version = "1.19.0", features = ["v4", "serde"] }
 zip = "2.4.2"
 flate2 = "1"
+# Reads the gzip+tar tarballs of the official Magpie `dist` fallback: the
+# installed copy is verified file by file, and a package without its own
+# dependencies is unpacked directly when Bun cannot copy it.
+tar = "0.4"
 brotli = "7"
 zstd = "0.13"
 walkdir = "2.5.0"

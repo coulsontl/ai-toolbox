@@ -71,6 +71,11 @@ const ACTION_MENUS: [&str; 2] = ["provider", "agent"];
 /// Pages a panel can go in (`PanelSlots` in Magpie's page.go).
 const PANEL_SLOTS: [&str; 4] = ["provider", "settings", "usage", "agents"];
 const BUN_ADD_TIMEOUT: Duration = Duration::from_secs(300);
+const BUN_REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
+const BUN_UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Pause before retrying a dist add whose copy was not whole: whatever held a
+/// file (an antivirus scan, a host still letting go) gets a moment to finish.
+const DIST_ADD_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 fn middleware_suffix(file_name: &str) -> Option<&'static str> {
     suffix_of(file_name, &MIDDLEWARE_FILE_SUFFIXES)
@@ -1976,10 +1981,71 @@ pub fn ensure_packages_dir(paths: &PluginPaths) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `bun add --ignore-scripts <spec>` in the plugin workspace. The runtime
-/// is downloaded on first use, so a fresh installation does not need Bun on
-/// PATH.
-async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> Result<(), String> {
+/// The Bun workspace's `package.json` and `bun.lock` bytes before one package
+/// mutation, so a failed `bun add` can be rolled back exactly.
+///
+/// Bun writes the dependency into `package.json` before it knows the install
+/// failed, and leaves it behind; the next command then tries to install that
+/// package again. Restoring the snapshot puts both files back, and deletes
+/// `bun.lock` when it did not exist before the mutation.
+pub struct WorkspaceDepsSnapshot {
+    packages_dir: PathBuf,
+    package_json: Option<Vec<u8>>,
+    bun_lock: Option<Vec<u8>>,
+}
+
+impl WorkspaceDepsSnapshot {
+    pub fn capture(packages_dir: &Path) -> Self {
+        Self {
+            packages_dir: packages_dir.to_path_buf(),
+            package_json: fs::read(packages_dir.join("package.json")).ok(),
+            bun_lock: fs::read(packages_dir.join("bun.lock")).ok(),
+        }
+    }
+
+    pub fn restore(&self) -> Result<(), String> {
+        restore_snapshot_file(
+            &self.packages_dir.join("package.json"),
+            self.package_json.as_deref(),
+        )?;
+        restore_snapshot_file(
+            &self.packages_dir.join("bun.lock"),
+            self.bun_lock.as_deref(),
+        )
+    }
+}
+
+fn restore_snapshot_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+    match bytes {
+        Some(bytes) => write_atomic(path, bytes),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Failed to remove '{}': {error}", path.display())),
+        },
+    }
+}
+
+fn rollback_workspace(snapshot: &WorkspaceDepsSnapshot) {
+    if let Err(error) = snapshot.restore() {
+        log::warn!("Failed to roll back plugins/packages after a failed install: {error}");
+    }
+}
+
+/// Run one `bun` command that mutates the plugin workspace.
+///
+/// Every such command shares the same environment: the workspace as cwd, no
+/// `BUN_OPTIONS` / `NODE_OPTIONS` inherited from the host process, no
+/// telemetry, no console window, a timeout, and the Windows `package.json`
+/// dirty-tail repair around it. The runtime is downloaded on first use, so a
+/// fresh installation does not need Bun on PATH.
+async fn run_bun_in_workspace(
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    args: &[&str],
+    summary: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let bun = runtime.ensure().await?;
     ensure_packages_dir(paths)?;
     let packages_dir = paths.packages_dir();
@@ -1988,7 +2054,7 @@ async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> R
     let mut command = tokio::process::Command::new(&bun.path);
     command
         .current_dir(&packages_dir)
-        .args(["add", "--ignore-scripts", spec])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1998,24 +2064,83 @@ async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> R
         .env("DO_NOT_TRACK", "1");
     apply_create_no_window_tokio(&mut command);
 
-    let output = match tokio::time::timeout(BUN_ADD_TIMEOUT, command.output()).await {
+    let output = match tokio::time::timeout(timeout, command.output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(error)) => return Err(format!("Failed to run '{} add {spec}': {error}", bun.path)),
+        Ok(Err(error)) => return Err(format!("Failed to run '{summary}': {error}")),
         Err(_) => {
             return Err(format!(
-                "bun add {spec} timed out after {} seconds",
-                BUN_ADD_TIMEOUT.as_secs()
+                "{summary} timed out after {} seconds",
+                timeout.as_secs()
             ))
         }
     };
     mend_package_json(&packages_dir)?;
     if !output.status.success() {
         return Err(format!(
-            "bun add {spec} failed: {}",
+            "{summary} failed: {}",
             summarize_command_output(&output.stdout, &output.stderr)
         ));
     }
     Ok(())
+}
+
+/// Run `bun add --ignore-scripts <spec>` in the plugin workspace.
+async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> Result<(), String> {
+    let summary = format!("bun add {spec}");
+    run_bun_in_workspace(
+        runtime,
+        paths,
+        &["add", "--ignore-scripts", spec],
+        &summary,
+        BUN_ADD_TIMEOUT,
+    )
+    .await
+}
+
+/// Run `bun remove <package>` in the plugin workspace.
+async fn run_bun_remove(
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    package: &str,
+) -> Result<(), String> {
+    let summary = format!("bun remove {package}");
+    run_bun_in_workspace(
+        runtime,
+        paths,
+        &["remove", package],
+        &summary,
+        BUN_REMOVE_TIMEOUT,
+    )
+    .await
+}
+
+/// Send a `bun.lock` that fell behind `package.json` back to it.
+///
+/// Bun installs from the lock, so a lock entry still naming an old dist
+/// tarball keeps reverting the plugin until `bun update` resolves the package
+/// from `package.json` again. A failure is only logged: the command that
+/// follows reports what it could not install.
+async fn mend_dist_lock(runtime: &BunRuntime, paths: &PluginPaths) {
+    let stale = dist::stale_locked_dist_packages(&paths.packages_dir());
+    if stale.is_empty() {
+        return;
+    }
+    let mut args: Vec<&str> = vec!["update", "--ignore-scripts"];
+    args.extend(stale.iter().map(String::as_str));
+    if let Err(error) = run_bun_in_workspace(
+        runtime,
+        paths,
+        &args,
+        "bun update (dist lock mend)",
+        BUN_UPDATE_TIMEOUT,
+    )
+    .await
+    {
+        log::warn!(
+            "Failed to send bun.lock back to package.json for {}: {error}",
+            stale.join(", ")
+        );
+    }
 }
 
 /// Install an npm or GitHub package into the plugin workspace.
@@ -2023,33 +2148,86 @@ async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> R
 /// When `bun add` fails for a `@magpie-community/*` package and a client is
 /// supplied, retry with the official dist tarball. Both failures are reported:
 /// losing the npm reason would hide why the primary path did not work.
+///
+/// Either way a failed attempt rolls `package.json` / `bun.lock` back to their
+/// pre-install bytes: Bun writes the dependency before it knows the install
+/// failed, and a leftover entry is installed again at every later command.
 pub async fn install_package_with_bun(
     runtime: &BunRuntime,
     paths: &PluginPaths,
     client: Option<&reqwest::Client>,
     spec: &str,
 ) -> Result<(), String> {
+    ensure_packages_dir(paths)?;
+    let packages_dir = paths.packages_dir();
+    mend_package_json(&packages_dir)?;
+    mend_dist_lock(runtime, paths).await;
+    let snapshot = WorkspaceDepsSnapshot::capture(&packages_dir);
+
     let npm_error = match run_bun_add(runtime, paths, spec).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            dist::prune_unused_tarballs(paths);
+            return Ok(());
+        }
         Err(error) => error,
     };
+
     let Some(client) = client else {
+        rollback_workspace(&snapshot);
         return Err(npm_error);
     };
-
     let (package, requested) = split_npm_spec(spec.trim());
     if !dist::is_dist_package(package) {
+        rollback_workspace(&snapshot);
         return Err(npm_error);
     }
 
+    // Clear whatever the failed npm add wrote before installing from dist.
+    // A dependency left pointing at the same package is what Bun 1.3.x turns
+    // into a `DependencyLoop` and 1.4.0 into duplicate dependency keys.
+    rollback_workspace(&snapshot);
     match install_package_from_dist(client, runtime, paths, package, requested).await {
-        Ok(()) => Ok(()),
-        Err(dist_error) => Err(format!(
-            "{npm_error}\nThe official Magpie dist fallback also failed: {dist_error}"
-        )),
+        Ok(()) => {
+            dist::prune_unused_tarballs(paths);
+            Ok(())
+        }
+        Err(dist_error) => {
+            rollback_workspace(&snapshot);
+            Err(format!(
+                "{npm_error}\nThe official Magpie dist fallback also failed: {dist_error}"
+            ))
+        }
     }
 }
 
+/// Install (or update) one package from the official dist branch without the
+/// npm attempt: the updater already knows the package is not on npm.
+pub async fn install_package_from_dist_direct(
+    client: &reqwest::Client,
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    package: &str,
+    requested: Option<&str>,
+) -> Result<(), String> {
+    ensure_packages_dir(paths)?;
+    let packages_dir = paths.packages_dir();
+    mend_package_json(&packages_dir)?;
+    mend_dist_lock(runtime, paths).await;
+    let snapshot = WorkspaceDepsSnapshot::capture(&packages_dir);
+    match install_package_from_dist(client, runtime, paths, package, requested).await {
+        Ok(()) => {
+            dist::prune_unused_tarballs(paths);
+            Ok(())
+        }
+        Err(error) => {
+            rollback_workspace(&snapshot);
+            Err(error)
+        }
+    }
+}
+
+/// Download one tarball from the official dist branch and install it. The
+/// caller owns the workspace snapshot and pruning.
 async fn install_package_from_dist(
     client: &reqwest::Client,
     runtime: &BunRuntime,
@@ -2060,8 +2238,99 @@ async fn install_package_from_dist(
     let loaded = dist::load_index(client, paths).await?;
     let (version, entry) = dist::resolve_version(&loaded.index, package, requested)?;
     let tarball = dist::ensure_tarball(client, paths, package, &version, &entry).await?;
+    let tarball_bytes = fs::read(&tarball)
+        .map_err(|error| format!("Failed to read '{}': {error}", tarball.display()))?;
     let spec = dist_install_spec(paths, &tarball)?;
-    run_bun_add(runtime, paths, &spec).await
+
+    // `bun add ./tarball` over a dependency that still points at another
+    // local tarball is what Bun 1.3.x answers with `DependencyLoop` and what
+    // 1.4.0 turns into duplicate dependency keys. Removing the old dependency
+    // first takes the replacement out of that shape. A failed remove is only
+    // logged: the surrounding snapshot still rolls everything back if the
+    // add that follows fails.
+    if package_has_different_local_tarball_dep(&paths.packages_dir(), package, &spec) {
+        if let Err(error) = run_bun_remove(runtime, paths, package).await {
+            log::warn!(
+                "Failed to remove the previous local tarball dependency of {package}: {error}"
+            );
+        }
+    }
+
+    add_dist_tarball_with_verify(runtime, paths, package, &spec, &tarball_bytes).await
+}
+
+/// Add a dist tarball and check the copy Bun made against the tarball.
+///
+/// Bun's exit status is not trusted: it reports success over a copy missing a
+/// file and exits 1 over a copy it could not make. A copy that differs is
+/// dropped and the add retried once; a second failure unpacks the verified
+/// tarball directly (dependency-free packages only) and lets Bun register
+/// that. A complete copy is the success criterion, but Bun's own error is
+/// still returned when there is one, so an unrelated failure is not hidden.
+async fn add_dist_tarball_with_verify(
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    package: &str,
+    spec: &str,
+    tarball_bytes: &[u8],
+) -> Result<(), String> {
+    let packages_dir = paths.packages_dir();
+    let installed_copy = packages_dir.join("node_modules").join(package);
+
+    let add_result = run_bun_add(runtime, paths, spec).await;
+    let first_copy_error =
+        match dist::verify_installed_dist_copy(&packages_dir, package, tarball_bytes) {
+            Ok(()) => return add_result,
+            Err(error) => error,
+        };
+
+    dist::remove_tree_force(&installed_copy);
+    tokio::time::sleep(DIST_ADD_RETRY_DELAY).await;
+    let retry_result = run_bun_add(runtime, paths, spec).await;
+    let retry_copy_error =
+        match dist::verify_installed_dist_copy(&packages_dir, package, tarball_bytes) {
+            Ok(()) => return retry_result,
+            Err(error) => error,
+        };
+
+    match dist::unpack_verified_dist_tarball(&packages_dir, package, tarball_bytes) {
+        Ok(()) => {
+            let final_result = run_bun_add(runtime, paths, spec).await;
+            if dist::verify_installed_dist_copy(&packages_dir, package, tarball_bytes).is_ok() {
+                log::info!(
+                    "Installed {package} from the verified dist tarball after Bun failed to copy it"
+                );
+                return final_result;
+            }
+            Err(format!(
+                "bun add {spec} left an incomplete copy of {package} at '{}': the first copy differed ({first_copy_error}), the retry differed ({retry_copy_error}), and even a direct unpack did not verify. bun said: {}",
+                installed_copy.display(),
+                describe_bun_add_errors(&[&add_result, &retry_result, &final_result])
+            ))
+        }
+        Err(unpack_error) => Err(format!(
+            "bun add {spec} left an incomplete copy of {package} at '{}': the first copy differed ({first_copy_error}), the retry differed ({retry_copy_error}); unpacking the verified tarball directly also failed: {unpack_error}. bun said: {}",
+            installed_copy.display(),
+            describe_bun_add_errors(&[&add_result, &retry_result])
+        )),
+    }
+}
+
+/// Every distinct error Bun printed, in the order the attempts produced them.
+fn describe_bun_add_errors(results: &[&Result<(), String>]) -> String {
+    let mut messages: Vec<&str> = Vec::new();
+    for result in results {
+        if let Err(message) = result {
+            if !messages.contains(&message.as_str()) {
+                messages.push(message);
+            }
+        }
+    }
+    if messages.is_empty() {
+        "bun reported no error".to_string()
+    } else {
+        messages.join("; ")
+    }
 }
 
 /// The tarball spec recorded by `bun add`: relative to the workspace with
@@ -2075,6 +2344,57 @@ fn dist_install_spec(paths: &PluginPaths, tarball: &Path) -> Result<String, Stri
     })?;
     let relative = relative.to_string_lossy().replace('\\', "/");
     Ok(format!("./{relative}"))
+}
+
+/// Whether `packages/package.json` already points `package` at a local
+/// tarball other than the one about to be installed.
+fn package_has_different_local_tarball_dep(
+    packages_dir: &Path,
+    package: &str,
+    expected_spec: &str,
+) -> bool {
+    let Ok(bytes) = fs::read(packages_dir.join("package.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(current) = value
+        .get("dependencies")
+        .and_then(|dependencies| dependencies.get(package))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    is_local_tarball_spec(current)
+        && normalize_local_tarball_spec(current) != normalize_local_tarball_spec(expected_spec)
+}
+
+/// A locally installed `.tgz` (relative path, `file:` form or absolute path),
+/// as opposed to a semver range or a remote URL.
+fn is_local_tarball_spec(spec: &str) -> bool {
+    let lower = spec.trim().replace('\\', "/").to_ascii_lowercase();
+    let path = lower.strip_prefix("file:").unwrap_or(&lower);
+    path.ends_with(".tgz")
+        && !path.contains("://")
+        && (path.starts_with("./")
+            || path.starts_with("../")
+            || path.starts_with('/')
+            || is_drive_path(path)
+            || path.starts_with(".dist-tarballs/"))
+}
+
+/// The same local tarball spec regardless of `file:`, `./` and slash
+/// spelling, so Bun rewriting the recorded path does not look like a change.
+fn normalize_local_tarball_spec(spec: &str) -> String {
+    let mut normalized = spec.trim().replace('\\', "/").to_ascii_lowercase();
+    if let Some(rest) = normalized.strip_prefix("file:") {
+        normalized = rest.to_string();
+    }
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized
 }
 
 fn summarize_command_output(stdout: &[u8], stderr: &[u8]) -> String {
@@ -2248,14 +2568,62 @@ pub async fn install_plugin(
         }
     };
 
-    let mut record = record_from_inspection(
+    finalize_installed_plugin(
+        db,
+        paths,
         id,
         source.spec().to_string(),
         source_type,
         market_id,
         local_path,
         inspection,
-    );
+    )
+}
+
+/// Install a package whose version is known to come from the official dist
+/// branch, skipping the npm attempt the caller already knows would 404.
+pub(super) async fn install_plugin_from_dist(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    runtime: &BunRuntime,
+    client: &reqwest::Client,
+    package: &str,
+    version: &str,
+    market_id: Option<String>,
+) -> Result<InstalledPluginRecord, String> {
+    let market_id = market_id.filter(|value| !value.trim().is_empty());
+    install_package_from_dist_direct(client, runtime, paths, package, Some(version)).await?;
+    let target = paths.packages_dir().join("node_modules").join(package);
+    let inspection = inspect_installed_package(&target)?;
+    if inspection.kind == PluginKind::Unknown {
+        return Err(unknown_plugin_error(package, &inspection));
+    }
+    finalize_installed_plugin(
+        db,
+        paths,
+        package.to_string(),
+        package.to_string(),
+        "npm",
+        market_id,
+        String::new(),
+        inspection,
+    )
+}
+
+/// Build the installed record from an inspection and persist it, keeping the
+/// user-owned fields of an existing record for the same package.
+fn finalize_installed_plugin(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    id: String,
+    spec: String,
+    source_type: &str,
+    market_id: Option<String>,
+    local_path: String,
+    inspection: PackageInspection,
+) -> Result<InstalledPluginRecord, String> {
+    let mut record =
+        record_from_inspection(id, spec, source_type, market_id, local_path, inspection);
 
     // Keep user state across reinstalls.
     let existing = store::get_installed_plugin(db, &record.id)?;
@@ -2422,6 +2790,9 @@ pub async fn uninstall_plugin(
         if target.starts_with(paths.packages_dir()) && target.is_dir() {
             let _ = fs::remove_dir_all(target);
         }
+        // Drop any cached `.dist-tarballs/*.tgz` that belonged only to this
+        // uninstalled plugin.
+        dist::prune_unused_tarballs(paths);
     }
 
     store::delete_installed_plugin(db, id)?;
@@ -3968,5 +4339,97 @@ mod tests {
             .collect::<Vec<_>>();
         let error = validate_tray_items(&too_many).unwrap_err();
         assert!(error.contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn workspace_snapshot_restores_existing_files_and_removes_new_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages");
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("package.json"), b"{\"dependencies\":{}}").unwrap();
+        fs::write(packages.join("bun.lock"), b"{\"lockfileVersion\":1}").unwrap();
+
+        let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+        fs::write(
+            packages.join("package.json"),
+            b"{\"dependencies\":{\"bad\":\"1\"}}",
+        )
+        .unwrap();
+        fs::write(packages.join("bun.lock"), b"garbage").unwrap();
+        snapshot.restore().unwrap();
+
+        assert_eq!(
+            fs::read(packages.join("package.json")).unwrap(),
+            b"{\"dependencies\":{}}"
+        );
+        assert_eq!(
+            fs::read(packages.join("bun.lock")).unwrap(),
+            b"{\"lockfileVersion\":1}"
+        );
+
+        // A bun.lock that did not exist before the mutation is deleted again.
+        fs::remove_file(packages.join("bun.lock")).unwrap();
+        let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+        fs::write(packages.join("bun.lock"), b"{\"lockfileVersion\":1}").unwrap();
+        snapshot.restore().unwrap();
+        assert!(!packages.join("bun.lock").exists());
+    }
+
+    #[test]
+    fn a_different_local_tarball_dependency_is_detected() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages");
+        fs::create_dir_all(&packages).unwrap();
+        let write_dependency = |dependency: &str| {
+            let body = serde_json::json!({
+                "dependencies": {
+                    "@magpie-community/demo": dependency
+                }
+            });
+            fs::write(packages.join("package.json"), body.to_string()).unwrap();
+        };
+
+        // The same tarball is not a conflict.
+        write_dependency("./.dist-tarballs/demo-1.0.0.tgz");
+        assert!(!package_has_different_local_tarball_dep(
+            &packages,
+            "@magpie-community/demo",
+            "./.dist-tarballs/demo-1.0.0.tgz"
+        ));
+
+        // Another local tarball is.
+        assert!(package_has_different_local_tarball_dep(
+            &packages,
+            "@magpie-community/demo",
+            "./.dist-tarballs/demo-2.0.0.tgz"
+        ));
+
+        // A semver range is not a local tarball.
+        write_dependency("^1.0.0");
+        assert!(!package_has_different_local_tarball_dep(
+            &packages,
+            "@magpie-community/demo",
+            "./.dist-tarballs/demo-2.0.0.tgz"
+        ));
+
+        // `file:` and backslash spellings of the same path do not conflict,
+        // while a different backslash path still does.
+        write_dependency("file:.dist-tarballs\\demo-1.0.0.tgz");
+        assert!(!package_has_different_local_tarball_dep(
+            &packages,
+            "@magpie-community/demo",
+            "./.dist-tarballs/demo-1.0.0.tgz"
+        ));
+        assert!(package_has_different_local_tarball_dep(
+            &packages,
+            "@magpie-community/demo",
+            "./.dist-tarballs/demo-2.0.0.tgz"
+        ));
+        write_dependency(".\\.dist-tarballs\\demo-1.0.0.tgz");
+        assert!(package_has_different_local_tarball_dep(
+            &packages,
+            "@magpie-community/demo",
+            "./.dist-tarballs/demo-2.0.0.tgz"
+        ));
     }
 }

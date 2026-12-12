@@ -4,7 +4,10 @@
 //! needs it, the matching release archive is downloaded once into
 //! `<app_data>/plugins/runtimes/bun/<version>/<asset>/`. A user-configured
 //! executable or a Bun already on PATH wins over the managed copy, so an
-//! installation that already has Bun never pays for the download.
+//! installation that already has Bun never pays for the download. A Bun on
+//! PATH must still be at least [`BUN_VERSION`]: older releases mis-handle the
+//! local-tarball add the dist fallback uses, so they are skipped and the
+//! pinned release is downloaded instead.
 //!
 //! Versions and asset checksums are pinned: the host's protocol and the
 //! plugin SDKs are tested against one Bun release, and an unreviewed download
@@ -25,9 +28,20 @@ use crate::db::SqliteDbState;
 
 use super::paths::PluginPaths;
 use super::store;
+use super::version::{is_newer_version, parse_version};
 
 /// Every download and every probe expects exactly this release.
 pub const BUN_VERSION: &str = "1.4.2";
+
+/// Whether a probed Bun is at least [`BUN_VERSION`].
+///
+/// A system Bun below the pin is not used: Bun 1.3.x reports
+/// `DependencyLoop` when `bun add ./tarball` replaces a dependency that
+/// already points at another local tarball, and 1.4.0 writes duplicate
+/// dependency keys. The pinned release is downloaded instead.
+pub(crate) fn meets_min_bun_version(version: &str) -> bool {
+    parse_version(version).is_some() && !is_newer_version(version, BUN_VERSION)
+}
 
 /// Stable prefix the UI turns into an actionable "install Bun" message.
 pub const BUN_UNAVAILABLE_PREFIX: &str = "PLUGIN_BUN_UNAVAILABLE";
@@ -219,7 +233,21 @@ impl BunRuntime {
 
         if let Some(program) = resolve_local_cli_by_name("bun") {
             match probe_executable(&program.path, false).await {
-                Ok(version) => return Some(record_probe(program.path, version, "system", self)),
+                Ok(version) => {
+                    if meets_min_bun_version(&version) {
+                        return Some(record_probe(program.path, version, "system", self));
+                    }
+                    log::info!(
+                        "Ignoring Bun {version} at '{}': the plugin host requires Bun >= {BUN_VERSION}",
+                        program.path.display()
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(format!(
+                            "{BUN_UNAVAILABLE_PREFIX}: Bun {version} at '{}' is older than the required {BUN_VERSION}",
+                            program.path.display()
+                        ));
+                    }
+                }
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -579,6 +607,21 @@ mod tests {
         assert_eq!(asset.sha256.len(), 64);
         assert!(asset.sha256.chars().all(|value| value.is_ascii_hexdigit()));
         assert_eq!(BUN_VERSION, "1.4.2");
+    }
+
+    #[test]
+    fn system_bun_must_meet_the_pinned_minimum_version() {
+        assert!(!meets_min_bun_version("1.3.14"));
+        assert!(!meets_min_bun_version("1.4.0"));
+        assert!(!meets_min_bun_version("1.4.1"));
+        assert!(meets_min_bun_version("1.4.2"));
+        assert!(meets_min_bun_version("1.4.5"));
+        assert!(meets_min_bun_version("2.0.0"));
+
+        // Invalid output from `--version` must never count as usable.
+        for invalid in ["", "latest", "1.4", "1.4.2.1", "banana"] {
+            assert!(!meets_min_bun_version(invalid), "{invalid}");
+        }
     }
 
     #[test]

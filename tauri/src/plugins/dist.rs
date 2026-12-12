@@ -8,13 +8,22 @@
 //! index so a package that only exists on `dist` stays visible and updatable.
 //!
 //! The index and tarballs are cached under `<app_data>/plugins`:
-//! `cache/magpie-dist-index.json` (wrapped with `fetched_at`, one hour TTL) and
-//! `packages/.dist-tarballs/`. Neither URL is configurable: a user-controlled
-//! source would turn this into arbitrary-code installation.
+//! `cache/magpie-dist-index.json` (wrapped with `fetched_at`, ten minute TTL,
+//! matching Magpie) and `packages/.dist-tarballs/`. Neither URL is
+//! configurable: a user-controlled source would turn this into
+//! arbitrary-code installation.
+//!
+//! The workspace bookkeeping around a tarball install follows Magpie too: the
+//! lock is read through [`lock_head`], tarballs neither `package.json` nor
+//! `bun.lock` references are pruned, a lock that fell behind `package.json`
+//! is reported for `bun update`, and Bun's copy in `node_modules` is checked
+//! against the verified tarball rather than trusted from its exit status.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -30,8 +39,10 @@ pub const DIST_INDEX_URL: &str =
     "https://raw.githubusercontent.com/magpie-community/plugins/dist/index.json";
 pub const DIST_RAW_BASE: &str = "https://raw.githubusercontent.com/magpie-community/plugins/dist/";
 
-/// How long a cached index stays usable without a network refresh.
-pub const DIST_INDEX_TTL_SECS: i64 = 3600;
+/// How long a cached index stays usable without a network refresh. Ten
+/// minutes, matching Magpie: a version packed since the last read should not
+/// wait an hour to become visible.
+pub const DIST_INDEX_TTL_SECS: i64 = 600;
 /// The published index already contains every version's manifest (and readme),
 /// so it grows quickly. Keep enough headroom for the next several months.
 pub const MAX_DIST_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -419,6 +430,492 @@ fn ensure_official_dist_response(response: &reqwest::Response) -> Result<(), Str
     }
 }
 
+/// The first complete JSON object/array of `bun.lock`, which is what Bun
+/// actually reads.
+///
+/// Bun on Windows can overwrite a longer `bun.lock` with a shorter one without
+/// truncating it, leaving old bytes after the closing brace; Bun goes on past
+/// that tail (verified on 1.4.4), but reading it as lock entries would keep
+/// stale tarballs alive and feed them to `bun update` at every command. A
+/// buffer with no complete top-level object is returned unchanged.
+pub fn lock_head(bytes: &[u8]) -> &[u8] {
+    let mut depth: i64 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_string {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &bytes[..index + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    bytes
+}
+
+/// One `"<name>": ["<name>@./.dist-tarballs/<file>", …]` entry of
+/// `bun.lock`'s `packages`. Only the `["pkg@…` shape is matched, so the old
+/// entries `[workspaces]` keeps are not mistaken for locked packages
+/// (Magpie's `distLockedAt`).
+fn dist_lock_entry_pattern() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r#"\["((?:@[^"/@]+/)?[^"/@]+)@(?:file:)?(?:\./)?\.dist-tarballs/([A-Za-z0-9._-]+\.tgz)""#,
+        )
+        .expect("the dist lock pattern is valid")
+    })
+}
+
+/// Whether `package.json` names the tarball anywhere, in the
+/// `./.dist-tarballs/<file>` form this host writes or the `file:` form Bun may
+/// rewrite it to. Searched as text because Bun 1.4.0 adds a tarball package
+/// again instead of replacing it, and parsing would only see one key.
+fn package_json_names_tarball(package_json: &[u8], file_name: &str) -> bool {
+    let needle = format!(".dist-tarballs/{file_name}\"");
+    package_json
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// The tarball a `package.json` dependency spec points at, when it points
+/// into the workspace's `.dist-tarballs`.
+fn dist_tarball_file_from_spec(spec: &str) -> Option<String> {
+    let mut normalized = spec.trim().replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("file:") {
+        normalized = rest.to_string();
+    }
+    if let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized
+        .strip_prefix(".dist-tarballs/")
+        .map(str::to_string)
+}
+
+/// Delete `.dist-tarballs/*.tgz` files that neither `package.json` nor
+/// `bun.lock`'s `packages` references any more (entries only left in
+/// `workspaces` do not keep an old tarball alive).
+///
+/// A tarball a previous version was installed from is dead weight once an
+/// update moved the dependency elsewhere, and Magpie keeps the set bounded the
+/// same way. A `bun.lock` that is present but unreadable leaves everything in
+/// place: deleting a tarball still needed would break the next `bun install`.
+pub fn prune_unused_tarballs(paths: &PluginPaths) {
+    let packages_dir = paths.packages_dir();
+    let package_json_path = packages_dir.join("package.json");
+    let package_json = match fs::read(&package_json_path) {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let bun_lock_path = packages_dir.join("bun.lock");
+    let bun_lock = match fs::read(&bun_lock_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            log::warn!("Failed to read '{}': {error}", bun_lock_path.display());
+            return;
+        }
+    };
+
+    let lock_text = String::from_utf8_lossy(lock_head(&bun_lock));
+    let locked: HashSet<String> = dist_lock_entry_pattern()
+        .captures_iter(&lock_text)
+        .filter_map(|captures| {
+            captures
+                .get(2)
+                .map(|file_name| file_name.as_str().to_string())
+        })
+        .collect();
+
+    let tarball_dir = paths.dist_tarball_dir();
+    let Ok(entries) = fs::read_dir(&tarball_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !file_name.ends_with(".tgz")
+            || locked.contains(file_name)
+            || package_json_names_tarball(&package_json, file_name)
+        {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            log::warn!(
+                "Failed to remove stale dist tarball '{}': {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Packages whose `bun.lock` entry still points at one `.dist-tarballs`
+/// tarball while `package.json` already points at another one that exists.
+///
+/// Bun installs from the lock, so such a workspace silently keeps the old
+/// version until the lock is sent back to `package.json`; `bun add` does not
+/// do that on Bun 1.4.2 and 1.4.3. The caller runs `bun update` for the
+/// returned names. Duplicates are dropped in first-seen order.
+pub fn stale_locked_dist_packages(packages_dir: &Path) -> Vec<String> {
+    let bun_lock = match fs::read(packages_dir.join("bun.lock")) {
+        Ok(bytes) => bytes,
+        Err(_) => return Vec::new(),
+    };
+    let package_json = match fs::read(packages_dir.join("package.json")) {
+        Ok(bytes) => bytes,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(package) = serde_json::from_slice::<PackageJsonDependencies>(&package_json) else {
+        return Vec::new();
+    };
+
+    let lock_text = String::from_utf8_lossy(lock_head(&bun_lock));
+    let mut stale: Vec<String> = Vec::new();
+    for captures in dist_lock_entry_pattern().captures_iter(&lock_text) {
+        let Some(package_name) = captures.get(1) else {
+            continue;
+        };
+        let Some(locked_file) = captures.get(2) else {
+            continue;
+        };
+        let package_name = package_name.as_str();
+        let locked_file = locked_file.as_str();
+        let Some(current_spec) = package.dependencies.get(package_name) else {
+            continue;
+        };
+        let Some(current_file) = dist_tarball_file_from_spec(current_spec) else {
+            continue;
+        };
+        if current_file == locked_file {
+            continue;
+        }
+        if !packages_dir
+            .join(".dist-tarballs")
+            .join(&current_file)
+            .is_file()
+        {
+            continue;
+        }
+        // Bun 1.4.0 keeps both keys; the tarball it installs from is named
+        // in the file, so package.json has not moved on from it.
+        if package_json_names_tarball(&package_json, locked_file) {
+            continue;
+        }
+        if !stale.iter().any(|entry| entry == package_name) {
+            stale.push(package_name.to_string());
+        }
+    }
+    stale
+}
+
+#[derive(Default, Deserialize)]
+struct PackageJsonDependencies {
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
+struct TarballManifest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    dependencies: HashMap<String, serde_json::Value>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, serde_json::Value>,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: HashMap<String, serde_json::Value>,
+    #[serde(default, rename = "bundleDependencies")]
+    bundle_dependencies: Option<serde_json::Value>,
+    #[serde(default, rename = "bundledDependencies")]
+    bundled_dependencies: Option<serde_json::Value>,
+}
+
+/// One regular file of a tarball, by its path below the package folder.
+struct TarballFile {
+    bytes: Vec<u8>,
+    /// Raw tar mode; only Unix reads it, to restore the executable bit.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    mode: u32,
+}
+
+/// Every regular file of an npm-pack tarball, by its path below the package
+/// folder (the first component of each entry name, whatever it is called, as
+/// Bun drops it).
+///
+/// A name that would leave the package (absolute path, drive/ADS colon, `..`,
+/// backslash or NUL) is refused instead of skipped: a tarball that tries is
+/// not one this host should install.
+fn tarball_files(tarball_bytes: &[u8]) -> Result<HashMap<String, TarballFile>, String> {
+    let decoder = flate2::read::GzDecoder::new(tarball_bytes);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("the tarball can't be read: {error}"))?;
+    let mut files = HashMap::new();
+    for entry in entries {
+        let mut entry = entry.map_err(|error| format!("the tarball can't be read: {error}"))?;
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
+        let Some(relative_path) = tarball_relative_path(&entry)? else {
+            continue;
+        };
+        let mode = entry.header().mode().unwrap_or(0o644);
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("the tarball can't be read: {error}"))?;
+        files.insert(relative_path, TarballFile { bytes, mode });
+    }
+    if files.is_empty() {
+        return Err("the tarball has no files".to_string());
+    }
+    Ok(files)
+}
+
+/// The path of a regular tar entry below its package folder, or `None` for an
+/// entry naming the folder itself.
+fn tarball_relative_path<R: Read>(entry: &tar::Entry<'_, R>) -> Result<Option<String>, String> {
+    let raw = entry
+        .path()
+        .map_err(|error| format!("the tarball has an unreadable entry name: {error}"))?;
+    let text = raw.to_string_lossy();
+    if text.contains('\\') || text.contains('\0') || text.contains(':') {
+        return Err(format!(
+            "the tarball names '{text}', which escapes its package"
+        ));
+    }
+    let mut trimmed = text.as_ref();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.starts_with('/') || trimmed.is_empty() {
+        return Err(format!("the tarball names '{text}', outside its package"));
+    }
+    let mut segments = trimmed.split('/');
+    let first = segments.next().unwrap_or_default();
+    if first.is_empty() || first == "." || first == ".." {
+        return Err(format!("the tarball names '{text}', outside its package"));
+    }
+    let relative: Vec<&str> = segments.collect();
+    if relative.iter().all(|segment| segment.is_empty()) {
+        return Ok(None);
+    }
+    if relative
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Err(format!("the tarball names '{text}', outside its package"));
+    }
+    Ok(Some(relative.join("/")))
+}
+
+/// Check that every file of `tarball_bytes` is present with identical bytes
+/// under `node_modules/<package_name>`.
+///
+/// Bun can report "1 package installed" and exit 0 over a copy that is missing
+/// a file (its install cache entry was cut short) and exit 1 over one it could
+/// not copy at all, so the exit status alone proves nothing. Files the copy has
+/// besides (Bun's `.bun-tag`) are ignored.
+pub fn verify_installed_dist_copy(
+    packages_dir: &Path,
+    package_name: &str,
+    tarball_bytes: &[u8],
+) -> Result<(), String> {
+    let files = tarball_files(tarball_bytes)?;
+    let installed_root = packages_dir.join("node_modules").join(package_name);
+    for (relative_path, file) in &files {
+        let installed_path = installed_root.join(relative_path);
+        let installed = match fs::read(&installed_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{relative_path} is missing"))
+            }
+            Err(error) => return Err(format!("{relative_path} can't be read: {error}")),
+        };
+        if installed != file.bytes {
+            return Err(format!("{relative_path} isn't the tarball's"));
+        }
+    }
+    Ok(())
+}
+
+/// Write the package in `tarball_bytes` to `node_modules/<package_name>`
+/// directly, for a Bun that cannot make the copy at all (a file of the old
+/// copy held open on Windows).
+///
+/// Only a package without dependencies of its own is allowed: Bun would have
+/// to install those. The `.bun-tag` written is the one Bun uses to accept an
+/// installed tarball as up to date, so its later commands leave the copy
+/// alone.
+pub fn unpack_verified_dist_tarball(
+    packages_dir: &Path,
+    package_name: &str,
+    tarball_bytes: &[u8],
+) -> Result<(), String> {
+    let files = tarball_files(tarball_bytes)?;
+    let package_json = files
+        .get("package.json")
+        .ok_or_else(|| "the tarball has no package.json".to_string())?;
+    let manifest: TarballManifest = serde_json::from_slice(&package_json.bytes)
+        .map_err(|error| format!("the tarball's package.json is invalid: {error}"))?;
+    if manifest.name.trim() != package_name {
+        return Err(format!(
+            "the tarball is '{}''s, not {package_name}'s",
+            manifest.name
+        ));
+    }
+    if !manifest.dependencies.is_empty()
+        || !manifest.optional_dependencies.is_empty()
+        || !manifest.peer_dependencies.is_empty()
+        || !bundle_declaration_is_empty(manifest.bundle_dependencies.as_ref())
+        || !bundle_declaration_is_empty(manifest.bundled_dependencies.as_ref())
+    {
+        return Err("the package has dependencies of its own, which only Bun installs".to_string());
+    }
+
+    let installed_root = packages_dir.join("node_modules").join(package_name);
+    let parent = installed_root
+        .parent()
+        .ok_or_else(|| format!("'{}' has no parent directory", installed_root.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Failed to create '{}': {error}", parent.display()))?;
+    let temporary = parent.join(format!(
+        ".{}-{}.tmp",
+        sanitize_name_part(package_name),
+        unique_token()
+    ));
+    fs::create_dir(&temporary)
+        .map_err(|error| format!("Failed to create '{}': {error}", temporary.display()))?;
+
+    let result = (|| -> Result<(), String> {
+        for (relative_path, file) in &files {
+            let destination = temporary.join(relative_path);
+            if let Some(destination_parent) = destination.parent() {
+                fs::create_dir_all(destination_parent).map_err(|error| {
+                    format!(
+                        "Failed to create '{}': {error}",
+                        destination_parent.display()
+                    )
+                })?;
+            }
+            fs::write(&destination, &file.bytes)
+                .map_err(|error| format!("Failed to write '{}': {error}", destination.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if file.mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                fs::set_permissions(&destination, fs::Permissions::from_mode(mode)).map_err(
+                    |error| {
+                        format!(
+                            "Failed to set permissions on '{}': {error}",
+                            destination.display()
+                        )
+                    },
+                )?;
+            }
+        }
+
+        let digest = Sha512::digest(tarball_bytes);
+        let bun_tag = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        );
+        fs::write(temporary.join(".bun-tag"), bun_tag)
+            .map_err(|error| format!("Failed to write the .bun-tag: {error}"))?;
+
+        remove_tree_force(&installed_root);
+        fs::rename(&temporary, &installed_root)
+            .map_err(|error| format!("Failed to place '{}': {error}", installed_root.display()))
+    })();
+    if result.is_err() {
+        remove_tree_force(&temporary);
+    }
+    result
+}
+
+/// `bundleDependencies` / `bundledDependencies` mean "no bundled dependency"
+/// when absent, null, `false` or an empty array.
+fn bundle_declaration_is_empty(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(items)) => items.is_empty(),
+        Some(serde_json::Value::Bool(bundled)) => !*bundled,
+        _ => false,
+    }
+}
+
+/// Remove a directory, clearing read-only attributes when a plain
+/// `remove_dir_all` is refused. A read-only folder's files cannot be unlinked
+/// on Unix, and Windows refuses to delete read-only files.
+pub fn remove_tree_force(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return;
+    }
+    make_tree_writable(path);
+    let _ = fs::remove_dir_all(path);
+}
+
+fn make_tree_writable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable(&entry.path());
+            }
+        }
+    }
+    let mut permissions = metadata.permissions();
+    let mut changed = false;
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        changed = true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode() | 0o700;
+        if mode != permissions.mode() {
+            permissions = fs::Permissions::from_mode(mode);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = fs::set_permissions(path, permissions);
+    }
+}
+
 /// Verify an npm-style `sha512-<base64>` integrity string.
 pub fn verify_integrity(bytes: &[u8], integrity: &str) -> Result<(), String> {
     let encoded = integrity.trim().strip_prefix("sha512-").ok_or_else(|| {
@@ -625,5 +1122,305 @@ mod tests {
             let redirected = reqwest::Url::parse(hostile).unwrap();
             assert!(!is_official_dist_url(&redirected), "{hostile}");
         }
+    }
+
+    fn build_tarball(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, body, executable) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(if *executable { 0o755 } else { 0o644 });
+            header.set_entry_type(tar::EntryType::Regular);
+            // Write the name bytes directly: `set_path` refuses `..`, and
+            // one test needs a tarball that tries to escape its package.
+            let name = path.as_bytes();
+            header.as_gnu_mut().expect("GNU header").name[..name.len()].copy_from_slice(name);
+            header.set_cksum();
+            builder.append(&header, *body).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn lock_head_stops_at_the_first_complete_object() {
+        let lock = b"{\"packages\": {\"a\": [\"a@./.dist-tarballs/a.tgz\"]}}\nold-tail";
+        assert_eq!(
+            lock_head(lock),
+            b"{\"packages\": {\"a\": [\"a@./.dist-tarballs/a.tgz\"]}}"
+        );
+
+        // Braces and escaped quotes inside strings do not count.
+        let escaped = b"{\"key\": \"brace } and \\\" quote\", \"nested\": {\"b\": 1}}tail";
+        assert_eq!(
+            lock_head(escaped),
+            b"{\"key\": \"brace } and \\\" quote\", \"nested\": {\"b\": 1}}"
+        );
+
+        // A buffer without a whole top-level object is returned as it is.
+        let unterminated = b"{\"a\": 1";
+        assert_eq!(lock_head(unterminated), unterminated.as_slice());
+    }
+
+    #[test]
+    fn prune_unused_tarballs_keeps_every_referenced_tarball() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let packages = paths.packages_dir();
+        let tarballs = paths.dist_tarball_dir();
+        fs::create_dir_all(&tarballs).unwrap();
+        for name in [
+            "keep-package-json.tgz",
+            "keep-dup-key.tgz",
+            "keep-lock.tgz",
+            "keep-both.tgz",
+            "workspace-only.tgz",
+            "orphan.tgz",
+        ] {
+            fs::write(tarballs.join(name), b"tarball").unwrap();
+        }
+        fs::create_dir_all(tarballs.join("nested")).unwrap();
+        fs::write(tarballs.join("notes.txt"), b"not a tarball").unwrap();
+
+        // Bun 1.4.0 can keep a package twice; both mentions count, and only
+        // the text of package.json is trusted for them.
+        fs::write(
+            packages.join("package.json"),
+            r#"{
+                "dependencies": {
+                    "keep-package-json": "./.dist-tarballs/keep-package-json.tgz",
+                    "keep-dup-key": "file:.dist-tarballs/keep-dup-key.tgz",
+                    "keep-dup-key": "./.dist-tarballs/keep-dup-key.tgz",
+                    "semver": "^1.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            packages.join("bun.lock"),
+            r#"{
+                "lockfileVersion": 1,
+                "packages": {
+                    "keep-lock": ["keep-lock@file:.dist-tarballs/keep-lock.tgz", "", {}, "sha512-x"],
+                    "keep-both": ["keep-both@./.dist-tarballs/keep-both.tgz", "", {}, "sha512-x"]
+                },
+                "workspaces": {
+                    "": {
+                        "name": "ai-toolbox-plugins",
+                        "dependencies": {
+                            "workspace-only": "./.dist-tarballs/workspace-only.tgz"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        prune_unused_tarballs(&paths);
+
+        for name in [
+            "keep-package-json.tgz",
+            "keep-dup-key.tgz",
+            "keep-lock.tgz",
+            "keep-both.tgz",
+        ] {
+            assert!(tarballs.join(name).is_file(), "{name} must stay");
+        }
+        for name in ["workspace-only.tgz", "orphan.tgz"] {
+            assert!(!tarballs.join(name).exists(), "{name} must be pruned");
+        }
+        assert!(
+            tarballs.join("nested").is_dir(),
+            "subdirectories are skipped"
+        );
+        assert!(
+            tarballs.join("notes.txt").is_file(),
+            "non-tarballs are skipped"
+        );
+    }
+
+    #[test]
+    fn prune_unused_tarballs_keeps_everything_when_the_lock_is_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let packages = paths.packages_dir();
+        let tarballs = paths.dist_tarball_dir();
+        fs::create_dir_all(&tarballs).unwrap();
+        fs::write(tarballs.join("orphan.tgz"), b"tarball").unwrap();
+        fs::write(packages.join("package.json"), b"{\"dependencies\": {}}").unwrap();
+        // A directory where the lock should be makes the read fail with an
+        // error other than NotFound.
+        fs::create_dir_all(packages.join("bun.lock")).unwrap();
+
+        prune_unused_tarballs(&paths);
+
+        assert!(tarballs.join("orphan.tgz").is_file());
+    }
+
+    fn write_workspace(packages: &Path, package_json: &str, bun_lock: &str) {
+        fs::create_dir_all(packages).unwrap();
+        fs::write(packages.join("package.json"), package_json).unwrap();
+        fs::write(packages.join("bun.lock"), bun_lock).unwrap();
+    }
+
+    #[test]
+    fn stale_locked_dist_packages_reports_a_lock_behind_package_json() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages");
+        fs::create_dir_all(packages.join(".dist-tarballs")).unwrap();
+        fs::write(packages.join(".dist-tarballs/old.tgz"), b"old").unwrap();
+        fs::write(packages.join(".dist-tarballs/new.tgz"), b"new").unwrap();
+
+        let behind_lock = r#"{"lockfileVersion": 1, "packages": {
+            "@magpie-community/demo": ["@magpie-community/demo@./.dist-tarballs/old.tgz", "", {}, "sha512-x"]
+        }}"#;
+        write_workspace(
+            &packages,
+            r#"{"dependencies": {"@magpie-community/demo": "./.dist-tarballs/new.tgz"}}"#,
+            behind_lock,
+        );
+        assert_eq!(
+            stale_locked_dist_packages(&packages),
+            vec!["@magpie-community/demo"]
+        );
+
+        // A lock that already names package.json's tarball is consistent.
+        write_workspace(
+            &packages,
+            r#"{"dependencies": {"@magpie-community/demo": "./.dist-tarballs/new.tgz"}}"#,
+            r#"{"lockfileVersion": 1, "packages": {
+                "@magpie-community/demo": ["@magpie-community/demo@./.dist-tarballs/new.tgz", "", {}, "sha512-x"]
+            }}"#,
+        );
+        assert!(stale_locked_dist_packages(&packages).is_empty());
+
+        // The tarball package.json moved on to must exist.
+        fs::remove_file(packages.join(".dist-tarballs/new.tgz")).unwrap();
+        write_workspace(
+            &packages,
+            r#"{"dependencies": {"@magpie-community/demo": "./.dist-tarballs/new.tgz"}}"#,
+            behind_lock,
+        );
+        assert!(stale_locked_dist_packages(&packages).is_empty());
+
+        // Bun 1.4.0 keeps both keys; package.json still names the locked
+        // tarball somewhere, so the lock is not behind.
+        fs::write(packages.join(".dist-tarballs/new.tgz"), b"new").unwrap();
+        write_workspace(
+            &packages,
+            r#"{"dependencies": {
+                "@magpie-community/demo": "./.dist-tarballs/old.tgz",
+                "@magpie-community/demo": "./.dist-tarballs/new.tgz"
+            }}"#,
+            behind_lock,
+        );
+        assert!(stale_locked_dist_packages(&packages).is_empty());
+    }
+
+    #[test]
+    fn verify_installed_dist_copy_checks_every_file_against_the_tarball() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages");
+        let tarball = build_tarball(&[
+            ("package/index.js", b"export default 1;", false),
+            ("package/lib/util.js", b"export const x = 1;", false),
+        ]);
+        let installed = packages.join("node_modules").join("@scope/demo");
+        fs::create_dir_all(installed.join("lib")).unwrap();
+        fs::write(installed.join("index.js"), b"export default 1;").unwrap();
+        fs::write(installed.join("lib/util.js"), b"export const x = 1;").unwrap();
+        // Bun's marker is an extra file and must not count.
+        fs::write(installed.join(".bun-tag"), b"sha512-tag").unwrap();
+
+        verify_installed_dist_copy(&packages, "@scope/demo", &tarball).unwrap();
+
+        fs::remove_file(installed.join("lib/util.js")).unwrap();
+        let error = verify_installed_dist_copy(&packages, "@scope/demo", &tarball).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+
+        fs::write(installed.join("lib/util.js"), b"export const x = 1;").unwrap();
+        fs::write(installed.join("index.js"), b"tampered").unwrap();
+        let error = verify_installed_dist_copy(&packages, "@scope/demo", &tarball).unwrap_err();
+        assert!(error.contains("isn't the tarball's"), "{error}");
+
+        let hostile = build_tarball(&[("package/../evil.js", b"x", false)]);
+        let error = verify_installed_dist_copy(&packages, "@scope/demo", &hostile).unwrap_err();
+        assert!(error.contains("outside its package"), "{error}");
+    }
+
+    #[test]
+    fn unpack_verified_dist_tarball_writes_the_package_and_bun_tag() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages");
+        let tarball = build_tarball(&[
+            (
+                "package/package.json",
+                br#"{"name":"@scope/demo","version":"1.0.0"}"#,
+                false,
+            ),
+            ("package/index.js", b"export default 1;", false),
+            ("package/bin/cli.js", b"#!/usr/bin/env node", true),
+        ]);
+
+        unpack_verified_dist_tarball(&packages, "@scope/demo", &tarball).unwrap();
+
+        let installed = packages.join("node_modules").join("@scope/demo");
+        assert_eq!(
+            fs::read(installed.join("index.js")).unwrap(),
+            b"export default 1;"
+        );
+        let digest = Sha512::digest(&tarball);
+        let expected_tag = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        );
+        assert_eq!(
+            fs::read_to_string(installed.join(".bun-tag")).unwrap(),
+            expected_tag
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(installed.join("bin/cli.js"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "the executable bit must survive");
+        }
+
+        // A package with its own dependencies cannot be unpacked directly.
+        let with_dependencies = build_tarball(&[(
+            "package/package.json",
+            br#"{"name":"@scope/demo","dependencies":{"dep":"1.0.0"}}"#,
+            false,
+        )]);
+        let error =
+            unpack_verified_dist_tarball(&packages, "@scope/demo", &with_dependencies).unwrap_err();
+        assert!(error.contains("dependencies of its own"), "{error}");
+
+        // The tarball must belong to the package being installed.
+        let other = build_tarball(&[(
+            "package/package.json",
+            br#"{"name":"@scope/other","version":"1.0.0"}"#,
+            false,
+        )]);
+        let error = unpack_verified_dist_tarball(&packages, "@scope/demo", &other).unwrap_err();
+        assert!(error.contains("not @scope/demo's"), "{error}");
+    }
+
+    #[test]
+    fn remove_tree_force_clears_read_only_files() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("locked");
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("file.txt");
+        fs::write(&file, b"x").unwrap();
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+
+        remove_tree_force(&directory);
+
+        assert!(!directory.exists());
     }
 }

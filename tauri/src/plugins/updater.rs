@@ -30,6 +30,15 @@ const SKIP_NO_PACKAGE: &str = "The plugin has no npm package name";
 const SKIP_GITHUB: &str = "GitHub plugins can only be refreshed with a single-plugin update";
 const SKIP_UNSUPPORTED: &str = "Unsupported plugin source";
 
+/// Where the version an update targets came from. A package the npm registry
+/// does not carry is installed straight from the official dist branch instead
+/// of repeating the npm request the check already saw fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LatestVersionSource {
+    Npm,
+    Dist,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginUpdateItem {
@@ -121,6 +130,29 @@ fn restore_user_owned_fields(
     updated.market_id = original.market_id.clone();
     // The user owns the middleware order; an update must never reset it.
     updated.sort_order = original.sort_order;
+}
+
+/// Check that an install really moved the plugin to the version the update
+/// targeted.
+///
+/// An install can report success while leaving the old copy in place (a lock
+/// that kept the previous dist tarball, an incomplete Bun copy). Writing the
+/// new record anyway would show a version the files do not have, so the
+/// caller restores the original record when this fails. A version that parses
+/// as equal or newer passes; an unparseable non-empty version is accepted,
+/// because refusing it would block sources whose versions are not semver.
+fn verify_updated_version(installed_version: &str, expected_version: &str) -> Result<(), String> {
+    if installed_version.trim().is_empty() {
+        return Err(format!(
+            "The installed plugin reports no version; expected at least {expected_version}"
+        ));
+    }
+    if is_newer_version(installed_version, expected_version) {
+        return Err(format!(
+            "The plugin is still at {installed_version}; {expected_version} was expected"
+        ));
+    }
+    Ok(())
 }
 
 fn base_item(record: &InstalledPluginRecord) -> PluginUpdateItem {
@@ -244,14 +276,14 @@ pub(super) async fn check_and_update_plugins_locked(
                     ));
                     continue;
                 };
-                let latest = match market::fetch_npm_latest_version(
+                let (latest, latest_source) = match market::fetch_npm_latest_version(
                     client,
                     &settings.npm_registry,
                     &record.package_name,
                 )
                 .await
                 {
-                    Ok(latest) => latest,
+                    Ok(latest) => (latest, LatestVersionSource::Npm),
                     Err(npm_error) => {
                         if !dist::is_dist_package(&record.package_name) {
                             record_failure(manager, record, &npm_error);
@@ -266,7 +298,7 @@ pub(super) async fn check_and_update_plugins_locked(
                             .expect("the dist index was loaded above")
                         {
                             Ok(loaded) => match loaded.index.latest_version(&record.package_name) {
-                                Some(latest) => latest,
+                                Some(latest) => (latest, LatestVersionSource::Dist),
                                 None => {
                                     let error = format!(
                                         "{npm_error}; the official Magpie dist branch publishes no version for {}",
@@ -306,7 +338,8 @@ pub(super) async fn check_and_update_plugins_locked(
                     continue;
                 }
 
-                match apply_npm_update(manager, record, Some(client)).await {
+                match apply_npm_update(manager, record, Some(client), &latest, latest_source).await
+                {
                     Ok(saved) => items.push(PluginUpdateItem {
                         latest_version: saved.version.clone(),
                         status: STATUS_UPDATED.to_string(),
@@ -378,16 +411,52 @@ async fn apply_npm_update(
     manager: &PluginManagerState,
     original: &InstalledPluginRecord,
     client: Option<&reqwest::Client>,
+    latest_version: &str,
+    source: LatestVersionSource,
 ) -> Result<InstalledPluginRecord, String> {
-    let installed = installer::install_plugin(
-        manager.db(),
-        manager.paths(),
-        manager.bun(),
-        client,
-        &format!("{}@latest", original.package_name),
-        original.market_id.clone(),
-    )
-    .await?;
+    let installed = match source {
+        // Install the exact version the check found, not `@latest`: a registry
+        // that answers a second time with a newer version would otherwise
+        // install something the user was never shown.
+        LatestVersionSource::Npm => {
+            installer::install_plugin(
+                manager.db(),
+                manager.paths(),
+                manager.bun(),
+                client,
+                &format!("{}@{latest_version}", original.package_name),
+                original.market_id.clone(),
+            )
+            .await?
+        }
+        LatestVersionSource::Dist => {
+            let client = client.ok_or_else(|| "The npm HTTP client is unavailable".to_string())?;
+            installer::install_plugin_from_dist(
+                manager.db(),
+                manager.paths(),
+                manager.bun(),
+                client,
+                &original.package_name,
+                latest_version,
+                original.market_id.clone(),
+            )
+            .await?
+        }
+    };
+
+    if let Err(error) = verify_updated_version(&installed.version, latest_version) {
+        // `install_plugin` already wrote the new record. The copy on disk is
+        // still the old one, so put the original record back: keeping the new
+        // one would show a version the plugin does not have.
+        if let Err(restore_error) = store::upsert_installed_plugin(manager.db(), original) {
+            log::warn!(
+                "Failed to restore the plugin record of {} after a failed update: {restore_error}",
+                original.id
+            );
+        }
+        return Err(error);
+    }
+
     let mut restored = installed;
     restore_user_owned_fields(&mut restored, original);
     store::upsert_installed_plugin(manager.db(), &restored)
@@ -546,6 +615,18 @@ mod tests {
         assert_eq!(updated.market_id.as_deref(), Some("magpie-community"));
         assert_eq!(updated.version, "1.1.0");
         assert_eq!(updated.display_name, "Demo");
+    }
+
+    #[test]
+    fn an_update_must_reach_the_version_it_targeted() {
+        assert!(verify_updated_version("1.1.0", "1.1.0").is_ok());
+        assert!(verify_updated_version("1.2.0", "1.1.0").is_ok());
+
+        let error = verify_updated_version("1.0.0", "1.1.0").unwrap_err();
+        assert!(error.contains("still at 1.0.0"), "{error}");
+
+        let error = verify_updated_version("", "1.1.0").unwrap_err();
+        assert!(error.contains("no version"), "{error}");
     }
 
     #[test]

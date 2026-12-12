@@ -145,6 +145,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "simplelog",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
