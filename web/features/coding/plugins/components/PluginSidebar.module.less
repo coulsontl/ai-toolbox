@@ -164,6 +164,21 @@
   align-items: center;
 }
 
+.groupHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  /* The toggle sits 4px inside the edge so its 14px glyph lines up with the
+     right edge of nav-item content (nav items use 8px inner padding). */
+  padding-right: 4px;
+}
+
+.groupHeader .groupLabel {
+  min-width: 0;
+  flex: 1;
+}
+
 .groupLabel {
   padding: 4px 8px;
   overflow: hidden;
@@ -173,6 +188,34 @@
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.groupToggle {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--pl-text-muted);
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover {
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
 }
 
 .groupDivider {
@@ -373,6 +416,7 @@
   .installButton,
   .navItem,
   .iconButton,
+  .groupToggle,
   .bunButton,
   .spin {
     transition: none;

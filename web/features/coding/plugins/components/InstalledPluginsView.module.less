@@ -219,6 +219,14 @@
   gap: 4px 8px;
 }
 
+/* With a status line the row grows taller than the icon, and centring the
+   heading against the tall action buttons pushed the title below the icon's
+   top edge. Keep the first line aligned with the icon instead; compact rows
+   (no status line) keep their centred single-line look. */
+.row:not(.rowCompact) .rowHeading {
+  align-items: flex-start;
+}
+
 .rowName {
   overflow: hidden;
   max-width: 100%;

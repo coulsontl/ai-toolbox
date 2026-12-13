@@ -1,7 +1,10 @@
 import React from 'react';
 import { Tooltip } from 'antd';
 import {
+  ChevronDown,
+  ChevronRight,
   Clock,
+  KeyRound,
   Loader2,
   PackageCheck,
   PanelLeftClose,
@@ -26,12 +29,15 @@ const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
   installed: <PackageCheck size={15} aria-hidden="true" />,
   accounts: <Users size={15} aria-hidden="true" />,
   routes: <Route size={15} aria-hidden="true" />,
+  'api-keys': <KeyRound size={15} aria-hidden="true" />,
   personas: <UserCog size={15} aria-hidden="true" />,
   tasks: <Clock size={15} aria-hidden="true" />,
   market: <Store size={15} aria-hidden="true" />,
   runtime: <Terminal size={15} aria-hidden="true" />,
   logs: <ScrollText size={15} aria-hidden="true" />,
 };
+
+const MANAGE_GROUP_COLLAPSED_KEY = 'ai-toolbox:plugins-sidebar-manage-collapsed';
 
 interface PluginSidebarProps {
   collapsed: boolean;
@@ -69,6 +75,15 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
   onBunClick,
 }) => {
   const { t, i18n } = useTranslation();
+  const [manageGroupCollapsed, setManageGroupCollapsed] = React.useState(
+    () => window.localStorage.getItem(MANAGE_GROUP_COLLAPSED_KEY) === '1',
+  );
+  const showManageItems = !manageGroupCollapsed || collapsed;
+
+  React.useEffect(() => {
+    window.localStorage.setItem(MANAGE_GROUP_COLLAPSED_KEY, manageGroupCollapsed ? '1' : '0');
+  }, [manageGroupCollapsed]);
+
   const bunAvailable = Boolean(bunStatus?.available);
   const bunPreparing = Boolean(bunStatus?.downloading);
 
@@ -122,40 +137,70 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
       <nav className={styles.nav} aria-label={t('plugins.page.title')}>
         <div className={styles.group}>
           {!collapsed ? (
-            <div className={styles.groupLabel}>{t('plugins.sidebar.groups.manage')}</div>
-          ) : null}
-          {PLUGIN_TABS.map((tab) => {
-            const label = t(tab.labelKey);
-            const count = counts[tab.key];
-            const hasCount = typeof count === 'number';
-            const itemLabel = hasCount
-              ? t('plugins.sidebar.itemTooltip', { label, count })
-              : label;
-            const selected = activeTab === tab.key;
-            return (
+            <div className={styles.groupHeader}>
+              <div className={styles.groupLabel}>{t('plugins.sidebar.groups.manage')}</div>
               <Tooltip
-                key={tab.key}
-                title={collapsed ? itemLabel : undefined}
+                title={
+                  manageGroupCollapsed
+                    ? t('plugins.sidebar.expandGroup')
+                    : t('plugins.sidebar.collapseGroup')
+                }
                 placement="right"
               >
                 <button
                   type="button"
-                  className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
-                  aria-label={itemLabel}
-                  aria-current={selected ? 'page' : undefined}
-                  onClick={() => onSelectTab(tab.key)}
+                  className={styles.groupToggle}
+                  aria-expanded={!manageGroupCollapsed}
+                  aria-label={
+                    manageGroupCollapsed
+                      ? t('plugins.sidebar.expandGroup')
+                      : t('plugins.sidebar.collapseGroup')
+                  }
+                  onClick={() => setManageGroupCollapsed((previous) => !previous)}
                 >
-                  <span className={styles.navIcon}>{TAB_ICONS[tab.key]}</span>
-                  {!collapsed ? (
-                    <>
-                      <span className={styles.navLabel}>{label}</span>
-                      {hasCount ? <span className={styles.navCount}>{count}</span> : null}
-                    </>
-                  ) : null}
+                  {manageGroupCollapsed ? (
+                    <ChevronRight size={14} aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={14} aria-hidden="true" />
+                  )}
                 </button>
               </Tooltip>
-            );
-          })}
+            </div>
+          ) : null}
+          {showManageItems
+            ? PLUGIN_TABS.map((tab) => {
+              const label = t(tab.labelKey);
+              const count = counts[tab.key];
+              const hasCount = typeof count === 'number';
+              const itemLabel = hasCount
+                ? t('plugins.sidebar.itemTooltip', { label, count })
+                : label;
+              const selected = activeTab === tab.key;
+              return (
+                <Tooltip
+                  key={tab.key}
+                  title={collapsed ? itemLabel : undefined}
+                  placement="right"
+                >
+                  <button
+                    type="button"
+                    className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
+                    aria-label={itemLabel}
+                    aria-current={selected ? 'page' : undefined}
+                    onClick={() => onSelectTab(tab.key)}
+                  >
+                    <span className={styles.navIcon}>{TAB_ICONS[tab.key]}</span>
+                    {!collapsed ? (
+                      <>
+                        <span className={styles.navLabel}>{label}</span>
+                        {hasCount ? <span className={styles.navCount}>{count}</span> : null}
+                      </>
+                    ) : null}
+                  </button>
+                </Tooltip>
+              );
+            })
+            : null}
         </div>
 
         {pages.length > 0 ? (

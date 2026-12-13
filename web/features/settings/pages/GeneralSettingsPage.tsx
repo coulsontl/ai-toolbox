@@ -1363,10 +1363,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           </div>
         </div>
       </div>
-      <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 12 }}>
-        <InfoCircleOutlined style={{ marginRight: 6 }} />
-        {t('settings.tabVisibility.antigravityMovedToPlugins')}
-      </Text>
     </Card>
   );
 

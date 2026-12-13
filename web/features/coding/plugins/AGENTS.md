@@ -67,6 +67,7 @@
 
 ## 易错点与历史坑（Gotchas）
 
+- **侧栏「管理」分组折叠可持久化**：`PluginSidebar` 在「管理」分组标题右侧渲染 chevron 折叠按钮（展开 `ChevronDown` / 收起 `ChevronRight`），状态写入 `localStorage` 的 `ai-toolbox:plugins-sidebar-manage-collapsed`（`'1'` / `'0'`），缺省展开。整个侧栏收起（`collapsed`）时标题与按钮随分组标题一起隐藏，但导航图标必须继续渲染：只在 `manageGroupCollapsed && !collapsed` 时隐藏管理导航项，否则整栏收起后用户无法切换页面。
 - **Provider 声明式开关必须以持久化值覆盖默认值**：`PluginAccountsView` 初始化选项开关时必须按 `{ ...声明默认值, ...provider.optionValues }` 合并，确保用户显式关闭（`false`）能覆盖插件声明的 `default: true`，避免重进页面开关回弹。
 - **KeepAlive 隐藏页后台刷新不弹全局 toast**：页面与子 Tab 的后台数据加载统一使用 `Promise.allSettled` + 内联错误展示；仅用户显式触发操作才弹 `message`，日志自动轮询必须在 Tab 非激活或页面不可见时暂停。
 - **更新徽标与按钮复用既有视觉令牌**：`InstalledPluginsView` 的「有新版 vX.Y.Z」徽标用 `.updateBadge`（`--pl-accent-bg` / `--pl-accent-border` / `--pl-radius-tag`），行内「更新」用 `.textButton` + `.textButtonAccent`，工具栏用 `.actionButton`，不引入新的按钮尺寸或色板；`updateItems` 只保留 `status === 'available'` 的项，`failed` 项保留徽标以便重试，`updated` / `up_to_date` / `skipped` 由 `onUpdateSummary` 清除。更新期间不要乐观修改 `plugin.enabled`——后端会恢复原启用状态。
