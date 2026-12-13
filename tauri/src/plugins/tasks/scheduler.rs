@@ -119,6 +119,17 @@ impl TaskScheduler {
         ))
     }
 
+    /// Ask every running task to stop. Used before a backup restore replaces
+    /// the on-disk task data; individual failures are only logged so one stuck
+    /// task cannot block the restore.
+    pub fn stop_all(&self) {
+        for task_id in self.running_ids() {
+            if let Err(error) = self.stop_task(&task_id) {
+                log::warn!("Failed to stop scheduled task '{task_id}' for restore: {error}");
+            }
+        }
+    }
+
     /// Ask a running task to stop. The runner must check `abort` / `notify`.
     pub fn stop_task(&self, task_id: &str) -> Result<(), String> {
         let running = self

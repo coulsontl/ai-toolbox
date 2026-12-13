@@ -22,7 +22,7 @@
 - 默认 mappings 的初始化放在 hook 里做一次性补全，避免后端返回空映射后页面无法操作。
 - WSL/SSH 模块 tab 的可见性依赖 `visibleTabs`，这样同步 UI 和主功能页的启用范围保持一致。
 - 应用设置页（`/settings`）与网关设置 Tab 共用 `web/components/layout/SettingsSplitLayout` 的左右分类外壳：应用页用 `variant="page"` 并依赖路由 `contentPadding: 'none'` 自己滚动右侧；网关设置用 `variant="embedded"`，左侧导航按 `--gateway-header-height` 粘性定位并撑到视口底部，避免与 `GatewayPage` 顶栏形成双滚动条，也避免短页面留下孤立的侧栏色块。导航可收起为图标栏（窄屏自动恢复横向胶囊条），收起按钮固定在该栏顶部 header（与插件中心 `PluginSidebar` 一致，不再放底部），header 还显示调用方传入的纯文字 `title`（不放品牌图标，与插件中心一致）；网关侧栏标题用 `gateway.page.tabs.settings`（「设置」），避免与 `GatewayPage` 顶栏的「网关」重复；选中态同样复用插件中心的柔和 accent 底 + 主色蓝字（暗色模式用半透明 accent 底），不要再改回实心主色底 + 白字。新增分类只扩展两侧的 `items` 与右侧内容，不要各写一份侧栏样式。
-- `/settings` 的分类状态写入 `?section=`（`general | modules | agent | network | data | about`），并保留旧的 `?section=gateway` → `/gateway/settings` 重定向。`BackupSettingsModal`、`RemoteBackupRestoreModal`、`UpdateProgressModal` 必须挂在 `SettingsSplitLayout` 外侧，切换分类不得卸载或打断备份/恢复/更新。网关设置切换分类前必须先 `flushSave`，把 200ms debounce 内未落盘的改动立即提交。
+- `/settings` 的分类状态写入 `?section=`（`general | modules | agent | network | data | about`），并保留旧的 `?section=gateway` → `/gateway/settings` 重定向。`BackupSettingsModal`、`RemoteBackupRestoreModal`、`PluginRestoreConflictModal`、`UpdateProgressModal` 必须挂在 `SettingsSplitLayout` 外侧，切换分类不得卸载或打断备份/恢复/更新。恢复冲突弹窗内的提示条使用 `InlineNotice`，禁止 antd `<Alert>`。网关设置切换分类前必须先 `flushSave`，把 200ms debounce 内未落盘的改动立即提交。
 
 ## 关键流程
 
@@ -46,7 +46,7 @@ sequenceDiagram
 - Linux 渲染偏好走独立的启动配置命令，不进入全量 `AppSettings`。界面必须区分已保存模式和当前进程模式：保存后保留“下次启动生效”和重启入口，失败不切换已保存选项；环境变量覆盖时禁用选择并说明原因，性能模式启动失败后的兼容回退也要显示。组件只在 Linux 挂载，不增加其它平台的启动读取。
 
 - 备份设置三渠道（local/webdav/repository）保存走统一入口 `saveBackupSettingsUnified` → 后端 `save_backup_settings`（只 patch 备份字段 + 同事务更新 `settings:backup_repository`）。不要改回两次全量 `save_settings` 或把仓库 Token 放进 AppSettings payload；保存失败要展示后端错误、保留草稿并禁用重复提交。
-- `BackupSettingsModal` 保存时 `validateFields()` 只返回当前挂载的表单项：webdav/repository 的 Form.Item 按渠道条件渲染，缺渠道的值必须从 `form.getFieldsValue(true)`（打开时 setFieldsValue 过的保留值）取，再兜底到打开时加载的 store 值（`loadedRepositoryConfig`）；直接用 `validateFields()` 返回值会得到 undefined 导致崩溃或静默清空已存连接。保存后的 store 同步走 `settingsStoreUtils.ts::backupSettingsStatePatch`——**新增保存字段时必须同时补这个 patch**（曾漏掉 autoBackup 三参数导致弹窗重开读旧值、再保存覆盖新值）。
+- `BackupSettingsModal` 保存时 `validateFields()` 只返回当前挂载的表单项：webdav/repository 的 Form.Item 按渠道条件渲染，缺渠道的值必须从 `form.getFieldsValue(true)`（打开时 setFieldsValue 过的保留值）取，再兜底到打开时加载的 store 值（`loadedRepositoryConfig`）；直接用 `validateFields()` 返回值会得到 undefined 导致崩溃或静默清空已存连接。保存后的 store 同步走 `settingsStoreUtils.ts::backupSettingsStatePatch`——**新增保存字段时必须同时补这个 patch**（曾漏掉 autoBackup 三参数导致弹窗重开读旧值、再保存覆盖新值）。「备份插件内容」开关 `backupPluginsEnabled` 按同一规则接入；关闭后仅打包数据库记录与密钥，插件内容不进出备份包，但插件密钥始终随包以保证 SQLite 密文可解密。
 - 仓库草稿仅在选择仓库渠道保存时提交为修改；本地/WebDAV 保存使用已加载连接，后端也必须保留自己的当前仓库记录，忽略隐藏的半填或过期草稿。仓库加载完成前禁用保存与编辑，加载失败不允许用默认空草稿清空旧连接；关闭弹窗后忽略未完成加载的返回。已配置仓库的空 directory 表示根目录，不能用 truthy 默认值替换。
 - 切换 GitHub/Gitee 时立即清空输入中的 Token，已保存状态也只对原平台有效；后端仍须拒绝跨平台复用已存 Token。清空前端输入并不能替代后端校验。
 - 备份加密密码只在设置弹窗内出现：提交非空才写入本机系统凭据库，保存成功或关闭后立即从 state 清空；前端只能看到 `has_password` + `password_known` 状态。`password_known=false` 表示本机凭据库读不到（显示"未知"态，不能显示"未设置"）。恢复时后端先读凭据库（凭据库读失败也按 `passwordRequired` 返回，用户仍可手动输密码），前端据此在同一选择上弹密码框重试，取消必须保证零恢复写入。
@@ -84,6 +84,7 @@ sequenceDiagram
 - Codex WebSocket 总开关位于“转发与容错 / 传输方式”，默认关闭，沿用普通网关 settings 的自动保存；保存期间禁用操作，后端保存响应作为持久化状态。说明需保留“关闭后新连接走 HTTP/SSE、已有连接空闲后关闭；开启后新建 Codex 会话或重启客户端重试”的边界，不能把开关开启描述成所有请求强制 WS，也不能通过切换开关改写 CLI 接管配置。
 - Gateway 的 Claude Thinking 整流和 OpenAI Responses `encrypted_content` 恢复是两个独立运行态开关：前者只控制 `thinking_rectifier_enabled`，后者只控制 `responses_encrypted_content_rectifier_enabled`。新增恢复策略时不能借用名称或说明仅覆盖其他协议的既有开关。
 - 本地/WebDAV restore 成功后，前端内存 store、路由可见性和模块缓存都可能与新数据库不一致；成功弹窗必须强制用户重启/刷新应用，不能提供可关闭后继续使用旧内存态的路径。
+- 插件恢复冲突会话是一次性的：`complete_pending_restore` 无论成功或失败都会消费并删除后端暂存。前端失败分支也必须关闭 `PluginRestoreConflictModal`、展示后端错误并让用户重新发起恢复，不能用已失效的 `sessionToken` 反复重试；用户取消走 `cancel_pending_restore`，非致命失败只 `console.warn`。
 
 ## 跨模块依赖
 

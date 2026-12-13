@@ -809,6 +809,16 @@ impl BunHost {
         }
     }
 
+    /// Stop the Bun host ahead of a backup restore.
+    ///
+    /// Restoring `plugins/packages` fails on Windows while the host process
+    /// holds plugin files open, so restore stops the runtime first. This never
+    /// starts an empty replacement; the next plugin request lazily starts a
+    /// fresh host from the restored records.
+    pub async fn stop_for_restore(&self) {
+        self.stop_idle().await;
+    }
+
     /// Close a running host without starting an empty replacement.
     async fn stop_idle(&self) {
         let _guard = self.start_lock.lock().await;

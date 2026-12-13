@@ -8,6 +8,8 @@
 //! - delete: GitHub DELETE with a JSON body, Gitee DELETE with query parameters;
 //! - download: metadata first, verify the listed SHA, then read the blob.
 
+use std::sync::Arc;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
@@ -830,8 +832,11 @@ pub async fn restore_from_repository(
     sha: String,
     skip_cli_custom_roots: Option<bool>,
     restore_password: Option<String>,
+    plugin_conflict_policy: Option<String>,
 ) -> Result<super::utils::RestoreResult, String> {
     let skip_cli_custom_roots = skip_cli_custom_roots.unwrap_or(false);
+    let plugin_conflict_policy =
+        super::plugins::PluginConflictPolicy::from_option(plugin_conflict_policy.as_deref());
     let settings = load_backup_repository_settings(&db)?;
     let client = repository_client_from_settings(&db, &settings).await?;
     let bytes = client.read_file(&filename, Some(&sha)).await?;
@@ -840,9 +845,17 @@ pub async fn restore_from_repository(
     })
     .await
     .map_err(|error| error.to_string())??;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+    let bytes: Arc<[u8]> = Arc::from(bytes);
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone()))
         .map_err(|e| format!("Failed to read zip archive: {}", e))?;
-    super::restore::restore_from_archive(&app_handle, &mut archive, skip_cli_custom_roots)
+    super::restore::restore_from_archive(
+        &app_handle,
+        &mut archive,
+        skip_cli_custom_roots,
+        plugin_conflict_policy,
+        super::restore::PendingRestoreSource::Bytes(bytes),
+    )
+    .await
 }
 
 /// Delete one repository backup bound to its listed SHA.

@@ -1284,6 +1284,27 @@ pub fn run() {
                 app.manage(plugin_manager);
                 info!("插件管理器已注册到应用");
 
+                // A plugin restore that kept newer local content writes this
+                // marker; refresh installed metadata once so SQLite versions
+                // and capability manifests match the restored files.
+                let refresh_manager = tools_manager_for_startup.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let flag = app_paths::resolved_data_dir().join(
+                        settings::backup::plugins::PLUGINS_REFRESH_REQUIRED_FLAG_FILENAME,
+                    );
+                    if !flag.exists() {
+                        return;
+                    }
+                    let _ = fs::remove_file(&flag);
+                    if let Err(error) = plugins::installer::refresh_installed_plugins(
+                        refresh_manager.db(),
+                        refresh_manager.paths(),
+                    ) {
+                        warn!("插件恢复后的已安装清单刷新失败: {error}");
+                    }
+                    refresh_manager.host().refresh_gateway_hooks_flag();
+                });
+
                 // One-time (idempotent) native-Antigravity data migration.
                 // Runs off the startup path; a failure is logged and must not
                 // block the app from launching.
@@ -2460,6 +2481,8 @@ pub fn run() {
             // Backup - Local
             settings::backup::backup_database,
             settings::backup::restore_database,
+            settings::backup::restore::complete_pending_restore,
+            settings::backup::restore::cancel_pending_restore,
             settings::backup::get_database_path,
             settings::backup::open_app_data_dir,
             // Backup - Settings (unified save across channels + encryption)
@@ -3331,6 +3354,9 @@ pub fn run() {
                     {
                         manager.readers().shutdown_all();
                     }
+                    // Pending plugin-conflict restore sessions hold decrypted
+                    // backup copies in the temp directory.
+                    settings::backup::restore::cleanup_pending_restore_sessions();
                     control_api::shutdown_on_exit(app_handle);
                 }
 

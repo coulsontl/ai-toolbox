@@ -30,6 +30,7 @@ interface BackupSettingsSavedConfig {
   };
   backupImageAssetsEnabled: boolean;
   backupCliConfigFilesEnabled: boolean;
+  backupPluginsEnabled: boolean;
   backupCustomEntries: BackupCustomEntry[];
   backupFileFilterRules: BackupFileFilterRule[];
   autoBackupEnabled: boolean;
@@ -52,6 +53,7 @@ export const backupSettingsStatePatch = (
   webdav: config.webdav,
   backupImageAssetsEnabled: config.backupImageAssetsEnabled,
   backupCliConfigFilesEnabled: config.backupCliConfigFilesEnabled,
+  backupPluginsEnabled: config.backupPluginsEnabled,
   backupCustomEntries: config.backupCustomEntries,
   backupFileFilterRules: config.backupFileFilterRules,
   autoBackupEnabled: config.autoBackupEnabled,

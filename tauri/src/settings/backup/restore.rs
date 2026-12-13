@@ -7,14 +7,18 @@
 //! SQLite snapshot swap with rollback, external-config restore with filters,
 //! post-restore flags, and warnings.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 use zip::ZipArchive;
 
 use super::credentials::{self, backup_error};
 use super::encryption::{self, CryptoError};
+use super::plugins::{self, PluginConflictItem, PluginConflictPolicy, PluginRestorePlan};
 use super::utils::{
     clear_restored_cli_custom_roots, get_antigravity_global_rules_dir, get_antigravity_restore_dir,
     get_zcode_restore_dir,
@@ -35,6 +39,7 @@ use super::utils::{
 };
 use crate::coding::host_local_config::PlatformClass;
 use crate::db::SqliteDbState;
+use crate::plugins::paths::PluginPaths;
 use crate::settings::store;
 use crate::settings::types::default_backup_file_filter_rules;
 
@@ -319,14 +324,213 @@ fn restore_workbuddy_family_entry<R: Read>(
     Ok(())
 }
 
-/// Shared restore pipeline over an already-open archive.
-pub(crate) fn restore_from_archive<R: Read + Seek>(
+// ---------------------------------------------------------------------------
+// One-shot pending restore sessions
+// ---------------------------------------------------------------------------
+
+const PENDING_RESTORE_TTL: Duration = Duration::from_secs(5 * 60);
+const PENDING_RESTORE_MAX_SESSIONS: usize = 4;
+
+struct PendingRestoreSession {
+    temp_zip_path: PathBuf,
+    skip_cli_custom_roots: bool,
+    created_at: Instant,
+}
+
+/// Lightweight session cache for `ask` conflicts.
+///
+/// The decrypted archive is written to a temp file once, so choosing a policy
+/// in the conflict dialog does not re-download (or re-decrypt) the backup.
+struct PendingRestoreStore {
+    sessions: Mutex<HashMap<String, PendingRestoreSession>>,
+}
+
+impl PendingRestoreStore {
+    fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, token: String, session: PendingRestoreSession) {
+        let mut sessions = self.lock();
+        let now = Instant::now();
+        let expired: Vec<String> = sessions
+            .iter()
+            .filter(|(_, session)| {
+                now.saturating_duration_since(session.created_at) > PENDING_RESTORE_TTL
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        for expired_token in expired {
+            if let Some(expired) = sessions.remove(&expired_token) {
+                let _ = fs::remove_file(&expired.temp_zip_path);
+            }
+        }
+        while sessions.len() >= PENDING_RESTORE_MAX_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, session)| session.created_at)
+                .map(|(token, _)| token.clone());
+            let Some(oldest) = oldest else { break };
+            if let Some(evicted) = sessions.remove(&oldest) {
+                let _ = fs::remove_file(&evicted.temp_zip_path);
+            }
+        }
+        sessions.insert(token, session);
+    }
+
+    fn take(&self, token: &str) -> Option<PendingRestoreSession> {
+        self.lock().remove(token)
+    }
+
+    fn drain_all(&self) -> Vec<PendingRestoreSession> {
+        self.lock().drain().map(|(_, session)| session).collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingRestoreSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+static PENDING_RESTORES: LazyLock<PendingRestoreStore> = LazyLock::new(PendingRestoreStore::new);
+
+/// Where the plaintext archive for a pending restore session comes from.
+pub(crate) enum PendingRestoreSource<'a> {
+    /// Already-decrypted bytes held in memory (WebDAV, repository, encrypted
+    /// local file).
+    Bytes(Arc<[u8]>),
+    /// A plaintext local backup file copied when a session is created.
+    CopyFrom(&'a Path),
+}
+
+fn write_pending_restore_zip(source: &PendingRestoreSource<'_>) -> Result<PathBuf, String> {
+    let temp_path = std::env::temp_dir().join(format!(
+        "ai-toolbox-pending-plugin-restore-{}.zip",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = match source {
+        PendingRestoreSource::Bytes(bytes) => fs::write(&temp_path, bytes.as_ref()),
+        PendingRestoreSource::CopyFrom(path) => fs::copy(path, &temp_path).map(|_| ()),
+    };
+    result.map_err(|error| {
+        format!("Failed to stage the backup for the plugin conflict dialog: {error}")
+    })?;
+    // The staged copy is a decrypted backup; keep it private on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(temp_path)
+}
+
+fn generate_session_token() -> Result<String, String> {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "Secure random generation failed".to_string())?;
+    Ok(hex::encode(bytes))
+}
+
+fn plugin_conflict_error(token: &str, conflicts: &[PluginConflictItem]) -> String {
+    serde_json::json!({
+        "type": "pluginConflict",
+        "message": "Local plugin content is newer than the backup",
+        "suggestion": "settings.backupSettings.pluginConflict.noticeTitle",
+        "sessionToken": token,
+        "conflicts": conflicts,
+    })
+    .to_string()
+}
+
+fn pending_restore_missing_error() -> String {
+    backup_error(
+        "restoreSessionMissing",
+        "settings.backupSettings.pluginConflict.sessionExpired",
+        "the pending restore session expired or was cancelled",
+    )
+}
+
+async fn stop_plugin_runtimes_for_restore(app_handle: &tauri::AppHandle) {
+    if let Some(manager) = app_handle.try_state::<crate::plugins::PluginManagerState>() {
+        manager.stop_runtimes_for_restore().await;
+    }
+}
+
+/// Restore from a session created by an `ask` conflict. Always removes the
+/// session's temp file, whether the restore succeeds or fails.
+#[tauri::command]
+pub async fn complete_pending_restore(
+    app_handle: tauri::AppHandle,
+    session_token: String,
+    plugin_conflict_policy: String,
+) -> Result<RestoreResult, String> {
+    let Some(session) = PENDING_RESTORES.take(&session_token) else {
+        return Err(pending_restore_missing_error());
+    };
+    let temp_zip_path = session.temp_zip_path.clone();
+    let result = async {
+        if session.created_at.elapsed() > PENDING_RESTORE_TTL {
+            return Err(pending_restore_missing_error());
+        }
+        let file = fs::File::open(&temp_zip_path)
+            .map_err(|error| format!("Failed to open the pending backup file: {error}"))?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|error| format!("Failed to read zip archive: {error}"))?;
+        restore_from_archive(
+            &app_handle,
+            &mut archive,
+            session.skip_cli_custom_roots,
+            PluginConflictPolicy::from_option(Some(&plugin_conflict_policy)),
+            PendingRestoreSource::CopyFrom(&temp_zip_path),
+        )
+        .await
+    }
+    .await;
+    let _ = fs::remove_file(&temp_zip_path);
+    result
+}
+
+#[tauri::command]
+pub fn cancel_pending_restore(session_token: String) -> Result<(), String> {
+    if let Some(session) = PENDING_RESTORES.take(&session_token) {
+        let _ = fs::remove_file(&session.temp_zip_path);
+    }
+    Ok(())
+}
+
+/// Remove every pending session and its temp file. Called on app exit.
+pub fn cleanup_pending_restore_sessions() {
+    for session in PENDING_RESTORES.drain_all() {
+        let _ = fs::remove_file(&session.temp_zip_path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared restore pipeline
+// ---------------------------------------------------------------------------
+
+/// Everything read from the live settings/database and the archive before the
+/// first write. Conflict decisions use this pre-restore snapshot, never the
+/// restored database.
+struct RestoreExecutionPlan {
+    is_new_format: bool,
+    filter_rules: Vec<crate::settings::types::BackupFileFilterRule>,
+    include_cli_config_files: bool,
+    skipped_optional_cli_runtime: bool,
+    backup_meta: Option<super::utils::BackupMeta>,
+    backup_platform: Option<PlatformClass>,
+    plugin_plan: PluginRestorePlan,
+}
+
+fn build_restore_plan<R: Read + Seek>(
     app_handle: &tauri::AppHandle,
     archive: &mut ZipArchive<R>,
-    skip_cli_custom_roots: bool,
-) -> Result<RestoreResult, String> {
-    let db_path = get_db_path(app_handle)?;
-
+) -> Result<RestoreExecutionPlan, String> {
     // Check if this is a new format backup (with db/ prefix) or old format
     let is_new_format = (0..archive.len()).any(|i| {
         archive
@@ -335,16 +539,17 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
             .unwrap_or(false)
     });
 
-    // Read pre-restore settings BEFORE overwriting SQLite so skip/filter decisions
-    // are not taken from the restored machine's settings document.
-    let (filter_rules, include_cli_config_files) = {
+    // Read pre-restore settings BEFORE overwriting SQLite so skip/filter
+    // decisions are not taken from the restored machine's settings document.
+    let (filter_rules, include_cli_config_files, backup_plugins_enabled) = {
         let sqlite_state = app_handle.state::<SqliteDbState>();
         match store::load_settings_from_sqlite_state(&sqlite_state) {
             Ok(settings) => (
                 settings.backup_file_filter_rules,
                 settings.backup_cli_config_files_enabled,
+                settings.backup_plugins_enabled,
             ),
-            Err(_) => (default_backup_file_filter_rules(), true),
+            Err(_) => (default_backup_file_filter_rules(), true, true),
         }
     };
     // When false, only optional (DB-backed) CLI runtime files are skipped on restore.
@@ -352,6 +557,115 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
     let skipped_optional_cli_runtime = !include_cli_config_files;
     let backup_meta = read_backup_meta_from_archive(archive);
     let backup_platform = backup_meta.as_ref().and_then(|meta| meta.platform);
+
+    let plugin_paths = PluginPaths::new(crate::app_paths::resolved_data_dir());
+    let plugin_plan = {
+        let sqlite_state = app_handle.state::<SqliteDbState>();
+        plugins::plan_plugin_restore(
+            archive,
+            &plugin_paths,
+            &sqlite_state,
+            backup_plugins_enabled,
+        )?
+    };
+
+    Ok(RestoreExecutionPlan {
+        is_new_format,
+        filter_rules,
+        include_cli_config_files,
+        skipped_optional_cli_runtime,
+        backup_meta,
+        backup_platform,
+        plugin_plan,
+    })
+}
+
+/// Shared restore pipeline over an already-open archive.
+///
+/// The plugin conflict preflight is the only check that can abort before any
+/// write. On an `ask` conflict the plaintext archive is staged into a temp file
+/// and a `pluginConflict` error carries the session token back to the UI.
+pub(crate) async fn restore_from_archive<R: Read + Seek>(
+    app_handle: &tauri::AppHandle,
+    archive: &mut ZipArchive<R>,
+    skip_cli_custom_roots: bool,
+    plugin_conflict_policy: PluginConflictPolicy,
+    pending_source: PendingRestoreSource<'_>,
+) -> Result<RestoreResult, String> {
+    let plan = build_restore_plan(app_handle, archive)?;
+
+    if !plan.plugin_plan.conflicts.is_empty() && plugin_conflict_policy == PluginConflictPolicy::Ask
+    {
+        let temp_zip_path = write_pending_restore_zip(&pending_source)?;
+        let token = match generate_session_token() {
+            Ok(token) => token,
+            Err(error) => {
+                let _ = fs::remove_file(&temp_zip_path);
+                return Err(error);
+            }
+        };
+        PENDING_RESTORES.insert(
+            token.clone(),
+            PendingRestoreSession {
+                temp_zip_path,
+                skip_cli_custom_roots,
+                created_at: Instant::now(),
+            },
+        );
+        return Err(plugin_conflict_error(&token, &plan.plugin_plan.conflicts));
+    }
+
+    // The restore is about to write plugin files. Stop every plugin-owned
+    // runtime first: on Windows the Bun host and reader workers keep package
+    // files open, which makes the restore copy fail.
+    stop_plugin_runtimes_for_restore(app_handle).await;
+
+    let mut restore_result = RestoreResult::default();
+    if plugin_conflict_policy == PluginConflictPolicy::OverwriteWithBackup
+        && plan.plugin_plan.restores_content()
+    {
+        let plugin_paths = PluginPaths::new(crate::app_paths::resolved_data_dir());
+        // Must succeed before SQLite or any plugin file is touched.
+        let backup_path =
+            plugins::create_pre_restore_plugin_backup(archive, &plugin_paths, &plan.plugin_plan)?;
+        match plugins::rotate_pre_restore_plugin_backups(&plugin_paths) {
+            Ok(_) => {}
+            Err(error) => {
+                let warning =
+                    format!("Plugin pre-restore backup retention cleanup failed: {error}");
+                log::warn!("{warning}");
+                restore_result.plugin_warnings.push(warning);
+            }
+        }
+        restore_result.plugin_pre_restore_backup_path =
+            Some(backup_path.to_string_lossy().to_string());
+    }
+
+    restore_from_archive_with_plan(
+        app_handle,
+        archive,
+        skip_cli_custom_roots,
+        plugin_conflict_policy,
+        plan,
+        restore_result,
+    )
+}
+
+fn restore_from_archive_with_plan<R: Read + Seek>(
+    app_handle: &tauri::AppHandle,
+    archive: &mut ZipArchive<R>,
+    skip_cli_custom_roots: bool,
+    plugin_conflict_policy: PluginConflictPolicy,
+    plan: RestoreExecutionPlan,
+    mut restore_result: RestoreResult,
+) -> Result<RestoreResult, String> {
+    let db_path = get_db_path(app_handle)?;
+    let is_new_format = plan.is_new_format;
+    let filter_rules = &plan.filter_rules;
+    let include_cli_config_files = plan.include_cli_config_files;
+    let skipped_optional_cli_runtime = plan.skipped_optional_cli_runtime;
+    let backup_meta = plan.backup_meta.as_ref();
+    let backup_platform = plan.backup_platform;
 
     let restored_sqlite = restore_sqlite_database_snapshot_from_zip(archive, app_handle)?;
     if restored_sqlite {
@@ -470,7 +784,6 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
     )
     .then(|| read_root_dir_override(archive, "external-configs/omo_native/root-dir.txt"))
     .flatten();
-    let mut restore_result = RestoreResult::default();
     let mut restored_wsl_modules = Vec::new();
 
     let (opencode_restore_dir, opencode_warning) = resolve_restore_dir_override(
@@ -647,6 +960,11 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
         if should_skip_external_config_on_restore(include_cli_config_files, &file_name) {
             continue;
         }
+        // Plugin content has its own restore pass (keys always, content only
+        // when enabled) after this loop.
+        if is_new_format && file_name.starts_with("plugins/") {
+            continue;
+        }
 
         // Handle database files
         if is_new_format {
@@ -683,7 +1001,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "opencode", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "opencode", relative_path) {
                     continue;
                 }
                 record_restored_external_config_wsl_module(&mut restored_wsl_modules, "opencode");
@@ -734,7 +1052,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "claude", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "claude", relative_path) {
                     continue;
                 }
                 record_restored_external_config_wsl_module(&mut restored_wsl_modules, "claude");
@@ -766,7 +1084,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "openclaw", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "openclaw", relative_path) {
                     continue;
                 }
                 record_restored_external_config_wsl_module(&mut restored_wsl_modules, "openclaw");
@@ -795,7 +1113,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "codex", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "codex", relative_path) {
                     continue;
                 }
                 record_restored_external_config_wsl_module(&mut restored_wsl_modules, "codex");
@@ -834,7 +1152,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                 {
                     continue;
                 }
-                if should_filter_external_config_entry(&filter_rules, "grok", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "grok", relative_path) {
                     continue;
                 }
                 let Some(outpath) =
@@ -862,7 +1180,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                 {
                     continue;
                 }
-                if should_filter_external_config_entry(&filter_rules, "kimi", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "kimi", relative_path) {
                     continue;
                 }
                 let Some(outpath) =
@@ -893,7 +1211,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "geminicli", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "geminicli", relative_path) {
                     continue;
                 }
 
@@ -939,7 +1257,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "antigravity", relative_path)
+                if should_filter_external_config_entry(filter_rules, "antigravity", relative_path)
                 {
                     continue;
                 }
@@ -987,7 +1305,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "zcode", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "zcode", relative_path) {
                     continue;
                 }
 
@@ -1036,7 +1354,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "pi", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "pi", relative_path) {
                     continue;
                 }
 
@@ -1074,7 +1392,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "oh_my_pi", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "oh_my_pi", relative_path) {
                     continue;
                 }
 
@@ -1112,7 +1430,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "hermes", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "hermes", relative_path) {
                     continue;
                 }
 
@@ -1149,7 +1467,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "dsh", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "dsh", relative_path) {
                     continue;
                 }
 
@@ -1185,7 +1503,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                 {
                     continue;
                 }
-                if should_filter_external_config_entry(&filter_rules, "workbuddy", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "workbuddy", relative_path) {
                     continue;
                 }
                 restore_workbuddy_family_entry(
@@ -1204,7 +1522,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                 {
                     continue;
                 }
-                if should_filter_external_config_entry(&filter_rules, "codebuddy", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "codebuddy", relative_path) {
                     continue;
                 }
                 restore_workbuddy_family_entry(
@@ -1224,7 +1542,7 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
                     continue;
                 }
 
-                if should_filter_external_config_entry(&filter_rules, "omo_native", relative_path) {
+                if should_filter_external_config_entry(filter_rules, "omo_native", relative_path) {
                     continue;
                 }
 
@@ -1454,12 +1772,124 @@ pub(crate) fn restore_from_archive<R: Read + Seek>(
         }
     }
 
+    if is_new_format {
+        let plugin_paths = PluginPaths::new(crate::app_paths::resolved_data_dir());
+        plugins::restore_plugin_entries(
+            archive,
+            &plugin_paths,
+            &plan.plugin_plan,
+            plugin_conflict_policy,
+            &mut restore_result,
+        )?;
+    }
+
     restore_custom_backup_entries(archive)?;
 
-    let need_reapply =
-        should_reapply_applied_runtime(skipped_optional_cli_runtime, backup_meta.as_ref());
+    let need_reapply = should_reapply_applied_runtime(skipped_optional_cli_runtime, backup_meta);
     restore_result.will_reapply_applied = need_reapply;
     write_post_restore_flags(app_handle, need_reapply, &restored_wsl_modules)?;
 
     Ok(restore_result)
+}
+
+#[cfg(test)]
+mod pending_restore_tests {
+    use super::*;
+
+    fn pending_temp_file(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ai-toolbox-pending-restore-test-{label}-{}.zip",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&path, b"zip bytes").unwrap();
+        path
+    }
+
+    #[test]
+    fn session_tokens_are_32_hex_characters_and_unique() {
+        let first = generate_session_token().unwrap();
+        let second = generate_session_token().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+        assert_eq!(second.len(), 32);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn inserting_a_new_session_purges_expired_ones_and_their_files() {
+        let store = PendingRestoreStore::new();
+        let expired_file = pending_temp_file("expired");
+        store.insert(
+            "expired".to_string(),
+            PendingRestoreSession {
+                temp_zip_path: expired_file.clone(),
+                skip_cli_custom_roots: false,
+                created_at: Instant::now() - PENDING_RESTORE_TTL - Duration::from_secs(1),
+            },
+        );
+        let live_file = pending_temp_file("live");
+        store.insert(
+            "live".to_string(),
+            PendingRestoreSession {
+                temp_zip_path: live_file.clone(),
+                skip_cli_custom_roots: true,
+                created_at: Instant::now(),
+            },
+        );
+
+        assert!(
+            !expired_file.exists(),
+            "expired session file must be removed"
+        );
+        assert!(live_file.exists());
+        assert_eq!(store.lock().len(), 1);
+        assert!(store.take("expired").is_none());
+        let live = store.take("live").expect("live session");
+        assert!(live.skip_cli_custom_roots);
+        let _ = fs::remove_file(live.temp_zip_path);
+    }
+
+    #[test]
+    fn the_store_keeps_at_most_four_sessions_and_evicts_the_oldest() {
+        let store = PendingRestoreStore::new();
+        let mut files = Vec::new();
+        for index in 0..6 {
+            let file = pending_temp_file(&format!("limit-{index}"));
+            files.push(file.clone());
+            store.insert(
+                format!("token-{index}"),
+                PendingRestoreSession {
+                    temp_zip_path: file,
+                    skip_cli_custom_roots: false,
+                    created_at: Instant::now() - Duration::from_secs(100 - index as u64),
+                },
+            );
+        }
+
+        assert_eq!(store.lock().len(), PENDING_RESTORE_MAX_SESSIONS);
+        assert!(!files[0].exists());
+        assert!(!files[1].exists());
+        assert!(files[2].exists());
+        let drained = store.drain_all();
+        assert_eq!(drained.len(), PENDING_RESTORE_MAX_SESSIONS);
+        for session in drained {
+            let _ = fs::remove_file(session.temp_zip_path);
+        }
+    }
+
+    #[test]
+    fn conflict_and_session_errors_use_frontend_i18n_keys() {
+        let conflict: serde_json::Value =
+            serde_json::from_str(&plugin_conflict_error("token", &[])).unwrap();
+        assert_eq!(
+            conflict["suggestion"],
+            "settings.backupSettings.pluginConflict.noticeTitle"
+        );
+        let missing: serde_json::Value =
+            serde_json::from_str(&pending_restore_missing_error()).unwrap();
+        assert_eq!(
+            missing["suggestion"],
+            "settings.backupSettings.pluginConflict.sessionExpired"
+        );
+    }
 }

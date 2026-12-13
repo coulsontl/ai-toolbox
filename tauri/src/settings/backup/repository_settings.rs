@@ -191,6 +191,7 @@ pub struct BackupSettingsPayload {
     pub repository_token: Option<String>,
     pub backup_image_assets_enabled: bool,
     pub backup_cli_config_files_enabled: bool,
+    pub backup_plugins_enabled: bool,
     pub backup_custom_entries: Vec<crate::settings::types::BackupCustomEntry>,
     pub backup_file_filter_rules: Vec<crate::settings::types::BackupFileFilterRule>,
     pub auto_backup_enabled: bool,
@@ -211,6 +212,7 @@ impl Default for BackupSettingsPayload {
             repository_token: None,
             backup_image_assets_enabled: defaults.backup_image_assets_enabled,
             backup_cli_config_files_enabled: defaults.backup_cli_config_files_enabled,
+            backup_plugins_enabled: defaults.backup_plugins_enabled,
             backup_custom_entries: Vec::new(),
             backup_file_filter_rules: defaults.backup_file_filter_rules,
             auto_backup_enabled: false,
@@ -311,6 +313,10 @@ fn save_backup_settings_with_store(
         (
             "backup_cli_config_files_enabled",
             json!(payload.backup_cli_config_files_enabled),
+        ),
+        (
+            "backup_plugins_enabled",
+            json!(payload.backup_plugins_enabled),
         ),
         (
             "backup_custom_entries",
@@ -868,6 +874,40 @@ mod tests {
             );
             assert_eq!(passwords.writes.get(), 0);
         }
+    }
+
+    #[test]
+    fn backup_plugins_enabled_defaults_to_true_and_round_trips_through_save() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let passwords = TestPasswordStore::default();
+
+        // A payload without the key (e.g. an older frontend) uses the default.
+        let payload: BackupSettingsPayload = serde_json::from_value(json!({
+            "backup_type": "local",
+            "local_backup_path": "fixture-backups",
+        }))
+        .unwrap();
+        assert!(payload.backup_plugins_enabled);
+        save_backup_settings_with_store(&db, payload, &passwords).unwrap();
+        assert_eq!(stored_app(&db)["backup_plugins_enabled"], true);
+        assert!(
+            store::load_settings_from_sqlite_state(&db)
+                .unwrap()
+                .backup_plugins_enabled
+        );
+
+        let payload: BackupSettingsPayload = serde_json::from_value(json!({
+            "backup_type": "local",
+            "backup_plugins_enabled": false,
+        }))
+        .unwrap();
+        save_backup_settings_with_store(&db, payload, &passwords).unwrap();
+        assert_eq!(stored_app(&db)["backup_plugins_enabled"], false);
+        assert!(
+            !store::load_settings_from_sqlite_state(&db)
+                .unwrap()
+                .backup_plugins_enabled
+        );
     }
 
     #[test]

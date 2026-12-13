@@ -1681,6 +1681,29 @@ pub struct RestoreResult {
     /// True when post-restore startup should re-apply applied providers/prompts.
     #[serde(default)]
     pub will_reapply_applied: bool,
+    /// Pre-overwrite plugin backup created for `overwrite_with_backup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_pre_restore_backup_path: Option<String>,
+    /// Non-fatal plugin restore problems (skipped local plugins, failed
+    /// retention cleanup, ...). Empty when everything restored cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_warnings: Vec<String>,
+}
+
+/// Render an absolute plugin source path as a portable `~/...` /
+/// `%APPDATA%/...` / `%LOCALAPPDATA%/...` string for the backup manifest.
+pub fn normalize_backup_custom_entry_path_string(path: &Path) -> String {
+    display_portable_backup_path(path)
+}
+
+/// Resolve a portable backup path (`~/...`, `%APPDATA%/...`, an absolute path)
+/// back to a local filesystem path. Returns `None` for an empty string.
+pub fn expand_custom_backup_path(portable_path: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = portable_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    resolve_backup_storage_path(trimmed).map(Some)
 }
 
 pub const BACKUP_META_ZIP_PATH: &str = "backup_meta.json";
@@ -4172,6 +4195,7 @@ pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
     db_path: &Path,
     include_image_assets: bool,
     include_cli_config_files: bool,
+    include_plugins_content: bool,
     filter_rules: &[BackupFileFilterRule],
     options: SimpleFileOptions,
 ) -> Result<(), String> {
@@ -4203,6 +4227,19 @@ pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
         include_cli_config_files,
     )
     .await?;
+
+    // Installed plugin content (packages, auth, private data, task storage and
+    // local plugin sources) plus the always-present secrets keys.
+    let plugin_paths =
+        crate::plugins::paths::PluginPaths::new(crate::app_paths::resolved_data_dir());
+    super::plugins::write_plugins_to_backup_zip(
+        zip,
+        &plugin_paths,
+        &db,
+        include_plugins_content,
+        options,
+        &mut added_zip_directories,
+    )?;
 
     // models / skills / image assets / custom backup entries always included
     // Backup models.dev.json cache if exists
@@ -4290,6 +4327,7 @@ pub async fn create_backup_zip(
     db_path: &Path,
     include_image_assets: bool,
     include_cli_config_files: bool,
+    include_plugins_content: bool,
     filter_rules: &[BackupFileFilterRule],
 ) -> Result<Vec<u8>, String> {
     use std::io::Cursor;
@@ -4305,6 +4343,7 @@ pub async fn create_backup_zip(
             db_path,
             include_image_assets,
             include_cli_config_files,
+            include_plugins_content,
             filter_rules,
             options,
         )

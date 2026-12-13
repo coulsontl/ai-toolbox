@@ -72,6 +72,8 @@ export interface BackupSettingsFormValues {
   repositoryToken?: string;
   backupImageAssetsEnabled: boolean;
   backupCliConfigFilesEnabled: boolean;
+  /** Include installed plugin content (local plugin files, credentials, private data). */
+  backupPluginsEnabled: boolean;
   backupCustomEntries: BackupCustomEntry[];
   backupFileFilterRules: BackupFileFilterRule[];
   autoBackupEnabled: boolean;
@@ -91,6 +93,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   lastBackupTime: string | null;
   backupImageAssetsEnabled: boolean;
   backupCliConfigFilesEnabled: boolean;
+  /** Include installed plugin content (local plugin files, credentials, private data). */
+  backupPluginsEnabled: boolean;
   backupCustomEntries: BackupCustomEntry[];
   backupFileFilterRules: BackupFileFilterRule[];
   /** Encryption switch persisted in settings; the password lives in the OS credential store. */
@@ -276,6 +280,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   lastBackupTime: null,
   backupImageAssetsEnabled: true,
   backupCliConfigFilesEnabled: true,
+  backupPluginsEnabled: true,
   backupCustomEntries: [],
   backupFileFilterRules: [],
   backupEncryptionEnabled: false,
@@ -328,6 +333,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         lastBackupTime: settings.last_backup_time,
         backupImageAssetsEnabled: settings.backup_image_assets_enabled ?? true,
         backupCliConfigFilesEnabled: settings.backup_cli_config_files_enabled ?? true,
+        backupPluginsEnabled: settings.backup_plugins_enabled ?? true,
         backupCustomEntries: settings.backup_custom_entries ?? [],
         backupFileFilterRules: settings.backup_file_filter_rules ?? [],
         backupEncryptionEnabled: settings.backup_encryption?.enabled ?? false,
@@ -392,6 +398,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
       repository_token: config.repositoryToken || undefined,
       backup_image_assets_enabled: config.backupImageAssetsEnabled,
       backup_cli_config_files_enabled: config.backupCliConfigFilesEnabled,
+      backup_plugins_enabled: config.backupPluginsEnabled,
       backup_custom_entries: config.backupCustomEntries,
       backup_file_filter_rules: config.backupFileFilterRules,
       auto_backup_enabled: config.autoBackupEnabled,

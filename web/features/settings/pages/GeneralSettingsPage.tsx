@@ -48,7 +48,7 @@ import { useAppStore, useSettingsStore } from '@/stores';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
-import { BackupSettingsModal, ControlApiSettingsCard, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
+import { BackupSettingsModal, ControlApiSettingsCard, PluginRestoreConflictModal, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
 import UpdateProgressModal from '@/components/common/UpdateProgressModal';
 import MarkdownPreview from '@/components/common/MarkdownPreview';
 import SettingsSplitLayout, { type SettingsSplitLayoutItem } from '@/components/layout/SettingsSplitLayout';
@@ -64,12 +64,18 @@ import {
   backupToRepository,
   listRepositoryBackups,
   restoreFromRepository,
+  completePendingRestore,
+  cancelPendingRestore,
+  parsePluginConflictError,
   deleteRepositoryBackup,
   listWebDAVBackups,
   deleteWebDAVBackup,
   getBackupRepositorySettings,
   type ProxyMode,
   type RestoreResult,
+  type PluginConflictErrorPayload,
+  type PluginConflictItem,
+  type PluginConflictPolicy,
   type BackupRepositoryConfigFE,
   openAppDataDir,
   getAppVersion,
@@ -175,13 +181,22 @@ const buildRestoreConfirmContent = (
 
 const buildRestoreSuccessContent = (
   restoreResult: RestoreResult,
-  t: (key: string) => string
+  t: (key: string, options?: Record<string, unknown>) => string
 ) => (
   <div>
     <div>{t('settings.backupSettings.restoreSuccessReload')}</div>
     {restoreResult.willReapplyApplied ? (
       <div style={{ marginTop: 8 }}>
         <Text type="secondary">{t('settings.backupSettings.restoreWillReapply')}</Text>
+      </div>
+    ) : null}
+    {restoreResult.pluginPreRestoreBackupPath ? (
+      <div style={{ marginTop: 8 }}>
+        <Text type="secondary" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+          {t('settings.backupSettings.pluginConflict.preRestoreBackupPath', {
+            path: restoreResult.pluginPreRestoreBackupPath,
+          })}
+        </Text>
       </div>
     ) : null}
   </div>
@@ -328,6 +343,15 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   >(null);
   const [backupLoading, setBackupLoading] = React.useState(false);
   const [restoreLoading, setRestoreLoading] = React.useState(false);
+  /** Pending restore stopped by the backend because local plugins are newer. */
+  const [pluginConflict, setPluginConflict] = React.useState<{
+    sessionToken: string;
+    conflicts: PluginConflictItem[];
+  } | null>(null);
+  /** Which conflict action is in flight; every dialog button locks while non-null. */
+  const [pluginConflictBusy, setPluginConflictBusy] = React.useState<
+    PluginConflictPolicy | 'cancel' | null
+  >(null);
   /** Stored repository connection (token never leaves the backend). */
   const [repositoryConfig, setRepositoryConfig] = React.useState<BackupRepositoryConfigFE>({
     platform: 'github',
@@ -704,8 +728,20 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     }
   };
 
-  const parseRestoreError = (error: unknown): { type?: string; message: string } => {
+  const parseRestoreError = (error: unknown): {
+    type?: string;
+    message: string;
+    conflict?: PluginConflictErrorPayload;
+  } => {
     const fallback = t('settings.backupSettings.restoreFailed');
+    const conflict = parsePluginConflictError(error);
+    if (conflict) {
+      const messageText = conflict.suggestion
+        ? `${fallback}: ${t(conflict.suggestion)}`
+        : `${fallback}: ${conflict.message || String(error)}`;
+      return { type: conflict.type, message: messageText, conflict };
+    }
+
     try {
       const errorObj = JSON.parse(String(error));
       const messageText = errorObj.suggestion
@@ -770,21 +806,18 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setRestoreLoading(true);
     try {
       const restoreResult = await restoreFn(restorePassword);
-      // 恢复成功后弹出重启对话框
-      Modal.info({
-        title: t('settings.backupSettings.restoreSuccess'),
-        content: buildRestoreSuccessContent(restoreResult, t),
-        okText: t('common.restart'),
-        closable: false,
-        maskClosable: false,
-        keyboard: false,
-        onOk: () => {
-          restartApp();
-        },
-      });
-      showRestoreWarnings(restoreResult);
+      showRestoreSuccess(restoreResult);
     } catch (error) {
       const parsed = parseRestoreError(error);
+      if (parsed.conflict) {
+        // The backend kept the restore staged: choose a policy to resume or cancel.
+        setPluginConflict({
+          sessionToken: parsed.conflict.sessionToken,
+          conflicts: parsed.conflict.conflicts,
+        });
+        setPluginConflictBusy(null);
+        return;
+      }
       if (isPasswordError(parsed.type)) {
         // Nothing has been written yet: ask for the password and retry the same file.
         promptRestorePassword(
@@ -862,16 +895,36 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     }
   };
 
+  /** Shared success dialog: plugin-conflict resolution must end here too. */
+  const showRestoreSuccess = (restoreResult: RestoreResult) => {
+    Modal.info({
+      title: t('settings.backupSettings.restoreSuccess'),
+      content: buildRestoreSuccessContent(restoreResult, t),
+      okText: t('common.restart'),
+      closable: false,
+      maskClosable: false,
+      keyboard: false,
+      onOk: () => {
+        restartApp();
+      },
+    });
+    showRestoreWarnings(restoreResult);
+  };
+
   const showRestoreWarnings = (result: RestoreResult) => {
-    if (result.warnings.length === 0) {
+    const pathWarnings = result.warnings ?? [];
+    const pluginWarnings = result.pluginWarnings ?? [];
+    if (pathWarnings.length === 0 && pluginWarnings.length === 0) {
       return;
     }
 
     Modal.warning({
-      title: t('settings.backupSettings.restorePathFallbackTitle'),
+      title: pathWarnings.length > 0
+        ? t('settings.backupSettings.restorePathFallbackTitle')
+        : t('settings.backupSettings.pluginConflict.restoreWarningsTitle'),
       content: (
         <div>
-          {result.warnings.map((warning) => (
+          {pathWarnings.map((warning) => (
             <div key={`${warning.tool}-${warning.originalPath}`}>
               {t('settings.backupSettings.restorePathFallbackLine', {
                 tool: t(TOOL_LABEL_KEYS[warning.tool] || warning.tool),
@@ -880,10 +933,70 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
               })}
             </div>
           ))}
+          {pluginWarnings.length > 0 && (
+            <div style={{ marginTop: pathWarnings.length > 0 ? 12 : 0 }}>
+              {pathWarnings.length > 0 && (
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                  {t('settings.backupSettings.pluginConflict.restoreWarningsTitle')}
+                </div>
+              )}
+              {pluginWarnings.map((warning, index) => (
+                <div key={`${index}-${warning}`}>{warning}</div>
+              ))}
+            </div>
+          )}
         </div>
       ),
       okText: t('common.confirm'),
     });
+  };
+
+  /**
+   * Abandon the pending restore session. The dialog closes even if the backend
+   * request fails — the session then expires on its own and no restore writes
+   * have happened either way.
+   */
+  const handleCancelPluginConflict = async () => {
+    if (!pluginConflict || pluginConflictBusy !== null) {
+      return;
+    }
+    const sessionToken = pluginConflict.sessionToken;
+    setPluginConflictBusy('cancel');
+    try {
+      await cancelPendingRestore(sessionToken);
+    } catch (error) {
+      console.warn('Failed to cancel pending restore:', error);
+    } finally {
+      setPluginConflictBusy(null);
+      setPluginConflict(null);
+    }
+  };
+
+  /** Resume the staged restore under the chosen conflict policy. */
+  const handleResolvePluginConflict = async (
+    policy: Exclude<PluginConflictPolicy, 'ask'>,
+  ) => {
+    if (!pluginConflict || pluginConflictBusy !== null) {
+      return;
+    }
+    const sessionToken = pluginConflict.sessionToken;
+    setPluginConflictBusy(policy);
+    setRestoreLoading(true);
+    try {
+      const restoreResult = await completePendingRestore(sessionToken, policy);
+      setPluginConflict(null);
+      showRestoreSuccess(restoreResult);
+    } catch (error) {
+      // `complete_pending_restore` consumes the session even when it fails
+      // (the staged archive is removed). Keeping the dialog open would leave
+      // the user retrying a dead token, so close it and let them restart.
+      setPluginConflict(null);
+      console.error('Failed to complete pending restore:', error);
+      message.error(parseRestoreError(error).message);
+    } finally {
+      setPluginConflictBusy(null);
+      setRestoreLoading(false);
+    }
   };
 
   const handleListWebDAVBackups = () =>
@@ -1778,6 +1891,17 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         loadFiles={remoteRestoreChannel === 'repository' ? handleListRepositoryBackups : handleListWebDAVBackups}
         deleteFile={remoteRestoreChannel === 'repository' ? handleDeleteRepositoryBackup : handleDeleteWebDAVBackup}
         currentHostLabel={remoteRestoreChannel === 'webdav' ? webdav.hostLabel : ''}
+      />
+      <PluginRestoreConflictModal
+        open={pluginConflict !== null}
+        conflicts={pluginConflict?.conflicts ?? []}
+        busyPolicy={pluginConflictBusy}
+        onCancel={() => {
+          void handleCancelPluginConflict();
+        }}
+        onResolve={(policy) => {
+          void handleResolvePluginConflict(policy);
+        }}
       />
 
       <UpdateProgressModal

@@ -34,6 +34,7 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     last_backup_time: null,
     backup_image_assets_enabled: true,
     backup_cli_config_files_enabled: true,
+    backup_plugins_enabled: true,
     backup_custom_entries: [],
     backup_file_filter_rules: [],
     backup_encryption: {
@@ -138,6 +139,7 @@ test('unified backup save patch syncs every submitted field including auto-backu
     },
     backupImageAssetsEnabled: true,
     backupCliConfigFilesEnabled: false,
+    backupPluginsEnabled: false,
     backupCustomEntries: [{
       id: 'custom-backup-1',
       name: 'notes',
@@ -167,6 +169,9 @@ test('unified backup save patch syncs every submitted field including auto-backu
   assert.equal(patch.webdav.hostLabel, 'Office PC');
   assert.equal(patch.backupImageAssetsEnabled, true);
   assert.equal(patch.backupCliConfigFilesEnabled, false);
+  // Regression guard: omitting the plugin-content switch here made the modal
+  // reopen with the old value and silently revert the saved setting.
+  assert.equal(patch.backupPluginsEnabled, false);
   assert.deepEqual(patch.backupCustomEntries, config.backupCustomEntries);
   assert.deepEqual(patch.backupFileFilterRules, config.backupFileFilterRules);
 });

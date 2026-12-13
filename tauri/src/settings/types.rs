@@ -223,6 +223,11 @@ pub struct AppSettings {
     /// When false, those tools skip packaging/restore and re-apply from SQLite after restore.
     /// OpenCode / OpenClaw / Pi are always packaged and restored (subject to file filter rules).
     pub backup_cli_config_files_enabled: bool,
+    /// Include installed plugin content (packages/plugin-auth/data/task
+    /// storage/local plugin sources) in backup archives and restore it
+    /// (default: true). Plugin secrets keys are always packaged regardless of
+    /// this switch so SQLite task/notification ciphertexts stay decryptable.
+    pub backup_plugins_enabled: bool,
     /// User-defined files/directories to include in backup zip
     pub backup_custom_entries: Vec<BackupCustomEntry>,
     /// Launch on startup (default: true)
@@ -377,6 +382,7 @@ impl Default for AppSettings {
             last_backup_time: None,
             backup_image_assets_enabled: true,
             backup_cli_config_files_enabled: true,
+            backup_plugins_enabled: true,
             backup_custom_entries: Vec::new(),
             launch_on_startup: true,
             minimize_to_tray_on_close: true,

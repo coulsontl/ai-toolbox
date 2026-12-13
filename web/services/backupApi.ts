@@ -32,6 +32,34 @@ export interface RestoreWarning {
 export interface RestoreResult {
   warnings: RestoreWarning[];
   willReapplyApplied?: boolean;
+  /** Archive of the local plugin content captured before an overwrite (null when nothing was replaced). */
+  pluginPreRestoreBackupPath?: string | null;
+  /** Non-fatal plugin restore issues, already phrased for display. */
+  pluginWarnings?: string[];
+}
+
+/** How to handle local plugin content newer than the backup. */
+export type PluginConflictPolicy = 'ask' | 'keep_local_newer' | 'overwrite_with_backup';
+
+export interface PluginConflictItem {
+  kind: 'managed_plugin' | 'local_plugin' | 'plugin_auth' | 'plugin_data' | 'task_storage';
+  id: string;
+  name: string;
+  sourceType: 'npm' | 'github' | 'local' | 'data' | string;
+  localVersion?: string | null;
+  backupVersion?: string | null;
+  localModifiedMs?: number | null;
+  backupModifiedMs?: number | null;
+  targetPath?: string | null;
+}
+
+/** Backend `pluginConflict` error raised when the restore must ask before overwriting newer local plugins. */
+export interface PluginConflictErrorPayload {
+  type: 'pluginConflict';
+  message: string;
+  suggestion: string;
+  sessionToken: string;
+  conflicts: PluginConflictItem[];
 }
 
 export interface RestoreOptions {
@@ -41,7 +69,54 @@ export interface RestoreOptions {
    * falls back to the password stored in the local OS credential store.
    */
   restorePassword?: string;
+  /**
+   * Local-plugin conflict policy. Omit to keep the backend default (`ask`), which
+   * raises a `pluginConflict` error instead of overwriting newer local content.
+   */
+  pluginConflictPolicy?: PluginConflictPolicy;
 }
+
+const isPluginConflictItem = (value: unknown): value is PluginConflictItem => (
+  typeof value === 'object'
+  && value !== null
+  && typeof (value as { id?: unknown }).id === 'string'
+  && typeof (value as { kind?: unknown }).kind === 'string'
+);
+
+/**
+ * Normalise a `pluginConflict` restore error into its typed payload.
+ *
+ * Returns null for every other error shape so callers keep their existing
+ * password / generic error handling. A payload without a session token cannot
+ * be resumed, so it is treated as a generic failure rather than opening a
+ * confirmation dialog that could not complete.
+ */
+export const parsePluginConflictError = (error: unknown): PluginConflictErrorPayload | null => {
+  try {
+    // Tauri rejects with the serialised error value; accepting an already
+    // parsed object keeps the helper usable from tests and future call sites.
+    const errorObj = (
+      typeof error === 'object' && error !== null ? error : JSON.parse(String(error))
+    ) as Record<string, unknown> | null;
+    if (!errorObj || errorObj.type !== 'pluginConflict') {
+      return null;
+    }
+    if (typeof errorObj.sessionToken !== 'string' || errorObj.sessionToken.length === 0) {
+      return null;
+    }
+    return {
+      type: 'pluginConflict',
+      message: typeof errorObj.message === 'string' ? errorObj.message : '',
+      suggestion: typeof errorObj.suggestion === 'string' ? errorObj.suggestion : '',
+      sessionToken: errorObj.sessionToken,
+      conflicts: Array.isArray(errorObj.conflicts)
+        ? errorObj.conflicts.filter(isPluginConflictItem)
+        : [],
+    };
+  } catch {
+    return null;
+  }
+};
 
 export type BackupRepositoryPlatform = 'github' | 'gitee';
 
@@ -82,6 +157,7 @@ export interface BackupSettingsPayload {
   repository_token?: string;
   backup_image_assets_enabled: boolean;
   backup_cli_config_files_enabled: boolean;
+  backup_plugins_enabled: boolean;
   backup_custom_entries: BackupCustomEntry[];
   backup_file_filter_rules: BackupFileFilterRule[];
   auto_backup_enabled: boolean;
@@ -120,6 +196,7 @@ export const restoreDatabase = async (
     zipFilePath,
     skipCliCustomRoots: options?.skipCliCustomRoots ?? false,
     restorePassword: options?.restorePassword ?? null,
+    pluginConflictPolicy: options?.pluginConflictPolicy ?? null,
   });
 };
 
@@ -209,6 +286,7 @@ export const restoreFromWebDAV = async (
     filename,
     skipCliCustomRoots: options?.skipCliCustomRoots ?? false,
     restorePassword: options?.restorePassword ?? null,
+    pluginConflictPolicy: options?.pluginConflictPolicy ?? null,
   });
 };
 
@@ -276,7 +354,28 @@ export const restoreFromRepository = async (
     sha,
     skipCliCustomRoots: options?.skipCliCustomRoots ?? false,
     restorePassword: options?.restorePassword ?? null,
+    pluginConflictPolicy: options?.pluginConflictPolicy ?? null,
   });
+};
+
+/**
+ * Resume a restore that stopped on a plugin conflict. The backend keeps the
+ * prepared restore session (and its decrypted staging) alive until this call or
+ * `cancelPendingRestore`.
+ */
+export const completePendingRestore = async (
+  sessionToken: string,
+  pluginConflictPolicy: PluginConflictPolicy
+): Promise<RestoreResult> => {
+  return await invoke<RestoreResult>('complete_pending_restore', {
+    sessionToken,
+    pluginConflictPolicy,
+  });
+};
+
+/** Abandon a pending conflict restore; no restore writes are performed. */
+export const cancelPendingRestore = async (sessionToken: string): Promise<void> => {
+  await invoke<void>('cancel_pending_restore', { sessionToken });
 };
 
 /**

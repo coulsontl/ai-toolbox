@@ -204,6 +204,20 @@ impl PluginManager {
         &self.tasks
     }
 
+    /// Stop every plugin-owned runtime before a backup restore overwrites
+    /// plugin files.
+    ///
+    /// The Bun host and reader workers hold plugin package files open on
+    /// Windows, which makes the restore copy fail. Tasks get a stop signal
+    /// first, then reader workers are reaped, then the Bun host is closed. A
+    /// stopped host stays down until the next plugin request starts it from
+    /// the restored records.
+    pub async fn stop_runtimes_for_restore(&self) {
+        self.tasks.stop_all();
+        self.readers.shutdown_all();
+        self.host.stop_for_restore().await;
+    }
+
     /// The lazily started loopback server for plugin pages.
     pub fn page_server(&self) -> &Arc<PluginPageServer> {
         &self.page_server

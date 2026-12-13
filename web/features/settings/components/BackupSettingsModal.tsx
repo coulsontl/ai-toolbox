@@ -111,6 +111,7 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
     backupEncryptionEnabled,
     backupImageAssetsEnabled,
     backupCliConfigFilesEnabled,
+    backupPluginsEnabled,
     backupCustomEntries,
     backupFileFilterRules,
     saveBackupSettingsUnified,
@@ -126,6 +127,8 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
     React.useState(backupImageAssetsEnabled);
   const [currentBackupCliConfigFilesEnabled, setCurrentBackupCliConfigFilesEnabled] =
     React.useState(backupCliConfigFilesEnabled);
+  const [currentBackupPluginsEnabled, setCurrentBackupPluginsEnabled] =
+    React.useState(backupPluginsEnabled);
   const [currentAutoBackupEnabled, setCurrentAutoBackupEnabled] = React.useState(autoBackupEnabled);
   const [currentIntervalDays, setCurrentIntervalDays] = React.useState(autoBackupIntervalDays);
   const [currentMaxKeep, setCurrentMaxKeep] = React.useState(autoBackupMaxKeep);
@@ -244,6 +247,7 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
       setCurrentLocalPath(localBackupPath);
       setCurrentBackupImageAssetsEnabled(backupImageAssetsEnabled);
       setCurrentBackupCliConfigFilesEnabled(backupCliConfigFilesEnabled);
+      setCurrentBackupPluginsEnabled(backupPluginsEnabled);
       setCurrentAutoBackupEnabled(autoBackupEnabled);
       setCurrentIntervalDays(autoBackupIntervalDays);
       setCurrentMaxKeep(autoBackupMaxKeep);
@@ -317,6 +321,7 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
     backupEncryptionEnabled,
     backupImageAssetsEnabled,
     backupCliConfigFilesEnabled,
+    backupPluginsEnabled,
     backupCustomEntries,
     backupFileFilterRules,
     autoBackupEnabled,
@@ -386,6 +391,7 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
           : undefined,
         backupImageAssetsEnabled: currentBackupImageAssetsEnabled,
         backupCliConfigFilesEnabled: currentBackupCliConfigFilesEnabled,
+        backupPluginsEnabled: currentBackupPluginsEnabled,
         backupCustomEntries: currentBackupCustomEntries,
         backupFileFilterRules: currentFileFilterRules,
         autoBackupEnabled: currentAutoBackupEnabled,
@@ -817,6 +823,20 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
               </div>
               <Typography.Text className={styles.helperText}>
                 {t('settings.backupSettings.cliConfigFilesDesc')}
+              </Typography.Text>
+            </div>
+
+            <div className={styles.switchBlock}>
+              <div className={styles.switchRow}>
+                <span className={styles.switchLabel}>{t('settings.backupSettings.pluginsContent')}</span>
+                <Switch
+                  checked={currentBackupPluginsEnabled}
+                  onChange={setCurrentBackupPluginsEnabled}
+                  aria-label={t('settings.backupSettings.pluginsContent')}
+                />
+              </div>
+              <Typography.Text className={styles.helperText}>
+                {t('settings.backupSettings.pluginsContentDesc')}
               </Typography.Text>
             </div>
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use log::{error, info};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -5,7 +7,8 @@ use zip::ZipArchive;
 
 use super::filename::backup_sort_key;
 use super::generate::generate_backup_file;
-use super::restore::{prepare_backup_bytes, restore_from_archive};
+use super::plugins::PluginConflictPolicy;
+use super::restore::{prepare_backup_bytes, restore_from_archive, PendingRestoreSource};
 use super::utils::RestoreResult;
 use crate::db::SqliteDbState;
 use crate::http_client;
@@ -457,8 +460,11 @@ pub async fn restore_from_webdav(
     filename: String,
     skip_cli_custom_roots: Option<bool>,
     restore_password: Option<String>,
+    plugin_conflict_policy: Option<String>,
 ) -> Result<RestoreResult, String> {
     let skip_cli_custom_roots = skip_cli_custom_roots.unwrap_or(false);
+    let plugin_conflict_policy =
+        PluginConflictPolicy::from_option(plugin_conflict_policy.as_deref());
     info!("Starting WebDAV restore from: {}/{}", url, filename);
 
     // Build WebDAV URL
@@ -514,14 +520,22 @@ pub async fn restore_from_webdav(
     })
     .await
     .map_err(|error| error.to_string())??;
+    let zip_data: Arc<[u8]> = Arc::from(zip_data);
 
-    let cursor = std::io::Cursor::new(zip_data);
+    let cursor = std::io::Cursor::new(zip_data.clone());
     let mut archive = ZipArchive::new(cursor).map_err(|e| {
         error!("Failed to read zip archive: {}", e);
         format!("Failed to read zip archive: {}", e)
     })?;
 
-    let result = restore_from_archive(&app_handle, &mut archive, skip_cli_custom_roots)?;
+    let result = restore_from_archive(
+        &app_handle,
+        &mut archive,
+        skip_cli_custom_roots,
+        plugin_conflict_policy,
+        PendingRestoreSource::Bytes(zip_data),
+    )
+    .await?;
 
     info!("WebDAV restore completed successfully");
     Ok(result)

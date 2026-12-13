@@ -22,6 +22,8 @@
 - 市场离线兜底数据来自编译期嵌入的 `tauri/resources/magpie_market_fallback.json`；拉取失败时内置源回退到该快照，自定义源回退到各自本地缓存，并记录 `last_error`。
 - CLI Tab 的插件关联事实源分两类：6 个网关接管型 DB CLI（Claude Code / Claude Desktop / Codex / Grok / Kimi / Gemini CLI）以 `cli_provider` 记录的 `data.meta.pluginProvider` 为准；10 个文件配置型 CLI（OpenCode / OpenClaw / Pi / Oh My Pi / OmO Native / Hermes / DSH / ZCode / WorkBuddy / CodeBuddy）以各模块规范配置文件中指向本机网关 `/plugin/<provider_id>/v1` 的供应商节点为准；Antigravity App/CLI 走内置 agent 包，由动态 `agent:<id>` CLI target 暴露（静态 `CLI_TARGETS` 不再包含 `antigravity`）。
 
+- **与备份恢复的边界契约**：`settings/backup` 覆盖 `plugins/` 前必须调用 `PluginManager::stop_runtimes_for_restore()`（先停任务调度器，再停 Reader worker，最后停 Bun 宿主）；Windows 下运行中的宿主会占用 `packages/` 文件，未停止时恢复会失败。进备份的白名单是 `plugins/keys/`（**始终**，保证 SQLite 中任务/通知密文可解密）、`plugin-auth.json`、`packages/`、`data/`、`task-storage/` 与本地路径插件源码；`test-runs/`、`runtimes/`、cache、`builtin-agents/`、`webview-profiles/`、`extension-grants*.json`、`task-runs/` 属于可重建或本机专属状态，明确不进备份。`keep_local_newer` 恢复会写 `<app_data>/.refresh_plugins_required`，`lib.rs` 启动时刷新已安装插件清单后再删除该 flag。
+
 ## 核心设计决策（Why）
 
 - **双引擎按需启动**：高频网关中间件（`magpie.middleware`）跑在进程内 `rquickjs`（QuickJS-NG，32 MiB 内存、512 KiB 栈、250ms/50ms 强超时中断、零外部依赖）；需要完整 Node/npm 生态与 OAuth 本地回调的 Magpie/OpenCode Provider 插件跑在按需拉起的 Bun 单子进程（`host.js`）。未安装 Provider 插件时不下载、不启动 Bun。

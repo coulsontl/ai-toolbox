@@ -1,11 +1,13 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 use zip::ZipArchive;
 
 use super::encryption;
 use super::generate::generate_backup_file;
-use super::restore::{prepare_backup_bytes, restore_from_archive};
+use super::plugins::PluginConflictPolicy;
+use super::restore::{prepare_backup_bytes, restore_from_archive, PendingRestoreSource};
 use super::utils::{get_db_path, RestoreResult};
 
 /// Backup database to a zip file in the configured local directory.
@@ -44,8 +46,11 @@ pub async fn restore_database(
     zip_file_path: String,
     skip_cli_custom_roots: Option<bool>,
     restore_password: Option<String>,
+    plugin_conflict_policy: Option<String>,
 ) -> Result<RestoreResult, String> {
     let skip_cli_custom_roots = skip_cli_custom_roots.unwrap_or(false);
+    let plugin_conflict_policy =
+        PluginConflictPolicy::from_option(plugin_conflict_policy.as_deref());
     if !Path::new(&zip_file_path).exists() {
         return Err("Backup file does not exist".to_string());
     }
@@ -60,15 +65,30 @@ pub async fn restore_database(
         })
         .await
         .map_err(|error| error.to_string())??;
-        let mut archive = ZipArchive::new(Cursor::new(bytes))
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let mut archive = ZipArchive::new(Cursor::new(bytes.clone()))
             .map_err(|e| format!("Failed to read zip archive: {}", e))?;
-        restore_from_archive(&app_handle, &mut archive, skip_cli_custom_roots)
+        restore_from_archive(
+            &app_handle,
+            &mut archive,
+            skip_cli_custom_roots,
+            plugin_conflict_policy,
+            PendingRestoreSource::Bytes(bytes),
+        )
+        .await
     } else {
         let file =
             fs::File::open(&zip_path).map_err(|e| format!("Failed to open backup file: {}", e))?;
         let mut archive =
             ZipArchive::new(file).map_err(|e| format!("Failed to read zip archive: {}", e))?;
-        restore_from_archive(&app_handle, &mut archive, skip_cli_custom_roots)
+        restore_from_archive(
+            &app_handle,
+            &mut archive,
+            skip_cli_custom_roots,
+            plugin_conflict_policy,
+            PendingRestoreSource::CopyFrom(Path::new(&zip_path)),
+        )
+        .await
     }
 }
 

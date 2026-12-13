@@ -37,6 +37,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         last_backup_time: get_opt_str(&value, "last_backup_time"),
         backup_image_assets_enabled: get_bool(&value, "backup_image_assets_enabled", true),
         backup_cli_config_files_enabled: get_bool(&value, "backup_cli_config_files_enabled", true),
+        backup_plugins_enabled: get_bool(&value, "backup_plugins_enabled", true),
         backup_custom_entries: get_backup_custom_entries(&value),
         launch_on_startup: get_bool(&value, "launch_on_startup", true),
         minimize_to_tray_on_close: get_bool(&value, "minimize_to_tray_on_close", true),
@@ -765,6 +766,36 @@ mod tests {
         }));
 
         assert!(!settings.backup_cli_config_files_enabled);
+    }
+
+    #[test]
+    fn backup_plugins_enabled_defaults_to_true_for_missing_key() {
+        let settings = from_db_value(json!({}));
+
+        assert!(settings.backup_plugins_enabled);
+    }
+
+    #[test]
+    fn backup_plugins_enabled_preserves_explicit_false() {
+        let settings = from_db_value(json!({
+            "backup_plugins_enabled": false,
+        }));
+
+        assert!(!settings.backup_plugins_enabled);
+    }
+
+    #[test]
+    fn backup_plugins_enabled_round_trips_through_the_adapter() {
+        let mut settings = from_db_value(json!({}));
+        assert!(settings.backup_plugins_enabled);
+
+        settings.backup_plugins_enabled = false;
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert!(!round_tripped.backup_plugins_enabled);
+
+        settings.backup_plugins_enabled = true;
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert!(round_tripped.backup_plugins_enabled);
     }
 
     #[test]

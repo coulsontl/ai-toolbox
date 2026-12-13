@@ -1,0 +1,83 @@
+// Plugin restore conflict modal — compact comparison list, DESIGN.md tokens only.
+
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+// Bounded list: the dialog stays compact even when many plugins conflict.
+.conflictList {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-elevated);
+}
+
+.conflictItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+}
+
+.conflictItem + .conflictItem {
+  border-top: 1px solid var(--color-border);
+}
+
+.conflictHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.conflictName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--color-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kindTag {
+  flex: none;
+  margin-inline-end: 0;
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.conflictCompare {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.conflictPath {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
