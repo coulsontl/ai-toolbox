@@ -57,6 +57,7 @@ import {
   NPM_REGISTRY_CHINA,
   NPM_REGISTRY_OFFICIAL,
 } from '../utils/pluginFormatters';
+import { invalidatePluginProvidersCache } from '../utils/providerCache';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import {
   DEFAULT_PLUGINS_PATH,
@@ -174,6 +175,10 @@ const PluginsPage: React.FC = () => {
   }, []);
 
   const loadSharedData = React.useCallback(async (): Promise<boolean> => {
+    // Sign-in and sign-out change which providers list accounts, and plugin
+    // installs change the provider set itself; either invalidates the shared
+    // provider listing the workspace tabs cache.
+    invalidatePluginProvidersCache();
     // Actions, panels and the model-route/persona/task counts are a separate,
     // silent group: a backend that does not answer those commands yet must not
     // raise the page-level load error. Provider rows stay lazy inside the
@@ -551,6 +556,8 @@ const PluginsPage: React.FC = () => {
   };
 
   const refreshAfterPluginUpdate = React.useCallback(async () => {
+    // Installing, enabling or updating a plugin changes the provider set.
+    invalidatePluginProvidersCache();
     const results = await Promise.allSettled([
       listInstalledPlugins(),
       getPluginSettings(),

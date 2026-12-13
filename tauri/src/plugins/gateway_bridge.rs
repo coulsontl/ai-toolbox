@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -364,6 +365,13 @@ fn account_quota_exhausted(
 pub struct PluginGatewayState {
     pub accounts: PluginAccountRouter,
     provider_cache: Mutex<HashMap<String, (Instant, Vec<PluginProviderRow>)>>,
+    /// Last raw host `providers` reply, reused by the workspace tabs.
+    raw_provider_listing: Mutex<Option<(Instant, Value)>>,
+    /// Bumped by `clear_provider_cache`; a probe that started before the
+    /// invalidation must not write its stale reply back.
+    provider_listing_generation: AtomicU64,
+    /// Serializes host `providers` RPCs so concurrent tabs share one probe.
+    provider_listing_lock: tokio::sync::Mutex<()>,
     /// `(provider_id, account_key)` pairs already announced as `signed-out`,
     /// so one expired sign-in does not spawn a hook notice per request. A
     /// successful request of the same account removes the pair, making a
@@ -376,6 +384,9 @@ impl Default for PluginGatewayState {
         Self {
             accounts: PluginAccountRouter::new(),
             provider_cache: Mutex::new(HashMap::new()),
+            raw_provider_listing: Mutex::new(None),
+            provider_listing_generation: AtomicU64::new(0),
+            provider_listing_lock: tokio::sync::Mutex::new(()),
             notified_sign_in_expired: Mutex::new(HashSet::new()),
         }
     }
@@ -403,11 +414,64 @@ impl PluginGatewayState {
     }
 
     /// Drop cached provider listings (plugin install / enable / option change).
+    ///
+    /// The generation is bumped before the caches are cleared so a probe that
+    /// started earlier can never resurrect its stale reply: either it already
+    /// holds the raw-listing lock (and its write is cleared afterwards), or it
+    /// sees the new generation and refuses to write.
     pub fn clear_provider_cache(&self) {
+        self.provider_listing_generation
+            .fetch_add(1, Ordering::SeqCst);
         self.provider_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        *self
+            .raw_provider_listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// The current cache generation, captured before a host probe starts.
+    pub(crate) fn provider_listing_generation(&self) -> u64 {
+        self.provider_listing_generation.load(Ordering::SeqCst)
+    }
+
+    /// The last raw host `providers` reply while it is still fresh. The
+    /// workspace tabs reuse it instead of paying one models-hook round trip
+    /// per tab; a stale reply is a miss.
+    pub(crate) fn cached_raw_provider_listing(&self) -> Option<Value> {
+        let cache = self
+            .raw_provider_listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() <= PROVIDER_CACHE_TTL)
+            .map(|(_, listing)| listing.clone())
+    }
+
+    /// Remember one raw host `providers` reply for the tabs, unless the cache
+    /// was cleared after the probe captured `expected_generation`.
+    pub(crate) fn store_raw_provider_listing_if_current(
+        &self,
+        listing: Value,
+        expected_generation: u64,
+    ) -> bool {
+        let mut cache = self
+            .raw_provider_listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.provider_listing_generation.load(Ordering::SeqCst) != expected_generation {
+            return false;
+        }
+        *cache = Some((Instant::now(), listing));
+        true
+    }
+
+    /// Serialize host `providers` RPCs so concurrent tabs share one probe.
+    pub(crate) async fn lock_provider_listing(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.provider_listing_lock.lock().await
     }
 
     /// The last provider listing, without asking the host. Background
@@ -1784,6 +1848,36 @@ mod tests {
                 "demo"
             );
         }
+    }
+
+    #[test]
+    fn raw_provider_listing_cache_clears_with_the_provider_cache() {
+        let state = PluginGatewayState::new();
+        let listing = json!([{ "id": "demo", "models": [] }]);
+        let generation = state.provider_listing_generation();
+        assert!(state.store_raw_provider_listing_if_current(listing.clone(), generation));
+        assert_eq!(state.cached_raw_provider_listing(), Some(listing));
+
+        state.clear_provider_cache();
+        assert_eq!(state.cached_raw_provider_listing(), None);
+    }
+
+    #[test]
+    fn stale_raw_listing_cannot_repopulate_a_cleared_cache() {
+        let state = PluginGatewayState::new();
+        let listing = json!([{ "id": "demo", "models": [] }]);
+
+        // A probe that captured the generation before the clear must not write
+        // its stale reply back.
+        let stale_generation = state.provider_listing_generation();
+        state.clear_provider_cache();
+        assert!(!state.store_raw_provider_listing_if_current(listing.clone(), stale_generation));
+        assert_eq!(state.cached_raw_provider_listing(), None);
+
+        // A probe that captured the post-clear generation may write.
+        let fresh_generation = state.provider_listing_generation();
+        assert!(state.store_raw_provider_listing_if_current(listing.clone(), fresh_generation));
+        assert_eq!(state.cached_raw_provider_listing(), Some(listing));
     }
 
     #[test]

@@ -178,6 +178,9 @@ async fn reload_runtimes_inner(
     if let Err(error) = host_result {
         log::warn!("plugin host restart after a plugin change failed: {error}");
     }
+    // A probe that started between the early clear and the host restart can
+    // have stored the previous provider set; drop it once the host is back.
+    manager.gateway().clear_provider_cache();
 }
 
 /// Keep the scheduled tasks materialized from `aiToolbox.tasks` in sync with
@@ -1554,6 +1557,9 @@ pub fn plugins_save_settings(
     let saved = store::save_plugin_settings(manager.db(), &settings)?;
     // The executable may have moved; make the next status re-probe it.
     manager.bun().invalidate();
+    // The proxy is an input of `provider_listing_params`, so a settings save
+    // must not leave the previous listing cached.
+    manager.gateway().clear_provider_cache();
     Ok(saved)
 }
 
@@ -1779,6 +1785,8 @@ pub async fn plugins_host_restart(
 ) -> Result<BunHostStatus, String> {
     let manager = manager.inner().clone();
     manager.host().restart().await?;
+    // A restarted host may report a different provider listing.
+    manager.gateway().clear_provider_cache();
     Ok(manager.host().status().await)
 }
 
@@ -1810,8 +1818,33 @@ pub async fn plugins_list_providers(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    let params = gateway_bridge::provider_listing_params(&manager).await?;
-    let listing = manager.host().providers(params).await?;
+    // The host `providers` RPC runs every provider plugin's models hook, so the
+    // workspace tabs reuse one reply for a minute. A miss takes the listing
+    // lock and re-checks the cache: a probe already in flight for another tab
+    // stores its reply while this caller waits.
+    let listing = match manager.gateway().cached_raw_provider_listing() {
+        Some(listing) => listing,
+        None => {
+            let _guard = manager.gateway().lock_provider_listing().await;
+            match manager.gateway().cached_raw_provider_listing() {
+                Some(listing) => listing,
+                None => {
+                    // Capture the generation before the probe: a
+                    // `clear_provider_cache` that lands while the host runs
+                    // must invalidate this reply, not be overwritten by it.
+                    let generation = manager.gateway().provider_listing_generation();
+                    let params = gateway_bridge::provider_listing_params(&manager).await?;
+                    let listing = manager.host().providers(params).await?;
+                    let _ = manager
+                        .gateway()
+                        .store_raw_provider_listing_if_current(listing.clone(), generation);
+                    listing
+                }
+            }
+        }
+    };
+    // Option values and channel settings live in the database, so merge them
+    // into the cached reply on every read.
     let listing = attach_provider_option_values(manager.db(), listing)?;
     attach_provider_settings(manager.db(), listing)
 }
@@ -1821,6 +1854,10 @@ pub async fn plugins_refresh_provider_models(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
+    // An explicit refresh must always reach the plugins, so drop both the raw
+    // listing cache and the parsed provider rows first.
+    manager.gateway().clear_provider_cache();
+    let generation = manager.gateway().provider_listing_generation();
     // `setProviderOptions` is the host's only cache-invalidating call; with
     // the current options it just drops every cached models list, so the
     // following `providers` reaches each plugin again.
@@ -1830,6 +1867,11 @@ pub async fn plugins_refresh_provider_models(
         .await;
     let params = gateway_bridge::provider_listing_params(&manager).await?;
     let listing = manager.host().providers(params).await?;
+    // If another clear landed during this probe the result is stale and the
+    // next listing call probes again instead of reusing it.
+    let _ = manager
+        .gateway()
+        .store_raw_provider_listing_if_current(listing.clone(), generation);
     let listing = attach_provider_option_values(manager.db(), listing)?;
     attach_provider_settings(manager.db(), listing)
 }
@@ -1901,10 +1943,12 @@ pub async fn plugins_login_callback(
     code: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    manager
+    let result = manager
         .host()
         .callback(json!({ "session": session, "code": code }))
-        .await
+        .await?;
+    manager.gateway().clear_provider_cache();
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1918,7 +1962,7 @@ pub async fn plugins_login_api_key(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    manager
+    let result = manager
         .host()
         .api_key(json!({
             "provider": provider,
@@ -1928,7 +1972,9 @@ pub async fn plugins_login_api_key(
             "account": account,
             "proxy": proxy,
         }))
-        .await
+        .await?;
+    manager.gateway().clear_provider_cache();
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1939,10 +1985,12 @@ pub async fn plugins_login_import_files(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    manager
+    let result = manager
         .host()
         .import_files(json!({ "provider": provider, "texts": texts, "proxy": proxy }))
-        .await
+        .await?;
+    manager.gateway().clear_provider_cache();
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1968,10 +2016,12 @@ pub async fn plugins_account_sign_out(
     account: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    manager
+    let result = manager
         .host()
         .sign_out(json!({ "provider": provider, "account": account }))
-        .await
+        .await?;
+    manager.gateway().clear_provider_cache();
+    Ok(result)
 }
 
 /// `host.js`'s `usageOf` normalizes an empty plugin reply into a fixed object

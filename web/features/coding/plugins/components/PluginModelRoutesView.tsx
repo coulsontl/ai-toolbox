@@ -29,7 +29,6 @@ import {
   listCustomChannels,
   listPluginAccounts,
   listPluginModelRoutes,
-  listPluginProviders,
   MODEL_ROUTER_PLUGIN_SPEC,
   MODEL_ROUTER_PROVIDER_ID,
   setPluginModelRouteEnabled,
@@ -44,6 +43,7 @@ import {
 } from '@/services';
 import { customChannelToProviderRow, isCustomChannelProvider } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
+import { loadPluginProvidersShared } from '../utils/providerCache';
 import {
   countRouteChannelAvailability,
   filterModelRoutes,
@@ -239,7 +239,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     ] = await Promise.allSettled([
       routesPromise,
       getPluginModelRouterSettings(),
-      hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
+      hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
       listCustomChannels(),
       listPluginAccounts(),
     ]);
@@ -300,7 +300,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     setProvidersReloading(true);
     try {
       const [pluginRows, customRows, accountRows] = await Promise.allSettled([
-        hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
+        hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
         listCustomChannels(),
         listPluginAccounts(),
       ]);

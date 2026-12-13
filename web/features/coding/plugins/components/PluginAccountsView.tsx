@@ -25,8 +25,6 @@ import {
   deleteCustomChannel,
   listCustomChannels,
   listPluginAccounts,
-  listPluginProviders,
-  refreshPluginProviderModels,
   updateCustomChannel,
   type CustomChannelView,
   type InstalledPluginRecord,
@@ -55,6 +53,10 @@ import {
   getPluginPageTitle,
   pluginModelSupportsChat,
 } from '../utils/pluginFormatters';
+import {
+  loadPluginProvidersShared,
+  refreshPluginProvidersShared,
+} from '../utils/providerCache';
 import AddPluginToCliModal from './AddPluginToCliModal';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
@@ -154,7 +156,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       setLoading(true);
     }
     const [providersResult, customResult, accountsResult] = await Promise.allSettled([
-      hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
+      hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
       listCustomChannels(),
       listPluginAccounts(),
     ]);
@@ -246,7 +248,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       return;
     }
     try {
-      setPluginProviders(await listPluginProviders());
+      setPluginProviders(await loadPluginProvidersShared(true));
       setPluginLoadError(null);
     } catch (error) {
       setPluginLoadError(formatPluginError(error));
@@ -624,7 +626,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const handleRefreshModels = async () => {
     setModelsRefreshing(true);
     try {
-      setPluginProviders(await refreshPluginProviderModels());
+      setPluginProviders(await refreshPluginProvidersShared());
       setPluginLoadError(null);
       message.success(t('plugins.accounts.modelsRefreshed'));
     } catch (error) {

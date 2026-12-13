@@ -44,7 +44,6 @@ import {
   checkPluginAccount,
   checkinPluginAccount,
   getPluginAccountUsage,
-  refreshPluginProviderModels,
   reorderPluginAccounts,
   setPluginAccountEnabled,
   setPluginProviderAccountStrategy,
@@ -66,6 +65,10 @@ import {
   CHANNEL_SCHEDULE_STRATEGIES,
   pluginAccountStrategyLabel,
 } from '../utils/customChannelHelpers';
+import {
+  invalidatePluginProvidersCache,
+  refreshPluginProvidersShared,
+} from '../utils/providerCache';
 import {
   buildPluginQuotaRows,
   formatContextWindow,
@@ -599,6 +602,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     setProviderAutoCheckinBusy(true);
     try {
       await setPluginProviderAutoCheckin(provider.id, enabled);
+      // The shared listing carries the merged `autoCheckin`; drop it so a
+      // reload inside the TTL cannot restore the old value.
+      invalidatePluginProvidersCache();
       onProviderAutoCheckinChanged(provider.id, enabled);
       message.success(t('plugins.accounts.autoCheckinSuccess'));
     } catch (error) {
@@ -620,6 +626,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     setAccountStrategyBusy(true);
     try {
       const saved = await setPluginProviderAccountStrategy(provider.id, nextStrategy);
+      // The shared listing carries the merged `accountStrategy`; drop it so a
+      // reload inside the TTL cannot restore the old value.
+      invalidatePluginProvidersCache();
       setAccountStrategyOverride(saved);
       onProviderAccountStrategyChanged?.(provider.id, saved);
       message.success(t('plugins.accounts.accountStrategySuccess'));
@@ -696,7 +705,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   const handleRefreshModels = async () => {
     setModelsRefreshing(true);
     try {
-      await refreshPluginProviderModels();
+      await refreshPluginProvidersShared();
       await onProvidersChanged();
       message.success(t('plugins.accounts.modelsRefreshed'));
     } catch (error) {
@@ -722,6 +731,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     }));
     try {
       await setPluginProviderOption(provider.id, next);
+      // The shared listing carries the merged `optionValues`; drop it so a
+      // reload inside the TTL cannot restore the old value.
+      invalidatePluginProvidersCache();
     } catch (error) {
       setProviderOptionValues((values) => ({
         ...values,

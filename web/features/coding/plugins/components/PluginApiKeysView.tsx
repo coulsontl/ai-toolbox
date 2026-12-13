@@ -29,12 +29,12 @@ import {
   deletePluginApiKey,
   listCustomChannels,
   listPluginApiKeys,
-  listPluginProviders,
   revealPluginApiKey,
   rotatePluginApiKey,
   setPluginApiKeyAuthEnabled,
   setPluginApiKeyEnabled,
   setPluginApiKeyNetworkAccess,
+  type CustomChannelView,
   type PluginApiKeyListResponse,
   type PluginApiKeyView,
   type PluginProviderRow,
@@ -49,6 +49,7 @@ import {
   type ApiKeyStatusFilter,
 } from '../utils/apiKeyHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
+import { loadPluginProvidersShared } from '../utils/providerCache';
 import ApiKeyEditorModal, { type ApiKeyChannelOption } from './ApiKeyEditorModal';
 import ApiKeyNetworkAllowlistModal from './ApiKeyNetworkAllowlistModal';
 import ApiKeyRevealModal from './ApiKeyRevealModal';
@@ -145,6 +146,87 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     setLanAddresses(response.lanAddresses);
   }, []);
 
+  /**
+   * The provider load runs after the keys have rendered. This ref remembers
+   * the text the provider failure put on screen so a later provider success
+   * only clears its own error, never a custom-channel one.
+   */
+  const providerChannelsErrorRef = React.useRef<string | null>(null);
+
+  const buildCustomChannelOptions = React.useCallback(
+    (channels: CustomChannelView[]): ApiKeyChannelOption[] =>
+      channels.map((channel) => ({
+        id: channel.id,
+        name: channel.name || channel.id,
+        source: 'custom' as const,
+        enabled: channel.enabled,
+      })),
+    [],
+  );
+
+  /** Rebuild the option list from the shared provider cache, keeping customs. */
+  const mergeProviderChannelOptions = React.useCallback((providerRows: PluginProviderRow[]) => {
+    setChannelOptions((current) => [
+      ...providerRows.map((provider) => ({
+        id: provider.id,
+        name: provider.name || provider.id,
+        source: 'plugin' as const,
+        enabled: true,
+      })),
+      ...current.filter((option) => option.source === 'custom'),
+    ]);
+  }, []);
+
+  /**
+   * Replace the custom part of the option list. While provider plugins exist,
+   * plugin options already loaded from the shared cache stay until the
+   * background provider load refreshes them, so editing a key on a cold cache
+   * never shows its channels as missing for the duration of that load. With
+   * no provider plugins, stale plugin options are dropped instead.
+   */
+  const applyCustomChannels = React.useCallback((channels: CustomChannelView[]) => {
+    setChannelOptions((current) => [
+      ...(hasProviderPlugins
+        ? current.filter((option) => option.source === 'plugin')
+        : []),
+      ...buildCustomChannelOptions(channels),
+    ]);
+    if (!hasProviderPlugins || !providerChannelsErrorRef.current) {
+      providerChannelsErrorRef.current = null;
+      setChannelsLoadError(null);
+    }
+  }, [buildCustomChannelOptions, hasProviderPlugins]);
+
+  /**
+   * Load provider channels in the background. Returns the provider error
+   * text, or `null` on success (or when a newer channels request owns the UI).
+   */
+  const loadProviderChannels = React.useCallback(
+    async (channelsSeq: number): Promise<string | null> => {
+      try {
+        const providerRows = await loadPluginProvidersShared();
+        if (channelsSeq === channelsRequestSeqRef.current) {
+          mergeProviderChannelOptions(providerRows);
+          const providerError = providerChannelsErrorRef.current;
+          if (providerError) {
+            providerChannelsErrorRef.current = null;
+            setChannelsLoadError((current) => (current === providerError ? null : current));
+          }
+        }
+        return null;
+      } catch (error) {
+        if (channelsSeq !== channelsRequestSeqRef.current) {
+          return null;
+        }
+        const providerError = formatPluginError(error);
+        providerChannelsErrorRef.current = providerError;
+        setChannelsLoadError(providerError);
+        return providerError;
+      }
+    },
+    [mergeProviderChannelOptions],
+  );
+
   const loadAll = React.useCallback(async (manual: boolean) => {
     const loadSeq = loadSeqRef.current + 1;
     loadSeqRef.current = loadSeq;
@@ -159,9 +241,8 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     channelsRequestSeqRef.current = channelsSeq;
 
     try {
-      const [keysResult, pluginResult, customResult] = await Promise.allSettled([
+      const [keysResult, customResult] = await Promise.allSettled([
         listPluginApiKeys(),
-        hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
         listCustomChannels(),
       ]);
 
@@ -176,45 +257,45 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         }
       }
 
-      let channelsError: string | null = null;
+      let customError: string | null = null;
       if (channelsSeq === channelsRequestSeqRef.current) {
-        const nextOptions: ApiKeyChannelOption[] = [];
-        const errors: string[] = [];
-        if (pluginResult.status === 'fulfilled') {
-          nextOptions.push(...pluginResult.value.map((provider) => ({
-            id: provider.id,
-            name: provider.name || provider.id,
-            source: 'plugin' as const,
-            enabled: true,
-          })));
-        } else if (hasProviderPlugins) {
-          errors.push(formatPluginError(pluginResult.reason));
-        }
         if (customResult.status === 'fulfilled') {
-          nextOptions.push(...customResult.value.map((channel) => ({
-            id: channel.id,
-            name: channel.name || channel.id,
-            source: 'custom' as const,
-            enabled: channel.enabled,
-          })));
+          applyCustomChannels(customResult.value);
         } else {
-          errors.push(formatPluginError(customResult.reason));
+          customError = formatPluginError(customResult.reason);
+          providerChannelsErrorRef.current = null;
+          setChannelsLoadError(customError);
         }
-        setChannelOptions(nextOptions);
-        channelsError = errors.length > 0 ? errors.join(' · ') : null;
-        setChannelsLoadError(channelsError);
       }
 
-      if (keysSeq === keysRequestSeqRef.current) {
-        if (manual) {
-          if (keysError) {
-            message.error(t('plugins.apiKeys.loadFailed', { error: keysError }));
-          } else if (channelsError) {
-            message.warning(t('plugins.apiKeys.channelsLoadFailed', { error: channelsError }));
-          } else {
+      if (manual && keysSeq === keysRequestSeqRef.current) {
+        if (keysError) {
+          message.error(t('plugins.apiKeys.loadFailed', { error: keysError }));
+        } else if (customError) {
+          message.warning(t('plugins.apiKeys.channelsLoadFailed', { error: customError }));
+        } else if (!hasProviderPlugins) {
+          // With no provider plugins there is no background phase to finish
+          // the refresh, so the custom-only result owns the toast.
+          message.success(t('plugins.page.notice.refreshed'));
+        }
+      }
+
+      // Provider rows load after the keys are already on screen. A provider
+      // failure only marks the channel editor and never holds up the loading
+      // state that the finally block below clears.
+      if (hasProviderPlugins) {
+        void loadProviderChannels(channelsSeq).then((providerError) => {
+          if (!manual || channelsSeq !== channelsRequestSeqRef.current) {
+            return;
+          }
+          if (providerError) {
+            message.warning(
+              t('plugins.apiKeys.channelsLoadFailed', { error: providerError }),
+            );
+          } else if (!keysError && !customError) {
             message.success(t('plugins.page.notice.refreshed'));
           }
-        }
+        });
       }
     } finally {
       if (loadSeq === loadSeqRef.current) {
@@ -222,50 +303,42 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         setRefreshing(false);
       }
     }
-  }, [applyListResponse, hasProviderPlugins, message, t]);
+  }, [
+    applyCustomChannels,
+    applyListResponse,
+    hasProviderPlugins,
+    loadProviderChannels,
+    message,
+    t,
+  ]);
 
   const reloadChannels = React.useCallback(async () => {
     const channelsSeq = channelsRequestSeqRef.current + 1;
     channelsRequestSeqRef.current = channelsSeq;
     setChannelsReloading(true);
     try {
-      const [pluginResult, customResult] = await Promise.allSettled([
-        hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
-        listCustomChannels(),
-      ]);
+      const [customResult] = await Promise.allSettled([listCustomChannels()]);
       if (channelsSeq !== channelsRequestSeqRef.current) {
         return;
       }
-      const nextOptions: ApiKeyChannelOption[] = [];
-      const errors: string[] = [];
-      if (pluginResult.status === 'fulfilled') {
-        nextOptions.push(...pluginResult.value.map((provider) => ({
-          id: provider.id,
-          name: provider.name || provider.id,
-          source: 'plugin' as const,
-          enabled: true,
-        })));
-      } else {
-        errors.push(formatPluginError(pluginResult.reason));
-      }
       if (customResult.status === 'fulfilled') {
-        nextOptions.push(...customResult.value.map((channel) => ({
-          id: channel.id,
-          name: channel.name || channel.id,
-          source: 'custom' as const,
-          enabled: channel.enabled,
-        })));
+        applyCustomChannels(customResult.value);
       } else {
-        errors.push(formatPluginError(customResult.reason));
+        const customError = formatPluginError(customResult.reason);
+        providerChannelsErrorRef.current = null;
+        setChannelsLoadError(customError);
       }
-      setChannelOptions(nextOptions);
-      setChannelsLoadError(errors.length > 0 ? errors.join(' · ') : null);
     } finally {
       if (channelsSeq === channelsRequestSeqRef.current) {
         setChannelsReloading(false);
       }
     }
-  }, [hasProviderPlugins]);
+    // The editor opens with the custom options right away; plugin names join
+    // them when the shared provider cache answers.
+    if (hasProviderPlugins) {
+      void loadProviderChannels(channelsSeq);
+    }
+  }, [applyCustomChannels, hasProviderPlugins, loadProviderChannels]);
 
   React.useEffect(() => {
     if (!active) {
