@@ -112,6 +112,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
 
   const keysRequestSeqRef = React.useRef(0);
   const channelsRequestSeqRef = React.useRef(0);
+  const loadSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), SEARCH_DEBOUNCE_MS);
@@ -145,6 +146,8 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   }, []);
 
   const loadAll = React.useCallback(async (manual: boolean) => {
+    const loadSeq = loadSeqRef.current + 1;
+    loadSeqRef.current = loadSeq;
     if (manual) {
       setRefreshing(true);
     } else {
@@ -155,64 +158,69 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     const channelsSeq = channelsRequestSeqRef.current + 1;
     channelsRequestSeqRef.current = channelsSeq;
 
-    const [keysResult, pluginResult, customResult] = await Promise.allSettled([
-      listPluginApiKeys(),
-      hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
-      listCustomChannels(),
-    ]);
+    try {
+      const [keysResult, pluginResult, customResult] = await Promise.allSettled([
+        listPluginApiKeys(),
+        hasProviderPlugins ? listPluginProviders() : Promise.resolve<PluginProviderRow[]>([]),
+        listCustomChannels(),
+      ]);
 
-    let keysError: string | null = null;
-    if (keysSeq === keysRequestSeqRef.current) {
-      if (keysResult.status === 'fulfilled') {
-        applyListResponse(keysResult.value);
-        setLoadError(null);
-      } else {
-        keysError = formatPluginError(keysResult.reason);
-        setLoadError(keysError);
-      }
-    }
-
-    let channelsError: string | null = null;
-    if (channelsSeq === channelsRequestSeqRef.current) {
-      const nextOptions: ApiKeyChannelOption[] = [];
-      const errors: string[] = [];
-      if (pluginResult.status === 'fulfilled') {
-        nextOptions.push(...pluginResult.value.map((provider) => ({
-          id: provider.id,
-          name: provider.name || provider.id,
-          source: 'plugin' as const,
-          enabled: true,
-        })));
-      } else if (hasProviderPlugins) {
-        errors.push(formatPluginError(pluginResult.reason));
-      }
-      if (customResult.status === 'fulfilled') {
-        nextOptions.push(...customResult.value.map((channel) => ({
-          id: channel.id,
-          name: channel.name || channel.id,
-          source: 'custom' as const,
-          enabled: channel.enabled,
-        })));
-      } else {
-        errors.push(formatPluginError(customResult.reason));
-      }
-      setChannelOptions(nextOptions);
-      channelsError = errors.length > 0 ? errors.join(' · ') : null;
-      setChannelsLoadError(channelsError);
-    }
-
-    if (keysSeq === keysRequestSeqRef.current) {
-      if (manual) {
-        if (keysError) {
-          message.error(t('plugins.apiKeys.loadFailed', { error: keysError }));
-        } else if (channelsError) {
-          message.warning(t('plugins.apiKeys.channelsLoadFailed', { error: channelsError }));
+      let keysError: string | null = null;
+      if (keysSeq === keysRequestSeqRef.current) {
+        if (keysResult.status === 'fulfilled') {
+          applyListResponse(keysResult.value);
+          setLoadError(null);
         } else {
-          message.success(t('plugins.page.notice.refreshed'));
+          keysError = formatPluginError(keysResult.reason);
+          setLoadError(keysError);
         }
       }
-      setLoading(false);
-      setRefreshing(false);
+
+      let channelsError: string | null = null;
+      if (channelsSeq === channelsRequestSeqRef.current) {
+        const nextOptions: ApiKeyChannelOption[] = [];
+        const errors: string[] = [];
+        if (pluginResult.status === 'fulfilled') {
+          nextOptions.push(...pluginResult.value.map((provider) => ({
+            id: provider.id,
+            name: provider.name || provider.id,
+            source: 'plugin' as const,
+            enabled: true,
+          })));
+        } else if (hasProviderPlugins) {
+          errors.push(formatPluginError(pluginResult.reason));
+        }
+        if (customResult.status === 'fulfilled') {
+          nextOptions.push(...customResult.value.map((channel) => ({
+            id: channel.id,
+            name: channel.name || channel.id,
+            source: 'custom' as const,
+            enabled: channel.enabled,
+          })));
+        } else {
+          errors.push(formatPluginError(customResult.reason));
+        }
+        setChannelOptions(nextOptions);
+        channelsError = errors.length > 0 ? errors.join(' · ') : null;
+        setChannelsLoadError(channelsError);
+      }
+
+      if (keysSeq === keysRequestSeqRef.current) {
+        if (manual) {
+          if (keysError) {
+            message.error(t('plugins.apiKeys.loadFailed', { error: keysError }));
+          } else if (channelsError) {
+            message.warning(t('plugins.apiKeys.channelsLoadFailed', { error: channelsError }));
+          } else {
+            message.success(t('plugins.page.notice.refreshed'));
+          }
+        }
+      }
+    } finally {
+      if (loadSeq === loadSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [applyListResponse, hasProviderPlugins, message, t]);
 
