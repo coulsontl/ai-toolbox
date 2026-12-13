@@ -112,7 +112,7 @@
 | `provider test` | 记录 provider 与 model | 成功返回延迟/模型；失败返回稳定错误；网关型 CLI 优先走网关测试 | 输出字段；网关日志出现测试请求 | 无需（只读网络） |
 | `provider fetch-models` | 记录原模型列表 | 返回上游模型；不自动写入 provider（除非命令语义明确） | 对比 provider 模型列表 | 如写入则恢复原列表 |
 | `provider delete`（L2） | 记录 provider、其模型、是否 applied | 删除 DB 行与其模型；applied 时行为与桌面一致；不误删他人 provider | `provider list`；`model list`；`gateway clis` | 用备份重建 provider/模型；恢复 DB |
-| Antigravity 渠道 CRUD | — | `unsupported`（400），不是只读 | code/status | 无需 |
+| 非静态 CLI（如 `--cli antigravity`） | Antigravity 已迁为动态 `agent:` 插件，不在 16 个静态 `cliKey` 中 | `provider`/`config`/`prompt` 等带本地白名单校验的命令退出码 2；`model` 等直发控制面的命令返回 400 `bad_request`（`Unknown CLI key`） | 退出码 / `--json` 的 code/status | 无需 |
 
 ## 5. Model 域
 

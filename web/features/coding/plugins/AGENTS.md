@@ -53,7 +53,7 @@
 - **轻量持久化只经 Bridge 转发**：`storage.*` 与 `files.*` 分别调用 `plugins_page_bridge_kv` / `plugins_page_bridge_files`；前端先校验 `key` / `path` / `content` 的基本类型，权限由 Rust 按 `storage:kv` / `storage:files` 强制校验，宿主不缓存也不读取插件数据。
 - **卸载默认保留插件数据**：`uninstallPlugin(id, { purgeData })` 的 `purgeData` 默认 `false`；`InstalledPluginsView` 用 Modal + 默认未勾选的 Checkbox 让用户显式选择是否同时删除 KV 与文件。
 - **Sticky 页头高度实测发布**：`PluginsPage` 与 `GatewayPage` 一致，用 `ResizeObserver` 实测顶栏高度并发布 `--plugins-header-height` 供子 Tab 筛选栏吸附，KeepAlive 隐藏量到 0 时保持上次有效值，防止两层粘性栏错位或留缝。
-- **17 个 CLI Tab 通过共享层一次性接线**：插件徽标（`ProviderPluginBadge`）与「同步插件模型 / 管理插件账号」菜单项统一落在 `shared/providerCardVariants/`、`shared/providerCardView/ProviderCompactCard` 与 `shared/ProviderListSection`（`PluginProviderCardContext`），不新建第四种卡片布局，继续由 `scripts/verify-provider-card-layout.mjs` 机械守护。
+- **16 个内置 CLI Tab 与动态 Agent CLI 通过共享层一次性接线**：插件徽标（`ProviderPluginBadge`）与「同步插件模型 / 管理插件账号」菜单项统一落在 `shared/providerCardVariants/`、`shared/providerCardView/ProviderCompactCard` 与 `shared/ProviderListSection`（`PluginProviderCardContext`），不新建第四种卡片布局，继续由 `scripts/verify-provider-card-layout.mjs` 机械守护。
 - **插件渠道强制网关代理门控**：`providerNeedsGatewayProxy` 与 `grokProviderNeedsGatewayProxy` 对插件渠道无条件返回 `true`，阻止用户误点“恢复直连”把占位密钥/插件配置写成无效直连配置。
 - **AddPluginToCliModal 账号策略按目标模式展示**：仅当所选目标含 `gateway_takeover` 且渠道有多个账号时显示策略选择器；`direct_plugin_route` 永远按 `auto_rotate` 提交，纯直连选择只提示自动轮询，混合选择时说明策略仅作用于网关接管型 CLI。
 - **前后端 `cliKey` 统一使用 coding 子 Tab 键**：调用 `plugins_add_provider_to_cli` 与 `plugins_sync_cli_provider_models` 时统一传 `claudecode` / `claudedesktop` / `geminicli` / `workbuddy` / `codebuddy` 等 `MODULES` subTab key，不得混传网关 `app_type`（如 `claude` / `workbuddy_desktop`）。
@@ -73,7 +73,7 @@
 - **KeepAlive 隐藏页后台刷新不弹全局 toast**：页面与子 Tab 的后台数据加载统一使用 `Promise.allSettled` + 内联错误展示；仅用户显式触发操作才弹 `message`，日志自动轮询必须在 Tab 非激活或页面不可见时暂停。
 - **更新徽标与按钮复用既有视觉令牌**：`InstalledPluginsView` 的「有新版 vX.Y.Z」徽标用 `.updateBadge`（`--pl-accent-bg` / `--pl-accent-border` / `--pl-radius-tag`），行内「更新」用 `.textButton` + `.textButtonAccent`，工具栏用 `.actionButton`，不引入新的按钮尺寸或色板；`updateItems` 只保留 `status === 'available'` 的项，`failed` 项保留徽标以便重试，`updated` / `up_to_date` / `skipped` 由 `onUpdateSummary` 清除。更新期间不要乐观修改 `plugin.enabled`——后端会恢复原启用状态。
 - **`PluginLogsView` 展示与复制前二次脱敏**：虽然 Rust 后端已对 `RuntimeLogEntry` 脱敏，前端展示与复制前仍经过 `pluginFormatters.ts` 二次兜底脱敏，防止插件异常输出泄漏凭据片段。
-- **Antigravity 目标不可勾选**：后端 `plugins_list_cli_targets` 对 `antigravity` 返回 `supported: false` 与原因说明；`AddPluginToCliModal` 必须置灰禁用并展示原因，不得强行提交或静默过滤。
+- **不支持的目标不可勾选**：静态 `CLI_TARGETS` 已收口为 16 个内置 CLI（Antigravity 已迁为动态 `agent:*` 目标，`supported: true`、`mode: "agent_cli"`）；当 `plugins_list_cli_targets` 返回 `supported: false` 的目标时，`AddPluginToCliModal` 必须置灰禁用并展示 `reason`，不得强行提交或静默过滤。
 - **i18n 键禁止模板拼接**：所有动态标签分支必须使用字面量 `t('plugins....')`，保证 `pnpm run i18n:check` 静态扫描覆盖全部中英键且无假未用告警。
 - **`contributions` 与 `single` 均为老记录兼容字段**：`InstalledPluginRecord.contributions` 缺失时按“无未支持能力”处理，不渲染任何提示；单账号禁用只依据 `provider.single` 与现有账号数，不从 `fellBack` / `listError` 推断。
 - **`PluginIcon` 品牌匹配顺序敏感**：`opencode` 必须排在 `openai` 前，`qoder|qwenwork` 必须排在 `qwen` 前，`groq`（`\bgroq\b`）必须排在 `grok` 前；`ark`、`aws`、`poe`、`zai`、`meta` 等短词必须带词边界，避免误中 `metadata` 一类普通词。`workbuddy` 用本地 PNG、`factory[\s-]?droid` 或 `droid` 用 `droid.svg` 的 `currentColor`，其余品牌优先 `.Color`，无 `.Color` 的 mono 图标继承容器颜色自动适配亮暗主题。`monochrome` 只用于模型路由流程：带 `.Color` 的品牌走 `renderMonochrome`，图片/PNG 加灰度滤镜，容器改用中性 `.monochrome`，不要在渠道、市场或已安装页默认开启。

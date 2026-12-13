@@ -468,7 +468,7 @@ pub enum ReaderCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
-    /// List all 17 CLIs and their capabilities
+    /// List all 16 built-in CLIs and their capabilities
     List,
     /// Show the resolved root/config/prompt paths of one CLI
     Paths {

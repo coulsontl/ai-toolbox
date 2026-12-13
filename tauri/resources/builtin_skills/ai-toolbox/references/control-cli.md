@@ -49,7 +49,7 @@ aitoolbox cli list
 aitoolbox cli paths --cli codex
 ```
 
-`cli list` 返回 16 个内置 `cliKey`（动态插件 Agent 另由 `aitoolbox plugin` 管理） 及其能力：`providerCrud`、`modelCrud`、`config`、`configReadOnly`、`prompts`、`apply`、`test`、`paths`。完整矩阵见 §3；调用前先核对，不要假设所有 CLI 都支持全部端点。
+`cli list` 返回 16 个内置 `cliKey`（动态插件 Agent 另由 `aitoolbox plugin` 管理）及其能力：`providerCrud`、`modelCrud`、`config`、`configReadOnly`、`prompts`、`apply`、`test`、`paths`。完整矩阵见 §3；调用前先核对，不要假设所有 CLI 都支持全部端点。
 
 ### 2.2 插件
 
@@ -119,6 +119,7 @@ aitoolbox plugin api-keys usage <id> [--range today|last_7_days|last_30_days|all
 - `plugin host-status` 查看 Bun 宿主进程；`plugin host-restart` 是 L1 可逆写操作，会中断进行中的插件请求。
 - `plugin pages` 返回已启用插件的自定义页面清单（`pluginId`、`pageId`、`title`、`entryFile` 等），不签发页面 token。
 - `plugin tools` 返回已启用 Provider 插件通过 `tool` 钩子导出的工具清单，以及本机网关的 Streamable HTTP MCP 端点：`endpointUrl`（`/mcp/plugins`）、`aliasUrl`（`/mcp/magpie/tools`）、`gatewayRunning`、`mcpServerId` 和 `tools[]`（含 `mcpName`、`toolName`、`inputSchema`）。没有启用的 Provider 插件时返回空表且不会拉起 Bun。
+- `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到与账号策略不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 只是授权摘要按该 Provider 展示，实际同样重建全部 Provider 的列表。
 - `plugin sync-tools-mcp`（L1）在中央 MCP 管理里创建或刷新 HTTP server `ai-toolbox-plugins`，指向当前网关端口并触发 MCP 同步，返回 `{ "mcpServerId": "..." }`。网关端口变化后重新执行即可刷新。
 - `plugin actions` / `plugin panels` 分别返回已启用插件声明的 `magpie.actions` 菜单动作与 `magpie.panels` 内嵌面板注册表；只返回启用插件，不返回 token。
 - `plugin hooks` 返回异步 `magpie.hooks` 的诊断（`calls`、`failures`、`avgMillis`、`lastOutcome`、`lastBytes`）。Bun 宿主未运行时直接返回空表，不会为了诊断拉起进程。
@@ -147,9 +148,9 @@ aitoolbox plugin api-keys usage <id> [--range today|last_7_days|last_30_days|all
   }
   ```
 - 插件 Agent 的 `collectSessionUsage` 按 `{ records, nextCursor, done }` 分页采集（`cursor` 首轮 `null`、`pageSize` 当前固定 2000，单页硬上限 5000）：整轮复用同一个 JS 模块与 Reader worker，单页 15 秒、同步总预算 60 秒、重建预扫描 300 秒、最多 200 页。只读采集在网关写锁之外执行，不阻塞内置 CLI 或手动同步；后台 60 秒同步在上一轮插件采集未完成时只跳过插件部分。任一截断轮保持账本 `pending` 并在下次继续，不会推进水位。
-- `plugin api-keys` 管理插件网关 API 密钥（桌面「插件 → API 密钥」工作台）。验证**默认关闭**，关闭时网关的 `/plugin/<provider>` 路由不校验密钥；`auth --enabled true` 打开后，这些路由必须携带有效密钥。`list` / `get` / `usage` 是 L0；`auth`、`network`、`create`、`update`、`enable` / `disable` 是 L1；`rotate` / `delete` 是 L2。创建与轮换**永远不返回明文密钥**：CLI 只显示 `keyPreview`（如 `sk-atb-••••••••abcd`）并提示用户到桌面端查看/复制完整密钥；HTTP 响应同样只有脱敏后的 `item`。
-- **非本机访问与来源 IP 白名单是两套独立限制**：`network --allow-remote true` 把网关监听从 `127.0.0.1` 切到 `0.0.0.0`（运行中会热重启），`false` 切回回环；它**强绑定开启密钥验证**——当前 `authEnabled=false` 时服务端在授权弹窗前返回 400，不会先弹窗再失败。关闭密钥验证时后端会自动把 `allowRemote` 归零并切回 `127.0.0.1`。`network` 的 `--allow-remote` / `--allow-ip` / `--clear-ips` 至少给一个，否则本地退出码 2。`--allow-ip` 可重复，接受单个 IP 或 CIDR（如 `192.168.31.0/24`、`fd00::/8`，主机位会规范化为网络地址）；`--clear-ips` 清空全局白名单（空表示允许任意远程来源）。全局白名单作用于所有远程连接；每条密钥还可以有自己的 `--allow-ip` 白名单（`create` / `update`），为空表示不额外限制。**回环连接始终豁免**，两类白名单都不会把本机锁在外面。控制面本身仍只绑定 `127.0.0.1`，非本机访问只影响网关的 `/plugin/*` 路由；其他网关路由（包括 WebSocket 升级与 MCP 端点）对非本机来源一律返回 403 `remote_route_forbidden`。人类可读输出会展示 `allow remote`、当前监听地址（`0.0.0.0:<port>` / `127.0.0.1:<port>`）、全局白名单与局域网接入地址；单条密钥行显示 `ips=`。
-- `--channel <id>` 可重复或用逗号分隔，限定该密钥只能调用这些渠道（省略表示全部渠道）；`--clear-channels` 清空限制。被停用的密钥在验证开启时一律返回 401（不会泄露“未知 / 停用”的区别），调用未授权渠道返回 403；非本机来源不在全局白名单内或不在该密钥白名单内，均返回 403 `api_key_ip_forbidden`。`create --disabled` 直接创建停用密钥；`update` 至少给一个修改项，否则本地退出码 2。`usage --range` 支持 `today` / `last_7_days` / `last_30_days` / `all`（默认 `all`，未知值服务端 400），返回请求数、成功数、输入/输出/缓存 token、总费用与按模型/渠道的拆分。
+- `plugin api-keys` 管理插件网关 API 密钥（桌面「插件 → API 密钥」工作台）。验证**默认关闭**，关闭时网关的 `/plugin/<provider>` 路由不校验密钥；`auth --enabled true` 打开后，这些路由的模型列表与推理请求必须携带有效密钥（`GET`/`HEAD` 探活端点除外）。`list` / `get` / `usage` 是 L0；`auth`、`network`、`create`、`update`、`enable` / `disable` 是 L1；`rotate` / `delete` 是 L2。创建与轮换**永远不返回明文密钥**：CLI 只显示 `keyPreview`（如 `sk-atb-••••••••abcd`）并提示用户到桌面端查看/复制完整密钥；HTTP 响应同样只有脱敏后的 `item`。
+- **非本机访问与来源 IP 白名单是两套独立限制**：`network --allow-remote true` 把网关监听从 `127.0.0.1` 切到 `0.0.0.0`（运行中会热重启），`false` 切回回环；它**强绑定开启密钥验证**——当前 `authEnabled=false` 时服务端在授权弹窗前返回 400，不会先弹窗再失败。关闭密钥验证时后端会自动把 `allowRemote` 归零并切回 `127.0.0.1`。`network` 的 `--allow-remote` / `--allow-ip` / `--clear-ips` 至少给一个，否则本地退出码 2。`--allow-ip` 可重复，接受单个 IP 或 CIDR（如 `192.168.31.0/24`、`fd00::/8`，主机位会规范化为网络地址）；`--clear-ips` 清空全局白名单（空表示允许任意远程来源）。全局白名单作用于所有远程连接；每条密钥还可以有自己的 `--allow-ip` 白名单（`create` / `update`），为空表示不额外限制。**回环连接始终豁免**，两类白名单都不会把本机锁在外面。控制面本身仍只绑定 `127.0.0.1`，非本机访问开关只放开网关的 `/plugin/*` 路由；非本机 `/plugin/*` 在验证关闭时返回 403 `remote_auth_required`，`GET /health` 对任何来源都是 200，插件工具 MCP 端点只接受回环连接（非本机 403 `loopback_only`），其他网关路由（包括 WebSocket 升级）返回 403 `remote_route_forbidden`。`/plugin/*` 的 `GET`/`HEAD` 探活端点不校验密钥，但仍受全局 IP 白名单限制。人类可读输出会展示 `allow remote`、当前监听地址（`0.0.0.0:<port>` / `127.0.0.1:<port>`）、全局白名单与局域网接入地址；单条密钥行显示 `ips=`。
+- `--channel <id>` 可重复或用逗号分隔，限定该密钥只能调用这些渠道（省略表示全部渠道）；`update` 的 `--clear-channels` 清空限制。被停用的密钥在验证开启时，需要鉴权的端点一律返回 401 `invalid_api_key`（不会泄露“未知 / 停用”的区别），直连路由的模型列表与推理调用未授权渠道返回 403 `api_key_channel_forbidden`；内置模型路由同样按键过滤 target（全部被排除时 403 `api_key_channel_forbidden`），模型目录只保留仍有渠道可用的 target 在允许渠道内的路由。非本机来源不在全局白名单内或不在该密钥白名单内，均返回 403 `api_key_ip_forbidden`。`create --disabled` 直接创建停用密钥；`update` 至少给一个修改项，否则本地退出码 2。`usage --range` 支持 `today` / `last_7_days` / `last_30_days` / `all`（默认 `all`，未知值服务端 400），返回请求数、成功数、输入/输出/缓存 token、总费用与按模型/渠道的拆分。
 
 `link-cli` 的 JSON 与桌面「添加到 CLI」弹窗一致。`pluginSpec`、`providerId`、`cliKey` 必填，`displayName` 建议填写；URL 路径里的 provider 必须与 body 的 `providerId` 一致，否则 400：
 
@@ -165,9 +166,10 @@ aitoolbox plugin api-keys usage <id> [--range today|last_7_days|last_30_days|all
 ```
 
 - `pluginSpec` 用 `aitoolbox plugin providers --json` 里该 Provider 对应的插件 spec/id，空字符串会被拒绝。
-- 内置模型路由：`providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。添加前先在 `aitoolbox route` 里至少启用一个带 target 的路由，否则会报错。
+- 内置模型路由：`providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。添加前先在 `aitoolbox route` 里至少启用一个带 target 的路由，且该路由至少有一个当前可用的 target（自定义渠道仍存在且已启用；插件渠道未被显式停用；若该 Provider 有已登录账号，则不能全部停用），否则会报错。
 - 自定义渠道：`providerId` 为渠道 id（`custom-...`）、`pluginSpec` 为 `builtin:custom-channel`。渠道必须已启用且至少配置一个模型，否则会报错；不需要安装任何插件包。
 - `modelIds` 为空表示插件 Provider 暴露的全部模型；`accountStrategy` 可选 `single` / `auto_rotate`，需要固定账号时再给 `accountKey`。
+- `apiKeyId` 可选：选择一条已启用的插件网关 API 密钥后，直连型 CLI 配置会写入该密钥的真实值；省略时沿用 `PLUGIN_API_KEY` 占位符。网关接管型与动态 `agent:<id>` CLI 不会把该密钥写入配置，但只要显式传入 `apiKeyId`，后端都会先校验密钥存在且已启用。验证开启时桌面弹窗只列出允许该渠道的密钥（模型路由虚拟渠道例外），直接用 `--json-body` 传 `apiKeyId` 时后端只校验密钥已启用、不校验渠道覆盖，因此不覆盖该渠道的密钥会在实际调用时 403 `api_key_channel_forbidden`。
 - 不确定 Provider 元数据时先 `aitoolbox plugin providers --json` 查看 `models`、`defaultModel`，不要猜 id。
 
 ### 2.3 供应商（渠道）
@@ -187,7 +189,7 @@ aitoolbox provider fetch-models --cli <cliKey> --id <providerId>
 - 复杂原生结构用 `--json-body <path|->`，例如 OpenCode 的 `provider` 对象、OpenClaw 的 `models.providers` 对象。`--name/--base-url/--model/--api-key-*` 会覆盖 JSON 中的同名顶层字段。
 - `--base-url/--model/--api-key-*` 会被翻译成各 CLI 自己的 `settingsConfig` 结构（Claude 的 `env`、Codex 的 `auth` + TOML、ZCode 的 `config.api`/`config.access`、Grok/Kimi 的 `modelCatalog` 等）。Grok、Kimi、ZCode 的自定义渠道请同时给 `--model`，否则可能没有可应用/可切换的模型目录；需要完全控制时用 `--json-body`。
 - `PATCH` 语义：不传 `apiKey` 时保留原 Key；GET 返回里的 `***` 是掩码，原样回传也不会覆盖真实 Key。`create` / `update` / `canonical` 字段若整值是 `***` 会被 400 拒绝，不要用 GET 结果直接拼新 Provider。
-- Antigravity 仅支持 Google OAuth，对它的渠道 CRUD 会返回 `unsupported`（400），不是只读策略。
+- Antigravity 已改为动态 `agent:` 插件（通过内置插件 Agent 页面管理），不是静态 `cliKey`；应用可连接时，`aitoolbox provider ... --cli antigravity` 会在 CLI 本地以退出码 2 拒绝，不会发出请求；`model` 命令不做本地白名单校验，会把请求发给控制面并得到 400 `bad_request`（`Unknown CLI key`）。
 - **网关接管中的 CLI 不要绕过 `apply`**：`claudecode`、`claudedesktop`、`codex`、`grok`、`kimi`、`geminicli` 正在被网关接管时，`provider create/update/apply`、模型增删/默认模型、`config set` 都会由后端先恢复直连、写入、再按原 single/failover/aggregate 清单重新接管。不要先手工 `gateway restore` 再写；那样会丢掉 aggregate 的站点选择、别名和 `[agents]` 默认值。只想换主 Provider 时用 `provider apply` 或 `gateway switch`，不要重建接管。
 - 插件 Provider（`meta.pluginProvider` 或 URL 含 `/plugin/<id>` 路由）同样视为网关接管型：`provider apply` 会走网关 Provider 路径，`provider test` / `fetch-models` 使用原始插件凭据。`customUrl` 指向其他 origin 时不会带上本机凭据，会直接 400。
 - `provider test` 是“测试”：上游连不通时仍返回 200，结果里每个模型带 `status: "error"` 与 `errorMessage`，不要把它当成命令失败；`fetch-models` 拉取失败才返回错误体（退出码 5）。
@@ -345,7 +347,7 @@ aitoolbox route settings [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--stick
 - 条件里的敏感请求头（`request_header.Authorization`、`request_header.X-Api-Key`、`Cookie` 等由 `is_secret_header_name` 判定）在**所有** model-routes 响应中，其 `value` 一律替换为 `***`；普通头（如 `request_header.User-Agent`）保持明文。写入（create/update/import/set-when）只要 `when` 里出现 `***` 就在授权前直接 400——不能把 GET 的脱敏结果回写，保持原值应省略条件或显式重发。
 - `route settings` 不带任何参数时是 GET，返回 `loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs` / `endpointUrl` / `gatewayRunning`；带 `--strategy`、`--sticky-mode`、`--sticky-ttl` 或 `--json-body` 时是 PUT 局部更新（未提供的字段保留）。`stickyTtlSecs` 必须是正整数，后端会 clamp 到 60–86400。
 - 模型路由不维护独立价格副本：路由的 `modelCard` 只描述模型能力（上下文长度、模态、推理档位等）。查询或修改某模型的实际价格统一走 `aitoolbox pricing`（见 §2.11），不要在 route 记录里塞价格字段。
-- 把模型路由接到 CLI：`aitoolbox plugin link-cli model-router --json-body <path|->`，其中 `providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。没有已启用且至少有一个启用 target 的路由时，`link-cli` 会报错。
+- 把模型路由接到 CLI：`aitoolbox plugin link-cli model-router --json-body <path|->`，其中 `providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。没有已启用且至少有一个当前可用 target 的路由时，`link-cli` 会报错。
 
 ### 2.9 自定义渠道（`channel`）
 
@@ -511,7 +513,7 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
 - L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。

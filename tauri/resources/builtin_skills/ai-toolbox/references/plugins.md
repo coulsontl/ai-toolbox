@@ -102,17 +102,17 @@ http://127.0.0.1:<gateway_port>/plugin/<provider_id>/v1
 
 ### 2.5 API 密钥（网关鉴权）
 
-「插件中心 → API 密钥」工作台管理外部客户端访问本机网关 `/plugin/<provider>` 路由时使用的密钥。它**默认关闭**：开关关闭时这些路由不校验任何密钥，保持历史行为；打开后，请求必须携带该工作台生成的 `sk-atb-` 密钥。
+「插件中心 → API 密钥」工作台管理外部客户端访问本机网关 `/plugin/<provider>` 路由时使用的密钥。它**默认关闭**：开关关闭时这些路由不校验任何密钥，保持历史行为；打开后，模型列表与推理请求必须携带该工作台生成的 `sk-atb-` 密钥，`GET`/`HEAD` 探活端点仍不校验密钥。
 
 - 桌面端创建/轮换时立即展示，也可随时通过行内「查看 / 复制」重新读取完整密钥；列表与详情默认只显示 `sk-atb-••••••••<last4>` 掩码。Control API 与 `aitoolbox` CLI 无 reveal 端点且绝不返回明文。
-- 每条密钥可单独启用/停用。验证开关关闭时，整张密钥表呈置灰/非激活状态，新增与启停按钮不可用，但记录与用量仍可查看；单条密钥停用后不参与验证。验证开启时，缺失、未知或停用的密钥统一返回 401 `invalid_api_key`，不区分具体原因（避免枚举）。
-- **非本机访问默认关闭**：网关只监听 `127.0.0.1`。打开「允许非本机访问」后监听切到 `0.0.0.0`（运行中的网关会热重启），关闭后切回回环。该开关**强绑定密钥验证**：验证关闭时不能打开（服务端在授权前拒绝）；反过来关闭验证时，后端会自动关闭非本机访问并把监听切回 `127.0.0.1`，避免开放无鉴权的 `/plugin/*` 路由。
+- 每条密钥可单独启用/停用。验证开关关闭时，密钥状态显示为未激活，新增与启停开关不可用，但记录与用量仍可查看；单条密钥停用后不参与验证。验证开启时，需要鉴权的端点对缺失、未知或停用的密钥统一返回 401 `invalid_api_key`，不区分具体原因（避免枚举）。
+- **非本机访问默认关闭**：网关只监听 `127.0.0.1`。打开「允许非本机访问」后监听切到 `0.0.0.0`（运行中的网关会热重启），关闭后切回回环。该开关**强绑定密钥验证**：验证关闭时不能打开（服务端在授权前拒绝）；反过来关闭验证时，后端会自动关闭非本机访问并把监听切回 `127.0.0.1`，避免开放无鉴权的 `/plugin/*` 模型列表与推理路由。
 - **来源 IP 白名单分两层**：全局白名单作用于所有远程连接，单条密钥还可以有自己的 `allowedIps`；任一层为空表示不额外限制，**回环连接始终豁免**，白名单配置错误不会把本机锁在外面。非本机来源不在全局白名单或该密钥白名单内，返回 403 `api_key_ip_forbidden`。IP 支持单个地址与 CIDR，主机位会规范化为网络地址，非法值在授权前 400。
-- **非本机路由隔离**：即使监听 `0.0.0.0`，非本机来源也只能访问带密钥验证的 `/plugin/*` 推理路由；`/health` 之外的其他网关路由（普通 provider 路由、WebSocket 升级、插件工具 MCP 端点）一律返回 403 `remote_route_forbidden`。控制面（`127.0.0.1` 的 Control API）不随网关监听地址变化。
-- `allowedChannelIds` 限定密钥可调用的渠道；省略或空列表表示全部渠道。调用未授权渠道返回 403 `api_key_channel_forbidden`；内置模型路由（`/plugin/model-router`）会按请求选择 target，因此不受单渠道限制。
+- **非本机路由隔离**：即使监听 `0.0.0.0`，非本机来源也只能访问 `/plugin/*` 路由（模型列表、推理与探活端点），且必须先开启密钥验证；验证关闭时返回 403 `remote_auth_required`。普通 provider 路由、WebSocket 升级等仍返回 403 `remote_route_forbidden`；`GET /health` 对任何来源都返回 200；插件工具 MCP 端点（`/mcp/plugins`、`/mcp/magpie/tools`）只接受回环连接，非本机来源返回 403 `loopback_only`。`/plugin/<provider>` 的 `GET`/`HEAD` 探活端点不校验密钥，但仍受全局 IP 白名单限制。控制面（`127.0.0.1` 的 Control API）不随网关监听地址变化。
+- `allowedChannelIds` 限定密钥可调用的渠道；省略或空列表表示全部渠道。直连 `/plugin/<provider>/...` 的模型列表与推理路由（`GET`/`HEAD` 探活端点除外）调用未授权渠道返回 403 `api_key_channel_forbidden`。内置模型路由（`/plugin/model-router`）同样按密钥过滤 target：当路由存在满足请求条件的启用 target、但最终没有可调用 target（例如全部 target 都被密钥的渠道限制排除）时返回 403 `api_key_channel_forbidden`；路由没有满足请求条件的 target 时返回 503 `model_router_no_matching_targets`，完全没有启用的 target 时返回 502 `model_router_targets_unavailable`。`GET /plugin/model-router/v1/models` 也只返回至少有一个启用且渠道可用的 target 在允许渠道内的路由。
 - 每条密钥统计请求数、成功数、输入/输出/缓存读/缓存写 token 与费用，支持今日/近 7 天/近 30 天/全部窗口，并按模型与渠道拆分。数据来自网关请求明细与每日汇总，删除密钥不会删除历史用量。
-- 「添加到 CLI」的 `link-cli` body 可选 `apiKeyId`：选择一条已启用的密钥后，直连型 CLI 配置会写入该密钥的真实值；省略时沿用历史 `PLUGIN_API_KEY` 占位符。停用或不存在的密钥会在写配置前报错。
-- 对应 CLI 为 `aitoolbox plugin api-keys list|get|auth|network|create|update|enable|disable|rotate|delete|usage`：`network` 用 `--allow-remote true|false`、`--allow-ip <IP_OR_CIDR>`（可重复）与 `--clear-ips` 管理非本机访问和全局白名单；`create` / `update` 的 `--allow-ip` 管理单密钥白名单，`--clear-ips` 清空。验证开关、非本机访问/白名单、创建、更新、启停是 L1，轮换与删除是 L2。
+- 「添加到 CLI」的 `link-cli` body 可选 `apiKeyId`：选择一条已启用的密钥后，直连型 CLI 配置会写入该密钥的真实值；省略时沿用历史 `PLUGIN_API_KEY` 占位符。网关接管型与动态 `agent:<id>` CLI 不会把该密钥写入配置，但只要显式传入 `apiKeyId`，后端都会先校验密钥存在且已启用。验证开启时，桌面端只列出允许该渠道的已启用密钥（模型路由虚拟渠道除外）；直接用 `--json-body` 传 `apiKeyId` 时后端只校验密钥已启用、不校验渠道覆盖，因此不覆盖该渠道的密钥会在实际调用时 403 `api_key_channel_forbidden`。
+- 对应 CLI 为 `aitoolbox plugin api-keys list|get|auth|network|create|update|enable|disable|rotate|delete|usage`：`network` 用 `--allow-remote true|false`、`--allow-ip <IP_OR_CIDR>`（可重复）与 `--clear-ips` 管理非本机访问和全局白名单；`create` / `update` 的 `--allow-ip` 管理单密钥白名单，`update` 的 `--clear-ips` 清空。验证开关、非本机访问/白名单、创建、更新、启停是 L1，轮换与删除是 L2。
 
 ## 3. 编写 Provider 插件
 
@@ -2627,7 +2627,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 }
 ```
 
-- 只刷新某一个 Provider 时直接 POST 四段路由（`/v1/plugins/providers/<provider>/refresh-models`）；CLI 的 `plugin refresh-models` 刷新全部。
+- `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到与账号策略不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 同样会重建全部 Provider 的列表，不会只探测 URL 里的那一个。
 - `plugin reload` 是 L1 可逆写操作。默认授权模式下会弹窗；设置页可以单独开启「本地插件重载免确认」，但只对本地目录来源生效。
 - 页面清单的 `file` 或 `service.port` 改动后，旧页面 token 会被撤销；下次打开页面重新签发，不要沿用旧标签页。
 - `plugin install` 本地目录是 L1；`npm` / `github:` 远程来源是 L2，每次都要用户确认。
