@@ -8,9 +8,9 @@ use args::{
     ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
     GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
     PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
-    PersonaUpdateFields, PluginCommand, PluginSettingsFields, PluginTasksCommand, PricingCommand,
-    PrivacyCommand, PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand,
-    RouteFields, TakeoverMode,
+    PersonaUpdateFields, PluginApiKeysCommand, PluginCommand, PluginSettingsFields,
+    PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand, ProviderCommand,
+    ProviderFields, ReaderCommand, RouteCommand, RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -509,7 +509,215 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 )?
                 .body),
         },
+        PluginCommand::ApiKeys { command } => run_plugin_api_keys(cli, &client, command),
     }
+}
+
+/// `aitoolbox plugin api-keys ...`: gateway API key CRUD, the auth switch and
+/// per-key usage. The server never returns a plaintext secret, so creation and
+/// rotation only show the masked view plus a pointer to the desktop workspace.
+fn run_plugin_api_keys(
+    cli: &Cli,
+    client: &Client,
+    command: &PluginApiKeysCommand,
+) -> Result<Value, Failure> {
+    match command {
+        PluginApiKeysCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/api-keys", None)?
+            .body),
+        PluginApiKeysCommand::Get { id } => {
+            Ok(client.request(Method::Get, &api_key_path(id), None)?.body)
+        }
+        PluginApiKeysCommand::Auth { enabled } => Ok(client
+            .request(
+                Method::Put,
+                "/v1/plugins/api-keys/auth",
+                Some(&json!({ "enabled": enabled })),
+            )?
+            .body),
+        PluginApiKeysCommand::Network {
+            allow_remote,
+            allow_ips,
+            clear_ips,
+        } => {
+            let body = api_key_network_body(*allow_remote, allow_ips, *clear_ips)?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    "/v1/plugins/api-keys/network",
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginApiKeysCommand::Create {
+            name,
+            remark,
+            channels,
+            allow_ips,
+            disabled,
+        } => {
+            let body =
+                api_key_create_body(name, remark.as_deref(), channels, allow_ips, *disabled);
+            let response = client
+                .request(Method::Post, "/v1/plugins/api-keys", Some(&body))?
+                .body;
+            Ok(api_key_secret_output(cli.json, response))
+        }
+        PluginApiKeysCommand::Update {
+            id,
+            name,
+            remark,
+            channels,
+            clear_channels,
+            allow_ips,
+            clear_ips,
+        } => {
+            let body = api_key_update_body(
+                name.as_deref(),
+                remark.as_deref(),
+                channels,
+                *clear_channels,
+                allow_ips,
+                *clear_ips,
+            )?;
+            Ok(client
+                .request(Method::Put, &api_key_path(id), Some(&body))?
+                .body)
+        }
+        PluginApiKeysCommand::Enable { id } => Ok(client
+            .request(
+                Method::Put,
+                &format!("{}/enabled", api_key_path(id)),
+                Some(&json!({ "enabled": true })),
+            )?
+            .body),
+        PluginApiKeysCommand::Disable { id } => Ok(client
+            .request(
+                Method::Put,
+                &format!("{}/enabled", api_key_path(id)),
+                Some(&json!({ "enabled": false })),
+            )?
+            .body),
+        PluginApiKeysCommand::Rotate { id } => {
+            let response = client
+                .request(
+                    Method::Post,
+                    &format!("{}/rotate", api_key_path(id)),
+                    Some(&json!({})),
+                )?
+                .body;
+            Ok(api_key_secret_output(cli.json, response))
+        }
+        PluginApiKeysCommand::Delete { id } => {
+            Ok(client.request(Method::Delete, &api_key_path(id), None)?.body)
+        }
+        PluginApiKeysCommand::Usage { id, range } => Ok(client
+            .request(
+                Method::Get,
+                &format!(
+                    "{}/usage?range={}",
+                    api_key_path(id),
+                    encode_query(range.trim())
+                ),
+                None,
+            )?
+            .body),
+    }
+}
+
+fn api_key_path(id: &str) -> String {
+    format!("/v1/plugins/api-keys/{}", encode_segment(id))
+}
+
+fn api_key_create_body(
+    name: &str,
+    remark: Option<&str>,
+    channels: &[String],
+    allow_ips: &[String],
+    disabled: bool,
+) -> Value {
+    let mut body = Map::new();
+    body.insert("name".to_string(), json!(name));
+    if let Some(remark) = remark {
+        body.insert("remark".to_string(), json!(remark));
+    }
+    if !channels.is_empty() {
+        body.insert("allowedChannelIds".to_string(), json!(channels));
+    }
+    if !allow_ips.is_empty() {
+        body.insert("allowedIps".to_string(), json!(allow_ips));
+    }
+    body.insert("enabled".to_string(), json!(!disabled));
+    Value::Object(body)
+}
+
+/// Builds the partial update body. No change flag is a local usage error
+/// (exit code 2) instead of an approval dialog followed by a server 400.
+fn api_key_update_body(
+    name: Option<&str>,
+    remark: Option<&str>,
+    channels: &[String],
+    clear_channels: bool,
+    allow_ips: &[String],
+    clear_ips: bool,
+) -> Result<Value, Failure> {
+    let mut body = Map::new();
+    if let Some(name) = name {
+        body.insert("name".to_string(), json!(name));
+    }
+    if let Some(remark) = remark {
+        body.insert("remark".to_string(), json!(remark));
+    }
+    if clear_channels {
+        body.insert("allowedChannelIds".to_string(), json!([]));
+    } else if !channels.is_empty() {
+        body.insert("allowedChannelIds".to_string(), json!(channels));
+    }
+    if clear_ips {
+        body.insert("allowedIps".to_string(), json!([]));
+    } else if !allow_ips.is_empty() {
+        body.insert("allowedIps".to_string(), json!(allow_ips));
+    }
+    if body.is_empty() {
+        return Err(Failure::Usage(
+            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --allow-ip or --clear-ips"
+                .to_string(),
+        ));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Builds the network body. At least one flag is required locally (exit code
+/// 2) so an empty PUT never opens an approval dialog just to fail with 400.
+fn api_key_network_body(
+    allow_remote: Option<bool>,
+    allow_ips: &[String],
+    clear_ips: bool,
+) -> Result<Value, Failure> {
+    if allow_remote.is_none() && allow_ips.is_empty() && !clear_ips {
+        return Err(Failure::Usage(
+            "plugin api-keys network needs --allow-remote, --allow-ip or --clear-ips".to_string(),
+        ));
+    }
+    let mut body = Map::new();
+    if let Some(allow_remote) = allow_remote {
+        body.insert("allowRemote".to_string(), json!(allow_remote));
+    }
+    if clear_ips {
+        body.insert("allowedIps".to_string(), json!([]));
+    } else if !allow_ips.is_empty() {
+        body.insert("allowedIps".to_string(), json!(allow_ips));
+    }
+    Ok(Value::Object(body))
+}
+
+/// `--json` stays the raw server response. The human form marks creation and
+/// rotation so `print_human` can add the "full secret lives in the desktop" note.
+fn api_key_secret_output(json_mode: bool, response: Value) -> Value {
+    if json_mode {
+        return response;
+    }
+    json!({ "apiKey": response, "secretHint": true })
 }
 
 /// A probe performs a handshake and may discover a large transcript tree;
@@ -2288,6 +2496,43 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        // Gateway API keys: creation / rotation carry the masked view plus a
+        // marker so the human form can point at the desktop workspace.
+        if object.get("secretHint").and_then(Value::as_bool) == Some(true) {
+            if let Some(view) = object.get("apiKey").and_then(Value::as_object) {
+                for line in format_api_key_detail(view) {
+                    println!("{line}");
+                }
+            }
+            println!(
+                "note:           the full secret is only shown in the desktop app (Plugins -> API Keys)"
+            );
+            return;
+        }
+        if object.contains_key("authEnabled") && object.contains_key("items") {
+            for line in format_api_key_list(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("apiKeyId") && object.contains_key("summary") {
+            for line in format_api_key_usage(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("keyPreview") && object.contains_key("keyPrefix") {
+            for line in format_api_key_detail(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.get("deleted").and_then(Value::as_bool) == Some(true) {
+            if let Some(id) = object.get("id").and_then(Value::as_str) {
+                println!("deleted:        {id}");
+                return;
+            }
+        }
         if object.len() == 1 {
             if let Some(removed) = object.get("removed").and_then(Value::as_bool) {
                 println!("removed:        {}", if removed { "yes" } else { "no" });
@@ -2519,6 +2764,247 @@ fn format_plugin_settings(object: &Map<String, Value>) -> Vec<String> {
             limit_text("readerIdleTimeoutSecs", "s")
         ),
     ]
+}
+
+/// `auth enabled: yes`, the network card, plus one line per key for
+/// `plugin api-keys list`, `auth` and `network`.
+fn format_api_key_list(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![format!(
+        "auth enabled:   {}",
+        bool_text(object.get("authEnabled"))
+    )];
+    lines.extend(format_api_key_network_lines(object));
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if items.is_empty() {
+        lines.push("(none)".to_string());
+        return lines;
+    }
+    for item in items {
+        if let Some(item) = item.as_object() {
+            lines.push(summarize_api_key(item));
+        }
+    }
+    lines
+}
+
+/// Non-local listen state, global source allowlist and LAN entry points.
+fn format_api_key_network_lines(object: &Map<String, Value>) -> Vec<String> {
+    let host = object
+        .get("gatewayListenHost")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1");
+    let port = object
+        .get("gatewayListenPort")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let running = object.get("gatewayRunning").and_then(Value::as_bool) == Some(true);
+    let lan_addresses = object
+        .get("lanAddresses")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|address| !address.trim().is_empty())
+                .map(|address| format!("http://{address}:{port}"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    vec![
+        format!(
+            "allow remote:   {}",
+            bool_text(object.get("allowRemote"))
+        ),
+        format!(
+            "gateway:        {}  {host}:{port}",
+            if running { "running" } else { "stopped" }
+        ),
+        format!(
+            "allowed ips:    {}",
+            api_key_ips_text(object.get("allowedIps"))
+        ),
+        format!(
+            "lan addresses:  {}",
+            if lan_addresses.is_empty() {
+                "-".to_string()
+            } else {
+                lan_addresses.join(", ")
+            }
+        ),
+    ]
+}
+
+/// `<name>  <id>  sk-atb-...abcd  [enabled|disabled]  channels=...  ips=...  requests=N tokens=N cost=$...`
+fn summarize_api_key(object: &Map<String, Value>) -> String {
+    let id = text(object.get("id"));
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let mut line = if name.is_empty() || name == id {
+        id
+    } else {
+        format!("{name}  {id}")
+    };
+    line.push_str(&format!("  {}", text(object.get("keyPreview"))));
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    line.push_str(&format!(
+        "  channels={}",
+        api_key_channels_text(object.get("allowedChannelIds"))
+    ));
+    line.push_str(&format!(
+        "  ips={}",
+        api_key_ips_text(object.get("allowedIps"))
+    ));
+    if let Some(usage) = object.get("usage").and_then(Value::as_object) {
+        line.push_str(&format!(
+            "  requests={} tokens={} cost=${}",
+            count_text(usage.get("requestCount")),
+            count_text(usage.get("totalTokens")),
+            text(usage.get("totalCostUsd"))
+        ));
+    }
+    line
+}
+
+/// One key's full (still masked) view for `plugin api-keys get`.
+fn format_api_key_detail(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("id:             {}", text(object.get("id"))),
+        format!("name:           {}", text(object.get("name"))),
+        format!("preview:        {}", text(object.get("keyPreview"))),
+        format!("enabled:        {}", bool_text(object.get("enabled"))),
+        format!(
+            "channels:       {}",
+            api_key_channels_text(object.get("allowedChannelIds"))
+        ),
+        format!(
+            "allowed ips:    {}",
+            api_key_ips_text(object.get("allowedIps"))
+        ),
+    ];
+    if let Some(remark) = object
+        .get("remark")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|remark| !remark.is_empty())
+    {
+        lines.push(format!("remark:         {remark}"));
+    }
+    if let Some(usage) = object.get("usage").and_then(Value::as_object) {
+        lines.extend(api_key_usage_lines(usage));
+    }
+    lines.push(format!("created:        {}", text(object.get("createdAt"))));
+    lines.push(format!("updated:        {}", text(object.get("updatedAt"))));
+    lines
+}
+
+/// `plugin api-keys usage`: the summary plus model/channel breakdowns.
+fn format_api_key_usage(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("key:            {}", text(object.get("apiKeyId"))),
+        format!("range:          {}", text(object.get("range"))),
+    ];
+    if let Some(summary) = object.get("summary").and_then(Value::as_object) {
+        lines.extend(api_key_usage_lines(summary));
+    }
+    for (title, field, label_key) in [
+        ("by model:", "byModel", "id"),
+        ("by channel:", "byChannel", "label"),
+    ] {
+        let rows = object
+            .get(field)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if rows.is_empty() {
+            continue;
+        }
+        lines.push(title.to_string());
+        for row in rows {
+            let Some(row) = row.as_object() else {
+                continue;
+            };
+            lines.push(format!(
+                "  {}  requests={} tokens={} cost=${}",
+                text(row.get(label_key)),
+                count_text(row.get("requestCount")),
+                count_text(row.get("totalTokens")),
+                text(row.get("totalCostUsd"))
+            ));
+        }
+    }
+    lines
+}
+
+fn api_key_usage_lines(usage: &Map<String, Value>) -> Vec<String> {
+    vec![
+        format!(
+            "requests:       {} ({} ok)",
+            count_text(usage.get("requestCount")),
+            count_text(usage.get("successCount"))
+        ),
+        format!(
+            "tokens:         in={} out={} cache-read={} cache-write={} total={}",
+            count_text(usage.get("inputTokens")),
+            count_text(usage.get("outputTokens")),
+            count_text(usage.get("cacheReadTokens")),
+            count_text(usage.get("cacheCreationTokens")),
+            count_text(usage.get("totalTokens"))
+        ),
+        format!("cost:           ${}", text(usage.get("totalCostUsd"))),
+        format!("last used:      {}", text(usage.get("lastUsedAt"))),
+    ]
+}
+
+/// Empty `allowedChannelIds` means every channel.
+fn api_key_channels_text(value: Option<&Value>) -> String {
+    let channels = value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|channel| !channel.trim().is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if channels.is_empty() {
+        "all".to_string()
+    } else {
+        channels.join(", ")
+    }
+}
+
+/// Empty `allowedIps` means any source address (loopback is always exempt).
+fn api_key_ips_text(value: Option<&Value>) -> String {
+    let ips = value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|ip| !ip.trim().is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if ips.is_empty() {
+        "any".to_string()
+    } else {
+        ips.join(", ")
+    }
+}
+
+fn count_text(value: Option<&Value>) -> u64 {
+    value.and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn format_routing_object_human(value: &Value, object: &Map<String, Value>) -> Option<String> {
@@ -4498,5 +4984,282 @@ mod tests {
             "anthropic/gpt-5  [fallback]  matched=gpt-5  in=$1.25/M out=$10.0/M \
              cache-read=$0.0/M cache-write=$0.0/M"
         );
+    }
+
+    #[test]
+    fn api_key_bodies_map_cli_flags() {
+        assert_eq!(
+            api_key_create_body("Primary", None, &[], &[], false),
+            json!({"name": "Primary", "enabled": true})
+        );
+        assert_eq!(
+            api_key_create_body(
+                "Primary",
+                Some("note"),
+                &["channel-a".to_string(), "channel-b".to_string()],
+                &["192.168.31.0/24".to_string()],
+                true,
+            ),
+            json!({
+                "name": "Primary",
+                "remark": "note",
+                "allowedChannelIds": ["channel-a", "channel-b"],
+                "allowedIps": ["192.168.31.0/24"],
+                "enabled": false,
+            })
+        );
+
+        assert_eq!(
+            api_key_update_body(Some("Renamed"), None, &[], false, &[], false).unwrap(),
+            json!({"name": "Renamed"})
+        );
+        assert_eq!(
+            api_key_update_body(None, Some(""), &[], false, &[], false).unwrap(),
+            json!({"remark": ""})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                &["channel-a".to_string()],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"allowedChannelIds": ["channel-a"]})
+        );
+        assert_eq!(
+            api_key_update_body(None, None, &[], true, &[], false).unwrap(),
+            json!({"allowedChannelIds": []})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                &[],
+                false,
+                &["10.0.0.0/8".to_string()],
+                false
+            )
+            .unwrap(),
+            json!({"allowedIps": ["10.0.0.0/8"]})
+        );
+        assert_eq!(
+            api_key_update_body(None, None, &[], false, &[], true).unwrap(),
+            json!({"allowedIps": []})
+        );
+        // No change flag is a local usage error (exit code 2), not a request.
+        assert_eq!(
+            api_key_update_body(None, None, &[], false, &[], false)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        assert_eq!(
+            api_key_network_body(Some(true), &[], false).unwrap(),
+            json!({"allowRemote": true})
+        );
+        assert_eq!(
+            api_key_network_body(
+                None,
+                &["192.168.31.0/24".to_string(), "fd00::/8".to_string()],
+                false
+            )
+            .unwrap(),
+            json!({"allowedIps": ["192.168.31.0/24", "fd00::/8"]})
+        );
+        assert_eq!(
+            api_key_network_body(None, &[], true).unwrap(),
+            json!({"allowedIps": []})
+        );
+        assert_eq!(
+            api_key_network_body(None, &[], false)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        assert_eq!(api_key_path("key-1"), "/v1/plugins/api-keys/key-1");
+        assert_eq!(
+            api_key_path("key/with slash"),
+            "/v1/plugins/api-keys/key%2Fwith%20slash"
+        );
+    }
+
+    #[test]
+    fn api_key_secret_output_wraps_only_the_human_form() {
+        let view = json!({"id": "key-1", "keyPreview": "sk-atb-••••••••abcd"});
+        assert_eq!(
+            api_key_secret_output(false, view.clone()),
+            json!({"apiKey": view, "secretHint": true})
+        );
+        // `--json` must stay the raw server response.
+        assert_eq!(api_key_secret_output(true, view.clone()), view);
+    }
+
+    #[test]
+    fn api_key_human_output_shows_switch_preview_channels_and_usage() {
+        let list = json!({
+            "authEnabled": false,
+            "allowRemote": false,
+            "allowedIps": [],
+            "gatewayRunning": true,
+            "gatewayListenHost": "127.0.0.1",
+            "gatewayListenPort": 37123,
+            "lanAddresses": [],
+            "items": [
+                {
+                    "id": "key-1",
+                    "name": "Primary",
+                    "keyPreview": "sk-atb-••••••••abcd",
+                    "enabled": false,
+                    "allowedChannelIds": ["channel-a", "channel-b"],
+                    "allowedIps": ["192.168.31.0/24"],
+                    "usage": {
+                        "requestCount": 3,
+                        "totalTokens": 135,
+                        "totalCostUsd": "0.001200"
+                    }
+                },
+                {
+                    "id": "key-2",
+                    "name": "",
+                    "keyPreview": "sk-atb-••••••••wxyz",
+                    "enabled": true,
+                    "allowedChannelIds": [],
+                    "allowedIps": [],
+                    "usage": {
+                        "requestCount": 0,
+                        "totalTokens": 0,
+                        "totalCostUsd": "0.000000"
+                    }
+                }
+            ]
+        });
+        let lines = format_api_key_list(list.as_object().unwrap());
+        assert_eq!(lines[0], "auth enabled:   no");
+        assert_eq!(lines[1], "allow remote:   no");
+        assert_eq!(lines[2], "gateway:        running  127.0.0.1:37123");
+        assert_eq!(lines[3], "allowed ips:    any");
+        assert_eq!(lines[4], "lan addresses:  -");
+        assert_eq!(
+            lines[5],
+            "Primary  key-1  sk-atb-••••••••abcd  [disabled]  \
+             channels=channel-a, channel-b  ips=192.168.31.0/24  \
+             requests=3 tokens=135 cost=$0.001200"
+        );
+        assert_eq!(
+            lines[6],
+            "key-2  sk-atb-••••••••wxyz  [enabled]  channels=all  ips=any  \
+             requests=0 tokens=0 cost=$0.000000"
+        );
+
+        let empty = json!({
+            "authEnabled": true,
+            "items": [],
+            "allowRemote": true,
+            "allowedIps": ["10.0.0.0/8"],
+            "gatewayRunning": false,
+            "gatewayListenHost": "0.0.0.0",
+            "gatewayListenPort": 37123,
+            "lanAddresses": ["192.168.31.3"],
+        });
+        assert_eq!(
+            format_api_key_list(empty.as_object().unwrap()),
+            vec![
+                "auth enabled:   yes".to_string(),
+                "allow remote:   yes".to_string(),
+                "gateway:        stopped  0.0.0.0:37123".to_string(),
+                "allowed ips:    10.0.0.0/8".to_string(),
+                "lan addresses:  http://192.168.31.3:37123".to_string(),
+                "(none)".to_string(),
+            ]
+        );
+
+        let detail = json!({
+            "id": "key-1",
+            "name": "Primary",
+            "remark": "note",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "enabled": true,
+            "allowedChannelIds": [],
+            "allowedIps": ["192.168.31.0/24", "fd00::/8"],
+            "createdAt": "2026-12-13T00:00:00+08:00",
+            "updatedAt": "2026-12-13T00:00:00+08:00",
+            "usage": {
+                "requestCount": 3,
+                "successCount": 2,
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "cacheReadTokens": 10,
+                "cacheCreationTokens": 5,
+                "totalTokens": 135,
+                "totalCostUsd": "0.001200",
+                "lastUsedAt": null
+            }
+        });
+        let lines = format_api_key_detail(detail.as_object().unwrap());
+        assert!(lines.contains(&"preview:        sk-atb-••••••••abcd".to_string()));
+        assert!(lines.contains(&"enabled:        yes".to_string()));
+        assert!(lines.contains(&"channels:       all".to_string()));
+        assert!(lines.contains(
+            &"allowed ips:    192.168.31.0/24, fd00::/8".to_string()
+        ));
+        assert!(lines.contains(&"remark:         note".to_string()));
+        assert!(lines
+            .contains(&"requests:       3 (2 ok)".to_string()));
+        assert!(lines.contains(
+            &"tokens:         in=100 out=20 cache-read=10 cache-write=5 total=135".to_string()
+        ));
+        assert!(lines.contains(&"cost:           $0.001200".to_string()));
+        assert!(lines.contains(&"last used:      -".to_string()));
+    }
+
+    #[test]
+    fn api_key_usage_output_lists_the_summary_and_breakdowns() {
+        let usage = json!({
+            "apiKeyId": "key-1",
+            "range": "today",
+            "summary": {
+                "requestCount": 3,
+                "successCount": 2,
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "cacheReadTokens": 10,
+                "cacheCreationTokens": 5,
+                "totalTokens": 135,
+                "totalCostUsd": "0.001200",
+                "lastUsedAt": "2026-12-13T09:30:00+08:00"
+            },
+            "byModel": [{
+                "id": "gpt-5",
+                "label": "gpt-5",
+                "requestCount": 2,
+                "totalTokens": 120,
+                "totalCostUsd": "0.001000"
+            }],
+            "byChannel": [{
+                "id": "channel-a",
+                "label": "Channel A",
+                "requestCount": 2,
+                "totalTokens": 120,
+                "totalCostUsd": "0.001000"
+            }]
+        });
+        let lines = format_api_key_usage(usage.as_object().unwrap());
+        assert_eq!(lines[0], "key:            key-1");
+        assert_eq!(lines[1], "range:          today");
+        assert!(lines.contains(&"requests:       3 (2 ok)".to_string()));
+        assert!(lines.contains(
+            &"tokens:         in=100 out=20 cache-read=10 cache-write=5 total=135".to_string()
+        ));
+        assert!(lines
+            .contains(&"last used:      2026-12-13T09:30:00+08:00".to_string()));
+        assert!(lines.contains(&"by model:".to_string()));
+        assert!(lines.contains(&"  gpt-5  requests=2 tokens=120 cost=$0.001000".to_string()));
+        assert!(lines.contains(&"by channel:".to_string()));
+        assert!(lines.contains(&"  Channel A  requests=2 tokens=120 cost=$0.001000".to_string()));
     }
 }

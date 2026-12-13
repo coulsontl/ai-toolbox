@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::http_io::{json_response, DebugHttpRequest, DebugHttpResponse};
-use super::upstream::{route_request, set_model_router_test_sender};
+use super::upstream::{
+    route_request, route_request_with_options, set_model_router_test_sender,
+    strip_gateway_api_key_query, GatewayRequestOptions,
+};
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
@@ -20,11 +23,15 @@ use crate::coding::proxy_gateway::types::{
 use crate::db::helpers::{db_create, db_put};
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
+use crate::plugins::api_keys::store::create_api_key;
+use crate::plugins::api_keys::types::CreatePluginApiKeyInput;
+use crate::plugins::custom_channels;
 use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
 use crate::plugins::model_router::{
     set_model_route_enabled, upsert_model_route, ModelRouteTargetInput, ModelRouteTargetWhen,
     PluginModelRouteRecord, PluginModelRouteUpsertInput,
 };
+use crate::plugins::store::{set_api_key_auth_enabled, set_api_key_network_access};
 
 type TestSenderResult = Result<DebugHttpResponse, (String, GatewayFailureKind)>;
 type TestSenderFuture =
@@ -91,6 +98,99 @@ fn chat_request(session: Option<&str>) -> DebugHttpRequest {
 
 fn send_chat(context: &GatewayRuntimeContext, session: Option<&str>) -> DebugHttpResponse {
     tauri::async_runtime::block_on(route_request(&chat_request(session), context))
+}
+
+fn create_test_plugin_key(
+    db: &SqliteDbState,
+    name: &str,
+    allowed_channels: &[&str],
+    enabled: bool,
+) -> (String, String) {
+    create_test_plugin_key_with_ips(db, name, allowed_channels, &[], enabled)
+}
+
+fn create_test_plugin_key_with_ips(
+    db: &SqliteDbState,
+    name: &str,
+    allowed_channels: &[&str],
+    allowed_ips: &[&str],
+    enabled: bool,
+) -> (String, String) {
+    let (record, secret) = create_api_key(
+        db,
+        CreatePluginApiKeyInput {
+            name: name.to_string(),
+            remark: None,
+            allowed_channel_ids: Some(
+                allowed_channels
+                    .iter()
+                    .map(|channel| channel.to_string())
+                    .collect(),
+            ),
+            allowed_ips: Some(allowed_ips.iter().map(|ip| ip.to_string()).collect()),
+            enabled: Some(enabled),
+        },
+    )
+    .expect("create plugin API key");
+    (record.id, secret)
+}
+
+fn remote_options(peer_ip: &str) -> GatewayRequestOptions {
+    GatewayRequestOptions {
+        is_loopback_peer: false,
+        peer_ip: Some(peer_ip.parse().expect("peer IP")),
+        ..GatewayRequestOptions::default()
+    }
+}
+
+fn set_network_access(
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+    allow_remote: bool,
+    allowed_ips: &[&str],
+) {
+    set_api_key_network_access(
+        db,
+        allow_remote,
+        allowed_ips.iter().map(|ip| ip.to_string()).collect(),
+    )
+    .expect("set plugin API key network access");
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .api_keys()
+        .refresh(db)
+        .expect("refresh plugin API keys");
+}
+
+fn enable_plugin_api_key_auth(db: &SqliteDbState, context: &GatewayRuntimeContext) {
+    set_api_key_auth_enabled(db, true).expect("enable plugin API key auth");
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .api_keys()
+        .refresh(db)
+        .expect("refresh plugin API keys");
+}
+
+fn with_api_key(mut request: DebugHttpRequest, secret: &str) -> DebugHttpRequest {
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    request.headers.push((
+        "Authorization".to_string(),
+        format!("Bearer {secret}"),
+    ));
+    request
+}
+
+fn without_api_key(mut request: DebugHttpRequest) -> DebugHttpRequest {
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    request
 }
 
 fn provider_row(id: &str) -> PluginProviderRow {
@@ -202,6 +302,97 @@ fn setup_with_settings(
     let context = GatewayRuntimeContext::new(settings, Some(db.clone()), None)
         .with_plugin_manager(manager);
     (dir, db, context)
+}
+
+/// A direct custom channel pointing at the mock upstream.
+fn create_test_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
+    custom_channels::create_custom_channel(
+        db,
+        custom_channels::CustomChannelCreateInput {
+            name: "Custom Channel".to_string(),
+            protocol: "openai-chat".to_string(),
+            base_url: base_url.to_string(),
+            api_key: "sk-test-1234567890".to_string(),
+            key_strategy: None,
+            header_overrides: None,
+            body_overrides: None,
+            transform_options: None,
+            models: vec![custom_channels::CustomChannelModel {
+                id: "public-model".to_string(),
+                name: String::new(),
+                api_id: "vendor-model".to_string(),
+            }],
+            auto_sync_models: None,
+            auto_sync_model_pattern: None,
+            enabled: None,
+            remark: None,
+        },
+    )
+    .expect("create custom channel")
+    .id
+}
+
+fn header_end_index(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+/// Minimal one-shot OpenAI-chat upstream that records the raw request.
+fn spawn_mock_chat_upstream() -> (String, Arc<Mutex<String>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let addr = listener.local_addr().expect("mock address");
+    let captured = Arc::new(Mutex::new(String::new()));
+    let sink = captured.clone();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut header_end: Option<(usize, usize)> = None;
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(_) => break,
+            };
+            request.extend_from_slice(&buffer[..read]);
+            if header_end.is_none() {
+                if let Some(end) = header_end_index(&request) {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim() == "content-length" {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    header_end = Some((end, length));
+                }
+            }
+            if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
+                break;
+            }
+        }
+        *sink.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
+        let body = r#"{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"public-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://{addr}"), captured)
 }
 
 fn insert_plugin_provider_record(
@@ -1762,4 +1953,558 @@ fn model_router_returns_503_when_no_enabled_target_matches_conditions() {
     let body: Value = serde_json::from_slice(&response.body).expect("json body");
     assert_eq!(body["error"], "model_router_no_matching_targets");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn plugin_api_key_auth_is_off_by_default_and_passes_requests_through() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let manager = context.plugin_manager.as_ref().expect("plugin manager");
+    assert!(
+        !manager.api_keys().auth_enabled(),
+        "the key switch defaults to off"
+    );
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    // The request carries `Authorization: Bearer gateway`, which is not a
+    // generated key. With the switch off it must be ignored, exactly like a
+    // request without any credential.
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.api_key_id, None);
+}
+
+#[test]
+fn plugin_api_key_auth_rejects_missing_unknown_and_disabled_keys() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (key_id, secret) = create_test_plugin_key(&db, "enabled key", &["channel-a"], true);
+    let (_disabled_id, disabled_secret) =
+        create_test_plugin_key(&db, "disabled key", &["channel-a"], false);
+    enable_plugin_api_key_auth(&db, &context);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let rejected = [
+        ("missing", None),
+        ("unknown", Some("sk-atb-unknown-secret")),
+        ("disabled", Some(disabled_secret.as_str())),
+    ];
+    for (label, credential) in rejected {
+        let request = match credential {
+            Some(secret) => with_api_key(chat_request(None), secret),
+            None => without_api_key(chat_request(None)),
+        };
+        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        assert_eq!(response.status_code, 401, "{label}");
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(body["error"], "invalid_api_key", "{label}");
+        assert_eq!(response.api_key_id, None, "{label}");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a rejected request must never reach a channel"
+    );
+
+    let accepted = tauri::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+    ));
+    assert_eq!(accepted.status_code, 200);
+    assert_eq!(accepted.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(
+        accepted.api_key_id.as_deref(),
+        Some(key_id.as_str()),
+        "the serving response is attributed to the authenticating key"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn plugin_api_key_scope_rejects_a_direct_channel_before_forwarding() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    let (_key_id, secret) = create_test_plugin_key(&db, "b-only", &["channel-b"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &with_api_key(
+            debug_request(
+                "POST",
+                "/plugin/channel-a/v1/messages",
+                br#"{"model":"vendor-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &secret,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 403);
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "api_key_channel_forbidden");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the forbidden channel must not be contacted"
+    );
+}
+
+#[test]
+fn model_router_catalog_filters_routes_by_api_key_channel_scope() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    install_route(
+        &db,
+        "other-model",
+        "failover",
+        vec![target("channel-b", 100, 0)],
+    );
+    let (_key_id, secret) = create_test_plugin_key(&db, "a-only", &["channel-a"], true);
+    let (_all_key_id, all_secret) = create_test_plugin_key(&db, "all channels", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+
+    let catalog_ids = |secret: &str| {
+        let response = tauri::async_runtime::block_on(route_request(
+            &with_api_key(
+                debug_request("GET", "/plugin/model-router/v1/models", b""),
+                secret,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        let mut ids = body["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .map(|model| model["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(
+        catalog_ids(&secret),
+        vec!["smart-model".to_string()],
+        "a scoped key only sees routes that reach its channels"
+    );
+    assert_eq!(
+        catalog_ids(&all_secret),
+        vec!["other-model".to_string(), "smart-model".to_string()],
+        "an unscoped key still sees every enabled route"
+    );
+}
+
+#[test]
+fn model_router_inference_only_considers_channels_allowed_for_the_key() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target("channel-b", 100, 0),
+            target("channel-a", 100, 1),
+        ],
+    );
+    let (key_id, secret) = create_test_plugin_key(&db, "a-only", &["channel-a"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(
+        response.provider_id.as_deref(),
+        Some("channel-a"),
+        "channel-b is higher priority but the key may not use it"
+    );
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec!["channel-a".to_string()],
+        "the forbidden channel is never attempted"
+    );
+}
+
+#[test]
+fn model_router_returns_403_when_the_key_may_use_no_matching_channel() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-b", 100, 0)],
+    );
+    let (_key_id, secret) = create_test_plugin_key(&db, "a-only", &["channel-a"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = tauri::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+    ));
+    assert_eq!(response.status_code, 403);
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("api_key_channel_forbidden"),
+        "a key that fits no matching channel is distinct from a 503"
+    );
+    assert_eq!(
+        response.api_key_id, None,
+        "a 403 channel rejection must not be recorded as key usage"
+    );
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "api_key_channel_forbidden");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn gateway_key_query_stripping_keeps_other_parameters() {
+    assert_eq!(
+        strip_gateway_api_key_query(Some("key=secret&alt=sse")).as_deref(),
+        Some("alt=sse")
+    );
+    assert_eq!(
+        strip_gateway_api_key_query(Some("alt=sse&key=secret")).as_deref(),
+        Some("alt=sse")
+    );
+    assert_eq!(
+        strip_gateway_api_key_query(Some("KEY=secret&alt=sse")).as_deref(),
+        Some("alt=sse"),
+        "the parameter name is matched case-insensitively"
+    );
+    assert_eq!(strip_gateway_api_key_query(Some("key=secret")), None);
+    assert_eq!(strip_gateway_api_key_query(None), None);
+    assert_eq!(
+        strip_gateway_api_key_query(Some("alt=sse")).as_deref(),
+        Some("alt=sse"),
+        "a query without a gateway key is forwarded unchanged"
+    );
+}
+
+#[test]
+fn gateway_key_query_is_stripped_before_the_model_router_forwards() {
+    let (_dir, db, context) = setup(Vec::new());
+    let (base_url, captured) = spawn_mock_chat_upstream();
+    let channel_id = create_test_custom_channel(&db, &base_url);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![ModelRouteTargetInput {
+            target_model: "public-model".to_string(),
+            ..target(&channel_id, 100, 0)
+        }],
+    );
+    let (_key_id, secret) = create_test_plugin_key(&db, "all channels", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+
+    let mut request = without_api_key(chat_request(None));
+    request.path = format!("/plugin/model-router/v1/chat/completions?key={secret}&alt=sse");
+
+    let response = tauri::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 200);
+    let captured = captured.lock().unwrap().clone();
+    let request_line = captured.lines().next().expect("upstream request line");
+    assert!(
+        request_line.starts_with("POST /v1/chat/completions?"),
+        "unexpected upstream request line: {request_line}"
+    );
+    assert!(
+        request_line.contains("alt=sse"),
+        "unrelated query parameters must survive: {request_line}"
+    );
+    assert!(
+        !request_line.contains("key="),
+        "the gateway key must never reach the upstream URL: {request_line}"
+    );
+    assert!(
+        !captured.contains(&secret),
+        "the plaintext gateway key must never reach the upstream"
+    );
+}
+
+#[test]
+fn gateway_key_query_is_stripped_before_a_direct_channel_forward() {
+    let (_dir, db, context) = setup(Vec::new());
+    let (base_url, captured) = spawn_mock_chat_upstream();
+    let channel_id = create_test_custom_channel(&db, &base_url);
+    let (_key_id, secret) = create_test_plugin_key(&db, "all channels", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+
+    let mut request = without_api_key(debug_request(
+        "POST",
+        "/placeholder",
+        br#"{"model":"public-model","messages":[{"role":"user","content":"hi"}]}"#,
+    ));
+    request.path = format!("/plugin/{channel_id}/v1/chat/completions?key={secret}&alt=sse");
+
+    let response = tauri::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 200);
+    let captured = captured.lock().unwrap().clone();
+    let request_line = captured.lines().next().expect("upstream request line");
+    assert!(
+        request_line.contains("alt=sse"),
+        "unrelated query parameters must survive: {request_line}"
+    );
+    assert!(
+        !request_line.contains("key="),
+        "the gateway key must never reach the upstream URL: {request_line}"
+    );
+    assert!(
+        !captured.contains(&secret),
+        "the plaintext gateway key must never reach the upstream"
+    );
+}
+
+// ---- non-local connections -------------------------------------------------
+
+#[test]
+fn remote_peers_only_reach_health_and_plugin_routes() {
+    let (_dir, _db, context) = setup(vec![provider_row("channel-a")]);
+
+    let health = tauri::async_runtime::block_on(route_request_with_options(
+        &debug_request("GET", "/health", b""),
+        &context,
+        &remote_options("192.168.31.10"),
+    ));
+    assert_eq!(health.status_code, 200, "health probes stay public");
+
+    for (method, path) in [
+        ("POST", "/anthropic/v1/messages"),
+        ("POST", "/openai/v1/chat/completions"),
+        ("POST", "/grok/v1/chat/completions"),
+        ("POST", "/agent/demo/v1/messages"),
+        ("GET", "/claude-desktop/v1/models"),
+    ] {
+        let request = debug_request(
+            method,
+            path,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let response = tauri::async_runtime::block_on(route_request_with_options(
+            &request,
+            &context,
+            &remote_options("192.168.31.10"),
+        ));
+        assert_eq!(response.status_code, 403, "{path}");
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(body["error"], "remote_route_forbidden", "{path}");
+        assert_eq!(
+            body["message"],
+            "Only authenticated /plugin/* routes are accessible from non-local addresses.",
+            "{path}"
+        );
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("remote_route_forbidden"),
+            "{path}"
+        );
+    }
+
+    // The same provider route is not blocked for a loopback peer (it may still
+    // fail for other reasons, but never with the remote-route rejection).
+    let loopback = tauri::async_runtime::block_on(route_request_with_options(
+        &debug_request(
+            "POST",
+            "/anthropic/v1/messages",
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        &context,
+        &GatewayRequestOptions::default(),
+    ));
+    assert_ne!(loopback.status_code, 403);
+}
+
+#[test]
+fn remote_plugin_routes_require_api_key_authentication() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+
+    for (method, path, body) in [
+        ("GET", "/plugin/model-router/v1/models", b"".as_slice()),
+        ("GET", "/plugin/channel-a/v1", b"".as_slice()),
+        (
+            "POST",
+            "/plugin/channel-a/v1/messages",
+            br#"{"model":"vendor-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#
+                .as_slice(),
+        ),
+    ] {
+        let request = debug_request(method, path, body);
+        let response = tauri::async_runtime::block_on(route_request_with_options(
+            &request,
+            &context,
+            &remote_options("192.168.31.10"),
+        ));
+        assert_eq!(response.status_code, 403, "{path}");
+        let response_body: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(response_body["error"], "remote_auth_required", "{path}");
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("remote_auth_required"),
+            "{path}"
+        );
+    }
+
+    // A loopback probe stays available while authentication is off.
+    let loopback_probe = tauri::async_runtime::block_on(route_request_with_options(
+        &debug_request("GET", "/plugin/channel-a/v1", b""),
+        &context,
+        &GatewayRequestOptions::default(),
+    ));
+    assert_eq!(loopback_probe.status_code, 200);
+}
+
+#[test]
+fn global_ip_allowlist_limits_remote_plugin_requests() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (_key_id, secret) = create_test_plugin_key(&db, "all channels", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+    set_network_access(&db, &context, true, &["192.168.31.0/24"]);
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let allowed = tauri::async_runtime::block_on(route_request_with_options(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+        &remote_options("192.168.31.10"),
+    ));
+    assert_eq!(allowed.status_code, 200);
+    assert_eq!(allowed.provider_id.as_deref(), Some("channel-a"));
+
+    let denied = tauri::async_runtime::block_on(route_request_with_options(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+        &remote_options("10.0.0.5"),
+    ));
+    assert_eq!(denied.status_code, 403);
+    let body: Value = serde_json::from_slice(&denied.body).expect("json body");
+    assert_eq!(body["error"], "api_key_ip_forbidden");
+    assert_eq!(
+        denied.api_key_id, None,
+        "an IP rejection must not be recorded as key usage"
+    );
+
+    // Loopback is always exempt, even when the global list does not contain it.
+    let loopback = tauri::async_runtime::block_on(route_request_with_options(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+        &GatewayRequestOptions::default(),
+    ));
+    assert_eq!(loopback.status_code, 200);
+}
+
+#[test]
+fn single_key_ip_allowlist_rejects_other_remote_addresses() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (key_id, secret) =
+        create_test_plugin_key_with_ips(&db, "lan key", &[], &["192.168.31.3"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let allowed = tauri::async_runtime::block_on(route_request_with_options(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+        &remote_options("192.168.31.3"),
+    ));
+    assert_eq!(allowed.status_code, 200);
+    assert_eq!(allowed.api_key_id.as_deref(), Some(key_id.as_str()));
+
+    let denied = tauri::async_runtime::block_on(route_request_with_options(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+        &remote_options("192.168.31.10"),
+    ));
+    assert_eq!(denied.status_code, 403);
+    let body: Value = serde_json::from_slice(&denied.body).expect("json body");
+    assert_eq!(body["error"], "api_key_ip_forbidden");
+    assert_eq!(
+        denied.api_key_id, None,
+        "a per-key IP rejection must not pollute usage attribution"
+    );
+
+    // The stale remote allowlist never locks the local user out.
+    let loopback = tauri::async_runtime::block_on(route_request_with_options(
+        &with_api_key(chat_request(None), &secret),
+        &context,
+        &GatewayRequestOptions::default(),
+    ));
+    assert_eq!(loopback.status_code, 200);
+    assert_eq!(loopback.api_key_id.as_deref(), Some(key_id.as_str()));
 }

@@ -1055,6 +1055,25 @@ pub struct PluginSettings {
     /// How long a successful channel stays pinned to its session.
     #[serde(default = "default_model_router_sticky_ttl_secs")]
     pub model_router_sticky_ttl_secs: u64,
+    /// Whether plugin gateway routes require a generated API key.
+    ///
+    /// Off by default so upgrading users keep their current open-loopback
+    /// behavior. Written only by `store::set_api_key_auth_enabled`; the
+    /// generic settings save preserves the stored value.
+    #[serde(default)]
+    pub api_key_auth_enabled: bool,
+    /// Whether the gateway listens on `0.0.0.0` and accepts non-local
+    /// connections. Requires [`Self::api_key_auth_enabled`]; disabling
+    /// authentication clears it. Written only by
+    /// `store::set_api_key_network_access`; the generic settings save
+    /// preserves the stored value.
+    #[serde(default)]
+    pub api_key_allow_remote: bool,
+    /// Global source IP / CIDR allowlist for non-local connections. Empty
+    /// means any address. Written only by `store::set_api_key_network_access`;
+    /// the generic settings save preserves the stored value.
+    #[serde(default)]
+    pub api_key_allowed_ips: Vec<String>,
 }
 
 impl Default for PluginSettings {
@@ -1075,6 +1094,9 @@ impl Default for PluginSettings {
             model_router_load_balancer_strategy: default_model_router_load_balancer_strategy(),
             model_router_sticky_mode: default_model_router_sticky_mode(),
             model_router_sticky_ttl_secs: default_model_router_sticky_ttl_secs(),
+            api_key_auth_enabled: false,
+            api_key_allow_remote: false,
+            api_key_allowed_ips: Vec::new(),
         }
     }
 }
@@ -1601,6 +1623,9 @@ mod tests {
         assert_eq!(settings.model_router_load_balancer_strategy, "adaptive");
         assert_eq!(settings.model_router_sticky_mode, "prefer_previous_channel");
         assert_eq!(settings.model_router_sticky_ttl_secs, 1800);
+        assert!(!settings.api_key_auth_enabled);
+        assert!(!settings.api_key_allow_remote);
+        assert!(settings.api_key_allowed_ips.is_empty());
 
         let parsed: PluginSettings = serde_json::from_value(json!({})).unwrap();
         assert_eq!(parsed.npm_registry, settings.npm_registry);
@@ -1614,6 +1639,9 @@ mod tests {
         assert_eq!(parsed.model_router_load_balancer_strategy, "adaptive");
         assert_eq!(parsed.model_router_sticky_mode, "prefer_previous_channel");
         assert_eq!(parsed.model_router_sticky_ttl_secs, 1800);
+        assert!(!parsed.api_key_auth_enabled);
+        assert!(!parsed.api_key_allow_remote);
+        assert!(parsed.api_key_allowed_ips.is_empty());
     }
 
     #[test]

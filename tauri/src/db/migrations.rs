@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 39;
+pub const TARGET_SCHEMA_VERSION: i32 = 40;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -271,6 +271,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 39 {
         run_migration_step(conn, 39, migrate_v39)?;
+    }
+    if current_version < 40 {
+        run_migration_step(conn, 40, migrate_v40)?;
     }
 
     Ok(())
@@ -2099,6 +2102,86 @@ fn migrate_v39(conn: &Connection) -> Result<(), String> {
     .map_err(|error| format!("Failed to add plugins to visible tabs: {error}"))?;
 
     Ok(())
+}
+
+/// v40: gateway plugin API keys.
+///
+/// Table-shape changes only. The key records themselves live in the existing
+/// `plugin_entity` JSONB table under the `api_key` kind, so no new physical
+/// table is needed. Usage attribution, however, is a real SQL concern:
+///
+/// * `proxy_request_logs.api_key_id` is additive and nullable, so every legacy
+///   row and every request that carried no plugin key stays `NULL` ("not
+///   attributed"), which is distinct from the empty string.
+/// * `usage_daily_rollups` grows `api_key_id` as a **primary-key** dimension.
+///   SQLite cannot alter a primary key in place, so the table is rebuilt the
+///   same way v29 and v36 did. Without the rebuild, one day/model would keep a
+///   single archived row regardless of how many keys used it, and key-scoped
+///   usage would be lost as soon as detail rows age out.
+fn migrate_v40(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "proxy_request_logs", "api_key_id", "TEXT")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_request_logs_api_key_created_at
+            ON proxy_request_logs(api_key_id, created_at DESC);",
+    )
+    .map_err(|error| format!("Failed to create the API key request-log index: {error}"))?;
+
+    if table_has_column(conn, "usage_daily_rollups", "api_key_id")? {
+        // Already rebuilt by a partially applied v40 (or a restored newer
+        // snapshot); running the copy again must not touch the rows.
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE usage_daily_rollups_v40 (
+            date TEXT NOT NULL,
+            app_type TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            request_model TEXT NOT NULL DEFAULT '',
+            pricing_model TEXT NOT NULL DEFAULT '',
+            pricing_tier TEXT NOT NULL DEFAULT '',
+            project_path TEXT NOT NULL DEFAULT '',
+            api_key_id TEXT NOT NULL DEFAULT '',
+            request_count INTEGER NOT NULL DEFAULT 0,
+            success_count INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            total_cost_usd TEXT NOT NULL DEFAULT '0',
+            avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+            latency_sample_count INTEGER,
+            extra_tokens INTEGER NOT NULL DEFAULT 0,
+            credits REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier, api_key_id)
+        );
+
+        INSERT INTO usage_daily_rollups_v40 (
+            date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+            project_path, api_key_id, request_count, success_count, input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens, total_cost_usd, avg_latency_ms,
+            latency_sample_count, extra_tokens, credits
+        )
+        SELECT date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+               project_path, '', request_count, success_count, input_tokens, output_tokens,
+               cache_read_tokens, cache_creation_tokens, total_cost_usd, avg_latency_ms,
+               latency_sample_count, extra_tokens, credits
+        FROM usage_daily_rollups;
+
+        DROP TABLE usage_daily_rollups;
+        ALTER TABLE usage_daily_rollups_v40 RENAME TO usage_daily_rollups;
+
+        CREATE INDEX IF NOT EXISTS idx_usage_rollups_app_date
+            ON usage_daily_rollups(app_type, date);
+        CREATE INDEX IF NOT EXISTS idx_usage_rollups_provider
+            ON usage_daily_rollups(provider_id, app_type);
+        CREATE INDEX IF NOT EXISTS idx_usage_rollups_project
+            ON usage_daily_rollups(project_path);
+        CREATE INDEX IF NOT EXISTS idx_usage_rollups_api_key_date
+            ON usage_daily_rollups(api_key_id, date);",
+    )
+    .map_err(|error| format!("Failed to rebuild usage rollups for the API key dimension: {error}"))
 }
 
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {

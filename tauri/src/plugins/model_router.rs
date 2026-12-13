@@ -959,15 +959,31 @@ pub fn list_enabled_routable_routes_with_manager(
     db: &SqliteDbState,
     manager: Option<&PluginManagerState>,
 ) -> Result<Vec<PluginModelRouteRecord>, String> {
+    list_enabled_routable_routes_filtered(db, manager, None)
+}
+
+/// Same as [`list_enabled_routable_routes_with_manager`], additionally
+/// requiring at least one enabled target whose provider passes
+/// `allowed_channel`.
+///
+/// API-key scoped `GET /v1/models` uses this so a key that may only use one
+/// channel never sees models that would answer `403`.
+pub fn list_enabled_routable_routes_filtered(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+    allowed_channel: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<PluginModelRouteRecord>, String> {
     let availability = RouteChannelAvailability::load(db, manager)?;
     Ok(list_model_routes(db)?
         .into_iter()
         .filter(|route| {
             route.enabled
-                && route
-                    .targets
-                    .iter()
-                    .any(|target| availability.target_available(target))
+                && route.targets.iter().any(|target| {
+                    target.enabled
+                        && availability.target_available(target)
+                        && allowed_channel
+                            .map_or(true, |allowed| allowed(target.provider_id.trim()))
+                })
         })
         .collect())
 }
@@ -984,27 +1000,39 @@ pub fn list_enabled_model_infos_with_manager(
     db: &SqliteDbState,
     manager: Option<&PluginManagerState>,
 ) -> Result<Vec<PluginModelInfo>, String> {
-    Ok(list_enabled_routable_routes_with_manager(db, manager)?
-        .into_iter()
-        .filter_map(|route| {
-            let model_id = route.model_id.trim().to_string();
-            if model_id.is_empty() {
-                return None;
-            }
-            let display_name = route.display_name.trim();
-            let name = if display_name.is_empty() {
-                model_id.clone()
-            } else {
-                display_name.to_string()
-            };
-            Some(PluginModelInfo {
-                id: model_id,
-                name,
-                npm: MODEL_ROUTER_MODEL_NPM.to_string(),
-                ..PluginModelInfo::default()
+    list_enabled_model_infos_filtered(db, manager, None)
+}
+
+/// Same as [`list_enabled_model_infos_with_manager`], restricted to routes
+/// with at least one enabled target on a provider the caller may use.
+pub fn list_enabled_model_infos_filtered(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+    allowed_channel: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<PluginModelInfo>, String> {
+    Ok(
+        list_enabled_routable_routes_filtered(db, manager, allowed_channel)?
+            .into_iter()
+            .filter_map(|route| {
+                let model_id = route.model_id.trim().to_string();
+                if model_id.is_empty() {
+                    return None;
+                }
+                let display_name = route.display_name.trim();
+                let name = if display_name.is_empty() {
+                    model_id.clone()
+                } else {
+                    display_name.to_string()
+                };
+                Some(PluginModelInfo {
+                    id: model_id,
+                    name,
+                    npm: MODEL_ROUTER_MODEL_NPM.to_string(),
+                    ..PluginModelInfo::default()
+                })
             })
-        })
-        .collect())
+            .collect(),
+    )
 }
 
 /// The virtual plugin provider row the CLI integration publishes for the

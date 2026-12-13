@@ -70,6 +70,7 @@ use crate::coding::proxy_gateway::usage_parser::{
 };
 use crate::db::SqliteDbState;
 use crate::http_client::{self, ProxyMode};
+use crate::plugins::api_keys::AuthenticatedApiKey;
 use crate::plugins::custom_channels::{
     self as custom_channels, ChannelEndpoint, CustomChannelEndpoint, CustomChannelKeyPlan,
 };
@@ -306,6 +307,9 @@ pub(super) struct GatewayRequestOptions {
     /// callers and existing tests default to `true`; the real TCP accept path
     /// fills it from `stream.peer_addr()`.
     pub(super) is_loopback_peer: bool,
+    /// Source address of a real TCP connection, already unwrapped from the
+    /// IPv4-mapped IPv6 form. `None` for in-process callers.
+    pub(super) peer_ip: Option<IpAddr>,
     /// In-flight tracking handle created at the gateway entrance. `None` for
     /// in-process callers (connectivity tests, benches) so they never publish
     /// live rows.
@@ -318,6 +322,7 @@ impl Default for GatewayRequestOptions {
             provider_override_id: None,
             disable_health_mutation: false,
             is_loopback_peer: true,
+            peer_ip: None,
             live_request: None,
         }
     }
@@ -1767,6 +1772,25 @@ async fn route_request_with_options_inner(
         return response;
     }
 
+    // Non-local connections may only reach `/health` and the authenticated
+    // `/plugin/*` routes. Every provider route is loopback-only: it forwards
+    // to a stored vendor credential and must never be exposed to the LAN.
+    if !options.is_loopback_peer {
+        let mut response = json_response(
+            403,
+            "Forbidden",
+            json!({
+                "error": "remote_route_forbidden",
+                "message": "Only authenticated /plugin/* routes are accessible from non-local addresses.",
+            }),
+            "remote_access",
+            None,
+            "rejected a non-local connection for a loopback-only route",
+        );
+        response.error_category = Some("remote_route_forbidden".to_string());
+        return response;
+    }
+
     let route = if let Some(agent_route) = match_agent_route(&request.path) {
         match agent_route.kind {
             AgentRouteKind::Probe => {
@@ -2326,6 +2350,29 @@ async fn route_plugin_tools_mcp(
     response
 }
 
+/// Build a local `403` for a rejected `/plugin/*` request, with the gateway
+/// error category recorded on the response.
+fn plugin_denied_response(
+    route: &GatewayRoute,
+    error: &str,
+    message: &str,
+    note: &str,
+) -> DebugHttpResponse {
+    let mut response = json_response(
+        403,
+        "Forbidden",
+        json!({
+            "error": error,
+            "message": message,
+        }),
+        route.route_name,
+        None,
+        note,
+    );
+    response.error_category = Some(error.to_string());
+    response
+}
+
 /// Build the gateway route view of a `/plugin/<provider_id>/...` request.
 /// The CLI key only selects the matching source protocol; provider selection
 /// never runs for these routes.
@@ -2345,6 +2392,107 @@ fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
     }
 }
 
+/// Remove the gateway API key from a forwarded query string.
+///
+/// `?key=` is a gateway credential, never a provider credential: forwarding it
+/// would leak the plaintext `sk-atb-` secret into upstream logs and the Bun
+/// plugin host. Every other parameter is preserved (and re-encoded).
+pub(super) fn strip_gateway_api_key_query(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    let kept = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("key"))
+        .map(|(name, value)| {
+            let mut pair = url::form_urlencoded::Serializer::new(String::new());
+            pair.append_pair(&name, &value);
+            pair.finish()
+        })
+        .collect::<Vec<_>>();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
+/// Authenticate a `/plugin/<provider_id>` request against the generated API
+/// keys.
+///
+/// Returns `Ok(None)` when the switch is off or no plugin manager exists, so
+/// the historical open-loopback behavior is unchanged. A failed lookup or an
+/// unknown/disabled key is always the same `401`. A valid key that may not use
+/// this single channel is a `403` before any provider work happens, and a key
+/// with its own IP allowlist rejects a non-local peer outside that list.
+fn authenticate_plugin_api_key(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    plugin_route: &PluginRoute,
+    route: &GatewayRoute,
+    options: &GatewayRequestOptions,
+) -> Result<Option<AuthenticatedApiKey>, DebugHttpResponse> {
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Ok(None);
+    };
+    let auth_key = match manager
+        .api_keys()
+        .authenticate(&request.headers, plugin_route.query.as_deref())
+    {
+        Ok(key) => key,
+        Err(_) => {
+            return Err(json_response(
+                401,
+                "Unauthorized",
+                json!({
+                    "error": "invalid_api_key",
+                    "message": "A valid plugin API key is required for this endpoint.",
+                }),
+                route.route_name,
+                None,
+                "plugin API key authentication failed",
+            ));
+        }
+    };
+    if let Some(key) = auth_key.as_ref() {
+        // The model router fans out over its own targets, which are filtered
+        // per request; every other plugin route names one channel directly.
+        if !is_model_router_provider(&plugin_route.provider_id, None)
+            && !key.allows_channel(&plugin_route.provider_id)
+        {
+            return Err(json_response(
+                403,
+                "Forbidden",
+                json!({
+                    "error": "api_key_channel_forbidden",
+                    "message": "This API key is not allowed to use this channel.",
+                }),
+                route.route_name,
+                None,
+                "plugin API key is not allowed to use the requested channel",
+            ));
+        }
+        // The per-key source allowlist only applies to non-local peers;
+        // loopback is always exempt so a bad rule cannot lock the user out.
+        if !options.is_loopback_peer && !key.allowed_ips.is_empty() {
+            let permitted = options.peer_ip.is_some_and(|ip| key.allows_ip(ip));
+            if !permitted {
+                let mut response = json_response(
+                    403,
+                    "Forbidden",
+                    json!({
+                        "error": "api_key_ip_forbidden",
+                        "message": "This API key is not allowed to connect from this IP address.",
+                    }),
+                    route.route_name,
+                    None,
+                    "plugin API key rejected a non-local peer address",
+                );
+                response.error_category = Some("api_key_ip_forbidden".to_string());
+                return Err(response);
+            }
+        }
+    }
+    Ok(auth_key)
+}
+
 /// Answer a direct plugin route: local probe, model list, or a forwarded
 /// inference request that reuses the gateway's conversion pipeline.
 async fn route_plugin_request(
@@ -2353,7 +2501,37 @@ async fn route_plugin_request(
     plugin_route: &PluginRoute,
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
-    let route = plugin_gateway_route(plugin_route);
+    let mut route = plugin_gateway_route(plugin_route);
+    // Non-local connections are served only by the plugin routes, and only
+    // while plugin API key authentication is on. The global source allowlist
+    // applies to every route including the unauthenticated probes.
+    if !options.is_loopback_peer {
+        let Some(manager) = context.plugin_manager.as_ref() else {
+            return plugin_denied_response(
+                &route,
+                "remote_auth_required",
+                "Non-local connections require plugin API key authentication, but the plugin runtime is not available.",
+                "rejected a non-local plugin request without a plugin runtime",
+            );
+        };
+        let api_keys = manager.api_keys();
+        if !api_keys.auth_enabled() {
+            return plugin_denied_response(
+                &route,
+                "remote_auth_required",
+                "Enable plugin API key authentication before allowing non-local connections.",
+                "rejected a non-local plugin request while API key authentication is disabled",
+            );
+        }
+        if !api_keys.allows_global_peer(options.peer_ip) {
+            return plugin_denied_response(
+                &route,
+                "api_key_ip_forbidden",
+                "This source address is not allowed to use the plugin gateway.",
+                "rejected a non-local plugin request outside the global IP allowlist",
+            );
+        }
+    }
     if plugin_route.kind == PluginRouteKind::Probe {
         // Health probes are answered locally and never touch a provider, so a
         // file-configured CLI can verify its base URL without side effects.
@@ -2373,6 +2551,20 @@ async fn route_plugin_request(
             None,
             "plugin probe endpoints only accept GET and HEAD",
         );
+    }
+
+    // Probes stay unauthenticated so a CLI can verify its base URL before the
+    // user configures a key. Every model list and inference route goes through
+    // the runtime gate; when key auth is disabled this is one atomic load.
+    let auth_key =
+        match authenticate_plugin_api_key(context, request, plugin_route, &route, options) {
+            Ok(key) => key,
+            Err(response) => return response,
+        };
+    // The `key` query parameter has just been consumed as the gateway
+    // credential; never forward it upstream or into the Bun plugin host.
+    if auth_key.is_some() {
+        route.query = strip_gateway_api_key_query(route.query.as_deref());
     }
 
     if matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) && request.method != "POST" {
@@ -2410,9 +2602,17 @@ async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
-            return match model_router::list_enabled_model_infos_with_manager(
+            let allowed_channel = auth_key.as_ref().map(|key| {
+                let key = key.clone();
+                move |provider_id: &str| key.allows_channel(provider_id)
+            });
+            let allowed_channel_fn = allowed_channel
+                .as_ref()
+                .map(|filter| filter as &dyn Fn(&str) -> bool);
+            return match model_router::list_enabled_model_infos_filtered(
                 db,
                 context.plugin_manager.as_ref(),
+                allowed_channel_fn,
             ) {
                 Ok(models) => model_router_models_response(&route, &models, gemini),
                 Err(error) => {
@@ -2524,7 +2724,27 @@ async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
-            forward_plugin_inference(request, db, context, &route, plugin_route, options).await
+            let mut response = forward_plugin_inference(
+                request,
+                db,
+                context,
+                &route,
+                plugin_route,
+                auth_key.as_ref(),
+                options,
+            )
+            .await;
+            // Attribute the request to the key that authenticated it. Local
+            // failures are attributed too: they were made on the key's behalf.
+            // A 403 channel rejection is not usage: a single-channel refusal
+            // happens before attribution, so the router must match it instead
+            // of recording an `unknown`/0-token row against the key.
+            if let Some(key) = auth_key.as_ref() {
+                if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
+                    response.api_key_id = Some(key.id.clone());
+                }
+            }
+            response
         }
     }
 }
@@ -2894,6 +3114,7 @@ async fn forward_plugin_inference(
     context: &GatewayRuntimeContext,
     route: &GatewayRoute,
     plugin_route: &PluginRoute,
+    auth_key: Option<&AuthenticatedApiKey>,
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
     let live = options.live_request.as_deref();
@@ -2950,6 +3171,7 @@ async fn forward_plugin_inference(
             privacy.as_ref(),
             &middleware_state,
             None,
+            auth_key,
             live,
         )
         .await;
@@ -3400,6 +3622,7 @@ async fn forward_model_router_targets(
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
     billing_meta: Option<&ProviderGatewayMeta>,
+    auth_key: Option<&AuthenticatedApiKey>,
     live: Option<&super::live_requests::LiveRequestGuard>,
 ) -> DebugHttpResponse {
     let requested_model = extract_requested_model(request, route)
@@ -3464,23 +3687,52 @@ async fn forward_model_router_targets(
                 &request.body,
             )
         });
+    // The API key is an additional filter layered on top of the route's own
+    // conditions. Keep the condition verdict separately so an empty chain can
+    // distinguish "no channel fits this request" (503) from "the key may not
+    // use any fitting channel" (403).
+    let any_enabled_matches_conditions =
+        route_record.targets.iter().any(|target| {
+            target.enabled
+                && match condition_context.as_mut() {
+                    Some(eval_context) => {
+                        matches_target_when(target.when.as_ref(), eval_context)
+                    }
+                    None => true,
+                }
+        });
     let targets = manager.model_router().select_targets_matching(
         &route_record,
         &policy,
         session_key.as_deref(),
-        |target| match condition_context.as_mut() {
-            Some(eval_context) => matches_target_when(target.when.as_ref(), eval_context),
-            None => true,
+        |target| {
+            auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
+                && match condition_context.as_mut() {
+                    Some(eval_context) => {
+                        matches_target_when(target.when.as_ref(), eval_context)
+                    }
+                    None => true,
+                }
         },
         |target| !is_model_available(context, &model_router_health_key(route, target)),
     );
-    if targets.is_empty() && route_record.targets.iter().any(|target| target.enabled) {
-        return plugin_failure_response(
-            route,
-            503,
-            "model_router_no_matching_targets",
-            "No model route channel matched the configured conditions for this request.",
-        );
+    if targets.is_empty() {
+        if any_enabled_matches_conditions && auth_key.is_some() {
+            return plugin_failure_response(
+                route,
+                403,
+                "api_key_channel_forbidden",
+                "This API key is not allowed to use any channel of this model route.",
+            );
+        }
+        if route_record.targets.iter().any(|target| target.enabled) {
+            return plugin_failure_response(
+                route,
+                503,
+                "model_router_no_matching_targets",
+                "No model route channel matched the configured conditions for this request.",
+            );
+        }
     }
 
     let settings = context.settings_snapshot();
@@ -5654,6 +5906,8 @@ async fn forward_to_upstream(
             .first()
             .is_some_and(is_model_router_upstream_provider)
     {
+        // Takeover routes are authenticated by the CLI's own local manifest;
+        // plugin API keys never apply to them.
         return forward_model_router_targets(
             request,
             db,
@@ -5662,6 +5916,7 @@ async fn forward_to_upstream(
             privacy,
             middleware_state,
             Some(&providers[0].meta),
+            None,
             live,
         )
         .await;
@@ -5808,6 +6063,7 @@ async fn forward_to_upstream(
                 privacy,
                 middleware_state,
                 Some(&provider.meta),
+                None,
                 live,
             )
             .await;
@@ -9205,6 +9461,7 @@ async fn build_gateway_response(
             stream_terminal_delivered: false,
             observations,
             live_request: None,
+            api_key_id: None,
             note: format!(
                 "aggregated {} streaming response from provider id={} name={}",
                 aggregate_kind.label(),
@@ -9398,6 +9655,7 @@ async fn build_gateway_response(
             // the streaming writer adds the used ones once the stream ends.
             observations,
             live_request: None,
+            api_key_id: None,
             note: format!(
                 "streaming forwarded to provider id={} name={}",
                 provider.id, provider.name
@@ -9658,6 +9916,7 @@ async fn build_gateway_response(
         stream_terminal_delivered: false,
         observations,
         live_request: None,
+        api_key_id: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -12171,6 +12430,7 @@ pub(super) fn buffered_gateway_response(
         stream_terminal_delivered: false,
         observations,
         live_request: None,
+        api_key_id: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -23182,6 +23442,7 @@ data: {data}\r\n\r\n"
             observations: Default::default(),
             note: String::new(),
             live_request: None,
+            api_key_id: None,
         }
     }
 
@@ -25937,6 +26198,7 @@ data: {data}\r\n\r\n"
             observations: Default::default(),
             note: String::new(),
             live_request: None,
+            api_key_id: None,
         };
 
         let error = validate_streaming_first_chunk(&mut response, 1)
@@ -26316,6 +26578,7 @@ data: {data}\r\n\r\n"
             observations: Default::default(),
             note: String::new(),
             live_request: None,
+            api_key_id: None,
         };
 
         validate_streaming_first_chunk(&mut response, 1)

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -265,6 +265,11 @@ pub enum PluginCommand {
         #[command(subcommand)]
         command: PluginTasksCommand,
     },
+    /// Manage plugin gateway API keys
+    ApiKeys {
+        #[command(subcommand)]
+        command: PluginApiKeysCommand,
+    },
 }
 
 /// Subcommands of `aitoolbox plugin tasks`.
@@ -303,6 +308,89 @@ pub enum PluginTasksCommand {
     Run { id: String },
     /// Stop a running task
     Stop { id: String },
+}
+
+/// Subcommands of `aitoolbox plugin api-keys`.
+#[derive(Debug, Subcommand)]
+pub enum PluginApiKeysCommand {
+    /// List plugin gateway API keys (secrets stay masked)
+    List,
+    /// Show one plugin gateway API key
+    Get { id: String },
+    /// Enable or disable gateway authentication for plugin API keys
+    Auth {
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Allow or block non-local connections and edit the global source IP allowlist
+    #[command(group(
+        ArgGroup::new("network_change")
+            .required(true)
+            .multiple(true)
+            .args(["allow_remote", "allow_ips", "clear_ips"])
+    ))]
+    Network {
+        /// Allow connections from other machines (requires enabled authentication)
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        allow_remote: Option<bool>,
+        /// Allow this source IP or CIDR (repeat for several)
+        #[arg(long = "allow-ip", value_name = "IP_OR_CIDR")]
+        allow_ips: Vec<String>,
+        /// Clear the source IP allowlist (allow every source address)
+        #[arg(long, conflicts_with = "allow_ips")]
+        clear_ips: bool,
+    },
+    /// Create a plugin gateway API key
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        remark: Option<String>,
+        /// Restrict the key to these channels (repeat or comma-separate; omit for all)
+        #[arg(long = "channel", value_delimiter = ',')]
+        channels: Vec<String>,
+        /// Restrict the key to these source IPs / CIDRs (repeat; omit for any)
+        #[arg(long = "allow-ip", value_name = "IP_OR_CIDR")]
+        allow_ips: Vec<String>,
+        /// Create the key in the disabled state
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Update a plugin gateway API key (omitted fields keep their value)
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        remark: Option<String>,
+        /// Replace the channel restriction (repeat or comma-separate)
+        #[arg(long = "channel", value_delimiter = ',')]
+        channels: Vec<String>,
+        /// Clear the channel restriction (allow every channel)
+        #[arg(long, conflicts_with = "channels")]
+        clear_channels: bool,
+        /// Replace the source IP restriction (repeat)
+        #[arg(long = "allow-ip", value_name = "IP_OR_CIDR")]
+        allow_ips: Vec<String>,
+        /// Clear the source IP restriction (allow every address)
+        #[arg(long, conflicts_with = "allow_ips")]
+        clear_ips: bool,
+    },
+    /// Enable one plugin gateway API key
+    Enable { id: String },
+    /// Disable one plugin gateway API key
+    Disable { id: String },
+    /// Rotate a plugin gateway API key's secret
+    Rotate { id: String },
+    /// Delete a plugin gateway API key
+    Delete { id: String },
+    /// Show request count, token usage and cost for one key
+    Usage {
+        id: String,
+        /// Usage window: today, last_7_days, last_30_days or all
+        #[arg(long, default_value = "all")]
+        range: String,
+    },
 }
 
 /// Partial update flags for `plugin settings`. No flag (and no `--json-body`)
@@ -2547,6 +2635,299 @@ mod tests {
             Command::Pricing {
                 command: PricingCommand::Sync
             }
+        ));
+    }
+
+    #[test]
+    fn parses_plugin_api_key_commands() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::List
+                }
+            }
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "get", "key-1"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Get { ref id }
+                }
+            } if id == "key-1"
+        ));
+
+        // The auth switch needs an explicit true/false value.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "auth",
+            "--enabled",
+            "false",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Auth { enabled },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys auth`");
+        };
+        assert!(!enabled);
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "auth",
+            "--enabled"
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "create",
+            "--name",
+            "Primary",
+            "--remark",
+            "note",
+            "--channel",
+            "channel-a",
+            "--channel",
+            "channel-b,channel-c",
+            "--allow-ip",
+            "192.168.31.0/24",
+            "--allow-ip",
+            "fd00::/8",
+            "--disabled",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Create {
+                            name,
+                            remark,
+                            channels,
+                            allow_ips,
+                            disabled,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys create`");
+        };
+        assert_eq!(name, "Primary");
+        assert_eq!(remark.as_deref(), Some("note"));
+        assert_eq!(
+            channels,
+            vec![
+                "channel-a".to_string(),
+                "channel-b".to_string(),
+                "channel-c".to_string()
+            ]
+        );
+        assert_eq!(
+            allow_ips,
+            vec!["192.168.31.0/24".to_string(), "fd00::/8".to_string()]
+        );
+        assert!(disabled);
+
+        // The network switch needs at least one explicit value at the CLI
+        // layer; `--allow-remote` takes true|false.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "network",
+            "--allow-remote",
+            "true",
+            "--allow-ip",
+            "192.168.31.0/24",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Network {
+                            allow_remote,
+                            allow_ips,
+                            clear_ips,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys network`");
+        };
+        assert_eq!(allow_remote, Some(true));
+        assert_eq!(allow_ips, vec!["192.168.31.0/24".to_string()]);
+        assert!(!clear_ips);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "network",
+            "--clear-ips",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Network {
+                        allow_remote: None,
+                        clear_ips: true,
+                        ..
+                    }
+                }
+            }
+        ));
+
+        // At least one network flag is required by clap, so the usage error
+        // (exit code 2) never depends on the desktop app being reachable.
+        assert!(
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "network"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "network",
+            "--allow-remote"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "network",
+            "--allow-ip",
+            "10.0.0.0/8",
+            "--clear-ips"
+        ])
+        .is_err());
+        // `--allow-ip` and `--clear-ips` are also exclusive on update.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--allow-ip",
+            "10.0.0.0/8",
+            "--clear-ips"
+        ])
+        .is_err());
+
+        // `--channel` and `--clear-channels` are mutually exclusive.
+        for argv in [
+            vec!["update", "key-1", "--channel", "a", "--clear-channels"],
+            vec!["update", "key-1", "--clear-channels", "--channel", "a"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    std::iter::once("aitoolbox")
+                        .chain(["plugin", "api-keys"].iter().copied())
+                        .chain(argv.iter().copied())
+                )
+                .is_err(),
+                "{argv:?}"
+            );
+        }
+
+        for (subcommand, expected) in [("enable", "enable"), ("disable", "disable")] {
+            let parsed = Cli::try_parse_from([
+                "aitoolbox",
+                "plugin",
+                "api-keys",
+                subcommand,
+                "key-1",
+            ])
+            .unwrap();
+            match parsed.command {
+                Command::Plugin {
+                    command:
+                        PluginCommand::ApiKeys {
+                            command: PluginApiKeysCommand::Enable { id },
+                        },
+                }
+                | Command::Plugin {
+                    command:
+                        PluginCommand::ApiKeys {
+                            command: PluginApiKeysCommand::Disable { id },
+                        },
+                } => {
+                    assert_eq!(id, "key-1");
+                    assert_eq!(subcommand, expected);
+                }
+                other => panic!("expected `plugin api-keys {subcommand}`, got {other:?}"),
+            }
+        }
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "rotate", "key-1"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Rotate { ref id }
+                }
+            } if id == "key-1"
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "delete", "key-1"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Delete { ref id }
+                }
+            } if id == "key-1"
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "usage", "key-1"]).unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Usage { id, range },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys usage`");
+        };
+        assert_eq!(id, "key-1");
+        assert_eq!(range, "all");
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "usage",
+            "key-1",
+            "--range",
+            "last_7_days",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Usage { ref range, .. }
+                }
+            } if range == "last_7_days"
         ));
     }
 }

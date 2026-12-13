@@ -15,6 +15,7 @@ import {
   listInstalledPlugins,
   listPluginAccounts,
   listPluginActions,
+  listPluginApiKeys,
   listPluginMarkets,
   listPluginModelRoutes,
   listPluginTasks,
@@ -38,6 +39,7 @@ import {
 } from '@/services';
 import InstalledPluginsView from '../components/InstalledPluginsView';
 import PluginAccountsView from '../components/PluginAccountsView';
+import PluginApiKeysView from '../components/PluginApiKeysView';
 import PluginInstallModal from '../components/PluginInstallModal';
 import PluginLogsView from '../components/PluginLogsView';
 import PluginMarketView from '../components/PluginMarketView';
@@ -105,6 +107,7 @@ const PluginsPage: React.FC = () => {
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>([]);
   const [enabledCustomChannelCount, setEnabledCustomChannelCount] = React.useState(0);
   const [modelRoutesCount, setModelRoutesCount] = React.useState(0);
+  const [apiKeysCount, setApiKeysCount] = React.useState(0);
   const [personasCount, setPersonasCount] = React.useState(0);
   const [tasksCount, setTasksCount] = React.useState(0);
   const [tasksRefreshKey, setTasksRefreshKey] = React.useState(0);
@@ -193,6 +196,7 @@ const PluginsPage: React.FC = () => {
         listCustomChannels(),
         listPersonas(),
         listPluginTasks(),
+        listPluginApiKeys(),
       ]),
     ]);
     const [
@@ -259,6 +263,11 @@ const PluginsPage: React.FC = () => {
       slotResults[5].status === 'fulfilled'
         ? slotResults[5].value.filter((task) => task.enabled).length
         : 0,
+    );
+    // API keys live behind a newer command group too; the sidebar badge shows
+    // the total key count and a missing backend only clears it.
+    setApiKeysCount(
+      slotResults[6].status === 'fulfilled' ? slotResults[6].value.items.length : 0,
     );
 
     const firstFailure = results.find(
@@ -552,6 +561,7 @@ const PluginsPage: React.FC = () => {
       listCustomChannels(),
       listPersonas(),
       listPluginTasks(),
+      listPluginApiKeys(),
     ]);
     const [
       installedResult,
@@ -563,6 +573,7 @@ const PluginsPage: React.FC = () => {
       customChannelsResult,
       personasResult,
       tasksResult,
+      apiKeysResult,
     ] = results;
     if (installedResult.status === 'fulfilled') {
       setInstalledPlugins(installedResult.value);
@@ -594,6 +605,9 @@ const PluginsPage: React.FC = () => {
     if (tasksResult.status === 'fulfilled') {
       setTasksCount(tasksResult.value.filter((task) => task.enabled).length);
     }
+    if (apiKeysResult.status === 'fulfilled') {
+      setApiKeysCount(apiKeysResult.value.items.length);
+    }
     // Keep-alive views reload from this counter when they become visible.
     // Without it a provider installed or enabled elsewhere stays missing from
     // the model-route channel picker until the page-level refresh button.
@@ -608,6 +622,17 @@ const PluginsPage: React.FC = () => {
       setTasksCount(tasks.filter((task) => task.enabled).length);
     } catch {
       setTasksCount(0);
+    }
+  }, []);
+
+  // Key changes emit their own event; refresh only the badge, then bump the
+  // shared counter so a keep-alive API keys view re-reads when it is active.
+  const refreshApiKeysCount = React.useCallback(async () => {
+    try {
+      const response = await listPluginApiKeys();
+      setApiKeysCount(response.items.length);
+    } catch {
+      setApiKeysCount(0);
     }
   }, []);
 
@@ -655,6 +680,15 @@ const PluginsPage: React.FC = () => {
       void refreshTaskCount();
       setTasksRefreshKey((current) => current + 1);
     }));
+    // Creation, rotation, enable/disable and the global auth switch all emit
+    // this event; only the badge and the keep-alive keys view need a refresh.
+    subscribe(listen<{ id?: string | null; authEnabled?: boolean }>(
+      'plugins-api-keys-changed',
+      () => {
+        void refreshApiKeysCount();
+        setRefreshKey((current) => current + 1);
+      },
+    ));
     // Persona changes also land as `config-changed`; keep the sidebar badge and
     // shared settings in sync without raising page-level errors.
     subscribe(listen<string>('config-changed', (event) => {
@@ -673,7 +707,7 @@ const PluginsPage: React.FC = () => {
         stop();
       }
     };
-  }, [refreshAfterPluginUpdate, refreshTaskCount]);
+  }, [refreshAfterPluginUpdate, refreshApiKeysCount, refreshTaskCount]);
 
   const handleBunClick = async () => {
     if (bunStatus?.available || bunStatus?.downloading) {
@@ -803,6 +837,7 @@ const PluginsPage: React.FC = () => {
     // channel table's "usable now" reading.
     accounts: accounts.length + enabledCustomChannelCount,
     routes: modelRoutesCount,
+    'api-keys': apiKeysCount,
     personas: personasCount,
     tasks: tasksCount,
     market: marketCount ?? markets.reduce((sum, market) => sum + market.pluginCount, 0),
@@ -969,6 +1004,18 @@ const PluginsPage: React.FC = () => {
                 )}
                 accounts={accounts}
                 onModelRoutesCountChange={setModelRoutesCount}
+              />
+            </div>
+          ) : null}
+          {visitedTabs.has('api-keys') ? (
+            <div style={{ display: activeTab === 'api-keys' ? undefined : 'none' }}>
+              <PluginApiKeysView
+                active={keepAliveActive && !isPageRoute && activeTab === 'api-keys'}
+                refreshKey={refreshKey}
+                hasProviderPlugins={installedPlugins.some(
+                  (plugin) => plugin.enabled && plugin.hasProviderEntry,
+                )}
+                onApiKeysCountChange={setApiKeysCount}
               />
             </div>
           ) : null}

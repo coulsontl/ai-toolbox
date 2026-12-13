@@ -30,7 +30,26 @@ pub fn validate_listen_host(input: &str) -> Result<String, String> {
 
     match host {
         "127.0.0.1" | "localhost" => Ok("127.0.0.1".to_string()),
-        _ => Err("Gateway MVP only supports local loopback host 127.0.0.1".to_string()),
+        // The wildcard host is only accepted together with plugin API key
+        // authentication; the command layer enforces that pairing and the
+        // runtime re-checks it before binding.
+        "0.0.0.0" => Ok("0.0.0.0".to_string()),
+        _ => Err(
+            "Gateway only supports local loopback host 127.0.0.1 or wildcard host 0.0.0.0"
+                .to_string(),
+        ),
+    }
+}
+
+/// The host a local client should connect to for a listener bound to `host`.
+///
+/// A wildcard listener (`0.0.0.0`, `::`, `[::]`) is reachable on this machine
+/// as `127.0.0.1`; local CLI configs and health probes must never carry the
+/// wildcard address itself.
+pub fn local_connect_host(host: &str) -> &str {
+    match host.trim() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        other => other,
     }
 }
 
@@ -153,7 +172,9 @@ pub fn bind_gateway_listener(
                     listener,
                     listen_host: host.clone(),
                     listen_port: local_port,
-                    base_url: format_listen_base_url(&host, local_port),
+                    // Local clients always connect to loopback even when the
+                    // listener is bound to the wildcard address.
+                    base_url: format_listen_base_url(local_connect_host(&host), local_port),
                 });
             }
             Err(error) => {
@@ -217,8 +238,41 @@ mod tests {
     }
 
     #[test]
-    fn listen_host_rejects_lan_for_mvp() {
-        assert!(validate_listen_host("0.0.0.0").is_err());
+    fn wildcard_host_is_accepted_and_other_hosts_are_rejected() {
+        assert_eq!(validate_listen_host("0.0.0.0").unwrap(), "0.0.0.0");
+        for host in ["192.168.31.3", "example.com", "::", "[::]"] {
+            assert!(validate_listen_host(host).is_err(), "{host}");
+        }
+    }
+
+    #[test]
+    fn local_connect_host_maps_wildcards_to_loopback() {
+        for host in ["0.0.0.0", "::", "[::]", " 0.0.0.0 "] {
+            assert_eq!(local_connect_host(host), "127.0.0.1", "{host}");
+        }
+        assert_eq!(local_connect_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(local_connect_host("localhost"), "localhost");
+    }
+
+    #[test]
+    fn wildcard_host_binds_and_reports_a_loopback_base_url() {
+        let reserved = reserve_port();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+
+        let settings = ProxyGatewaySettings {
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: port,
+            port_auto_select: true,
+            ..ProxyGatewaySettings::default()
+        };
+        let bound = bind_gateway_listener(&settings).unwrap();
+        assert_eq!(bound.listen_host, "0.0.0.0");
+        assert_eq!(
+            bound.base_url,
+            format!("http://127.0.0.1:{}", bound.listen_port),
+            "local clients must never be pointed at the wildcard address"
+        );
     }
 
     #[test]

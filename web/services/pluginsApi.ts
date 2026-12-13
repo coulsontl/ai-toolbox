@@ -830,6 +830,8 @@ export interface AddPluginProviderToCliInput {
   accountStrategy?: 'auto_rotate' | 'single';
   accountKey?: string | null;
   modelIds?: string[];
+  /** Generated plugin API key to write into direct-route CLI configs. */
+  apiKeyId?: string | null;
 }
 
 export interface AddPluginProviderToCliResult {
@@ -1154,6 +1156,116 @@ export interface PluginModelRouterSettingsInput {
   loadBalancerStrategy: ModelRouterDefaultLoadBalancerStrategy;
   stickyMode: ModelRouterDefaultStickyMode;
   stickyTtlSecs: number;
+}
+
+// ---- plugin gateway API keys -----------------------------------------------
+
+/** Token and cost counters for one API key. Costs arrive as decimal strings. */
+export interface PluginApiKeyUsageSummary {
+  requestCount: number;
+  successCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  totalCostUsd: string;
+  lastUsedAt?: string | null;
+}
+
+/**
+ * One frontend-facing API key row. The plaintext secret is deliberately absent:
+ * it only leaves the backend on creation, rotation and the explicit reveal call.
+ */
+export interface PluginApiKeyView {
+  id: string;
+  name: string;
+  remark: string;
+  keyPrefix: string;
+  keyLast4: string;
+  keyPreview: string;
+  enabled: boolean;
+  /** Provider ids this key may use; empty means every channel. */
+  allowedChannelIds: string[];
+  /** Source IPs / CIDR networks this key may connect from; empty means any. */
+  allowedIps: string[];
+  createdAt: string;
+  updatedAt: string;
+  usage: PluginApiKeyUsageSummary;
+}
+
+/** `plugins_list_api_keys` payload: the global switch, network policy and keys. */
+export interface PluginApiKeyListResponse {
+  authEnabled: boolean;
+  items: PluginApiKeyView[];
+  /** Whether the gateway accepts non-local connections. */
+  allowRemote: boolean;
+  /** Global source IP / CIDR allowlist; empty means any remote address. */
+  allowedIps: string[];
+  gatewayRunning: boolean;
+  /** The gateway's current (or last saved) listen host. */
+  gatewayListenHost: string;
+  gatewayListenPort: number;
+  /** LAN addresses a client can use; filled only while `allowRemote` is on. */
+  lanAddresses: string[];
+}
+
+/** Creation / rotation response; the only place a plaintext secret appears. */
+export interface PluginApiKeyCreatedView {
+  item: PluginApiKeyView;
+  secretKey: string;
+}
+
+/** Selectable window of one key's usage detail. */
+export type PluginApiKeyUsageRange = 'today' | 'last_7_days' | 'last_30_days' | 'all';
+
+/** One grouped usage row, by model or by channel. */
+export interface PluginApiKeyUsageBreakdownRow {
+  /** Grouped model id or channel id. */
+  id: string;
+  label: string;
+  requestCount: number;
+  successCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  totalCostUsd: string;
+}
+
+/** `plugins_get_api_key_usage` payload. */
+export interface PluginApiKeyUsageDetail {
+  apiKeyId: string;
+  range: PluginApiKeyUsageRange | string;
+  summary: PluginApiKeyUsageSummary;
+  byModel: PluginApiKeyUsageBreakdownRow[];
+  byChannel: PluginApiKeyUsageBreakdownRow[];
+}
+
+export interface CreatePluginApiKeyInput {
+  name: string;
+  remark?: string;
+  allowedChannelIds?: string[];
+  /** Source IPs / CIDR networks; omit or pass `[]` for no extra restriction. */
+  allowedIps?: string[];
+  enabled?: boolean;
+}
+
+export interface UpdatePluginApiKeyInput {
+  id: string;
+  name?: string;
+  remark?: string;
+  allowedChannelIds?: string[];
+  /** `[]` clears a previously stored per-key allowlist. */
+  allowedIps?: string[];
+  enabled?: boolean;
+}
+
+/** `plugins_set_api_key_network_access` input; absent fields keep their value. */
+export interface SetPluginApiKeyNetworkAccessInput {
+  allowRemote?: boolean;
+  allowedIps?: string[];
 }
 
 /** One page of an installed, enabled plugin, joined with its plugin metadata. */
@@ -1652,6 +1764,60 @@ export const savePluginModelRouterSettings = (
   input: PluginModelRouterSettingsInput,
 ): Promise<PluginModelRouterSettings> =>
   invoke<PluginModelRouterSettings>('plugins_model_router_save_settings', { input });
+
+// ---- plugin gateway API keys -----------------------------------------------
+
+export const listPluginApiKeys = (): Promise<PluginApiKeyListResponse> =>
+  invoke<PluginApiKeyListResponse>('plugins_list_api_keys');
+
+export const getPluginApiKey = (id: string): Promise<PluginApiKeyView | null> =>
+  invoke<PluginApiKeyView | null>('plugins_get_api_key', { id });
+
+export const setPluginApiKeyAuthEnabled = (
+  enabled: boolean,
+): Promise<PluginApiKeyListResponse> =>
+  invoke<PluginApiKeyListResponse>('plugins_set_api_key_auth_enabled', { enabled });
+
+/**
+ * Toggle non-local (0.0.0.0) access and/or edit the global source IP allowlist.
+ * Turning remote access on/off also moves the gateway listener; a running
+ * gateway is hot-restarted by the backend.
+ */
+export const setPluginApiKeyNetworkAccess = (
+  input: SetPluginApiKeyNetworkAccessInput,
+): Promise<PluginApiKeyListResponse> =>
+  invoke<PluginApiKeyListResponse>('plugins_set_api_key_network_access', { input });
+
+export const createPluginApiKey = (
+  input: CreatePluginApiKeyInput,
+): Promise<PluginApiKeyCreatedView> =>
+  invoke<PluginApiKeyCreatedView>('plugins_create_api_key', { input });
+
+export const updatePluginApiKey = (
+  input: UpdatePluginApiKeyInput,
+): Promise<PluginApiKeyView> =>
+  invoke<PluginApiKeyView>('plugins_update_api_key', { input });
+
+export const setPluginApiKeyEnabled = (
+  id: string,
+  enabled: boolean,
+): Promise<PluginApiKeyView> =>
+  invoke<PluginApiKeyView>('plugins_set_api_key_enabled', { id, enabled });
+
+export const rotatePluginApiKey = (id: string): Promise<PluginApiKeyCreatedView> =>
+  invoke<PluginApiKeyCreatedView>('plugins_rotate_api_key', { id });
+
+export const deletePluginApiKey = (id: string): Promise<void> =>
+  invoke<void>('plugins_delete_api_key', { id });
+
+export const revealPluginApiKey = (id: string): Promise<string> =>
+  invoke<string>('plugins_reveal_api_key', { id });
+
+export const getPluginApiKeyUsage = (
+  id: string,
+  range?: PluginApiKeyUsageRange,
+): Promise<PluginApiKeyUsageDetail> =>
+  invoke<PluginApiKeyUsageDetail>('plugins_get_api_key_usage', { id, range });
 
 // ---- custom channels -------------------------------------------------------
 

@@ -36,6 +36,7 @@ aitoolbox cli list --json
 - 网关：`gateway status` / `gateway clis` → `engage` 或 `switch` → `gateway logs --only-failed`；停止前先 `restore`。原生会话与网关代理行疑似重复计数时，用 `gateway dedupe-diagnose [--cli <cliKey>] [--limit <1..=100>]` 做 L0 只读排查。
 - 已被网关接管的 CLI 不要手工 `restore` 再改供应商：直接 `provider update` / `provider apply` / `model add`，后端会恢复直连、写入、再按原模式重新接管。
 - 插件：`plugin install` → `plugin reload` → `plugin logs` / `plugin middleware` / `plugin accounts` → `plugin link-cli`；npm/GitHub 插件检查或升级用 `plugin update [id] [--check-only]`；中间件执行顺序用 `plugin reorder <id>...`（`#1` 最先执行）；渠道/账号模型测试的请求与回复留痕用 `plugin test-runs [--kind ...] [--target ...] [--failed]`。纯扩展（reader / tab / sandbox·event 任务）/ Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不进入 Bun 宿主签名，通常 0 重启且不中断在途流；Bun 确需重启时先最多等待 5 秒排空。`aiToolbox.tasks` 声明的 `runner: "host"` 任务只在到期/手动触发时按需调用 Bun。
+- 插件网关 API 密钥：`aitoolbox plugin api-keys list|get|auth|network|create|update|enable|disable|rotate|delete|usage` 管理桌面「插件 → API 密钥」工作台。验证默认关闭（网关不校验密钥）；`auth --enabled true` 打开后 `/plugin/<provider>` 路由必须携带有效 `sk-atb-...` 密钥。允许非本机访问用 `network --allow-remote true`：它**强绑定开启验证**（验证关闭时服务端在授权前 400），并把网关监听切到 `0.0.0.0:<port>`；关闭验证时后端会自动把 `allowRemote` 归零并切回 `127.0.0.1`。`--allow-ip` 设置全局来源 IP/CIDR 白名单，`create` / `update` 的 `--allow-ip` 设置单密钥白名单，`--clear-ips` 清空；回环连接始终豁免。非本机来源只能访问 `/plugin/*`，其他网关路由（普通 provider 路由、WebSocket 升级、MCP 端点）一律 403 `remote_route_forbidden`；控制面本身仍只绑定 `127.0.0.1`。创建/轮换只返回掩码预览，完整明文只在桌面端显示；`--channel` 限定密钥可用的渠道，`usage` 查看请求数/Token/费用。
 - 插件运行环境：`plugin settings`（Bun 路径、npm registry、是否跟随应用代理、自动更新开关/间隔、Reader 单文件上限/任务总超时/单步静默超时）、`plugin bun-status` / `plugin bun-ensure` / `plugin bun-probe <path>`、`plugin host-status` / `plugin host-restart`、`plugin pages`（自定义页面清单）。Reader 限额用 `--reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置：文件上限与任务总超时的 `0` 表示不限制（idle 超时仍兜底），idle 只接受 10–600 秒；保存后下一次同步或探测立即生效。单个文件超限/损坏只会让该文件失败，后续文件按需重建干净 worker（单作业最多 3 次），不会回退原生磁盘读取；单插件变更只取消该插件自己的 Reader worker。
 - 插件扩展与诊断：`plugin tools`（Provider 插件 `tool` 钩子导出的工具 + 网关 MCP 端点）、`plugin sync-tools-mcp`（同步到中央 MCP 管理，L1）、`plugin actions` / `plugin panels`（菜单动作与内嵌面板）、`plugin hooks`（异步 `magpie.hooks` 诊断）。
 - CLI Agent 插件（`magpie.agent`）：用 `sessions.roots` + `sessions.usage`（导出 `collectSessionUsage`）把全新 CLI 的会话浏览与用量采集接入；支持纯会话用量采集模式（省略 `config` / `files`，或在 `agent.ui` 写 `showTab: false`），不新增顶部 CLI Tab，但仍参与 Gateway 统计与 `agent:<id>` 筛选。动态 CLI 键为 `agent:<id>`，Gateway 统计/明细会按插件名称独立展示，可用 `aitoolbox gateway logs --cli agent:<id>` 精确筛选，卸载插件不删历史账本。日志加密或为专有格式时，可声明 `aiToolbox.readers` 并在 `supports[].tools` 中精确列出 `agent:<id>`，插件启用后自动接管会话浏览与用量采集；reader 出错不会回退原生磁盘。`collectSessionUsage` 支持 `cursor` / `pageSize` 分页（返回 `{ records, nextCursor?, done? }` 或兼容旧数组），整轮复用同一个 JS 模块与 Reader worker；宿主原语新增 `host.listFilesPage` 与 `host.readFileSlice`，文件对象带 `mtimeNanos`（十进制字符串）与 `stamp`，适合分段读取超大 JSONL。开发与字段细节见 `references/plugins.md` §7.5。
@@ -76,6 +77,7 @@ aitoolbox cli list --json
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
 | 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器）、插件定时任务（`aiToolbox.tasks`、`.task.js` 单文件脚本与内置编辑器、多渠道通知），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
+| 插件 API 密钥 | 为网关 `/plugin/<provider>` 路由生成可停用的 `sk-atb-...` 密钥：全局验证开关（默认关闭）、可选非本机访问（监听 `0.0.0.0`，强绑定验证）、全局与单密钥两级来源 IP/CIDR 白名单、限定渠道、按密钥统计请求数/Token/费用、轮换与删除；完整明文只在桌面端显示 | 插件中心 → API 密钥，或 `aitoolbox plugin api-keys` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
 | 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
 | 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖与模型发现/测试 | 插件中心的自定义渠道，或 `aitoolbox channel` |
@@ -94,6 +96,8 @@ aitoolbox plugin panels          # magpie.panels 内嵌面板
 aitoolbox plugin hooks           # 异步 magpie.hooks 诊断（calls/failures/avgMillis）
 aitoolbox plugin tasks list      # 定时任务列表（也是 get/runs/set/run/stop 的入口）
 aitoolbox plugin reorder <id>... # 设置插件/中间件执行顺序（L1，#1 最先执行）
+aitoolbox plugin api-keys list   # 网关 API 密钥：验证开关、非本机监听、IP 白名单、掩码预览与用量（L0）
+aitoolbox plugin api-keys network --allow-remote true --allow-ip 192.168.31.0/24  # 允许局域网访问（需先开启验证，L1）
 aitoolbox reader list            # 读取器、插件启用状态、运行时与精确目标状态（L0）
 aitoolbox reader probe --plugin-id <id> --reader-id <reader> --tool qodercli --source-kind transcript  # 只读探测（L1）
 aitoolbox reader runtime-probe node --path <PATH>  # 保存前验证 Node.js 可执行文件（L0）
@@ -171,7 +175,7 @@ http://127.0.0.1:37123
 
 Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI 风格客户端使用 `/v1` 或 `/v1/chat/completions`；Gemini 风格客户端使用 `/v1beta`。
 
-用 `aitoolbox` 时：`aitoolbox gateway status`、`aitoolbox gateway clis --json`、`aitoolbox gateway engage --cli codex --mode failover`、`aitoolbox gateway switch --cli codex --provider <id>`、`aitoolbox gateway logs --only-failed`。`gateway clis` 的 `mode`/`primaryProviderId`/`aggregate` 是当前接管的事实源；切换主 Provider 用 `switch`，不会丢 aggregate 配置。`stop` 前必须先 `restore` 所有被接管的 CLI。
+用 `aitoolbox` 时：`aitoolbox gateway status`、`aitoolbox gateway clis --json`、`aitoolbox gateway engage --cli codex --mode failover`、`aitoolbox gateway switch --cli codex --provider <id>`、`aitoolbox gateway logs --only-failed`。`gateway clis` 的 `mode`/`primaryProviderId`/`aggregate` 是当前接管的事实源；切换主 Provider 用 `switch`，不会丢 aggregate 配置。`stop` 前必须先 `restore` 所有被接管的 CLI。外部客户端直接调用 `/plugin/<provider>` 时，如果用户在「插件 → API 密钥」打开了验证，就必须带 `Authorization: Bearer sk-atb-...`（也接受 `x-api-key` / `api-key` 或 Gemini 风格 `?key=`）；密钥限定渠道时只能访问允许的渠道，停用的密钥一律 401。
 
 ### 3.3 官方账号切换与额度查看
 

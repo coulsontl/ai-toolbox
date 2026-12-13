@@ -2,6 +2,7 @@ export type PluginsPageTab =
   | 'installed'
   | 'accounts'
   | 'routes'
+  | 'api-keys'
   | 'personas'
   | 'tasks'
   | 'market'
@@ -34,6 +35,11 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
     key: 'routes',
     labelKey: 'plugins.page.tabs.routes',
     path: '/plugins/routes',
+  },
+  {
+    key: 'api-keys',
+    labelKey: 'plugins.page.tabs.apiKeys',
+    path: '/plugins/api-keys',
   },
   {
     key: 'personas',
@@ -97,6 +103,9 @@ export const getPluginsAccountsPath = (providerId?: string) => {
 
 /** Deep-link to the model routes tab. */
 export const getPluginsRoutesPath = () => getPluginsPathForTab('routes');
+
+/** Deep-link to the plugin gateway API keys tab. */
+export const getPluginsApiKeysPath = () => getPluginsPathForTab('api-keys');
 
 /** Deep-link to the prompt personas tab. */
 export const getPluginsPersonasPath = () => getPluginsPathForTab('personas');

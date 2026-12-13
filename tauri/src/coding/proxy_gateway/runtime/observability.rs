@@ -368,6 +368,7 @@ fn record_gateway_observability_inner(
                 first_token_ms: response.first_token_ms,
                 detail_file: None,
                 detail_offset: None,
+                api_key_id: response.api_key_id.clone(),
             },
             request_headers: None,
             request_body: None,

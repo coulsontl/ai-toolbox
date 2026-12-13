@@ -3977,7 +3977,7 @@ fn migrate_archived_rollup_app_type(
                         total_cost_usd, COALESCE(credits, 0)
                  FROM usage_daily_rollups
                  WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
-                   AND model = ?3 AND project_path = ?4",
+                   AND model = ?3 AND project_path = ?4 AND api_key_id = ''",
             )
             .map_err(|error| error.to_string())?;
         let mapped = stmt
@@ -4055,7 +4055,8 @@ fn migrate_archived_rollup_app_type(
             "DELETE FROM usage_daily_rollups
              WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
                AND model = ?3 AND project_path = ?4
-               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7",
+               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7
+               AND api_key_id = ''",
             params![
                 date,
                 old_app_type,
@@ -4076,7 +4077,8 @@ fn migrate_archived_rollup_app_type(
                  extra_tokens = ?14, total_cost_usd = ?15, credits = ?16
              WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
                AND model = ?3 AND project_path = ?4
-               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7",
+               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7
+               AND api_key_id = ''",
             params![
                 date,
                 old_app_type,
@@ -4104,7 +4106,8 @@ fn migrate_archived_rollup_app_type(
             "SELECT total_cost_usd FROM usage_daily_rollups
              WHERE date = ?1 AND app_type = ?2 AND provider_id = 'session'
                AND model = ?3 AND project_path = ?4
-               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7",
+               AND request_model = ?5 AND pricing_model = ?6 AND pricing_tier = ?7
+               AND api_key_id = ''",
             params![
                 date,
                 new_app_type,
@@ -4126,15 +4129,15 @@ fn migrate_archived_rollup_app_type(
     conn.execute(
         "INSERT INTO usage_daily_rollups (
             date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
-            project_path, request_count, success_count, input_tokens, output_tokens,
+            project_path, api_key_id, request_count, success_count, input_tokens, output_tokens,
             cache_read_tokens, cache_creation_tokens, total_cost_usd, avg_latency_ms,
             latency_sample_count, extra_tokens, credits
          ) VALUES (
             ?1, ?2, 'session', ?3, ?4, ?5, ?6,
-            ?7, ?8, ?8, ?9, ?10,
+            ?7, '', ?8, ?8, ?9, ?10,
             ?11, ?12, ?13, 0,
             0, ?14, ?15
-         ) ON CONFLICT(date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier)
+         ) ON CONFLICT(date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier, api_key_id)
          DO UPDATE SET
             request_count = usage_daily_rollups.request_count + excluded.request_count,
             success_count = usage_daily_rollups.success_count + excluded.success_count,

@@ -1747,6 +1747,10 @@ pub struct GatewayRequestLogSummary {
     pub detail_file: Option<String>,
     #[serde(default)]
     pub detail_offset: Option<u64>,
+    /// Generated plugin API key that authenticated this request. `None` on CLI
+    /// takeover routes and on requests served while key auth is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_id: Option<String>,
 }
 
 /// How a streaming gateway response actually ended for the client.

@@ -664,6 +664,7 @@ mod tests {
             first_token_ms: None,
             detail_file: None,
             detail_offset: None,
+            api_key_id: None,
         };
         let record = new_request_log_record(GatewayRequestLogDetail {
             privacy: None,

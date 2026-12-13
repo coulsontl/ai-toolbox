@@ -95,6 +95,17 @@ aitoolbox plugin tasks runs <id> [--limit 30]
 aitoolbox plugin tasks set <id> [--enable | --disable] [--cron <expr> | --interval <minutes>] [--timeout-secs <secs>]
 aitoolbox plugin tasks run <id>
 aitoolbox plugin tasks stop <id>
+aitoolbox plugin api-keys list
+aitoolbox plugin api-keys get <id>
+aitoolbox plugin api-keys auth --enabled true|false
+aitoolbox plugin api-keys network [--allow-remote true|false] [--allow-ip <IP_OR_CIDR>]... [--clear-ips]
+aitoolbox plugin api-keys create --name <name> [--remark <text>] [--channel <id>]... [--allow-ip <IP_OR_CIDR>]... [--disabled]
+aitoolbox plugin api-keys update <id> [--name <name>] [--remark <text>] [--channel <id>]... [--clear-channels] [--allow-ip <IP_OR_CIDR>]... [--clear-ips]
+aitoolbox plugin api-keys enable <id>
+aitoolbox plugin api-keys disable <id>
+aitoolbox plugin api-keys rotate <id>
+aitoolbox plugin api-keys delete <id>
+aitoolbox plugin api-keys usage <id> [--range today|last_7_days|last_30_days|all]
 ```
 
 - `plugin settings` 不带修改参数时是 GET，返回 `bunManualPath` / `npmRegistry` / `followAppProxy` / `providerAutoCheckin` / `readerRuntimes` / `readerMaxFileSizeMb` / `readerJobTimeoutSecs` / `readerIdleTimeoutSecs` / `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；带任一参数或 `--json-body` 时是 PUT，只更新传入字段（未传字段保留）。`--china-mirror true|false` 映射到 `https://registry.npmmirror.com` / `https://registry.npmjs.org`；`--clear-bun-path` 把 `bunManualPath` 置空，恢复自动探测。`--node-path <PATH>` / `--clear-node-path` 生成的补丁里 `readerRuntimes` 只含 `node` 一项；服务端按已存设置逐键合并，未提到的运行时保留。`readerRuntimes` 只接受 `node` / `bun` / `binary` 三个键，值为字符串或 `null`（空串同样清除），未知键或非字符串值返回 400。当前运行时解析读取 `node`；Bun 仍由 `bunManualPath` 与自动探测决定，`binary` reader 直接执行包内 entry。`lastAutoUpdateCheckAt` 由后端维护，`--json-body` 传入也不会覆盖；`autoUpdateIntervalHours` 由后端 clamp 到 1–720。
@@ -136,6 +147,9 @@ aitoolbox plugin tasks stop <id>
   }
   ```
 - 插件 Agent 的 `collectSessionUsage` 按 `{ records, nextCursor, done }` 分页采集（`cursor` 首轮 `null`、`pageSize` 当前固定 2000，单页硬上限 5000）：整轮复用同一个 JS 模块与 Reader worker，单页 15 秒、同步总预算 60 秒、重建预扫描 300 秒、最多 200 页。只读采集在网关写锁之外执行，不阻塞内置 CLI 或手动同步；后台 60 秒同步在上一轮插件采集未完成时只跳过插件部分。任一截断轮保持账本 `pending` 并在下次继续，不会推进水位。
+- `plugin api-keys` 管理插件网关 API 密钥（桌面「插件 → API 密钥」工作台）。验证**默认关闭**，关闭时网关的 `/plugin/<provider>` 路由不校验密钥；`auth --enabled true` 打开后，这些路由必须携带有效密钥。`list` / `get` / `usage` 是 L0；`auth`、`network`、`create`、`update`、`enable` / `disable` 是 L1；`rotate` / `delete` 是 L2。创建与轮换**永远不返回明文密钥**：CLI 只显示 `keyPreview`（如 `sk-atb-••••••••abcd`）并提示用户到桌面端查看/复制完整密钥；HTTP 响应同样只有脱敏后的 `item`。
+- **非本机访问与来源 IP 白名单是两套独立限制**：`network --allow-remote true` 把网关监听从 `127.0.0.1` 切到 `0.0.0.0`（运行中会热重启），`false` 切回回环；它**强绑定开启密钥验证**——当前 `authEnabled=false` 时服务端在授权弹窗前返回 400，不会先弹窗再失败。关闭密钥验证时后端会自动把 `allowRemote` 归零并切回 `127.0.0.1`。`network` 的 `--allow-remote` / `--allow-ip` / `--clear-ips` 至少给一个，否则本地退出码 2。`--allow-ip` 可重复，接受单个 IP 或 CIDR（如 `192.168.31.0/24`、`fd00::/8`，主机位会规范化为网络地址）；`--clear-ips` 清空全局白名单（空表示允许任意远程来源）。全局白名单作用于所有远程连接；每条密钥还可以有自己的 `--allow-ip` 白名单（`create` / `update`），为空表示不额外限制。**回环连接始终豁免**，两类白名单都不会把本机锁在外面。控制面本身仍只绑定 `127.0.0.1`，非本机访问只影响网关的 `/plugin/*` 路由；其他网关路由（包括 WebSocket 升级与 MCP 端点）对非本机来源一律返回 403 `remote_route_forbidden`。人类可读输出会展示 `allow remote`、当前监听地址（`0.0.0.0:<port>` / `127.0.0.1:<port>`）、全局白名单与局域网接入地址；单条密钥行显示 `ips=`。
+- `--channel <id>` 可重复或用逗号分隔，限定该密钥只能调用这些渠道（省略表示全部渠道）；`--clear-channels` 清空限制。被停用的密钥在验证开启时一律返回 401（不会泄露“未知 / 停用”的区别），调用未授权渠道返回 403；非本机来源不在全局白名单内或不在该密钥白名单内，均返回 403 `api_key_ip_forbidden`。`create --disabled` 直接创建停用密钥；`update` 至少给一个修改项，否则本地退出码 2。`usage --range` 支持 `today` / `last_7_days` / `last_30_days` / `all`（默认 `all`，未知值服务端 400），返回请求数、成功数、输入/输出/缓存 token、总费用与按模型/渠道的拆分。
 
 `link-cli` 的 JSON 与桌面「添加到 CLI」弹窗一致。`pluginSpec`、`providerId`、`cliKey` 必填，`displayName` 建议填写；URL 路径里的 provider 必须与 body 的 `providerId` 一致，否则 400：
 
@@ -494,9 +508,9 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
-- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -564,6 +578,16 @@ GET    /v1/plugins/tasks/:id/runs?limit=
 PATCH  /v1/plugins/tasks/:id
 POST   /v1/plugins/tasks/:id/run
 POST   /v1/plugins/tasks/:id/stop
+GET    /v1/plugins/api-keys
+POST   /v1/plugins/api-keys
+PUT    /v1/plugins/api-keys/auth
+PUT    /v1/plugins/api-keys/network
+GET    /v1/plugins/api-keys/:id
+PUT    /v1/plugins/api-keys/:id
+DELETE /v1/plugins/api-keys/:id
+PUT    /v1/plugins/api-keys/:id/enabled
+POST   /v1/plugins/api-keys/:id/rotate
+GET    /v1/plugins/api-keys/:id/usage?range=
 GET    /v1/plugins/bun
 POST   /v1/plugins/bun/ensure
 POST   /v1/plugins/bun/probe
@@ -613,7 +637,9 @@ DELETE /v1/plugins/:id?purgeData=true
 
 `PUT /v1/plugins/personas/order` 的 body 是 `{ "ids": ["id1", "id2", ...] }`，同样要求非空字符串数组；`POST /v1/plugins/personas/:id/push` 的 body 是 `{ "cliKeys": ["codex", ...] }`，必须是非空字符串数组。`PUT /v1/plugins/personas/:id` 是局部更新：未出现的 `name` / `description` / `body` 保留原值，路径里的 id 优先于 body 里的 `id`；`PUT /v1/plugins/persona-settings` 的 body 必须是 JSON 对象，只更新出现的字段；`applyTarget` 只接受 `gateway_only` / `gateway_and_prompts`，`syncPromptClis` 必须是字符串数组（去空白、去重保序）。
 
-`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers`、`tasks` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`reader-bindings` 已不再是保留命名空间（绑定概念已移除），会按普通插件 id 路由并返回 404。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。`tasks` 下只支持上表列出的 6 条路由，其余形状返回 404，已存在路径上的错误方法返回 405。
+`personas`、`persona-settings`、`model-routes`、`model-router`、`custom-channels`、`readers`、`tasks`、`api-keys` 是 `/v1/plugins/` 下的保留命名空间：路由层在通用插件 `:id` 匹配之前分发它们，即使 HTTP 方法不对也不会被当成插件 id。`reader-bindings` 已不再是保留命名空间（绑定概念已移除），会按普通插件 id 路由并返回 404。`test-runs` 同理，只有 `GET` 存在，写/删除会落到 404 或方法不允许。`tasks` 下只支持上表列出的 6 条路由，其余形状返回 404，已存在路径上的错误方法返回 405。`api-keys` 同样只支持上表列出的 10 条路由：`auth` 与 `network` 都是集合下的固定子路径，绝不会被当成密钥 id；其余三段路径是密钥 id。未知形状返回 404，已存在路径上的错误方法返回 405。
+
+`POST /v1/plugins/api-keys` 的 body 只接受 `name`（必填非空字符串）、`remark`、`allowedChannelIds`、`allowedIps`、`enabled`；`PUT /v1/plugins/api-keys/:id` 接受同样字段的任意子集（空对象、未知键、空 `name` 返回 400，`null` 表示保留原值）。`allowedIps` 是 IP/CIDR 字符串数组，条目不能为空，非法地址或前缀长度在授权前 400；合法条目会规范化为网络地址并去重。`PUT /v1/plugins/api-keys/auth` 与 `PUT /v1/plugins/api-keys/:id/enabled` 只接受 `{ "enabled": true|false }`；未知键、非布尔或缺字段在授权前 400。`PUT /v1/plugins/api-keys/network` 的 body 只接受 `allowRemote`（布尔）与 `allowedIps`（字符串数组），且至少提供一个；空对象、未知键、非布尔、非字符串数组、空串条目或非法 IP/CIDR 都在授权前 400。`allowRemote: true` 且当前 `authEnabled=false` 也在授权前返回 400（不会弹出审批窗）。审批通过后该路由把网关监听切到 `0.0.0.0`（`false` 切回 `127.0.0.1`，运行中热重启），返回与 `GET /v1/plugins/api-keys` 相同的列表响应（含 `allowRemote` / `allowedIps` / `gatewayRunning` / `gatewayListenHost` / `gatewayListenPort` / `lanAddresses`）。`GET /v1/plugins/api-keys/:id/usage?range=` 的 `range` 只接受 `today` / `last_7_days` / `last_30_days` / `all`（缺省 `all`，未知值 400）。修改、轮换、删除与用量查询都会先确认密钥存在（不存在返回 404）再进入授权；所有响应经过脱敏，创建/轮换只返回 `PluginApiKeyView`（`secretKey` 永不出现在 HTTP 响应中），也没有 reveal 端点。
 
 `POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400；省略 `toolKey`/`sourceKind` 时只做握手探测。提供目标时还必须通过 selector 正则与宿主能力矩阵（`transcript` 仅 `qodercli`/`qodercli_cn`/`claude`/`gemini`；`dynamic_model_labels` 仅 `qodercli`/`qodercli_cn`；动态 `agent:<id>` 仅 `transcript`，且 agent 必须已安装/启用并至少声明一个 `kind: "dir"` 的 session root），并且该 reader 必须**精确声明**该目标（通配不算），不支持的组合同样在授权前 400。`POST /v1/plugins/readers/runtime-probe` 是 L0 只读路由，body 只接受必填的 `runtime`（`node` / `bun`，大小写不敏感）与可选字符串 `path`；未知键、其他 runtime、非字符串 `path` 返回 400，不触发授权。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 

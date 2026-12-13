@@ -830,6 +830,36 @@ mod tests {
     }
 
     #[test]
+    fn api_key_view_metadata_survives_redaction_while_the_secret_is_masked() {
+        let mut value = json!({
+            "id": "key-1",
+            "apiKeyId": "key-1",
+            "authEnabled": true,
+            "keyPrefix": "sk-atb-",
+            "keyLast4": "abcd",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "secretKey": "sk-atb-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+            "allowedChannelIds": ["channel-a"],
+        });
+
+        redact_value(&mut value);
+
+        // Metadata the desktop and CLI render must stay readable.
+        assert_eq!(value["id"], "key-1");
+        assert_eq!(value["apiKeyId"], "key-1");
+        assert_eq!(value["authEnabled"], true);
+        assert_eq!(value["keyPrefix"], "sk-atb-");
+        assert_eq!(value["keyLast4"], "abcd");
+        assert_eq!(value["keyPreview"], "sk-atb-••••••••abcd");
+        assert_eq!(value["allowedChannelIds"][0], "channel-a");
+        // The plaintext secret is still a credential and gets masked.
+        assert_eq!(value["secretKey"], REDACTED);
+        assert!(!value
+            .to_string()
+            .contains("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"));
+    }
+
+    #[test]
     fn secret_header_names_cover_common_auth_spellings() {
         for name in [
             "Authorization",

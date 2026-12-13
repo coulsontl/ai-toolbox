@@ -343,6 +343,12 @@ pub fn save_plugin_settings(
         next.model_router_load_balancer_strategy = existing.model_router_load_balancer_strategy;
         next.model_router_sticky_mode = existing.model_router_sticky_mode;
         next.model_router_sticky_ttl_secs = existing.model_router_sticky_ttl_secs.clamp(60, 86400);
+        // Plugin API key authentication and the network policy are written by
+        // their own commands. The runtime settings form must never toggle
+        // them back with a stale save.
+        next.api_key_auth_enabled = existing.api_key_auth_enabled;
+        next.api_key_allow_remote = existing.api_key_allow_remote;
+        next.api_key_allowed_ips = existing.api_key_allowed_ips;
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
         // Reader limits are part of the runtime settings form. Normalize them
         // here so every writer (desktop, Control API, import) persists the same
@@ -413,6 +419,61 @@ pub fn set_model_router_settings(
         settings.model_router_load_balancer_strategy = load_balancer_strategy.to_string();
         settings.model_router_sticky_mode = sticky_mode.to_string();
         settings.model_router_sticky_ttl_secs = sticky_ttl_secs.clamp(60, 86400);
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )?;
+        Ok(settings)
+    })
+}
+
+/// Persist the global plugin API key authentication switch.
+///
+/// This is the only writer of `PluginSettings.api_key_auth_enabled`; the
+/// generic settings save preserves whatever is stored here. Disabling
+/// authentication also disables non-local access: an open gateway must never
+/// stay reachable from the LAN.
+pub fn set_api_key_auth_enabled(
+    db: &SqliteDbState,
+    enabled: bool,
+) -> Result<PluginSettings, String> {
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        settings.api_key_auth_enabled = enabled;
+        if !enabled {
+            settings.api_key_allow_remote = false;
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )?;
+        Ok(settings)
+    })
+}
+
+/// Persist the remote-access switch and its global source allowlist.
+///
+/// This is the only writer of `PluginSettings.api_key_allow_remote` and
+/// `PluginSettings.api_key_allowed_ips`. Every entry is validated and
+/// canonicalized before it is stored; a write with an invalid entry changes
+/// nothing.
+pub fn set_api_key_network_access(
+    db: &SqliteDbState,
+    allow_remote: bool,
+    allowed_ips: Vec<String>,
+) -> Result<PluginSettings, String> {
+    let allowed_ips =
+        crate::plugins::api_keys::ip_filter::normalize_and_validate_allowed_ips(&allowed_ips)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        settings.api_key_allow_remote = allow_remote;
+        settings.api_key_allowed_ips = allowed_ips;
         let value = record_to_value(&settings)?;
         db_put(
             conn,
@@ -1091,6 +1152,47 @@ mod tests {
         assert_eq!(saved.model_router_sticky_mode, "disabled");
         assert_eq!(saved.model_router_sticky_ttl_secs, 60);
         assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+    }
+
+    #[test]
+    fn api_key_network_settings_are_validated_and_survive_generic_saves() {
+        let db = test_db();
+        set_api_key_auth_enabled(&db, true).unwrap();
+        let saved = set_api_key_network_access(
+            &db,
+            true,
+            vec![" 192.168.31.3/24 ".to_string(), "fd00::/8".to_string()],
+        )
+        .unwrap();
+        assert!(saved.api_key_auth_enabled);
+        assert!(saved.api_key_allow_remote);
+        assert_eq!(saved.api_key_allowed_ips, vec!["192.168.31.0/24", "fd00::/8"]);
+
+        // An invalid entry rejects the whole write and changes nothing.
+        let error =
+            set_api_key_network_access(&db, true, vec!["not-an-ip".to_string()]).unwrap_err();
+        assert!(error.contains("not-an-ip"), "{error}");
+        let stored = get_plugin_settings(&db).unwrap();
+        assert!(stored.api_key_allow_remote);
+        assert_eq!(stored.api_key_allowed_ips, vec!["192.168.31.0/24", "fd00::/8"]);
+
+        // The runtime settings form must never clear the network policy.
+        let mut next = stored.clone();
+        next.api_key_allow_remote = false;
+        next.api_key_allowed_ips.clear();
+        next.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &next).unwrap();
+        assert!(saved.api_key_allow_remote);
+        assert_eq!(saved.api_key_allowed_ips, vec!["192.168.31.0/24", "fd00::/8"]);
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+
+        // Disabling authentication also disables remote access, but keeps the
+        // allowlist so re-enabling is a single toggle.
+        let saved = set_api_key_auth_enabled(&db, false).unwrap();
+        assert!(!saved.api_key_auth_enabled);
+        assert!(!saved.api_key_allow_remote);
+        assert_eq!(saved.api_key_allowed_ips, vec!["192.168.31.0/24", "fd00::/8"]);
+        assert_eq!(get_plugin_settings(&db).unwrap(), saved);
     }
 
     #[test]

@@ -11,12 +11,15 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
+import InlineNotice from '@/components/common/InlineNotice';
 import {
   addPluginProviderToCli,
+  listPluginApiKeys,
   listPluginCliTargets,
   MODEL_ROUTER_PROVIDER_ID,
   type AddPluginProviderToCliResult,
   type PluginAccountSummary,
+  type PluginApiKeyView,
   type PluginCliTarget,
   type PluginProviderRow,
 } from '@/services';
@@ -68,6 +71,11 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
   const [targets, setTargets] = React.useState<PluginCliTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = React.useState(false);
   const [targetsError, setTargetsError] = React.useState<string | null>(null);
+  const [apiKeys, setApiKeys] = React.useState<PluginApiKeyView[]>([]);
+  const [authEnabled, setAuthEnabled] = React.useState(false);
+  const [apiKeysLoading, setApiKeysLoading] = React.useState(false);
+  const [apiKeyId, setApiKeyId] = React.useState('');
+  const apiKeySelectionTouchedRef = React.useRef(false);
   const [selectedCliKeys, setSelectedCliKeys] = React.useState<string[]>([]);
   const [displayName, setDisplayName] = React.useState('');
   const [accountStrategy, setAccountStrategy] = React.useState<'auto_rotate' | 'single'>(
@@ -100,11 +108,44 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
     void loadTargets();
   }, [loadTargets, open]);
 
+  // Optional decoration: a failed key read only hides the selector and keeps
+  // the historical placeholder behaviour, so it never blocks the dialog.
+  React.useEffect(() => {
+    if (!open) {
+      return;
+    }
+    let disposed = false;
+    setApiKeysLoading(true);
+    listPluginApiKeys()
+      .then((response) => {
+        if (!disposed) {
+          setAuthEnabled(response.authEnabled);
+          setApiKeys(response.items);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setAuthEnabled(false);
+          setApiKeys([]);
+        }
+      })
+      .finally(() => {
+        if (!disposed) {
+          setApiKeysLoading(false);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [open]);
+
   React.useEffect(() => {
     if (!open || !provider) {
       return;
     }
     setSelectedCliKeys([]);
+    setApiKeyId('');
+    apiKeySelectionTouchedRef.current = false;
     setDisplayName(provider.name || provider.id);
     setAccountStrategy(
       provider.id === MODEL_ROUTER_PROVIDER_ID
@@ -149,6 +190,36 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
       ? accountStrategy
       : 'single';
   const showAccountStrategy = hasGatewayTarget && accounts.length > 1;
+
+  // Only enabled keys that may use this channel can be written into a
+  // direct-route CLI config; the backend rejects anything else. The model
+  // router checks restrictions against each upstream target instead, so any
+  // enabled key is eligible when the virtual router row is being added.
+  const availableApiKeys = React.useMemo(
+    () => (authEnabled && provider
+      ? apiKeys.filter((key) => key.enabled && (
+        provider.id === MODEL_ROUTER_PROVIDER_ID
+        || key.allowedChannelIds.length === 0
+        || key.allowedChannelIds.includes(provider.id)
+      ))
+      : []),
+    [apiKeys, authEnabled, provider],
+  );
+  const showApiKeySelector = hasDirectTarget && authEnabled;
+
+  React.useEffect(() => {
+    if (!open || !showApiKeySelector) {
+      return;
+    }
+    if (apiKeySelectionTouchedRef.current) {
+      return;
+    }
+    const firstKey = availableApiKeys[0];
+    if (firstKey) {
+      setApiKeyId(firstKey.id);
+      apiKeySelectionTouchedRef.current = true;
+    }
+  }, [availableApiKeys, open, showApiKeySelector]);
 
   const toggleTarget = (target: PluginCliTarget) => {
     if (!target.supported) {
@@ -223,6 +294,9 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
         accountStrategy: strategy,
         accountKey: strategy === 'single' ? accountKey : null,
         modelIds: provider.models.length > 0 ? selectedModelIds : undefined,
+        apiKeyId: target.mode === 'direct_plugin_route' && authEnabled
+          ? apiKeyId || null
+          : null,
       });
     }));
 
@@ -412,6 +486,45 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
                 </div>
               ) : null}
             </>
+          ) : null}
+
+          {showApiKeySelector ? (
+            <div className={styles.formFieldRow}>
+              <span className={styles.formLabel}>{t('plugins.addToCli.apiKey')}</span>
+              <div className={styles.formControl}>
+                <Select
+                  className={styles.formControlInput}
+                  value={apiKeyId}
+                  loading={apiKeysLoading}
+                  onChange={(value: string) => {
+                    apiKeySelectionTouchedRef.current = true;
+                    setApiKeyId(value);
+                  }}
+                  options={[
+                    {
+                      value: '',
+                      label: t('plugins.addToCli.apiKeyPlaceholder'),
+                    },
+                    ...availableApiKeys.map((key) => ({
+                      value: key.id,
+                      label: t('plugins.addToCli.apiKeyOption', {
+                        name: key.name,
+                        preview: key.keyPreview,
+                      }),
+                    })),
+                  ]}
+                />
+                <span className={styles.sectionHint}>
+                  {t('plugins.addToCli.apiKeyHint')}
+                </span>
+                {!apiKeysLoading && availableApiKeys.length === 0 ? (
+                  <InlineNotice
+                    type="warning"
+                    title={t('plugins.addToCli.apiKeyNone')}
+                  />
+                ) : null}
+              </div>
+            </div>
           ) : null}
 
           {hasDirectTarget && hasGatewayTarget ? (

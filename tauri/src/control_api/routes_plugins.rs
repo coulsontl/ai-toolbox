@@ -73,9 +73,9 @@ pub async fn dispatch(
     body: Value,
 ) -> ApiResult<Value> {
     // Reserved namespaces (`personas`, `persona-settings`, `model-routes`,
-    // `model-router`, `custom-channels`, `readers`) must be dispatched before
-    // every plugin `:id` arm; otherwise `GET /v1/plugins/personas` would be
-    // read as a plugin id.
+    // `model-router`, `custom-channels`, `readers`, `tasks`, `api-keys`) must
+    // be dispatched before every plugin `:id` arm; otherwise
+    // `GET /v1/plugins/api-keys` would be read as a plugin id.
     if super::routes_plugins_personas::is_persona_route(segments) {
         return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
     }
@@ -88,6 +88,10 @@ pub async fn dispatch(
     }
     if super::routes_plugins_tasks::is_task_route(segments) {
         return super::routes_plugins_tasks::dispatch(context, method, segments, query, &body).await;
+    }
+    if super::routes_plugins_api_keys::is_api_key_route(segments) {
+        return super::routes_plugins_api_keys::dispatch(context, method, segments, query, &body)
+            .await;
     }
     if let Some(route) = collection_route(method, segments) {
         return list_collection(context, route).await;
@@ -1050,6 +1054,7 @@ mod tests {
             account_strategy: PluginAccountStrategy::default(),
             account_key: None,
             model_ids: Vec::new(),
+            api_key_id: None,
         }
     }
 
@@ -1461,6 +1466,34 @@ mod tests {
         // An actual plugin id keeps flowing through the generic arms.
         let plugin = segments(&["plugins", "demo"]);
         assert!(!crate::control_api::routes_plugins_routing::is_routing_route(&plugin));
+        assert_eq!(collection_route(&Method::GET, &plugin), None);
+    }
+
+    #[test]
+    fn api_key_namespace_is_dispatched_before_plugin_ids() {
+        for parts in [
+            vec!["plugins", "api-keys"],
+            vec!["plugins", "api-keys", "auth"],
+            vec!["plugins", "api-keys", "key-1"],
+            vec!["plugins", "api-keys", "key-1", "usage"],
+        ] {
+            let segments = segments(&parts);
+            assert!(
+                crate::control_api::routes_plugins_api_keys::is_api_key_route(&segments),
+                "/{} must be a reserved api-keys path",
+                parts.join("/")
+            );
+            assert_eq!(
+                collection_route(&Method::GET, &segments),
+                None,
+                "/{} must not be a plugin collection route",
+                parts.join("/")
+            );
+        }
+
+        // An actual plugin id keeps flowing through the generic arms.
+        let plugin = segments(&["plugins", "api-key-tools"]);
+        assert!(!crate::control_api::routes_plugins_api_keys::is_api_key_route(&plugin));
         assert_eq!(collection_route(&Method::GET, &plugin), None);
     }
 

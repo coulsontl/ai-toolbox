@@ -2308,7 +2308,7 @@ fn v36_reserves_pricing_basis_and_renames_session_ledger() {
         assert_eq!(rows[1].3, "");
 
         // The dimensions are appended to the primary key so existing filters
-        // keep the same prefix.
+        // keep the same prefix. v40 appends the API key dimension last.
         let mut pk: Vec<(i64, String)> = conn
             .prepare("PRAGMA table_info(usage_daily_rollups)")
             .unwrap()
@@ -2331,6 +2331,7 @@ fn v36_reserves_pricing_basis_and_renames_session_ledger() {
                 "request_model",
                 "pricing_model",
                 "pricing_tier",
+                "api_key_id",
             ]
         );
 
@@ -3038,6 +3039,244 @@ fn v38_migration_adds_plugin_entity_to_a_real_v37_database() {
         )
         .unwrap();
     assert_eq!(installed_rows, 1, "the v38 row must survive a reopen");
+}
+
+/// v40 adds the plugin API key attribution: a nullable column on the detail
+/// table and a primary-key dimension on the rollup table. The fixture starts
+/// from a real file database at `user_version = 39` (v36 rollup shape, no
+/// `api_key_id` anywhere) so the rebuild path matches a released install.
+#[test]
+fn v40_migration_adds_api_key_attribution_to_a_real_v39_database() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("already-v39.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        initialize_connection(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_request_logs_api_key_created_at;
+             ALTER TABLE proxy_request_logs DROP COLUMN api_key_id;
+
+             CREATE TABLE usage_daily_rollups_v39 (
+                 date TEXT NOT NULL,
+                 app_type TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 request_model TEXT NOT NULL DEFAULT '',
+                 pricing_model TEXT NOT NULL DEFAULT '',
+                 pricing_tier TEXT NOT NULL DEFAULT '',
+                 project_path TEXT NOT NULL DEFAULT '',
+                 request_count INTEGER NOT NULL DEFAULT 0,
+                 success_count INTEGER NOT NULL DEFAULT 0,
+                 input_tokens INTEGER NOT NULL DEFAULT 0,
+                 output_tokens INTEGER NOT NULL DEFAULT 0,
+                 cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                 cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                 total_cost_usd TEXT NOT NULL DEFAULT '0',
+                 avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                 latency_sample_count INTEGER,
+                 extra_tokens INTEGER NOT NULL DEFAULT 0,
+                 credits REAL NOT NULL DEFAULT 0,
+                 PRIMARY KEY (date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier)
+             );
+             DROP TABLE usage_daily_rollups;
+             ALTER TABLE usage_daily_rollups_v39 RENAME TO usage_daily_rollups;
+             CREATE INDEX idx_usage_rollups_app_date ON usage_daily_rollups(app_type, date);
+             CREATE INDEX idx_usage_rollups_provider ON usage_daily_rollups(provider_id, app_type);
+             CREATE INDEX idx_usage_rollups_project ON usage_daily_rollups(project_path);
+
+             INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, usage_request_count,
+                  input_tokens, output_tokens, created_at)
+             VALUES ('legacy-keyless', 'provider-a', 'claude', 'model-a', 2, 100, 10, 1780000000);
+             INSERT INTO usage_daily_rollups (
+                 date, app_type, provider_id, model, request_model, pricing_model,
+                 pricing_tier, project_path, request_count, success_count, input_tokens,
+                 output_tokens, cache_read_tokens, cache_creation_tokens, total_cost_usd,
+                 avg_latency_ms, latency_sample_count, extra_tokens, credits
+             ) VALUES
+                 ('2026-05-18', 'claude', 'provider-a', 'model-a', 'req-model',
+                  'priced-model', 'tier-a', '/repo', 4, 3, 40, 12, 5, 2,
+                  '0.250000', 300, 4, 7, 1.5),
+                 ('2026-05-19', 'codex', 'provider-b', 'model-b', '', '', '',
+                  '', 2, 2, 20, 8, 0, 0, '0.100000', 200, NULL, 0, 0);
+             PRAGMA user_version = 39;",
+        )
+        .unwrap();
+    }
+
+    let db = SqliteDbState::open(path.clone()).unwrap();
+    db.with_conn(|conn| {
+        assert_eq!(
+            migrations::get_user_version(conn).unwrap(),
+            TARGET_SCHEMA_VERSION
+        );
+        assert_eq!(TARGET_SCHEMA_VERSION, 40);
+
+        // Detail rows keep their history and stay unattributed (`NULL`), which
+        // the usage queries read as "not recorded by an API key".
+        let (requests, input, api_key_id): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT usage_request_count, input_tokens, api_key_id
+                 FROM proxy_request_logs WHERE request_id = 'legacy-keyless'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(input, 100);
+        assert_eq!(api_key_id, None);
+
+        // Every pre-existing rollup row survives, keeps its reserved pricing
+        // dimensions, and joins the empty API key bucket.
+        let rows: Vec<(String, String, String, String, i64, String, f64)> = conn
+            .prepare(
+                "SELECT model, request_model, pricing_model, pricing_tier,
+                        request_count, total_cost_usd, credits
+                 FROM usage_daily_rollups WHERE api_key_id = '' ORDER BY model",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            (
+                "model-a".to_string(),
+                "req-model".to_string(),
+                "priced-model".to_string(),
+                "tier-a".to_string(),
+                4,
+                "0.250000".to_string(),
+                1.5
+            )
+        );
+        assert_eq!(rows[1].0, "model-b");
+        assert_eq!(rows[1].1, "");
+        assert_eq!(rows[1].6, 0.0);
+
+        // `api_key_id` is the ninth primary-key column, in the documented order.
+        let mut pk: Vec<(i64, String)> = conn
+            .prepare("PRAGMA table_info(usage_daily_rollups)")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(5)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        pk.retain(|(order, _)| *order > 0);
+        pk.sort();
+        assert_eq!(
+            pk.into_iter().map(|(_, name)| name).collect::<Vec<_>>(),
+            vec![
+                "date",
+                "app_type",
+                "provider_id",
+                "model",
+                "project_path",
+                "request_model",
+                "pricing_model",
+                "pricing_tier",
+                "api_key_id",
+            ]
+        );
+
+        // The same day/model now splits per key instead of collapsing into the
+        // empty bucket.
+        conn.execute(
+            "INSERT INTO usage_daily_rollups
+                 (date, app_type, provider_id, model, request_model, pricing_model,
+                  pricing_tier, project_path, api_key_id, request_count)
+             VALUES ('2026-05-18', 'claude', 'provider-a', 'model-a', 'req-model',
+                     'priced-model', 'tier-a', '/repo', 'key-1', 3)",
+            [],
+        )
+        .unwrap();
+        let split: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_daily_rollups
+                 WHERE date = '2026-05-18' AND model = 'model-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(split, 2);
+
+        // The rollup rebuild recreates all previous indexes plus the new one.
+        let indexes: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'usage_daily_rollups'
+                   AND name IN ('idx_usage_rollups_app_date',
+                                'idx_usage_rollups_provider',
+                                'idx_usage_rollups_project',
+                                'idx_usage_rollups_api_key_date')
+                 ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_usage_rollups_api_key_date",
+                "idx_usage_rollups_app_date",
+                "idx_usage_rollups_project",
+                "idx_usage_rollups_provider",
+            ]
+        );
+        let request_log_index: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_request_logs_api_key_created_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(request_log_index.contains("api_key_id"));
+        assert!(request_log_index.contains("created_at DESC"));
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+
+    // A repeated v40 (restored version marker or a partially applied upgrade)
+    // must not fold the key-scoped row back into the empty bucket.
+    let mut conn = Connection::open(&path).unwrap();
+    migrations::set_user_version(&conn, 39).unwrap();
+    migrations::run_all(&mut conn).unwrap();
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage_daily_rollups", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(total, 3);
+    let keyed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM usage_daily_rollups WHERE api_key_id = 'key-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(keyed, 1);
+    assert_eq!(
+        migrations::get_user_version(&conn).unwrap(),
+        TARGET_SCHEMA_VERSION
+    );
 }
 
 /// New JSONB tables must declare the JSONB-only CHECK, otherwise a migration

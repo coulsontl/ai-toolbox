@@ -27,7 +27,8 @@ use crate::coding::proxy_gateway::types::{GatewayCliKey, ProxyGatewaySettings};
 use crate::coding::proxy_gateway::usage_stats::{self, ResolvedModelPricingPerMillion};
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::coding::workbuddy_family::models_json::{
-    build_model_entry, entry_id, normalize_channel_base_url, ModelEntryInput, ModelsDocument,
+    build_model_entry, channel_key_of, entry_id, normalize_channel_base_url, ModelEntryInput,
+    ModelsDocument,
 };
 use crate::coding::zcode::types::{
     ZcodeMaxOutputTokensSpec, ZcodeModelInputFormat, ZcodeModelOptionSpecs, ZcodeModelProperties,
@@ -400,6 +401,10 @@ pub struct AddPluginProviderToCliInput {
     /// Empty means "every model the plugin provider exposes".
     #[serde(default)]
     pub model_ids: Vec<String>,
+    /// Generated plugin API key to write into direct-route CLI configs.
+    /// `None` keeps the historical `PLUGIN_API_KEY` placeholder.
+    #[serde(default)]
+    pub api_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1659,6 +1664,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
     display_name: &str,
     endpoint: &str,
     profiles: &[ResolvedCliModelProfile],
+    api_key: &str,
 ) -> Result<(), String> {
     let provider_key = format!("plugin-{provider_id}");
     match cli {
@@ -1668,7 +1674,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
             let provider = json!({
                 "name": display_name,
                 "npm": OPENCODE_PLUGIN_NPM,
-                "options": { "baseURL": endpoint, "apiKey": PLUGIN_API_KEY },
+                "options": { "baseURL": endpoint, "apiKey": api_key },
                 "models": opencode_model_map(profiles),
             });
             crate::coding::open_code::commands::upsert_opencode_plugin_provider(
@@ -1688,7 +1694,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
             let provider = json!({
                 "api": "openai-completions",
                 "baseUrl": endpoint,
-                "apiKey": PLUGIN_API_KEY,
+                "apiKey": api_key,
                 "models": openclaw_model_entries(profiles),
             });
             crate::coding::open_claw::commands::upsert_openclaw_provider_at(
@@ -1707,7 +1713,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                 json!({
                     "api": "openai-completions",
                     "baseUrl": endpoint,
-                    "apiKey": PLUGIN_API_KEY,
+                    "apiKey": api_key,
                     "models": pi_model_entries(profiles),
                 }),
             )
@@ -1721,7 +1727,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                 json!({
                     "api": "openai-completions",
                     "baseUrl": endpoint,
-                    "apiKey": PLUGIN_API_KEY,
+                    "apiKey": api_key,
                     "models": omp_model_entries(profiles),
                 }),
             )
@@ -1738,7 +1744,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "baseUrl": endpoint,
                     "models": pi_model_entries(profiles),
                 }),
-                Some(PLUGIN_API_KEY),
+                Some(api_key),
             )
         }
         FileCli::Hermes => {
@@ -1752,7 +1758,7 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                     "display_name": display_name,
                     "api_mode": "openai",
                     "base_url": endpoint,
-                    "api_key": PLUGIN_API_KEY,
+                    "api_key": api_key,
                     "models": hermes_model_map(profiles),
                 }),
             )
@@ -1771,19 +1777,33 @@ async fn upsert_plugin_file_provider<R: tauri::Runtime>(
                 }),
                 Some(DshCredentialInput {
                     ref_name: credential_ref,
-                    value: PLUGIN_API_KEY.to_string(),
+                    value: api_key.to_string(),
                 }),
             )
             .await
         }
         FileCli::Zcode => {
-            upsert_zcode_provider(db, provider_id, display_name, endpoint, profiles).await
+            upsert_zcode_provider(db, provider_id, display_name, endpoint, profiles, api_key).await
         }
         FileCli::Workbuddy => {
-            upsert_workbuddy_family_models(db, GatewayCliKey::Workbuddy, endpoint, profiles).await
+            upsert_workbuddy_family_models(
+                db,
+                GatewayCliKey::Workbuddy,
+                endpoint,
+                profiles,
+                api_key,
+            )
+            .await
         }
         FileCli::Codebuddy => {
-            upsert_workbuddy_family_models(db, GatewayCliKey::Codebuddy, endpoint, profiles).await
+            upsert_workbuddy_family_models(
+                db,
+                GatewayCliKey::Codebuddy,
+                endpoint,
+                profiles,
+                api_key,
+            )
+            .await
         }
     }
 }
@@ -1793,12 +1813,13 @@ fn zcode_settings(
     display_name: &str,
     endpoint: &str,
     profiles: &[ResolvedCliModelProfile],
+    api_key: &str,
 ) -> Value {
     json!({
         "providerId": format!("custom:plugin-{provider_id}"),
         "providerName": display_name,
         "config": {
-            "access": { "type": "api-key", "apiKey": PLUGIN_API_KEY },
+            "access": { "type": "api-key", "apiKey": api_key },
             "api": { "type": "openai-chat-completions", "baseUrl": endpoint },
         },
         "models": zcode_model_rows(profiles),
@@ -1812,6 +1833,7 @@ async fn upsert_zcode_provider(
     display_name: &str,
     endpoint: &str,
     profiles: &[ResolvedCliModelProfile],
+    api_key: &str,
 ) -> Result<(), String> {
     let path = crate::coding::zcode::commands::zcode_provider_config_path(db)?;
     let mut settings: ZcodeSettingsConfig = serde_json::from_value(zcode_settings(
@@ -1819,6 +1841,7 @@ async fn upsert_zcode_provider(
         display_name,
         endpoint,
         profiles,
+        api_key,
     ))
     .map_err(|error| format!("Invalid ZCode plugin provider config: {error}"))?;
     crate::coding::zcode::commands::project_zcode_provider_at(&path, &mut settings).await?;
@@ -1868,6 +1891,7 @@ async fn upsert_workbuddy_family_models(
     cli_key: GatewayCliKey,
     endpoint: &str,
     profiles: &[ResolvedCliModelProfile],
+    api_key: &str,
 ) -> Result<(), String> {
     crate::coding::workbuddy_family::ensure_models_file_direct(cli_key)?;
     let root = workbuddy_family_root(db, cli_key).await;
@@ -1875,14 +1899,14 @@ async fn upsert_workbuddy_family_models(
     // Drop models the plugin no longer exposes from this exact channel, so a
     // refresh mirrors the catalog instead of accumulating stale entries.
     let channel_base_url = normalize_channel_base_url(endpoint);
-    for entry in document.models_for_channel(&channel_base_url, PLUGIN_API_KEY) {
+    for entry in document.models_for_channel(&channel_base_url, api_key) {
         if let Some(model_id) = entry_id(&entry) {
             if !profiles.iter().any(|profile| profile.id == model_id) {
                 document.remove_model(&model_id);
             }
         }
     }
-    apply_workbuddy_models(&mut document, endpoint, profiles);
+    apply_workbuddy_models(&mut document, endpoint, profiles, api_key);
     document.save(&root)
 }
 
@@ -1892,6 +1916,7 @@ fn apply_workbuddy_models(
     document: &mut ModelsDocument,
     endpoint: &str,
     profiles: &[ResolvedCliModelProfile],
+    api_key: &str,
 ) {
     for profile in profiles {
         let supports_reasoning = profile.reasoning.unwrap_or(false);
@@ -1911,7 +1936,7 @@ fn apply_workbuddy_models(
             name: Some(&profile.name),
             vendor: Some("AI Toolbox Plugin"),
             base_url: endpoint,
-            api_key: Some(PLUGIN_API_KEY),
+            api_key: Some(api_key),
             max_input_tokens: positive(profile.context_limit),
             max_output_tokens: positive(profile.output_limit),
             // The preset's `temperature` is a boolean capability flag, while
@@ -1946,6 +1971,17 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
     let cli_key = match &agent {
         Some(agent) => agent.cli_key(),
         None => normalize_cli_key(&input.cli_key)?,
+    };
+    // A direct-route CLI must present the real key whenever the user selected
+    // one; the placeholder only satisfies CLIs that require a non-empty value.
+    let direct_api_key = match input
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => Some(super::api_keys::store::get_enabled_api_key(&db, id)?.key),
+        None => None,
     };
     // The built-in model router is not hosted by a Bun plugin, so it never
     // appears in the host's provider listing; its virtual row is derived from
@@ -2070,8 +2106,17 @@ pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
             route_records.as_deref(),
             file_cli_preset_npms(cli),
         );
-        upsert_plugin_file_provider(&app, &db, cli, &row.id, &display_name, &endpoint, &profiles)
-            .await?;
+        upsert_plugin_file_provider(
+            &app,
+            &db,
+            cli,
+            &row.id,
+            &display_name,
+            &endpoint,
+            &profiles,
+            direct_api_key.as_deref().unwrap_or(PLUGIN_API_KEY),
+        )
+        .await?;
         emit_file_cli_sync_events(&app, cli);
         "direct_plugin_route"
     };
@@ -2267,12 +2312,25 @@ async fn sync_file_provider_models<R: tauri::Runtime>(
             };
             let endpoint = plugin_direct_base_url(origin, plugin_provider_id);
             let root = workbuddy_family_root(db, cli_key).await;
-            let old = ModelsDocument::load(&root)?
-                .models_for_channel(&normalize_channel_base_url(&endpoint), PLUGIN_API_KEY)
+            let existing = ModelsDocument::load(&root)?;
+            let channel_base_url = normalize_channel_base_url(&endpoint);
+            // Preserve whatever credential the channel was added with. Without
+            // this a model refresh would silently replace a generated API key
+            // with the placeholder and start failing `401`s.
+            let api_key = existing
+                .models
+                .iter()
+                .find_map(|entry| {
+                    channel_key_of(entry)
+                        .and_then(|(url, key)| (url == channel_base_url).then_some(key))
+                })
+                .unwrap_or_else(|| PLUGIN_API_KEY.to_string());
+            let old = existing
+                .models_for_channel(&channel_base_url, &api_key)
                 .iter()
                 .filter_map(entry_id)
                 .collect();
-            upsert_workbuddy_family_models(db, cli_key, &endpoint, profiles).await?;
+            upsert_workbuddy_family_models(db, cli_key, &endpoint, profiles, &api_key).await?;
             Ok(old)
         }
         FileCli::Zcode => Ok(Vec::new()),
@@ -2697,6 +2755,7 @@ mod tests {
             account_strategy: PluginAccountStrategy::default(),
             account_key: None,
             model_ids: Vec::new(),
+            api_key_id: None,
         }
     }
 
@@ -2897,6 +2956,7 @@ mod tests {
             account_strategy: PluginAccountStrategy::default(),
             account_key: None,
             model_ids: Vec::new(),
+            api_key_id: None,
         }
     }
 
@@ -3349,6 +3409,7 @@ mod tests {
             account_strategy: PluginAccountStrategy::default(),
             account_key: None,
             model_ids: Vec::new(),
+            api_key_id: None,
         };
         let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
@@ -3793,6 +3854,7 @@ mod tests {
             &mut document,
             "http://127.0.0.1:37123/plugin/demo/v1",
             &sample_profiles(),
+            PLUGIN_API_KEY,
         );
         document.save(root).expect("save models.json");
 
@@ -3973,6 +4035,7 @@ mod tests {
             &mut document,
             "http://127.0.0.1:37123/plugin/demo/v1",
             &profiles,
+            PLUGIN_API_KEY,
         );
         document.save(dir.path()).expect("save models.json");
 

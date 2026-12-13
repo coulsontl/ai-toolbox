@@ -296,6 +296,8 @@ pub enum PluginEntityKind {
     ScheduledTask,
     /// The singleton scheduled-task notification settings record.
     TaskNotifySettings,
+    /// One generated gateway API key that can authenticate plugin routes.
+    ApiKey,
 }
 
 impl PluginEntityKind {
@@ -314,6 +316,7 @@ impl PluginEntityKind {
             Self::TaskScript => "task_script",
             Self::ScheduledTask => "scheduled_task",
             Self::TaskNotifySettings => "task_notify_settings",
+            Self::ApiKey => "api_key",
         }
     }
 }

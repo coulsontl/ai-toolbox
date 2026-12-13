@@ -186,6 +186,18 @@ pub async fn proxy_gateway_update_settings(
     if running {
         settings.enabled_on_startup = true;
     }
+    // Binding the wildcard address exposes the gateway to the LAN, which is
+    // only allowed while plugin API key authentication is on. Reject the save
+    // early instead of relying on the runtime fallback.
+    if settings.listen_host.trim() == "0.0.0.0" {
+        let plugin_settings = crate::plugins::store::get_plugin_settings(&sqlite_state)?;
+        if !plugin_settings.api_key_auth_enabled {
+            return Err(
+                "Cannot listen on 0.0.0.0 while plugin API key authentication is disabled. Enable plugin API key authentication first."
+                    .to_string(),
+            );
+        }
+    }
     let previous = settings::load_settings_from_sqlite_state(&sqlite_state)?;
     let saved = settings::save_settings(&sqlite_state, settings)?;
     let websocket_gate_changed = saved.codex_websocket_enabled != previous.codex_websocket_enabled;
@@ -1485,6 +1497,7 @@ mod tests {
                 first_token_ms: None,
                 detail_file: None,
                 detail_offset: None,
+                api_key_id: None,
             },
             request_headers: None,
             request_body: None,

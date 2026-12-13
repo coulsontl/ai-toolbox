@@ -13,6 +13,7 @@ pub mod agent_rt;
 pub mod agent_sessions;
 pub mod agent_tray;
 pub mod antigravity_accounts;
+pub mod api_keys;
 pub mod background_tasks;
 pub mod bun_host;
 pub mod bun_runtime;
@@ -54,6 +55,7 @@ use std::sync::Arc;
 use crate::db::SqliteDbState;
 use crate::http_client;
 
+use api_keys::ApiKeyRuntime;
 use bun_host::BunHost;
 use bun_runtime::BunRuntime;
 use gateway_bridge::PluginGatewayState;
@@ -78,6 +80,8 @@ pub struct PluginManager {
     agents: agent_rt::AgentRegistry,
     /// Prompt persona cache and the gateway rewrite hot-path gate.
     personas: PersonaRuntime,
+    /// Generated API keys and the gateway authentication hot-path gate.
+    api_keys: ApiKeyRuntime,
     /// Read-only source reader workers and their runtime resolution.
     readers: Arc<reader::ReaderManager>,
     /// Scheduled-task concurrency guard and dispatch loop.
@@ -109,6 +113,12 @@ impl PluginManager {
             // A broken persona record must not stop the whole plugin manager.
             log::warn!("Failed to initialize persona runtime: {error}");
         }
+        let api_keys = ApiKeyRuntime::new();
+        if let Err(error) = api_keys.refresh(&db) {
+            // Authentication starts disabled; a broken key row must not block
+            // plugin installs, and the next command refresh retries the read.
+            log::warn!("Failed to initialize the plugin API key runtime: {error}");
+        }
         let reader_log_host = host.clone();
         let reader_log: reader::worker::ReaderLogSink = Arc::new(
             move |source: &str, level: &str, message: &str| {
@@ -131,6 +141,7 @@ impl PluginManager {
             model_router: ModelRouterRuntime::new(),
             agents: agent_rt::AgentRegistry::default(),
             personas,
+            api_keys,
             readers,
             tasks: Arc::new(tasks::TaskScheduler::new()),
             page_server: Arc::new(PluginPageServer::new()),
@@ -176,6 +187,11 @@ impl PluginManager {
     /// Prompt persona cache shared by gateway requests and the tray.
     pub fn personas(&self) -> &PersonaRuntime {
         &self.personas
+    }
+
+    /// Generated API key table shared by the gateway and plugin commands.
+    pub fn api_keys(&self) -> &ApiKeyRuntime {
+        &self.api_keys
     }
 
     /// Read-only source reader workers and runtime resolution.
@@ -362,6 +378,18 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_extension_tray_trigger_item,
         // Built-in model router: routes, policy and endpoint
         model_router::plugins_model_routes_list,
+        // Gateway plugin API keys (DB v40, gateway authentication)
+        api_keys::commands::plugins_list_api_keys,
+        api_keys::commands::plugins_get_api_key,
+        api_keys::commands::plugins_set_api_key_auth_enabled,
+        api_keys::commands::plugins_set_api_key_network_access,
+        api_keys::commands::plugins_create_api_key,
+        api_keys::commands::plugins_update_api_key,
+        api_keys::commands::plugins_set_api_key_enabled,
+        api_keys::commands::plugins_rotate_api_key,
+        api_keys::commands::plugins_delete_api_key,
+        api_keys::commands::plugins_reveal_api_key,
+        api_keys::commands::plugins_get_api_key_usage,
         // User-defined custom channels (direct HTTP, no Bun host)
         custom_channels::plugins_list_custom_channels,
         custom_channels::plugins_create_custom_channel,

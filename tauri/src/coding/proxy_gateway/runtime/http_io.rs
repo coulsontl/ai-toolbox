@@ -349,6 +349,9 @@ pub(super) struct DebugHttpResponse {
     /// the gateway entrance. Observability finishes it after the row is
     /// written; dropping it earlier removes the live row.
     pub(super) live_request: Option<Arc<super::live_requests::LiveRequestGuard>>,
+    /// Generated plugin API key that authenticated the request, if any. Only
+    /// `/plugin/...` inference routes ever set it.
+    pub(super) api_key_id: Option<String>,
 }
 
 impl DebugHttpResponse {
@@ -692,6 +695,7 @@ pub(super) fn json_response(
         stream_terminal_delivered: false,
         observations: Default::default(),
         live_request: None,
+        api_key_id: None,
     }
 }
 
@@ -753,6 +757,7 @@ pub(super) fn empty_response(
         stream_terminal_delivered: false,
         observations: Default::default(),
         live_request: None,
+        api_key_id: None,
     }
 }
 
@@ -1611,6 +1616,7 @@ mod tests {
             stream_terminal_delivered: false,
             observations: Default::default(),
             live_request: None,
+            api_key_id: None,
             note: "streaming forwarded to provider id=provider-1 name=Provider One".to_string(),
         }
     }

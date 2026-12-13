@@ -428,7 +428,7 @@ pub fn record_request_summary(
                 detail_offset, route_name, method, path, upstream_status_code,
                 stream_outcome, error_category, attempt_count, total_attempt_count, reasoning_effort, transport, request_kind, usage_request_count,
                 service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
-                aux_task, aux_route_source
+                aux_task, aux_route_source, api_key_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -437,7 +437,7 @@ pub fn record_request_summary(
                 ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, 'proxy', ?26, ?27, ?28, ?29, ?30, ?31,
                 ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42,
-                ?43, ?44, ?45
+                ?43, ?44, ?45, ?46
             )"
         );
         let affected_rows = conn
@@ -492,6 +492,7 @@ pub fn record_request_summary(
                     native_tools_used,
                     summary.aux_task.map(|task| task.as_str()),
                     summary.aux_route_source,
+                    summary.api_key_id,
                 ],
             )
             .map_err(|error| format!("Failed to record proxy gateway request summary: {error}"))?;
@@ -2107,11 +2108,14 @@ pub(super) fn rollup_and_prune(conn: &Connection, retain_days: i64) -> Result<()
     transaction.execute(
         &format!(
             "INSERT OR REPLACE INTO usage_daily_rollups
-            (date, app_type, provider_id, model, project_path, request_count, success_count,
+            (date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+             project_path, api_key_id, request_count, success_count,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              total_cost_usd, avg_latency_ms, latency_sample_count, extra_tokens, credits)
          SELECT
-            agg.d, agg.app_type, agg.provider_id, agg.rollup_model, agg.project_path,
+            agg.d, agg.app_type, agg.provider_id, agg.rollup_model,
+            agg.request_model, agg.pricing_model, agg.pricing_tier,
+            agg.project_path, agg.api_key_id,
             COALESCE(old.request_count, 0) + agg.request_count,
             COALESCE(old.success_count, 0) + agg.success_count,
             COALESCE(old.input_tokens, 0) + agg.input_tokens,
@@ -2132,7 +2136,11 @@ pub(super) fn rollup_and_prune(conn: &Connection, retain_days: i64) -> Result<()
                    l.app_type,
                    l.provider_id,
                    {rollup_model_expr} AS rollup_model,
+                   '' AS request_model,
+                   '' AS pricing_model,
+                   '' AS pricing_tier,
                    COALESCE(l.project_path, '') AS project_path,
+                   COALESCE(l.api_key_id, '') AS api_key_id,
                    SUM(l.usage_request_count) AS request_count,
                    SUM(CASE WHEN (l.stream_outcome = 'completed' OR (l.stream_outcome IS NULL AND l.status_code >= 200 AND l.status_code < 400)) THEN l.usage_request_count ELSE 0 END) AS success_count,
                    COALESCE(SUM(l.input_tokens), 0) AS input_tokens,
@@ -2147,14 +2155,18 @@ pub(super) fn rollup_and_prune(conn: &Connection, retain_days: i64) -> Result<()
             FROM proxy_request_logs l
             WHERE l.created_at < ?1
               AND {usage_condition}
-            GROUP BY d, l.app_type, l.provider_id, rollup_model, project_path
+            GROUP BY d, l.app_type, l.provider_id, rollup_model, project_path, api_key_id
          ) agg
          LEFT JOIN usage_daily_rollups old
             ON old.date = agg.d
             AND old.app_type = agg.app_type
             AND old.provider_id = agg.provider_id
             AND old.model = agg.rollup_model
-            AND old.project_path = agg.project_path"
+            AND old.project_path = agg.project_path
+            AND old.request_model = agg.request_model
+            AND old.pricing_model = agg.pricing_model
+            AND old.pricing_tier = agg.pricing_tier
+            AND old.api_key_id = agg.api_key_id"
         ),
         [cutoff],
     )
@@ -3663,6 +3675,7 @@ pub fn request_log_detail_from_summary(
                         detail_offset: row
                             .get::<_, Option<i64>>(21)?
                             .map(|value| value.max(0) as u64),
+                        api_key_id: None,
                     },
                     request_headers: None,
                     request_body: None,
@@ -3997,6 +4010,7 @@ mod tests {
                 first_token_ms: None,
                 detail_file: None,
                 detail_offset: None,
+                api_key_id: None,
             },
             request_headers: Some(request_headers),
             request_body: Some(
@@ -5728,6 +5742,99 @@ mod tests {
         );
         assert!(!model_map.contains_key("unknown"));
         assert!(!model_map.contains_key(COMPACT_ROLLUP_MODEL));
+    }
+
+    #[test]
+    fn record_request_summary_persists_the_authenticating_api_key() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings {
+            log_retention_days: 0,
+            ..Default::default()
+        };
+        let mut keyed = make_detail("gw-keyed", "provider-a", 200, 10, 4);
+        keyed.summary.api_key_id = Some("key-1".to_string());
+        record_request_summary(&db, &settings, &keyed).expect("record keyed summary");
+        let keyless = make_detail("gw-keyless", "provider-a", 200, 10, 4);
+        record_request_summary(&db, &settings, &keyless).expect("record keyless summary");
+
+        db.with_conn(|conn| {
+            let keyed_id: Option<String> = conn
+                .query_row(
+                    "SELECT api_key_id FROM proxy_request_logs WHERE request_id = 'gw-keyed'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(keyed_id.as_deref(), Some("key-1"));
+            let keyless_id: Option<String> = conn
+                .query_row(
+                    "SELECT api_key_id FROM proxy_request_logs WHERE request_id = 'gw-keyless'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(keyless_id, None, "unattributed rows stay NULL, not ''");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rollup_and_prune_keeps_api_key_attribution() {
+        let db = test_db();
+        let old_created_at = Utc::now().timestamp() - 40 * 24 * 60 * 60;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, api_key_id
+                ) VALUES
+                ('old-key-a-1', 'provider-alpha', 'claude', 'model-x', 10, 5,
+                 '0.100000', 200, 200, ?1, 'key-a'),
+                ('old-key-a-2', 'provider-alpha', 'claude', 'model-x', 20, 10,
+                 '0.200000', 200, 200, ?1, 'key-a'),
+                ('old-key-b', 'provider-alpha', 'claude', 'model-x', 30, 15,
+                 '0.300000', 200, 200, ?1, 'key-b'),
+                ('old-keyless', 'provider-alpha', 'claude', 'model-x', 40, 20,
+                 '0.400000', 200, 200, ?1, NULL)",
+                [old_created_at],
+            )
+            .map_err(|error| error.to_string())?;
+            rollup_and_prune(conn, 30)
+        })
+        .expect("roll up keyed logs");
+
+        db.with_conn(|conn| {
+            let rows: Vec<(String, i64, i64, String)> = conn
+                .prepare(
+                    "SELECT api_key_id, request_count, success_count, total_cost_usd
+                     FROM usage_daily_rollups ORDER BY api_key_id",
+                )
+                .map_err(|error| error.to_string())?
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                rows,
+                vec![
+                    ("".to_string(), 1, 1, "0.4".to_string()),
+                    ("key-a".to_string(), 2, 2, "0.3".to_string()),
+                    ("key-b".to_string(), 1, 1, "0.3".to_string()),
+                ],
+                "each key keeps its own archived bucket"
+            );
+            let remaining: i64 = conn
+                .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())?;
+            assert_eq!(remaining, 0, "rolled-up detail rows are pruned");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

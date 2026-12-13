@@ -169,6 +169,41 @@ impl Default for ProxyGatewayManager {
     }
 }
 
+/// Never bind the wildcard host while plugin API key authentication is off.
+///
+/// The settings command already rejects that combination, but a hand-edited
+/// database or a stale in-memory snapshot must not expose every gateway route
+/// to the LAN. Falling back to loopback keeps the gateway usable locally.
+fn apply_remote_listen_fallback(
+    settings: &mut ProxyGatewaySettings,
+    db: Option<&SqliteDbState>,
+) {
+    if settings.listen_host.trim() != "0.0.0.0" {
+        return;
+    }
+    let auth_enabled = db
+        .and_then(|db| crate::plugins::store::get_plugin_settings(db).ok())
+        .is_some_and(|stored| stored.api_key_auth_enabled);
+    if auth_enabled {
+        return;
+    }
+    log::warn!(
+        "[proxy-gateway] refusing to listen on 0.0.0.0 while plugin API key authentication is disabled; falling back to 127.0.0.1"
+    );
+    settings.listen_host = "127.0.0.1".to_string();
+}
+
+/// Listen host persisted by the gateway settings or network-access commands.
+///
+/// A hot restart must bind the host that was just saved, not the address the
+/// running listener still reports. An unreadable or invalid record returns
+/// `None` so the caller can fall back to the running host.
+fn load_persisted_listen_host(db: &SqliteDbState) -> Option<String> {
+    super::settings::load_settings_from_sqlite_state(db)
+        .ok()
+        .and_then(|settings| super::listen::validate_listen_host(&settings.listen_host).ok())
+}
+
 impl ProxyGatewayManager {
     pub(crate) fn set_privacy_model_store(
         &mut self,
@@ -232,9 +267,10 @@ impl ProxyGatewayManager {
     /// Hot-restart the running gateway runtime.
     ///
     /// Unlike stop, this does not enforce CLI takeover preflight and does not
-    /// change CLI manifests. It rebuilds the listener/runtime context, keeps the
-    /// previous listen host/port when possible, and resets blocking runtime state
-    /// such as model health cooldowns, provider cache, and side stores.
+    /// change CLI manifests. It rebinds the port the runtime is currently using
+    /// (so CLI origins do not drift) while honoring the listen host persisted in
+    /// the database, and resets blocking runtime state such as model health
+    /// cooldowns, provider cache, and side stores.
     pub fn restart_with_context(
         &mut self,
         db: SqliteDbState,
@@ -267,11 +303,15 @@ impl ProxyGatewayManager {
             .as_ref()
             .map(|runtime| runtime.live_settings())
             .unwrap_or_else(|| self.last_settings.clone());
-        let listen_host = self
+        let running_listen_host = self
             .runtime
             .as_ref()
             .map(|runtime| runtime.listen_host.clone())
             .unwrap_or_else(|| live_settings.listen_host.clone());
+        // The running listener still reports the old address; bind the host the
+        // settings/network-access commands just persisted so switching between
+        // 127.0.0.1 and 0.0.0.0 takes effect on hot restart.
+        let listen_host = load_persisted_listen_host(&db).unwrap_or(running_listen_host);
         let listen_port = self
             .runtime
             .as_ref()
@@ -280,13 +320,16 @@ impl ProxyGatewayManager {
 
         // Keep the user's original port_auto_select in live settings. Only the
         // restart bind path forces the current port so CLI origins do not drift.
-        let restart_settings = ProxyGatewaySettings {
-            listen_host: listen_host.clone(),
+        let mut restart_settings = ProxyGatewaySettings {
+            listen_host,
             listen_port,
             ..live_settings
         };
+        // The running listener may still be wildcard while authentication was
+        // just disabled; never rebind it open.
+        apply_remote_listen_fallback(&mut restart_settings, Some(&db));
         let bind_settings = ProxyGatewaySettings {
-            listen_host,
+            listen_host: restart_settings.listen_host.clone(),
             listen_port,
             port_auto_select: false,
             ..restart_settings.clone()
@@ -350,6 +393,12 @@ impl ProxyGatewayManager {
         if self.runtime.is_some() {
             return Ok(self.status());
         }
+
+        let mut settings = settings;
+        apply_remote_listen_fallback(&mut settings, context.db.as_ref());
+        // The context was built from the original settings; publish the values
+        // actually used to bind so the host guard and health registry agree.
+        context.adopt_bind_settings(settings.clone());
 
         let bound = match bind_gateway_listener(&settings) {
             Ok(bound) => bound,
@@ -831,6 +880,18 @@ impl GatewayRuntimeContext {
         Ok(true)
     }
 
+    /// Publish the settings the listener was actually bound with.
+    ///
+    /// `start_internal` may downgrade a wildcard host when API key
+    /// authentication is off; the runtime snapshot must match the real bind so
+    /// the host guard and health registry behave consistently.
+    fn adopt_bind_settings(&self, settings: ProxyGatewaySettings) {
+        if let Ok(mut guard) = self.settings.write() {
+            *guard = settings.clone();
+        }
+        self.update_health_settings(settings);
+    }
+
     fn update_health_settings(&self, settings: ProxyGatewaySettings) {
         if let Some(registry) = self.health_registry.as_ref() {
             if let Ok(mut registry) = registry.lock() {
@@ -1034,19 +1095,24 @@ async fn handle_connection(
     handle_connection_with_body_limit(stream, context, MAX_REQUEST_BODY_BYTES).await
 }
 
-/// Whether a gateway connection came from this machine. `Ipv4Addr::is_loopback`
-/// does not see the IPv4-mapped IPv6 form (`::ffff:127.0.0.1`), so check both.
-fn peer_is_loopback(stream: &TokioTcpStream) -> bool {
+/// Read the peer address of one gateway connection.
+///
+/// IPv4-mapped IPv6 (`::ffff:192.168.31.3`) is unwrapped so every later check
+/// sees the IPv4 form the user configured.
+fn peer_ip_addr(stream: &TokioTcpStream) -> Option<IpAddr> {
     stream
         .peer_addr()
-        .map(|addr| match addr.ip() {
-            IpAddr::V4(ip) => ip.is_loopback(),
-            IpAddr::V6(ip) => {
-                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
-            }
-        })
-        // A peer address that cannot be read is not proven local.
-        .unwrap_or(false)
+        .ok()
+        .map(|addr| crate::plugins::api_keys::unmap_ip(addr.ip()))
+}
+
+/// Whether a gateway connection came from this machine.
+///
+/// `Ipv4Addr::is_loopback` does not see the IPv4-mapped IPv6 form
+/// (`::ffff:127.0.0.1`), so the allowlist helper checks both. A peer address
+/// that cannot be read is not proven local.
+fn peer_is_loopback(stream: &TokioTcpStream) -> bool {
+    peer_ip_addr(stream).is_some_and(crate::plugins::api_keys::is_loopback_ip)
 }
 
 async fn handle_connection_with_body_limit(
@@ -1164,6 +1230,24 @@ async fn handle_connection_with_body_limit(
     }
 
     if websocket::is_upgrade_request(&request) {
+        // WebSocket upgrades only exist on provider routes, which stay
+        // loopback-only. Rejecting them here closes the path that would
+        // otherwise bypass the HTTP route guard.
+        if !peer_is_loopback(stream) {
+            let mut response = json_response(
+                403,
+                "Forbidden",
+                json!({
+                    "error": "remote_route_forbidden",
+                    "message": "Only authenticated /plugin/* routes are accessible from non-local addresses.",
+                }),
+                "remote_access",
+                None,
+                "rejected a non-local WebSocket upgrade",
+            );
+            response.error_category = Some("remote_route_forbidden".to_string());
+            return write_response(stream, &mut response, started_instant, &settings).await;
+        }
         return websocket::handle_upgrade_with_limit(stream, request, context, max_body_bytes)
             .await;
     }
@@ -1180,8 +1264,10 @@ async fn handle_connection_with_body_limit(
             // The plugin tools MCP endpoint executes local tools, so routing
             // needs to know whether this connection really came from this
             // machine.
+            let peer_ip = peer_ip_addr(stream);
             let gateway_options = GatewayRequestOptions {
-                is_loopback_peer: peer_is_loopback(stream),
+                is_loopback_peer: peer_ip.is_some_and(crate::plugins::api_keys::is_loopback_ip),
+                peer_ip,
                 live_request: live_request.clone(),
                 ..GatewayRequestOptions::default()
             };
@@ -1533,6 +1619,7 @@ mod tests {
     use crate::coding::proxy_gateway::cli_proxy::manifest::CliProxyManifest;
     use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
     use crate::coding::proxy_gateway::request_log;
+    use crate::coding::proxy_gateway::settings::{load_settings_from_sqlite_state, save_settings};
     use crate::coding::proxy_gateway::types::{
         GatewayProxyMode, ProviderModelHealthKey, ProxyGatewayRequestLogListInput,
     };
@@ -1911,6 +1998,107 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
         assert!(manager.last_settings.port_auto_select);
 
         manager.stop().expect("stop gateway");
+    }
+
+    #[test]
+    fn restart_rebinds_between_loopback_and_wildcard_when_settings_change() {
+        let port = next_available_port();
+        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let app_dir = tempfile::tempdir().expect("temp app dir");
+        let paths = ProxyGatewayPaths::new(app_dir.path());
+        let mut manager = ProxyGatewayManager::default();
+
+        manager
+            .start_with_context(
+                ProxyGatewaySettings {
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: port,
+                    ..ProxyGatewaySettings::default()
+                },
+                db.clone(),
+                paths.clone(),
+            )
+            .expect("start gateway on loopback");
+        assert_eq!(manager.status().listen_host, "127.0.0.1");
+        assert!(manager
+            .health_check_address()
+            .expect("loopback listener address")
+            .ip()
+            .is_loopback());
+
+        // The network-access command enables auth first, then persists the
+        // wildcard host; the running gateway is still bound to loopback.
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).expect("enable api key auth");
+        let mut persisted = load_settings_from_sqlite_state(&db).expect("load settings");
+        persisted.listen_host = "0.0.0.0".to_string();
+        persisted.listen_port = port;
+        save_settings(&db, persisted).expect("save wildcard settings");
+
+        let wildcard_status = manager
+            .restart_with_context(db.clone(), paths.clone())
+            .expect("restart on wildcard");
+        assert_eq!(wildcard_status.listen_port, Some(port));
+        assert_eq!(wildcard_status.listen_host, "0.0.0.0");
+        assert_eq!(
+            wildcard_status.base_url.as_deref(),
+            Some(format!("http://127.0.0.1:{port}").as_str()),
+            "local clients must keep the loopback base URL"
+        );
+        assert_eq!(manager.last_settings.listen_host, "0.0.0.0");
+        let wildcard_addr = manager
+            .health_check_address()
+            .expect("wildcard listener address");
+        assert_eq!(wildcard_addr.port(), port);
+        assert!(wildcard_addr.ip().is_unspecified());
+
+        // Keeping auth on, switching back to loopback must be honored too.
+        let mut persisted = load_settings_from_sqlite_state(&db).expect("reload settings");
+        persisted.listen_host = "127.0.0.1".to_string();
+        persisted.listen_port = port;
+        save_settings(&db, persisted).expect("save loopback settings");
+
+        let loopback_status = manager
+            .restart_with_context(db, paths)
+            .expect("restart on loopback");
+        assert_eq!(loopback_status.listen_port, Some(port));
+        assert_eq!(loopback_status.listen_host, "127.0.0.1");
+        assert_eq!(
+            loopback_status.base_url.as_deref(),
+            Some(format!("http://127.0.0.1:{port}").as_str())
+        );
+        assert_eq!(manager.last_settings.listen_host, "127.0.0.1");
+        let loopback_addr = manager
+            .health_check_address()
+            .expect("loopback listener address");
+        assert_eq!(loopback_addr.port(), port);
+        assert!(loopback_addr.ip().is_loopback());
+
+        manager.stop().expect("stop gateway");
+    }
+
+    #[test]
+    fn apply_remote_listen_fallback_enforces_loopback_when_auth_disabled() {
+        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let wildcard_settings = || ProxyGatewaySettings {
+            listen_host: "0.0.0.0".to_string(),
+            ..ProxyGatewaySettings::default()
+        };
+
+        // Auth is off by default: a persisted wildcard host must not bind open.
+        let mut disabled = wildcard_settings();
+        apply_remote_listen_fallback(&mut disabled, Some(&db));
+        assert_eq!(disabled.listen_host, "127.0.0.1");
+
+        // With authentication on the wildcard host is preserved.
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).expect("enable api key auth");
+        let mut enabled = wildcard_settings();
+        apply_remote_listen_fallback(&mut enabled, Some(&db));
+        assert_eq!(enabled.listen_host, "0.0.0.0");
+
+        // Without a database we cannot prove auth is on, so stay on loopback.
+        let mut without_db = wildcard_settings();
+        apply_remote_listen_fallback(&mut without_db, None);
+        assert_eq!(without_db.listen_host, "127.0.0.1");
     }
 
     #[test]
@@ -3756,6 +3944,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
                 provider_override_id: Some(provider_id),
                 disable_health_mutation: true,
                 is_loopback_peer: true,
+                peer_ip: None,
                 live_request: None,
             },
         ));
@@ -3827,6 +4016,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             stream_terminal_delivered: terminal_delivered,
             observations: Default::default(),
             live_request: None,
+            api_key_id: None,
         }
     }
 
