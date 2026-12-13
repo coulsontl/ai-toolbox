@@ -31,6 +31,8 @@
     "omoNative": "OmO",
     "workbuddy": "WorkBuddy",
     "codebuddy": "CodeBuddy",
+    "skills": "Skills",
+    "mcp": "MCP",
     "plugins": "插件"
   },
   "providerBilling": {
@@ -1771,9 +1773,14 @@
       "keepComputerAwakeFailed": "未能应用保持电脑运行设置：{{error}}"
     },
     "tabVisibility": {
-      "hint": "选择在顶部标签栏中显示的模块，拖拽调整编码工具排序",
+      "hint": "选择在顶部标签栏中显示的模块，拖拽调整模块排序，可收起不常用的右侧入口",
       "codingTabs": "左侧",
       "otherModules": "右侧",
+      "collapsedModules": "收起",
+      "collapsedEmpty": "暂无已显示的右侧模块",
+      "collapsedHint": "仅上方已显示的右侧模块可选择收起；开启后在顶栏默认折叠，点击 « 一键展开",
+      "expandCollapsedToolbar": "展开已收起模块 ({{count}})",
+      "collapseExpandedToolbar": "收起模块",
       "sort": "排序",
       "pluginTabHint": "由插件提供，无法在此关闭，点击前往「插件」管理停用或卸载",
       "pluginsEntryHiddenHint": "请先在下方右侧开启「插件」入口，再前往插件管理停用或卸载"

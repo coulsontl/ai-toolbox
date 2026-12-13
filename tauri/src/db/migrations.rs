@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 40;
+pub const TARGET_SCHEMA_VERSION: i32 = 41;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -274,6 +274,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 40 {
         run_migration_step(conn, 40, migrate_v40)?;
+    }
+    if current_version < 41 {
+        run_migration_step(conn, 41, migrate_v41)?;
     }
 
     Ok(())
@@ -2184,6 +2187,73 @@ fn migrate_v40(conn: &Connection) -> Result<(), String> {
     .map_err(|error| format!("Failed to rebuild usage rollups for the API key dimension: {error}"))
 }
 
+/// v41: existing installations should see the Skills and MCP pages by default.
+///
+/// Like v39, `normalize_visible_tabs_order` only upgrades lists that exactly
+/// match a historical default; a user who ever reordered or hid tabs kept a
+/// custom list without these pages, so they stayed hidden after the upgrade.
+/// Insert the missing keys once, in front of `gateway` (the current default
+/// position, falling back to the later pages). This stays a DB migration rather
+/// than an adapter rule so a user who turns the switches off afterwards keeps
+/// them off — the migration runs only once per database.
+///
+/// An empty list is a deliberate "hide everything" choice and is left alone.
+fn migrate_v41(conn: &Connection) -> Result<(), String> {
+    let raw_tabs: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data, '$.visible_tabs') FROM settings WHERE id = 'app'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read visible tabs for v41: {error}"))?
+        .flatten();
+    let Some(raw_tabs) = raw_tabs else {
+        return Ok(());
+    };
+    let Ok(mut tabs) = serde_json::from_str::<Vec<String>>(&raw_tabs) else {
+        return Ok(());
+    };
+    if tabs.is_empty() {
+        return Ok(());
+    }
+
+    let missing_tabs: Vec<&str> = ["skills", "mcp"]
+        .into_iter()
+        .filter(|tab| !tabs.iter().any(|existing| existing == tab))
+        .collect();
+    if missing_tabs.is_empty() {
+        return Ok(());
+    }
+
+    let insert_at = tabs
+        .iter()
+        .position(|tab| tab == "gateway")
+        .or_else(|| tabs.iter().position(|tab| tab == "plugins"))
+        .or_else(|| tabs.iter().position(|tab| tab == "image"))
+        .or_else(|| tabs.iter().position(|tab| tab == "ssh"))
+        .unwrap_or(tabs.len());
+    // Reverse order so the final list reads "skills" then "mcp".
+    for missing_tab in missing_tabs.into_iter().rev() {
+        tabs.insert(insert_at, missing_tab.to_string());
+    }
+
+    let serialized = serde_json::to_string(&tabs)
+        .map_err(|error| format!("Failed to serialize visible tabs for v41: {error}"))?;
+
+    // `jsonb_set` (not `json_set`) keeps the `settings.data` CHECK constraint
+    // (`json_valid(data, 4)`) satisfied; `json_set` would return TEXT.
+    conn.execute(
+        "UPDATE settings
+         SET data = jsonb_set(data, '$.visible_tabs', jsonb(?1)), updated_at = ?2
+         WHERE id = 'app'",
+        params![serialized, chrono::Utc::now().to_rfc3339()],
+    )
+    .map_err(|error| format!("Failed to add skills/mcp to visible tabs: {error}"))?;
+
+    Ok(())
+}
+
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {
     for (model_id, display_name, input, output, cache_read, cache_creation) in MODEL_PRICING_SEED {
         conn.execute(
@@ -2429,5 +2499,96 @@ mod tests {
             )
             .expect("create settings");
         migrate_v39(&empty_conn).expect("missing settings row must not fail the migration");
+    }
+
+    #[test]
+    fn migrate_v41_adds_skills_and_mcp_to_a_custom_tab_order() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(&conn, serde_json::json!(["claudecode", "codex", "gateway"]));
+
+        migrate_v41(&conn).expect("first migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["claudecode", "codex", "skills", "mcp", "gateway"]
+        );
+
+        // A rerun must not duplicate the tabs.
+        migrate_v41(&conn).expect("second migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["claudecode", "codex", "skills", "mcp", "gateway"]
+        );
+    }
+
+    #[test]
+    fn migrate_v41_adds_only_the_missing_tab() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(&conn, serde_json::json!(["codex", "skills", "gateway"]));
+
+        migrate_v41(&conn).expect("migration");
+        assert_eq!(
+            read_visible_tabs(&conn),
+            vec!["codex", "skills", "mcp", "gateway"]
+        );
+
+        // A list that already has both pages is left untouched.
+        let both_conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(&both_conn, serde_json::json!(["mcp", "skills", "codex"]));
+        migrate_v41(&both_conn).expect("migration");
+        assert_eq!(
+            read_visible_tabs(&both_conn),
+            vec!["mcp", "skills", "codex"]
+        );
+    }
+
+    #[test]
+    fn migrate_v41_keeps_empty_and_missing_visible_tabs() {
+        // An empty list is a deliberate "hide everything" choice, not "use the
+        // default".
+        let empty_conn = Connection::open_in_memory().expect("open in-memory database");
+        settings_with_visible_tabs(&empty_conn, serde_json::json!([]));
+        migrate_v41(&empty_conn).expect("migration");
+        assert!(read_visible_tabs(&empty_conn).is_empty());
+
+        // A settings row without the key must stay untouched.
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE settings (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL CHECK (json_valid(data, 4)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .expect("create settings");
+        conn.execute(
+            "INSERT INTO settings (id, data, created_at, updated_at)
+             VALUES ('app', jsonb(?1), 'now', 'now')",
+            params![serde_json::json!({ "other": true }).to_string()],
+        )
+        .expect("insert settings");
+        migrate_v41(&conn).expect("missing visible_tabs must not fail the migration");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(data, '$.visible_tabs') FROM settings WHERE id = 'app'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read visible tabs");
+        assert_eq!(raw, None);
+
+        // A database without the settings row at all is equally a no-op.
+        let empty_db = Connection::open_in_memory().expect("open in-memory database");
+        empty_db
+            .execute_batch(
+                "CREATE TABLE settings (
+                    id TEXT PRIMARY KEY,
+                    data BLOB NOT NULL CHECK (json_valid(data, 4)),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .expect("create settings");
+        migrate_v41(&empty_db).expect("missing settings row must not fail the migration");
     }
 }

@@ -123,6 +123,10 @@ interface SettingsState extends KeepAwakeSettingsState {
 
   // Tab visibility settings
   visibleTabs: string[];
+  /** Right-side toolbar entries collapsed by default. */
+  collapsedToolbarTabs: string[];
+  /** User-dragged right-side toolbar order; empty means the platform default. */
+  rightToolbarOrder: string[];
 
   // Sidebar visibility settings
   sidebarHiddenByPage: SidebarHiddenByPage;
@@ -182,6 +186,14 @@ interface SettingsState extends KeepAwakeSettingsState {
   setReceiveBetaUpdates: (enabled: boolean) => Promise<void>;
   setUpdateGithubMirror: (mirror: string) => Promise<void>;
   setVisibleTabs: (tabs: string[]) => Promise<void>;
+  setCollapsedToolbarTabs: (tabs: string[]) => Promise<void>;
+  setRightToolbarOrder: (order: string[]) => Promise<void>;
+  /**
+   * Save visibility and collapsed entries in one settings write. Hiding a
+   * right-side entry must also drop its collapsed mark; two concurrent full
+   * saves could otherwise overwrite each other.
+   */
+  setToolbarTabVisibility: (visibleTabs: string[], collapsedToolbarTabs: string[]) => Promise<void>;
   setSidebarHidden: (page: SidebarPageKey, hidden: boolean) => Promise<void>;
   setOpencodeAllowClearAppliedOhMyConfig: (enabled: boolean) => Promise<void>;
   setOpencodeUseLegacyOhMyConfig: (enabled: boolean) => Promise<void>;
@@ -282,6 +294,8 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   receiveBetaUpdates: false,
   updateGithubMirror: '',
   visibleTabs: defaultSettings.visible_tabs,
+  collapsedToolbarTabs: defaultSettings.collapsed_toolbar_tabs,
+  rightToolbarOrder: defaultSettings.right_toolbar_order,
   sidebarHiddenByPage: normalizeSidebarHiddenByPage(),
   opencodeAllowClearAppliedOhMyConfig: false,
   opencodeUseLegacyOhMyConfig: false,
@@ -333,6 +347,8 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         receiveBetaUpdates: settings.receive_beta_updates ?? false,
         updateGithubMirror: settings.update_github_mirror ?? '',
         visibleTabs: settings.visible_tabs ?? defaultSettings.visible_tabs,
+        collapsedToolbarTabs: settings.collapsed_toolbar_tabs ?? [],
+        rightToolbarOrder: settings.right_toolbar_order ?? [],
         sidebarHiddenByPage: normalizeSidebarHiddenByPage(settings.sidebar_hidden_by_page),
         opencodeAllowClearAppliedOhMyConfig: settings.opencode_allow_clear_applied_oh_my_config ?? false,
         opencodeUseLegacyOhMyConfig: settings.opencode_use_legacy_oh_my_config ?? false,
@@ -550,6 +566,40 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
     const newSettings: AppSettings = {
       ...currentSettings,
       visible_tabs: tabs,
+    };
+    await saveSettings(newSettings);
+  },
+
+  setCollapsedToolbarTabs: async (tabs) => {
+    set({ collapsedToolbarTabs: tabs });
+
+    const currentSettings = await getSettings();
+    const newSettings: AppSettings = {
+      ...currentSettings,
+      collapsed_toolbar_tabs: tabs,
+    };
+    await saveSettings(newSettings);
+  },
+
+  setRightToolbarOrder: async (order) => {
+    set({ rightToolbarOrder: order });
+
+    const currentSettings = await getSettings();
+    const newSettings: AppSettings = {
+      ...currentSettings,
+      right_toolbar_order: order,
+    };
+    await saveSettings(newSettings);
+  },
+
+  setToolbarTabVisibility: async (visibleTabs, collapsedToolbarTabs) => {
+    set({ visibleTabs, collapsedToolbarTabs });
+
+    const currentSettings = await getSettings();
+    const newSettings: AppSettings = {
+      ...currentSettings,
+      visible_tabs: visibleTabs,
+      collapsed_toolbar_tabs: collapsedToolbarTabs,
     };
     await saveSettings(newSettings);
   },

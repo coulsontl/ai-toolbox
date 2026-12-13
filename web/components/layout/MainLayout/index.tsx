@@ -1,14 +1,16 @@
 import React from 'react';
-import { Tabs } from 'antd';
+import { Tabs, Tooltip } from 'antd';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { RobotOutlined, SettingOutlined } from '@ant-design/icons';
+import { ChevronsLeft } from 'lucide-react';
 import { platform } from '@tauri-apps/plugin-os';
 import { takePendingTrayNavigation } from '@/services';
 import { MODULES, type SubTab } from '@/constants';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import { resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
+import { partitionRightToolbarItems, resolveRightToolbarOrder } from '@/utils/toolbarCollapse';
 import { useAppStore, useSettingsStore } from '@/stores';
 import { useThemeStore } from '@/stores/themeStore';
 import { WSLStatusIndicator } from '@/features/settings/components/WSLStatusIndicator';
@@ -75,7 +77,7 @@ const MainLayout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { setCurrentModule, setCurrentSubTab, currentSubTab } = useAppStore();
-  const { visibleTabs } = useSettingsStore();
+  const { visibleTabs, collapsedToolbarTabs, rightToolbarOrder } = useSettingsStore();
   const { resolvedTheme } = useThemeStore();
   const { config, status, loadError } = useWSLSync();
   const { config: sshConfig, status: sshStatus } = useSSHSync();
@@ -88,6 +90,9 @@ const MainLayout: React.FC = () => {
   const [wslModalOpen, setWslModalOpen] = React.useState(false);
   // SSH modal state
   const [sshModalOpen, setSSHModalOpen] = React.useState(false);
+  // The collapsed toolbar group starts closed on every mount/open; the expanded
+  // state is a transient interaction and is deliberately not persisted.
+  const [collapsedToolbarExpanded, setCollapsedToolbarExpanded] = React.useState(false);
 
   // Tray clicks and scheduled-task triggers for extension plugins are emitted
   // while this window may still be navigating to /workbench. Keep one
@@ -176,6 +181,8 @@ const MainLayout: React.FC = () => {
   const isGatewayVisible = visibleTabs.includes('gateway');
   const isPluginsVisible = visibleTabs.includes('plugins');
   const isImageVisible = visibleTabs.includes('image');
+  const isSkillsVisible = visibleTabs.includes('skills');
+  const isMcpVisible = visibleTabs.includes('mcp');
   // The browser toolbar entry stays gated by `visibleTabs`. It is off by
   // default: the tab is opt-in.
   const isMiniBrowserVisible = visibleTabs.includes('miniBrowser');
@@ -322,6 +329,104 @@ const MainLayout: React.FC = () => {
     navigate(subTabs[0]?.path ?? '/settings', { replace: true });
   }, [isMiniBrowserPage, isMiniBrowserVisible, navigate, subTabs]);
 
+  React.useEffect(() => {
+    if (!isSkillsPage || isSkillsVisible) {
+      return;
+    }
+
+    navigate(subTabs[0]?.path ?? '/settings', { replace: true });
+  }, [isSkillsPage, isSkillsVisible, navigate, subTabs]);
+
+  React.useEffect(() => {
+    if (!isMcpPage || isMcpVisible) {
+      return;
+    }
+
+    navigate(subTabs[0]?.path ?? '/settings', { replace: true });
+  }, [isMcpPage, isMcpVisible, navigate, subTabs]);
+
+  // Right-side entries follow the user's saved drag order, falling back to the
+  // platform default. Only entries that actually render take part in the
+  // collapse split, so a collapsed key for a hidden entry never reserves space
+  // or creates a toggle button.
+  const rightToolbarNodeByKey = new Map<string, React.ReactNode>();
+  if (visibleTabs.includes('ssh') && sshConfig && sshStatus) {
+    rightToolbarNodeByKey.set(
+      'ssh',
+      <SSHStatusIndicator
+        enabled={sshConfig.enabled}
+        status={
+          sshStatus.lastSyncStatus === 'success'
+            ? 'success'
+            : sshStatus.lastSyncStatus === 'error'
+              ? 'error'
+              : 'idle'
+        }
+        onClick={() => window.dispatchEvent(new CustomEvent('open-ssh-settings'))}
+      />,
+    );
+  }
+  if (visibleTabs.includes('wsl') && isWindows) {
+    rightToolbarNodeByKey.set(
+      'wsl',
+      <WSLStatusIndicator
+        enabled={config?.enabled ?? false}
+        status={
+          loadError || status?.lastSyncStatus === 'error'
+            ? 'error'
+            : status?.lastSyncStatus === 'success'
+              ? 'success'
+              : 'idle'
+        }
+        wslAvailable={status?.wslAvailable ?? false}
+        onClick={() => window.dispatchEvent(new CustomEvent('open-wsl-settings'))}
+      />,
+    );
+  }
+  if (isSkillsVisible) {
+    rightToolbarNodeByKey.set('skills', <SkillsButton />);
+  }
+  if (isMcpVisible) {
+    rightToolbarNodeByKey.set('mcp', <McpButton />);
+  }
+  if (isMiniBrowserVisible) {
+    rightToolbarNodeByKey.set('miniBrowser', <MiniBrowserButton />);
+  }
+  if (isGatewayVisible) {
+    rightToolbarNodeByKey.set('gateway', <GatewayButton />);
+  }
+  if (isPluginsVisible) {
+    rightToolbarNodeByKey.set('plugins', <PluginsButton />);
+  }
+  if (isImageVisible) {
+    rightToolbarNodeByKey.set('image', <ImageButton />);
+  }
+
+  const rightToolbarItems: Array<{ key: string; node: React.ReactNode }> = [];
+  for (const key of resolveRightToolbarOrder(isWindows, rightToolbarOrder)) {
+    const node = rightToolbarNodeByKey.get(key);
+    if (node) {
+      rightToolbarItems.push({ key, node });
+    }
+  }
+
+  const { collapsed: collapsedToolbarItems, pinned: pinnedToolbarItems } =
+    partitionRightToolbarItems(rightToolbarItems, collapsedToolbarTabs);
+
+  // Opening the app always starts collapsed. When the last collapsed entry is
+  // removed (hidden or un-collapsed in Settings), drop back to the closed state.
+  React.useEffect(() => {
+    if (collapsedToolbarItems.length === 0) {
+      setCollapsedToolbarExpanded(false);
+    }
+  }, [collapsedToolbarItems.length]);
+
+  const collapsedToolbarToggleLabel = collapsedToolbarExpanded
+    ? t('settings.tabVisibility.collapseExpandedToolbar')
+    : t('settings.tabVisibility.expandCollapsedToolbar', {
+        count: collapsedToolbarItems.length,
+      });
+
   const handleTabChange = (key: string) => {
     const tab = subTabs.find((t) => t.key === key);
     if (tab) {
@@ -419,79 +524,44 @@ const MainLayout: React.FC = () => {
 
             {/* Right - Actions */}
             <div className={styles.actionsArea} style={{ WebkitAppRegion: 'no-drag' } as any}>
-              {/* SSH status indicator (all platforms) */}
-              {visibleTabs.includes('ssh') && sshConfig && sshStatus && (
+              {/* Collapsed entries expand leftward from the fixed toggle button.
+                  Hidden content is inert so it cannot receive keyboard focus. */}
+              {collapsedToolbarItems.length > 0 && (
                 <>
-                  <SSHStatusIndicator
-                    enabled={sshConfig.enabled}
-                    status={
-                      sshStatus.lastSyncStatus === 'success'
-                        ? 'success'
-                        : sshStatus.lastSyncStatus === 'error'
-                          ? 'error'
-                          : 'idle'
-                    }
-                    onClick={() => window.dispatchEvent(new CustomEvent('open-ssh-settings'))}
-                  />
+                  <div
+                    className={`${styles.collapsedGroup} ${collapsedToolbarExpanded ? styles.collapsedGroupExpanded : ''}`}
+                    aria-hidden={!collapsedToolbarExpanded}
+                    inert={!collapsedToolbarExpanded ? true : undefined}
+                  >
+                    {collapsedToolbarItems.map((item, index) => (
+                      <React.Fragment key={item.key}>
+                        {index > 0 && <div className={styles.actionsDivider} />}
+                        {item.node}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                  <Tooltip title={collapsedToolbarToggleLabel}>
+                    <button
+                      type="button"
+                      className={`${styles.collapsedToggle} ${collapsedToolbarExpanded ? styles.collapsedToggleExpanded : ''}`}
+                      aria-expanded={collapsedToolbarExpanded}
+                      aria-label={collapsedToolbarToggleLabel}
+                      onClick={() => setCollapsedToolbarExpanded((expanded) => !expanded)}
+                    >
+                      <ChevronsLeft size={16} className={styles.collapsedToggleIcon} />
+                    </button>
+                  </Tooltip>
                   <div className={styles.actionsDivider} />
                 </>
               )}
 
-              {/* WSL status indicator (Windows only) */}
-              {visibleTabs.includes('wsl') && isWindows && (
-                <>
-                  <WSLStatusIndicator
-                    enabled={config?.enabled ?? false}
-                    status={
-                      loadError || status?.lastSyncStatus === 'error'
-                        ? 'error'
-                        : status?.lastSyncStatus === 'success'
-                        ? 'success'
-                        : 'idle'
-                    }
-                    wslAvailable={status?.wslAvailable ?? false}
-                    onClick={() => window.dispatchEvent(new CustomEvent('open-wsl-settings'))}
-                  />
+              {/* Always-pinned right-side entries */}
+              {pinnedToolbarItems.map((item) => (
+                <React.Fragment key={item.key}>
+                  {item.node}
                   <div className={styles.actionsDivider} />
-                </>
-              )}
-
-              {/* Skills button */}
-              <SkillsButton />
-              <div className={styles.actionsDivider} />
-
-              {/* MCP button */}
-              <McpButton />
-              <div className={styles.actionsDivider} />
-
-              {/* Embedded browser (relay dashboards / API balance) */}
-              {isMiniBrowserVisible && (
-                <>
-                  <MiniBrowserButton />
-                  <div className={styles.actionsDivider} />
-                </>
-              )}
-
-              {isGatewayVisible && (
-                <>
-                  <GatewayButton />
-                  <div className={styles.actionsDivider} />
-                </>
-              )}
-
-              {isPluginsVisible && (
-                <>
-                  <PluginsButton />
-                  <div className={styles.actionsDivider} />
-                </>
-              )}
-
-              {isImageVisible && (
-                <>
-                  <ImageButton />
-                  <div className={styles.actionsDivider} />
-                </>
-              )}
+                </React.Fragment>
+              ))}
 
               {/* Settings button */}
               <div

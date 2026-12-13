@@ -74,7 +74,7 @@
 
 .tabVisibilityRow {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 16px;
 }
 
@@ -83,6 +83,30 @@
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
+  /* Left / Right / Collapse share one label column across both locales. */
+  min-width: 56px;
+  /* Center the label against the first 26px chip row when rows wrap/tall. */
+  padding-top: 3px;
+}
+
+/* The collapse row is a second-level setting under the visible right-side row. */
+.tabVisibilityCollapsedSection {
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--color-border-secondary);
+}
+
+.tabVisibilityCollapsedContent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tabVisibilityCollapsedHint {
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .sortableChipList {

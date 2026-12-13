@@ -7,7 +7,7 @@
 ## Source of Truth
 
 - 插件列表、自定义市场源、Bun 运行时状态、宿主状态、中间件性能统计、Provider 列表（含持久化 `optionValues`）与账号摘要全部以后端 `plugins_*` Tauri 命令（封装在 `web/services/pluginsApi.ts`）为准，前端不自行持久化插件配置或凭据。
-- 顶栏「插件」入口可见性由全局 `visibleTabs` 的 `'plugins'` 键决定（设置页「模块显示」位于右侧 `OTHER_TABS`，不进 `CODING_TABS`，也不进 WSL/SSH runtime 同步集合）。隐藏入口仅隐藏 UI 并从 `/plugins*` 重定向，不卸载、不停用任何插件。
+- 顶栏「插件」入口可见性由全局 `visibleTabs` 的 `'plugins'` 键决定（设置页「模块显示」位于右侧 `defaultRightTabs` / `orderedRightTabs`，不进 `CODING_TABS`，也不进 WSL/SSH runtime 同步集合）。隐藏入口仅隐藏 UI 并从 `/plugins*` 重定向，不卸载、不停用任何插件。
 - CLI 卡片识别插件来源的唯一纯函数源是 `web/features/coding/shared/gateway/providerProtocol.ts`（`getPluginProviderRef` / `isPluginBackedProvider` / `extractPluginProviderIdFromUrl` / `isPluginRoutedProvider`）与 `web/features/coding/shared/plugins/pluginCardMeta.ts`。
 
 ## 核心设计决策（Why）
@@ -80,7 +80,7 @@
 
 ## 跨模块依赖
 
-- 依赖 `@/services/pluginsApi`、`MainLayout` 顶栏动作区、`routeConfig` KeepAlive 路由、`settingsStore.visibleTabs` 与 `GeneralSettingsPage` `OTHER_TABS`。
+- 依赖 `@/services/pluginsApi`、`MainLayout` 顶栏动作区、`routeConfig` KeepAlive 路由、`settingsStore.visibleTabs` 与 `GeneralSettingsPage` 的右侧模块列表。
 - 与 `web/features/coding/shared/`（`providerCardVariants`、`providerCardView`、`ProviderListSection`、`gateway/providerProtocol.ts`）双向协同；后端运行契约见 `tauri/src/plugins/AGENTS.md`。
 
 ## 最小验证

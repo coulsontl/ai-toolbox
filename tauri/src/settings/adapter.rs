@@ -71,6 +71,14 @@ pub fn from_db_value(value: Value) -> AppSettings {
                 "wsl",
             ],
         )),
+        // No hardcoded allowlist: the frontend decides which module keys are
+        // collapsible, and unknown keys must survive the round trip so a newly
+        // added module can persist its collapsed state before the backend
+        // list catches up.
+        collapsed_toolbar_tabs: get_string_array(&value, "collapsed_toolbar_tabs", &[]),
+        // Empty means "built-in default order"; no allowlist filtering so a
+        // module key the backend does not know yet still round-trips.
+        right_toolbar_order: get_string_array(&value, "right_toolbar_order", &[]),
         sidebar_hidden_by_page: get_sidebar_hidden_by_page(&value),
         opencode_allow_clear_applied_oh_my_config: get_bool(
             &value,
@@ -398,6 +406,32 @@ fn normalize_visible_tabs_order(tabs: Vec<String>) -> Vec<String> {
         "ssh",
         "wsl",
     ];
+    // Snapshot of the default list immediately before the Skills and MCP pages
+    // were added to the default tab set.
+    const PRE_SKILLS_MCP_DEFAULT_VISIBLE_TABS: &[&str] = &[
+        "opencode",
+        "claudecode",
+        "claudedesktop",
+        "codex",
+        "grok",
+        "geminicli",
+        "antigravity",
+        "zcode",
+        "kimi",
+        "openclaw",
+        "pi",
+        "oh_my_pi",
+        "omo_native",
+        "hermes",
+        "dsh",
+        "workbuddy",
+        "codebuddy",
+        "gateway",
+        "plugins",
+        "image",
+        "ssh",
+        "wsl",
+    ];
     const CURRENT_DEFAULT_VISIBLE_TABS: &[&str] = &[
         "opencode",
         "claudecode",
@@ -416,6 +450,8 @@ fn normalize_visible_tabs_order(tabs: Vec<String>) -> Vec<String> {
         "dsh",
         "workbuddy",
         "codebuddy",
+        "skills",
+        "mcp",
         "gateway",
         "plugins",
         "image",
@@ -506,6 +542,7 @@ fn normalize_visible_tabs_order(tabs: Vec<String>) -> Vec<String> {
         || string_vec_matches(&tabs, PRE_ZCODE_DEFAULT_VISIBLE_TABS)
         || string_vec_matches(&tabs, PRE_WORKBUDDY_DEFAULT_VISIBLE_TABS)
         || string_vec_matches(&tabs, PRE_PLUGINS_DEFAULT_VISIBLE_TABS)
+        || string_vec_matches(&tabs, PRE_SKILLS_MCP_DEFAULT_VISIBLE_TABS)
     {
         return CURRENT_DEFAULT_VISIBLE_TABS
             .iter()
@@ -825,12 +862,46 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
                 "ssh",
                 "wsl",
             ]
+        );
+    }
+
+    #[test]
+    fn collapsed_toolbar_tabs_defaults_to_empty_and_round_trips() {
+        // Rows written before the field existed must read as "nothing
+        // collapsed" instead of failing the read or inventing a list.
+        let legacy = from_db_value(json!({}));
+        assert!(legacy.collapsed_toolbar_tabs.is_empty());
+
+        let mut settings = super::AppSettings::default();
+        settings.collapsed_toolbar_tabs = vec!["skills".to_string(), "wsl".to_string()];
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert_eq!(
+            round_tripped.collapsed_toolbar_tabs,
+            vec!["skills".to_string(), "wsl".to_string()]
+        );
+    }
+
+    #[test]
+    fn right_toolbar_order_defaults_to_empty_and_round_trips() {
+        // An empty list means "default order" for rows written before the
+        // field existed; a custom order must survive the full save/load path.
+        let legacy = from_db_value(json!({}));
+        assert!(legacy.right_toolbar_order.is_empty());
+
+        let mut settings = super::AppSettings::default();
+        settings.right_toolbar_order = vec!["mcp".to_string(), "skills".to_string()];
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert_eq!(
+            round_tripped.right_toolbar_order,
+            vec!["mcp".to_string(), "skills".to_string()]
         );
     }
 
@@ -882,6 +953,72 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
+                "gateway",
+                "plugins",
+                "image",
+                "ssh",
+                "wsl",
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_tabs_pre_skills_mcp_default_is_migrated() {
+        // The exact default list immediately before Skills and MCP were added:
+        // users still on it get both new pages through the full replace.
+        // Custom orders are deliberately not force-inserted (see
+        // `visible_tabs_custom_order_is_preserved`).
+        let settings = from_db_value(json!({
+            "visible_tabs": [
+                "opencode",
+                "claudecode",
+                "claudedesktop",
+                "codex",
+                "grok",
+                "geminicli",
+                "antigravity",
+                "zcode",
+                "kimi",
+                "openclaw",
+                "pi",
+                "oh_my_pi",
+                "omo_native",
+                "hermes",
+                "dsh",
+                "workbuddy",
+                "codebuddy",
+                "gateway",
+                "plugins",
+                "image",
+                "ssh",
+                "wsl",
+            ]
+        }));
+
+        assert_eq!(
+            settings.visible_tabs,
+            vec![
+                "opencode",
+                "claudecode",
+                "claudedesktop",
+                "codex",
+                "grok",
+                "geminicli",
+                "antigravity",
+                "zcode",
+                "kimi",
+                "openclaw",
+                "pi",
+                "oh_my_pi",
+                "omo_native",
+                "hermes",
+                "dsh",
+                "workbuddy",
+                "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -940,6 +1077,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -1002,6 +1141,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -1113,6 +1254,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -1157,6 +1300,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -1232,6 +1377,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -1283,6 +1430,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",
@@ -1330,6 +1479,8 @@ mod tests {
                 "dsh",
                 "workbuddy",
                 "codebuddy",
+                "skills",
+                "mcp",
                 "gateway",
                 "plugins",
                 "image",

@@ -31,6 +31,8 @@
     "omoNative": "OmO",
     "workbuddy": "WorkBuddy",
     "codebuddy": "CodeBuddy",
+    "skills": "Skills",
+    "mcp": "MCP",
     "plugins": "Plugins"
   },
   "providerBilling": {
@@ -1771,9 +1773,14 @@
       "keepComputerAwakeFailed": "Could not apply the keep-awake setting: {{error}}"
     },
     "tabVisibility": {
-      "hint": "Choose which modules to display in the top tab bar. Drag to reorder coding tabs.",
+      "hint": "Choose which modules to display in the top tab bar. Drag to reorder modules, or collapse less-used right-side entries.",
       "codingTabs": "Left",
       "otherModules": "Right",
+      "collapsedModules": "Collapse",
+      "collapsedEmpty": "No visible right-side modules",
+      "collapsedHint": "Only visible right-side modules above can be collapsed. Collapsed entries fold into the toolbar by default and expand via «.",
+      "expandCollapsedToolbar": "Expand collapsed modules ({{count}})",
+      "collapseExpandedToolbar": "Collapse modules",
       "sort": "Sort",
       "pluginTabHint": "Provided by a plugin and cannot be hidden here. Click to disable or uninstall it in Plugins.",
       "pluginsEntryHiddenHint": "Enable the Plugins entry on the right row below before opening Plugins."

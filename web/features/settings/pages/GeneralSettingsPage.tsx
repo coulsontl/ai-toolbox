@@ -98,6 +98,13 @@ import {
   rebuildVisibleTabsAfterCodingReorder,
   rebuildVisibleTabsAfterCodingToggle,
 } from '@/utils/codingTabOrder';
+import {
+  getRightToolbarOrder,
+  mergeRightToolbarOrder,
+  removeCollapsedTab,
+  resolveRightToolbarOrder,
+  toggleCollapsedTab,
+} from '@/utils/toolbarCollapse';
 import { listen } from '@tauri-apps/api/event';
 import { open as openFolderDialog } from '@tauri-apps/plugin-dialog';
 import styles from './GeneralSettingsPage.module.less';
@@ -180,7 +187,7 @@ const buildRestoreSuccessContent = (
   </div>
 );
 
-interface SortableCodingChipProps {
+interface SortableTabChipProps {
   id: string;
   label: string;
   checked: boolean;
@@ -193,7 +200,7 @@ interface SortableCodingChipProps {
   onPluginClick?: () => void;
 }
 
-const SortableCodingChip: React.FC<SortableCodingChipProps> = ({
+const SortableTabChip: React.FC<SortableTabChipProps> = ({
   id,
   label,
   checked,
@@ -296,6 +303,11 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setUpdateGithubMirror,
     visibleTabs,
     setVisibleTabs,
+    collapsedToolbarTabs,
+    setCollapsedToolbarTabs,
+    setToolbarTabVisibility,
+    rightToolbarOrder,
+    setRightToolbarOrder,
   } = useSettingsStore();
   const { subTabs: pluginCustomSubTabs } = usePluginCustomTabs();
 
@@ -1083,10 +1095,16 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     </div>
   );
 
-  // Order here drives the chip order in the "right side" row; keep it in the same
-  // order as the header toolbar. The browser entry is opt-in and absent from the
-  // backend default `visible_tabs`, so a fresh install shows no browser tab.
-  const OTHER_TABS = ['miniBrowser', 'gateway', 'plugins', 'image', 'ssh', ...(isWindows ? ['wsl'] : [])] as string[];
+  // The right-side row follows the user's saved drag order, falling back to the
+  // platform default; the collapse row reuses the same resolved order. The
+  // browser entry is opt-in and absent from the backend default `visible_tabs`,
+  // so a fresh install shows no browser tab.
+  const defaultRightTabs = React.useMemo(() => getRightToolbarOrder(isWindows), [isWindows]);
+  const orderedRightTabs = React.useMemo(
+    () => resolveRightToolbarOrder(isWindows, rightToolbarOrder),
+    [isWindows, rightToolbarOrder],
+  );
+  const visibleRightTabs = orderedRightTabs.filter((key) => visibleTabs.includes(key));
 
   const [reorderMode, setReorderMode] = React.useState(false);
 
@@ -1142,7 +1160,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         visibleTabs,
         CODING_TABS,
         activePluginTabKeys,
-        OTHER_TABS,
+        defaultRightTabs,
       ),
     );
   };
@@ -1156,9 +1174,20 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         checked,
         CODING_TABS,
         activePluginTabKeys,
-        OTHER_TABS,
+        defaultRightTabs,
       ),
     );
+  };
+
+  const handleRightDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const oldIndex = orderedRightTabs.indexOf(active.id as string);
+    const newIndex = orderedRightTabs.indexOf(over.id as string);
+    if (oldIndex === -1 || newIndex === -1) return;
+    const newOrder = arrayMove(orderedRightTabs, oldIndex, newIndex);
+    // The store sets optimistically, so the chip row settles immediately on drop.
+    setRightToolbarOrder(mergeRightToolbarOrder(newOrder, rightToolbarOrder, isWindows));
   };
 
   // Plugin tabs cannot be hidden here: their visibility follows the plugin's
@@ -1175,8 +1204,16 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   const handleOtherTabToggle = (key: string, checked: boolean) => {
     if (checked) {
       setVisibleTabs([...visibleTabs, key]);
+      return;
+    }
+
+    const nextVisible = visibleTabs.filter((visibleKey) => visibleKey !== key);
+    if (collapsedToolbarTabs.includes(key)) {
+      // Hiding a collapsed entry must drop its collapsed mark in the same save;
+      // two concurrent full settings writes could overwrite each other.
+      setToolbarTabVisibility(nextVisible, removeCollapsedTab(collapsedToolbarTabs, key));
     } else {
-      setVisibleTabs(visibleTabs.filter((k) => k !== key));
+      setVisibleTabs(nextVisible);
     }
   };
 
@@ -1329,7 +1366,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
                   const pluginTabLabel = pluginTabLabelByKey.get(key);
                   const isPluginTab = pluginTabLabel !== undefined;
                   return (
-                    <SortableCodingChip
+                    <SortableTabChip
                       key={key}
                       id={key}
                       label={pluginTabLabel ?? t(`subModules.${key}`)}
@@ -1350,16 +1387,56 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           <Text type="secondary" className={styles.tabVisibilityRowLabel}>
             {t('settings.tabVisibility.otherModules')}
           </Text>
-          <div className={styles.otherTabList}>
-            {OTHER_TABS.map((key) => (
-              <div
-                key={key}
-                className={`${styles.tabPill} ${visibleTabs.includes(key) ? styles.tabPillActive : styles.tabPillInactive}`}
-                onClick={() => handleOtherTabToggle(key, !visibleTabs.includes(key))}
-              >
-                <span>{t(`subModules.${key}`)}</span>
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={handleRightDragEnd}
+          >
+            <SortableContext items={orderedRightTabs} strategy={rectSortingStrategy}>
+              <div className={styles.sortableChipList}>
+                {orderedRightTabs.map((key) => (
+                  <SortableTabChip
+                    key={key}
+                    id={key}
+                    label={t(`subModules.${key}`)}
+                    checked={visibleTabs.includes(key)}
+                    onToggle={(checked) => handleOtherTabToggle(key, checked)}
+                    reorderMode={reorderMode}
+                  />
+                ))}
               </div>
-            ))}
+            </SortableContext>
+          </DndContext>
+        </div>
+        <div
+          className={`${styles.tabVisibilityRow} ${styles.tabVisibilityCollapsedSection}`}
+        >
+          <Text type="secondary" className={styles.tabVisibilityRowLabel}>
+            {t('settings.tabVisibility.collapsedModules')}
+          </Text>
+          <div className={styles.tabVisibilityCollapsedContent}>
+            {visibleRightTabs.length === 0 ? (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {t('settings.tabVisibility.collapsedEmpty')}
+              </Text>
+            ) : (
+              <div className={styles.otherTabList}>
+                {visibleRightTabs.map((key) => (
+                  <div
+                    key={key}
+                    className={`${styles.tabPill} ${collapsedToolbarTabs.includes(key) ? styles.tabPillActive : styles.tabPillInactive}`}
+                    onClick={() =>
+                      setCollapsedToolbarTabs(toggleCollapsedTab(collapsedToolbarTabs, key))
+                    }
+                  >
+                    <span>{t(`subModules.${key}`)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <Text type="secondary" className={styles.tabVisibilityCollapsedHint}>
+              {t('settings.tabVisibility.collapsedHint')}
+            </Text>
           </div>
         </div>
       </div>

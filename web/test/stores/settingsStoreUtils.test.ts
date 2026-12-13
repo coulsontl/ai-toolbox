@@ -57,6 +57,8 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     receive_beta_updates: false,
     update_github_mirror: '',
     visible_tabs: ['opencode', 'claudecode', 'codex', 'geminicli', 'openclaw', 'pi', 'oh_my_pi', 'gateway', 'image', 'ssh', 'wsl'],
+    collapsed_toolbar_tabs: [],
+    right_toolbar_order: [],
     sidebar_hidden_by_page: {
       opencode: false,
       claudecode: false,

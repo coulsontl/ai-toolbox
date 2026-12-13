@@ -197,6 +197,84 @@
   background: var(--color-border-secondary);
 }
 
+/*
+ * Collapsed toolbar group.
+ *
+ * The group sits at the left edge of the right-aligned actions area, so growing
+ * its width pushes it leftward while the toggle button and pinned entries keep
+ * their position. Collapsed content must stay unreachable by keyboard: the
+ * component also marks it `aria-hidden` + `inert`.
+ */
+.collapsedGroup {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  max-width: 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  transition:
+    max-width 220ms ease,
+    opacity 160ms ease,
+    visibility 0s linear 220ms;
+}
+
+.collapsedGroupExpanded {
+  max-width: 800px;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    max-width 220ms ease,
+    opacity 160ms ease 60ms,
+    visibility 0s linear 0s;
+}
+
+/* Keep each entry at its natural width while the container clips/reveals it. */
+.collapsedGroup > * {
+  flex-shrink: 0;
+}
+
+/* Minimal ghost icon button between the collapsed group and pinned entries. */
+.collapsedToggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    color 0.2s ease,
+    background 0.2s ease;
+
+  &:hover {
+    color: var(--color-primary);
+    background: color-mix(in srgb, var(--color-primary) 8%, transparent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 1px;
+  }
+}
+
+.collapsedToggleIcon {
+  display: block;
+  transition: transform 0.2s ease;
+}
+
+.collapsedToggleExpanded .collapsedToggleIcon {
+  transform: rotate(180deg);
+}
+
 /* Settings button - right side */
 .settingsBtn {
   display: flex;

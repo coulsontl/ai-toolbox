@@ -267,6 +267,17 @@ pub struct AppSettings {
     pub update_github_mirror: String,
     /// Visible tabs in the tab bar (default: all tabs shown)
     pub visible_tabs: Vec<String>,
+    /// Module keys in the top-right toolbar that the user set to collapsed by
+    /// default. `visible_tabs` controls whether a module is shown at all; this
+    /// list only controls whether that module's toolbar buttons start
+    /// collapsed (with a one-click expand action). Missing key reads as an
+    /// empty list, i.e. everything expanded.
+    pub collapsed_toolbar_tabs: Vec<String>,
+    /// Custom left-to-right order of the top-right toolbar buttons, as module
+    /// keys. An empty list means "use the built-in default order", which keeps
+    /// users who never reordered anything from seeing a sudden change when new
+    /// modules are added.
+    pub right_toolbar_order: Vec<String>,
     /// Sidebar hidden state by page
     pub sidebar_hidden_by_page: HashMap<String, bool>,
     /// Allow clearing OMO/OMOS applied runtime config from OpenCode page (default: false)
@@ -400,12 +411,16 @@ impl Default for AppSettings {
                 "dsh".to_string(),
                 "workbuddy".to_string(),
                 "codebuddy".to_string(),
+                "skills".to_string(),
+                "mcp".to_string(),
                 "gateway".to_string(),
                 "plugins".to_string(),
                 "image".to_string(),
                 "ssh".to_string(),
                 "wsl".to_string(),
             ],
+            collapsed_toolbar_tabs: Vec::new(),
+            right_toolbar_order: Vec::new(),
             sidebar_hidden_by_page: default_sidebar_hidden_by_page(),
             opencode_allow_clear_applied_oh_my_config: false,
             opencode_use_legacy_oh_my_config: false,

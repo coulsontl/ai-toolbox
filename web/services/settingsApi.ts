@@ -161,6 +161,14 @@ export interface AppSettings {
   receive_beta_updates: boolean;
   update_github_mirror: string;
   visible_tabs: string[];
+  /** Right-side toolbar entries the user keeps collapsed by default. */
+  collapsed_toolbar_tabs: string[];
+  /**
+   * User-dragged right-side toolbar order. Empty means "use the built-in
+   * platform default"; resolving against the default keeps new modules and
+   * cross-platform keys from disappearing.
+   */
+  right_toolbar_order: string[];
   sidebar_hidden_by_page: SidebarHiddenByPage;
   opencode_allow_clear_applied_oh_my_config: boolean;
   opencode_use_legacy_oh_my_config: boolean;
@@ -266,7 +274,9 @@ export const defaultSettings: AppSettings = {
   auto_check_update: true,
   receive_beta_updates: false,
   update_github_mirror: '',
-  visible_tabs: ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy', 'gateway', 'plugins', 'image', 'ssh', 'wsl'],
+  visible_tabs: ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy', 'skills', 'mcp', 'gateway', 'plugins', 'image', 'ssh', 'wsl'],
+  collapsed_toolbar_tabs: [],
+  right_toolbar_order: [],
   sidebar_hidden_by_page: createDefaultSidebarHiddenByPage(),
   opencode_allow_clear_applied_oh_my_config: false,
   opencode_use_legacy_oh_my_config: false,
@@ -315,6 +325,8 @@ export const getSettings = async (): Promise<AppSettings> => {
       codex_preserve_official_auth_on_switch: settings.codex_preserve_official_auth_on_switch ?? false,
       codex_daemon_restart_mode: settings.codex_daemon_restart_mode ?? 'prompt',
       codex_unified_session_history_enabled: settings.codex_unified_session_history_enabled ?? false,
+      collapsed_toolbar_tabs: settings.collapsed_toolbar_tabs ?? [],
+      right_toolbar_order: settings.right_toolbar_order ?? [],
       sidebar_hidden_by_page: normalizeSidebarHiddenByPage(
         settings.sidebar_hidden_by_page ?? settings.sidebar_visibility_by_page
       ),
