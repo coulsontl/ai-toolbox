@@ -124,6 +124,7 @@ pub async fn test_plugin_provider_model(
         api_format: None,
         provider_id: Some(endpoint.provider_id.clone()),
         base_url: endpoint.base_url.clone(),
+        custom_path: None,
         // The host injects the account's credential; never build one here.
         api_key: None,
         reasoning_effort: None,
@@ -263,7 +264,7 @@ fn build_probe_request(
         return Err("The plugin provider does not declare an npm package".to_string());
     }
     // No API key in the URL: plugin credentials live in the host.
-    let url = build_connectivity_url(&request.npm, &request.base_url, model_id, None, false);
+    let url = build_connectivity_url(&request.npm, &request.base_url, model_id, None, false, None);
     let body = build_default_body(request, model_id, None);
     Ok((url, body))
 }
@@ -344,6 +345,7 @@ mod tests {
             api_format: None,
             provider_id: Some("qoder".to_string()),
             base_url: "https://example.test/v1".to_string(),
+            custom_path: None,
             api_key: None,
             reasoning_effort: None,
             headers: None,

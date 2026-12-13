@@ -1828,6 +1828,51 @@ export type CustomChannelProtocol =
   | 'anthropic'
   | 'gemini';
 
+/** One per-protocol base URL / path override of a custom channel. */
+export interface CustomChannelEndpointOverride {
+  protocol: CustomChannelProtocol;
+  baseUrl: string;
+  path: string;
+}
+
+/** Protocols allowed for one model; models without an entry use the channel's set. */
+export interface CustomChannelModelProtocol {
+  model: string;
+  protocols: CustomChannelProtocol[];
+  enabled: boolean;
+}
+
+/** Optional overrides for probing a channel before its draft is saved. */
+export interface DetectCustomChannelEndpointsInput {
+  id?: string;
+  protocol?: CustomChannelProtocol;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+/** Why an endpoint probe succeeded or failed. */
+export type CustomChannelEndpointDetectReason =
+  | 'supported'
+  | 'not_found'
+  | 'auth_error'
+  | 'rate_limited'
+  | 'server_error'
+  | 'unreachable'
+  | 'invalid_request';
+
+/** One protocol probe result. */
+export interface DetectedCustomChannelEndpoint {
+  protocol: CustomChannelProtocol;
+  supported: boolean;
+  statusCode: number;
+  reason: CustomChannelEndpointDetectReason;
+}
+
+export interface DetectCustomChannelEndpointsResult {
+  endpoints: DetectedCustomChannelEndpoint[];
+}
+
 /** One model exposed by a custom channel. */
 export interface CustomChannelModel {
   /** Model ID used by clients and the model router. */
@@ -1909,6 +1954,10 @@ export interface CustomChannelView {
   headerOverrides: CustomHeaderOverride[];
   bodyOverrides: CustomBodyOverride[];
   transformOptions: CustomTransformOptions;
+  /** Per-protocol base URL / path overrides; the backend returns an array. */
+  endpoints?: CustomChannelEndpointOverride[];
+  /** Per-model protocol allowlists. */
+  modelProtocols?: CustomChannelModelProtocol[];
   /** How requests pick a key when several are stored. */
   keyStrategy: ChannelScheduleStrategy;
   models: CustomChannelModel[];
@@ -1937,6 +1986,10 @@ export interface CustomChannelCreateInput {
   headerOverrides?: CustomHeaderOverride[];
   bodyOverrides?: CustomBodyOverride[];
   transformOptions?: CustomTransformOptions;
+  /** Per-protocol base URL / path overrides. */
+  endpoints?: CustomChannelEndpointOverride[];
+  /** Per-model protocol allowlists. */
+  modelProtocols?: CustomChannelModelProtocol[];
   /** Persisted auto-sync switch. */
   autoSyncModels?: boolean;
   /** Persisted auto-sync regex filter. */
@@ -1958,6 +2011,8 @@ export interface CustomChannelUpdateInput {
   headerOverrides?: CustomHeaderOverride[];
   bodyOverrides?: CustomBodyOverride[];
   transformOptions?: CustomTransformOptions;
+  endpoints?: CustomChannelEndpointOverride[];
+  modelProtocols?: CustomChannelModelProtocol[];
   autoSyncModels?: boolean;
   autoSyncModelPattern?: string;
 }
@@ -2075,6 +2130,12 @@ export const syncCustomChannelModels = (
   input: SyncCustomChannelModelsInput,
 ): Promise<CustomChannelSyncModelsResult> =>
   invoke<CustomChannelSyncModelsResult>('plugins_sync_custom_channel_models', { input });
+
+/** Probe which upstream protocols a custom channel (or a draft) supports. */
+export const detectCustomChannelEndpoints = (
+  input: DetectCustomChannelEndpointsInput,
+): Promise<DetectCustomChannelEndpointsResult> =>
+  invoke<DetectCustomChannelEndpointsResult>('plugins_detect_custom_channel_endpoints', { input });
 
 // ---- custom plugin pages ---------------------------------------------------
 

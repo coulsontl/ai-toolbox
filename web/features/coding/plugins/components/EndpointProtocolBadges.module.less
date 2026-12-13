@@ -1,0 +1,125 @@
+/*
+ * Circular protocol badges. Colours mix a protocol hue with the live plugin
+ * surface/text tokens, so the same rules stay readable in light and dark mode.
+ */
+
+.badgeList {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.badgeWrap {
+  display: inline-flex;
+  flex: 0 0 auto;
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+}
+
+.badge {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--ep-color) 32%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ep-color) 13%, var(--pl-surface));
+  color: color-mix(in srgb, var(--ep-color) 78%, var(--pl-text-primary));
+  transition:
+    background-color 150ms var(--pl-ease),
+    border-color 150ms var(--pl-ease);
+}
+
+.badgeChat {
+  --ep-color: var(--pl-protocol-chat);
+}
+
+.badgeResponses {
+  --ep-color: var(--pl-protocol-responses);
+}
+
+.badgeAnthropic {
+  --ep-color: var(--pl-protocol-anthropic);
+}
+
+.badgeGemini {
+  --ep-color: var(--pl-protocol-gemini);
+}
+
+.placeholder {
+  color: var(--pl-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.badgeButton {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--pl-ease),
+    border-color 150ms var(--pl-ease);
+
+  &:hover {
+    border-color: color-mix(in srgb, var(--pl-accent) 20%, transparent);
+    background: var(--pl-accent-bg);
+  }
+
+  &:hover .badge {
+    border-color: color-mix(in srgb, var(--ep-color) 55%, transparent);
+    background: color-mix(in srgb, var(--ep-color) 22%, var(--pl-surface));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
+.tooltip {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tooltipTitle {
+  font-weight: 600;
+}
+
+.tooltipMeta {
+  opacity: 0.78;
+  font-size: 11px;
+}
+
+.tooltipOverride {
+  max-width: 320px;
+  overflow-wrap: anywhere;
+  opacity: 0.78;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .badge,
+  .badgeButton {
+    transition: none;
+  }
+}

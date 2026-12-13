@@ -7,6 +7,7 @@ import {
   MoreHorizontal,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Search,
@@ -27,7 +28,6 @@ import {
   listPluginProviders,
   refreshPluginProviderModels,
   updateCustomChannel,
-  type CustomChannelProtocol,
   type CustomChannelView,
   type InstalledPluginRecord,
   type PluginAccountSummary,
@@ -45,6 +45,8 @@ import {
   formatCustomChannelKeyPreview,
   getCustomChannelOrigin,
   maskCustomChannelApiKey,
+  resolveCustomChannelSupportedProtocols,
+  resolvePluginProviderSupportedProtocols,
   type ChannelListRow,
   type ChannelSourceFilter,
 } from '../utils/customChannelHelpers';
@@ -55,11 +57,13 @@ import {
 } from '../utils/pluginFormatters';
 import AddPluginToCliModal from './AddPluginToCliModal';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
+import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
 import CustomChannelModelsModal from './CustomChannelModelsModal';
 import CustomChannelOverrideModal from './CustomChannelOverrideModal';
 import CustomChannelTestModal from './CustomChannelTestModal';
 import CustomChannelTransformModal from './CustomChannelTransformModal';
+import EndpointProtocolBadges from './EndpointProtocolBadges';
 import PluginIcon from './PluginIcon';
 import PluginProviderDetailDrawer from './PluginProviderDetailDrawer';
 import PluginProviderTestModal from './PluginProviderTestModal';
@@ -125,6 +129,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [testProvider, setTestProvider] = React.useState<PluginProviderRow | null>(null);
   const [overrideChannel, setOverrideChannel] = React.useState<CustomChannelView | null>(null);
   const [transformChannel, setTransformChannel] = React.useState<CustomChannelView | null>(null);
+  const [endpointsChannel, setEndpointsChannel] = React.useState<CustomChannelView | null>(null);
   const [keysChannel, setKeysChannel] = React.useState<CustomChannelView | null>(null);
   const [addToCliProvider, setAddToCliProvider] = React.useState<PluginProviderRow | null>(null);
   const [togglingChannelId, setTogglingChannelId] = React.useState<string | null>(null);
@@ -222,6 +227,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setTestProvider(null);
     setOverrideChannel(null);
     setTransformChannel(null);
+    setEndpointsChannel(null);
     setKeysChannel(null);
     setAddToCliProvider(null);
   }, [active]);
@@ -454,6 +460,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setTestChannel(keepSavedChannel);
     setOverrideChannel(keepSavedChannel);
     setTransformChannel(keepSavedChannel);
+    setEndpointsChannel(keepSavedChannel);
     setKeysChannel(keepSavedChannel);
     void onDataChanged();
   };
@@ -475,6 +482,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         break;
       case 'transform':
         setTransformChannel(channel);
+        break;
+      case 'endpoints':
+        setEndpointsChannel(channel);
         break;
       case 'keys':
         setKeysChannel(channel);
@@ -514,6 +524,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       key: 'transform',
       icon: <ArrowLeftRight size={14} aria-hidden="true" />,
       label: t('plugins.accounts.custom.menu.transform'),
+    },
+    {
+      key: 'endpoints',
+      icon: <Plug size={14} aria-hidden="true" />,
+      label: t('plugins.accounts.custom.menu.endpoints'),
     },
     {
       key: 'keys',
@@ -577,6 +592,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             current?.id === channel.id ? null : current
           ));
           setTransformChannel((current) => (
+            current?.id === channel.id ? null : current
+          ));
+          setEndpointsChannel((current) => (
             current?.id === channel.id ? null : current
           ));
           setKeysChannel((current) => (
@@ -745,21 +763,6 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return items;
   };
 
-  const protocolLabel = (protocol: CustomChannelProtocol): string => {
-    switch (protocol) {
-      case 'openai-chat':
-        return t('plugins.accounts.custom.protocol.openaiChat');
-      case 'openai-responses':
-        return t('plugins.accounts.custom.protocol.openaiResponses');
-      case 'anthropic':
-        return t('plugins.accounts.custom.protocol.anthropic');
-      case 'gemini':
-        return t('plugins.accounts.custom.protocol.gemini');
-      default:
-        return protocol;
-    }
-  };
-
   const handleRowClick = (
     event: React.MouseEvent<HTMLDivElement>,
     action: () => void,
@@ -818,9 +821,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     const subtitle = customChannel
       ? getCustomChannelOrigin(customChannel.baseUrl)
       : provider.spec || provider.npm;
-    const subtitleTitle = customChannel
-      ? [protocolLabel(customChannel.protocol), subtitle].filter(Boolean).join(' · ')
-      : subtitle;
+    const supportedProtocols = customChannel
+      ? resolveCustomChannelSupportedProtocols(customChannel)
+      : resolvePluginProviderSupportedProtocols(provider);
     const rowLabel = t('plugins.accounts.openRow', {
       name: provider.name || provider.id,
     });
@@ -869,12 +872,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               <span className={styles.channelName} title={provider.name || provider.id}>
                 {provider.name || provider.id}
               </span>
-              <span className={styles.channelMeta} title={subtitleTitle}>
-                {isCustom && customChannel ? (
-                  <span className={styles.protocolPill}>
-                    {protocolLabel(customChannel.protocol)}
-                  </span>
-                ) : null}
+              <span className={styles.channelMeta} title={subtitle}>
                 <span className={styles.channelMetaText}>{subtitle}</span>
               </span>
             </span>
@@ -887,6 +885,22 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           }`}>
             {sourceLabel}
           </span>
+        </div>
+
+        <div className={styles.endpointCell}>
+          <EndpointProtocolBadges
+            protocols={supportedProtocols}
+            primaryProtocol={customChannel ? customChannel.protocol : undefined}
+            overrides={customChannel?.endpoints ?? []}
+            onActivate={customChannel
+              ? () => setEndpointsChannel(customChannel)
+              : undefined}
+            activateLabel={customChannel
+              ? t('plugins.accounts.custom.endpointsModal.title', {
+                name: customChannel.name,
+              })
+              : undefined}
+          />
         </div>
 
         <div className={styles.accountCell}>
@@ -1255,6 +1269,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           <div className={styles.tableHeader}>
             <span>{t('plugins.accounts.table.channel')}</span>
             <span>{t('plugins.accounts.table.source')}</span>
+            <span>{t('plugins.accounts.table.endpoints')}</span>
             <span>{t('plugins.accounts.table.account')}</span>
             <span>{t('plugins.accounts.table.status')}</span>
             <span className={styles.tableHeaderActions}>
@@ -1341,6 +1356,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         open={active && Boolean(transformChannel)}
         channel={transformChannel}
         onClose={() => setTransformChannel(null)}
+        onSaved={handleCustomChannelModalSaved}
+      />
+
+      <CustomChannelEndpointsModal
+        open={active && Boolean(endpointsChannel)}
+        channel={endpointsChannel}
+        onClose={() => setEndpointsChannel(null)}
         onSaved={handleCustomChannelModalSaved}
       />
 

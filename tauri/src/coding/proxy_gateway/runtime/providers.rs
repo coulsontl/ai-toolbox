@@ -53,6 +53,9 @@ pub(crate) struct UpstreamProvider {
     pub(crate) supports_websockets: Option<bool>,
     pub(crate) auth_strategy: ProviderAuthStrategy,
     pub(crate) is_full_url: bool,
+    /// A protocol-specific request path override from a custom channel. When
+    /// set, it replaces the default forwarded path for the target protocol.
+    pub(crate) custom_path: Option<String>,
     pub(crate) sort_index: Option<i32>,
     pub(crate) meta: ProviderGatewayMeta,
     pub(crate) model_mapping: UpstreamModelMapping,
@@ -285,6 +288,7 @@ pub(crate) async fn load_agent_candidate_providers(
                 default_model: (!default_model.is_empty()).then_some(default_model),
                 ..UpstreamModelMapping::default()
             },
+            custom_path: None,
             plugin_provider,
         });
     }
@@ -788,6 +792,7 @@ fn plugin_provider_from_record(
             .map(|value| value as i32),
         meta,
         model_mapping: UpstreamModelMapping::default(),
+        custom_path: None,
         plugin_provider: Some(plugin_provider),
     }))
 }
@@ -891,6 +896,7 @@ fn provider_from_record_inner(
                 meta,
                 model_mapping,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -954,6 +960,7 @@ fn provider_from_record_inner(
                 },
                 meta,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -1023,6 +1030,7 @@ fn provider_from_record_inner(
                 },
                 meta,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -1118,6 +1126,7 @@ fn provider_from_record_inner(
                 },
                 meta,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -1171,6 +1180,7 @@ fn provider_from_record_inner(
                 },
                 meta,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -1221,6 +1231,7 @@ fn provider_from_record_inner(
                 },
                 meta,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -1275,6 +1286,7 @@ fn provider_from_record_inner(
                 meta,
                 model_mapping,
 
+                custom_path: None,
                 plugin_provider: None,
             }))
         }
@@ -2407,6 +2419,7 @@ mod tests {
             meta: ProviderGatewayMeta::default(),
             model_mapping: UpstreamModelMapping::default(),
 
+            custom_path: None,
             plugin_provider: None,
         }
     }

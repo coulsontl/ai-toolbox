@@ -627,6 +627,15 @@ SQLite v17 只新增可空 `reasoning_effort`，列表和 SQLite 摘要详情回
 - Anthropic Bedrock/Vertex target 会按 platform 改写 path：Bedrock 使用 `/model/{model}/invoke*`，Vertex 使用 `/publishers/anthropic/models/{model}:rawPredict|streamRawPredict`。
 - DeepSeek legacy completion 和 Ollama `/api/chat` 是 runtime 特殊路径，不属于 transformer 协议矩阵。
 
+### 12.1 自定义渠道端点与 custom path
+
+自定义渠道（`CustomChannelRecord`）可在通道级协议之上配置协议端点覆盖（`endpoints`）和按模型协议规则（`modelProtocols`）。端点选择与数据结构细节见 [`gateway-provider-compatibility.md`](gateway-provider-compatibility.md) §7.0，本节只约束 wire URL/auth：
+
+- 选择顺序：启用的模型协议规则先把候选端点收窄到声明的协议（规则内顺序即优先级）→ 入站协议与候选端点精确匹配时同协议直通（`ConversionRoute=None`）→ 否则回退候选第一项或主协议端点，再进入既有转换矩阵。
+- `custom_path` 替换该协议的主推理路径，`{model}` 展开为实际上游模型 id；Anthropic `/v1/messages/count_tokens`、OpenAI Responses `/v1/responses/compact` 等子动作后缀会追加保留（已含则不重复），Gemini 的 `:generateContent` / `:streamGenerateContent` / `:countTokens` / `:embedContent` / `:batchEmbedContents` 会替换为本次请求 action，不含 action 的 vendor path 原样使用；custom path 自带的 `?query` 与请求 query 合并，`build_target_url` 的版本段去重继续生效。
+- 探测、模型拉取与连通性测试的鉴权与网关一致：Anthropic 使用 `x-api-key`（不发送 Bearer），Gemini 使用 `x-goog-api-key`（URL `?key=` 可保留），`openai-chat` / `openai-responses` 使用 Bearer；`headerOverrides` 最后应用。
+- `plugins_detect_custom_channel_endpoints` 是只读探测（并发四种协议、不写数据库）；Control API 的 `POST /v1/plugins/custom-channels/:id/detect-endpoints` 只接受存量渠道和可选 `model`，不接受 `baseUrl` / `apiKey`，避免凭据被用于调用方指定的 URL。
+
 header/auth 由 `build_upstream_headers()` 处理：
 
 - 先保留允许转发的入站 header。

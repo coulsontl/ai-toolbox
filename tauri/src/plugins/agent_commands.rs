@@ -1273,6 +1273,7 @@ pub async fn plugins_cli_test_connectivity(
         api_format: Some(connectivity_format),
         provider_id: None,
         base_url: base_url.to_string(),
+        custom_path: None,
         api_key: Some(api_key),
         reasoning_effort: None,
         headers: connectivity_custom_headers(meta.as_ref()),

@@ -2650,6 +2650,7 @@ async fn route_plugin_request(
                 None,
                 &plugin_route.provider_id,
                 "",
+                None,
                 AiProtocol::OpenAiChat,
             )
             .await
@@ -2880,6 +2881,7 @@ fn custom_channel_provider(
         target_protocol: endpoint.target_protocol,
         auth_strategy: custom_channel_auth_strategy(endpoint.target_protocol),
         is_full_url: false,
+        custom_path: endpoint.custom_path.clone(),
         sort_index: None,
         meta: custom_channel_provider_meta(endpoint),
         model_mapping: UpstreamModelMapping::default(),
@@ -2961,6 +2963,7 @@ fn apply_custom_channel_override(
     reference: &PluginProviderRef,
     requested_model: &str,
     upstream_model_id: &str,
+    inbound_protocol: Option<AiProtocol>,
 ) -> Result<Option<CustomChannelOverride>, String> {
     if !custom_channels::is_custom_provider(&reference.provider_id, Some(&reference.plugin_spec)) {
         return Ok(None);
@@ -2970,13 +2973,18 @@ fn apply_custom_channel_override(
     } else {
         upstream_model_id
     };
-    let endpoint =
-        custom_channels::resolve_custom_channel_endpoint(db, &reference.provider_id, lookup_model)?;
+    let endpoint = custom_channels::resolve_custom_channel_endpoint(
+        db,
+        &reference.provider_id,
+        lookup_model,
+        inbound_protocol,
+    )?;
     provider.base_url = endpoint.base_url.clone();
     provider.api_key = endpoint.api_key.clone();
     provider.target_protocol = endpoint.target_protocol;
     provider.auth_strategy = custom_channel_auth_strategy(endpoint.target_protocol);
     provider.is_full_url = false;
+    provider.custom_path = endpoint.custom_path.clone();
     // The channel record owns these three knobs; a takeover provider row must
     // not keep stale values from an earlier configuration.
     provider.meta.custom_headers =
@@ -3200,6 +3208,7 @@ async fn forward_plugin_inference(
             None,
             &plugin_route.provider_id,
             &requested_model,
+            source_protocol_from_route(route),
             AiProtocol::OpenAiChat,
         )
         .await
@@ -3367,6 +3376,7 @@ async fn forward_plugin_inference(
         target_protocol: endpoint.target_protocol,
         auth_strategy: ProviderAuthStrategy::Bearer,
         is_full_url: false,
+        custom_path: None,
         sort_index: None,
         meta: ProviderGatewayMeta::default(),
         model_mapping: UpstreamModelMapping::default(),
@@ -3789,6 +3799,7 @@ async fn forward_model_router_targets(
             (!plugin_spec.is_empty()).then_some(plugin_spec),
             &target.provider_id,
             &target.target_model,
+            source_protocol_from_route(route),
             AiProtocol::OpenAiChat,
         )
         .await
@@ -3821,6 +3832,7 @@ async fn forward_model_router_targets(
                     target_protocol: endpoint.target_protocol,
                     auth_strategy: ProviderAuthStrategy::Bearer,
                     is_full_url: false,
+                    custom_path: None,
                     sort_index: None,
                     meta: ProviderGatewayMeta::default(),
                     model_mapping: UpstreamModelMapping::default(),
@@ -7128,6 +7140,7 @@ async fn send_upstream_request(
                 &reference,
                 requested_model,
                 upstream_model_id,
+                source_protocol_from_route(route),
             )
             .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?
             {
@@ -18226,6 +18239,31 @@ fn build_provider_target_url(
         return build_full_target_url(&provider.base_url, query.as_deref());
     }
 
+    // A custom channel may pin a protocol-specific request path. It replaces
+    // the gateway's default forwarded path; `{model}` expands to the upstream
+    // model id so vendor URL templates keep working.
+    if let Some(custom_path) = provider.custom_path.as_deref() {
+        let pinned = pinned_provider_path(
+            custom_path,
+            forwarded_path,
+            provider.target_protocol,
+            upstream_model_id,
+        );
+        // `build_target_url` sets path and query separately, so a pinned
+        // `?query` must be split back out or it would be percent-encoded.
+        let (path, pinned_query) = match pinned.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (pinned.as_str(), None),
+        };
+        let request_query = if conversion_route.is_some() {
+            converted_route_query(route_query, conversion_route, target_streaming)
+        } else {
+            route_query.map(str::to_string)
+        };
+        let query = merge_pinned_query(pinned_query, request_query.as_deref());
+        return build_target_url(&provider.base_url, path, query.as_deref());
+    }
+
     if is_deepseek_legacy_completion_forward(provider, forwarded_path) {
         return build_deepseek_completion_beta_url(&provider.base_url, route_query);
     }
@@ -18250,6 +18288,114 @@ fn build_provider_target_url(
         route_query.map(str::to_string)
     };
     build_target_url(&provider.base_url, forwarded_path, query.as_deref())
+}
+
+/// Resolve the upstream path for a channel that pins a custom protocol path.
+///
+/// The custom path replaces the protocol's main inference path, but protocol
+/// sub-routes must survive the replacement: Anthropic `count_tokens`, OpenAI
+/// Responses `compact`, and Gemini actions such as `streamGenerateContent`.
+/// `{model}` expands before matching so vendor URL templates keep working.
+fn pinned_provider_path(
+    custom_path: &str,
+    forwarded_path: &str,
+    target_protocol: AiProtocol,
+    upstream_model_id: &str,
+) -> String {
+    let expanded = custom_path.replace("{model}", upstream_model_id);
+    // A pinned path may carry its own query. Sub-route work happens on the
+    // path segment only, so `/x?y=1` can never become `/x?y=1/count_tokens`.
+    let (path_segment, pinned_query) = match expanded.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (expanded.as_str(), None),
+    };
+    let mut path = path_segment.to_string();
+    match target_protocol {
+        AiProtocol::AnthropicMessages => {
+            if let Some(suffix) = sub_route_suffix(forwarded_path, &["/v1/messages/", "/messages/"])
+            {
+                append_sub_route(&mut path, suffix);
+            }
+        }
+        AiProtocol::OpenAiResponses => {
+            if let Some(suffix) =
+                sub_route_suffix(forwarded_path, &["/v1/responses/", "/responses/"])
+            {
+                append_sub_route(&mut path, suffix);
+            }
+        }
+        AiProtocol::GeminiNative => replace_gemini_action(&mut path, forwarded_path),
+        AiProtocol::OpenAiChat => {}
+    }
+    match pinned_query {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    }
+}
+
+/// Join a pinned query with the request query so neither side loses params.
+fn merge_pinned_query(pinned: Option<&str>, request: Option<&str>) -> Option<String> {
+    match (
+        pinned.filter(|q| !q.is_empty()),
+        request.filter(|q| !q.is_empty()),
+    ) {
+        (Some(pinned), Some(request)) => Some(format!("{pinned}&{request}")),
+        (Some(pinned), None) => Some(pinned.to_string()),
+        (None, Some(request)) => Some(request.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// The protocol sub-route after one of `prefixes`, e.g. `count_tokens`.
+fn sub_route_suffix<'a>(forwarded_path: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes.iter().find_map(|prefix| {
+        forwarded_path
+            .strip_prefix(prefix)
+            .map(|suffix| suffix.trim_end_matches('/'))
+            .filter(|suffix| !suffix.is_empty())
+    })
+}
+
+/// Append a sub-route without duplicating one already present in the path.
+fn append_sub_route(path: &mut String, suffix: &str) {
+    let trimmed_len = path.trim_end_matches('/').len();
+    path.truncate(trimmed_len);
+    let suffix_with_slash = format!("/{suffix}");
+    if !path.ends_with(&suffix_with_slash) {
+        path.push_str(&suffix_with_slash);
+    }
+}
+
+/// Gemini actions a custom path may pin. A path with one of them tracks the
+/// request's actual action; a path without any stays as the vendor wrote it.
+const GEMINI_PATH_ACTIONS: [&str; 5] = [
+    ":generateContent",
+    ":streamGenerateContent",
+    ":countTokens",
+    ":embedContent",
+    ":batchEmbedContents",
+];
+
+fn replace_gemini_action(path: &mut String, forwarded_path: &str) {
+    let Some((_, action)) = forwarded_path.rsplit_once(':') else {
+        return;
+    };
+    let action = action.trim();
+    if action.is_empty() || action.contains('/') {
+        return;
+    }
+    let mut matched: Option<(usize, usize)> = None;
+    for token in GEMINI_PATH_ACTIONS {
+        if let Some(index) = path.rfind(token) {
+            if matched.map_or(true, |(best_index, _)| index > best_index) {
+                matched = Some((index, token.len()));
+            }
+        }
+    }
+    let Some((index, token_len)) = matched else {
+        return;
+    };
+    path.replace_range(index..index + token_len, &format!(":{action}"));
 }
 
 fn is_deepseek_legacy_completion_forward(
@@ -20222,6 +20368,7 @@ mod tests {
             meta: ProviderGatewayMeta::default(),
             model_mapping: mapping,
 
+            custom_path: None,
             plugin_provider: None,
         }
     }
@@ -20270,6 +20417,7 @@ mod tests {
             meta: ProviderGatewayMeta::default(),
             model_mapping: UpstreamModelMapping::default(),
 
+            custom_path: None,
             plugin_provider: None,
         }
     }
@@ -20599,6 +20747,7 @@ mod tests {
             meta: ProviderGatewayMeta::default(),
             model_mapping: UpstreamModelMapping::default(),
 
+            custom_path: None,
             plugin_provider: None,
         };
         let source_protocol = source_protocol_from_route(&route).unwrap();
@@ -25048,6 +25197,206 @@ data: {data}\r\n\r\n"
         .unwrap();
 
         assert_eq!(url.as_str(), "http://localhost:11434/api/chat?trace=1");
+    }
+
+    #[test]
+    fn custom_channel_path_override_replaces_the_default_forwarded_path() {
+        let provider = UpstreamProvider {
+            base_url: "https://api.example.com".to_string(),
+            target_protocol: AiProtocol::OpenAiChat,
+            custom_path: Some("/v1/custom/{model}".to_string()),
+            ..provider_for_cli(GatewayCliKey::Codex)
+        };
+        let url = build_provider_target_url(
+            &provider,
+            "/v1/chat/completions",
+            Some("alt=sse"),
+            None,
+            false,
+            "vendor-model",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://api.example.com/v1/custom/vendor-model?alt=sse"
+        );
+
+        // A base URL that already ends in `/v1` must not duplicate the
+        // version segment when the custom path also starts with it.
+        let provider = UpstreamProvider {
+            base_url: "https://api.example.com/v1".to_string(),
+            target_protocol: AiProtocol::AnthropicMessages,
+            custom_path: Some("/v1/messages".to_string()),
+            ..provider_for_cli(GatewayCliKey::Claude)
+        };
+        let url =
+            build_provider_target_url(&provider, "/v1/messages", None, None, false, "m").unwrap();
+        assert_eq!(url.as_str(), "https://api.example.com/v1/messages");
+
+        // Without an override the protocol's default path is unchanged.
+        let provider = UpstreamProvider {
+            base_url: "https://api.example.com".to_string(),
+            custom_path: None,
+            ..provider_for_cli(GatewayCliKey::Codex)
+        };
+        let url =
+            build_provider_target_url(&provider, "/v1/chat/completions", None, None, false, "m")
+                .unwrap();
+        assert_eq!(url.as_str(), "https://api.example.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn custom_channel_path_keeps_the_anthropic_count_tokens_sub_route() {
+        let provider = UpstreamProvider {
+            base_url: "https://anthropic.example.com".to_string(),
+            target_protocol: AiProtocol::AnthropicMessages,
+            custom_path: Some("/custom/messages".to_string()),
+            ..provider_for_cli(GatewayCliKey::Claude)
+        };
+        let url = build_provider_target_url(
+            &provider,
+            "/v1/messages/count_tokens",
+            None,
+            None,
+            false,
+            "claude-3",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://anthropic.example.com/custom/messages/count_tokens"
+        );
+    }
+
+    #[test]
+    fn custom_channel_path_keeps_the_openai_responses_compact_sub_route() {
+        let provider = UpstreamProvider {
+            base_url: "https://responses.example.com".to_string(),
+            target_protocol: AiProtocol::OpenAiResponses,
+            custom_path: Some("/custom/responses".to_string()),
+            ..provider_for_cli(GatewayCliKey::Codex)
+        };
+        let url = build_provider_target_url(
+            &provider,
+            "/v1/responses/compact",
+            None,
+            None,
+            false,
+            "gpt-5",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://responses.example.com/custom/responses/compact"
+        );
+    }
+
+    #[test]
+    fn custom_channel_path_tracks_the_gemini_action() {
+        let provider = UpstreamProvider {
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            target_protocol: AiProtocol::GeminiNative,
+            custom_path: Some("/v1beta/models/{model}:generateContent".to_string()),
+            ..provider_for_cli(GatewayCliKey::Gemini)
+        };
+        let url = build_provider_target_url(
+            &provider,
+            "/v1beta/models/vendor-model:streamGenerateContent",
+            None,
+            None,
+            false,
+            "gemini-2.0-flash",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent"
+        );
+
+        // A vendor path without a known action token is left untouched.
+        let vendor_provider = UpstreamProvider {
+            custom_path: Some("/vendor/{model}/infer".to_string()),
+            ..provider
+        };
+        let vendor_url = build_provider_target_url(
+            &vendor_provider,
+            "/v1beta/models/vendor-model:countTokens",
+            None,
+            None,
+            false,
+            "gemini-2.0-flash",
+        )
+        .unwrap();
+        assert_eq!(
+            vendor_url.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/vendor/gemini-2.0-flash/infer"
+        );
+    }
+
+    #[test]
+    fn custom_channel_path_does_not_duplicate_a_sub_route() {
+        let provider = UpstreamProvider {
+            base_url: "https://anthropic.example.com".to_string(),
+            target_protocol: AiProtocol::AnthropicMessages,
+            custom_path: Some("/custom/messages/count_tokens".to_string()),
+            ..provider_for_cli(GatewayCliKey::Claude)
+        };
+        let url = build_provider_target_url(
+            &provider,
+            "/v1/messages/count_tokens",
+            None,
+            None,
+            false,
+            "claude-3",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://anthropic.example.com/custom/messages/count_tokens"
+        );
+    }
+
+    #[test]
+    fn custom_channel_path_preserves_its_query_while_appending_the_sub_route() {
+        let provider = UpstreamProvider {
+            base_url: "https://anthropic.example.com".to_string(),
+            target_protocol: AiProtocol::AnthropicMessages,
+            custom_path: Some("/custom/messages?api-version=2024-10-01".to_string()),
+            ..provider_for_cli(GatewayCliKey::Claude)
+        };
+        let url = build_provider_target_url(
+            &provider,
+            "/v1/messages/count_tokens",
+            Some("trace=1"),
+            None,
+            false,
+            "claude-3",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://anthropic.example.com/custom/messages/count_tokens?api-version=2024-10-01&trace=1"
+        );
+
+        let gemini_provider = UpstreamProvider {
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            target_protocol: AiProtocol::GeminiNative,
+            custom_path: Some("/v1beta/models/{model}:generateContent?alt=json".to_string()),
+            ..provider_for_cli(GatewayCliKey::Gemini)
+        };
+        let gemini_url = build_provider_target_url(
+            &gemini_provider,
+            "/v1beta/models/vendor-model:countTokens",
+            None,
+            None,
+            false,
+            "gemini-2.0-flash",
+        )
+        .unwrap();
+        assert_eq!(
+            gemini_url.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:countTokens?alt=json"
+        );
     }
 
     #[test]
@@ -33258,6 +33607,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 header_overrides: None,
                 body_overrides: None,
                 transform_options: None,
+                endpoints: None,
+                model_protocols: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: model_id.to_string(),
                     name: String::new(),
@@ -33299,7 +33650,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 "",
             );
             let endpoint =
-                custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a")
+                custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a", None)
                     .expect("resolve custom endpoint");
             let provider = custom_channel_provider(&gateway_route(cli_key, "/v1"), &endpoint);
             assert!(
@@ -33718,6 +34069,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     force_array_stop: true,
                     ..CustomTransformOptions::default()
                 }),
+                endpoints: None,
+                model_protocols: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: "model-a".to_string(),
                     name: String::new(),
@@ -33745,6 +34098,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 header_overrides: None,
                 body_overrides: None,
                 transform_options: None,
+                endpoints: None,
+                model_protocols: None,
                 models: None,
                 auto_sync_models: None,
                 auto_sync_model_pattern: None,
@@ -33792,6 +34147,78 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
     }
 
+    #[test]
+    fn direct_messages_route_uses_the_anthropic_endpoint_override() {
+        let (base_url, captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = custom_channels::create_custom_channel(
+            &db,
+            custom_channels::CustomChannelCreateInput {
+                name: "Multi Endpoint".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://main.example.com".to_string(),
+                api_key: "sk-test-1234567890".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: Some(vec![custom_channels::CustomChannelEndpointOverride {
+                    protocol: "anthropic".to_string(),
+                    base_url: base_url.clone(),
+                    path: "/v1/messages".to_string(),
+                }]),
+                model_protocols: None,
+                models: vec![custom_channels::CustomChannelModel {
+                    id: "claude-3".to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id;
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+
+        let response = tauri::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/messages"),
+                br#"{"model":"claude-3","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let request = captured.lock().unwrap().clone();
+        assert!(
+            request.starts_with("POST /v1/messages"),
+            "the anthropic endpoint must receive the passthrough request: {request}"
+        );
+        let request_lower = request.to_ascii_lowercase();
+        assert!(
+            request_lower.contains("x-api-key: sk-test-1234567890"),
+            "anthropic endpoints must use x-api-key: {request}"
+        );
+        assert!(
+            !request_lower.contains("authorization: bearer"),
+            "a selected anthropic endpoint must not also send bearer auth: {request}"
+        );
+        let sent: Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).expect("request body"))
+                .expect("request body json");
+        assert_eq!(
+            sent["model"], "claude-3",
+            "same-protocol passthrough must not rewrite the body"
+        );
+    }
+
     fn create_mapped_reasoning_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
         custom_channels::create_custom_channel(
             db,
@@ -33810,6 +34237,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     }],
                     ..CustomTransformOptions::default()
                 }),
+                endpoints: None,
+                model_protocols: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: "model-a".to_string(),
                     name: String::new(),
@@ -33833,7 +34262,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let channel_id = create_mapped_reasoning_custom_channel(&db, "https://custom.example");
         let endpoint =
-            custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a")
+            custom_channels::resolve_custom_channel_endpoint(&db, &channel_id, "model-a", None)
                 .expect("resolve custom endpoint");
         let provider =
             custom_channel_provider(&gateway_route(GatewayCliKey::Kimi, "/v1"), &endpoint);
@@ -34208,6 +34637,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 header_overrides: None,
                 body_overrides: None,
                 transform_options: None,
+                endpoints: None,
+                model_protocols: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: model_id.to_string(),
                     name: String::new(),

@@ -1941,6 +1941,7 @@ mod tests {
             supports_websockets: None,
             auth_strategy: ProviderAuthStrategy::Bearer,
             is_full_url: false,
+            custom_path: None,
             sort_index: None,
             meta: ProviderGatewayMeta::default(),
             model_mapping: Default::default(),

@@ -363,6 +363,7 @@ mod tests {
             target_protocol,
             auth_strategy: ProviderAuthStrategy::Bearer,
             is_full_url: false,
+            custom_path: None,
             sort_index: Some(0),
             meta: ProviderGatewayMeta::default(),
             model_mapping: UpstreamModelMapping::default(),

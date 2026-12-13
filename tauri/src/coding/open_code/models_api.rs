@@ -258,6 +258,11 @@ pub struct ConnectivityTestRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     pub base_url: String,
+    /// A custom-channel protocol path override. When present it replaces the
+    /// protocol's default connectivity path; `{model}` expands to the probe
+    /// model id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_path: Option<String>,
     pub api_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -1009,7 +1014,21 @@ pub(crate) fn build_connectivity_url(
     model_id: &str,
     api_key: Option<&str>,
     stream: bool,
+    custom_path: Option<&str>,
 ) -> String {
+    // A custom channel may pin an exact request path. It replaces the
+    // protocol's default path; the base URL still supplies scheme/host and any
+    // unversioned prefix. Google keeps its query-key compatibility.
+    if let Some(path) = custom_path.map(str::trim).filter(|path| !path.is_empty()) {
+        let path = path.replace("{model}", model_id);
+        let url = join_connectivity_url(base_url, &path);
+        return if npm == "@ai-sdk/google" {
+            append_gemini_query_key(url, api_key)
+        } else {
+            url
+        };
+    }
+
     let base = base_url.trim_end_matches('/');
     match npm {
         "@ai-sdk/openai" => format!("{}/responses", base),
@@ -1021,17 +1040,44 @@ pub(crate) fn build_connectivity_url(
                 "generateContent"
             };
             let url = format!("{}/models/{}:{}", base, normalized_model, action);
-            if let Some(key) = api_key {
-                if !key.is_empty() {
-                    return format!("{}?key={}", url, key);
-                }
-            }
-            url
+            append_gemini_query_key(url, api_key)
         }
         "@ai-sdk/anthropic" => format!("{}/messages", base),
         "@ai-sdk/openai-compatible" => format!("{}/chat/completions", base),
         _ => format!("{}/chat/completions", base),
     }
+}
+
+fn append_gemini_query_key(url: String, api_key: Option<&str>) -> String {
+    let Some(key) = api_key.filter(|key| !key.is_empty()) else {
+        return url;
+    };
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}key={key}")
+}
+
+/// Join a configured endpoint path to a base URL, dropping a duplicated
+/// version segment exactly like the gateway's `build_target_url` does.
+fn join_connectivity_url(base_url: &str, path: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let mut path = path.trim();
+    if base.ends_with("/v1") && (path == "/v1" || path.starts_with("/v1/")) {
+        path = path.strip_prefix("/v1").unwrap_or(path);
+    } else if base.ends_with("/v1beta") || base.ends_with("/v1alpha") {
+        for version in ["/v1beta", "/v1alpha", "/v1"] {
+            if path == version {
+                path = "";
+                break;
+            }
+            if let Some(rest) = path.strip_prefix(version) {
+                if rest.starts_with('/') {
+                    path = rest;
+                    break;
+                }
+            }
+        }
+    }
+    format!("{base}{path}")
 }
 
 fn merge_json(base: &mut Value, overrides: &Value) {
@@ -1597,6 +1643,7 @@ pub(crate) async fn run_connectivity_test_for_model_with_transforms(
             model_id,
             request.api_key.as_deref(),
             stream_enabled,
+            request.custom_path.as_deref(),
         )
     };
 
@@ -2499,6 +2546,7 @@ mod tests {
             api_format: None,
             provider_id: None,
             base_url: "https://api.example.com/v1".to_string(),
+            custom_path: None,
             api_key: None,
             reasoning_effort: None,
             headers: None,
@@ -2513,5 +2561,44 @@ mod tests {
             config_value_mode: None,
             vision_probe: true,
         }
+    }
+
+    #[test]
+    fn custom_path_replaces_the_default_protocol_path_and_expands_the_model() {
+        let url = build_connectivity_url(
+            "@ai-sdk/anthropic",
+            "https://api.example.com",
+            "claude-3",
+            None,
+            false,
+            Some("/custom/messages/{model}"),
+        );
+        assert_eq!(url, "https://api.example.com/custom/messages/claude-3");
+    }
+
+    #[test]
+    fn custom_path_drops_a_version_segment_duplicated_by_the_base() {
+        let url = build_connectivity_url(
+            "@ai-sdk/anthropic",
+            "https://api.example.com/v1",
+            "claude-3",
+            None,
+            false,
+            Some("/v1/custom/messages"),
+        );
+        assert_eq!(url, "https://api.example.com/v1/custom/messages");
+
+        let gemini_url = build_connectivity_url(
+            "@ai-sdk/google",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.0-flash",
+            Some("key-123"),
+            false,
+            Some("/v1beta/custom/{model}:generateContent"),
+        );
+        assert_eq!(
+            gemini_url,
+            "https://generativelanguage.googleapis.com/v1beta/custom/gemini-2.0-flash:generateContent?key=key-123"
+        );
     }
 }

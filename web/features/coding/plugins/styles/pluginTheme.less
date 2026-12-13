@@ -28,6 +28,13 @@
   --pl-accent-bg-hover: color-mix(in srgb, var(--pl-accent) 16%, var(--pl-surface));
   --pl-accent-border: color-mix(in srgb, var(--pl-accent) 26%, transparent);
 
+  /* Protocol badge hues come from the Ant Design palette; the hex values are
+     only fallbacks for contexts where the palette tokens are unavailable. */
+  --pl-protocol-chat: var(--ant-blue-6, #1677ff);
+  --pl-protocol-responses: var(--ant-purple-6, #722ed1);
+  --pl-protocol-anthropic: var(--ant-gold-6, #faad14);
+  --pl-protocol-gemini: var(--ant-green-6, #52c41a);
+
   /* Toned semantic colors */
   --pl-success: #15803d;
   --pl-success-bg: #ecfdf5;
@@ -69,6 +76,12 @@
   --pl-accent-bg: color-mix(in srgb, var(--pl-accent) 18%, transparent);
   --pl-accent-bg-hover: color-mix(in srgb, var(--pl-accent) 26%, transparent);
   --pl-accent-border: color-mix(in srgb, var(--pl-accent) 34%, transparent);
+
+  /* Same Ant Design palette hues as light mode; tints adapt via the surface. */
+  --pl-protocol-chat: var(--ant-blue-6, #1677ff);
+  --pl-protocol-responses: var(--ant-purple-6, #722ed1);
+  --pl-protocol-anthropic: var(--ant-gold-6, #faad14);
+  --pl-protocol-gemini: var(--ant-green-6, #52c41a);
 
   --pl-success: #4ade80;
   --pl-success-bg: rgba(34, 197, 94, 0.14);

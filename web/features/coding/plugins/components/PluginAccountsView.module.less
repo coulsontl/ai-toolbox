@@ -506,10 +506,11 @@
 .tableHeader,
 .tableRow {
   display: grid;
-  min-width: 780px;
+  min-width: 880px;
   grid-template-columns:
     minmax(210px, 1.9fr)
     68px
+    124px
     minmax(150px, 1.15fr)
     68px
     minmax(200px, auto);
@@ -605,21 +606,6 @@
   line-height: 1.35;
 }
 
-.protocolPill {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  padding: 0 5px;
-  border: 1px solid var(--pl-border);
-  border-radius: var(--pl-radius-tag);
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-secondary);
-  font-size: 9.5px;
-  font-weight: 600;
-  line-height: 15px;
-  white-space: nowrap;
-}
-
 .channelMetaText {
   overflow: hidden;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -628,6 +614,10 @@
 }
 
 .sourceCell {
+  min-width: 0;
+}
+
+.endpointCell {
   min-width: 0;
 }
 

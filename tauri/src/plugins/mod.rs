@@ -398,6 +398,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         custom_channels::plugins_fetch_custom_channel_models,
         custom_channels::plugins_sync_custom_channel_models,
         custom_channels::plugins_test_custom_channel_model,
+        custom_channels::plugins_detect_custom_channel_endpoints,
         provider_test::plugins_test_provider_model,
         test_runs::plugins_list_test_runs,
         model_router::plugins_model_routes_upsert,

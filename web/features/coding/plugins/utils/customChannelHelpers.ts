@@ -15,12 +15,15 @@ import type { PresetModel } from '@/constants/presetModels';
 import type {
   ChannelScheduleStrategy,
   CustomBodyOverride,
+  CustomChannelEndpointOverride,
   CustomChannelFetchedModel,
   CustomChannelModel,
+  CustomChannelModelProtocol,
   CustomChannelProtocol,
   CustomChannelView,
   CustomHeaderOverride,
   CustomTransformOptions,
+  DetectedCustomChannelEndpoint,
   PluginProviderModel,
   PluginProviderRow,
   ReasoningEffortMappingRule,
@@ -150,6 +153,247 @@ export const CUSTOM_CHANNEL_PROTOCOLS: readonly CustomChannelProtocol[] = [
   'anthropic',
   'gemini',
 ];
+
+/** Default upstream path each protocol uses when no override supplies one. */
+export const CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS: Readonly<
+  Record<CustomChannelProtocol, string>
+> = {
+  'openai-chat': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+  anthropic: '/v1/messages',
+  gemini: '/v1beta/models/{model}:generateContent',
+};
+
+/** Default upstream path for one protocol, shown read-only in the endpoint dialog. */
+export function defaultEndpointPathForProtocol(
+  protocol: CustomChannelProtocol,
+): string {
+  return CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS[protocol];
+}
+
+/**
+ * npm package → AI protocol mapping.
+ *
+ * Must stay in sync with `gateway_bridge::npm_to_ai_protocol` on the Rust side;
+ * plugin channels declare one or more npm packages and the gateway resolves
+ * their wire protocol from this same table.
+ */
+const NPM_TO_CUSTOM_CHANNEL_PROTOCOL: Readonly<
+  Record<string, CustomChannelProtocol>
+> = {
+  '@ai-sdk/anthropic': 'anthropic',
+  '@ai-sdk/google-vertex/anthropic': 'anthropic',
+  '@ai-sdk/openai': 'openai-responses',
+  '@ai-sdk/azure': 'openai-responses',
+  '@ai-sdk/openai-compatible': 'openai-chat',
+  '@ai-sdk/openrouter': 'openai-chat',
+  '@ai-sdk/deepseek': 'openai-chat',
+  '@ai-sdk/xai': 'openai-chat',
+  '@ai-sdk/github-copilot': 'openai-chat',
+  '@ai-sdk/google': 'gemini',
+  '@ai-sdk/google-vertex': 'gemini',
+};
+
+/** Deduplicate protocols and sort them into the fixed display order. */
+function orderCustomChannelProtocols(
+  protocols: Iterable<CustomChannelProtocol>,
+): CustomChannelProtocol[] {
+  const present = new Set(protocols);
+  return CUSTOM_CHANNEL_PROTOCOLS.filter((protocol) => present.has(protocol));
+}
+
+/** Resolve every protocol an npm string stands for; unknown tokens are ignored. */
+function protocolsFromNpm(npm: string | null | undefined): CustomChannelProtocol[] {
+  if (!npm) {
+    return [];
+  }
+  const protocols: CustomChannelProtocol[] = [];
+  for (const token of npm.split(/[\s,;]+/)) {
+    const protocol = NPM_TO_CUSTOM_CHANNEL_PROTOCOL[token.trim()];
+    if (protocol) {
+      protocols.push(protocol);
+    }
+  }
+  return protocols;
+}
+
+/**
+ * Protocols a custom channel can serve: its primary protocol plus every
+ * configured endpoint override, deduplicated and fixed-ordered.
+ */
+export function resolveCustomChannelSupportedProtocols(
+  channel: Pick<CustomChannelView, 'protocol' | 'endpoints'>,
+): CustomChannelProtocol[] {
+  const protocols: CustomChannelProtocol[] = [channel.protocol];
+  for (const endpoint of channel.endpoints ?? []) {
+    protocols.push(endpoint.protocol);
+  }
+  return orderCustomChannelProtocols(protocols);
+}
+
+/**
+ * Protocols a plugin channel declares through `provider.npm`, every model's
+ * `npm`, and every model's `also` list (each may hold several packages).
+ */
+export function resolvePluginProviderSupportedProtocols(
+  provider: Pick<PluginProviderRow, 'npm' | 'models'>,
+): CustomChannelProtocol[] {
+  const protocols: CustomChannelProtocol[] = protocolsFromNpm(provider.npm);
+  for (const model of provider.models ?? []) {
+    protocols.push(...protocolsFromNpm(model.npm));
+    for (const npm of model.also ?? []) {
+      protocols.push(...protocolsFromNpm(npm));
+    }
+  }
+  return orderCustomChannelProtocols(protocols);
+}
+
+/** Draft shape accepted by {@link validateCustomChannelEndpointOverride}. */
+export interface CustomChannelEndpointDraft {
+  protocol: CustomChannelProtocol | '';
+  baseUrl?: string;
+  path?: string;
+}
+
+export type CustomChannelEndpointValidationIssue =
+  | 'protocolRequired'
+  | 'duplicateProtocol'
+  | 'invalidBaseUrl'
+  | 'invalidPath';
+
+/** Whether a string is a complete `http(s)` URL. */
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate one endpoint override row before it joins the draft.
+ *
+ * `baseUrl` may be empty (inherits the channel URL), and `path` may be empty
+ * (inherits the protocol default); a supplied path must be relative and start
+ * with `/` so it can never smuggle a second origin.
+ */
+export function validateCustomChannelEndpointOverride(
+  existing: readonly Pick<CustomChannelEndpointOverride, 'protocol'>[],
+  draft: CustomChannelEndpointDraft,
+): CustomChannelEndpointValidationIssue | null {
+  if (!draft.protocol) {
+    return 'protocolRequired';
+  }
+  if (existing.some((endpoint) => endpoint.protocol === draft.protocol)) {
+    return 'duplicateProtocol';
+  }
+  const baseUrl = draft.baseUrl?.trim() ?? '';
+  if (baseUrl && !isHttpUrl(baseUrl)) {
+    return 'invalidBaseUrl';
+  }
+  const path = draft.path?.trim() ?? '';
+  if (
+    path
+    && (
+      !path.startsWith('/')
+      || path.startsWith('//')
+      || path.includes('://')
+    )
+  ) {
+    return 'invalidPath';
+  }
+  return null;
+}
+
+/**
+ * Enabled model-protocol entries that still reference a protocol being removed.
+ *
+ * The primary protocol always keeps its default endpoint, so removing it never
+ * needs a guard. Disabled entries are allowed to reference a missing protocol
+ * and do not block the removal.
+ */
+export function findBlockingModelProtocolsForEndpointRemoval(
+  primaryProtocol: CustomChannelProtocol,
+  modelProtocols: readonly CustomChannelModelProtocol[] | undefined,
+  protocolToRemove: CustomChannelProtocol,
+): string[] {
+  if (protocolToRemove === primaryProtocol) {
+    return [];
+  }
+  const blocking: string[] = [];
+  for (const entry of modelProtocols ?? []) {
+    if (entry.enabled && entry.protocols.includes(protocolToRemove)) {
+      blocking.push(entry.model);
+    }
+  }
+  return blocking;
+}
+
+/**
+ * Append every detected-and-supported protocol that the channel does not
+ * expose yet to the override draft. The merged endpoints inherit the channel
+ * URL and the protocol default path until the user edits them.
+ */
+export function mergeDetectedChannelEndpoints(
+  primaryProtocol: CustomChannelProtocol,
+  currentOverrides: readonly CustomChannelEndpointOverride[],
+  detectedResults: readonly DetectedCustomChannelEndpoint[],
+): CustomChannelEndpointOverride[] {
+  const next = [...currentOverrides];
+  const present = new Set<CustomChannelProtocol>(
+    currentOverrides.map((endpoint) => endpoint.protocol),
+  );
+  present.add(primaryProtocol);
+  for (const protocol of CUSTOM_CHANNEL_PROTOCOLS) {
+    const result = detectedResults.find((entry) => entry.protocol === protocol);
+    if (result?.supported && !present.has(protocol)) {
+      present.add(protocol);
+      next.push({ protocol, baseUrl: '', path: '' });
+    }
+  }
+  return next;
+}
+
+/** Draft shape accepted by {@link validateCustomChannelModelProtocol}. */
+export interface CustomChannelModelProtocolDraft {
+  model: string;
+  protocols: CustomChannelProtocol[];
+}
+
+export type CustomChannelModelProtocolValidationIssue =
+  | 'modelRequired'
+  | 'duplicateModel'
+  | 'protocolsRequired'
+  | 'protocolUnavailable';
+
+/**
+ * Validate one model-protocol override row.
+ *
+ * `editingModel` is the model name currently being edited; it is excluded from
+ * the duplicate check so saving an edit under the same model is allowed.
+ */
+export function validateCustomChannelModelProtocol(
+  existing: readonly CustomChannelModelProtocol[],
+  effectiveProtocols: readonly CustomChannelProtocol[],
+  draft: CustomChannelModelProtocolDraft,
+  editingModel?: string | null,
+): CustomChannelModelProtocolValidationIssue | null {
+  const model = draft.model.trim();
+  if (!model) {
+    return 'modelRequired';
+  }
+  if (existing.some((entry) => entry.model === model && entry.model !== editingModel)) {
+    return 'duplicateModel';
+  }
+  if (draft.protocols.length === 0) {
+    return 'protocolsRequired';
+  }
+  if (draft.protocols.some((protocol) => !effectiveProtocols.includes(protocol))) {
+    return 'protocolUnavailable';
+  }
+  return null;
+}
 
 /** One quick-start template that only fills protocol and base URL. */
 export interface CustomChannelPreset {

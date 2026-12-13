@@ -987,6 +987,8 @@ mod tests {
             header_overrides: vec![],
             body_overrides: vec![],
             transform_options: Default::default(),
+            endpoints: vec![],
+            model_protocols: vec![],
             models: vec![],
             auto_sync_models: true,
             auto_sync_model_pattern: String::new(),

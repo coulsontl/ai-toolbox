@@ -8,8 +8,12 @@ import type { TFunction } from 'i18next';
 import type {
   ChannelScheduleStrategy,
   CustomBodyOverride,
+  CustomChannelEndpointOverride,
+  CustomChannelModelProtocol,
   CustomChannelView,
   CustomHeaderOverride,
+  DetectedCustomChannelEndpoint,
+  PluginProviderModel,
   PluginProviderRow,
   ReasoningEffortMappingRule,
 } from '../../../../../services/pluginsApi.ts';
@@ -25,9 +29,11 @@ import {
   customChannelKeyStrategyShortLabel,
   customChannelModelAliasLabel,
   customChannelToProviderRow,
+  defaultEndpointPathForProtocol,
   filterChannelRows,
   filterCustomChannelModels,
   filterFetchedCustomChannelModels,
+  findBlockingModelProtocolsForEndpointRemoval,
   formatCustomChannelKeyPreview,
   getCustomChannelOrigin,
   isBlankHeaderOverride,
@@ -36,13 +42,18 @@ import {
   isMeaningfulHeaderOverride,
   maskCustomChannelApiKey,
   mergeCustomChannelModels,
+  mergeDetectedChannelEndpoints,
   normalizeCustomChannelModel,
   normalizeReasoningEffortMapping,
   parseBodyOverrideValue,
   parseCustomChannelApiKeys,
   parseCustomChannelModelIds,
   pluginAccountStrategyLabel,
+  resolveCustomChannelSupportedProtocols,
+  resolvePluginProviderSupportedProtocols,
   sanitizeHeaderOverrides,
+  validateCustomChannelEndpointOverride,
+  validateCustomChannelModelProtocol,
   validateReasoningEffortMapping,
   type ChannelListRow,
 } from '../../../../../features/coding/plugins/utils/customChannelHelpers.ts';
@@ -577,5 +588,287 @@ test('reasoning mapping validation dedupes case-insensitively and trims', () => 
       { from: 'high', to: 'medium' },
       { from: 'low', to: 'high' },
     ],
+  );
+});
+
+// ---- endpoint protocols and overrides --------------------------------------
+
+const pluginModelFixture = (
+  patch: Partial<PluginProviderModel> = {},
+): PluginProviderModel => ({
+  id: 'model',
+  name: 'Model',
+  npm: '',
+  url: '',
+  apiId: 'model',
+  context: 0,
+  input: 0,
+  output: 0,
+  reasoning: false,
+  image: false,
+  imageSaid: false,
+  inputs: [],
+  inputsSaid: false,
+  outputs: [],
+  outputsSaid: false,
+  temperature: true,
+  released: '',
+  variants: [],
+  free: false,
+  rate: 0,
+  rateWas: 0,
+  fast: false,
+  serviceTiers: [],
+  decides: false,
+  searches: false,
+  also: [],
+  ...patch,
+});
+
+test('custom channel supported protocols merge primary and overrides in fixed order', () => {
+  assert.deepEqual(
+    resolveCustomChannelSupportedProtocols({
+      protocol: 'gemini',
+      endpoints: [
+        { protocol: 'anthropic', baseUrl: '', path: '' },
+        { protocol: 'gemini', baseUrl: '', path: '' },
+      ],
+    }),
+    ['anthropic', 'gemini'],
+  );
+
+  assert.deepEqual(
+    resolveCustomChannelSupportedProtocols({ protocol: 'openai-chat' }),
+    ['openai-chat'],
+  );
+
+  assert.deepEqual(
+    resolveCustomChannelSupportedProtocols(channelFixture({ protocol: 'anthropic' })),
+    ['anthropic'],
+  );
+});
+
+test('plugin provider protocols derive from npm, model npm and also lists', () => {
+  const provider = pluginRowFixture({
+    npm: '@ai-sdk/anthropic',
+    models: [
+      pluginModelFixture({
+        id: 'model-a',
+        npm: '@ai-sdk/openai, @ai-sdk/google',
+        also: ['@ai-sdk/openrouter'],
+      }),
+      pluginModelFixture({
+        id: 'model-b',
+        npm: '@sdk/unknown; @ai-sdk/azure',
+      }),
+    ],
+  });
+
+  assert.deepEqual(
+    resolvePluginProviderSupportedProtocols(provider),
+    ['openai-chat', 'openai-responses', 'anthropic', 'gemini'],
+  );
+
+  assert.deepEqual(
+    resolvePluginProviderSupportedProtocols(pluginRowFixture({
+      npm: '@ai-sdk/openai-compatible',
+      models: [],
+    })),
+    ['openai-chat'],
+  );
+
+  assert.deepEqual(
+    resolvePluginProviderSupportedProtocols(pluginRowFixture({ npm: '', models: [] })),
+    [],
+  );
+});
+
+test('default endpoint paths cover every custom channel protocol', () => {
+  assert.equal(defaultEndpointPathForProtocol('openai-chat'), '/v1/chat/completions');
+  assert.equal(defaultEndpointPathForProtocol('openai-responses'), '/v1/responses');
+  assert.equal(defaultEndpointPathForProtocol('anthropic'), '/v1/messages');
+  assert.equal(
+    defaultEndpointPathForProtocol('gemini'),
+    '/v1beta/models/{model}:generateContent',
+  );
+});
+
+test('endpoint override validation rejects duplicates, bad URLs and absolute paths', () => {
+  const existing: Pick<CustomChannelEndpointOverride, 'protocol'>[] = [
+    { protocol: 'anthropic' },
+  ];
+
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, { protocol: '' }),
+    'protocolRequired',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, { protocol: 'anthropic' }),
+    'duplicateProtocol',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, { protocol: 'openai-chat' }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      baseUrl: 'api.example.com/v1',
+    }),
+    'invalidBaseUrl',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      baseUrl: 'ftp://example.com',
+    }),
+    'invalidBaseUrl',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      baseUrl: 'https://example.com/v1',
+    }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      path: 'v1/chat',
+    }),
+    'invalidPath',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      path: 'https://evil.example/v1',
+    }),
+    'invalidPath',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      path: '//evil.example/v1',
+    }),
+    'invalidPath',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      path: '/v1/chat/completions',
+    }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-chat',
+      baseUrl: '   ',
+      path: '   ',
+    }),
+    null,
+  );
+});
+
+test('endpoint removal is blocked only by enabled non-primary model protocols', () => {
+  const modelProtocols: CustomChannelModelProtocol[] = [
+    { model: 'model-a', protocols: ['anthropic'], enabled: true },
+    { model: 'model-b', protocols: ['anthropic', 'gemini'], enabled: true },
+    { model: 'model-c', protocols: ['anthropic'], enabled: false },
+    { model: 'model-d', protocols: ['gemini'], enabled: true },
+  ];
+
+  assert.deepEqual(
+    findBlockingModelProtocolsForEndpointRemoval('openai-chat', modelProtocols, 'anthropic'),
+    ['model-a', 'model-b'],
+  );
+  assert.deepEqual(
+    findBlockingModelProtocolsForEndpointRemoval('openai-chat', modelProtocols, 'gemini'),
+    ['model-b', 'model-d'],
+  );
+  assert.deepEqual(
+    findBlockingModelProtocolsForEndpointRemoval('anthropic', modelProtocols, 'anthropic'),
+    [],
+  );
+  assert.deepEqual(
+    findBlockingModelProtocolsForEndpointRemoval('openai-chat', undefined, 'anthropic'),
+    [],
+  );
+});
+
+test('detected endpoints merge only new supported protocols in fixed order', () => {
+  const current: CustomChannelEndpointOverride[] = [
+    { protocol: 'openai-responses', baseUrl: 'https://api.example.com', path: '/v1/responses' },
+  ];
+  const detected: DetectedCustomChannelEndpoint[] = [
+    { protocol: 'gemini', supported: true, statusCode: 200, reason: 'supported' },
+    { protocol: 'openai-chat', supported: true, statusCode: 200, reason: 'supported' },
+    { protocol: 'anthropic', supported: false, statusCode: 404, reason: 'not_found' },
+    { protocol: 'openai-responses', supported: true, statusCode: 200, reason: 'supported' },
+  ];
+
+  const merged = mergeDetectedChannelEndpoints('openai-responses', current, detected);
+
+  assert.deepEqual(merged, [
+    current[0],
+    { protocol: 'openai-chat', baseUrl: '', path: '' },
+    { protocol: 'gemini', baseUrl: '', path: '' },
+  ]);
+  assert.equal(current.length, 1);
+});
+
+test('model protocol validation enforces model, uniqueness and endpoint availability', () => {
+  const existing: CustomChannelModelProtocol[] = [
+    { model: 'gpt-4o', protocols: ['openai-chat'], enabled: true },
+  ];
+  const effective = ['openai-chat', 'openai-responses', 'anthropic'] as const;
+
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: '',
+      protocols: ['openai-chat'],
+    }),
+    'modelRequired',
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: 'gpt-4o',
+      protocols: ['openai-chat'],
+    }),
+    'duplicateModel',
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: ' gpt-4o ',
+      protocols: ['openai-chat'],
+    }),
+    'duplicateModel',
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: 'gpt-4o',
+      protocols: ['anthropic'],
+    }, 'gpt-4o'),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: 'claude',
+      protocols: [],
+    }),
+    'protocolsRequired',
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: 'claude',
+      protocols: ['gemini'],
+    }),
+    'protocolUnavailable',
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, effective, {
+      model: 'claude',
+      protocols: ['anthropic', 'openai-chat'],
+    }),
+    null,
   );
 });

@@ -963,6 +963,13 @@ pub enum ChannelCommand {
     FetchModels {
         id: String,
     },
+    /// Probe which wire protocols a custom channel supports (openai-chat / openai-responses / anthropic / gemini)
+    DetectEndpoints {
+        id: String,
+        /// Optional model id to use for probing
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// Test one channel model through the stored credentials
     Test {
         id: String,
@@ -2149,6 +2156,41 @@ mod tests {
             } if api_id == "vendor-a"
         ));
         assert!(Cli::try_parse_from(["aitoolbox", "channel", "test", "custom-1"]).is_err());
+    }
+
+    #[test]
+    fn parses_channel_detect_endpoints() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "channel", "detect-endpoints", "custom-1"]).unwrap();
+        let Command::Channel {
+            command: ChannelCommand::DetectEndpoints { id, model },
+        } = parsed.command
+        else {
+            panic!("expected `channel detect-endpoints`");
+        };
+        assert_eq!(id, "custom-1");
+        assert!(model.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "detect-endpoints",
+            "custom-1",
+            "--model",
+            "gpt-4o",
+        ])
+        .unwrap();
+        let Command::Channel {
+            command: ChannelCommand::DetectEndpoints { id, model },
+        } = parsed.command
+        else {
+            panic!("expected `channel detect-endpoints`");
+        };
+        assert_eq!(id, "custom-1");
+        assert_eq!(model.as_deref(), Some("gpt-4o"));
+
+        // The channel id is a required positional argument.
+        assert!(Cli::try_parse_from(["aitoolbox", "channel", "detect-endpoints"]).is_err());
     }
 
     #[test]

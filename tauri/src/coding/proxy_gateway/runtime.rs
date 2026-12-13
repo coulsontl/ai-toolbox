@@ -2398,6 +2398,7 @@ base_url = "https://openai.example.com/v1"
                 crate::coding::proxy_gateway::transformer::AiProtocol::AnthropicMessages,
             auth_strategy: ProviderAuthStrategy::AnthropicApiKey,
             is_full_url: false,
+            custom_path: None,
             sort_index: None,
             meta: ProviderGatewayMeta::default(),
             model_mapping: UpstreamModelMapping::default(),

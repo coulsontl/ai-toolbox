@@ -1253,6 +1253,15 @@ inferred provider：
 - Anthropic Vertex -> `/publishers/anthropic/models/{model}:rawPredict` 或 `:streamRawPredict`。
 - Copilot -> 按本次 dynamic target 选择 `/chat/completions`、`/responses` 或 `/responses/compact`。
 
+### 7.0 自定义渠道端点与 custom path
+
+- 端点集合：渠道主协议（`protocol` + `base_url`）恒为第一项；`endpoints` 中与主协议相同的覆盖项会替换主端点 base URL 并贡献自己的 path，其余覆盖项按配置顺序追加；覆盖项 base URL 留空时继承主 base URL。
+- 选择顺序（`resolve_custom_channel_endpoint` / `select_custom_channel_endpoint`）：先按启用的 `modelProtocols` 规则把候选端点收窄到声明的协议（规则内协议顺序即优先级）；若请求入站协议与某候选端点精确一致，直接同协议直通（`ConversionRoute=None`）；否则使用候选集合第一项（规则命中时）或主协议端点，再走既有跨协议转换。禁用规则不参与收窄；启用的模型规则引用已移除的端点时保存会失败，禁用规则保留为草稿，不会静默删除规则。
+- `custom_path`：协议覆盖项的 `path` 会替换该协议的主推理路径（不再追加默认 `/v1/messages`、`/v1/responses`、`/v1/chat/completions` 或 Gemini 默认 path），`{model}` 在发送前展开为实际上游模型 id；path 可携带自己的 `?query`，与本次请求 query 合并（path query 在前）。
+- 子动作保留（`runtime/upstream.rs::pinned_provider_path`）：Anthropic 的 `/v1/messages/count_tokens`、OpenAI Responses 的 `/v1/responses/compact` 等子路由后缀会追加到 custom path 之后，custom path 已包含该后缀时不重复；Gemini 若 custom path 含 `:generateContent` / `:streamGenerateContent` / `:countTokens` / `:embedContent` / `:batchEmbedContents` 之一，会替换为本次请求的实际 action，不含 action 的 vendor 自定义 path 保持原样。主推理路径（无子动作）行为不变，`build_target_url` 的版本段去重继续生效。
+- 鉴权：同协议直通与探测、模型拉取、连通性测试使用同一套修正——Anthropic 用 `x-api-key`（不再发送 `Authorization: Bearer`），Gemini 用 `x-goog-api-key`（URL `?key=` 可同时保留），`openai-chat` / `openai-responses` 保持 Bearer；用户 `headerOverrides` 最后执行，可覆盖默认头。
+- 探测命令 `plugins_detect_custom_channel_endpoints` 是只读操作（不写数据库），并发探测四种协议；Control API `POST /v1/plugins/custom-channels/:id/detect-endpoints` 只接受存量渠道 `id` 和可选 `model`，其它字段（`baseUrl`、`apiKey`、`protocol` 等）一律拒绝——避免用已保存的凭据探测任意 URL，或把调用方提供的 key 发往别处。Tauri 命令面向未保存表单时可接受 `baseUrl` / `apiKey`，但探测本身不落盘。
+
 ### 7.1 Codex 同协议 Responses WebSocket
 
 传输与逐轮统计边界见架构主文档 §16.1；本节只约束实际上游 wire 行为。

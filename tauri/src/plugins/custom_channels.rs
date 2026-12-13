@@ -101,6 +101,75 @@ pub struct CustomChannelModel {
 /// One upstream model returned by discovery, as consumed by the sync helpers.
 pub type CustomChannelFetchedModel = models_api::FetchedModel;
 
+/// One protocol-specific endpoint override for a custom channel.
+///
+/// `base_url` and `path` are optional: a blank `base_url` inherits the
+/// channel's primary base URL, and a blank `path` falls back to the protocol's
+/// default request path. A non-blank `path` is always relative to the endpoint
+/// base URL and must start with `/`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomChannelEndpointOverride {
+    pub protocol: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+/// Per-model protocol preference.
+///
+/// When `enabled` is true every protocol must be configured on the channel
+/// (its primary protocol or an explicit endpoint override). Disabled rules are
+/// kept as drafts so endpoint removal is never silently blocked by them.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomChannelModelProtocol {
+    pub model: String,
+    pub protocols: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Input for automatic endpoint detection.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectCustomChannelEndpointsInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Kept for payload compatibility; detection always probes every
+    /// supported protocol.
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional probe model; when blank a protocol-family model is used.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Detection outcome for one protocol.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedCustomChannelEndpoint {
+    pub protocol: String,
+    pub supported: bool,
+    /// HTTP status code, or 0 when no HTTP response was received.
+    pub status_code: u16,
+    /// One of `supported`, `not_found`, `auth_error`, `rate_limited`,
+    /// `server_error`, `unreachable`, `invalid_request`.
+    pub reason: String,
+}
+
+/// Detection result for all supported protocols.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectCustomChannelEndpointsResult {
+    pub endpoints: Vec<DetectedCustomChannelEndpoint>,
+}
+
 /// The full stored record. The API key never leaves the backend through this
 /// shape: commands return [`CustomChannelView`] instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +201,13 @@ pub struct CustomChannelRecord {
     /// Request-shape normalizations for this channel.
     #[serde(default)]
     pub transform_options: CustomTransformOptions,
+    /// Protocol-specific endpoint overrides. The channel's primary protocol
+    /// always stays first in the effective endpoint list.
+    #[serde(default)]
+    pub endpoints: Vec<CustomChannelEndpointOverride>,
+    /// Per-model protocol preferences that narrow the endpoint candidates.
+    #[serde(default)]
+    pub model_protocols: Vec<CustomChannelModelProtocol>,
     #[serde(default)]
     pub models: Vec<CustomChannelModel>,
     /// Whether the background scheduler periodically fetches and merges upstream models.
@@ -213,6 +289,10 @@ pub struct CustomChannelView {
     pub body_overrides: Vec<CustomBodyOverride>,
     /// Request-shape normalizations applied before body overrides.
     pub transform_options: CustomTransformOptions,
+    /// Protocol-specific endpoint overrides.
+    pub endpoints: Vec<CustomChannelEndpointOverride>,
+    /// Per-model protocol preferences.
+    pub model_protocols: Vec<CustomChannelModelProtocol>,
     /// Canonical scheduling strategy of the keys.
     pub key_strategy: String,
     pub models: Vec<CustomChannelModel>,
@@ -247,6 +327,12 @@ pub struct CustomChannelCreateInput {
     pub body_overrides: Option<Vec<CustomBodyOverride>>,
     #[serde(default)]
     pub transform_options: Option<CustomTransformOptions>,
+    /// Protocol-specific endpoint overrides.
+    #[serde(default)]
+    pub endpoints: Option<Vec<CustomChannelEndpointOverride>>,
+    /// Per-model protocol preferences.
+    #[serde(default)]
+    pub model_protocols: Option<Vec<CustomChannelModelProtocol>>,
     #[serde(default)]
     pub models: Vec<CustomChannelModel>,
     /// Whether the background scheduler periodically refreshes this channel's models.
@@ -293,6 +379,12 @@ pub struct CustomChannelUpdateInput {
     pub body_overrides: Option<Vec<CustomBodyOverride>>,
     #[serde(default)]
     pub transform_options: Option<CustomTransformOptions>,
+    /// Replaces the whole endpoint override list.
+    #[serde(default)]
+    pub endpoints: Option<Vec<CustomChannelEndpointOverride>>,
+    /// Replaces the whole per-model protocol list.
+    #[serde(default)]
+    pub model_protocols: Option<Vec<CustomChannelModelProtocol>>,
     #[serde(default)]
     pub models: Option<Vec<CustomChannelModel>>,
     /// Whether the background scheduler periodically refreshes this channel's models.
@@ -408,6 +500,9 @@ pub struct CustomChannelEndpoint {
     pub protocol: String,
     pub target_protocol: AiProtocol,
     pub npm: String,
+    /// A protocol-specific request path override. `None` keeps the gateway's
+    /// default path for the target protocol.
+    pub custom_path: Option<String>,
     /// The vendor's own model id, when the record maps the requested model to
     /// a different upstream id.
     pub upstream_model_id: Option<String>,
@@ -632,6 +727,156 @@ fn normalize_models(models: Vec<CustomChannelModel>) -> Result<Vec<CustomChannel
             id,
             name: model.name.trim().to_string(),
             api_id,
+        });
+    }
+    Ok(normalized)
+}
+
+/// Validate and normalize protocol-specific endpoint overrides.
+///
+/// Each protocol may appear once. A non-blank `base_url` is validated with the
+/// same rules as the channel's primary URL (absolute http/https, no gateway
+/// self-loop); a non-blank `path` must be relative to the base URL and start
+/// with `/`. Order is preserved so callers can rely on configured priority.
+fn normalize_endpoint_overrides(
+    db: &SqliteDbState,
+    overrides: Vec<CustomChannelEndpointOverride>,
+) -> Result<Vec<CustomChannelEndpointOverride>, String> {
+    let mut normalized = Vec::with_capacity(overrides.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for endpoint in overrides {
+        let protocol = normalize_protocol(&endpoint.protocol)?.to_string();
+        if !seen.insert(protocol.clone()) {
+            return Err(format!(
+                "Endpoint for protocol '{protocol}' is configured more than once"
+            ));
+        }
+        let base_url = endpoint.base_url.trim();
+        let base_url = if base_url.is_empty() {
+            String::new()
+        } else {
+            normalize_base_url(db, base_url)?
+        };
+        let path = endpoint.path.trim();
+        if !path.is_empty() {
+            let lowered = path.to_ascii_lowercase();
+            if lowered.starts_with("http://") || lowered.starts_with("https://") {
+                return Err(format!(
+                    "Endpoint path for protocol '{protocol}' must not be a full URL: '{path}'"
+                ));
+            }
+            if !path.starts_with('/') {
+                return Err(format!(
+                    "Endpoint path for protocol '{protocol}' must start with '/': '{path}'"
+                ));
+            }
+        }
+        normalized.push(CustomChannelEndpointOverride {
+            protocol,
+            base_url,
+            path: path.to_string(),
+        });
+    }
+    Ok(normalized)
+}
+
+/// Build the runtime-effective endpoint list for a channel.
+///
+/// The channel's primary protocol always comes first. A matching override
+/// replaces its base URL and contributes its path; every other override is
+/// appended in configured order. A blank override base URL inherits the
+/// channel's primary base URL.
+pub fn resolve_effective_endpoints(
+    primary_protocol: &str,
+    primary_base_url: &str,
+    overrides: &[CustomChannelEndpointOverride],
+) -> Vec<CustomChannelEndpointOverride> {
+    let primary_protocol = primary_protocol.trim().to_ascii_lowercase();
+    let primary_base_url = primary_base_url.trim();
+    let mut effective = Vec::with_capacity(overrides.len() + 1);
+    let primary_override = overrides
+        .iter()
+        .find(|endpoint| endpoint.protocol == primary_protocol);
+    effective.push(match primary_override {
+        Some(endpoint) => CustomChannelEndpointOverride {
+            protocol: primary_protocol.clone(),
+            base_url: non_blank_or(endpoint.base_url.trim(), primary_base_url),
+            path: endpoint.path.trim().to_string(),
+        },
+        None => CustomChannelEndpointOverride {
+            protocol: primary_protocol.clone(),
+            base_url: primary_base_url.to_string(),
+            path: String::new(),
+        },
+    });
+    for endpoint in overrides {
+        if endpoint.protocol == primary_protocol {
+            continue;
+        }
+        effective.push(CustomChannelEndpointOverride {
+            protocol: endpoint.protocol.clone(),
+            base_url: non_blank_or(endpoint.base_url.trim(), primary_base_url),
+            path: endpoint.path.trim().to_string(),
+        });
+    }
+    effective
+}
+
+fn non_blank_or(value: &str, fallback: &str) -> String {
+    if value.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        value.trim().to_string()
+    }
+}
+
+/// Validate and normalize per-model protocol preferences.
+///
+/// Models are trimmed and unique. Protocol names are canonicalized and
+/// de-duplicated in configured order; every rule needs at least one protocol.
+/// An enabled rule may only name protocols that are available on the channel.
+fn normalize_model_protocols(
+    entries: Vec<CustomChannelModelProtocol>,
+    effective_protocols: &[String],
+) -> Result<Vec<CustomChannelModelProtocol>, String> {
+    let available: HashSet<&str> = effective_protocols.iter().map(String::as_str).collect();
+    let mut normalized = Vec::with_capacity(entries.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in entries {
+        let model = entry.model.trim().to_string();
+        if model.is_empty() {
+            return Err("Model protocol entry has an empty model id".to_string());
+        }
+        if !seen.insert(model.clone()) {
+            return Err(format!(
+                "Model protocol entry for '{model}' is configured more than once"
+            ));
+        }
+        let mut protocols: Vec<String> = Vec::new();
+        for protocol in entry.protocols {
+            let protocol = normalize_protocol(&protocol)?.to_string();
+            if !protocols.contains(&protocol) {
+                protocols.push(protocol);
+            }
+        }
+        if protocols.is_empty() {
+            return Err(format!(
+                "Model protocol entry for '{model}' needs at least one protocol"
+            ));
+        }
+        if entry.enabled {
+            for protocol in &protocols {
+                if !available.contains(protocol.as_str()) {
+                    return Err(format!(
+                        "Model '{model}' references protocol '{protocol}', which is not configured on this channel"
+                    ));
+                }
+            }
+        }
+        normalized.push(CustomChannelModelProtocol {
+            model,
+            protocols,
+            enabled: entry.enabled,
         });
     }
     Ok(normalized)
@@ -1628,6 +1873,8 @@ fn view_from_record(
         header_overrides: record.header_overrides.clone(),
         body_overrides: record.body_overrides.clone(),
         transform_options: record.transform_options.clone(),
+        endpoints: record.endpoints.clone(),
+        model_protocols: record.model_protocols.clone(),
         key_strategy: super::credential_schedule::schedule_strategy_or_default(
             &record.key_strategy,
         )
@@ -1662,6 +1909,16 @@ fn build_create_record(
         Some(strategy) => super::credential_schedule::normalize_schedule_strategy(strategy)?,
         None => default_key_strategy(),
     };
+    let endpoints = normalize_endpoint_overrides(db, input.endpoints.unwrap_or_default())?;
+    let effective = resolve_effective_endpoints(&protocol, &base_url, &endpoints);
+    let effective_protocols: Vec<String> = effective
+        .iter()
+        .map(|endpoint| endpoint.protocol.clone())
+        .collect();
+    let model_protocols = normalize_model_protocols(
+        input.model_protocols.unwrap_or_default(),
+        &effective_protocols,
+    )?;
     Ok(CustomChannelRecord {
         id: format!(
             "{CUSTOM_CHANNEL_ID_PREFIX}{}",
@@ -1679,6 +1936,8 @@ fn build_create_record(
         transform_options: normalize_transform_options(
             input.transform_options.unwrap_or_default(),
         )?,
+        endpoints,
+        model_protocols,
         models: normalize_models(input.models)?,
         auto_sync_models: input.auto_sync_models.unwrap_or(false),
         auto_sync_model_pattern: validate_model_filter_pattern(
@@ -1763,6 +2022,22 @@ fn apply_update(
     if let Some(transform_options) = input.transform_options {
         record.transform_options = normalize_transform_options(transform_options)?;
     }
+    if let Some(endpoints) = input.endpoints {
+        record.endpoints = normalize_endpoint_overrides(db, endpoints)?;
+    }
+    // Validate the final model-protocol rules against the final endpoint
+    // surface. Existing rules are never dropped silently: removing an endpoint
+    // they still reference must fail, while disabled rules stay as drafts.
+    let effective =
+        resolve_effective_endpoints(&record.protocol, &record.base_url, &record.endpoints);
+    let effective_protocols: Vec<String> = effective
+        .iter()
+        .map(|endpoint| endpoint.protocol.clone())
+        .collect();
+    let model_protocols = input
+        .model_protocols
+        .unwrap_or_else(|| record.model_protocols.clone());
+    record.model_protocols = normalize_model_protocols(model_protocols, &effective_protocols)?;
     if let Some(models) = input.models {
         record.models = normalize_models(models)?;
     }
@@ -1935,11 +2210,94 @@ fn find_channel_model<'a>(
         })
 }
 
+/// The enabled per-model protocol rule that applies to `requested_model`.
+///
+/// An exact rule for the requested id wins; otherwise the channel's own model
+/// entry (matched by public id or vendor id) may name the rule.
+fn match_model_protocol_rule<'a>(
+    record: &'a CustomChannelRecord,
+    requested_model: &str,
+) -> Option<&'a CustomChannelModelProtocol> {
+    let requested_model = requested_model.trim();
+    if requested_model.is_empty() {
+        return None;
+    }
+    if let Some(rule) = record
+        .model_protocols
+        .iter()
+        .find(|rule| rule.enabled && rule.model == requested_model)
+    {
+        return Some(rule);
+    }
+    let model = find_channel_model(&record.models, requested_model)?;
+    record.model_protocols.iter().find(|rule| {
+        rule.enabled
+            && (rule.model == model.id || (!model.api_id.is_empty() && rule.model == model.api_id))
+    })
+}
+
+/// Candidate endpoints for a model, narrowed and ordered by its rule.
+///
+/// Configuration drift (a rule naming endpoints that no longer exist) falls
+/// back to the full endpoint list so a request is still served.
+fn candidate_endpoints<'a>(
+    effective: &'a [CustomChannelEndpointOverride],
+    rule: Option<&CustomChannelModelProtocol>,
+) -> Vec<&'a CustomChannelEndpointOverride> {
+    let Some(rule) = rule else {
+        return effective.iter().collect();
+    };
+    let mut candidates: Vec<&CustomChannelEndpointOverride> = Vec::new();
+    for protocol in &rule.protocols {
+        if let Some(endpoint) = effective
+            .iter()
+            .find(|endpoint| endpoint.protocol == *protocol)
+        {
+            if !candidates
+                .iter()
+                .any(|existing| existing.protocol == *protocol)
+            {
+                candidates.push(endpoint);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        effective.iter().collect()
+    } else {
+        candidates
+    }
+}
+
+/// Pick the endpoint for one request: an inbound-protocol match enables
+/// lossless passthrough; otherwise the first candidate wins.
+fn select_custom_channel_endpoint<'a>(
+    effective: &'a [CustomChannelEndpointOverride],
+    rule: Option<&CustomChannelModelProtocol>,
+    inbound_protocol: Option<AiProtocol>,
+) -> &'a CustomChannelEndpointOverride {
+    let candidates = candidate_endpoints(effective, rule);
+    if let Some(inbound) = inbound_protocol {
+        if let Some(endpoint) = candidates
+            .iter()
+            .find(|endpoint| protocol_ai_protocol(&endpoint.protocol) == Some(inbound))
+        {
+            return endpoint;
+        }
+    }
+    candidates[0]
+}
+
 /// Resolve one custom channel into the native endpoint the gateway sends to.
+///
+/// Endpoint candidates come from the channel's primary protocol plus its
+/// configured overrides, optionally narrowed by the model's protocol rule.
+/// `inbound_protocol` prefers an endpoint that speaks the client's protocol so
+/// the gateway can pass the body through without conversion.
 pub fn resolve_custom_channel_endpoint(
     db: &SqliteDbState,
     provider_id: &str,
     requested_model: &str,
+    inbound_protocol: Option<AiProtocol>,
 ) -> Result<CustomChannelEndpoint, String> {
     let id = provider_id.trim();
     let record = get_custom_channel_record(db, id)?
@@ -1947,16 +2305,21 @@ pub fn resolve_custom_channel_endpoint(
     if !record.enabled {
         return Err(format!("Custom channel '{id}' is disabled"));
     }
-    let target_protocol = protocol_ai_protocol(&record.protocol).ok_or_else(|| {
+    let effective =
+        resolve_effective_endpoints(&record.protocol, &record.base_url, &record.endpoints);
+    let rule = match_model_protocol_rule(&record, requested_model);
+    let selected = select_custom_channel_endpoint(&effective, rule, inbound_protocol);
+    let protocol = normalize_protocol(&selected.protocol)?;
+    let target_protocol = protocol_ai_protocol(protocol).ok_or_else(|| {
         format!(
             "Custom channel '{}' has unsupported protocol '{}'",
-            record.id, record.protocol
+            record.id, selected.protocol
         )
     })?;
-    let npm = protocol_npm(&record.protocol).ok_or_else(|| {
+    let npm = protocol_npm(protocol).ok_or_else(|| {
         format!(
             "Custom channel '{}' has unsupported protocol '{}'",
-            record.id, record.protocol
+            record.id, selected.protocol
         )
     })?;
     let model = find_channel_model(&record.models, requested_model);
@@ -1965,6 +2328,7 @@ pub fn resolve_custom_channel_endpoint(
         (!api_id.is_empty() && api_id != model.id).then(|| api_id.to_string())
     });
     let api_keys = record.active_api_keys();
+    let custom_path = (!selected.path.trim().is_empty()).then(|| selected.path.trim().to_string());
     Ok(CustomChannelEndpoint {
         provider_id: record.id.clone(),
         provider_name: if record.name.trim().is_empty() {
@@ -1972,7 +2336,7 @@ pub fn resolve_custom_channel_endpoint(
         } else {
             record.name.clone()
         },
-        base_url: record.base_url.clone(),
+        base_url: non_blank_or(&selected.base_url, &record.base_url),
         api_key: api_keys.first().cloned().unwrap_or_default(),
         api_keys,
         key_strategy: super::credential_schedule::schedule_strategy_or_default(
@@ -1982,9 +2346,10 @@ pub fn resolve_custom_channel_endpoint(
         header_overrides: record.header_overrides.clone(),
         body_overrides: record.body_overrides.clone(),
         transform_options: record.transform_options.clone(),
-        protocol: record.protocol.clone(),
+        protocol: protocol.to_string(),
         target_protocol,
         npm: npm.to_string(),
+        custom_path,
         upstream_model_id,
         models: record.models.clone(),
     })
@@ -1998,11 +2363,12 @@ pub async fn resolve_channel_endpoint(
     plugin_spec: Option<&str>,
     provider_id: &str,
     requested_model: &str,
+    inbound_protocol: Option<AiProtocol>,
     fallback_protocol: AiProtocol,
 ) -> Result<ChannelEndpoint, String> {
     if is_custom_provider(provider_id, plugin_spec) {
         return Ok(ChannelEndpoint::DirectHttp(
-            resolve_custom_channel_endpoint(db, provider_id, requested_model)?,
+            resolve_custom_channel_endpoint(db, provider_id, requested_model, inbound_protocol)?,
         ));
     }
     let Some(manager) = manager else {
@@ -2308,13 +2674,63 @@ pub async fn test_custom_channel_model(
     if model_id.is_empty() {
         return Err("Model id cannot be empty".to_string());
     }
-    let channel = resolve_channel_input(
+    let mut channel = resolve_channel_input(
         db,
         input.id.as_deref(),
         input.base_url.as_deref(),
         input.protocol.as_deref(),
         input.api_key.as_deref(),
     )?;
+    // Without an explicit protocol, probe the protocol the model actually
+    // resolves to: an enabled per-model rule (or the channel primary) decides.
+    // With an explicit protocol, reuse the configured endpoint override for
+    // that protocol when one exists. Both paths reuse the endpoint's base URL
+    // and path unless the caller supplied a base URL explicitly.
+    let explicit_protocol = input
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let caller_base_url_supplied = input
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some();
+    let mut custom_path: Option<String> = None;
+    if let Some(record_id) = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if let Some(record) = get_custom_channel_record(db, record_id)? {
+            let effective =
+                resolve_effective_endpoints(&record.protocol, &record.base_url, &record.endpoints);
+            let selected = if explicit_protocol.is_some() {
+                effective
+                    .iter()
+                    .find(|endpoint| endpoint.protocol == channel.protocol)
+            } else {
+                let selected = select_custom_channel_endpoint(
+                    &effective,
+                    match_model_protocol_rule(&record, &model_id),
+                    None,
+                );
+                channel.protocol = normalize_protocol(&selected.protocol)?.to_string();
+                Some(selected)
+            };
+            if let Some(selected) = selected {
+                if !caller_base_url_supplied {
+                    channel.base_url = non_blank_or(&selected.base_url, &record.base_url);
+                }
+                let path = selected.path.trim();
+                if !path.is_empty() {
+                    custom_path = Some(path.to_string());
+                }
+            }
+        }
+    }
     let api_format = channel_connectivity_format(&channel.protocol)
         .ok_or_else(|| format!("Unsupported custom channel protocol '{}'", channel.protocol))?;
     let npm = protocol_npm(&channel.protocol)
@@ -2341,11 +2757,20 @@ pub async fn test_custom_channel_model(
 
     let client = http_client::client_with_timeout(db, 30).await?;
     let target_protocol = protocol_ai_protocol(&channel.protocol).unwrap_or(AiProtocol::OpenAiChat);
+    // A custom path is relative to the endpoint's own base URL; the default
+    // connectivity path still uses the protocol's versioned base.
+    let request_base_url = if custom_path.is_some() {
+        channel.base_url.clone()
+    } else {
+        channel_api_base_url(&channel.protocol, &channel.base_url)
+    };
+    let header_api_key = channel.api_key.clone().filter(|key| !key.trim().is_empty());
     let request = ConnectivityTestRequest {
         npm: npm.to_string(),
         api_format: Some(api_format),
         provider_id: channel.id.clone(),
-        base_url: channel_api_base_url(&channel.protocol, &channel.base_url),
+        base_url: request_base_url,
+        custom_path,
         api_key: channel.api_key.filter(|key| !key.trim().is_empty()),
         reasoning_effort: None,
         headers: None,
@@ -2369,6 +2794,22 @@ pub async fn test_custom_channel_model(
     };
     let header_overrides = channel.header_overrides.clone();
     let header_transform = move |headers: &mut Vec<(String, String)>| {
+        // The shared connectivity helper uses Bearer for every protocol.
+        // Custom channels authenticate the same way the gateway does.
+        if let Some(key) = header_api_key.as_deref() {
+            match target_protocol {
+                AiProtocol::AnthropicMessages => {
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                    headers.push(("x-api-key".to_string(), key.to_string()));
+                }
+                AiProtocol::GeminiNative => {
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-api-key"));
+                    headers.push(("x-goog-api-key".to_string(), key.to_string()));
+                }
+                AiProtocol::OpenAiChat | AiProtocol::OpenAiResponses => {}
+            }
+        }
+        // User header overrides always run last and may replace the defaults.
         apply_header_overrides_to_vec(headers, &header_overrides);
     };
     let result = models_api::run_connectivity_test_for_model_with_transforms(
@@ -2419,6 +2860,379 @@ pub async fn test_custom_channel_model(
         latency_ms: result.total_ms,
         error: result.error_message,
     })
+}
+
+// ---- endpoint detection -----------------------------------------------------
+
+/// Upper bound for one protocol probe. All four probes run concurrently, so a
+/// detection call never waits much longer than this.
+const DETECT_ENDPOINT_TIMEOUT_SECS: u64 = 15;
+
+const DETECT_REASON_SUPPORTED: &str = "supported";
+const DETECT_REASON_NOT_FOUND: &str = "not_found";
+const DETECT_REASON_AUTH_ERROR: &str = "auth_error";
+const DETECT_REASON_RATE_LIMITED: &str = "rate_limited";
+const DETECT_REASON_SERVER_ERROR: &str = "server_error";
+const DETECT_REASON_UNREACHABLE: &str = "unreachable";
+const DETECT_REASON_INVALID_REQUEST: &str = "invalid_request";
+
+/// Probe every supported protocol and report which ones the upstream exposes.
+///
+/// Detection never writes the database. Configured endpoint overrides are
+/// reused (base URL and path) so the probe hits the same URL the gateway would
+/// use; otherwise each protocol's default path is derived from the channel's
+/// primary base URL.
+pub async fn detect_custom_channel_endpoints(
+    db: &SqliteDbState,
+    input: DetectCustomChannelEndpointsInput,
+) -> Result<DetectCustomChannelEndpointsResult, String> {
+    let record = match input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => Some(
+            get_custom_channel_record(db, id)?
+                .ok_or_else(|| format!("Custom channel '{id}' was not found"))?,
+        ),
+        None => None,
+    };
+    let base_url = match input
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => normalize_base_url(db, value)?,
+        None => record
+            .as_ref()
+            .map(|record| record.base_url.clone())
+            .ok_or_else(|| "Base URL is required".to_string())?,
+    };
+    let api_key = match input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => parse_api_keys(value).first().cloned(),
+        None => record
+            .as_ref()
+            .and_then(|record| record.active_api_keys().first().cloned()),
+    };
+    let header_overrides = record
+        .as_ref()
+        .map(|record| record.header_overrides.clone())
+        .unwrap_or_default();
+    let endpoints = record
+        .as_ref()
+        .map(|record| record.endpoints.clone())
+        .unwrap_or_default();
+    let models = record
+        .as_ref()
+        .map(|record| record.models.clone())
+        .unwrap_or_default();
+    let requested_model = input.model;
+
+    let client = http_client::client_with_timeout(db, DETECT_ENDPOINT_TIMEOUT_SECS).await?;
+    let (openai_chat, openai_responses, anthropic, gemini) = tokio::join!(
+        detect_one_endpoint(
+            &client,
+            PROTOCOL_OPENAI_CHAT,
+            &base_url,
+            api_key.as_deref(),
+            &header_overrides,
+            &endpoints,
+            &models,
+            requested_model.as_deref(),
+        ),
+        detect_one_endpoint(
+            &client,
+            PROTOCOL_OPENAI_RESPONSES,
+            &base_url,
+            api_key.as_deref(),
+            &header_overrides,
+            &endpoints,
+            &models,
+            requested_model.as_deref(),
+        ),
+        detect_one_endpoint(
+            &client,
+            PROTOCOL_ANTHROPIC,
+            &base_url,
+            api_key.as_deref(),
+            &header_overrides,
+            &endpoints,
+            &models,
+            requested_model.as_deref(),
+        ),
+        detect_one_endpoint(
+            &client,
+            PROTOCOL_GEMINI,
+            &base_url,
+            api_key.as_deref(),
+            &header_overrides,
+            &endpoints,
+            &models,
+            requested_model.as_deref(),
+        ),
+    );
+    Ok(DetectCustomChannelEndpointsResult {
+        endpoints: vec![openai_chat, openai_responses, anthropic, gemini],
+    })
+}
+
+fn detected_endpoint(
+    protocol: &str,
+    supported: bool,
+    status_code: u16,
+    reason: &str,
+) -> DetectedCustomChannelEndpoint {
+    DetectedCustomChannelEndpoint {
+        protocol: protocol.to_string(),
+        supported,
+        status_code,
+        reason: reason.to_string(),
+    }
+}
+
+fn classify_detected_status(protocol: &str, status_code: u16) -> DetectedCustomChannelEndpoint {
+    let (supported, reason) = match status_code {
+        200..=299 => (true, DETECT_REASON_SUPPORTED),
+        429 => (true, DETECT_REASON_RATE_LIMITED),
+        404 | 405 => (false, DETECT_REASON_NOT_FOUND),
+        401 | 403 => (false, DETECT_REASON_AUTH_ERROR),
+        500..=599 => (false, DETECT_REASON_SERVER_ERROR),
+        // Any other 4xx (400/422/...) proves the route exists and only the
+        // probe payload was rejected.
+        400..=499 => (true, DETECT_REASON_SUPPORTED),
+        _ => (true, DETECT_REASON_SUPPORTED),
+    };
+    detected_endpoint(protocol, supported, status_code, reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn detect_one_endpoint(
+    client: &reqwest::Client,
+    protocol: &str,
+    channel_base_url: &str,
+    api_key: Option<&str>,
+    header_overrides: &[CustomHeaderOverride],
+    endpoints: &[CustomChannelEndpointOverride],
+    models: &[CustomChannelModel],
+    requested_model: Option<&str>,
+) -> DetectedCustomChannelEndpoint {
+    let model = detect_probe_model(protocol, models, requested_model);
+    let url = detect_probe_url(protocol, channel_base_url, endpoints, &model);
+    if reqwest::Url::parse(&url).is_err() {
+        return detected_endpoint(protocol, false, 0, DETECT_REASON_INVALID_REQUEST);
+    }
+    let body = detect_probe_body(protocol, &model);
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for (name, value) in detect_probe_headers(protocol, api_key, header_overrides) {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            return detected_endpoint(protocol, false, 0, DETECT_REASON_INVALID_REQUEST);
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(&value) else {
+            return detected_endpoint(protocol, false, 0, DETECT_REASON_INVALID_REQUEST);
+        };
+        header_map.insert(name, value);
+    }
+    let response = match client
+        .post(&url)
+        .headers(header_map)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return detected_endpoint(protocol, false, 0, DETECT_REASON_UNREACHABLE),
+    };
+    classify_detected_status(protocol, response.status().as_u16())
+}
+
+fn detect_probe_model(
+    protocol: &str,
+    models: &[CustomChannelModel],
+    requested_model: Option<&str>,
+) -> String {
+    if let Some(model) = requested_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        return model.to_string();
+    }
+    for &keyword in detect_probe_model_keywords(protocol) {
+        if let Some(model) = models.iter().find(|model| {
+            model.id.to_ascii_lowercase().contains(keyword)
+                || model.api_id.to_ascii_lowercase().contains(keyword)
+        }) {
+            return model_upstream_id(model);
+        }
+    }
+    // Anthropic and Gemini gateways reject a foreign model family before the
+    // route is exercised, which would turn "model missing" into a false
+    // "endpoint missing". Their protocol placeholder is the safer probe.
+    // OpenAI-compatible relays commonly serve claude/deepseek names, so an
+    // arbitrary first model remains usable there.
+    if matches!(protocol, PROTOCOL_OPENAI_CHAT | PROTOCOL_OPENAI_RESPONSES) {
+        if let Some(model) = models.first() {
+            return model_upstream_id(model);
+        }
+    }
+    match protocol {
+        PROTOCOL_ANTHROPIC => "claude-3-5-haiku-latest",
+        PROTOCOL_GEMINI => "gemini-2.0-flash",
+        _ => "gpt-4o-mini",
+    }
+    .to_string()
+}
+
+/// Model-family markers tried in order when a probe has no explicit model.
+fn detect_probe_model_keywords(protocol: &str) -> &'static [&'static str] {
+    match protocol {
+        PROTOCOL_GEMINI => &["gemini"],
+        PROTOCOL_ANTHROPIC => &["claude"],
+        PROTOCOL_OPENAI_CHAT | PROTOCOL_OPENAI_RESPONSES => &["gpt", "o1", "o3", "o4", "codex"],
+        _ => &[],
+    }
+}
+
+fn model_upstream_id(model: &CustomChannelModel) -> String {
+    let api_id = model.api_id.trim();
+    if api_id.is_empty() {
+        model.id.clone()
+    } else {
+        api_id.to_string()
+    }
+}
+
+fn detect_probe_url(
+    protocol: &str,
+    channel_base_url: &str,
+    endpoints: &[CustomChannelEndpointOverride],
+    model: &str,
+) -> String {
+    if let Some(endpoint) = endpoints
+        .iter()
+        .find(|endpoint| endpoint.protocol == protocol)
+    {
+        let base_url = non_blank_or(&endpoint.base_url, channel_base_url);
+        let path = endpoint.path.trim();
+        if !path.is_empty() {
+            return join_probe_url(&base_url, path).replace("{model}", model);
+        }
+        return default_probe_url(protocol, &base_url, model);
+    }
+    default_probe_url(protocol, channel_base_url, model)
+}
+
+fn default_probe_url(protocol: &str, base_url: &str, model: &str) -> String {
+    match protocol {
+        PROTOCOL_GEMINI => {
+            let base = gemini_probe_base(base_url);
+            let model = model.strip_prefix("models/").unwrap_or(model);
+            format!("{base}/models/{model}:generateContent")
+        }
+        PROTOCOL_ANTHROPIC => format!(
+            "{}/messages",
+            channel_api_base_url(PROTOCOL_ANTHROPIC, base_url)
+        ),
+        PROTOCOL_OPENAI_RESPONSES => format!(
+            "{}/responses",
+            channel_api_base_url(PROTOCOL_OPENAI_RESPONSES, base_url)
+        ),
+        _ => format!(
+            "{}/chat/completions",
+            channel_api_base_url(PROTOCOL_OPENAI_CHAT, base_url)
+        ),
+    }
+}
+
+/// Gemini's base URL must not keep a trailing `/v1`: appending `/v1beta` to it
+/// would produce `/v1/v1beta/...`. Versioned bases are respected; an origin or
+/// unversioned path gets `/v1beta`.
+fn gemini_probe_base(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/v1beta") || base.ends_with("/v1alpha") {
+        return base.to_string();
+    }
+    if let Some(stripped) = base.strip_suffix("/v1") {
+        return format!("{stripped}/v1beta");
+    }
+    format!("{base}/v1beta")
+}
+
+/// Join a configured endpoint path to its base URL, dropping a duplicated
+/// version segment exactly like the runtime URL builder does.
+fn join_probe_url(base_url: &str, path: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let mut path = path.trim();
+    if base.ends_with("/v1") && (path == "/v1" || path.starts_with("/v1/")) {
+        path = path.strip_prefix("/v1").unwrap_or(path);
+    } else if base.ends_with("/v1beta") || base.ends_with("/v1alpha") {
+        for version in ["/v1beta", "/v1alpha", "/v1"] {
+            if path == version {
+                path = "";
+                break;
+            }
+            if let Some(rest) = path.strip_prefix(version) {
+                if rest.starts_with('/') {
+                    path = rest;
+                    break;
+                }
+            }
+        }
+    }
+    format!("{base}{path}")
+}
+
+fn detect_probe_body(protocol: &str, model: &str) -> Value {
+    match protocol {
+        PROTOCOL_ANTHROPIC => serde_json::json!({
+            "model": model,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": false,
+        }),
+        PROTOCOL_GEMINI => serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": 1},
+        }),
+        PROTOCOL_OPENAI_RESPONSES => serde_json::json!({
+            "model": model,
+            "input": "ping",
+            "max_output_tokens": 1,
+            "stream": false,
+        }),
+        _ => serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "stream": false,
+        }),
+    }
+}
+
+fn detect_probe_headers(
+    protocol: &str,
+    api_key: Option<&str>,
+    header_overrides: &[CustomHeaderOverride],
+) -> Vec<(String, String)> {
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        match protocol {
+            PROTOCOL_ANTHROPIC => {
+                headers.push(("x-api-key".to_string(), key.to_string()));
+                headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            }
+            PROTOCOL_GEMINI => headers.push(("x-goog-api-key".to_string(), key.to_string())),
+            _ => headers.push(("authorization".to_string(), format!("Bearer {key}"))),
+        }
+    }
+    apply_header_overrides_to_vec(&mut headers, header_overrides);
+    headers
 }
 
 // ---- Tauri commands ---------------------------------------------------------
@@ -2497,6 +3311,14 @@ pub async fn plugins_test_custom_channel_model(
     test_custom_channel_model(db.inner(), Some(manager.paths()), input).await
 }
 
+#[tauri::command]
+pub async fn plugins_detect_custom_channel_endpoints(
+    db: State<'_, SqliteDbState>,
+    input: DetectCustomChannelEndpointsInput,
+) -> Result<DetectCustomChannelEndpointsResult, String> {
+    detect_custom_channel_endpoints(db.inner(), input).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2521,6 +3343,8 @@ mod tests {
             header_overrides: None,
             body_overrides: None,
             transform_options: None,
+            endpoints: None,
+            model_protocols: None,
             models: None,
             auto_sync_models: None,
             auto_sync_model_pattern: None,
@@ -2539,6 +3363,8 @@ mod tests {
             header_overrides: None,
             body_overrides: None,
             transform_options: None,
+            endpoints: None,
+            model_protocols: None,
             models: vec![],
             auto_sync_models: None,
             auto_sync_model_pattern: None,
@@ -2801,7 +3627,8 @@ mod tests {
             vec!["lega...lpha", "lega...beta"]
         );
 
-        let endpoint = resolve_custom_channel_endpoint(&db, &view.id, "anything").expect("resolve");
+        let endpoint =
+            resolve_custom_channel_endpoint(&db, &view.id, "anything", None).expect("resolve");
         assert_eq!(endpoint.api_key, "legacy-key-alpha");
         assert_eq!(
             endpoint.api_keys,
@@ -2925,7 +3752,7 @@ mod tests {
             record.active_api_keys(),
             vec!["sk-first-0001", "sk-third-0003"]
         );
-        let endpoint = resolve_custom_channel_endpoint(&db, &view.id, "m").unwrap();
+        let endpoint = resolve_custom_channel_endpoint(&db, &view.id, "m", None).unwrap();
         assert_eq!(
             endpoint.api_keys,
             vec!["sk-first-0001", "sk-third-0003"],
@@ -3736,7 +4563,7 @@ mod tests {
         .unwrap();
 
         let endpoint =
-            resolve_custom_channel_endpoint(&db, &view.id, "public-model").expect("resolve");
+            resolve_custom_channel_endpoint(&db, &view.id, "public-model", None).expect("resolve");
         assert_eq!(endpoint.provider_id, view.id);
         assert_eq!(endpoint.provider_name, "Anthropic Channel");
         assert_eq!(endpoint.base_url, "https://api.example.com");
@@ -3745,8 +4572,8 @@ mod tests {
         assert_eq!(endpoint.npm, "@ai-sdk/anthropic");
         assert_eq!(endpoint.upstream_model_id.as_deref(), Some("vendor-model"));
 
-        let by_api_id =
-            resolve_custom_channel_endpoint(&db, &view.id, "vendor-model").expect("by api id");
+        let by_api_id = resolve_custom_channel_endpoint(&db, &view.id, "vendor-model", None)
+            .expect("by api id");
         assert_eq!(by_api_id.upstream_model_id.as_deref(), Some("vendor-model"));
 
         update_custom_channel(
@@ -3758,13 +4585,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            resolve_custom_channel_endpoint(&db, &view.id, "public-model")
+            resolve_custom_channel_endpoint(&db, &view.id, "public-model", None)
                 .unwrap_err()
                 .contains("disabled")
         );
-        assert!(resolve_custom_channel_endpoint(&db, "custom-missing", "m")
-            .unwrap_err()
-            .contains("not found"));
+        assert!(
+            resolve_custom_channel_endpoint(&db, "custom-missing", "m", None)
+                .unwrap_err()
+                .contains("not found")
+        );
     }
 
     #[test]
@@ -4122,8 +4951,12 @@ mod tests {
         let request = captured.lock().unwrap().clone();
         let request_lower = request.to_ascii_lowercase();
         assert!(
-            request_lower.contains("authorization: bearer sk-active-2222"),
+            request_lower.contains("x-api-key: sk-active-2222"),
             "disabled keys must not authorize probes: {request}"
+        );
+        assert!(
+            !request_lower.contains("authorization: bearer"),
+            "anthropic probes must not send bearer auth: {request}"
         );
         assert!(
             request_lower.contains("x-probe: yes"),
@@ -4326,7 +5159,10 @@ mod tests {
         );
         assert!(request
             .to_ascii_lowercase()
-            .contains("authorization: bearer sk-test-1234567890"));
+            .contains("x-api-key: sk-test-1234567890"));
+        assert!(!request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer"));
         let body = request.split("\r\n\r\n").nth(1).expect("request body");
         let sent: Value = serde_json::from_str(body).expect("request json");
         assert_eq!(sent["model"], "vendor-model");
@@ -4631,5 +5467,974 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("Invalid model filter regex"), "{error}");
+    }
+
+    // ---- endpoint overrides / model protocols ------------------------------
+
+    fn endpoint_override(
+        protocol: &str,
+        base_url: &str,
+        path: &str,
+    ) -> CustomChannelEndpointOverride {
+        CustomChannelEndpointOverride {
+            protocol: protocol.to_string(),
+            base_url: base_url.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    fn model_rule(model: &str, protocols: &[&str], enabled: bool) -> CustomChannelModelProtocol {
+        CustomChannelModelProtocol {
+            model: model.to_string(),
+            protocols: protocols
+                .iter()
+                .map(|protocol| protocol.to_string())
+                .collect(),
+            enabled,
+        }
+    }
+
+    fn probe_model(id: &str, api_id: &str) -> CustomChannelModel {
+        CustomChannelModel {
+            id: id.to_string(),
+            name: String::new(),
+            api_id: api_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn endpoint_overrides_and_model_protocols_normalize_and_roundtrip() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![
+                    endpoint_override(
+                        " Anthropic ",
+                        " https://anth.example.com/ ",
+                        " /v1/messages ",
+                    ),
+                    endpoint_override("gemini", "", "/v1beta"),
+                ]),
+                model_protocols: Some(vec![model_rule(
+                    " claude-3 ",
+                    &[" Anthropic ", "openai-chat", "anthropic"],
+                    true,
+                )]),
+                ..create_input("Endpoints", "openai-chat", "https://api.example.com")
+            },
+        )
+        .expect("create channel");
+
+        assert_eq!(view.endpoints.len(), 2);
+        assert_eq!(view.endpoints[0].protocol, PROTOCOL_ANTHROPIC);
+        assert_eq!(view.endpoints[0].base_url, "https://anth.example.com");
+        assert_eq!(view.endpoints[0].path, "/v1/messages");
+        assert_eq!(view.endpoints[1].protocol, PROTOCOL_GEMINI);
+        assert_eq!(view.endpoints[1].base_url, "");
+        assert_eq!(view.model_protocols.len(), 1);
+        assert_eq!(view.model_protocols[0].model, "claude-3");
+        assert_eq!(
+            view.model_protocols[0].protocols,
+            vec![
+                PROTOCOL_ANTHROPIC.to_string(),
+                PROTOCOL_OPENAI_CHAT.to_string()
+            ]
+        );
+        assert!(view.model_protocols[0].enabled);
+
+        let stored = get_custom_channel_record(&db, &view.id)
+            .unwrap()
+            .expect("stored record");
+        assert_eq!(stored.endpoints, view.endpoints);
+        assert_eq!(stored.model_protocols, view.model_protocols);
+    }
+
+    #[test]
+    fn endpoint_overrides_reject_duplicates_bad_paths_and_urls() {
+        let db = test_db();
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![
+                    endpoint_override("anthropic", "", ""),
+                    endpoint_override("anthropic", "", ""),
+                ]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override("grpc", "", "")]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("protocol"), "{error}");
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override("anthropic", "", "messages")]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("must start with '/'"), "{error}");
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "anthropic",
+                    "",
+                    "https://evil.example.com/v1/messages",
+                )]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("must not be a full URL"), "{error}");
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "anthropic",
+                    "ftp://api.example.com",
+                    "",
+                )]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("http"), "{error}");
+    }
+
+    #[test]
+    fn model_protocols_require_configured_protocols_and_unique_models() {
+        let db = test_db();
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                model_protocols: Some(vec![model_rule("model-a", &["anthropic"], true)]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("model-a"), "{error}");
+        assert!(error.contains("anthropic"), "{error}");
+
+        // A disabled draft may keep protocols the channel no longer exposes.
+        let disabled = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                model_protocols: Some(vec![model_rule("model-a", &["anthropic"], false)]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .expect("disabled drafts are allowed");
+        assert!(!disabled.model_protocols[0].enabled);
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                model_protocols: Some(vec![
+                    model_rule("model-a", &["openai-chat"], true),
+                    model_rule("model-a", &["openai-chat"], true),
+                ]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                model_protocols: Some(vec![model_rule("model-a", &[], true)]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("at least one protocol"), "{error}");
+    }
+
+    #[test]
+    fn removing_an_endpoint_referenced_by_an_enabled_rule_is_rejected() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override("anthropic", "", "/v1/messages")]),
+                model_protocols: Some(vec![model_rule("model-a", &["anthropic"], true)]),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .expect("create channel");
+
+        let error = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                endpoints: Some(Vec::new()),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("model-a"), "{error}");
+        assert!(error.contains("anthropic"), "{error}");
+
+        // The rule survives as a disabled draft, which unblocks the removal.
+        let updated = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                endpoints: Some(Vec::new()),
+                model_protocols: Some(vec![model_rule("model-a", &["anthropic"], false)]),
+                ..update_only(&view.id)
+            },
+        )
+        .expect("disabled rule unblocks endpoint removal");
+        assert!(updated.endpoints.is_empty());
+        assert_eq!(updated.model_protocols.len(), 1);
+        assert!(!updated.model_protocols[0].enabled);
+
+        // Clearing the rules explicitly also unblocks removal.
+        let other = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override("anthropic", "", "/v1/messages")]),
+                model_protocols: Some(vec![model_rule("model-b", &["anthropic"], true)]),
+                ..create_input("Other", "openai-chat", "https://api.example.com")
+            },
+        )
+        .expect("create second channel");
+        let updated = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                endpoints: Some(Vec::new()),
+                model_protocols: Some(Vec::new()),
+                ..update_only(&other.id)
+            },
+        )
+        .expect("cleared rules unblock endpoint removal");
+        assert!(updated.endpoints.is_empty());
+        assert!(updated.model_protocols.is_empty());
+    }
+
+    #[test]
+    fn effective_endpoints_keep_the_primary_and_inherit_its_base_url() {
+        let overrides = vec![
+            endpoint_override("openai-chat", "https://primary.example.com", "/custom/chat"),
+            endpoint_override("anthropic", "", "/v1/messages"),
+        ];
+        let effective =
+            resolve_effective_endpoints("openai-chat", "https://main.example.com", &overrides);
+        assert_eq!(effective.len(), 2);
+        assert_eq!(effective[0].protocol, PROTOCOL_OPENAI_CHAT);
+        assert_eq!(effective[0].base_url, "https://primary.example.com");
+        assert_eq!(effective[0].path, "/custom/chat");
+        assert_eq!(effective[1].protocol, PROTOCOL_ANTHROPIC);
+        assert_eq!(effective[1].base_url, "https://main.example.com");
+        assert_eq!(effective[1].path, "/v1/messages");
+    }
+
+    #[test]
+    fn endpoint_resolution_prefers_inbound_protocol_and_falls_back_to_primary() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "anthropic",
+                    "https://anth.example.com",
+                    "/v1/messages",
+                )]),
+                ..create_input("Multi", "openai-chat", "https://main.example.com")
+            },
+        )
+        .expect("create channel");
+
+        let anthropic = resolve_custom_channel_endpoint(
+            &db,
+            &view.id,
+            "model-a",
+            Some(AiProtocol::AnthropicMessages),
+        )
+        .expect("anthropic passthrough");
+        assert_eq!(anthropic.protocol, PROTOCOL_ANTHROPIC);
+        assert_eq!(anthropic.target_protocol, AiProtocol::AnthropicMessages);
+        assert_eq!(anthropic.base_url, "https://anth.example.com");
+        assert_eq!(anthropic.custom_path.as_deref(), Some("/v1/messages"));
+
+        let chat =
+            resolve_custom_channel_endpoint(&db, &view.id, "model-a", Some(AiProtocol::OpenAiChat))
+                .expect("chat endpoint");
+        assert_eq!(chat.protocol, PROTOCOL_OPENAI_CHAT);
+        assert_eq!(chat.base_url, "https://main.example.com");
+        assert_eq!(chat.custom_path, None);
+
+        // No endpoint speaks Gemini; the primary endpoint is the fallback and
+        // the request goes through the existing cross-protocol conversion.
+        let gemini = resolve_custom_channel_endpoint(
+            &db,
+            &view.id,
+            "model-a",
+            Some(AiProtocol::GeminiNative),
+        )
+        .expect("gemini fallback");
+        assert_eq!(gemini.protocol, PROTOCOL_OPENAI_CHAT);
+        assert_eq!(gemini.target_protocol, AiProtocol::OpenAiChat);
+    }
+
+    #[test]
+    fn model_protocol_rules_narrow_and_order_endpoint_candidates() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![
+                    endpoint_override("anthropic", "https://anth.example.com", ""),
+                    endpoint_override("gemini", "https://gem.example.com", ""),
+                ]),
+                model_protocols: Some(vec![model_rule(
+                    "public-model",
+                    &["gemini", "anthropic"],
+                    true,
+                )]),
+                ..create_input("Rules", "openai-chat", "https://main.example.com")
+            },
+        )
+        .expect("create channel");
+
+        let first = resolve_custom_channel_endpoint(&db, &view.id, "public-model", None)
+            .expect("rule order");
+        assert_eq!(first.protocol, PROTOCOL_GEMINI);
+        assert_eq!(first.base_url, "https://gem.example.com");
+
+        let inbound = resolve_custom_channel_endpoint(
+            &db,
+            &view.id,
+            "public-model",
+            Some(AiProtocol::AnthropicMessages),
+        )
+        .expect("inbound match within the narrowed set");
+        assert_eq!(inbound.protocol, PROTOCOL_ANTHROPIC);
+
+        // A disabled rule no longer narrows the endpoint list.
+        update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                model_protocols: Some(vec![model_rule(
+                    "public-model",
+                    &["gemini", "anthropic"],
+                    false,
+                )]),
+                ..update_only(&view.id)
+            },
+        )
+        .expect("disable rule");
+        let primary = resolve_custom_channel_endpoint(&db, &view.id, "public-model", None)
+            .expect("disabled rule ignored");
+        assert_eq!(primary.protocol, PROTOCOL_OPENAI_CHAT);
+        assert_eq!(primary.base_url, "https://main.example.com");
+    }
+
+    #[tokio::test]
+    async fn connectivity_test_uses_the_model_protocol_endpoint() {
+        let (override_base, override_captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_test","type":"message","role":"assistant","model":"claude-3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "anthropic",
+                    &override_base,
+                    "/custom/messages",
+                )]),
+                model_protocols: Some(vec![model_rule("claude-3", &["anthropic"], true)]),
+                models: vec![CustomChannelModel {
+                    id: "claude-3".to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                ..create_input("Probe", "openai-chat", "https://main.example.com")
+            },
+        )
+        .expect("create channel");
+
+        // No explicit protocol: the model rule picks Anthropic and the selected
+        // endpoint's base URL override is reused.
+        let result = test_custom_channel_model(
+            &db,
+            None,
+            TestCustomChannelModelInput {
+                id: Some(view.id.clone()),
+                base_url: None,
+                protocol: None,
+                api_key: None,
+                model_id: "claude-3".to_string(),
+                api_id: None,
+            },
+        )
+        .await
+        .expect("connectivity test");
+        assert!(result.success, "{:?}", result.error);
+
+        let request = override_captured.lock().unwrap().clone();
+        assert!(
+            request.starts_with("POST /custom/messages"),
+            "the endpoint's custom path must replace the default path: {request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("x-api-key: sk-test-1234567890"),
+            "anthropic probes must authenticate like the gateway: {request}"
+        );
+        assert!(!request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer"));
+    }
+
+    #[tokio::test]
+    async fn connectivity_test_uses_an_explicit_protocol_endpoint_path() {
+        let (override_base, override_captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_test","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "anthropic",
+                    &override_base,
+                    "/custom/explicit/{model}",
+                )]),
+                models: vec![CustomChannelModel {
+                    id: "model-a".to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                ..create_input("Probe", "openai-chat", "https://main.example.com")
+            },
+        )
+        .expect("create channel");
+
+        // An explicit protocol also reuses the configured endpoint base URL
+        // and path; `{model}` expands to the probe model id.
+        let result = test_custom_channel_model(
+            &db,
+            None,
+            TestCustomChannelModelInput {
+                id: Some(view.id.clone()),
+                base_url: None,
+                protocol: Some("anthropic".to_string()),
+                api_key: None,
+                model_id: "model-a".to_string(),
+                api_id: None,
+            },
+        )
+        .await
+        .expect("connectivity test");
+        assert!(result.success, "{:?}", result.error);
+
+        let request = override_captured.lock().unwrap().clone();
+        assert!(
+            request.starts_with("POST /custom/explicit/model-a"),
+            "the explicit protocol's endpoint path must be used: {request}"
+        );
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("x-api-key: sk-test-1234567890"));
+    }
+
+    #[tokio::test]
+    async fn connectivity_test_prefers_a_caller_base_url_but_keeps_the_endpoint_path() {
+        let (endpoint_base, endpoint_captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_test","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let (caller_base, caller_captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"msg_test","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "anthropic",
+                    &endpoint_base,
+                    "/endpoint/messages/{model}",
+                )]),
+                models: vec![CustomChannelModel {
+                    id: "model-a".to_string(),
+                    name: String::new(),
+                    api_id: String::new(),
+                }],
+                ..create_input("Probe", "openai-chat", "https://main.example.com")
+            },
+        )
+        .expect("create channel");
+
+        // A caller-supplied base URL wins for the host, while the endpoint's
+        // path still decides the request path.
+        let result = test_custom_channel_model(
+            &db,
+            None,
+            TestCustomChannelModelInput {
+                id: Some(view.id.clone()),
+                base_url: Some(caller_base.clone()),
+                protocol: Some("anthropic".to_string()),
+                api_key: None,
+                model_id: "model-a".to_string(),
+                api_id: None,
+            },
+        )
+        .await
+        .expect("connectivity test");
+        assert!(result.success, "{:?}", result.error);
+
+        let request = caller_captured.lock().unwrap().clone();
+        assert!(
+            request.starts_with("POST /endpoint/messages/model-a"),
+            "the endpoint path must survive a caller base URL: {request}"
+        );
+        assert!(
+            endpoint_captured.lock().unwrap().is_empty(),
+            "the stored endpoint base URL must not be contacted"
+        );
+    }
+
+    // ---- endpoint detection -------------------------------------------------
+
+    fn spawn_detect_server(
+        routes: Vec<(&'static str, &'static str, &'static str)>,
+        requests: usize,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind detect server");
+        let addr = listener.local_addr().expect("detect address");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = read_http_request(&mut stream);
+                let text = String::from_utf8_lossy(&request).to_string();
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .split('?')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                sink.lock().unwrap().push(text);
+                let (status_line, body) = routes
+                    .iter()
+                    .find(|(route_path, _, _)| *route_path == path)
+                    .map(|(_, status_line, body)| (*status_line, *body))
+                    .unwrap_or(("500 Internal Server Error", "{}"));
+                let response = mock_json_response(status_line, body);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    fn detected(
+        result: &DetectCustomChannelEndpointsResult,
+        protocol: &str,
+    ) -> DetectedCustomChannelEndpoint {
+        result
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.protocol == protocol)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing detection result for {protocol}"))
+    }
+
+    #[tokio::test]
+    async fn detection_classifies_statuses_and_derives_protocol_paths() {
+        let (base_url, captured) = spawn_detect_server(
+            vec![
+                ("/v1/chat/completions", "200 OK", "{}"),
+                ("/v1/responses", "400 Bad Request", "{}"),
+                ("/v1/messages", "401 Unauthorized", "{}"),
+                (
+                    "/v1beta/models/gemini-2.0-flash:generateContent",
+                    "429 Too Many Requests",
+                    "{}",
+                ),
+            ],
+            4,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                models: vec![
+                    CustomChannelModel {
+                        id: "claude-3-5-sonnet".to_string(),
+                        name: String::new(),
+                        api_id: String::new(),
+                    },
+                    CustomChannelModel {
+                        id: "gemini-2.0-flash".to_string(),
+                        name: String::new(),
+                        api_id: String::new(),
+                    },
+                ],
+                ..create_input("Detect", "openai-chat", &format!("{base_url}/v1"))
+            },
+        )
+        .expect("create channel");
+
+        let result = detect_custom_channel_endpoints(
+            &db,
+            DetectCustomChannelEndpointsInput {
+                id: Some(view.id),
+                ..DetectCustomChannelEndpointsInput::default()
+            },
+        )
+        .await
+        .expect("detect endpoints");
+        assert_eq!(
+            result
+                .endpoints
+                .iter()
+                .map(|endpoint| endpoint.protocol.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                PROTOCOL_OPENAI_CHAT,
+                PROTOCOL_OPENAI_RESPONSES,
+                PROTOCOL_ANTHROPIC,
+                PROTOCOL_GEMINI
+            ]
+        );
+
+        let chat = detected(&result, PROTOCOL_OPENAI_CHAT);
+        assert!(chat.supported);
+        assert_eq!(chat.status_code, 200);
+        assert_eq!(chat.reason, DETECT_REASON_SUPPORTED);
+
+        let responses = detected(&result, PROTOCOL_OPENAI_RESPONSES);
+        assert!(responses.supported, "a 400 proves the route exists");
+        assert_eq!(responses.status_code, 400);
+        assert_eq!(responses.reason, DETECT_REASON_SUPPORTED);
+
+        let anthropic = detected(&result, PROTOCOL_ANTHROPIC);
+        assert!(!anthropic.supported);
+        assert_eq!(anthropic.status_code, 401);
+        assert_eq!(anthropic.reason, DETECT_REASON_AUTH_ERROR);
+
+        let gemini = detected(&result, PROTOCOL_GEMINI);
+        assert!(gemini.supported);
+        assert_eq!(gemini.status_code, 429);
+        assert_eq!(gemini.reason, DETECT_REASON_RATE_LIMITED);
+
+        let requests = captured.lock().unwrap().clone();
+        let gemini_request = requests
+            .iter()
+            .find(|request| {
+                request.starts_with("POST /v1beta/models/gemini-2.0-flash:generateContent")
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("missing gemini probe: {requests:?}"));
+        assert!(
+            !gemini_request.contains("/v1/v1beta/"),
+            "the /v1 base suffix must be stripped before /v1beta: {gemini_request}"
+        );
+        let chat_request = requests
+            .iter()
+            .find(|request| request.starts_with("POST /v1/chat/completions"))
+            .cloned()
+            .expect("chat probe");
+        assert!(chat_request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-test-1234567890"));
+        let chat_body: Value =
+            serde_json::from_str(chat_request.split("\r\n\r\n").nth(1).expect("chat body"))
+                .expect("chat body json");
+        assert_eq!(chat_body["max_tokens"], 1);
+        assert_eq!(chat_body["stream"], false);
+
+        let anthropic_request = requests
+            .iter()
+            .find(|request| request.starts_with("POST /v1/messages"))
+            .cloned()
+            .expect("anthropic probe");
+        assert!(anthropic_request
+            .to_ascii_lowercase()
+            .contains("x-api-key: sk-test-1234567890"));
+        assert!(anthropic_request
+            .to_ascii_lowercase()
+            .contains("anthropic-version:"));
+
+        let gemini_body: Value = serde_json::from_str(
+            gemini_request
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("gemini body"),
+        )
+        .expect("gemini body json");
+        assert_eq!(gemini_body["generationConfig"]["maxOutputTokens"], 1);
+        assert!(gemini_request
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: sk-test-1234567890"));
+    }
+
+    #[tokio::test]
+    async fn detection_reuses_configured_endpoint_base_url_and_path() {
+        let (override_base, override_captured) =
+            spawn_detect_server(vec![("/custom/chat", "200 OK", "{}")], 1);
+        let (base_url, captured) = spawn_detect_server(
+            vec![
+                ("/v1/responses", "404 Not Found", "{}"),
+                ("/v1/messages", "404 Not Found", "{}"),
+                (
+                    "/v1beta/models/gemini-2.0-flash:generateContent",
+                    "404 Not Found",
+                    "{}",
+                ),
+            ],
+            3,
+        );
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    "openai-chat",
+                    &override_base,
+                    "/custom/chat",
+                )]),
+                ..create_input("Reuse", "openai-chat", &base_url)
+            },
+        )
+        .expect("create channel");
+
+        let result = detect_custom_channel_endpoints(
+            &db,
+            DetectCustomChannelEndpointsInput {
+                id: Some(view.id),
+                ..DetectCustomChannelEndpointsInput::default()
+            },
+        )
+        .await
+        .expect("detect endpoints");
+        assert!(detected(&result, PROTOCOL_OPENAI_CHAT).supported);
+
+        let override_requests = override_captured.lock().unwrap().clone();
+        assert_eq!(override_requests.len(), 1);
+        assert!(
+            override_requests[0].starts_with("POST /custom/chat"),
+            "the override path must be probed as-is: {}",
+            override_requests[0]
+        );
+        let skipped = captured.lock().unwrap().clone();
+        assert_eq!(skipped.len(), 3);
+        assert!(!skipped
+            .iter()
+            .any(|request| request.starts_with("POST /v1/chat/completions")));
+    }
+
+    #[test]
+    fn detect_probe_model_prefers_the_requested_model() {
+        let models = vec![probe_model("claude-3", ""), probe_model("gpt-4o", "")];
+        assert_eq!(
+            detect_probe_model(PROTOCOL_ANTHROPIC, &models, Some(" custom-model ")),
+            "custom-model"
+        );
+    }
+
+    #[test]
+    fn detect_probe_model_matches_the_protocol_family() {
+        let anthropic_models = vec![
+            probe_model("deepseek-chat", ""),
+            probe_model("claude-3-5-sonnet", "vendor-claude"),
+        ];
+        assert_eq!(
+            detect_probe_model(PROTOCOL_ANTHROPIC, &anthropic_models, None),
+            "vendor-claude"
+        );
+
+        let gemini_models = vec![probe_model("gpt-4o", ""), probe_model("gemini-2.5-pro", "")];
+        assert_eq!(
+            detect_probe_model(PROTOCOL_GEMINI, &gemini_models, None),
+            "gemini-2.5-pro"
+        );
+
+        let openai_models = vec![
+            probe_model("deepseek-chat", ""),
+            probe_model("gpt-4o-mini", "vendor-gpt"),
+        ];
+        assert_eq!(
+            detect_probe_model(PROTOCOL_OPENAI_RESPONSES, &openai_models, None),
+            "vendor-gpt"
+        );
+    }
+
+    #[test]
+    fn detect_probe_model_uses_the_placeholder_without_a_family_model() {
+        let foreign = vec![probe_model("gpt-4o", ""), probe_model("deepseek-chat", "")];
+        assert_eq!(
+            detect_probe_model(PROTOCOL_ANTHROPIC, &foreign, None),
+            "claude-3-5-haiku-latest"
+        );
+        assert_eq!(
+            detect_probe_model(PROTOCOL_GEMINI, &foreign, None),
+            "gemini-2.0-flash"
+        );
+        assert_eq!(
+            detect_probe_model(PROTOCOL_ANTHROPIC, &[], None),
+            "claude-3-5-haiku-latest"
+        );
+    }
+
+    #[test]
+    fn detect_probe_model_keeps_the_first_model_for_openai_relays() {
+        let relay = vec![
+            probe_model("claude-3-5-sonnet", ""),
+            probe_model("deepseek-chat", ""),
+        ];
+        assert_eq!(
+            detect_probe_model(PROTOCOL_OPENAI_CHAT, &relay, None),
+            "claude-3-5-sonnet"
+        );
+    }
+
+    #[tokio::test]
+    async fn detection_reports_not_found_and_server_errors() {
+        let (base_404, _) = spawn_detect_server(
+            vec![
+                ("/v1/chat/completions", "404 Not Found", "{}"),
+                ("/v1/responses", "404 Not Found", "{}"),
+                ("/v1/messages", "405 Method Not Allowed", "{}"),
+                (
+                    "/v1beta/models/gemini-2.0-flash:generateContent",
+                    "404 Not Found",
+                    "{}",
+                ),
+            ],
+            4,
+        );
+        let db = test_db();
+        let not_found = detect_custom_channel_endpoints(
+            &db,
+            DetectCustomChannelEndpointsInput {
+                base_url: Some(base_404),
+                api_key: Some("sk-test-1234567890".to_string()),
+                ..DetectCustomChannelEndpointsInput::default()
+            },
+        )
+        .await
+        .expect("detect 404");
+        for endpoint in &not_found.endpoints {
+            assert!(!endpoint.supported, "{endpoint:?}");
+            assert_eq!(endpoint.reason, DETECT_REASON_NOT_FOUND, "{endpoint:?}");
+            assert!(endpoint.status_code == 404 || endpoint.status_code == 405);
+        }
+
+        let (base_500, _) = spawn_detect_server(
+            vec![
+                ("/v1/chat/completions", "500 Internal Server Error", "{}"),
+                ("/v1/responses", "502 Bad Gateway", "{}"),
+                ("/v1/messages", "503 Service Unavailable", "{}"),
+                (
+                    "/v1beta/models/gemini-2.0-flash:generateContent",
+                    "500 Internal Server Error",
+                    "{}",
+                ),
+            ],
+            4,
+        );
+        let server_error = detect_custom_channel_endpoints(
+            &db,
+            DetectCustomChannelEndpointsInput {
+                base_url: Some(base_500),
+                api_key: Some("sk-test-1234567890".to_string()),
+                ..DetectCustomChannelEndpointsInput::default()
+            },
+        )
+        .await
+        .expect("detect 5xx");
+        for endpoint in &server_error.endpoints {
+            assert!(!endpoint.supported, "{endpoint:?}");
+            assert_eq!(endpoint.reason, DETECT_REASON_SERVER_ERROR, "{endpoint:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn detection_reports_invalid_probe_requests() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                // A newline survives normalization but is not a legal header
+                // value, so request construction must fail before any send.
+                header_overrides: Some(vec![CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "x-test".to_string(),
+                    value: "bad\nvalue".to_string(),
+                    ..Default::default()
+                }]),
+                ..create_input("Invalid", "openai-chat", "https://api.example.com")
+            },
+        )
+        .expect("create channel");
+        let result = detect_custom_channel_endpoints(
+            &db,
+            DetectCustomChannelEndpointsInput {
+                id: Some(view.id),
+                ..DetectCustomChannelEndpointsInput::default()
+            },
+        )
+        .await
+        .expect("detect invalid requests");
+        for endpoint in &result.endpoints {
+            assert!(!endpoint.supported, "{endpoint:?}");
+            assert_eq!(endpoint.status_code, 0);
+            assert_eq!(endpoint.reason, DETECT_REASON_INVALID_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn detection_reports_unreachable_upstreams() {
+        let db = test_db();
+        // Port 9 is never listening here; a refused connection must surface as
+        // `unreachable` with no HTTP status instead of a protocol verdict.
+        let result = detect_custom_channel_endpoints(
+            &db,
+            DetectCustomChannelEndpointsInput {
+                base_url: Some("http://127.0.0.1:9".to_string()),
+                api_key: Some("sk-test-1234567890".to_string()),
+                ..DetectCustomChannelEndpointsInput::default()
+            },
+        )
+        .await
+        .expect("detect unreachable");
+        for endpoint in &result.endpoints {
+            assert!(!endpoint.supported, "{endpoint:?}");
+            assert_eq!(endpoint.status_code, 0);
+            assert_eq!(endpoint.reason, DETECT_REASON_UNREACHABLE);
+        }
     }
 }

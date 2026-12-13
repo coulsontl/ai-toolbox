@@ -1589,6 +1589,30 @@ fn run_channel(cli: &Cli, command: &ChannelCommand) -> Result<Value, Failure> {
                 Some(&json!({})),
             )?
             .body),
+        ChannelCommand::DetectEndpoints { id, model } => {
+            let body = match model {
+                None => json!({}),
+                Some(model) => {
+                    let model = model.trim();
+                    if model.is_empty() {
+                        return Err(Failure::Usage(
+                            "channel detect-endpoints needs a non-empty --model".to_string(),
+                        ));
+                    }
+                    json!({ "model": model })
+                }
+            };
+            Ok(client
+                .request(
+                    Method::Post,
+                    &format!(
+                        "/v1/plugins/custom-channels/{}/detect-endpoints",
+                        encode_segment(id)
+                    ),
+                    Some(&body),
+                )?
+                .body)
+        }
         ChannelCommand::Test { id, model, api_id } => {
             if model.trim().is_empty() {
                 return Err(Failure::Usage(

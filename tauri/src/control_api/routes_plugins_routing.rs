@@ -28,7 +28,8 @@ use super::routes::approve_write;
 use super::ServerContext;
 use crate::plugins::custom_channels::{
     self, CustomChannelCreateInput, CustomChannelRecord, CustomChannelUpdateInput,
-    CustomChannelView, FetchCustomChannelModelsInput, TestCustomChannelModelInput,
+    CustomChannelView, DetectCustomChannelEndpointsInput, FetchCustomChannelModelsInput,
+    TestCustomChannelModelInput,
 };
 use crate::plugins::model_router::{
     self, PluginModelRouteImportItem, PluginModelRouteRecord, PluginModelRouteUpsertInput,
@@ -501,6 +502,9 @@ async fn custom_channels_routes(
         (&Method::POST, 4, Some(id), Some("test")) => {
             test_custom_channel_model(context, id, body).await
         }
+        (&Method::POST, 4, Some(id), Some("detect-endpoints")) => {
+            detect_custom_channel_endpoints(context, id, body).await
+        }
         _ => Err(routing_route_error(method, segments)),
     }
 }
@@ -649,6 +653,34 @@ async fn test_custom_channel_model(
     Ok(redacted(serde_json::to_value(result)?))
 }
 
+/// `POST /v1/plugins/custom-channels/:id/detect-endpoints`.
+///
+/// L0 read-only detection: it probes the upstream with the channel's stored
+/// credentials and never writes the database, so it must not open the write
+/// approval modal (same contract as `fetch-models` / `test`).
+async fn detect_custom_channel_endpoints(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    find_custom_channel_record(context, &id)?;
+    let model = parse_detect_endpoints_body(body)?;
+    let result = custom_channels::plugins_detect_custom_channel_endpoints(
+        db_state(context),
+        DetectCustomChannelEndpointsInput {
+            id: Some(id),
+            protocol: None,
+            base_url: None,
+            api_key: None,
+            model,
+        },
+    )
+    .await
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
 fn find_custom_channel_record(context: &ServerContext, id: &str) -> ApiResult<CustomChannelRecord> {
     custom_channels::get_custom_channel_record(&context.db, id)
         .map_err(ApiError::from)?
@@ -685,6 +717,8 @@ pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> 
         "headerOverrides": header_overrides,
         "bodyOverrides": body_overrides,
         "transformOptions": transform_options,
+        "endpoints": view.endpoints,
+        "modelProtocols": view.model_protocols,
         "models": view.models,
         "enabled": view.enabled,
         "remark": view.remark,
@@ -733,6 +767,8 @@ const CUSTOM_CHANNEL_EDITABLE_FIELDS: &[&str] = &[
     "headerOverrides",
     "bodyOverrides",
     "transformOptions",
+    "endpoints",
+    "modelProtocols",
     "models",
     "enabled",
     "remark",
@@ -902,6 +938,34 @@ fn parse_channel_test_body(body: &Value) -> ApiResult<(String, Option<String>)> 
         }
     };
     Ok((model_id, api_id))
+}
+
+/// Accepts an empty object or `{ "model": "<probe model>" }`.
+///
+/// Connection fields are deliberately absent: like `fetch-models` / `test`,
+/// detection must use the stored channel URL and key. A blank model is
+/// equivalent to omitting it (the backend picks a protocol-family model).
+fn parse_detect_endpoints_body(body: &Value) -> ApiResult<Option<String>> {
+    let object = match body {
+        Value::Null => return Ok(None),
+        Value::Object(object) => object,
+        _ => return Err(ApiError::bad_request("Request body must be a JSON object")),
+    };
+    for key in object.keys() {
+        if key != "model" {
+            return Err(ApiError::bad_request(format!(
+                "Unknown field '{key}'; only 'model' is accepted"
+            )));
+        }
+    }
+    match object.get("model") {
+        None => Ok(None),
+        Some(Value::String(model)) => {
+            let model = model.trim();
+            Ok((!model.is_empty()).then(|| model.to_string()))
+        }
+        Some(_) => Err(ApiError::bad_request("'model' must be a string")),
+    }
 }
 
 /// A stored channel's URL and key are the only credentials these probes may
@@ -1125,7 +1189,12 @@ fn is_known_routing_path(segments: &[String]) -> bool {
             | ["plugins", "model-router", "settings"]
             | ["plugins", "custom-channels"]
             | ["plugins", "custom-channels", _]
-            | ["plugins", "custom-channels", _, "fetch-models" | "test"]
+            | [
+                "plugins",
+                "custom-channels",
+                _,
+                "fetch-models" | "test" | "detect-endpoints"
+            ]
     )
 }
 
@@ -1153,7 +1222,9 @@ fn routing_route_error(method: &Method, segments: &[String]) -> ApiError {
 mod tests {
     use super::*;
     use crate::coding::proxy_gateway::types::CustomHeaderOverride;
-    use crate::plugins::custom_channels::CustomChannelModel;
+    use crate::plugins::custom_channels::{
+        CustomChannelEndpointOverride, CustomChannelModel, CustomChannelModelProtocol,
+    };
     use serde_json::json;
 
     fn segments(parts: &[&str]) -> Vec<String> {
@@ -1193,6 +1264,16 @@ mod tests {
             ],
             body_overrides: Vec::new(),
             transform_options: Default::default(),
+            endpoints: vec![CustomChannelEndpointOverride {
+                protocol: "anthropic".to_string(),
+                base_url: "https://anthropic.example.com".to_string(),
+                path: "/v1/messages".to_string(),
+            }],
+            model_protocols: vec![CustomChannelModelProtocol {
+                model: "model-a".to_string(),
+                protocols: vec!["openai-chat".to_string(), "anthropic".to_string()],
+                enabled: true,
+            }],
             key_strategy: "round_robin".to_string(),
             models: vec![CustomChannelModel {
                 id: "model-a".to_string(),
@@ -1217,6 +1298,7 @@ mod tests {
             vec!["plugins", "model-routes", "route-1"],
             vec!["plugins", "model-router", "settings"],
             vec!["plugins", "custom-channels", "custom-1", "test"],
+            vec!["plugins", "custom-channels", "custom-1", "detect-endpoints"],
         ] {
             assert!(
                 is_routing_route(&segments(&parts)),
@@ -1253,6 +1335,18 @@ mod tests {
         assert_eq!(value["disabledApiKeyPreviews"], json!(["sk-s...0002"]));
         assert_eq!(value["keyStrategy"], "round_robin");
         assert_eq!(value["referencedRouteCount"], 1);
+        assert_eq!(value["endpoints"][0]["protocol"], "anthropic");
+        assert_eq!(
+            value["endpoints"][0]["baseUrl"],
+            "https://anthropic.example.com"
+        );
+        assert_eq!(value["endpoints"][0]["path"], "/v1/messages");
+        assert_eq!(value["modelProtocols"][0]["model"], "model-a");
+        assert_eq!(
+            value["modelProtocols"][0]["protocols"],
+            json!(["openai-chat", "anthropic"])
+        );
+        assert_eq!(value["modelProtocols"][0]["enabled"], true);
 
         let rows = value["headerOverrides"].as_array().unwrap();
         assert_eq!(rows[0]["value"], "***");
@@ -1311,6 +1405,57 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("apiKey"));
+    }
+
+    #[test]
+    fn create_and_update_accept_endpoint_overrides_and_model_protocols() {
+        let input = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+            "endpoints": [{
+                "protocol": "anthropic",
+                "baseUrl": "https://anthropic.example.com",
+                "path": "/v1/messages",
+            }],
+            "modelProtocols": [{
+                "model": "model-a",
+                "protocols": ["openai-chat", "anthropic"],
+                "enabled": true,
+            }],
+        }))
+        .unwrap();
+        let endpoints = input.endpoints.expect("endpoints parsed");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].protocol, "anthropic");
+        assert_eq!(endpoints[0].path, "/v1/messages");
+        let model_protocols = input.model_protocols.expect("model protocols parsed");
+        assert_eq!(model_protocols[0].model, "model-a");
+        assert_eq!(
+            model_protocols[0].protocols,
+            vec!["openai-chat".to_string(), "anthropic".to_string()]
+        );
+        assert!(model_protocols[0].enabled);
+
+        // Both lists are editable on their own; an empty array clears them.
+        let input = parse_custom_channel_update(
+            &json!({"endpoints": [], "modelProtocols": []}),
+            "custom-1",
+        )
+        .unwrap();
+        assert_eq!(input.endpoints, Some(Vec::new()));
+        assert_eq!(input.model_protocols, Some(Vec::new()));
+
+        let input = parse_custom_channel_update(
+            &json!({"modelProtocols": [{"model": "model-b", "protocols": ["gemini"]}]}),
+            "custom-1",
+        )
+        .unwrap();
+        let model_protocols = input.model_protocols.expect("model protocols parsed");
+        assert_eq!(model_protocols[0].model, "model-b");
+        // The serde default keeps a rule enabled unless it says otherwise.
+        assert!(model_protocols[0].enabled);
     }
 
     #[test]
@@ -1378,6 +1523,57 @@ mod tests {
 
         // An explicit null does not override anything.
         assert!(parse_channel_test_body(&json!({"modelId": "m", "apiKey": null})).is_ok());
+    }
+
+    #[test]
+    fn detect_endpoints_body_is_strict() {
+        assert_eq!(parse_detect_endpoints_body(&Value::Null).unwrap(), None);
+        assert_eq!(parse_detect_endpoints_body(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_detect_endpoints_body(&json!({"model": " gpt-4o "})).unwrap(),
+            Some("gpt-4o".to_string())
+        );
+        // A blank model means "use a protocol-family default".
+        assert_eq!(
+            parse_detect_endpoints_body(&json!({"model": "  "})).unwrap(),
+            None
+        );
+
+        for body in [
+            json!([]),
+            json!("model"),
+            json!({"model": 42}),
+            json!({"model": null}),
+            json!({"model": true}),
+            json!({"baseUrl": "https://evil.example.com"}),
+            json!({"apiKey": "sk-injected"}),
+            json!({"unknown": true}),
+        ] {
+            let error = parse_detect_endpoints_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn detect_endpoints_route_is_reserved_and_post_only() {
+        let path = segments(&["plugins", "custom-channels", "custom-1", "detect-endpoints"]);
+        assert!(is_routing_route(&path));
+        assert!(is_known_routing_path(&path));
+        assert!(matches!(
+            routing_route_error(&Method::GET, &path).status,
+            405
+        ));
+        let error = routing_route_error(
+            &Method::GET,
+            &segments(&[
+                "plugins",
+                "custom-channels",
+                "custom-1",
+                "detect-endpoints",
+                "extra",
+            ]),
+        );
+        assert_eq!(error.status, 404);
     }
 
     #[test]

@@ -3631,6 +3631,7 @@ pub async fn test_provider(
         api_format: None,
         provider_id: Some(provider_id.to_string()),
         base_url: connection.base_url,
+        custom_path: None,
         api_key: connection.api_key,
         reasoning_effort: None,
         headers: connection.headers,

@@ -4333,6 +4333,7 @@ mod tests {
             auth_strategy:
                 crate::coding::proxy_gateway::runtime::ProviderAuthStrategy::AnthropicApiKey,
             is_full_url: false,
+            custom_path: None,
             sort_index: Some(0),
             meta: super::super::types::ProviderGatewayMeta::default(),
             model_mapping: super::super::runtime::UpstreamModelMapping {

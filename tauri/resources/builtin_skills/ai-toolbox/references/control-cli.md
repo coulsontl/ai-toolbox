@@ -358,12 +358,15 @@ aitoolbox channel create --name <name> --protocol openai-chat|openai-responses|a
 aitoolbox channel update <id> [--name <name>] [--protocol <PROTOCOL>] [--base-url <URL>] [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--api-key-env <ENV> | --api-key-stdin] [--json-body <path|->]
 aitoolbox channel delete <id>
 aitoolbox channel fetch-models <id>
+aitoolbox channel detect-endpoints <id> [--model <MODEL_ID>]
 aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
 ```
 
 - `channel list` / `channel get` 是 L0，返回的记录**不含**明文 `apiKeys` / `disabledApiKeys`，只有 `hasApiKey`、`apiKeyPreview`、`keyCount`、`apiKeyPreviews`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy` 和 `referencedRouteCount`。`headerOverrides` 中 `set` 了鉴权头（`Authorization`、`X-Api-Key`、`Cookie` 等）的 `value` 一律显示为 `***`。
 - **API Key 只走 `--api-key-env` 或 `--api-key-stdin`**，或放在 `--json-body` 里；不要写进 argv。创建时也可以在 JSON 里给 `apiKeys` 字符串数组，后端会 trim、去空后用换行拼成初始 Key 列表。`--name/--protocol/--base-url/...` 覆盖 `--json-body` 的同名字段。
 - `channel create` / `channel update` 是 L1。更新是局部合并，省略 `apiKey` / `apiKeys` 保留已存 Key；`disabledApiKeys` 只能是最终 Key 列表的子集，不能把全部 Key 停用。任何凭据字段或 `headerOverrides[].value` 含 `***` 都会在授权前 400 拒绝——要保持原 Key 就省略字段，不要回传掩码。
+- `create` / `update` 的 `--json-body` 支持 `endpoints`（按协议的端点覆盖数组，每项 `{ "protocol": "openai-chat|openai-responses|anthropic|gemini", "baseUrl"?: string, "path"?: string }`；空 `baseUrl` 继承渠道主 URL，空 `path` 用协议默认路径，非空 `path` 必须以 `/` 开头）与 `modelProtocols`（按模型的协议白名单数组，每项 `{ "model": string, "protocols": string[], "enabled"?: boolean }`，默认启用；启用的规则只能引用渠道已配置的协议）。两者都是整体替换：更新时省略保留原值，传空数组清空。
+- `channel detect-endpoints <id>` 是 L0 只读探测：用渠道**已存储**的 baseUrl / Key（以及已配置的 `endpoints` 覆盖）并行请求 4 种协议，返回 `{ "endpoints": [{ "protocol", "supported", "statusCode", "reason" }] }`，`reason` 为 `supported` / `not_found` / `auth_error` / `rate_limited` / `server_error` / `unreachable` / `invalid_request`。`--model` 可选，用于指定探测模型；不传时按协议家族从渠道模型或内置默认值选择。请求体只接受 `{}` 或 `{ "model": "..." }`，未知字段、非字符串 `model` 或传入 `baseUrl` / `apiKey` 覆盖会在执行前 400。探测不会写数据库，也不会触发写授权弹窗。
 - `channel delete` 是 L2；审批摘要与返回值都会带 `referencedRouteCount`，删除前先确认没有模型路由引用它。
 - `channel fetch-models` / `channel test` 是 L0，只使用**已存储**的 baseUrl 与 Key；请求体里传 `baseUrl` 或 `apiKey` 会 400，防止用本机凭据探测任意地址。`test` 的 `--api-id` 用于公开 id 与厂商 id 不同时指定上游模型。
 - 把自定义渠道接到 CLI：`aitoolbox plugin link-cli <custom-id> --json-body <path|->`，其中 `providerId` 就是渠道 id、`pluginSpec` 为 `builtin:custom-channel`。渠道必须启用且至少配置一个模型。
@@ -510,7 +513,7 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 - L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -609,6 +612,7 @@ GET    /v1/plugins/custom-channels/:id
 PATCH  /v1/plugins/custom-channels/:id
 DELETE /v1/plugins/custom-channels/:id
 POST   /v1/plugins/custom-channels/:id/fetch-models
+POST   /v1/plugins/custom-channels/:id/detect-endpoints
 POST   /v1/plugins/custom-channels/:id/test
 GET    /v1/plugins/personas
 POST   /v1/plugins/personas

@@ -317,6 +317,8 @@ fn create_test_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
             header_overrides: None,
             body_overrides: None,
             transform_options: None,
+            endpoints: None,
+            model_protocols: None,
             models: vec![custom_channels::CustomChannelModel {
                 id: "public-model".to_string(),
                 name: String::new(),
