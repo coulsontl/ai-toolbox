@@ -219,12 +219,18 @@
   gap: 4px 8px;
 }
 
-/* With a status line the row grows taller than the icon, and centring the
-   heading against the tall action buttons pushed the title below the icon's
-   top edge. Keep the first line aligned with the icon instead; compact rows
-   (no status line) keep their centred single-line look. */
-.row:not(.rowCompact) .rowHeading {
-  align-items: flex-start;
+/* With a status line the row grows taller than the icon: lift the text column
+   to compensate for top line-box leading so the title aligns optically with
+   the icon top, and trim only the 30px actions' vertical flex contribution so
+   the title stays centred with the actions and tight above the status row
+   without shrinking button hit targets. */
+.row:not(.rowCompact) .rowMain {
+  margin-top: -4px;
+}
+
+.row:not(.rowCompact) .rowActions {
+  margin-top: -5px;
+  margin-bottom: -5px;
 }
 
 .rowName {
@@ -875,9 +881,10 @@
     margin-left: 0;
   }
 
-  .rowActions {
+  .rowActions,
+  .row:not(.rowCompact) .rowActions {
     width: 100%;
-    margin-left: 0;
+    margin: 0;
   }
 }
 

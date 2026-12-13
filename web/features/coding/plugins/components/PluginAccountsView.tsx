@@ -460,11 +460,15 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
   const handleCustomChannelMenu = (
     channel: CustomChannelView,
+    provider: PluginProviderRow,
     key: string,
   ) => {
     switch (key) {
       case 'test':
         setTestChannel(channel);
+        break;
+      case 'add-to-cli':
+        setAddToCliProvider(provider);
         break;
       case 'overrides':
         setOverrideChannel(channel);
@@ -483,11 +487,22 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     }
   };
 
-  const customChannelMenuItems: NonNullable<MenuProps['items']> = [
+  const customChannelMenuItems = (
+    channel: CustomChannelView,
+  ): NonNullable<MenuProps['items']> => [
     {
       key: 'test',
       icon: <Play size={14} aria-hidden="true" />,
       label: t('plugins.accounts.custom.menu.test'),
+    },
+    {
+      key: 'add-to-cli',
+      icon: <Send size={14} aria-hidden="true" />,
+      label: t('plugins.addToCli.button'),
+      disabled: !channel.enabled || channel.models.length === 0,
+      title: !channel.enabled || channel.models.length === 0
+        ? t('plugins.accounts.custom.addToCliHint')
+        : undefined,
     },
     { type: 'divider' },
     {
@@ -642,6 +657,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       setTestProvider(provider);
       return;
     }
+    if (key === 'add-to-cli') {
+      setAddToCliProvider(provider);
+      return;
+    }
     if (key === 'refresh-models') {
       void handleRefreshModels();
       return;
@@ -682,6 +701,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         title: !(provider.models ?? []).some(pluginModelSupportsChat)
           ? t('plugins.accounts.modelTest.noChatModels')
           : undefined,
+      },
+      {
+        key: 'add-to-cli',
+        icon: <Send size={14} aria-hidden="true" />,
+        label: t('plugins.addToCli.button'),
+        disabled: accountCount === 0,
+        title: accountCount === 0 ? t('plugins.addToCli.needAccount') : undefined,
       },
       { type: 'divider' },
       {
@@ -950,30 +976,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                   <Pencil size={14} aria-hidden="true" />
                 </button>
               </Tooltip>
-              <Tooltip
-                title={!customChannel.enabled || customChannel.models.length === 0
-                  ? t('plugins.accounts.custom.addToCliHint')
-                  : t('plugins.addToCli.button')}
-              >
-                <span className={styles.actionTooltipWrap}>
-                  <button
-                    type="button"
-                    className={styles.rowIconButton}
-                    aria-label={t('plugins.addToCli.button')}
-                    disabled={!customChannel.enabled || customChannel.models.length === 0}
-                    onClick={() => setAddToCliProvider(provider)}
-                  >
-                    <Send size={14} aria-hidden="true" />
-                  </button>
-                </span>
-              </Tooltip>
               <Dropdown
                 trigger={['click']}
                 menu={{
-                  items: customChannelMenuItems,
+                  items: customChannelMenuItems(customChannel),
                   onClick: ({ key, domEvent }) => {
                     domEvent.stopPropagation();
-                    handleCustomChannelMenu(customChannel, key);
+                    handleCustomChannelMenu(customChannel, provider, key);
                   },
                 }}
               >
@@ -996,21 +1005,6 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                 <Settings2 size={13} aria-hidden="true" />
                 {t('plugins.accounts.details')}
               </button>
-              <Tooltip
-                title={accountCount === 0 ? t('plugins.addToCli.needAccount') : ''}
-              >
-                <span className={styles.actionTooltipWrap}>
-                  <button
-                    type="button"
-                    className={styles.rowIconButton}
-                    aria-label={t('plugins.addToCli.button')}
-                    disabled={accountCount === 0}
-                    onClick={() => setAddToCliProvider(provider)}
-                  >
-                    <Send size={14} aria-hidden="true" />
-                  </button>
-                </span>
-              </Tooltip>
               <Dropdown
                 trigger={['click']}
                 menu={{
