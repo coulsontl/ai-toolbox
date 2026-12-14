@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 
 use crate::db::SqliteDbState;
 

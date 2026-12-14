@@ -11,7 +11,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use super::constants;
 use super::types::{OmoNativeMcpServer, OmoNativeProvider, OmoNativeProviderInput, OmoNativeSkill};
@@ -197,9 +197,9 @@ pub fn display_name_for(provider: &OmoNativeProvider) -> String {
 }
 
 /// 列出 provider：内建名单 + `models.json` 自定义 provider + 密钥状态。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmoNativeProvider>, String> {
     let db = state.db();
     let dir = agent_dir(&db).await?;
@@ -272,10 +272,10 @@ pub async fn list_omo_native_providers(
 /// 落点，自定义 provider 混进去会让两边看起来是同一类凭据（2026-10-07 用户报的
 /// 混淆）。写入的同时会**删掉 `auth.json` 里的同名条目**——引擎优先读 `auth.json`，
 /// 留着旧值会一直盖住用户刚改的新值（见 `provider_api_key` 的说明）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativeProviderInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -427,10 +427,10 @@ fn reorder_provider_map(map: &mut serde_json::Map<String, Value>, keys: &[String
 }
 
 /// 按给定 key 顺序重排 `models.json` 里的 provider（拖拽排序的落盘动作）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_omo_native_providers(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     keys: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -467,10 +467,10 @@ fn clear_default_selection_for_removed_provider(settings: &mut Value, provider_k
 }
 
 /// 删除 `models.json` 里的 provider 条目（可选一并删除 `auth.json` 的密钥）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omo_native_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_key: String,
     remove_key: bool,
 ) -> Result<(), String> {
@@ -511,9 +511,9 @@ pub async fn delete_omo_native_provider(
 // ============================================================================
 
 /// 列出 `<agentDir>/mcp.json` 的 `mcpServers`。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_mcp_servers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmoNativeMcpServer>, String> {
     let db = state.db();
     let dir = agent_dir(&db).await?;
@@ -538,10 +538,10 @@ pub async fn list_omo_native_mcp_servers(
 }
 
 /// 写入一个 MCP server 到 `<agentDir>/mcp.json`，保留其他 server 与未知字段。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_mcp_server(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     name: String,
     config: Value,
 ) -> Result<(), String> {
@@ -579,10 +579,10 @@ pub async fn save_omo_native_mcp_server(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omo_native_mcp_server(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     name: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -603,9 +603,9 @@ pub async fn delete_omo_native_mcp_server(
 // ============================================================================
 
 /// 列出 `<agentDir>/skills/` 下的 skill 目录。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_skills(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmoNativeSkill>, String> {
     let db = state.db();
     let dir = agent_dir(&db).await?.join(constants::OMO_NATIVE_SKILLS_DIR);

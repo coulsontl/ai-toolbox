@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 
 use crate::coding::local_bridge::LOCAL_CONFIG_ID;
 use crate::db::SqliteDbState;
@@ -179,7 +179,7 @@ fn resolved_prompt_target_file(db: &SqliteDbState, key: &str) -> Option<String> 
 }
 
 pub fn list_persona_prompt_targets(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> Result<Vec<PersonaPromptTarget>, String> {
     let manager = app.state::<PluginManagerState>();
     let mut targets = BUILTIN_PROMPT_TARGETS
@@ -230,16 +230,16 @@ pub fn list_persona_prompt_targets(
 
 /// Per-target context passed to a typed native prompt adapter.
 struct PromptTargetContext {
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     key: String,
 }
 
 impl PromptTargetContext {
-    fn db_state(&self) -> tauri::State<'_, SqliteDbState> {
+    fn db_state(&self) -> crate::host::State<'_, SqliteDbState> {
         self.app.state::<SqliteDbState>()
     }
 
-    fn manager_state(&self) -> tauri::State<'_, PluginManagerState> {
+    fn manager_state(&self) -> crate::host::State<'_, PluginManagerState> {
         self.app.state::<PluginManagerState>()
     }
 
@@ -830,7 +830,7 @@ async fn rollback_prompt_target(ctx: &PromptTargetContext) -> Result<bool, Strin
 /// Failures are reported through `persona-sync-warning`; settings saves are
 /// never blocked by a rollback failure.
 pub(super) async fn rollback_persona_prompt_sync(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     keys: &[String],
 ) -> Vec<PersonaPushCliResult> {
     if keys.is_empty() {
@@ -877,7 +877,7 @@ pub(super) fn persona_push_content(target_key: &str, content: &str) -> (String, 
 }
 
 pub async fn push_persona_to_clis(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     persona_id: &str,
     cli_keys: &[String],
 ) -> Result<Vec<PersonaPushCliResult>, String> {

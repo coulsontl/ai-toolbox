@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 use tokio::sync::{oneshot, Notify};
 
 use super::types::{ScheduledTaskRecord, TaskExecutionOutcome};
@@ -159,7 +159,7 @@ fn failed_outcome(started: Instant, message: String) -> TaskExecutionOutcome {
 /// Dispatch one `event` runner run to its plugin page.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_event_task(
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     record: &ScheduledTaskRecord,
     trigger: &str,
     action_id: Option<&str>,

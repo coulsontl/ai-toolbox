@@ -564,7 +564,7 @@ fn merge_bundled_endpoint_defaults(catalog: &mut Value, bundled: &Value) {
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn load_cached_gateway_provider_profiles() -> Result<Option<Value>, String> {
     let bundled = get_bundled_gateway_provider_profiles();
     if let Some(mut data) = read_cache_file() {
@@ -594,9 +594,9 @@ pub(crate) fn load_gateway_provider_profiles_for_runtime() -> Option<Value> {
         .or_else(|| load_cached_gateway_provider_profiles().ok().flatten())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_remote_gateway_provider_profiles(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
 ) -> Result<Value, String> {
     let client = http_client::client_with_timeout(&state, 30).await?;

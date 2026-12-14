@@ -9,7 +9,7 @@ use super::types::{
 use crate::db::helpers::db_get;
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 
 pub async fn apply_or_switch_provider<R: Runtime>(
     app: &AppHandle<R>,

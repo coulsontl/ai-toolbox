@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use super::http_io::{json_response, DebugHttpRequest, DebugHttpResponse};
 use super::upstream::{
-    route_request, route_request_with_options, set_model_router_test_sender,
-    strip_gateway_api_key_query, GatewayRequestOptions,
+    authorize_server_fail_closed_request_with_mode, route_request, route_request_with_options,
+    set_model_router_test_sender, strip_gateway_api_key_query, GatewayRequestOptions,
 };
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
@@ -97,7 +97,7 @@ fn chat_request(session: Option<&str>) -> DebugHttpRequest {
 }
 
 fn send_chat(context: &GatewayRuntimeContext, session: Option<&str>) -> DebugHttpResponse {
-    tauri::async_runtime::block_on(route_request(&chat_request(session), context))
+    crate::host::async_runtime::block_on(route_request(&chat_request(session), context))
 }
 
 fn create_test_plugin_key(
@@ -489,7 +489,7 @@ fn model_router_catalog_lists_only_enabled_routes() {
     disabled_target.enabled = Some(false);
     install_route(&db, "no-enabled-target", "failover", vec![disabled_target]);
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request("GET", "/plugin/model-router/v1/models", b""),
         &context,
     ));
@@ -503,7 +503,7 @@ fn model_router_catalog_lists_only_enabled_routes() {
         .collect::<Vec<_>>();
     assert_eq!(ids, vec!["smart-model".to_string()]);
 
-    let gemini = tauri::async_runtime::block_on(route_request(
+    let gemini = crate::host::async_runtime::block_on(route_request(
         &debug_request("GET", "/plugin/model-router/v1beta/models", b""),
         &context,
     ));
@@ -856,7 +856,7 @@ fn model_router_takeover_cli_routes_through_the_router_chain() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/anthropic/v1/messages",
@@ -900,7 +900,7 @@ fn direct_model_router_requests_inherit_cli_billing_defaults() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(&chat_request(None), &context));
+    let response = crate::host::async_runtime::block_on(route_request(&chat_request(None), &context));
     assert_eq!(response.status_code, 200);
     assert_eq!(
         response.cost_multiplier.as_deref(),
@@ -956,7 +956,7 @@ fn model_router_takeover_inherits_provider_billing_metadata() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/anthropic/v1/messages",
@@ -1012,7 +1012,7 @@ fn model_router_takeover_codex_catalog_uses_the_live_route_list() {
     })
     .expect("insert codex takeover provider");
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request("GET", "/openai/v1/models", b""),
         &context,
     ));
@@ -1106,7 +1106,7 @@ fn model_router_count_tokens_skips_non_anthropic_targets_to_reach_an_anthropic_c
         "/plugin/model-router/v1/messages/count_tokens",
         br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
     );
-    let response = tauri::async_runtime::block_on(route_request(&request, &context));
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
     assert_eq!(response.status_code, 200);
     assert_eq!(response.provider_id.as_deref(), Some("channel-anthropic"));
     assert_eq!(
@@ -1136,7 +1136,7 @@ fn model_router_resolves_a_one_m_context_marker_but_echoes_the_client_model() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/anthropic/v1/messages",
@@ -1179,7 +1179,7 @@ fn model_router_gemini_path_resolves_an_encoded_one_m_context_marker() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1beta/models/smart-model%5b1m%5d:generateContent",
@@ -1237,7 +1237,7 @@ fn model_router_delegates_to_a_router_that_sits_after_a_failing_provider() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/anthropic/v1/messages",
@@ -1284,7 +1284,7 @@ fn model_router_takeover_catalog_uses_the_router_when_it_is_not_first() {
         vec![target("channel-a", 100, 0)],
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &debug_request("GET", "/openai/v1/models", b""),
         &context,
     ));
@@ -1436,7 +1436,7 @@ fn model_router_preserves_each_targets_protocol_url_and_vendor_model_id() {
             "https://vendor-anthropic.example",
         ),
     ] {
-        let endpoint = tauri::async_runtime::block_on(
+        let endpoint = crate::host::async_runtime::block_on(
             crate::plugins::gateway_bridge::resolve_plugin_provider_endpoint(
                 manager,
                 None,
@@ -1497,7 +1497,7 @@ fn model_router_conditions_split_targets_by_estimated_prompt_tokens() {
         },
     );
 
-    let short = tauri::async_runtime::block_on(route_request(
+    let short = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/chat/completions",
@@ -1512,7 +1512,7 @@ fn model_router_conditions_split_targets_by_estimated_prompt_tokens() {
         "model": "smart-model",
         "messages": [{ "role": "user", "content": "a".repeat(400) }],
     }));
-    let long = tauri::async_runtime::block_on(route_request(
+    let long = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/chat/completions",
@@ -1579,7 +1579,7 @@ fn model_router_conditions_match_multimodal_content() {
             ],
         }],
     }));
-    let image = tauri::async_runtime::block_on(route_request(
+    let image = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/chat/completions",
@@ -1641,7 +1641,7 @@ fn model_router_conditions_match_the_stream_flag() {
         "stream": true,
         "messages": [{ "role": "user", "content": "hi" }],
     }));
-    let stream = tauri::async_runtime::block_on(route_request(
+    let stream = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/chat/completions",
@@ -1698,7 +1698,7 @@ fn model_router_conditions_match_the_request_format() {
     assert_eq!(chat.status_code, 200);
     assert_eq!(chat.provider_id.as_deref(), Some("channel-chat"));
 
-    let responses = tauri::async_runtime::block_on(route_request(
+    let responses = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/responses",
@@ -1756,7 +1756,7 @@ fn model_router_conditions_match_reasoning_effort() {
         "reasoning_effort": "LOW",
         "messages": [{ "role": "user", "content": "hi" }],
     }));
-    let low = tauri::async_runtime::block_on(route_request(
+    let low = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/chat/completions",
@@ -1772,7 +1772,7 @@ fn model_router_conditions_match_reasoning_effort() {
         "reasoning": { "effort": " high " },
         "messages": [{ "role": "user", "content": "hi" }],
     }));
-    let high = tauri::async_runtime::block_on(route_request(
+    let high = crate::host::async_runtime::block_on(route_request(
         &debug_request(
             "POST",
             "/plugin/model-router/v1/chat/completions",
@@ -1825,7 +1825,7 @@ fn model_router_conditions_match_request_headers() {
     premium_request
         .headers
         .push(("X-Magpie-Tier".to_string(), "premium".to_string()));
-    let premium = tauri::async_runtime::block_on(route_request(&premium_request, &context));
+    let premium = crate::host::async_runtime::block_on(route_request(&premium_request, &context));
     assert_eq!(premium.status_code, 200);
     assert_eq!(premium.provider_id.as_deref(), Some("channel-premium"));
 }
@@ -1896,7 +1896,7 @@ fn model_router_sticky_session_moves_when_conditions_stop_matching() {
     image_request
         .headers
         .push(("x-session-id".to_string(), "conditional-session".to_string()));
-    let image = tauri::async_runtime::block_on(route_request(&image_request, &context));
+    let image = crate::host::async_runtime::block_on(route_request(&image_request, &context));
     assert_eq!(image.status_code, 200);
     assert_eq!(image.provider_id.as_deref(), Some("channel-image"));
     assert_eq!(image.attempt_count, 1);
@@ -2018,7 +2018,7 @@ fn plugin_api_key_auth_rejects_missing_unknown_and_disabled_keys() {
             Some(secret) => with_api_key(chat_request(None), secret),
             None => without_api_key(chat_request(None)),
         };
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 401, "{label}");
         let body: Value = serde_json::from_slice(&response.body).expect("json body");
         assert_eq!(body["error"], "invalid_api_key", "{label}");
@@ -2030,7 +2030,7 @@ fn plugin_api_key_auth_rejects_missing_unknown_and_disabled_keys() {
         "a rejected request must never reach a channel"
     );
 
-    let accepted = tauri::async_runtime::block_on(route_request(
+    let accepted = crate::host::async_runtime::block_on(route_request(
         &with_api_key(chat_request(None), &secret),
         &context,
     ));
@@ -2058,7 +2058,7 @@ fn plugin_api_key_scope_rejects_a_direct_channel_before_forwarding() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &with_api_key(
             debug_request(
                 "POST",
@@ -2099,7 +2099,7 @@ fn model_router_catalog_filters_routes_by_api_key_channel_scope() {
     enable_plugin_api_key_auth(&db, &context);
 
     let catalog_ids = |secret: &str| {
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &with_api_key(
                 debug_request("GET", "/plugin/model-router/v1/models", b""),
                 secret,
@@ -2153,7 +2153,7 @@ fn model_router_inference_only_considers_channels_allowed_for_the_key() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &with_api_key(chat_request(None), &secret),
         &context,
     ));
@@ -2192,7 +2192,7 @@ fn model_router_returns_403_when_the_key_may_use_no_matching_channel() {
         },
     );
 
-    let response = tauri::async_runtime::block_on(route_request(
+    let response = crate::host::async_runtime::block_on(route_request(
         &with_api_key(chat_request(None), &secret),
         &context,
     ));
@@ -2255,7 +2255,7 @@ fn gateway_key_query_is_stripped_before_the_model_router_forwards() {
     let mut request = without_api_key(chat_request(None));
     request.path = format!("/plugin/model-router/v1/chat/completions?key={secret}&alt=sse");
 
-    let response = tauri::async_runtime::block_on(route_request(&request, &context));
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
     assert_eq!(response.status_code, 200);
     let captured = captured.lock().unwrap().clone();
     let request_line = captured.lines().next().expect("upstream request line");
@@ -2292,7 +2292,7 @@ fn gateway_key_query_is_stripped_before_a_direct_channel_forward() {
     ));
     request.path = format!("/plugin/{channel_id}/v1/chat/completions?key={secret}&alt=sse");
 
-    let response = tauri::async_runtime::block_on(route_request(&request, &context));
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
     assert_eq!(response.status_code, 200);
     let captured = captured.lock().unwrap().clone();
     let request_line = captured.lines().next().expect("upstream request line");
@@ -2316,7 +2316,7 @@ fn gateway_key_query_is_stripped_before_a_direct_channel_forward() {
 fn remote_peers_only_reach_health_and_plugin_routes() {
     let (_dir, _db, context) = setup(vec![provider_row("channel-a")]);
 
-    let health = tauri::async_runtime::block_on(route_request_with_options(
+    let health = crate::host::async_runtime::block_on(route_request_with_options(
         &debug_request("GET", "/health", b""),
         &context,
         &remote_options("192.168.31.10"),
@@ -2335,7 +2335,7 @@ fn remote_peers_only_reach_health_and_plugin_routes() {
             path,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
         );
-        let response = tauri::async_runtime::block_on(route_request_with_options(
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
             &request,
             &context,
             &remote_options("192.168.31.10"),
@@ -2357,7 +2357,7 @@ fn remote_peers_only_reach_health_and_plugin_routes() {
 
     // The same provider route is not blocked for a loopback peer (it may still
     // fail for other reasons, but never with the remote-route rejection).
-    let loopback = tauri::async_runtime::block_on(route_request_with_options(
+    let loopback = crate::host::async_runtime::block_on(route_request_with_options(
         &debug_request(
             "POST",
             "/anthropic/v1/messages",
@@ -2390,7 +2390,7 @@ fn remote_plugin_routes_require_api_key_authentication() {
         ),
     ] {
         let request = debug_request(method, path, body);
-        let response = tauri::async_runtime::block_on(route_request_with_options(
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
             &request,
             &context,
             &remote_options("192.168.31.10"),
@@ -2406,7 +2406,7 @@ fn remote_plugin_routes_require_api_key_authentication() {
     }
 
     // A loopback probe stays available while authentication is off.
-    let loopback_probe = tauri::async_runtime::block_on(route_request_with_options(
+    let loopback_probe = crate::host::async_runtime::block_on(route_request_with_options(
         &debug_request("GET", "/plugin/channel-a/v1", b""),
         &context,
         &GatewayRequestOptions::default(),
@@ -2432,7 +2432,7 @@ fn global_ip_allowlist_limits_remote_plugin_requests() {
         },
     );
 
-    let allowed = tauri::async_runtime::block_on(route_request_with_options(
+    let allowed = crate::host::async_runtime::block_on(route_request_with_options(
         &with_api_key(chat_request(None), &secret),
         &context,
         &remote_options("192.168.31.10"),
@@ -2440,7 +2440,7 @@ fn global_ip_allowlist_limits_remote_plugin_requests() {
     assert_eq!(allowed.status_code, 200);
     assert_eq!(allowed.provider_id.as_deref(), Some("channel-a"));
 
-    let denied = tauri::async_runtime::block_on(route_request_with_options(
+    let denied = crate::host::async_runtime::block_on(route_request_with_options(
         &with_api_key(chat_request(None), &secret),
         &context,
         &remote_options("10.0.0.5"),
@@ -2454,7 +2454,7 @@ fn global_ip_allowlist_limits_remote_plugin_requests() {
     );
 
     // Loopback is always exempt, even when the global list does not contain it.
-    let loopback = tauri::async_runtime::block_on(route_request_with_options(
+    let loopback = crate::host::async_runtime::block_on(route_request_with_options(
         &with_api_key(chat_request(None), &secret),
         &context,
         &GatewayRequestOptions::default(),
@@ -2480,7 +2480,7 @@ fn single_key_ip_allowlist_rejects_other_remote_addresses() {
         },
     );
 
-    let allowed = tauri::async_runtime::block_on(route_request_with_options(
+    let allowed = crate::host::async_runtime::block_on(route_request_with_options(
         &with_api_key(chat_request(None), &secret),
         &context,
         &remote_options("192.168.31.3"),
@@ -2488,7 +2488,7 @@ fn single_key_ip_allowlist_rejects_other_remote_addresses() {
     assert_eq!(allowed.status_code, 200);
     assert_eq!(allowed.api_key_id.as_deref(), Some(key_id.as_str()));
 
-    let denied = tauri::async_runtime::block_on(route_request_with_options(
+    let denied = crate::host::async_runtime::block_on(route_request_with_options(
         &with_api_key(chat_request(None), &secret),
         &context,
         &remote_options("192.168.31.10"),
@@ -2502,11 +2502,159 @@ fn single_key_ip_allowlist_rejects_other_remote_addresses() {
     );
 
     // The stale remote allowlist never locks the local user out.
-    let loopback = tauri::async_runtime::block_on(route_request_with_options(
+    let loopback = crate::host::async_runtime::block_on(route_request_with_options(
         &with_api_key(chat_request(None), &secret),
         &context,
         &GatewayRequestOptions::default(),
     ));
     assert_eq!(loopback.status_code, 200);
     assert_eq!(loopback.api_key_id.as_deref(), Some(key_id.as_str()));
+}
+
+#[test]
+fn fail_closed_guard_requires_api_key_for_remote_gateway_routes() {
+    let (_dir, _db, context) = setup(vec![provider_row("channel-a")]);
+    let remote = remote_options("192.168.31.10");
+    let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+
+    for (method, path) in [
+        ("POST", "/anthropic/v1/messages"),
+        ("POST", "/openai/v1/chat/completions"),
+        ("POST", "/grok/v1/chat/completions"),
+        ("POST", "/agent/demo/v1/messages"),
+        ("GET", "/claude-desktop/v1/models"),
+        ("POST", "/mcp/plugins"),
+        ("GET", "/mcp/plugins"),
+    ] {
+        let request = without_api_key(debug_request(method, path, body));
+        let rejected = authorize_server_fail_closed_request_with_mode(
+            true, &request, &context, &remote,
+        )
+        .expect_err(path);
+        assert_eq!(rejected.status_code, 401, "{path}");
+        assert_eq!(
+            rejected.error_category.as_deref(),
+            Some("invalid_api_key"),
+            "{path}"
+        );
+        let payload: Value = serde_json::from_slice(&rejected.body).expect("json body");
+        assert_eq!(payload["error"], "invalid_api_key", "{path}");
+
+        assert!(
+            authorize_server_fail_closed_request_with_mode(false, &request, &context, &remote)
+                .is_ok(),
+            "desktop mode keeps existing remote-route behaviour for {path}"
+        );
+    }
+
+    for (method, path) in [
+        ("GET", "/health"),
+        ("HEAD", "/health"),
+        ("GET", "/plugin/channel-a/v1"),
+        ("HEAD", "/plugin/channel-a/v1"),
+        ("GET", "/agent/demo"),
+    ] {
+        let request = without_api_key(debug_request(method, path, b""));
+        assert!(
+            authorize_server_fail_closed_request_with_mode(true, &request, &context, &remote)
+                .is_ok(),
+            "probe {method} {path} stays reachable without an API key"
+        );
+    }
+
+    let loopback = without_api_key(debug_request("POST", "/anthropic/v1/messages", body));
+    assert!(authorize_server_fail_closed_request_with_mode(
+        true,
+        &loopback,
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .is_ok());
+}
+
+#[test]
+fn fail_closed_guard_enforces_global_and_per_key_ip_allowlists() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let (_key_id, secret) =
+        create_test_plugin_key_with_ips(&db, "lan key", &[], &["192.168.31.10"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    set_network_access(&db, &context, true, &["192.168.31.0/24"]);
+
+    let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+    let request = with_api_key(
+        debug_request("POST", "/anthropic/v1/messages", body),
+        &secret,
+    );
+
+    assert!(authorize_server_fail_closed_request_with_mode(
+        true,
+        &request,
+        &context,
+        &remote_options("192.168.31.10"),
+    )
+    .is_ok());
+
+    let invalid_key = with_api_key(
+        debug_request("POST", "/anthropic/v1/messages", body),
+        "not-the-configured-secret",
+    );
+    let rejected = authorize_server_fail_closed_request_with_mode(
+        true,
+        &invalid_key,
+        &context,
+        &remote_options("192.168.31.10"),
+    )
+    .expect_err("invalid key");
+    assert_eq!(rejected.status_code, 401);
+    assert_eq!(
+        rejected.error_category.as_deref(),
+        Some("invalid_api_key")
+    );
+
+    let outside_global = authorize_server_fail_closed_request_with_mode(
+        true,
+        &request,
+        &context,
+        &remote_options("10.0.0.5"),
+    )
+    .expect_err("outside global allowlist");
+    assert_eq!(outside_global.status_code, 403);
+    assert_eq!(
+        outside_global.error_category.as_deref(),
+        Some("api_key_ip_forbidden")
+    );
+
+    let outside_key_list = authorize_server_fail_closed_request_with_mode(
+        true,
+        &request,
+        &context,
+        &remote_options("192.168.31.11"),
+    )
+    .expect_err("outside per-key allowlist");
+    assert_eq!(outside_key_list.status_code, 403);
+    assert_eq!(
+        outside_key_list.error_category.as_deref(),
+        Some("api_key_ip_forbidden")
+    );
+
+    set_api_key_auth_enabled(&db, false).expect("disable auth");
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh plugin API keys");
+    let auth_disabled = authorize_server_fail_closed_request_with_mode(
+        true,
+        &request,
+        &context,
+        &remote_options("192.168.31.10"),
+    )
+    .expect_err("auth disabled");
+    assert_eq!(auth_disabled.status_code, 401);
+    assert_eq!(
+        auth_disabled.error_category.as_deref(),
+        Some("invalid_api_key")
+    );
 }

@@ -6,11 +6,16 @@
 //! Linux Secret Service). Reads/writes are blocking OS calls, so async callers wrap
 //! them in `spawn_blocking`.
 
+#[cfg(feature = "desktop")]
 use keyring::Entry;
 use std::sync::Mutex;
 
+#[cfg(feature = "desktop")]
 const SERVICE: &str = "AI Toolbox";
+#[cfg(feature = "desktop")]
 const ACCOUNT: &str = "backup-encryption";
+#[cfg(not(feature = "desktop"))]
+const HEADLESS_CREDENTIAL_KEY: &str = "backup:encryption";
 static PASSWORD_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// One password store boundary for production and isolated save/rollback tests.
@@ -37,6 +42,7 @@ pub(crate) fn with_password_store<T>(
     operation(&SystemPasswordStore)
 }
 
+#[cfg(feature = "desktop")]
 fn entry() -> Result<Entry, String> {
     Entry::new(SERVICE, ACCOUNT).map_err(|error| {
         backup_error(
@@ -52,6 +58,7 @@ pub fn read_password() -> Result<Option<String>, String> {
     with_password_store(|store| store.read_password())
 }
 
+#[cfg(feature = "desktop")]
 impl PasswordStore for SystemPasswordStore {
     fn read_password(&self) -> Result<Option<String>, String> {
         match entry()?.get_password() {
@@ -96,6 +103,45 @@ impl PasswordStore for SystemPasswordStore {
                 &other.to_string(),
             )),
         })
+    }
+}
+
+#[cfg(not(feature = "desktop"))]
+fn headless_store_error(error: impl std::fmt::Display) -> String {
+    backup_error(
+        "CREDENTIAL_STORE",
+        "settings.backupSettings.encryption.errors.credentialStore",
+        &error.to_string(),
+    )
+}
+
+/// Headless deployments have no OS keyring; the backup password lives in the
+/// encrypted file credential store under the configured data directory.
+#[cfg(not(feature = "desktop"))]
+impl PasswordStore for SystemPasswordStore {
+    fn read_password(&self) -> Result<Option<String>, String> {
+        crate::host::file_credential_store()
+            .get(HEADLESS_CREDENTIAL_KEY)
+            .map_err(headless_store_error)
+    }
+
+    fn store_password(&self, password: &str) -> Result<(), String> {
+        if password.is_empty() {
+            return Err(backup_error(
+                "CREDENTIAL_STORE",
+                "settings.backupSettings.encryption.errors.passwordEmpty",
+                "empty backup encryption password",
+            ));
+        }
+        crate::host::file_credential_store()
+            .set(HEADLESS_CREDENTIAL_KEY, password)
+            .map_err(headless_store_error)
+    }
+
+    fn delete_password(&self) -> Result<(), String> {
+        crate::host::file_credential_store()
+            .delete(HEADLESS_CREDENTIAL_KEY)
+            .map_err(headless_store_error)
     }
 }
 

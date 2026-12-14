@@ -29,7 +29,7 @@ const EXTRA_SKILL_SOURCES: &[ExtraSkillSource] = &[ExtraSkillSource {
 
 /// Build an onboarding plan by scanning installed tools for existing skills
 pub async fn build_onboarding_plan(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &SqliteDbState,
 ) -> Result<OnboardingPlan> {
     let home =

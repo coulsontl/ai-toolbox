@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::State;
+use crate::host::State;
 
 use crate::db::helpers::{db_delete, db_get, db_list, db_patch_fields, db_put};
 use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind};
@@ -1540,14 +1540,14 @@ fn read_model_router_settings(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_routes_list(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<PluginModelRouteRecord>, String> {
     list_model_routes(manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_routes_upsert(
     manager: State<'_, PluginManagerState>,
     input: PluginModelRouteUpsertInput,
@@ -1555,7 +1555,7 @@ pub fn plugins_model_routes_upsert(
     upsert_model_route(manager.db(), input)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_routes_delete(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -1563,7 +1563,7 @@ pub fn plugins_model_routes_delete(
     delete_model_route(manager.db(), &id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_routes_set_enabled(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -1572,7 +1572,7 @@ pub fn plugins_model_routes_set_enabled(
     set_model_route_enabled(manager.db(), &id, enabled)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_routes_import(
     manager: State<'_, PluginManagerState>,
     items: Vec<PluginModelRouteImportItem>,
@@ -1581,7 +1581,7 @@ pub fn plugins_model_routes_import(
     import_model_routes(manager.db(), &items, merge_existing)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_routes_resolve_cost(
     db: State<'_, SqliteDbState>,
     model_id: String,
@@ -1589,7 +1589,7 @@ pub fn plugins_model_routes_resolve_cost(
     resolve_model_route_cost(db.inner(), &model_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_router_get_settings(
     manager: State<'_, PluginManagerState>,
     gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,
@@ -1597,7 +1597,7 @@ pub fn plugins_model_router_get_settings(
     read_model_router_settings(manager.inner(), Some(gateway.inner()))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_router_save_settings(
     manager: State<'_, PluginManagerState>,
     gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,

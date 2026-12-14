@@ -6,7 +6,7 @@
 //! the shared filename. Storage layers (local / WebDAV / repository) only receive
 //! finished bytes and never query provider/MCP/Skills tables themselves.
 
-use tauri::Manager;
+use crate::host::Manager;
 use zeroize::Zeroizing;
 
 use super::credentials::{self, backup_error};
@@ -53,7 +53,7 @@ fn crypto_error_string(error: CryptoError) -> String {
 /// If the credential is unavailable the whole backup fails — encrypted auto backups
 /// must never silently degrade to plaintext uploads.
 pub async fn generate_backup_file(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     host_label: Option<&str>,
 ) -> Result<GeneratedBackup, String> {
     let db_path = get_db_path(app_handle)?;
@@ -76,13 +76,13 @@ pub async fn generate_backup_file(
 
     let encrypted = settings.backup_encryption.enabled;
     let bytes = if encrypted {
-        let stored = tauri::async_runtime::spawn_blocking(credentials::read_password)
+        let stored = crate::host::async_runtime::spawn_blocking(credentials::read_password)
             .await
             .map_err(|error| error.to_string())??;
         let password = Zeroizing::new(
             stored.ok_or_else(|| crypto_error_string(CryptoError::PasswordRequired))?,
         );
-        tauri::async_runtime::spawn_blocking(move || encryption::encrypt(&zip_data, &password))
+        crate::host::async_runtime::spawn_blocking(move || encryption::encrypt(&zip_data, &password))
             .await
             .map_err(|error| error.to_string())?
             .map_err(crypto_error_string)?

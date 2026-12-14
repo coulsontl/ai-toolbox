@@ -18,7 +18,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use super::adapter;
 use super::commands::{
@@ -335,7 +335,7 @@ fn canonical_agents_dir(root: &Path) -> PathBuf {
     root.join("agents")
 }
 
-fn emit_omp_agents_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_omp_agents_changed<R: crate::host::Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "window");
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-omp", ());
@@ -395,9 +395,9 @@ fn put_agents_config_to_sqlite(
 
 /// 列出所有 OMP subagent 方案;空库时返回本地已有的 `agents/*.md` 桥接态
 /// (`__local__`,只读预览)。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omp_agents_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmpAgentsConfig>, String> {
     let db = state.db();
     let configs = list_agents_configs_from_sqlite(db)?;
@@ -521,10 +521,10 @@ async fn load_local_agents_config(db: &SqliteDbState) -> Result<OmpAgentsConfig,
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_omp_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpAgentsConfigInput,
 ) -> Result<OmpAgentsConfig, String> {
     let db = state.db();
@@ -546,10 +546,10 @@ pub async fn create_omp_agents_config(
     Ok(adapter::agents_from_db_value(created))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_omp_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpAgentsConfigInput,
 ) -> Result<OmpAgentsConfig, String> {
     let db = state.db();
@@ -595,10 +595,10 @@ pub async fn update_omp_agents_config(
         .ok_or_else(|| format!("OMP Agents config '{}' not found after update", config_id))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omp_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -607,9 +607,9 @@ pub async fn delete_omp_agents_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_omp_agents_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -627,10 +627,10 @@ pub async fn reorder_omp_agents_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_omp_agents_config_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -772,10 +772,10 @@ pub(crate) async fn apply_model_roles_to_settings(
 
 /// 清空当前应用的 OMP subagent 方案:删除 `agents/*.md` 下所有可管理文件
 /// 并清空 `config.yml` 中的 `modelRoles`,取消 applied 标记。保留数据库里的方案记录。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clear_omp_agents_applied_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     if config_id == crate::coding::local_bridge::LOCAL_CONFIG_ID {
@@ -786,9 +786,9 @@ pub async fn clear_omp_agents_applied_config(
     clear_omp_agents_applied_config_internal(state.db(), &app).await
 }
 
-async fn clear_omp_agents_applied_config_internal<R: tauri::Runtime>(
+async fn clear_omp_agents_applied_config_internal<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
 ) -> Result<(), String> {
     let root = omp_root_dir_async(db).await?;
     remove_managed_agent_files(&root)?;
@@ -845,10 +845,10 @@ fn remove_managed_agent_files(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_omp_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_omp_agents_config_internal(state.db(), &app, &config_id, false).await
@@ -856,9 +856,9 @@ pub async fn apply_omp_agents_config(
 
 /// 将一个 subagent 方案渲染为 `agents/*.md` 目录并更新 `config.yml` 中的 `modelRoles`,并更新
 /// applied 标记。`__local__` 直接把当前目录当作已应用(写前先清空)。
-pub async fn apply_omp_agents_config_internal<R: tauri::Runtime>(
+pub async fn apply_omp_agents_config_internal<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -1001,9 +1001,9 @@ fn is_valid_agent_file_name(name: &str) -> bool {
 
 /// 列出现有 user 级 agent 文件(含内置补齐占位)。供编辑弹窗在 apply 前预览
 /// 当前目录;也用于方案编辑时的"已有快照"。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omp_agents(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmpAgent>, String> {
     let root = omp_root_dir_async(state.db()).await?;
     let mut agents = Vec::<OmpAgent>::new();
@@ -1081,10 +1081,10 @@ pub async fn list_omp_agents(
 }
 
 /// 保存(新建/覆盖)单个 agent 文件。
-#[tauri::command]
-pub async fn save_omp_agent<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_omp_agent<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     request: SaveOmpAgentRequest,
 ) -> Result<OmpAgent, String> {
     let path = PathBuf::from(&request.path);
@@ -1121,10 +1121,10 @@ pub async fn save_omp_agent<R: tauri::Runtime>(
 }
 
 /// 删除单个 agent 文件(自定义 agent / 内置覆盖文件)。
-#[tauri::command]
-pub async fn delete_omp_agent<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn delete_omp_agent<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     request: DeleteOmpAgentRequest,
 ) -> Result<(), String> {
     let path = PathBuf::from(&request.path);

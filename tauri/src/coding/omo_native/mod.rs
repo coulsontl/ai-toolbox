@@ -5,6 +5,7 @@ pub mod constants;
 pub mod extensions;
 pub mod prompt;
 pub mod providers;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 

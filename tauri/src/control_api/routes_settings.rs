@@ -14,7 +14,7 @@
 
 use hyper::Method;
 use serde_json::Value;
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -182,11 +182,11 @@ fn method_not_allowed(method: &Method, path: &str) -> ApiError {
     )
 }
 
-fn sqlite_state(context: &ServerContext) -> tauri::State<'_, SqliteDbState> {
+fn sqlite_state(context: &ServerContext) -> crate::host::State<'_, SqliteDbState> {
     context.app.state::<SqliteDbState>()
 }
 
-fn gateway_state(context: &ServerContext) -> tauri::State<'_, ProxyGatewayState> {
+fn gateway_state(context: &ServerContext) -> crate::host::State<'_, ProxyGatewayState> {
     context.app.state::<ProxyGatewayState>()
 }
 

@@ -376,7 +376,7 @@ mod end_to_end_tests {
         let path = directory.path().join("db.sqlite");
         Connection::open(&path).expect("open");
 
-        let result = tauri::async_runtime::block_on(super::super::import_session_usage(
+        let result = crate::host::async_runtime::block_on(super::super::import_session_usage(
             db.clone(),
             crate::coding::proxy_gateway::types::GatewaySessionUsageImportInput {
                 cli_key: GatewaySessionImportCli::Zcode,

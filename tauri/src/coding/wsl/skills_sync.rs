@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use log::info;
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 use super::adapter;

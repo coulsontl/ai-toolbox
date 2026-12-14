@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use serde_json::Value;
-use tauri::Manager;
+use crate::host::Manager;
 
 use crate::db::SqliteDbState;
 
@@ -182,9 +182,9 @@ pub(crate) fn gateway_addrs_from_status_and_settings(
     addrs
 }
 
-pub(crate) fn configured_and_active_gateway_addrs<R: tauri::Runtime>(
+pub(crate) fn configured_and_active_gateway_addrs<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: Option<&tauri::AppHandle<R>>,
+    app: Option<&crate::host::AppHandle<R>>,
 ) -> Vec<SocketAddr> {
     let active_status = app
         .and_then(|handle| handle.try_state::<ProxyGatewayState>())
@@ -324,9 +324,9 @@ fn extract_cli_provider_base_urls(cli_key: GatewayCliKey, settings_config: &str)
 /// exempt because they never forward HTTP requests to `settings_config`'s base
 /// URL; custom providers targeting this gateway's own listening port are
 /// rejected before persisting so self-loops fail at save time.
-pub(crate) fn ensure_cli_provider_not_gateway_self_loop<R: tauri::Runtime>(
+pub(crate) fn ensure_cli_provider_not_gateway_self_loop<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: Option<&tauri::AppHandle<R>>,
+    app: Option<&crate::host::AppHandle<R>>,
     cli_key: GatewayCliKey,
     category: &str,
     settings_config: &str,
@@ -379,7 +379,7 @@ mod tests {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         save_settings_to_sqlite_state(&db, gateway_settings_on(37123)).unwrap();
 
-        let err = ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        let err = ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,
@@ -393,7 +393,7 @@ mod tests {
         assert!(!err.contains("/anthropic"));
 
         // Localhost alias and AxonHub `##` suffix are also rejected.
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,
@@ -405,7 +405,7 @@ mod tests {
         .is_err());
 
         // Other local ports and external URLs remain allowed.
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,
@@ -425,7 +425,7 @@ mod tests {
         })
         .to_string();
 
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,
@@ -435,7 +435,7 @@ mod tests {
         )
         .is_ok());
 
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,
@@ -455,7 +455,7 @@ mod tests {
             "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"http://localhost:37123/openai/v1\"\n"
         })
         .to_string();
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Codex,
@@ -471,7 +471,7 @@ mod tests {
             }
         })
         .to_string();
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Grok,
@@ -487,7 +487,7 @@ mod tests {
             }
         })
         .to_string();
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Kimi,
@@ -501,7 +501,7 @@ mod tests {
             "env": { "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:37123/gemini/v1beta" }
         })
         .to_string();
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Gemini,
@@ -515,7 +515,7 @@ mod tests {
             "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123/anthropic" }
         })
         .to_string();
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::ClaudeDesktop,
@@ -584,7 +584,7 @@ mod tests {
 
         // Custom providers pointing at `/plugin/<id>` on the local gateway pass
         // config-layer validation (runtime routes them in-process to the plugin host).
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,
@@ -596,7 +596,7 @@ mod tests {
         .is_ok());
 
         // Missing `<provider_id>` or non-plugin gateway routes are still rejected.
-        assert!(ensure_cli_provider_not_gateway_self_loop::<tauri::Wry>(
+        assert!(ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
             &db,
             None,
             GatewayCliKey::Claude,

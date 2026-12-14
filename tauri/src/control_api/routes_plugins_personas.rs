@@ -11,7 +11,7 @@
 
 use hyper::Method;
 use serde_json::{json, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -418,7 +418,7 @@ fn parse_settings_body(body: &Value) -> ApiResult<Value> {
 
 // ---- Shared helpers ---------------------------------------------------------
 
-fn manager_state(context: &ServerContext) -> tauri::State<'_, PluginManagerState> {
+fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
 }
 

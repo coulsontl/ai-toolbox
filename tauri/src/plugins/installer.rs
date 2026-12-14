@@ -1721,7 +1721,7 @@ fn validate_tray_level(
                 .url
                 .as_deref()
                 .ok_or_else(|| format!("{path}: an openWindow item needs a url"))?;
-            crate::mini_browser::normalise_browser_url(url)
+            crate::coding::url_utils::normalise_browser_url(url)
                 .map_err(|error| format!("{path}: {error}"))?;
         }
     }

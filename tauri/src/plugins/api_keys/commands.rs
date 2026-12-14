@@ -6,7 +6,7 @@
 //! beyond `AppHandle` / `State`, so the Control API can reuse the same logic.
 
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, State};
+use crate::host::{AppHandle, Emitter, Manager, State};
 
 use crate::coding::proxy_gateway::settings as gateway_settings;
 use crate::coding::proxy_gateway::ProxyGatewayState;
@@ -104,7 +104,7 @@ fn view_for(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_api_keys(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -112,7 +112,7 @@ pub fn plugins_list_api_keys(
     list_response(&app, manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_get_api_key(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -123,7 +123,7 @@ pub fn plugins_get_api_key(
         .transpose()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_set_api_key_auth_enabled(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -166,7 +166,7 @@ pub async fn plugins_set_api_key_auth_enabled(
 /// Turning remote access on also moves the gateway listener to `0.0.0.0`;
 /// turning it off returns the listener to loopback. A running gateway is
 /// hot-restarted so the change applies immediately.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_set_api_key_network_access(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -217,7 +217,7 @@ pub async fn plugins_set_api_key_network_access(
     list_response(&app, &db)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_create_api_key(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -231,7 +231,7 @@ pub fn plugins_create_api_key(
     Ok(PluginApiKeyCreatedView { item, secret_key })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_update_api_key(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -245,7 +245,7 @@ pub fn plugins_update_api_key(
     Ok(item)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_set_api_key_enabled(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -260,7 +260,7 @@ pub fn plugins_set_api_key_enabled(
     Ok(item)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_rotate_api_key(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -274,7 +274,7 @@ pub fn plugins_rotate_api_key(
     Ok(PluginApiKeyCreatedView { item, secret_key })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_delete_api_key(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -287,7 +287,7 @@ pub fn plugins_delete_api_key(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_reveal_api_key(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -297,7 +297,7 @@ pub fn plugins_reveal_api_key(
     Ok(record.key)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_get_api_key_usage(
     manager: State<'_, PluginManagerState>,
     id: String,

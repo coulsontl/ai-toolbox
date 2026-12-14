@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use log::info;
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 
 use super::commands::get_ssh_config_internal;
 use super::session::SshSession;

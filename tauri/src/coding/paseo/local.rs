@@ -66,7 +66,7 @@ pub async fn sync_local_models(
     .await?;
     let updated = patch_paseo_config_text(&existing, provider, &models)?;
 
-    tauri::async_runtime::spawn_blocking(move || write_text_atomic(&config_path, &updated))
+    crate::host::async_runtime::spawn_blocking(move || write_text_atomic(&config_path, &updated))
         .await
         .map_err(|error| format!("Failed to join Paseo config write task: {error}"))??;
 

@@ -842,11 +842,19 @@ fn apply_quota_result_to_account(
 }
 
 fn copy_text_to_clipboard(value: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|error| format!("Failed to access system clipboard: {error}"))?;
-    clipboard
-        .set_text(value.to_string())
-        .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
+    #[cfg(feature = "desktop")]
+    {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| format!("Failed to access system clipboard: {error}"))?;
+        clipboard
+            .set_text(value.to_string())
+            .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = value;
+        Err("unsupported_in_headless: system clipboard is not available in headless mode".to_string())
+    }
 }
 
 pub(super) async fn app_proxy_url(db: &SqliteDbState) -> Option<String> {

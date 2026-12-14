@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tauri::Emitter;
+use crate::host::Emitter;
 
 static TRACE_RUN_ID: OnceLock<String> = OnceLock::new();
 

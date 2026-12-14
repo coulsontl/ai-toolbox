@@ -26,7 +26,7 @@ use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, SyncEnti
 use crate::db::SqliteDbState;
 use chrono::Local;
 use std::path::Path;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 // ============================================================================
 // 内部共享函数
@@ -196,20 +196,20 @@ pub async fn restore_ssh_session_from_saved_config(
 // ============================================================================
 
 /// Get SSH sync configuration (config + connections + file file_mappings)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_get_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<SSHSyncConfig, String> {
     let db = state.db();
     get_ssh_config_internal(db, true).await
 }
 
 /// Save SSH sync configuration (enabled, active_connection_id, etc.)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_save_config(
-    state: tauri::State<'_, SqliteDbState>,
-    session_state: tauri::State<'_, SshSessionState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    session_state: crate::host::State<'_, SshSessionState>,
+    app: crate::host::AppHandle,
     config: SSHSyncConfig,
 ) -> Result<(), String> {
     for mapping in config.file_mappings.iter() {
@@ -262,10 +262,10 @@ pub async fn ssh_save_config(
 /// Patch the Claude root permission fix preference without saving the whole
 /// SSH sync config. A full save would also rewrite the current file mappings
 /// and may reconnect the session just to toggle a preference.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_set_claude_root_permission_fix(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     enabled: bool,
 ) -> Result<(), String> {
     patch_ssh_config_record(
@@ -281,18 +281,18 @@ pub async fn ssh_set_claude_root_permission_fix(
 // ============================================================================
 
 /// List all SSH connection presets
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_list_connections(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<SSHConnection>, String> {
     load_ssh_connections(state.db())
 }
 
 /// Create a new SSH connection preset
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_create_connection(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mut connection: SSHConnection,
 ) -> Result<(), String> {
     normalise_key_fields(&mut connection);
@@ -305,10 +305,10 @@ pub async fn ssh_create_connection(
 }
 
 /// Update an existing SSH connection preset
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_update_connection(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mut connection: SSHConnection,
 ) -> Result<(), String> {
     normalise_key_fields(&mut connection);
@@ -321,10 +321,10 @@ pub async fn ssh_update_connection(
 }
 
 /// Delete an SSH connection preset
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_delete_connection(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     state.with_conn(|conn| {
@@ -352,11 +352,11 @@ pub async fn ssh_delete_connection(
 }
 
 /// Set active connection (and optionally trigger sync)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_set_active_connection(
-    state: tauri::State<'_, SqliteDbState>,
-    session_state: tauri::State<'_, SshSessionState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    session_state: crate::host::State<'_, SshSessionState>,
+    app: crate::host::AppHandle,
     connection_id: String,
 ) -> Result<(), String> {
     {
@@ -392,7 +392,7 @@ pub async fn ssh_set_active_connection(
 }
 
 /// Test an SSH connection (async, non-blocking)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_test_connection(mut connection: SSHConnection) -> SSHConnectionResult {
     normalise_key_fields(&mut connection);
 
@@ -415,10 +415,10 @@ fn validate_file_mapping_cleanup_paths(mapping: &SSHFileMapping) -> Result<(), S
 }
 
 /// Add a new SSH file mapping
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_add_file_mapping(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mapping: SSHFileMapping,
 ) -> Result<(), String> {
     validate_file_mapping_cleanup_paths(&mapping)?;
@@ -430,10 +430,10 @@ pub async fn ssh_add_file_mapping(
 }
 
 /// Update an existing SSH file mapping
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_update_file_mapping(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mapping: SSHFileMapping,
 ) -> Result<(), String> {
     validate_file_mapping_cleanup_paths(&mapping)?;
@@ -445,10 +445,10 @@ pub async fn ssh_update_file_mapping(
 }
 
 /// Delete an SSH file mapping
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_delete_file_mapping(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     state.with_conn(|conn| db_delete(conn, DbTable::SyncEntity(SyncEntityKind::SshFileMapping), &id).map(|_| ()))?;
@@ -458,10 +458,10 @@ pub async fn ssh_delete_file_mapping(
 }
 
 /// Reset all SSH file file_mappings
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_reset_file_mappings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<(), String> {
     state.with_conn(|conn| db_delete_all(conn, DbTable::SyncEntity(SyncEntityKind::SshFileMapping)).map(|_| ()))?;
 
@@ -476,7 +476,7 @@ pub async fn ssh_reset_file_mappings(
 /// Internal full sync implementation
 pub async fn do_full_sync(
     state: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     session: &SshSession,
     config: &SSHSyncConfig,
     module: Option<&str>,
@@ -806,7 +806,7 @@ async fn sync_file_mappings_with_progress(
     session: &SshSession,
     module_filter: Option<&str>,
     skip_modules: Option<&[String]>,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     claude_root_permission_fix: bool,
 ) -> SyncResult {
     let mut synced_files = vec![];
@@ -1263,11 +1263,11 @@ async fn sync_codex_model_catalog_on_ssh(
 }
 
 /// Execute SSH sync
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_sync(
-    state: tauri::State<'_, SqliteDbState>,
-    session_state: tauri::State<'_, SshSessionState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    session_state: crate::host::State<'_, SshSessionState>,
+    app: crate::host::AppHandle,
     module: Option<String>,
     skip_modules: Option<Vec<String>>,
 ) -> Result<SyncResult, String> {
@@ -1378,9 +1378,9 @@ pub async fn ssh_sync(
 }
 
 /// Get SSH sync status
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn ssh_get_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<SSHStatusResult, String> {
     let config = ssh_get_config(state).await?;
 
@@ -1405,14 +1405,14 @@ pub async fn ssh_get_status(
 }
 
 /// Test if a local path exists
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn ssh_test_local_path(local_path: String) -> Result<bool, String> {
     let expanded = sync::expand_local_path(&local_path)?;
     Ok(std::path::Path::new(&expanded).exists())
 }
 
 /// Get default file mappings for SSH
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn ssh_get_default_mappings() -> Vec<SSHFileMapping> {
     default_file_mappings()
 }

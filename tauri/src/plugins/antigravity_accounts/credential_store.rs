@@ -101,14 +101,17 @@ fn read_credential_text_with(allow_unlock: bool) -> Result<Option<String>, Strin
 /// Overwrite the credential blob with raw UTF-8 bytes, using the platform's
 /// `agy`-compatible encoding.
 pub fn write_credential_text(contents: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
     let prepared = fit_windows_credential_payload(contents)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     let prepared = format!(
         "{GO_KEYRING_BASE64_PREFIX}{}",
         base64::engine::general_purpose::STANDARD.encode(contents.as_bytes())
     );
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos")
+    )))]
     let prepared = contents.to_string();
 
     platform::write(prepared.as_bytes())
@@ -357,7 +360,7 @@ fn desktop_user_data_dir() -> Option<PathBuf> {
 
 // ---- Platform backends ------------------------------------------------------
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop", target_os = "windows"))]
 mod platform {
     use std::ptr;
 
@@ -507,7 +510,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod platform {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -636,7 +639,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 mod platform {
     use std::collections::HashMap;
 
@@ -789,7 +792,10 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux"))
+))]
 mod platform {
     const UNSUPPORTED: &str =
         "Antigravity account switching is only supported on Windows, macOS and Linux";
@@ -804,6 +810,29 @@ mod platform {
 
     pub(super) fn delete() -> Result<(), String> {
         Err(UNSUPPORTED.to_string())
+    }
+}
+
+/// Headless deployments store the single Antigravity OAuth snapshot in the
+/// encrypted file credential store instead of an OS keyring / Secret Service.
+#[cfg(not(feature = "desktop"))]
+mod platform {
+    const HEADLESS_CREDENTIAL_KEY: &str = "antigravity:oauth";
+
+    pub(super) fn read(_allow_unlock: bool) -> Result<Option<Vec<u8>>, String> {
+        crate::host::file_credential_store()
+            .get(HEADLESS_CREDENTIAL_KEY)
+            .map(|secret| secret.map(String::into_bytes))
+    }
+
+    pub(super) fn write(blob: &[u8]) -> Result<(), String> {
+        let contents = std::str::from_utf8(blob)
+            .map_err(|error| format!("Antigravity credential is not valid UTF-8: {error}"))?;
+        crate::host::file_credential_store().set(HEADLESS_CREDENTIAL_KEY, contents)
+    }
+
+    pub(super) fn delete() -> Result<(), String> {
+        crate::host::file_credential_store().delete(HEADLESS_CREDENTIAL_KEY)
     }
 }
 
@@ -927,7 +956,7 @@ mod tests {
 /// `CRED_PERSIST_ENTERPRISE` shadow that the old `keyring-core` based builds
 /// left in the Roaming store. Every test uses a unique, process-scoped target
 /// and a Drop guard; the real `gemini:antigravity` entry is never touched.
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, feature = "desktop", target_os = "windows"))]
 mod windows_credential_store_tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};

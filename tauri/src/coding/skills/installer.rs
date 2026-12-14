@@ -412,7 +412,7 @@ async fn install_local_skill_into_central_dir(
 
 /// Install a skill from a local folder
 pub async fn install_local_skill(
-    app: &tauri::AppHandle<impl tauri::Runtime>,
+    app: &crate::host::AppHandle<impl crate::host::Runtime>,
     state: &SqliteDbState,
     source_path: &Path,
     overwrite: bool,
@@ -508,7 +508,7 @@ async fn install_local_skill_from_selection_into_central_dir(
 
 /// Install a specific skill from a local folder selection (sub-folder)
 pub async fn install_local_skill_from_selection(
-    app: &tauri::AppHandle<impl tauri::Runtime>,
+    app: &crate::host::AppHandle<impl crate::host::Runtime>,
     state: &SqliteDbState,
     source_path: &Path,
     subpath: &str,
@@ -529,7 +529,7 @@ pub async fn install_local_skill_from_selection(
 
 /// Install a skill from a Git URL
 pub async fn install_git_skill(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &SqliteDbState,
     repo_url: &str,
     branch: Option<&str>,
@@ -629,7 +629,7 @@ pub async fn install_git_skill(
 
 /// List skills in a Git repository
 pub fn list_git_skills(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     cache_ttl_secs: i64,
     repo_url: &str,
     branch: Option<&str>,
@@ -684,7 +684,7 @@ pub fn list_git_skills(
 
 /// Install a specific skill from a Git repo selection
 pub async fn install_git_skill_from_selection(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &SqliteDbState,
     repo_url: &str,
     subpath: &str,
@@ -763,7 +763,7 @@ pub async fn install_git_skill_from_selection(
 
 /// Update a managed skill from its source
 pub async fn update_managed_skill_from_source(
-    app: &tauri::AppHandle<impl tauri::Runtime>,
+    app: &crate::host::AppHandle<impl crate::host::Runtime>,
     state: &SqliteDbState,
     skill_id: &str,
 ) -> Result<UpdateResult> {
@@ -1051,7 +1051,7 @@ pub async fn update_managed_skill_from_source(
 /// symlinked tool directory) can be recovered. Keeps the newest 5 copies per
 /// skill; failures here are logged, not fatal — the swap still proceeds.
 fn backup_central_before_replace(
-    _app: &tauri::AppHandle<impl tauri::Runtime>,
+    _app: &crate::host::AppHandle<impl crate::host::Runtime>,
     record: &Skill,
     central_path: &Path,
 ) -> Result<(), anyhow::Error> {
@@ -1337,7 +1337,7 @@ struct RepoCacheMeta {
 static GIT_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn clone_to_cache(
-    app: &tauri::AppHandle<impl tauri::Runtime>,
+    app: &crate::host::AppHandle<impl crate::host::Runtime>,
     cache_ttl_secs: i64,
     clone_url: &str,
     branch: Option<&str>,

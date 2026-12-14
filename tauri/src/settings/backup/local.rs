@@ -13,9 +13,9 @@ use super::utils::{get_db_path, RestoreResult};
 /// Backup database to a zip file in the configured local directory.
 /// The file is written through a temp file and renamed so a failure never leaves a
 /// backup that looks complete.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn backup_database(
-    app_handle: tauri::AppHandle,
+    app_handle: crate::host::AppHandle,
     backup_path: String,
 ) -> Result<String, String> {
     let generated = generate_backup_file(&app_handle, None).await?;
@@ -40,9 +40,9 @@ pub async fn backup_database(
 
 /// Restore database from a local backup file. Encrypted files are detected by their
 /// header (never by extension); decryption happens before any restore write.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn restore_database(
-    app_handle: tauri::AppHandle,
+    app_handle: crate::host::AppHandle,
     zip_file_path: String,
     skip_cli_custom_roots: Option<bool>,
     restore_password: Option<String>,
@@ -58,7 +58,7 @@ pub async fn restore_database(
     // Encrypted backups are read into memory and decrypted first; plaintext archives
     // keep streaming from the file without a full in-memory copy.
     if is_encrypted_backup_file(Path::new(&zip_path))? {
-        let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let bytes = crate::host::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
             let bytes =
                 fs::read(&zip_path).map_err(|e| format!("Failed to open backup file: {}", e))?;
             prepare_backup_bytes(bytes, restore_password.as_deref())
@@ -113,15 +113,15 @@ fn is_encrypted_backup_file(path: &Path) -> Result<bool, String> {
 }
 
 /// Get database directory path for frontend
-#[tauri::command]
-pub fn get_database_path(app_handle: tauri::AppHandle) -> Result<String, String> {
+#[ai_toolbox_rpc_macros::command]
+pub fn get_database_path(app_handle: crate::host::AppHandle) -> Result<String, String> {
     let db_path = get_db_path(&app_handle)?;
     Ok(db_path.to_string_lossy().to_string())
 }
 
 /// Open the app data directory in the file explorer
-#[tauri::command]
-pub fn open_app_data_dir(app_handle: tauri::AppHandle) -> Result<(), String> {
+#[ai_toolbox_rpc_macros::command]
+pub fn open_app_data_dir(app_handle: crate::host::AppHandle) -> Result<(), String> {
     let _ = app_handle;
     let app_data_dir = crate::app_paths::resolved_data_dir();
 

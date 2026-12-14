@@ -122,7 +122,7 @@ impl Drop for TempDirCleanup {
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn has_all_api_hub_extension() -> bool {
     // Check cache first
     if let Ok(guard) = EXTENSION_CACHE.lock() {
@@ -262,9 +262,9 @@ pub async fn resolve_provider_candidates_models(
     Ok(resolved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_all_api_hub_provider_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: AllApiHubProviderModelsRequest,
 ) -> Result<Vec<AllApiHubProviderModelsResult>, String> {
     resolve_provider_candidates_models(&state, &request.provider_ids).await

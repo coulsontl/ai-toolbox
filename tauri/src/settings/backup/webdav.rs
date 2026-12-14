@@ -141,9 +141,9 @@ fn analyze_reqwest_error(err: &reqwest::Error, url: &str) -> WebDAVError {
 }
 
 /// Test WebDAV connection
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn test_webdav_connection(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
     username: String,
     password: String,
@@ -196,10 +196,10 @@ pub async fn test_webdav_connection(
 }
 
 /// Backup database to WebDAV server
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn backup_to_webdav(
-    app_handle: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app_handle: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
     username: String,
     password: String,
@@ -373,9 +373,9 @@ pub(crate) async fn list_webdav_backups_internal(
 }
 
 /// List backup files from WebDAV server
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_webdav_backups(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
     username: String,
     password: String,
@@ -436,9 +436,9 @@ pub(crate) async fn delete_webdav_backup_internal(
 }
 
 /// Delete a backup file from WebDAV server
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_webdav_backup(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
     username: String,
     password: String,
@@ -449,10 +449,10 @@ pub async fn delete_webdav_backup(
 }
 
 /// Restore database from WebDAV server
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn restore_from_webdav(
-    app_handle: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app_handle: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
     username: String,
     password: String,
@@ -515,7 +515,7 @@ pub async fn restore_from_webdav(
     info!("Extracting backup archive...");
 
     // Decrypt if needed (header-based detection) before any restore write happens.
-    let zip_data = tauri::async_runtime::spawn_blocking(move || {
+    let zip_data = crate::host::async_runtime::spawn_blocking(move || {
         prepare_backup_bytes(zip_data.to_vec(), restore_password.as_deref())
     })
     .await

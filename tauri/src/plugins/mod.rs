@@ -25,7 +25,15 @@ pub mod dist;
 pub mod extension_fs;
 pub mod extension_net;
 pub mod extension_process;
+#[cfg(feature = "desktop")]
 pub mod extension_tray;
+#[cfg(not(feature = "desktop"))]
+#[path = "extension_tray_headless.rs"]
+pub mod extension_tray;
+#[cfg(feature = "desktop")]
+pub mod extension_webview;
+#[cfg(not(feature = "desktop"))]
+#[path = "extension_webview_headless.rs"]
 pub mod extension_webview;
 pub mod gateway_bridge;
 pub mod installer;
@@ -349,6 +357,7 @@ pub(crate) async fn http_client_for(
 /// in unoptimized Windows debug builds, LLVM allocates a separate stack slot
 /// per match arm, so folding 51 more commands into the 700-command root
 /// handler overflows Windows' default 1 MiB main-thread stack (`0xc000041d`).
+#[cfg(feature = "desktop")]
 #[inline(never)]
 pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![

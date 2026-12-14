@@ -18,7 +18,7 @@ pub fn is_builtin_category(name: &str) -> bool {
 }
 
 /// 内建 agent 名单（前端下拉用）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_builtin_agents() -> Result<Vec<String>, String> {
     Ok(constants::OMO_NATIVE_AGENTS
         .iter()
@@ -27,7 +27,7 @@ pub async fn list_omo_native_builtin_agents() -> Result<Vec<String>, String> {
 }
 
 /// 内建 category 名单（前端下拉用）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_builtin_categories() -> Result<Vec<String>, String> {
     Ok(constants::OMO_NATIVE_CATEGORIES
         .iter()
@@ -36,9 +36,9 @@ pub async fn list_omo_native_builtin_categories() -> Result<Vec<String>, String>
 }
 
 /// 内建模型档 + 用户自定义模型档（`model_profiles` 键）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_model_profiles(
-    state: tauri::State<'_, crate::db::SqliteDbState>,
+    state: crate::host::State<'_, crate::db::SqliteDbState>,
 ) -> Result<Vec<OmoNativeModelProfile>, String> {
     let db = state.db();
     let config_path = super::commands::get_omo_native_config_path_async(&db).await?;

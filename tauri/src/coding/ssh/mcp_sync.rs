@@ -6,7 +6,7 @@
 
 use log::info;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 
 use super::commands::{resolve_dynamic_paths_with_db, sync_file_mapping_preserving_host_local};
 use super::session::SshSession;

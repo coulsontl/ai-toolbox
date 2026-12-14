@@ -13,7 +13,7 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath};
 use crate::db::SqliteDbState;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 pub const OH_MY_OPENAGENT_CONFIG_TABLE: &str = "oh_my_openagent_config";
 pub const OH_MY_OPENAGENT_GLOBAL_CONFIG_TABLE: &str = "oh_my_openagent_global_config";
@@ -336,9 +336,9 @@ async fn get_oh_my_openagent_config_path_and_source(
 // ============================================================================
 
 /// List all Oh My OpenAgent configs ordered by name
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_oh_my_openagent_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OhMyOpenAgentAgentsProfile>, String> {
     let db = state.db();
 
@@ -571,10 +571,10 @@ async fn load_temp_global_config_from_file(
 }
 
 /// Create a new Oh My OpenAgent config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_oh_my_openagent_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenAgentAgentsProfileInput,
 ) -> Result<OhMyOpenAgentAgentsProfile, String> {
     let db = state.db();
@@ -600,11 +600,11 @@ pub async fn create_oh_my_openagent_config(
 }
 
 /// Update an existing Oh My OpenAgent config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(unused_variables)] // app 在 Windows 平台上用于 WSL 同步
 pub async fn update_oh_my_openagent_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenAgentAgentsProfileInput,
 ) -> Result<OhMyOpenAgentAgentsProfile, String> {
     let db = state.db();
@@ -659,10 +659,10 @@ pub async fn update_oh_my_openagent_config(
 }
 
 /// Delete an Oh My OpenAgent config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_oh_my_openagent_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -672,10 +672,10 @@ pub async fn delete_oh_my_openagent_config(
 }
 
 /// Clear the currently applied runtime config file without deleting the saved profile.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clear_oh_my_openagent_applied_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     if config_id == crate::coding::local_bridge::LOCAL_CONFIG_ID {
@@ -1065,10 +1065,10 @@ fn remove_opencode_block(config_path: &Path) -> Result<(), String> {
     Ok(())
 }
 /// Apply an Oh My OpenAgent config to the JSON file
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_oh_my_openagent_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1078,26 +1078,26 @@ pub async fn apply_oh_my_openagent_config(
 
 /// Internal function to apply config: writes to file and updates database
 /// This is the single source of truth for applying an Oh My OpenAgent config
-pub async fn apply_config_internal<R: tauri::Runtime>(
+pub async fn apply_config_internal<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, config_id, from_tray, true).await
 }
 
-pub async fn apply_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_config_internal_without_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, config_id, false, false).await
 }
 
-async fn apply_config_internal_with_events<R: tauri::Runtime>(
+async fn apply_config_internal_with_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1126,9 +1126,9 @@ async fn apply_config_internal_with_events<R: tauri::Runtime>(
 }
 
 /// Reorder Oh My OpenAgent configs (by name for now)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_oh_my_openagent_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1148,10 +1148,10 @@ pub async fn reorder_oh_my_openagent_configs(
 }
 
 /// Toggle is_disabled status for a config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_oh_my_openagent_config_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -1180,9 +1180,9 @@ pub async fn toggle_oh_my_openagent_config_disabled(
 }
 
 /// Get Oh My OpenAgent config file path info
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_oh_my_openagent_config_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     let db = state.db();
     let (config_path, source) = get_oh_my_openagent_config_path_and_source(&db).await?;
@@ -1195,9 +1195,9 @@ pub async fn get_oh_my_openagent_config_path_info(
 }
 
 /// Check if a local Oh My OpenAgent config file exists
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn check_oh_my_openagent_config_exists(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let db = state.db();
     let config_path = get_oh_my_openagent_config_path(&db).await?;
@@ -1209,9 +1209,9 @@ pub async fn check_oh_my_openagent_config_exists(
 // ============================================================================
 
 /// Get Oh My OpenAgent global config (固定 ID 为 "global")
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_oh_my_openagent_global_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OhMyOpenAgentGlobalConfig, String> {
     let db = state.db();
     if let Some(config) = get_global_config_from_sqlite(db)? {
@@ -1224,11 +1224,11 @@ pub async fn get_oh_my_openagent_global_config(
 }
 
 /// Save Oh My OpenAgent global config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(unused_variables)] // app 在 Windows 平台上用于 WSL 同步
 pub async fn save_oh_my_openagent_global_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenAgentGlobalConfigInput,
 ) -> Result<OhMyOpenAgentGlobalConfig, String> {
     let db = state.db();
@@ -1280,10 +1280,10 @@ pub async fn save_oh_my_openagent_global_config(
 /// Save local config (both Agents Profile and Global Config) into database
 /// This is used when saving __local__ temporary config to database
 /// Input can include config and/or globalConfig; missing parts will be loaded from local files
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_oh_my_openagent_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenAgentLocalConfigInput,
 ) -> Result<(), String> {
     let db = state.db();

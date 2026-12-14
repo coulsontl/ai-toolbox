@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 use crate::db::SqliteDbState;
 
 use super::installer;
+use super::page_server::PluginPageServer;
 use super::paths::PluginPaths;
 use super::store;
 use super::types::{
@@ -148,6 +150,32 @@ fn icon_mime(path: &Path) -> Option<&'static str> {
 
 // ---- opening a page ---------------------------------------------------------
 
+/// Build the framed page URL. Desktop builds serve plugin pages from their own
+/// loopback listener; headless builds return a same-origin relative path that
+/// the single-port server routes through the shared page handler.
+async fn page_session_url(
+    page_server: &Arc<PluginPageServer>,
+    token: &str,
+    entry_name: &str,
+) -> Result<String, String> {
+    #[cfg(feature = "desktop")]
+    {
+        let address = page_server.ensure_started().await?;
+        Ok(format!(
+            "http://{address}/_plugin/{token}/{}",
+            encode_path_segment(entry_name)
+        ))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = page_server;
+        Ok(format!(
+            "/_plugin/{token}/{}",
+            encode_path_segment(entry_name)
+        ))
+    }
+}
+
 /// Mint a page token and return everything the host needs to frame it.
 pub async fn open_page(
     manager: &PluginManager,
@@ -185,16 +213,12 @@ pub async fn open_page(
     let token = manager
         .page_server()
         .register_page(plugin_id, &page_id, &entry, service_port)?;
-    let address = manager.page_server().ensure_started().await?;
 
     let entry_name = entry
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
-    let url = format!(
-        "http://{address}/_plugin/{token}/{}",
-        encode_path_segment(entry_name)
-    );
+    let url = page_session_url(manager.page_server(), &token, entry_name).await?;
     let service_url = service_port.map(|port| format!("http://127.0.0.1:{port}"));
 
     Ok(PluginPageSession {
@@ -233,16 +257,12 @@ pub async fn open_tab(
     let token = manager
         .page_server()
         .register_page(plugin_id, &scope, &entry, None)?;
-    let address = manager.page_server().ensure_started().await?;
 
     let entry_name = entry
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
-    let url = format!(
-        "http://{address}/_plugin/{token}/{}",
-        encode_path_segment(entry_name)
-    );
+    let url = page_session_url(manager.page_server(), &token, entry_name).await?;
 
     Ok(PluginPageSession {
         plugin_id: plugin_id.to_string(),
@@ -974,19 +994,27 @@ fn decode_rgba(bytes: &[u8]) -> Result<image::RgbaImage, String> {
 
 /// Put a page's picture on the system clipboard.
 pub fn copy_image_base64(data_base64: &str) -> Result<(), String> {
-    let bytes = decode_image_base64(data_base64)?;
-    let rgba = decode_rgba(&bytes)?;
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|error| format!("Failed to open the system clipboard: {error}"))?;
-    clipboard
-        .set_image(arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-        })
-        .map_err(|error| format!("Failed to copy the picture: {error}"))
+    #[cfg(feature = "desktop")]
+    {
+        let bytes = decode_image_base64(data_base64)?;
+        let rgba = decode_rgba(&bytes)?;
+        let width = rgba.width() as usize;
+        let height = rgba.height() as usize;
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| format!("Failed to open the system clipboard: {error}"))?;
+        clipboard
+            .set_image(arboard::ImageData {
+                width,
+                height,
+                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+            })
+            .map_err(|error| format!("Failed to copy the picture: {error}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = data_base64;
+        Err("unsupported_in_headless: system clipboard is not available in headless mode".to_string())
+    }
 }
 
 /// Save a page's picture in Downloads (or Desktop / home) as a PNG and return
@@ -1473,7 +1501,10 @@ mod tests {
 
         let session = open_page(&manager, "page-demo", None).await.unwrap();
         assert_eq!(session.page_id, "default");
+        #[cfg(feature = "desktop")]
         assert!(session.url.starts_with("http://127.0.0.1:"));
+        #[cfg(not(feature = "desktop"))]
+        assert!(session.url.starts_with("/_plugin/"));
         assert!(session.url.contains("/_plugin/"));
         assert!(session.url.ends_with("/index.html"));
         assert_eq!(
@@ -1546,7 +1577,10 @@ mod tests {
 
         let session = open_tab(&manager, "tab-demo", "board").await.unwrap();
         assert_eq!(session.page_id, "board");
+        #[cfg(feature = "desktop")]
         assert!(session.url.starts_with("http://127.0.0.1:"));
+        #[cfg(not(feature = "desktop"))]
+        assert!(session.url.starts_with("/_plugin/"));
         assert!(session.url.ends_with("/index.html"));
         assert_eq!(session.service_url, None);
         assert!(session.keep_alive);

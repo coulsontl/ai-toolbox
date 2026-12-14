@@ -18,7 +18,7 @@ pub async fn read_optional_text_file_with_timeout(
 ) -> Result<Option<String>, String> {
     let display_path = path.to_string_lossy().to_string();
     let label_owned = label.to_string();
-    let read_task = tauri::async_runtime::spawn_blocking(move || {
+    let read_task = crate::host::async_runtime::spawn_blocking(move || {
         if !path.exists() {
             return Ok(None);
         }
@@ -71,7 +71,7 @@ where
 
     match tokio::time::timeout(
         timeout,
-        tauri::async_runtime::spawn_blocking(operation),
+        crate::host::async_runtime::spawn_blocking(operation),
     )
     .await
     {
@@ -97,7 +97,7 @@ where
 {
     match tokio::time::timeout(
         DEFAULT_CONFIG_FILE_IO_TIMEOUT,
-        tauri::async_runtime::spawn_blocking(probe),
+        crate::host::async_runtime::spawn_blocking(probe),
     )
     .await
     {

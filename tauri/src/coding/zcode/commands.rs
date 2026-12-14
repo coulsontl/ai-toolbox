@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use chrono::Local;
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -105,9 +105,9 @@ pub fn zcode_prompt_path(state: &SqliteDbState) -> Result<PathBuf, String> {
     Ok(resolve_zcode_root_dir(state)?.join(ZCODE_PROMPT_FILE_NAME))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_zcode_config_file_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     Ok(zcode_provider_config_path(&state)?
         .to_string_lossy()
@@ -119,24 +119,24 @@ pub async fn get_zcode_config_file_path(
 /// The browser extension reports providers with endpoints and keys, which is
 /// all ZCode needs — the conversion into ZCode's own shape happens on the
 /// frontend, so there is nothing to adapt here.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_zcode_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenCodeAllApiHubProvidersResult, String> {
     crate::coding::open_code::commands::list_opencode_all_api_hub_providers(state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_zcode_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ResolveOpenCodeAllApiHubProvidersRequest,
 ) -> Result<Vec<OpenCodeAllApiHubProvider>, String> {
     crate::coding::open_code::commands::resolve_opencode_all_api_hub_providers(state, request).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_zcode_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     let custom = zcode_root_dir_from_db(&state)?;
     let source = if custom.is_some() {
@@ -157,18 +157,27 @@ pub async fn get_zcode_root_path_info(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_zcode_config_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let root = resolve_zcode_root_dir(&state)?;
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    tauri_plugin_opener::reveal_item_in_dir(&root).map_err(|error| error.to_string())
+    #[cfg(feature = "desktop")]
+    {
+        tauri_plugin_opener::reveal_item_in_dir(&root).map_err(|error| error.to_string())
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = root;
+        Err("unsupported_in_headless: revealing local folders is not available in headless mode"
+            .to_string())
+    }
 }
 
 /// Reads the live provider registry so the page can show what ZCode sees.
-#[tauri::command]
-pub async fn read_zcode_settings(state: tauri::State<'_, SqliteDbState>) -> Result<Value, String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn read_zcode_settings(state: crate::host::State<'_, SqliteDbState>) -> Result<Value, String> {
     let path = zcode_provider_config_path(&state)?;
     Ok(projection::read_provider_config_base(&path))
 }
@@ -177,17 +186,17 @@ pub async fn read_zcode_settings(state: tauri::State<'_, SqliteDbState>) -> Resu
 ///
 /// When this is false ZCode still reads the legacy `config.json` provider map,
 /// so applying a provider would silently have no effect.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_zcode_generation_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let path = zcode_provider_config_path(&state)?;
     Ok(projection::provider_config_exists(&path))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_zcode_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Value, String> {
     let record = state.with_conn(|conn| {
         crate::db::helpers::db_get(
@@ -236,10 +245,10 @@ fn read_common_record(
     ))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_zcode_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ZcodeCommonConfigInput,
 ) -> Result<(), String> {
     let clear = input.clear_root_dir.unwrap_or(false);
@@ -282,9 +291,9 @@ pub async fn save_zcode_common_config(
 /// Kept apart from `save_zcode_common_config` so a drag never rewrites the
 /// config blob, and so the config modal never has to carry a field it does not
 /// show. `index` counts the provider cards above the official-account card.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_zcode_official_account_index(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     index: i64,
 ) -> Result<(), String> {
     let existing = read_common_record(&state)?;
@@ -342,9 +351,9 @@ fn preview_file(path: PathBuf) -> ZcodePreviewFile {
 /// Toolbox manages, `cli/config.json` holds the CLI's own settings, and
 /// `setting.json` decides where everything else even lives. Previewing only the
 /// first reads as though the others do not exist.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_zcode_preview(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ZcodeConfigPreview, String> {
     let root_dir = resolve_zcode_root_dir(&state)?;
     // The legacy map is only part of the picture while the runtime still reads
@@ -367,9 +376,9 @@ pub async fn get_zcode_preview(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_zcode_cli_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let path = zcode_cli_config_path(&state)?;
     match crate::coding::file_io::read_optional_text_file_with_timeout(
@@ -385,10 +394,10 @@ pub async fn read_zcode_cli_config(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_zcode_cli_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: String,
 ) -> Result<(), String> {
     // Reject malformed JSON before it reaches disk: ZCode ignores the whole
@@ -451,9 +460,9 @@ fn sync_applied_flag_with_selection(db: &SqliteDbState, provider_id: &str) -> Re
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_zcode_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<super::types::ZcodeProvider>, String> {
     list_zcode_providers_for_db(state.inner())
 }
@@ -557,10 +566,10 @@ pub fn derive_zcode_row_id_and_settings(
 
 /// Creates or updates a provider row. The registry projection happens in
 /// [`save_zcode_provider`], which holds the write lock.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_zcode_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: ZcodeProviderInput,
 ) -> Result<super::types::ZcodeProvider, String> {
     let _guard = CONFIG_WRITE_LOCK.lock().await;
@@ -602,10 +611,10 @@ pub async fn create_zcode_provider(
     Ok(saved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_zcode_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: super::types::ZcodeProvider,
 ) -> Result<super::types::ZcodeProvider, String> {
     let _guard = CONFIG_WRITE_LOCK.lock().await;
@@ -649,10 +658,10 @@ pub async fn update_zcode_provider(
     Ok(saved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_zcode_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK.lock().await;
@@ -683,9 +692,9 @@ pub async fn delete_zcode_provider(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_zcode_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.inner();
@@ -703,10 +712,10 @@ pub async fn reorder_zcode_providers(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_zcode_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -778,10 +787,10 @@ pub(crate) async fn project_zcode_provider_at(
 ///
 /// The row is re-read rather than trusting the caller's `settings_config`, so
 /// the registry can never diverge from what the provider list renders.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_zcode_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: ZcodeProviderInput,
 ) -> Result<String, String> {
     let db = state.inner();
@@ -803,10 +812,10 @@ pub async fn save_zcode_provider(
 }
 
 /// Removes a provider from the registry and from storage.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_zcode_provider_from_file(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<(), String> {
     if projection::is_reserved_provider_id(&provider_id) {
@@ -826,10 +835,10 @@ pub async fn delete_zcode_provider_from_file(
 }
 
 /// Points `defaultModelSelection` at the given provider.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_zcode_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     model_id: String,
 ) -> Result<(), String> {
@@ -890,9 +899,9 @@ pub async fn select_zcode_provider_internal_without_events(
 /// The catalog path embeds the app version, so it is discovered at call time
 /// rather than hardcoded; a bundled fallback keeps the UI usable when ZCode is
 /// not installed.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_zcode_provider_templates(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<super::types::ZcodeProviderTemplate>, String> {
     let root = resolve_zcode_root_dir(&state)?;
     Ok(super::templates::read_provider_templates(&root))
@@ -944,9 +953,9 @@ async fn get_zcode_local_prompt_config(
     }))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_zcode_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<ZcodePromptConfig>, String> {
     let order = prompt_order()?;
     let mut prompts = state
@@ -971,10 +980,10 @@ pub async fn list_zcode_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_zcode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ZcodePromptConfigInput,
 ) -> Result<ZcodePromptConfig, String> {
     let db = state.inner();
@@ -1014,10 +1023,10 @@ pub async fn create_zcode_prompt_config(
         .ok_or_else(|| "Failed to read back the created ZCode prompt".to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_zcode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ZcodePromptConfigInput,
 ) -> Result<ZcodePromptConfig, String> {
     let db = state.inner();
@@ -1054,10 +1063,10 @@ pub async fn update_zcode_prompt_config(
 
 /// Deletes the stored record only; the live `AGENTS.md` is left untouched so a
 /// user's current rules are never silently dropped.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_zcode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     state.with_conn(|conn| {
@@ -1072,10 +1081,10 @@ pub async fn delete_zcode_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_zcode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_zcode_prompt_config_internal_without_events(state.inner(), &config_id).await?;
@@ -1108,10 +1117,10 @@ pub async fn apply_zcode_prompt_config_internal_without_events(
 }
 
 /// Clears every applied flag and empties the live file while keeping records.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_zcode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.inner();
@@ -1133,9 +1142,9 @@ pub async fn disable_zcode_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_zcode_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     for (index, id) in ids.iter().enumerate() {
@@ -1161,10 +1170,10 @@ pub async fn reorder_zcode_prompt_configs(
 /// apply — the content the user just typed would appear saved but not be live.
 /// A blank edit falls back to whatever the file holds now rather than adopting
 /// an empty prompt.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_zcode_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ZcodePromptConfigInput,
 ) -> Result<ZcodePromptConfig, String> {
     let db = state.inner();

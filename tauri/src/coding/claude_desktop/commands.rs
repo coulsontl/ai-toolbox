@@ -14,7 +14,7 @@ use crate::coding::proxy_gateway::{
 use crate::db::helpers::{db_delete, db_get, db_list, db_put};
 use crate::db::schema::{Cli, DbTable, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 // ============================================================================
 // SQLite CRUD wrappers
@@ -92,16 +92,16 @@ fn put_common_to_sqlite(db: &SqliteDbState, config: &str) -> Result<(), String> 
 // ============================================================================
 
 /// Get the resolved Claude Desktop config paths for the current platform.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_desktop_paths() -> Result<ClaudeDesktopPathInfo, String> {
     Ok(config_writer::get_claude_desktop_path_info())
 }
 
 /// Get Claude Desktop status from the on-disk meta + profile files.
 /// State is judged from `appliedId` and the profile, not `deploymentMode`.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_desktop_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ClaudeDesktopStatus, String> {
     if !config_writer::is_supported_platform() {
         return Ok(ClaudeDesktopStatus {
@@ -145,7 +145,7 @@ pub async fn get_claude_desktop_status(
 }
 
 /// Read the current on-disk Claude Desktop 3P files for the preview modal.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_desktop_preview() -> Result<Value, String> {
     if !config_writer::is_supported_platform() {
         return Ok(Value::Object(serde_json::Map::new()));
@@ -168,19 +168,19 @@ pub async fn get_claude_desktop_preview() -> Result<Value, String> {
 /// The official channel is not a user-created record: the list seeds it on the
 /// first call and from then on it is an ordinary row (editable, disable-able,
 /// copyable, but not deletable — see `delete_claude_desktop_provider`).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_desktop_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<ClaudeDesktopProvider>, String> {
     ensure_official_provider_row(state.db())?;
     list_providers_from_sqlite(state.db())
 }
 
 /// Create a new Claude Desktop provider.
-#[tauri::command]
-pub async fn create_claude_desktop_provider<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn create_claude_desktop_provider<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     provider: ClaudeDesktopProviderInput,
 ) -> Result<ClaudeDesktopProvider, String> {
     let db = state.db();
@@ -234,10 +234,10 @@ pub async fn create_claude_desktop_provider<R: tauri::Runtime>(
 }
 
 /// Update an existing Claude Desktop provider.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_claude_desktop_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: ClaudeDesktopProvider,
 ) -> Result<ClaudeDesktopProvider, String> {
     let db = state.db();
@@ -312,10 +312,10 @@ pub async fn update_claude_desktop_provider(
 }
 
 /// Toggle a Claude Desktop provider's disabled flag.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_claude_desktop_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -371,10 +371,10 @@ pub async fn toggle_claude_desktop_provider_disabled(
 /// as "delete did nothing". Rows beyond that first one (a legacy duplicate, or
 /// a copy the user made) are ordinary records and stay deletable — otherwise a
 /// copy of the official row could never be removed.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_claude_desktop_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -393,9 +393,9 @@ pub async fn delete_claude_desktop_provider(
 }
 
 /// Reorder Claude Desktop providers.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_claude_desktop_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -432,10 +432,10 @@ pub async fn reorder_claude_desktop_providers(
 }
 
 /// Mark a provider as applied in the database without writing to disk.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_claude_desktop_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -509,10 +509,10 @@ fn ensure_claude_desktop_provider_native_for_direct(
 }
 
 /// Apply a provider's configuration to the Claude Desktop files.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_claude_desktop_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -612,15 +612,15 @@ fn gateway_origin_from_settings(db: &SqliteDbState) -> Result<String, String> {
 }
 
 /// Whether the local gateway has taken over the Claude Desktop config files.
-fn claude_desktop_gateway_takeover_active<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) -> bool {
+fn claude_desktop_gateway_takeover_active<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) -> bool {
     let paths = ProxyGatewayPaths::new(crate::app_paths::resolved_data_dir());
     cli_proxy::provider_switch_locked_by_manifest(&paths, GatewayCliKey::ClaudeDesktop)
 }
 
 /// Reject a plain (direct) apply while the gateway is taking over Claude
 /// Desktop, so the profile files are not rewritten out from under the gateway.
-fn ensure_claude_desktop_gateway_direct<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+fn ensure_claude_desktop_gateway_direct<R: crate::host::Runtime>(
+    app: &crate::host::AppHandle<R>,
 ) -> Result<(), String> {
     if claude_desktop_gateway_takeover_active(app) {
         return Err(
@@ -634,7 +634,7 @@ fn ensure_claude_desktop_gateway_direct<R: tauri::Runtime>(
 /// Internal: apply + update `is_applied` in the database.
 pub async fn apply_config_internal<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -643,7 +643,7 @@ pub async fn apply_config_internal<R: Runtime>(
 
 pub async fn apply_config_internal_with_sync<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     _emit_sync_request: bool,
@@ -654,7 +654,7 @@ pub async fn apply_config_internal_with_sync<R: Runtime>(
 
 pub async fn apply_config_internal_without_events<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, provider_id, false, false, false).await
@@ -662,7 +662,7 @@ pub async fn apply_config_internal_without_events<R: Runtime>(
 
 async fn apply_config_internal_with_events<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_config_changed: bool,
@@ -749,9 +749,9 @@ fn load_common_from_disk(path: &Path, label: &str) -> Option<String> {
 
 /// Get the Claude Desktop common (base) config. Prefers the DB copy and falls
 /// back to the current on-disk config file.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_desktop_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<ClaudeDesktopCommonConfig>, String> {
     if let Some(config) = get_common_from_sqlite(state.db())? {
         return Ok(Some(config));
@@ -776,10 +776,10 @@ pub async fn get_claude_desktop_common_config(
 }
 
 /// Save the Claude Desktop common (base) config and re-apply the applied provider.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_claude_desktop_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeDesktopCommonConfigInput,
 ) -> Result<(), String> {
     // Validate JSON.
@@ -815,10 +815,10 @@ pub async fn save_claude_desktop_common_config(
 
 /// Import Claude Code providers into the Claude Desktop provider table so users
 /// can reuse their base-url / token channels across both tools.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn import_claude_desktop_providers_from_claude(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<usize, String> {
     let db = state.db();
     let now = Local::now().to_rfc3339();
@@ -919,7 +919,7 @@ fn ensure_official_provider_row(db: &SqliteDbState) -> Result<(), String> {
 // All API Hub import (Claude Desktop)
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_desktop_all_api_hub_providers(
 ) -> Result<crate::coding::all_api_hub::AllApiHubProvidersResult, String> {
     let discovery = crate::coding::all_api_hub::list_provider_candidates()?;
@@ -935,9 +935,9 @@ pub async fn list_claude_desktop_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_claude_desktop_all_api_hub_providers(
-    state: tauri::State<'_, crate::db::SqliteDbState>,
+    state: crate::host::State<'_, crate::db::SqliteDbState>,
     request: crate::coding::all_api_hub::AllApiHubResolveRequest,
 ) -> Result<Vec<crate::coding::all_api_hub::AllApiHubProviderItem>, String> {
     let providers = crate::coding::all_api_hub::resolve_provider_candidates_with_keys(

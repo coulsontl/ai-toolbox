@@ -20,7 +20,7 @@ use crate::db::schema::{
     Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec,
 };
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 /// OMP 思考级别白名单(OMP 支持 `auto`,比 Pi 多一个)。
 /// OMP 思考级别词表:`off`/`auto` 加 EffortSchema 的 `minimal..max`。
@@ -737,22 +737,22 @@ fn builtin_providers() -> Vec<OmpBuiltinProvider> {
         .collect()
 }
 
-fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>, payload: &str) {
+fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>, payload: &str) {
     let _ = app.emit("config-changed", payload);
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-omp", ());
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_omp_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OmpPathInfo, String> {
     get_omp_root_path_info_from_db_async(state.db()).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_omp_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OmpSettingsConfig>, String> {
     Ok(state
         .db()
@@ -798,10 +798,10 @@ fn contains_omp_runtime_layout(root: &Path) -> bool {
         || root.join("extensions").is_dir()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omp_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpSettingsConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -839,9 +839,9 @@ pub async fn save_omp_settings_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_omp_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OmpRuntimeConfig, String> {
     let runtime_location =
         runtime_location::get_oh_my_pi_runtime_location_async(state.db()).await?;
@@ -908,9 +908,9 @@ pub async fn read_omp_runtime_config(
 /// every model edit paid a subprocess plus a database write, and the tray menu
 /// could block on a network fetch. The catalog is therefore cached and only this
 /// explicit command (the subscription card's refresh button) re-runs the CLI.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn refresh_omp_codex_catalog(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     root_path: String,
 ) -> Result<OmpRuntimeConfig, String> {
     let runtime_location =
@@ -994,10 +994,10 @@ async fn update_default_selection(
     write_yaml_object(&config_path, &settings)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omp_model_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpModelSettingsInput,
 ) -> Result<OmpRuntimeConfig, String> {
     let db = state.db();
@@ -1056,7 +1056,7 @@ pub async fn save_omp_model_settings(
 
 pub async fn apply_omp_default_model_internal<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_key: &str,
     model_id: &str,
     from_tray: bool,
@@ -1094,10 +1094,10 @@ pub async fn apply_omp_default_model_internal<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omp_other_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     other_settings: Value,
 ) -> Result<OmpRuntimeConfig, String> {
     if !other_settings.is_object() {
@@ -1115,10 +1115,10 @@ pub async fn save_omp_other_settings(
     read_omp_runtime_config(state).await
 }
 
-#[tauri::command]
-pub async fn save_omp_models_provider<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_omp_models_provider<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     input: OmpModelsProviderInput,
 ) -> Result<OmpRuntimeConfig, String> {
     let provider_key = input.provider_key.trim();
@@ -1180,10 +1180,10 @@ pub(crate) fn read_omp_models_provider_at(
 /// Only the key order changes. Change detection compares **serialized text**:
 /// this crate enables `preserve_order`, whose map equality ignores key order, so
 /// a pure reorder would look like "no change" and the write would be skipped.
-#[tauri::command]
-pub async fn reorder_omp_providers<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn reorder_omp_providers<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     provider_keys: Vec<String>,
 ) -> Result<OmpRuntimeConfig, String> {
     let db = state.db();
@@ -1207,10 +1207,10 @@ pub async fn reorder_omp_providers<R: tauri::Runtime>(
     read_omp_runtime_config(state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omp_runtime_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_key: String,
 ) -> Result<OmpRuntimeConfig, String> {
     let provider_key = provider_key.trim();
@@ -1325,9 +1325,9 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&path, content, "OMP")
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omp_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmpPromptConfig>, String> {
     let db = state.db();
     let mut prompts = db.with_conn(|conn| {
@@ -1348,10 +1348,10 @@ pub async fn list_omp_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_omp_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpPromptConfigInput,
 ) -> Result<OmpPromptConfig, String> {
     let db = state.db();
@@ -1387,10 +1387,10 @@ pub async fn create_omp_prompt_config(
     })))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_omp_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpPromptConfigInput,
 ) -> Result<OmpPromptConfig, String> {
     let config_id = input
@@ -1419,10 +1419,10 @@ pub async fn update_omp_prompt_config(
         .ok_or_else(|| format!("Prompt config '{}' not found after update", config_id))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omp_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1439,8 +1439,8 @@ pub async fn delete_omp_prompt_config(
 }
 
 pub async fn apply_omp_prompt_config_internal<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -1471,8 +1471,8 @@ pub async fn apply_omp_prompt_config_internal<R: Runtime>(
 }
 
 pub async fn apply_omp_prompt_config_internal_without_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     if config_id == crate::coding::local_bridge::LOCAL_CONFIG_ID {
@@ -1500,10 +1500,10 @@ pub async fn apply_omp_prompt_config_internal_without_events<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_omp_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_omp_prompt_config_internal(state, &app, &config_id, false).await
@@ -1511,10 +1511,10 @@ pub async fn apply_omp_prompt_config(
 
 /// Disable the applied Oh My Pi prompt: clear every applied flag and empty the
 /// live prompt file, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_omp_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1534,10 +1534,10 @@ pub async fn disable_omp_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_omp_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1556,10 +1556,10 @@ pub async fn reorder_omp_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omp_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpPromptConfigInput,
 ) -> Result<OmpPromptConfig, String> {
     let db = state.db();

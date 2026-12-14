@@ -22,7 +22,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 
 /// Emitted with the full `Vec<GatewayLiveRequestItem>` snapshot on every change.
 pub(super) const LIVE_REQUESTS_EVENT: &str = "gateway-live-requests-changed";

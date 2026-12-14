@@ -7,20 +7,20 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tauri::State;
+use crate::host::State;
 
 use super::routes::status_payload;
 use super::settings::{save_control_api_settings, ControlApiApprovalMode, ControlApiSettings};
 use super::{cancel_pending_approvals, start_if_enabled, stop, ControlApiState};
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn control_api_get_settings(
     context: State<'_, ControlApiState>,
 ) -> Result<ControlApiSettings, String> {
     Ok(context.context.settings())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn control_api_save_settings(
     context: State<'_, ControlApiState>,
     input: ControlApiSettings,
@@ -41,14 +41,14 @@ pub async fn control_api_save_settings(
     Ok(status_payload(&context.context))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn control_api_status(context: State<'_, ControlApiState>) -> Value {
     let mut payload = status_payload(&context.context);
     payload["pendingApprovals"] = json!(context.context.approval.pending_infos());
     payload
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn control_api_resolve_approval(
     context: State<'_, ControlApiState>,
     request_id: String,
@@ -58,23 +58,23 @@ pub fn control_api_resolve_approval(
     json!({ "resolved": resolved })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn control_api_list_pending_approvals(context: State<'_, ControlApiState>) -> Value {
     json!(context.context.approval.pending_infos())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn control_api_cli_status() -> Result<Value, String> {
     Ok(cli_status())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn control_api_install_cli() -> Result<Value, String> {
     install_cli()?;
     Ok(cli_status())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn control_api_uninstall_cli() -> Result<Value, String> {
     uninstall_cli()?;
     Ok(cli_status())

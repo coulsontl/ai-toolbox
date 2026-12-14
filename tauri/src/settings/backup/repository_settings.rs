@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Manager;
+use crate::host::Manager;
 use zeroize::Zeroizing;
 
 use super::credentials::{self, backup_error, PasswordStore};
@@ -162,9 +162,9 @@ pub(crate) fn resolve_repository_token(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_backup_repository_settings(
-    db: tauri::State<'_, SqliteDbState>,
+    db: crate::host::State<'_, SqliteDbState>,
 ) -> Result<BackupRepositoryView, String> {
     Ok(load_backup_repository_settings(&db)?.into())
 }
@@ -227,15 +227,15 @@ impl Default for BackupSettingsPayload {
 /// password in the OS credential store — in one flow, with explicit consistency
 /// handling: the credential write happens first; if the database write fails the
 /// previous password is restored so the visible state stays usable.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_backup_settings(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     payload: BackupSettingsPayload,
 ) -> Result<BackupSettingsSaveOutcome, String> {
     let db = app.state::<SqliteDbState>().inner().clone();
     // Keep blocking OS calls off the runtime and serialize the complete operation,
     // including rollback, with password reads made by background backups.
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         credentials::with_password_store(|password_store| {
             save_backup_settings_with_store(&db, payload, password_store)
         })
@@ -493,13 +493,13 @@ fn password_status(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_backup_encryption_status(
-    db: tauri::State<'_, SqliteDbState>,
+    db: crate::host::State<'_, SqliteDbState>,
 ) -> Result<BackupEncryptionStatus, String> {
     // Reading the credential store is a blocking OS call.
     let db = db.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || encryption_status(&db))
+    crate::host::async_runtime::spawn_blocking(move || encryption_status(&db))
         .await
         .map_err(|error| error.to_string())?
 }

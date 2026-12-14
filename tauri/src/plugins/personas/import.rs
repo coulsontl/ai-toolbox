@@ -952,7 +952,7 @@ async fn fetch_github_text(
 
 pub async fn import_from_github(
     manager: &PluginManagerState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     source: &str,
     overwrite: bool,
     mirror: Option<&str>,

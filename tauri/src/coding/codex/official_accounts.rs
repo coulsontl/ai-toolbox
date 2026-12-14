@@ -28,7 +28,7 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 
 const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_OAUTH_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -2165,11 +2165,19 @@ fn extract_token_from_auth_snapshot(auth: &Value, token_kind: &str) -> Result<St
 }
 
 fn copy_text_to_clipboard(value: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|error| format!("Failed to access system clipboard: {error}"))?;
-    clipboard
-        .set_text(value.to_string())
-        .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
+    #[cfg(feature = "desktop")]
+    {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| format!("Failed to access system clipboard: {error}"))?;
+        clipboard
+            .set_text(value.to_string())
+            .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = value;
+        Err("unsupported_in_headless: system clipboard is not available in headless mode".to_string())
+    }
 }
 
 fn assign_provider_id(
@@ -2269,19 +2277,19 @@ pub async fn list_codex_official_accounts_for_provider(
     Ok(accounts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_official_accounts(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
 ) -> Result<Vec<CodexOfficialAccount>, String> {
     let db = state.db();
     list_codex_official_accounts_for_provider(&db, &provider_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn start_codex_official_account_device_auth(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<CodexDeviceAuthStartResult, String> {
     ensure_persisted_provider_id(&provider_id)?;
@@ -2336,7 +2344,7 @@ pub async fn start_codex_official_account_device_auth(
     emit_codex_auth_status(&app, &session_id, "waiting_for_user", None, None);
     let poll_session_id = session_id.clone();
     let poll_user_code = device.user_code.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         poll_codex_device_auth(
             app,
             poll_session_id,
@@ -2359,7 +2367,7 @@ pub async fn start_codex_official_account_device_auth(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn cancel_codex_official_account_device_auth(session_id: String) -> Result<(), String> {
     if let Some(sender) = DEVICE_AUTH_SESSIONS
         .lock()
@@ -2372,7 +2380,7 @@ pub fn cancel_codex_official_account_device_auth(session_id: String) -> Result<(
 }
 
 async fn poll_codex_device_auth(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     session_id: String,
     provider_id: String,
     device_auth_id: String,
@@ -2467,7 +2475,7 @@ async fn poll_codex_device_auth(
 }
 
 fn emit_codex_auth_status(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     session_id: &str,
     status: &str,
     message: Option<String>,
@@ -2484,10 +2492,10 @@ fn emit_codex_auth_status(
     );
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn start_codex_official_account_oauth(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<CodexBrowserOAuthStartResult, String> {
     let db = state.db();
@@ -2528,13 +2536,19 @@ pub async fn start_codex_official_account_oauth(
         .lock()
         .map_err(|_| "Codex browser OAuth session lock is poisoned".to_string())?
         .insert(session_id.clone(), cancel_sender);
+    crate::coding::oauth_relay::register_oauth_callback(
+        &oauth_state,
+        "codex",
+        callback_port,
+        CODEX_OAUTH_CALLBACK_PATH,
+    );
 
     // The front end offers "open browser" and "copy authorization link"; the
     // backend must not force a popup (incognito / multi-profile windows).
     emit_codex_auth_status(&app, &session_id, "waiting_for_user", None, None);
 
     let flow_session_id = session_id.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         run_codex_browser_oauth(
             app,
             flow_session_id,
@@ -2556,7 +2570,7 @@ pub async fn start_codex_official_account_oauth(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn cancel_codex_official_account_oauth(session_id: String) -> Result<(), String> {
     if let Some(cancel_sender) = BROWSER_OAUTH_SESSIONS
         .lock()
@@ -2570,7 +2584,7 @@ pub fn cancel_codex_official_account_oauth(session_id: String) -> Result<(), Str
 
 #[allow(clippy::too_many_arguments)]
 async fn run_codex_browser_oauth(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     session_id: String,
     provider_id: String,
     oauth_state: String,
@@ -2584,7 +2598,8 @@ async fn run_codex_browser_oauth(
     let result: Result<String, String> = async {
         let db_state = app.state::<SqliteDbState>();
         let db = db_state.db();
-        let authorization_code = tokio::task::spawn_blocking(move || {
+        let callback_state = oauth_state.clone();
+        let callback_result = tokio::task::spawn_blocking(move || {
             wait_for_oauth_callback_with_cancel(
                 oauth_listener,
                 &oauth_state,
@@ -2593,7 +2608,9 @@ async fn run_codex_browser_oauth(
             )
         })
         .await
-        .map_err(|error| format!("OAuth callback task failed: {error}"))??;
+        .map_err(|error| format!("OAuth callback task failed: {error}"));
+        crate::coding::oauth_relay::unregister_oauth_callback(&callback_state);
+        let authorization_code = callback_result??;
 
         let existing_auth = read_auth_json_from_disk(Some(&db)).await?;
         let token_response =
@@ -2638,10 +2655,10 @@ async fn run_codex_browser_oauth(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codex_official_local_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<CodexOfficialAccount, String> {
     let db = state.db();
@@ -2707,10 +2724,10 @@ pub async fn save_codex_official_local_account(
     load_official_account(&db, &account.id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn import_codex_official_account_auth_json(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     auth_json: String,
 ) -> Result<CodexOfficialAccount, String> {
@@ -2762,10 +2779,10 @@ pub async fn import_codex_official_account_auth_json(
     Ok(account)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_codex_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     account_id: String,
 ) -> Result<(), String> {
@@ -2829,10 +2846,10 @@ pub async fn apply_codex_official_account(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codex_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     account_id: String,
 ) -> Result<(), String> {
@@ -2864,7 +2881,7 @@ pub async fn delete_codex_official_account(
 /// Live `auth.json` is rewritten only for applied accounts.
 pub async fn refresh_applied_codex_accounts_if_needed(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> Result<(), String> {
     let accounts = db.with_conn(|conn| {
         Ok(
@@ -2903,10 +2920,10 @@ pub async fn refresh_applied_codex_accounts_if_needed(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn refresh_codex_official_account_limits(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     account_id: String,
 ) -> Result<CodexOfficialAccount, String> {
@@ -2946,7 +2963,7 @@ pub async fn refresh_codex_official_account_limits(
 
 /// The live `auth.json` now holds a rotated credential, so the same consumers
 /// as apply need to be told (tray + WSL sync target).
-fn emit_runtime_credential_changed(app: &tauri::AppHandle) {
+fn emit_runtime_credential_changed(app: &crate::host::AppHandle) {
     let _ = app.emit("config-changed", "window");
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-codex", ());
@@ -3141,9 +3158,9 @@ async fn request_usage_from_prepared(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn copy_codex_official_account_token(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodexOfficialAccountTokenCopyInput,
 ) -> Result<(), String> {
     let db = state.db();

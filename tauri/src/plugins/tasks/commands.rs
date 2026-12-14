@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, State};
+use crate::host::{AppHandle, Emitter, State};
 
 use crate::db::SqliteDbState;
 use crate::plugins::installer;
@@ -68,14 +68,14 @@ fn overlay_running(manager: &PluginManagerState, view: &mut ScheduledTaskView) {
 // ---- Task scripts -----------------------------------------------------------
 
 /// Every local or imported cron/delay task script.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_list(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<TaskScriptRecord>, String> {
     store::list_scripts(manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_get(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -83,7 +83,7 @@ pub fn plugins_task_scripts_get(
     store::get_script(manager.db(), &id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_save(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -97,7 +97,7 @@ pub fn plugins_task_scripts_save(
     Ok(saved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_patch(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -114,7 +114,7 @@ pub fn plugins_task_scripts_patch(
 }
 
 /// Delete a script after stopping every task created from it.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_delete(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -133,13 +133,13 @@ pub fn plugins_task_scripts_delete(
 }
 
 /// Parse a shareable single-file script without saving it.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_parse(raw_script: String) -> Result<TaskScriptParseResponse, String> {
     let script = super::types::parse_single_file(&raw_script)?;
     Ok(TaskScriptParseResponse { script, raw_script })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_export(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -152,7 +152,7 @@ pub fn plugins_task_scripts_export(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_scripts_import(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -168,7 +168,7 @@ pub fn plugins_task_scripts_import(
 }
 
 /// Run a script once in preview mode: no persistence, no real notifications.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_task_scripts_preview(
     manager: State<'_, PluginManagerState>,
     script: TaskScriptRecord,
@@ -222,7 +222,7 @@ pub async fn plugins_task_scripts_preview(
 
 // ---- Scheduled task instances ----------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_list(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<ScheduledTaskView>, String> {
@@ -233,7 +233,7 @@ pub fn plugins_tasks_list(
     Ok(views)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_get(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -245,7 +245,7 @@ pub fn plugins_tasks_get(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_save(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -257,7 +257,7 @@ pub fn plugins_tasks_save(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_patch(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -270,7 +270,7 @@ pub fn plugins_tasks_patch(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_delete(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -284,7 +284,7 @@ pub fn plugins_tasks_delete(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_duplicate(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -295,7 +295,7 @@ pub fn plugins_tasks_duplicate(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_tasks_run(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -305,7 +305,7 @@ pub async fn plugins_tasks_run(
     run_task_internal(&app, &manager, &id, "manual").await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_stop(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -314,7 +314,7 @@ pub fn plugins_tasks_stop(
     stop_task_internal(&app, manager.inner(), &id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_tasks_action(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -345,7 +345,7 @@ pub async fn plugins_tasks_action(
     Ok(TaskRunResponse { outcome, task })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_runs_list(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -354,7 +354,7 @@ pub fn plugins_tasks_runs_list(
     runs::list_runs(manager.paths(), &id, limit.unwrap_or(30))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_runs_clear(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -365,7 +365,7 @@ pub fn plugins_tasks_runs_clear(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_tasks_preview_cron(expr: String, count: Option<usize>) -> TaskCronPreviewResponse {
     let count = count.unwrap_or(5).clamp(1, 10);
     match cron::preview_next_runs(&expr, count) {
@@ -384,14 +384,14 @@ pub fn plugins_tasks_preview_cron(expr: String, count: Option<usize>) -> TaskCro
 
 // ---- Notification settings --------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_notify_get(
     manager: State<'_, PluginManagerState>,
 ) -> Result<TaskNotifySettingsView, String> {
     store::get_notify_settings_view(manager.db(), manager.paths())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_task_notify_save(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -402,7 +402,7 @@ pub fn plugins_task_notify_save(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_task_notify_test(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -441,7 +441,7 @@ pub async fn plugins_task_notify_test(
 
 // ---- Bridge: plugin pages and extension tabs ---------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_list(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -455,7 +455,7 @@ pub fn plugins_bridge_tasks_list(
     Ok(views)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_get(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -473,7 +473,7 @@ pub fn plugins_bridge_tasks_get(
     Ok(Some(view))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_register(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -550,7 +550,7 @@ pub fn plugins_bridge_tasks_register(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_update(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -576,7 +576,7 @@ pub fn plugins_bridge_tasks_update(
     Ok(view)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_unregister(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -598,7 +598,7 @@ pub fn plugins_bridge_tasks_unregister(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_bridge_tasks_run(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -611,7 +611,7 @@ pub async fn plugins_bridge_tasks_run(
     run_task_internal(&app, &manager, &task_id, "manual").await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_stop(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -624,7 +624,7 @@ pub fn plugins_bridge_tasks_stop(
     stop_task_internal(&app, manager, &task_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_runs(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -637,7 +637,7 @@ pub fn plugins_bridge_tasks_runs(
     runs::list_runs(manager.paths(), &task_id, limit.unwrap_or(30))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_bridge_tasks_complete_event(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,

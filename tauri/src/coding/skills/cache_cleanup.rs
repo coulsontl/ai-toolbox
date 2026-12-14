@@ -53,8 +53,8 @@ pub async fn get_git_cache_ttl_secs(state: &crate::SqliteDbState) -> i64 {
 }
 
 /// Cleanup old git cache directories
-pub fn cleanup_git_cache_dirs<R: tauri::Runtime>(
-    _app: &tauri::AppHandle<R>,
+pub fn cleanup_git_cache_dirs<R: crate::host::Runtime>(
+    _app: &crate::host::AppHandle<R>,
     max_age: Duration,
 ) -> Result<usize> {
     let cache_dir = crate::app_paths::resolved_cache_dir();

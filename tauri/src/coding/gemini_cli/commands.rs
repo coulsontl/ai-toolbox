@@ -19,15 +19,15 @@ use crate::db::helpers::{
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
 use crate::http_client;
-use tauri::Emitter;
+use crate::host::Emitter;
 
-fn gemini_cli_gateway_takeover_active<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) -> bool {
+fn gemini_cli_gateway_takeover_active<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) -> bool {
     let paths = ProxyGatewayPaths::new(crate::app_paths::resolved_data_dir());
     cli_proxy::provider_switch_locked_by_manifest(&paths, GatewayCliKey::Gemini)
 }
 
-fn ensure_gemini_cli_gateway_direct<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+fn ensure_gemini_cli_gateway_direct<R: crate::host::Runtime>(
+    app: &crate::host::AppHandle<R>,
 ) -> Result<(), String> {
     if gemini_cli_gateway_takeover_active(app) {
         return Err(
@@ -761,7 +761,7 @@ pub fn infer_gemini_cli_provider_category_from_settings(provider_settings: &Valu
     }
 }
 
-fn emit_sync_requests<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+fn emit_sync_requests<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) {
     #[cfg(target_os = "windows")]
     let _ = _app.emit("wsl-sync-request-geminicli", ());
 }
@@ -924,9 +924,9 @@ async fn get_local_prompt_config(
     }))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_gemini_cli_config_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let db = state.db();
     Ok(get_gemini_cli_settings_path_from_db_async(&db)
@@ -935,17 +935,17 @@ pub async fn get_gemini_cli_config_path(
         .to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_gemini_cli_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     let db = state.db();
     get_gemini_cli_root_path_info_from_db_async(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_gemini_cli_config_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let db = state.db();
     let config_dir = get_gemini_cli_root_dir_from_db_async(&db).await?;
@@ -981,9 +981,9 @@ pub async fn reveal_gemini_cli_config_folder(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_gemini_cli_settings(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GeminiCliSettings, String> {
     let db = state.db();
     Ok(GeminiCliSettings {
@@ -1119,9 +1119,9 @@ async fn fetch_remote_gemini_cli_model_catalog(
     Ok(catalog.gemini_cli)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_gemini_cli_official_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GeminiCliOfficialModelsResponse, String> {
     if let Ok(client) = http_client::client_with_timeout(&state, 30).await {
         for url in GEMINI_CLI_MODEL_CATALOG_URLS {
@@ -1237,9 +1237,9 @@ pub async fn init_gemini_cli_provider_from_settings(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_gemini_cli_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GeminiCliProvider>, String> {
     list_gemini_cli_providers_for_db(state.db()).await
 }
@@ -1260,20 +1260,20 @@ pub async fn list_gemini_cli_providers_for_db(
     Ok(providers)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_gemini_cli_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: GeminiCliProviderInput,
 ) -> Result<GeminiCliProvider, String> {
     create_gemini_cli_provider_inner(&state, &app, provider).await
 }
 
 /// Pure async core of `create_gemini_cli_provider`, callable in-process (e.g.
-/// from the deep-link import path) without a `tauri::State` wrapper.
-pub async fn create_gemini_cli_provider_inner<R: tauri::Runtime>(
+/// from the deep-link import path) without a `crate::host::State` wrapper.
+pub async fn create_gemini_cli_provider_inner<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider: GeminiCliProviderInput,
 ) -> Result<GeminiCliProvider, String> {
     let db = state.db();
@@ -1329,10 +1329,10 @@ pub async fn create_gemini_cli_provider_inner<R: tauri::Runtime>(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_gemini_cli_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: GeminiCliProvider,
 ) -> Result<GeminiCliProvider, String> {
     let db = state.db();
@@ -1412,10 +1412,10 @@ pub async fn update_gemini_cli_provider(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_gemini_cli_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1425,9 +1425,9 @@ pub async fn delete_gemini_cli_provider(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_gemini_cli_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1493,18 +1493,18 @@ async fn apply_config_to_file(
     write_settings_value_to_db_async(db, &settings).await
 }
 
-pub async fn apply_config_internal<R: tauri::Runtime>(
+pub async fn apply_config_internal<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_config_internal_with_sync(db, app, provider_id, from_tray, true).await
 }
 
-pub async fn apply_config_internal_with_sync<R: tauri::Runtime>(
+pub async fn apply_config_internal_with_sync<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_sync_request: bool,
@@ -1513,17 +1513,17 @@ pub async fn apply_config_internal_with_sync<R: tauri::Runtime>(
         .await
 }
 
-pub async fn apply_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_config_internal_without_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, provider_id, false, false, false).await
 }
 
-async fn apply_config_internal_with_events<R: tauri::Runtime>(
+async fn apply_config_internal_with_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_config_changed: bool,
@@ -1571,10 +1571,10 @@ fn record_last_used_best_effort(db: &crate::db::SqliteDbState, module: &str, pro
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_gemini_cli_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     ensure_gemini_cli_gateway_direct(&app)?;
@@ -1582,10 +1582,10 @@ pub async fn select_gemini_cli_provider(
     apply_config_internal(&db, &app, &id, false).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_gemini_cli_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -1611,9 +1611,9 @@ pub async fn toggle_gemini_cli_provider_disabled(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_gemini_cli_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<GeminiCliCommonConfig>, String> {
     let db = state.db();
     if let Some(config) = get_gemini_common_from_sqlite(db)? {
@@ -1625,18 +1625,18 @@ pub async fn get_gemini_cli_common_config(
     Ok(None)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn extract_gemini_cli_common_config_from_current_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GeminiCliCommonConfig, String> {
     let db = state.db();
     load_temp_common_config_from_file_with_db(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_gemini_cli_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GeminiCliCommonConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1694,10 +1694,10 @@ pub async fn save_gemini_cli_common_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_gemini_cli_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GeminiCliLocalConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1792,9 +1792,9 @@ pub async fn save_gemini_cli_local_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_gemini_cli_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GeminiCliPromptConfig>, String> {
     let db = state.db();
     let prompts = list_gemini_prompts_from_sqlite(db)?;
@@ -1806,10 +1806,10 @@ pub async fn list_gemini_cli_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_gemini_cli_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GeminiCliPromptConfigInput,
 ) -> Result<GeminiCliPromptConfig, String> {
     let db = state.db();
@@ -1845,10 +1845,10 @@ pub async fn create_gemini_cli_prompt_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_gemini_cli_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GeminiCliPromptConfigInput,
 ) -> Result<GeminiCliPromptConfig, String> {
     let config_id = input
@@ -1891,10 +1891,10 @@ pub async fn update_gemini_cli_prompt_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_gemini_cli_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record.
@@ -1906,26 +1906,26 @@ pub async fn delete_gemini_cli_prompt_config(
     Ok(())
 }
 
-pub async fn apply_prompt_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, from_tray, true).await
 }
 
-pub async fn apply_prompt_config_internal_without_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal_without_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
-async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+async fn apply_prompt_config_internal_with_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1960,10 +1960,10 @@ async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_gemini_cli_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_prompt_config_internal(state, &app, &config_id, false).await
@@ -1971,10 +1971,10 @@ pub async fn apply_gemini_cli_prompt_config(
 
 /// Disable the applied Gemini CLI prompt: clear every applied flag and empty
 /// the prompt file, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_gemini_cli_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1992,10 +1992,10 @@ pub async fn disable_gemini_cli_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_gemini_cli_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2017,10 +2017,10 @@ pub async fn reorder_gemini_cli_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_gemini_cli_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GeminiCliPromptConfigInput,
 ) -> Result<GeminiCliPromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {

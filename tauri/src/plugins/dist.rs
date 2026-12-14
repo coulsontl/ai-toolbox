@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
 use crate::db::SqliteDbState;
-use crate::update::{apply_update_github_mirror, normalize_update_github_mirror};
+use crate::update_mirror::{apply_update_github_mirror, normalize_update_github_mirror};
 
 use super::paths::PluginPaths;
 use super::version::{is_newer_version, is_prerelease, parse_version};

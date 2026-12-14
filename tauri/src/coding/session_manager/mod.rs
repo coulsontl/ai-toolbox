@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use crate::coding::runtime_location::{
     build_windows_unc_path, expand_home_from_user_root, get_antigravity_runtime_location_async,
@@ -736,7 +736,7 @@ impl ToolSessionContext {
 /// declare `sessions` participate, everything else falls back to the static
 /// [`SessionTool`] parser.
 fn plugin_agent_for_tool(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     tool: &str,
 ) -> Option<crate::plugins::agent_rt::AgentManifest> {
     let agent_id = tool.strip_prefix("agent:")?;
@@ -814,10 +814,10 @@ fn plugin_agent_session_page(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_tool_sessions(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     query: Option<String>,
     path_filter: Option<String>,
@@ -845,7 +845,7 @@ pub async fn list_tool_sessions(
         let plugins = app
             .try_state::<crate::plugins::PluginManagerState>()
             .map(|state| state.inner().clone());
-        return tauri::async_runtime::spawn_blocking(move || {
+        return crate::host::async_runtime::spawn_blocking(move || {
             plugin_agent_session_page(
                 &agent,
                 plugins.as_ref(),
@@ -863,7 +863,7 @@ pub async fn list_tool_sessions(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         list_sessions_blocking(
             contexts,
             source_mode,
@@ -881,10 +881,10 @@ pub async fn list_tool_sessions(
     .map_err(|error| format!("Failed to list sessions: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_tool_session_paths(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     limit: Option<u32>,
     force_refresh: Option<bool>,
@@ -899,7 +899,7 @@ pub async fn list_tool_session_paths(
         let plugins = app
             .try_state::<crate::plugins::PluginManagerState>()
             .map(|state| state.inner().clone());
-        return tauri::async_runtime::spawn_blocking(move || {
+        return crate::host::async_runtime::spawn_blocking(move || {
             let mut paths: Vec<String> =
                 crate::plugins::agent_sessions::scan_agent_sessions_with_plugins(
                     &agent,
@@ -922,17 +922,17 @@ pub async fn list_tool_session_paths(
     let session_tool = SessionTool::parse(tool.trim())?;
     let context = resolve_context(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         list_session_paths_blocking(context, limit, force_refresh)
     })
     .await
     .map_err(|error| format!("Failed to list session paths: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_tool_session_detail(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
 ) -> Result<SessionDetail, String> {
@@ -940,7 +940,7 @@ pub async fn get_tool_session_detail(
         let plugins = app
             .try_state::<crate::plugins::PluginManagerState>()
             .map(|state| state.inner().clone());
-        return tauri::async_runtime::spawn_blocking(move || {
+        return crate::host::async_runtime::spawn_blocking(move || {
             let messages =
                 crate::plugins::agent_sessions::load_agent_session_messages_with_plugins(
                     &agent,
@@ -962,15 +962,15 @@ pub async fn get_tool_session_detail(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || get_session_detail_blocking(contexts, source_path))
+    crate::host::async_runtime::spawn_blocking(move || get_session_detail_blocking(contexts, source_path))
         .await
         .map_err(|error| format!("Failed to load session detail: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_tool_session_subagents(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
 ) -> Result<Vec<SessionSubagentMeta>, String> {
@@ -981,17 +981,17 @@ pub async fn list_tool_session_subagents(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         list_session_subagents_blocking(contexts, source_path)
     })
     .await
     .map_err(|error| format!("Failed to list subagent sessions: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_tool_subagent_session_detail(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     parent_source_path: String,
     subagent_source_path: String,
@@ -1003,17 +1003,17 @@ pub async fn get_tool_subagent_session_detail(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         get_subagent_session_detail_blocking(contexts, parent_source_path, subagent_source_path)
     })
     .await
     .map_err(|error| format!("Failed to load subagent session detail: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_tool_session(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
     cleanup: Option<CodexCleanupOptions>,
@@ -1025,17 +1025,17 @@ pub async fn delete_tool_session(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         delete_session_blocking(contexts, source_path, cleanup.unwrap_or_default())
     })
     .await
     .map_err(|error| format!("Failed to delete session: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_tool_sessions(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_paths: Vec<String>,
     cleanup: Option<CodexCleanupOptions>,
@@ -1047,7 +1047,7 @@ pub async fn delete_tool_sessions(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         delete_sessions_blocking(contexts, source_paths, cleanup.unwrap_or_default())
     })
     .await
@@ -1072,9 +1072,9 @@ const CODEX_CLEANUP_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::
 ///
 /// Read-only: nothing is removed here, and a failure to inspect only means the
 /// confirmation dialog shows no cleanup options.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn preview_codex_session_cleanup(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_paths: Vec<String>,
 ) -> Result<CodexCleanupPreview, String> {
@@ -1095,9 +1095,9 @@ pub async fn preview_codex_session_cleanup(
 }
 
 /// List the Codex project-less chat residue that no session references any more.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn scan_codex_scratch_residue(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
 ) -> Result<CodexScratchResidue, String> {
     let parsed_mode = SessionSourceMode::parse(source_mode)?;
@@ -1118,9 +1118,9 @@ pub async fn scan_codex_scratch_residue(
 /// The cleanup re-walks the rollout tree to do that, so it gets the same budget
 /// as the scan — reporting a timeout while the deletions carry on in the
 /// background would leave the user with neither a result nor an error.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clean_codex_scratch_residue(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
     workspace_paths: Vec<String>,
     trust_keys: Vec<String>,
@@ -1146,10 +1146,10 @@ pub async fn clean_codex_scratch_residue(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn export_tool_session(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
     export_path: String,
@@ -1162,7 +1162,7 @@ pub async fn export_tool_session(
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
     let normalized_tool = session_tool.as_str().to_string();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         export_session_blocking(
             contexts,
             normalized_tool,
@@ -1175,10 +1175,10 @@ pub async fn export_tool_session(
     .map_err(|error| format!("Failed to export session: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn export_tool_sessions(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_paths: Vec<String>,
     export_dir: String,
@@ -1191,7 +1191,7 @@ pub async fn export_tool_sessions(
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
     let normalized_tool = session_tool.as_str().to_string();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         export_sessions_blocking(
             contexts,
             normalized_tool,
@@ -1204,10 +1204,10 @@ pub async fn export_tool_sessions(
     .map_err(|error| format!("Failed to export sessions: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn import_tool_session(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     import_path: String,
 ) -> Result<(), String> {
@@ -1218,17 +1218,17 @@ pub async fn import_tool_session(
     let context = resolve_context(&state.db(), session_tool).await?;
     let normalized_tool = session_tool.as_str().to_string();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         import_session_blocking(context, normalized_tool, import_path)
     })
     .await
     .map_err(|error| format!("Failed to import session: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn rename_tool_session(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     tool: String,
     source_path: String,
     title: String,
@@ -1239,7 +1239,7 @@ pub async fn rename_tool_session(
     let session_tool = SessionTool::parse(tool.trim())?;
     let contexts = resolve_session_contexts(&state.db(), session_tool).await?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         rename_session_blocking(contexts, tool, source_path, title)
     })
     .await

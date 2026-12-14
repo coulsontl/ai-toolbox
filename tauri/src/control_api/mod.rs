@@ -27,7 +27,7 @@ pub mod settings;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -141,7 +141,7 @@ pub async fn start_if_enabled(state: &ControlApiState) -> Result<bool, String> {
     // Keep an already-installed `aitoolbox` in step with the desktop version.
     // The copy runs on the blocking pool and is fire-and-forget: a locked or
     // read-only binary only logs a warning, it never delays startup.
-    tauri::async_runtime::spawn_blocking(|| {
+    crate::host::async_runtime::spawn_blocking(|| {
         if let Err(error) = commands::sync_installed_cli_if_present() {
             log::warn!("Failed to sync the installed aitoolbox CLI: {error}");
         }
@@ -167,7 +167,7 @@ pub async fn stop(state: &ControlApiState) -> Result<(), String> {
 
 /// Rejects every parked approval and broadcasts the expiry event.
 pub fn cancel_pending_approvals(context: &ServerContext, reason: &str) -> usize {
-    use tauri::Emitter;
+    use crate::host::Emitter;
     let cancelled = context.approval.cancel_all();
     let count = cancelled.len();
     for info in cancelled {
@@ -181,7 +181,7 @@ pub fn cancel_pending_approvals(context: &ServerContext, reason: &str) -> usize 
 
 /// App-exit hook: stop accepting connections and delete our discovery file.
 pub fn shutdown_on_exit(app: &AppHandle) {
-    use tauri::Manager;
+    use crate::host::Manager;
     if let Some(state) = app.try_state::<ControlApiState>() {
         // The runtime is dropped synchronously; the listener sees the closed
         // oneshot and exits. We still remove the file immediately so a restart
@@ -200,6 +200,7 @@ pub fn shutdown_on_exit(app: &AppHandle) {
 /// Tauri IPC dispatcher for `control_api_*` commands. Kept out of the root
 /// `generate_handler!` match for the same Windows debug-stack reason as
 /// `plugins::invoke_handler`.
+#[cfg(feature = "desktop")]
 #[inline(never)]
 pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![

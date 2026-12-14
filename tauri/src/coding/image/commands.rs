@@ -11,7 +11,7 @@ use log::{debug, error, warn};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, State};
+use crate::host::{AppHandle, Emitter, State};
 
 use super::store;
 use super::types::{
@@ -3220,7 +3220,7 @@ async fn mark_job_as_error(
     store::update_image_job(state, job_record).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_get_workspace(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -3264,7 +3264,7 @@ pub async fn image_get_workspace(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_list_channels(
     state: State<'_, SqliteDbState>,
     input: Option<ListImageChannelsInput>,
@@ -3285,7 +3285,7 @@ pub async fn image_list_channels(
     Ok(channel_dtos)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_update_channel(
     state: State<'_, SqliteDbState>,
     input: UpsertImageChannelInput,
@@ -3341,7 +3341,7 @@ pub async fn image_update_channel(
     channel_to_dto(saved_record)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_delete_channel(
     state: State<'_, SqliteDbState>,
     input: DeleteImageChannelInput,
@@ -3350,7 +3350,7 @@ pub async fn image_delete_channel(
     store::delete_image_channel(&state, &clean_channel_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_delete_job(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -3373,7 +3373,7 @@ pub async fn image_delete_job(
     store::delete_image_job(&state, &clean_job_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_export_asset(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -3404,7 +3404,7 @@ pub async fn image_export_asset(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_reorder_channels(
     state: State<'_, SqliteDbState>,
     input: ReorderImageChannelsInput,
@@ -3421,7 +3421,7 @@ pub async fn image_reorder_channels(
         .collect::<Result<Vec<_>, _>>()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_list_jobs(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -3449,7 +3449,7 @@ pub async fn image_list_jobs(
     Ok(job_dtos)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_create_job(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -3701,7 +3701,7 @@ pub async fn image_create_job(
     Ok(job_dto)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn image_reveal_assets_dir(app: AppHandle) -> Result<String, String> {
     let dir = ensure_image_assets_dir(&app)?;
     Ok(dir.to_string_lossy().to_string())

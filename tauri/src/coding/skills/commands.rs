@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Runtime, State};
+use crate::host::{AppHandle, Emitter, Runtime, State};
 
 use super::adapter::parse_sync_details;
 use super::builtin::{
@@ -194,7 +194,7 @@ fn group_to_dto(group: SkillGroupRecord) -> SkillGroupDto {
 
 // --- Tool Status ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_tool_status(
     state: State<'_, SqliteDbState>,
 ) -> Result<ToolStatusDto, String> {
@@ -822,9 +822,9 @@ async fn adopt_detected_central_skill(
     Ok(true)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_central_repo_path(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let path = resolve_central_repo_path(&app, &state)
@@ -834,7 +834,7 @@ pub async fn skills_get_central_repo_path(
     Ok(path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_central_repo_path(
     state: State<'_, SqliteDbState>,
     path: String,
@@ -853,15 +853,15 @@ pub async fn skills_set_central_repo_path(
     Ok(new_base.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-pub async fn skills_get_default_central_repo_path(app: tauri::AppHandle) -> Result<String, String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn skills_get_default_central_repo_path(app: crate::host::AppHandle) -> Result<String, String> {
     let path = resolve_default_central_repo_path(&app).map_err(|e| format_error(e))?;
     Ok(path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_central_repo_path_status(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<CentralRepoPathStatusDto, String> {
     let current_path = resolve_central_repo_path(&app, &state)
@@ -871,19 +871,19 @@ pub async fn skills_get_central_repo_path_status(
     Ok(build_path_status(current_path, default_path))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_preview_central_repo_path(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     path: String,
 ) -> Result<CentralRepoPathPreviewDto, String> {
     build_central_repo_path_preview(&app, &state, &path).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_scan_central_repo(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<CentralRepoScanDto, String> {
     let central_dir = resolve_central_repo_path(&app, &state)
@@ -901,7 +901,7 @@ pub async fn skills_scan_central_repo(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_adopt_central_repo_skills<R: Runtime>(
     app: AppHandle<R>,
@@ -924,7 +924,7 @@ pub async fn skills_adopt_central_repo_skills<R: Runtime>(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_repair_central_repo_skill<R: Runtime>(
     app: AppHandle<R>,
@@ -950,7 +950,7 @@ pub async fn skills_repair_central_repo_skill<R: Runtime>(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_apply_central_repo_path_change<R: Runtime>(
     app: AppHandle<R>,
@@ -1138,9 +1138,9 @@ pub async fn skills_apply_central_repo_path_change<R: Runtime>(
 
 // --- Managed Skills ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_managed_skills(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<ManagedSkillDto>, String> {
     // Startup wiring also calls this, but the first UI query must work even if
@@ -1450,10 +1450,10 @@ fn resolve_local_source_path(source_path: &str) -> Result<PathBuf, String> {
     expand_home_path(source_path).map_err(|e| format_error(e))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_install_local(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     sourcePath: String,
     overwrite: Option<bool>,
@@ -1478,7 +1478,7 @@ pub async fn skills_install_local(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_list_local_skills(
     sourcePath: String,
@@ -1487,10 +1487,10 @@ pub async fn skills_list_local_skills(
     list_local_skills(&source_path).map_err(|e| format_error(e))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_install_local_selection(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     sourcePath: String,
     subpath: String,
@@ -1517,10 +1517,10 @@ pub async fn skills_install_local_selection(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_install_git(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     repoUrl: String,
     branch: Option<String>,
@@ -1546,10 +1546,10 @@ pub async fn skills_install_git(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_list_git_skills(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     repoUrl: String,
     branch: Option<String>,
@@ -1574,10 +1574,10 @@ pub async fn skills_list_git_skills(
     .map_err(|e| format_error(e))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_install_git_selection(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     repoUrl: String,
     subpath: String,
@@ -1788,7 +1788,7 @@ async fn resolve_skill_source_path_for_cleanup(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_sync_to_tool<R: Runtime>(
     app: AppHandle<R>,
@@ -1833,7 +1833,7 @@ pub async fn skills_sync_to_tool<R: Runtime>(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_unsync_from_tool<R: Runtime>(
     app: AppHandle<R>,
@@ -1863,7 +1863,7 @@ pub async fn skills_unsync_from_tool<R: Runtime>(
 /// Update a single managed skill from its source (shared by single update,
 /// bulk update and the auto-discover pass).
 pub(crate) async fn update_managed_skill_internal(
-    app: &tauri::AppHandle<impl Runtime>,
+    app: &crate::host::AppHandle<impl Runtime>,
     state: &SqliteDbState,
     skill_id: &str,
 ) -> Result<UpdateResultDto, String> {
@@ -1941,10 +1941,10 @@ pub(crate) async fn update_managed_skill_internal(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_update_managed(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     skillId: String,
 ) -> Result<UpdateResultDto, String> {
@@ -1959,7 +1959,7 @@ pub async fn skills_update_managed(
 /// Run an update pass over all managed skills, aggregating per-skill results. Shared by
 /// the one-click command and the scheduled auto-update task. Emits `skills-changed` once.
 pub(crate) async fn update_all_skills_internal(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &State<'_, SqliteDbState>,
     emit_progress: bool,
 ) -> Result<UpdateAllResultDto, String> {
@@ -2015,19 +2015,19 @@ pub(crate) async fn update_all_skills_internal(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_update_all(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<UpdateAllResultDto, String> {
     // Manual trigger: emit progress so the UI can show the pass advancing.
     update_all_skills_internal(&app, &state, true).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_delete_managed(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     skillId: String,
     options: Option<DeleteManagedSkillOptionsDto>,
@@ -2088,9 +2088,9 @@ pub async fn skills_delete_managed(
 
 // --- Onboarding ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_onboarding_plan(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<OnboardingPlan, String> {
     // Add 30 second timeout to prevent hanging on large directories
@@ -2102,10 +2102,10 @@ pub async fn skills_get_onboarding_plan(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_import_existing(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     sourcePath: String,
     overwrite: Option<bool>,
@@ -2132,14 +2132,14 @@ pub async fn skills_import_existing(
 
 // --- Git Cache ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_git_cache_cleanup_days(
     state: State<'_, SqliteDbState>,
 ) -> Result<i64, String> {
     Ok(get_git_cache_cleanup_days(&state).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_git_cache_cleanup_days(
     state: State<'_, SqliteDbState>,
     days: i64,
@@ -2149,18 +2149,18 @@ pub async fn skills_set_git_cache_cleanup_days(
         .map_err(|e| format_error(e))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_git_cache_ttl_secs(state: State<'_, SqliteDbState>) -> Result<i64, String> {
     Ok(get_git_cache_ttl_secs(&state).await)
 }
 
-#[tauri::command]
-pub async fn skills_clear_git_cache(app: tauri::AppHandle) -> Result<usize, String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn skills_clear_git_cache(app: crate::host::AppHandle) -> Result<usize, String> {
     cleanup_git_cache_dirs(&app, Duration::from_secs(0)).map_err(|e| format_error(e))
 }
 
-#[tauri::command]
-pub async fn skills_get_git_cache_path(app: tauri::AppHandle) -> Result<String, String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn skills_get_git_cache_path(app: crate::host::AppHandle) -> Result<String, String> {
     let _ = app;
     let cache_dir = crate::app_paths::resolved_cache_dir();
     let cache_path = cache_dir.join("skills-git-cache");
@@ -2172,7 +2172,7 @@ pub async fn skills_get_git_cache_path(app: tauri::AppHandle) -> Result<String, 
 
 // --- Auto Update ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_auto_update(
     state: State<'_, SqliteDbState>,
 ) -> Result<AutoUpdateConfigDto, String> {
@@ -2183,7 +2183,7 @@ pub async fn skills_get_auto_update(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_set_auto_update(
     state: State<'_, SqliteDbState>,
@@ -2200,7 +2200,7 @@ pub async fn skills_set_auto_update(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_preview_auto_update_schedule(
     schedule: String,
@@ -2213,7 +2213,7 @@ pub async fn skills_preview_auto_update_schedule(
 // --- Auto Discover (issue #446) ---
 
 /// Every candidate scan source with its live Skill counts, enabled flag included.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_auto_sync_sources(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -2222,7 +2222,7 @@ pub async fn skills_get_auto_sync_sources(
     Ok(AutoSyncSourceListDto { sources })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_auto_sync(
     state: State<'_, SqliteDbState>,
 ) -> Result<AutoSyncConfigDto, String> {
@@ -2234,7 +2234,7 @@ pub async fn skills_get_auto_sync(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_auto_sync(
     state: State<'_, SqliteDbState>,
     config: AutoSyncConfigInputDto,
@@ -2294,7 +2294,7 @@ pub async fn skills_set_auto_sync(
 ///
 /// The directory is stored in portable form (`~/...` under home) and enabled
 /// for scanning. Re-adding the same directory is a no-op.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_add_auto_sync_dir(
     state: State<'_, SqliteDbState>,
     path: String,
@@ -2332,7 +2332,7 @@ pub async fn skills_add_auto_sync_dir(
 /// The caller passes the path shown in the dialog, which is the expanded
 /// absolute path; stored entries are portable (`~/...`), so normalize first or
 /// the ids never match and the removal silently does nothing.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_remove_auto_sync_dir(
     state: State<'_, SqliteDbState>,
     path: String,
@@ -2369,7 +2369,7 @@ pub async fn skills_remove_auto_sync_dir(
 }
 
 /// Run one discover pass now (settings "scan now" and the toolbar action).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_run_auto_sync(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -2379,7 +2379,7 @@ pub async fn skills_run_auto_sync(
 
 // --- Preferred Tools ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_preferred_tools(
     state: State<'_, SqliteDbState>,
 ) -> Result<Option<Vec<String>>, String> {
@@ -2393,7 +2393,7 @@ pub async fn skills_get_preferred_tools(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_preferred_tools(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -2412,7 +2412,7 @@ pub async fn skills_set_preferred_tools(
 }
 
 /// Get whether Skill card add-more menus are limited to preferred tools.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_limit_add_more_to_preferred_tools(
     state: State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
@@ -2421,7 +2421,7 @@ pub async fn skills_get_limit_add_more_to_preferred_tools(
 }
 
 /// Set whether Skill card add-more menus are limited to preferred tools.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_limit_add_more_to_preferred_tools(
     app: AppHandle,
     state: State<'_, SqliteDbState>,
@@ -2441,7 +2441,7 @@ pub async fn skills_set_limit_add_more_to_preferred_tools(
 
 // --- Show Skills in Tray ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_show_in_tray(state: State<'_, SqliteDbState>) -> Result<bool, String> {
     let raw = skill_store::get_setting(&state, "show_skills_in_tray").await?;
     match raw {
@@ -2450,7 +2450,7 @@ pub async fn skills_get_show_in_tray(state: State<'_, SqliteDbState>) -> Result<
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_show_in_tray(
     state: State<'_, SqliteDbState>,
     enabled: bool,
@@ -2465,7 +2465,7 @@ pub async fn skills_set_show_in_tray(
 
 // --- Default View Mode ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_default_view_mode(
     state: State<'_, SqliteDbState>,
 ) -> Result<String, String> {
@@ -2479,7 +2479,7 @@ pub async fn skills_get_default_view_mode(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_default_view_mode(
     state: State<'_, SqliteDbState>,
     mode: String,
@@ -2489,7 +2489,7 @@ pub async fn skills_set_default_view_mode(
 
 // --- Group Mode ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_group_mode(state: State<'_, SqliteDbState>) -> Result<String, String> {
     let raw = skill_store::get_setting(&state, "group_mode")
         .await
@@ -2502,7 +2502,7 @@ pub async fn skills_get_group_mode(state: State<'_, SqliteDbState>) -> Result<St
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_set_group_mode(
     state: State<'_, SqliteDbState>,
     mode: String,
@@ -2512,7 +2512,7 @@ pub async fn skills_set_group_mode(
 
 // --- Custom Tools ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_custom_tools(
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<CustomToolDto>, String> {
@@ -2531,7 +2531,7 @@ pub async fn skills_get_custom_tools(
         .collect())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_add_custom_tool(
     state: State<'_, SqliteDbState>,
@@ -2585,7 +2585,7 @@ pub async fn skills_add_custom_tool(
     skill_store::save_custom_tool(&state, &tool).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_remove_custom_tool(
     state: State<'_, SqliteDbState>,
     key: String,
@@ -2593,7 +2593,7 @@ pub async fn skills_remove_custom_tool(
     skill_store::delete_custom_tool(&state, &key).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_check_custom_tool_path(relativeSkillsDir: String) -> Result<bool, String> {
     use crate::coding::tools::path_utils::{normalize_path, resolve_storage_path, to_storage_path};
@@ -2608,7 +2608,7 @@ pub async fn skills_check_custom_tool_path(relativeSkillsDir: String) -> Result<
     Ok(path.exists())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_create_custom_tool_path(relativeSkillsDir: String) -> Result<(), String> {
     use crate::coding::tools::path_utils::{normalize_path, resolve_storage_path, to_storage_path};
@@ -2628,7 +2628,7 @@ pub async fn skills_create_custom_tool_path(relativeSkillsDir: String) -> Result
 
 // --- Reorder Skills ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_groups(
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<SkillGroupDto>, String> {
@@ -2636,7 +2636,7 @@ pub async fn skills_get_groups(
     Ok(groups.into_iter().map(group_to_dto).collect())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_save_group(
     state: State<'_, SqliteDbState>,
@@ -2672,7 +2672,7 @@ pub async fn skills_save_group(
     skill_store::save_skill_group(&state, &group).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_delete_group(
     state: State<'_, SqliteDbState>,
@@ -2681,7 +2681,7 @@ pub async fn skills_delete_group(
     skill_store::delete_skill_group(&state, &groupId).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_reorder(
     state: State<'_, SqliteDbState>,
     ids: Vec<String>,
@@ -2689,7 +2689,7 @@ pub async fn skills_reorder(
     skill_store::reorder_skills(&state, &ids).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_update_metadata(
     state: State<'_, SqliteDbState>,
@@ -2711,7 +2711,7 @@ pub async fn skills_update_metadata(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_batch_update_group(
     state: State<'_, SqliteDbState>,
@@ -2735,7 +2735,7 @@ pub async fn skills_batch_update_group(
     skill_store::update_skills_group(&state, &editable_ids, normalize_optional_id(groupId)).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_set_management_enabled<R: Runtime>(
     app: AppHandle<R>,
@@ -2761,17 +2761,17 @@ pub async fn skills_set_management_enabled<R: Runtime>(
     Ok(previous)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_export_inventory(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     build_inventory_json(&app, &state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_export_inventory_file(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let json = build_inventory_json(&app, &state).await?;
@@ -2785,7 +2785,7 @@ pub async fn skills_export_inventory_file(
 }
 
 async fn build_inventory_json(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &SqliteDbState,
 ) -> Result<String, String> {
     let groups = skill_store::get_skill_groups(state).await?;
@@ -2843,7 +2843,7 @@ fn default_inventory_export_path() -> Result<PathBuf, String> {
     Ok(home.join(format!("skill-group-{}.json", now_ms())))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_preview_inventory_import(
     state: State<'_, SqliteDbState>,
@@ -2852,7 +2852,7 @@ pub async fn skills_preview_inventory_import(
     preview_inventory_import(&state, &inventoryJson).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_preview_inventory_import_file(
     state: State<'_, SqliteDbState>,
@@ -3008,7 +3008,7 @@ async fn preflight_inventory_apply<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_apply_inventory_import<R: Runtime>(
     app: AppHandle<R>,
@@ -3113,7 +3113,7 @@ pub async fn skills_apply_inventory_import<R: Runtime>(
     Ok(preview)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn skills_apply_inventory_import_file<R: Runtime>(
     app: AppHandle<R>,
@@ -3235,7 +3235,7 @@ fn match_inventory_skill<'a>(
 
 // --- Skill Repos (cont.) ---
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_repos(
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<SkillRepoDto>, String> {
@@ -3253,7 +3253,7 @@ pub async fn skills_get_repos(
         .collect())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_add_repo(
     state: State<'_, SqliteDbState>,
     owner: String,
@@ -3271,7 +3271,7 @@ pub async fn skills_add_repo(
     skill_store::save_skill_repo(&state, &repo).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_remove_repo(
     state: State<'_, SqliteDbState>,
     owner: String,
@@ -3280,7 +3280,7 @@ pub async fn skills_remove_repo(
     skill_store::delete_skill_repo(&state, &owner, &name).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_init_default_repos(state: State<'_, SqliteDbState>) -> Result<usize, String> {
     let existing = skill_store::get_skill_repos(&state).await?;
     if !existing.is_empty() {
@@ -3417,7 +3417,7 @@ pub async fn resync_all_skills_internal<R: Runtime>(
 }
 
 pub async fn resync_all_skills_if_tool_path_changed(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: &SqliteDbState,
     tool_key: &str,
     previous_skills_path: Option<PathBuf>,
@@ -3447,9 +3447,9 @@ pub async fn resync_all_skills_if_tool_path_changed(
 }
 
 /// Re-sync all skills to installed tools (used after restore)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_resync_all(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<String>, String> {
     resync_all_skills_internal(app, state.inner()).await
@@ -3494,9 +3494,9 @@ fn read_skill_document_file(path: &Path, filename: &str) -> Option<SkillDocument
 
 /// Read the Skill's central SKILL.md and README.md content for the detail panel.
 /// The command is read-only and never mutates the record or central repo.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn skills_get_skill_documents(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     state: State<'_, SqliteDbState>,
     skill_id: String,
 ) -> Result<Vec<SkillDocumentDto>, String> {

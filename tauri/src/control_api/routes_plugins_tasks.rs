@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use hyper::Method;
 use serde_json::{json, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -266,7 +266,7 @@ fn task_route_error(method: &Method, segments: &[String]) -> ApiError {
     }
 }
 
-fn manager_state(context: &ServerContext) -> tauri::State<'_, PluginManagerState> {
+fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
 }
 

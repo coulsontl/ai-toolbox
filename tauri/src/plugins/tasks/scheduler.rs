@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 use tokio::sync::Notify;
 
 use crate::plugins::installer;
@@ -145,11 +145,11 @@ impl TaskScheduler {
     }
 
     /// Start the dispatch loop. Calling it twice is a no-op.
-    pub fn start(&self, app: tauri::AppHandle, manager: PluginManagerState) {
+    pub fn start(&self, app: crate::host::AppHandle, manager: PluginManagerState) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let mut ticker = tokio::time::interval(TICK_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -160,7 +160,7 @@ impl TaskScheduler {
     }
 }
 
-async fn run_due_tasks(app: &tauri::AppHandle, manager: &PluginManagerState) {
+async fn run_due_tasks(app: &crate::host::AppHandle, manager: &PluginManagerState) {
     let now = store::now_ms();
     let records = match store::list_task_records(manager.db()) {
         Ok(records) => records,
@@ -189,7 +189,7 @@ async fn run_due_tasks(app: &tauri::AppHandle, manager: &PluginManagerState) {
         let plugin_id = record.plugin_id.clone();
         let app = app.clone();
         let manager = manager.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let result =
                 execute_scheduled_task(manager, Some(&app), &task_id, "schedule", None).await;
             let payload = match &result {
@@ -241,7 +241,7 @@ fn task_owner_enabled(manager: &PluginManagerState, record: &ScheduledTaskRecord
 /// Execute one task and persist its run trace plus terminal state.
 pub async fn execute_scheduled_task(
     manager: PluginManagerState,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     task_id: &str,
     trigger: &str,
     action_id: Option<String>,
@@ -258,7 +258,7 @@ pub async fn execute_scheduled_task(
 /// `ctx.storage` are persisted exactly like a scheduled run.
 pub async fn execute_task_action(
     manager: PluginManagerState,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     task_id: &str,
     action_id: &str,
     draft_values: BTreeMap<String, Value>,
@@ -282,7 +282,7 @@ pub async fn execute_task_action(
 /// Shared execution path for scheduled runs and custom actions.
 async fn execute_record(
     manager: PluginManagerState,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     record: ScheduledTaskRecord,
     trigger: &str,
     action_id: Option<String>,
@@ -653,7 +653,7 @@ async fn run_host_task(
 /// Runner dispatch: sandbox / event / host, all behind the same outcome type.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_runner(
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     manager: &PluginManagerState,
     record: &ScheduledTaskRecord,
     secrets: &BTreeMap<String, String>,

@@ -25,7 +25,7 @@ use crate::db::helpers::{
 use crate::db::schema::{Cli, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
 use crate::http_client;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 const GEMINI_OAUTH_CLIENT_ID_ENV: &str = "GEMINI_CLI_OAUTH_CLIENT_ID";
 const GEMINI_OAUTH_CLIENT_SECRET_ENV: &str = "GEMINI_CLI_OAUTH_CLIENT_SECRET";
@@ -163,8 +163,8 @@ fn build_gemini_authorize_url(client_id: &str, redirect_uri: &str, state: &str) 
     )
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
-    tauri_plugin_opener::open_url(url, None::<&str>)
+fn open_browser(app: &crate::host::AppHandle, url: &str) -> Result<(), String> {
+    crate::host::open_external_url(app, url)
         .map_err(|error| format!("Failed to open Gemini OAuth login page: {error}"))
 }
 
@@ -1116,7 +1116,7 @@ fn assign_provider_id(
     account
 }
 
-fn emit_sync_requests<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+fn emit_sync_requests<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) {
     #[cfg(target_os = "windows")]
     let _ = _app.emit("wsl-sync-request-geminicli", ());
 }
@@ -1159,9 +1159,9 @@ pub async fn ensure_gemini_cli_provider_has_no_official_accounts(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_gemini_cli_official_accounts(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
 ) -> Result<Vec<GeminiCliOfficialAccount>, String> {
     let db = state.db();
@@ -1179,10 +1179,10 @@ pub async fn list_gemini_cli_official_accounts(
     Ok(accounts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn start_gemini_cli_official_account_oauth(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<GeminiCliOfficialAccount, String> {
     let db = state.db();
@@ -1198,11 +1198,20 @@ pub async fn start_gemini_cli_official_account_oauth(
     let authorize_url =
         build_gemini_authorize_url(&oauth_client.client_id, &redirect_uri, &oauth_state);
 
-    open_browser(&authorize_url)?;
-    let authorization_code =
+    open_browser(&app, &authorize_url)?;
+    crate::coding::oauth_relay::register_oauth_callback(
+        &oauth_state,
+        "gemini_cli",
+        GEMINI_OAUTH_DEFAULT_PORT,
+        GEMINI_OAUTH_CALLBACK_PATH,
+    );
+    let callback_state = oauth_state.clone();
+    let callback_result =
         tokio::task::spawn_blocking(move || wait_for_oauth_callback(&oauth_state))
             .await
-            .map_err(|error| format!("Gemini OAuth callback task failed: {error}"))??;
+            .map_err(|error| format!("Gemini OAuth callback task failed: {error}"));
+    crate::coding::oauth_relay::unregister_oauth_callback(&callback_state);
+    let authorization_code = callback_result??;
 
     let token_response = exchange_authorization_code(
         state.inner(),
@@ -1240,10 +1249,10 @@ pub async fn start_gemini_cli_official_account_oauth(
     Ok(account)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_gemini_cli_official_local_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<GeminiCliOfficialAccount, String> {
     let db = state.db();
@@ -1297,10 +1306,10 @@ pub async fn save_gemini_cli_official_local_account(
     load_official_account(&db, &account.id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_gemini_cli_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     account_id: String,
 ) -> Result<(), String> {
@@ -1361,10 +1370,10 @@ pub async fn apply_gemini_cli_official_account(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_gemini_cli_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     account_id: String,
 ) -> Result<(), String> {
@@ -1393,7 +1402,7 @@ pub async fn delete_gemini_cli_official_account(
 /// Live `oauth_creds.json` is rewritten only for applied accounts.
 pub async fn refresh_applied_gemini_cli_accounts_if_needed(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> Result<(), String> {
     let accounts = db.with_conn(|conn| {
         Ok(db_list(conn, DbTable::CliOfficialAccount(Cli::Gemini), None)?
@@ -1483,9 +1492,9 @@ pub async fn refresh_applied_gemini_cli_accounts_if_needed(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn refresh_gemini_cli_official_account_limits(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
     account_id: String,
 ) -> Result<GeminiCliOfficialAccount, String> {
@@ -1556,16 +1565,24 @@ fn extract_token_from_auth_snapshot(auth: &Value, token_kind: &str) -> Result<St
 }
 
 fn copy_text_to_clipboard(value: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|error| format!("Failed to access system clipboard: {error}"))?;
-    clipboard
-        .set_text(value.to_string())
-        .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
+    #[cfg(feature = "desktop")]
+    {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| format!("Failed to access system clipboard: {error}"))?;
+        clipboard
+            .set_text(value.to_string())
+            .map_err(|error| format!("Failed to copy token to clipboard: {error}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = value;
+        Err("unsupported_in_headless: system clipboard is not available in headless mode".to_string())
+    }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn copy_gemini_cli_official_account_token(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: GeminiCliOfficialAccountTokenCopyInput,
 ) -> Result<(), String> {
     let db = state.db();

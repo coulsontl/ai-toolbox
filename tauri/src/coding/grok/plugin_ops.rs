@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use tauri::Emitter;
+use crate::host::Emitter;
 use tokio::process::Command;
 
 use crate::coding::cli_resolver::{
@@ -178,9 +178,9 @@ async fn list_values(db: &SqliteDbState, available: bool) -> Result<Vec<Value>, 
         .map_err(|error| format!("Invalid Grok plugin JSON: {error}"))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_grok_plugin_runtime_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GrokPluginRuntimeStatus, String> {
     let location = runtime_location::get_grok_runtime_location_async(state.db()).await?;
     let root = location.host_path.to_string_lossy().to_string();
@@ -209,9 +209,9 @@ pub async fn get_grok_plugin_runtime_status(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_installed_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GrokInstalledPlugin>, String> {
     Ok(list_values(state.db(), false)
         .await?
@@ -234,9 +234,9 @@ pub async fn list_grok_installed_plugins(
         .collect())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_marketplace_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GrokMarketplacePlugin>, String> {
     let location = runtime_location::get_grok_runtime_location_async(state.db()).await?;
     let install_sources = marketplace_plugin_install_sources(&location.host_path);
@@ -389,9 +389,9 @@ fn marketplace_install_source(repository_root: &Path, source: &Value) -> Option<
     Some(install_source)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_marketplaces(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GrokPluginMarketplace>, String> {
     let values: Vec<Value> =
         serde_json::from_str(&run(state.db(), &["plugin", "marketplace", "list", "--json"]).await?)
@@ -426,9 +426,9 @@ pub async fn list_grok_marketplaces(
         .collect())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_plugin_workspace_roots(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GrokPluginWorkspaceRoot>, String> {
     Ok(list_grok_marketplaces(state)
         .await?
@@ -445,8 +445,8 @@ pub async fn list_grok_plugin_workspace_roots(
 }
 
 async fn action(
-    state: &tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle,
+    state: &crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle,
     verb: &str,
     id: &str,
     tail: &[&str],
@@ -460,73 +460,73 @@ async fn action(
 }
 
 #[cfg(target_os = "windows")]
-fn emit_grok_sync(app: &tauri::AppHandle) {
+fn emit_grok_sync(app: &crate::host::AppHandle) {
     let _ = app.emit("wsl-sync-request-grok", ());
 }
 
 #[cfg(not(target_os = "windows"))]
-fn emit_grok_sync(_app: &tauri::AppHandle) {}
+fn emit_grok_sync(_app: &crate::host::AppHandle) {}
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn install_grok_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginActionInput,
 ) -> Result<(), String> {
     let source = input.source.as_deref().unwrap_or(&input.plugin_id);
     action(&state, &app, "install", source, &["--trust"]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn enable_grok_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginActionInput,
 ) -> Result<(), String> {
     action(&state, &app, "enable", &input.plugin_id, &[]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_grok_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginActionInput,
 ) -> Result<(), String> {
     action(&state, &app, "disable", &input.plugin_id, &[]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn uninstall_grok_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginActionInput,
 ) -> Result<(), String> {
     action(&state, &app, "uninstall", &input.plugin_id, &["--confirm"]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_grok_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginActionInput,
 ) -> Result<(), String> {
     action(&state, &app, "update", &input.plugin_id, &[]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_grok_plugin_details(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: GrokPluginActionInput,
 ) -> Result<String, String> {
     run(state.db(), &["plugin", "details", &input.plugin_id]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn validate_grok_plugin(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: GrokPluginActionInput,
 ) -> Result<String, String> {
     let target = input.source.as_deref().unwrap_or(&input.plugin_id);
     run(state.db(), &["plugin", "validate", target]).await
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_grok_plugin_marketplace(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginWorkspaceRootInput,
 ) -> Result<(), String> {
     run(
@@ -538,10 +538,10 @@ pub async fn update_grok_plugin_marketplace(
     emit_grok_sync(&app);
     Ok(())
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_grok_installed_plugins_enabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginBulkActionInput,
 ) -> Result<GrokPluginBulkActionResult, String> {
     let plugins = list_grok_installed_plugins(state.clone()).await?;
@@ -562,10 +562,10 @@ pub async fn set_grok_installed_plugins_enabled(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn add_grok_plugin_workspace_root(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginWorkspaceRootInput,
 ) -> Result<(), String> {
     run(state.db(), &["plugin", "marketplace", "add", &input.path]).await?;
@@ -573,10 +573,10 @@ pub async fn add_grok_plugin_workspace_root(
     emit_grok_sync(&app);
     Ok(())
 }
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn remove_grok_plugin_workspace_root(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPluginWorkspaceRootInput,
 ) -> Result<(), String> {
     run(

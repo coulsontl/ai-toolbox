@@ -28,7 +28,7 @@ use crate::db::schema::{
     Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec,
 };
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 /// Top-level YAML keys managed by this module (or by dsh itself) and thus
 /// hidden from / preserved across the "Other settings" editor. `llm-pi-ai`
@@ -877,7 +877,7 @@ fn builtin_providers() -> Vec<DshBuiltinProvider> {
         .collect()
 }
 
-fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>, payload: &str) {
+fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>, payload: &str) {
     let _ = app.emit("config-changed", payload);
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-dsh", ());
@@ -887,19 +887,19 @@ fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>, payload: &str) {
 // Root / path commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_dsh_default_config_dir() -> Result<String, String> {
     default_dsh_config_dir().map(|path| path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_dsh_config_dir_without_db() -> Result<String, String> {
     resolve_dsh_config_dir_without_db().map(|path| path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_dsh_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<DshPathInfo, String> {
     get_dsh_root_path_info_from_db_async(state.db()).await
 }
@@ -908,9 +908,9 @@ pub async fn get_dsh_path_info(
 // Settings commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_dsh_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<DshSettingsConfig>, String> {
     Ok(state
         .db()
@@ -924,10 +924,10 @@ pub async fn get_dsh_settings_config(
         .map(adapter::settings_from_db_value))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_dsh_settings_config<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     input: DshSettingsConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -968,9 +968,9 @@ pub async fn save_dsh_settings_config<R: Runtime>(
 // Runtime config
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_dsh_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<DshRuntimeConfig, String> {
     let db = state.db();
     let root_path_info = get_dsh_root_path_info_from_db_async(&db).await?;
@@ -1106,10 +1106,10 @@ fn write_provider_with_credential(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn save_dsh_models_provider<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_dsh_models_provider<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     input: DshModelsProviderInput,
 ) -> Result<DshRuntimeConfig, String> {
     let provider_key = input.provider_key.trim();
@@ -1176,10 +1176,10 @@ pub(crate) async fn read_dsh_models_provider_at(
 /// a pure reorder would look like "no change" and the write would be skipped.
 /// `read_config_sections` / `write_config_sections` already preserve the other
 /// patch entries and sections, so only the dict is rebuilt here.
-#[tauri::command]
-pub async fn reorder_dsh_providers<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn reorder_dsh_providers<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     provider_keys: Vec<String>,
 ) -> Result<DshRuntimeConfig, String> {
     let db = state.db();
@@ -1228,10 +1228,10 @@ fn clear_default_model_for_removed_provider(config: &mut Value, provider_key: &s
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_dsh_runtime_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_key: String,
 ) -> Result<DshRuntimeConfig, String> {
     let provider_key = provider_key.trim();
@@ -1328,10 +1328,10 @@ fn apply_model_settings(config: &mut Value, input: &DshModelSettingsInput) -> Re
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_dsh_model_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: DshModelSettingsInput,
 ) -> Result<DshRuntimeConfig, String> {
     let db = state.db();
@@ -1345,7 +1345,7 @@ pub async fn save_dsh_model_settings(
 
 pub async fn apply_dsh_model_internal<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_key: &str,
     model_id: &str,
     from_tray: bool,
@@ -1387,10 +1387,10 @@ pub async fn apply_dsh_model_internal<R: Runtime>(
 // Credentials
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_dsh_credential(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: DshCredentialInput,
 ) -> Result<DshRuntimeConfig, String> {
     let ref_name = input.ref_name.trim();
@@ -1407,10 +1407,10 @@ pub async fn save_dsh_credential(
     read_dsh_runtime_config(state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_dsh_credential(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ref_name: String,
 ) -> Result<DshRuntimeConfig, String> {
     let ref_name = ref_name.trim();
@@ -1432,9 +1432,9 @@ pub async fn delete_dsh_credential(
 /// fetch / connectivity flows can authenticate with the real secret rather
 /// than the ref name. The value is never surfaced in the general runtime
 /// config; it is resolved on demand for the provider being acted on.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_dsh_credential_value(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ref_name: String,
 ) -> Result<Option<String>, String> {
     let ref_name = ref_name.trim();
@@ -1459,10 +1459,10 @@ pub async fn get_dsh_credential_value(
 /// On a profile layer this refuses: the layer is a list of plugin rows, not a
 /// key/value document, and rewriting it here would duplicate the plugin
 /// manager dsh already ships. Callers surface the message to the user.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_dsh_other_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     other_settings: Value,
 ) -> Result<DshRuntimeConfig, String> {
     if !other_settings.is_object() {
@@ -1554,9 +1554,9 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&path, content, "dsh")
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_dsh_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<DshPromptConfig>, String> {
     let db = state.db();
     let mut prompts = db.with_conn(|conn| {
@@ -1577,10 +1577,10 @@ pub async fn list_dsh_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_dsh_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: DshPromptConfigInput,
 ) -> Result<DshPromptConfig, String> {
     let db = state.db();
@@ -1616,10 +1616,10 @@ pub async fn create_dsh_prompt_config(
     })))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_dsh_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: DshPromptConfigInput,
 ) -> Result<DshPromptConfig, String> {
     let config_id = input
@@ -1648,10 +1648,10 @@ pub async fn update_dsh_prompt_config(
         .ok_or_else(|| format!("Prompt config '{config_id}' not found after update"))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_dsh_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record. The live AGENTS.md on disk is kept so
@@ -1670,8 +1670,8 @@ pub async fn delete_dsh_prompt_config(
 }
 
 pub async fn apply_dsh_prompt_config_internal<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -1679,16 +1679,16 @@ pub async fn apply_dsh_prompt_config_internal<R: Runtime>(
 }
 
 pub async fn apply_dsh_prompt_config_internal_without_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_dsh_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
 async fn apply_dsh_prompt_config_internal_with_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1723,10 +1723,10 @@ async fn apply_dsh_prompt_config_internal_with_events<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_dsh_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_dsh_prompt_config_internal(state, &app, &config_id, false).await
@@ -1734,10 +1734,10 @@ pub async fn apply_dsh_prompt_config(
 
 /// Disable the applied dsh prompt: clear every applied flag and empty the
 /// live prompt file, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_dsh_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1757,10 +1757,10 @@ pub async fn disable_dsh_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_dsh_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1779,10 +1779,10 @@ pub async fn reorder_dsh_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_dsh_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: DshPromptConfigInput,
 ) -> Result<DshPromptConfig, String> {
     let db = state.db();
@@ -1814,19 +1814,22 @@ pub async fn save_dsh_local_prompt_config(
 
 /// 打开 DSh Web UI:探测本地服务在线后,用系统浏览器打开。
 /// 服务离线返回 `Err`,前端据此引导用户启动 `dsh web`。
-#[tauri::command]
-pub async fn open_dsh_web_ui(path: Option<String>) -> Result<(), String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn open_dsh_web_ui(
+    app: crate::host::AppHandle,
+    path: Option<String>,
+) -> Result<(), String> {
     use super::web_ui;
 
     let port = web_ui::DSH_WEB_DEFAULT_PORT;
     if !web_ui::probe_web_up(port).await {
         return Err("DSh Web UI 未运行,请先启动 dsh web".to_string());
     }
-    web_ui::open_web_ui_browser(port, path.as_deref())
+    web_ui::open_web_ui_browser(&app, port, path.as_deref())
 }
 
 /// 在用户终端里非阻塞启动 `dsh web`(或经 `use_npx` 回退 `npx @deepseek-ai/dsh web`)。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn launch_dsh_dashboard(use_npx: Option<bool>) -> Result<(), String> {
     use super::web_ui;
 
@@ -2500,7 +2503,7 @@ mod tests {
 // All API Hub import (DSH)
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_dsh_all_api_hub_providers(
 ) -> Result<crate::coding::all_api_hub::AllApiHubProvidersResult, String> {
     let discovery = crate::coding::all_api_hub::list_provider_candidates()?;
@@ -2516,9 +2519,9 @@ pub async fn list_dsh_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_dsh_all_api_hub_providers(
-    state: tauri::State<'_, crate::db::SqliteDbState>,
+    state: crate::host::State<'_, crate::db::SqliteDbState>,
     request: crate::coding::all_api_hub::AllApiHubResolveRequest,
 ) -> Result<Vec<crate::coding::all_api_hub::AllApiHubProviderItem>, String> {
     let providers = crate::coding::all_api_hub::resolve_provider_candidates_with_keys(
@@ -2566,9 +2569,9 @@ async fn get_dsh_cordis_patch_path(db: &SqliteDbState) -> Result<PathBuf, String
 /// row is a `disabled: true` tombstone and the live row is mounted per session
 /// from an agent preset, so the home patch neither reflects nor controls it.
 /// Callers must not present this result as "the global prompt is (in)active".
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn check_dsh_agent_instructions(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<AgentInstructionsStatus, String> {
     let db = state.db();
     let cordis_path = get_dsh_cordis_patch_path(&db).await?;
@@ -2592,9 +2595,9 @@ pub async fn check_dsh_agent_instructions(
 ///
 /// Base-backed profiles only — see [`check_dsh_agent_instructions`] for why the
 /// Web surface is out of reach from here.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn enable_dsh_agent_instructions(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let db = state.db();
     let cordis_path = get_dsh_cordis_patch_path(&db).await?;

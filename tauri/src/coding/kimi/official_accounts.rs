@@ -8,7 +8,7 @@ use chrono::Local;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 use tempfile::NamedTempFile;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
@@ -133,10 +133,10 @@ fn validate_kimi_oauth_endpoint(raw: &str, field: &str) -> Result<String, String
 /// — and why cancelling left an empty shell in the provider list forever. The
 /// row is now resolved at the moment the token exchange succeeds (see
 /// `ensure_kimi_official_provider`), so an abandoned login leaves no trace.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn start_kimi_official_account_device_auth(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<KimiDeviceAuthStartResult, String> {
     {
         let mut sessions = AUTH_SESSIONS
@@ -202,7 +202,7 @@ pub async fn start_kimi_official_account_device_auth(
     let device_code = device.device_code.clone();
     let token_endpoint_clone = token_endpoint.clone();
     let poll_interval = device.interval.unwrap_or(5).max(5);
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let deadline = SystemTime::now() + Duration::from_secs(device.expires_in.max(60) as u64);
         let mut current_interval = poll_interval;
         loop {
@@ -349,7 +349,7 @@ pub async fn start_kimi_official_account_device_auth(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn cancel_kimi_official_account_device_auth(session_id: String) -> Result<(), String> {
     if let Some(sender) = AUTH_SESSIONS
         .lock()
@@ -365,7 +365,7 @@ pub fn cancel_kimi_official_account_device_auth(session_id: String) -> Result<()
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_kimi_official_account_auth_status(session_id: String) -> Result<String, String> {
     AUTH_SESSION_STATUSES
         .lock()
@@ -527,7 +527,7 @@ fn find_matching_kimi_official_account(
 /// built on the frontend from what it does have (the login time).
 async fn store_official_account(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     session_id: &str,
     access_token: &str,
     refresh_token: Option<&str>,
@@ -738,9 +738,9 @@ pub async fn list_kimi_official_accounts_for_frontend(
     Ok(accounts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_kimi_official_accounts(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<KimiOfficialAccount>, String> {
     list_kimi_official_accounts_for_frontend(state.inner()).await
 }
@@ -800,10 +800,10 @@ pub async fn save_kimi_official_local_login(
     get_account(db, &id)?.ok_or_else(|| "Failed to read back the saved Kimi account".to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_kimi_official_local_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<KimiOfficialAccount, String> {
     let account = save_kimi_official_local_login(state.db()).await?;
     let _ = app.emit("config-changed", "window");
@@ -947,10 +947,10 @@ pub async fn write_credential_file(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_kimi_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<(), String> {
     let account = get_account(state.db(), &account_id)?
@@ -983,10 +983,10 @@ pub async fn apply_kimi_official_account(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_kimi_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<(), String> {
     let account = get_account(state.db(), &account_id)?
@@ -1147,9 +1147,9 @@ pub async fn adopt_live_login_as_account(db: &SqliteDbState) -> Result<(), Strin
 /// Background refresh: refresh access tokens that are within the lead window.
 /// Non-applied accounts only update the SQLite record; the applied account also
 /// rewrites the live credential file and emits sync events.
-pub async fn refresh_applied_kimi_accounts_if_needed<R: tauri::Runtime>(
+pub async fn refresh_applied_kimi_accounts_if_needed<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
 ) -> Result<(), String> {
     let state = db;
     let _guard = OAUTH_REFRESH_LOCK.lock().await;

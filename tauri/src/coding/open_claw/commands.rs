@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use super::adapter;
 use super::types::*;
@@ -34,9 +34,9 @@ fn get_default_config_path() -> Result<String, String> {
 ///
 /// 走 JSON5 round-trip 写引擎:只对发生变化的顶层节做原位替换,
 /// 保留其它节的注释与格式;带原子写、写入前备份与外部变更冲突检测。
-pub async fn apply_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config: OpenClawConfig,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -182,7 +182,7 @@ pub(crate) fn read_openclaw_provider_at(
 
 /// Read and parse the config file, returning the OpenClawConfig
 async fn read_and_parse_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenClawConfig, String> {
     let result = read_openclaw_config(state).await?;
     match result {
@@ -209,9 +209,9 @@ async fn read_and_parse_config(
 // ============================================================================
 
 /// Get OpenClaw config file path with priority: common config > default
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_openclaw_config_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     // 1. Check common config for custom path
     if let Some(common_config) = get_openclaw_common_config(state.clone()).await? {
@@ -227,9 +227,9 @@ pub async fn get_openclaw_config_path(
 }
 
 /// Get OpenClaw config path info including source
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_openclaw_config_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenClawConfigPathInfo, String> {
     // 1. Check common config for custom path
     if let Some(common_config) = get_openclaw_common_config(state.clone()).await? {
@@ -256,9 +256,9 @@ pub async fn get_openclaw_config_path_info(
 // ============================================================================
 
 /// Read OpenClaw configuration file with detailed result
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_openclaw_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ReadOpenClawConfigResult, String> {
     let config_path_str = get_openclaw_config_path(state).await?;
     let config_path = Path::new(&config_path_str);
@@ -297,20 +297,20 @@ pub async fn read_openclaw_config(
 }
 
 /// Save OpenClaw configuration file (full replacement)
-#[tauri::command]
-pub async fn save_openclaw_config<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_openclaw_config<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     config: OpenClawConfig,
 ) -> Result<(), String> {
     apply_config_internal(state, &app, config, false).await
 }
 
 /// Backup OpenClaw configuration file to app-data `backups/openclaw` dir
-#[tauri::command]
-pub async fn backup_openclaw_config<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn backup_openclaw_config<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
 ) -> Result<String, String> {
     let retain_count = backup_retain_count_from_state(&state);
     let config_path_str = get_openclaw_config_path(state).await?;
@@ -335,9 +335,9 @@ pub async fn backup_openclaw_config<R: tauri::Runtime>(
 }
 
 /// Scan OpenClaw config for health warnings (invalid profile, legacy timeout, …)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn scan_openclaw_config_health(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OpenClawHealthWarning>, String> {
     let config_path_str = get_openclaw_config_path(state).await?;
     let config_path = Path::new(&config_path_str);
@@ -363,9 +363,9 @@ pub async fn scan_openclaw_config_health(
 // ============================================================================
 
 /// Get OpenClaw common config from database
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_openclaw_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OpenClawCommonConfig>, String> {
     state.with_conn(|conn| {
         Ok(db_get(
@@ -378,10 +378,10 @@ pub async fn get_openclaw_common_config(
 }
 
 /// Save OpenClaw common config to database
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_openclaw_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: OpenClawCommonConfig,
 ) -> Result<(), String> {
     let db = state.db();
@@ -409,19 +409,19 @@ pub async fn save_openclaw_common_config(
 // ============================================================================
 
 /// Get agents.defaults from config file
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_openclaw_agents_defaults(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OpenClawAgentsDefaults>, String> {
     let config = read_and_parse_config(state).await?;
     Ok(config.agents.and_then(|a| a.defaults))
 }
 
 /// Set agents.defaults in config file (read-modify-write)
-#[tauri::command]
-pub async fn set_openclaw_agents_defaults<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn set_openclaw_agents_defaults<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     defaults: OpenClawAgentsDefaults,
 ) -> Result<(), String> {
     let mut config = read_and_parse_config(state.clone()).await?;
@@ -470,19 +470,19 @@ pub fn record_model_last_used(state: &SqliteDbState, model_primary: &str) {
 // ============================================================================
 
 /// Get env section from config file
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_openclaw_env(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OpenClawEnvConfig>, String> {
     let config = read_and_parse_config(state).await?;
     Ok(config.env)
 }
 
 /// Set env section in config file (read-modify-write)
-#[tauri::command]
-pub async fn set_openclaw_env<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn set_openclaw_env<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     env: OpenClawEnvConfig,
 ) -> Result<(), String> {
     let mut config = read_and_parse_config(state.clone()).await?;
@@ -495,19 +495,19 @@ pub async fn set_openclaw_env<R: tauri::Runtime>(
 // ============================================================================
 
 /// Get tools section from config file
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_openclaw_tools(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OpenClawToolsConfig>, String> {
     let config = read_and_parse_config(state).await?;
     Ok(config.tools)
 }
 
 /// Set tools section in config file (read-modify-write)
-#[tauri::command]
-pub async fn set_openclaw_tools<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn set_openclaw_tools<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     tools: OpenClawToolsConfig,
 ) -> Result<(), String> {
     let mut config = read_and_parse_config(state.clone()).await?;
@@ -515,9 +515,9 @@ pub async fn set_openclaw_tools<R: tauri::Runtime>(
     apply_config_internal(state, &app, config, false).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_openclaw_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenClawAllApiHubProvidersResult, String> {
     let _ = state;
     let discovery = all_api_hub::list_provider_candidates()?;
@@ -564,9 +564,9 @@ pub async fn list_openclaw_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_openclaw_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ResolveOpenClawAllApiHubProvidersRequest,
 ) -> Result<Vec<OpenClawAllApiHubProvider>, String> {
     let providers =
@@ -612,7 +612,7 @@ pub async fn resolve_openclaw_all_api_hub_providers(
 
 /// 从 openclaw.json 读取顶层 `gateway.port`(供 Web UI 端口解析;任何读取/解析失败容错为 None)。
 async fn read_openclaw_gateway_port(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<u16>, String> {
     let config_path_str = get_openclaw_config_path(state).await?;
 
@@ -641,9 +641,10 @@ async fn read_openclaw_gateway_port(
 
 /// 打开 OpenClaw Control UI:解析端口(env > openclaw.json gateway.port > 默认)并探测
 /// 在线后用系统浏览器打开。服务离线返回 `Err`,前端据此引导用户启动 gateway。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn open_openclaw_web_ui(
-    state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
     path: Option<String>,
 ) -> Result<(), String> {
     use super::web_ui;
@@ -653,11 +654,11 @@ pub async fn open_openclaw_web_ui(
     if !web_ui::probe_web_up(port).await {
         return Err("OpenClaw Web UI (Control UI) 未运行,请先启动 openclaw gateway".to_string());
     }
-    web_ui::open_browser(port, path.as_deref())
+    web_ui::open_browser(&app, port, path.as_deref())
 }
 
 /// 在用户终端里非阻塞启动 `openclaw gateway`(OpenClaw 常驻服务)。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn launch_openclaw_gateway() -> Result<(), String> {
     use super::web_ui;
 

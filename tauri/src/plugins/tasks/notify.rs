@@ -12,7 +12,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use reqwest::Client;
 use serde_json::{json, Value};
-use tauri_plugin_notification::NotificationExt;
 
 use crate::plugins::bun_host::redact_secrets;
 use crate::plugins::paths::PluginPaths;
@@ -64,13 +63,8 @@ fn describe_error(error: &reqwest::Error) -> &'static str {
     }
 }
 
-fn show_desktop(app: &tauri::AppHandle, title: &str, body: &str) -> Result<(), String> {
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .map_err(|error| format!("Desktop notification failed: {error}"))
+fn show_desktop(app: &crate::host::AppHandle, title: &str, body: &str) -> Result<(), String> {
+    crate::host::send_notification(app, title, body)
 }
 
 fn channel_kind_label(kind: TaskNotifyChannelKind) -> &'static str {
@@ -421,7 +415,7 @@ async fn send_channel(
 /// channel without failing. Each channel reports independently so one broken
 /// integration cannot suppress the others.
 pub async fn dispatch_notification(
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     client: &Client,
     paths: &PluginPaths,
     settings: &TaskNotifySettingsRecord,
@@ -455,7 +449,7 @@ pub async fn dispatch_notification(
 /// selected by `channel_id`; only that channel is contacted so a test never
 /// fans out to unrelated integrations.
 pub async fn test_channel(
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     client: &Client,
     paths: &PluginPaths,
     stored: &TaskNotifySettingsRecord,

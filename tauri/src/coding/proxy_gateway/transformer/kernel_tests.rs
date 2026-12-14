@@ -306,7 +306,7 @@ fn collect_stream(route: ConversionRoute, input: String) -> String {
         .map(|chunk| Ok(chunk.to_vec()))
         .collect::<Vec<Result<Vec<u8>, String>>>();
     let mut output = convert_sse_stream(route, Box::pin(stream::iter(chunks)));
-    let bytes = tauri::async_runtime::block_on(async move {
+    let bytes = crate::host::async_runtime::block_on(async move {
         let mut bytes = Vec::new();
         while let Some(chunk) = output.next().await {
             bytes.extend(chunk.expect("converted stream chunk"));
@@ -328,7 +328,7 @@ fn collect_stream_with_context(
         .collect::<Vec<Result<Vec<u8>, String>>>();
     let mut output =
         convert_sse_stream_with_context(route, Box::pin(stream::iter(chunks)), Some(context));
-    let bytes = tauri::async_runtime::block_on(async move {
+    let bytes = crate::host::async_runtime::block_on(async move {
         let mut bytes = Vec::new();
         while let Some(chunk) = output.next().await {
             bytes.extend(chunk.expect("converted stream chunk"));
@@ -343,7 +343,7 @@ fn collect_stream_chunks(
     chunks: Vec<Result<Vec<u8>, String>>,
 ) -> (String, Vec<String>) {
     let mut output = convert_sse_stream(route, Box::pin(stream::iter(chunks)));
-    let (bytes, errors) = tauri::async_runtime::block_on(async move {
+    let (bytes, errors) = crate::host::async_runtime::block_on(async move {
         let mut bytes = Vec::new();
         let mut errors = Vec::new();
         while let Some(chunk) = output.next().await {

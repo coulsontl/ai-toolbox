@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+use crate::host::Manager;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -25,14 +25,14 @@ const SQLITE_BACKUP_ZIP_PATH: &str = "sqlite/ai-toolbox.db";
 const DB_MANIFEST_ZIP_PATH: &str = "db_manifest.json";
 
 /// Get database directory path
-pub fn get_db_path(_app_handle: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+pub fn get_db_path(_app_handle: &crate::host::AppHandle) -> Result<std::path::PathBuf, String> {
     let app_data_dir = crate::app_paths::resolved_data_dir();
     Ok(app_data_dir.join("database"))
 }
 
 pub fn add_sqlite_database_snapshot_to_zip<W: Write + Seek>(
     zip: &mut ZipWriter<W>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     options: SimpleFileOptions,
 ) -> Result<(), String> {
     let sqlite_state = app_handle.state::<crate::db::SqliteDbState>();
@@ -77,7 +77,7 @@ pub fn add_sqlite_database_snapshot_to_zip<W: Write + Seek>(
 
 pub fn restore_sqlite_database_snapshot_from_zip<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
 ) -> Result<bool, String> {
     let Some(schema_version) = read_backup_schema_version(archive)? else {
         return Ok(false);
@@ -346,7 +346,7 @@ pub fn restore_claude_external_config_file<R: Read>(
 }
 
 pub fn sanitize_restored_claude_database_for_current_os(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
 ) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -1964,7 +1964,7 @@ pub fn clear_restored_cli_custom_roots(db: &crate::db::SqliteDbState) -> Result<
 }
 
 pub fn write_post_restore_flags(
-    _app_handle: &tauri::AppHandle,
+    _app_handle: &crate::host::AppHandle,
     need_reapply: bool,
     restored_wsl_modules: &[String],
 ) -> Result<(), String> {
@@ -2291,13 +2291,13 @@ pub async fn get_custom_root_dir_path_info(
 }
 
 /// Get skills directory path
-pub fn get_skills_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub fn get_skills_dir(app_handle: &crate::host::AppHandle) -> Result<PathBuf, String> {
     let sqlite_state = app_handle.state::<crate::SqliteDbState>();
     resolve_central_repo_path_sync(app_handle, &sqlite_state)
         .map_err(|error| format!("Failed to get skills directory: {error:#}"))
 }
 
-pub fn get_image_assets_dir(_app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub fn get_image_assets_dir(_app_handle: &crate::host::AppHandle) -> Result<PathBuf, String> {
     let app_data_dir = crate::app_paths::resolved_data_dir();
     Ok(app_data_dir.join("image-studio").join("assets"))
 }
@@ -2942,7 +2942,7 @@ fn add_directory_to_zip_once<W: Write + Seek>(
 }
 
 pub fn add_image_assets_to_zip<W: Write + std::io::Seek>(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     zip: &mut ZipWriter<W>,
     options: SimpleFileOptions,
 ) -> Result<(), String> {
@@ -4241,7 +4241,7 @@ fn write_skills_dir_to_zip<W: Write + Seek>(
 
 pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
     zip: &mut ZipWriter<W>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     db_path: &Path,
     include_image_assets: bool,
     include_cli_config_files: bool,
@@ -4345,7 +4345,7 @@ pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
 
 /// Create a temporary backup zip file and return its contents as bytes
 pub async fn create_backup_zip(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     db_path: &Path,
     include_image_assets: bool,
     include_cli_config_files: bool,

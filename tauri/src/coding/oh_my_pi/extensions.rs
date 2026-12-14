@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use futures_util::future::join_all;
 use serde_json::Value;
-use tauri::Emitter;
+use crate::host::Emitter;
 use tokio::process::Command;
 
 use super::constants::{OMP_ENV_KEY, OMP_EXTENSIONS_DIR};
@@ -98,7 +98,7 @@ async fn build_omp_command(
 ) -> Result<OmpCommandInvocation, String> {
     match runtime_location.mode {
         RuntimeLocationMode::LocalWindows => {
-            let omp_program = tauri::async_runtime::spawn_blocking(resolve_local_omp_program)
+            let omp_program = crate::host::async_runtime::spawn_blocking(resolve_local_omp_program)
                 .await
                 .map_err(|error| format!("Failed to resolve OMP CLI: {error}"))?;
             let local_program_label = omp_program.path.display().to_string();
@@ -731,13 +731,13 @@ fn delete_local_extension(
     }
 }
 
-fn emit_extensions_changed(app: &tauri::AppHandle, payload: &str) {
+fn emit_extensions_changed(app: &crate::host::AppHandle, payload: &str) {
     let _ = app.emit("config-changed", payload);
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omp_extensions(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OmpExtensionListResult, String> {
     let db = state.db();
     let runtime_location = runtime_location::get_oh_my_pi_runtime_location_async(&db).await?;
@@ -761,10 +761,10 @@ pub async fn list_omp_extensions(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn install_omp_extension(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpExtensionInstallInput,
 ) -> Result<OmpExtensionCommandResult, String> {
     let source = input.source.trim();
@@ -784,10 +784,10 @@ pub async fn install_omp_extension(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn uninstall_omp_extension(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmpExtensionActionInput,
 ) -> Result<OmpExtensionCommandResult, String> {
     let source = input.source.trim();
@@ -819,10 +819,10 @@ pub async fn uninstall_omp_extension(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_omp_extensions(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: Option<OmpExtensionUpdateInput>,
 ) -> Result<OmpExtensionCommandResult, String> {
     let db = state.db();

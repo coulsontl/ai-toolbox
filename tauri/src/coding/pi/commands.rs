@@ -23,7 +23,7 @@ use crate::db::schema::{
     Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec,
 };
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 const PI_THINKING_LEVEL_KEYS: [&str; 7] =
     ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -517,22 +517,22 @@ fn builtin_providers() -> Vec<PiBuiltinProvider> {
         .collect()
 }
 
-fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>, payload: &str) {
+fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>, payload: &str) {
     let _ = app.emit("config-changed", payload);
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-pi", ());
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_pi_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<PiPathInfo, String> {
     get_pi_root_path_info_from_db_async(state.db()).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_pi_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<PiSettingsConfig>, String> {
     Ok(state
         .db()
@@ -582,10 +582,10 @@ fn contains_pi_runtime_layout(root: &Path) -> bool {
         || root.join("extensions").is_dir()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_pi_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiSettingsConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -618,9 +618,9 @@ pub async fn save_pi_settings_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_pi_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<PiRuntimeConfig, String> {
     let db = state.db();
     let root_path_info = get_pi_root_path_info_from_db_async(&db).await?;
@@ -654,10 +654,10 @@ pub async fn read_pi_runtime_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_pi_model_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiModelSettingsInput,
 ) -> Result<PiRuntimeConfig, String> {
     let db = state.db();
@@ -700,7 +700,7 @@ pub async fn save_pi_model_settings(
 
 pub async fn apply_pi_default_provider_internal<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_key: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -728,7 +728,7 @@ pub async fn apply_pi_default_provider_internal<R: Runtime>(
 
 pub async fn apply_pi_default_model_internal<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_key: &str,
     model_id: &str,
     from_tray: bool,
@@ -768,10 +768,10 @@ pub async fn apply_pi_default_model_internal<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_pi_other_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     other_settings: Value,
 ) -> Result<PiRuntimeConfig, String> {
     if !other_settings.is_object() {
@@ -789,10 +789,10 @@ pub async fn save_pi_other_settings(
     read_pi_runtime_config(state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_pi_auth_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiAuthProviderInput,
 ) -> Result<PiRuntimeConfig, String> {
     let provider_key = input.provider_key.trim();
@@ -813,10 +813,10 @@ pub async fn save_pi_auth_provider(
     read_pi_runtime_config(state).await
 }
 
-#[tauri::command]
-pub async fn save_pi_models_provider<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_pi_models_provider<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     input: PiModelsProviderInput,
 ) -> Result<PiRuntimeConfig, String> {
     let provider_key = input.provider_key.trim();
@@ -879,10 +879,10 @@ pub(crate) fn read_pi_models_provider_at(
 /// `Value` equality — this crate enables `preserve_order`, whose map equality
 /// ignores key order, so a pure reorder would look like "no change" and the
 /// write would be skipped (the same defect OpenClaw had).
-#[tauri::command]
-pub async fn reorder_pi_providers<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn reorder_pi_providers<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     provider_keys: Vec<String>,
 ) -> Result<PiRuntimeConfig, String> {
     let db = state.db();
@@ -921,10 +921,10 @@ fn clear_default_selection_for_removed_provider(settings: &mut Value, provider_k
     true
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_pi_runtime_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_key: String,
     scope: PiDeleteScope,
 ) -> Result<PiRuntimeConfig, String> {
@@ -1023,9 +1023,9 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&path, content, "Pi")
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_pi_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<PiPromptConfig>, String> {
     let db = state.db();
     let mut prompts = db.with_conn(|conn| {
@@ -1046,10 +1046,10 @@ pub async fn list_pi_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_pi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiPromptConfigInput,
 ) -> Result<PiPromptConfig, String> {
     let db = state.db();
@@ -1085,10 +1085,10 @@ pub async fn create_pi_prompt_config(
     })))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_pi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiPromptConfigInput,
 ) -> Result<PiPromptConfig, String> {
     let config_id = input
@@ -1117,10 +1117,10 @@ pub async fn update_pi_prompt_config(
         .ok_or_else(|| format!("Prompt config '{}' not found after update", config_id))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_pi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record.
@@ -1140,8 +1140,8 @@ pub async fn delete_pi_prompt_config(
 }
 
 pub async fn apply_pi_prompt_config_internal<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -1149,16 +1149,16 @@ pub async fn apply_pi_prompt_config_internal<R: Runtime>(
 }
 
 pub async fn apply_pi_prompt_config_internal_without_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_pi_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
 async fn apply_pi_prompt_config_internal_with_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1193,10 +1193,10 @@ async fn apply_pi_prompt_config_internal_with_events<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_pi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_pi_prompt_config_internal(state, &app, &config_id, false).await
@@ -1204,10 +1204,10 @@ pub async fn apply_pi_prompt_config(
 
 /// Disable the applied Pi prompt: clear every applied flag and empty the live
 /// prompt file, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_pi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1227,10 +1227,10 @@ pub async fn disable_pi_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_pi_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1249,10 +1249,10 @@ pub async fn reorder_pi_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_pi_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiPromptConfigInput,
 ) -> Result<PiPromptConfig, String> {
     let db = state.db();

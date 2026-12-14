@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use hyper::Method;
 use serde_json::{json, Map, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::cli_dispatch;
@@ -27,11 +27,11 @@ pub fn normalize_cli_key(raw: &str) -> Option<&'static str> {
     cli_dispatch::normalize_cli_key(raw)
 }
 
-fn db_state(context: &ServerContext) -> tauri::State<'_, SqliteDbState> {
+fn db_state(context: &ServerContext) -> crate::host::State<'_, SqliteDbState> {
     context.app.state::<SqliteDbState>()
 }
 
-fn app(context: &ServerContext) -> tauri::AppHandle {
+fn app(context: &ServerContext) -> crate::host::AppHandle {
     context.app.clone()
 }
 

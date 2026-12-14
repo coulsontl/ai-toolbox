@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use log::{error, info, warn};
 use std::time::Duration;
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 
 use super::filename::is_managed_backup_filename;
 use super::generate::generate_backup_file;
@@ -13,8 +13,8 @@ use crate::http_client;
 use crate::settings::store;
 
 /// Start the auto-backup scheduler as a background task
-pub fn start_auto_backup_scheduler(app_handle: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
+pub fn start_auto_backup_scheduler(app_handle: crate::host::AppHandle) {
+    crate::host::async_runtime::spawn(async move {
         // Initial delay: wait 30 seconds after startup
         tokio::time::sleep(Duration::from_secs(30)).await;
 
@@ -32,7 +32,7 @@ pub fn start_auto_backup_scheduler(app_handle: tauri::AppHandle) {
 }
 
 /// Read settings from DB and check if auto-backup should run
-async fn check_and_perform_backup(app_handle: &tauri::AppHandle) -> Result<(), String> {
+async fn check_and_perform_backup(app_handle: &crate::host::AppHandle) -> Result<(), String> {
     let db_state = app_handle.state::<SqliteDbState>();
     let sqlite_state = app_handle.state::<SqliteDbState>();
     let settings = store::load_settings_from_sqlite_state(&sqlite_state)?;
@@ -191,7 +191,7 @@ fn is_backup_due(last_time: &Option<String>, interval_days: u32) -> bool {
 
 /// Perform a WebDAV backup
 async fn perform_webdav_backup(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     db_state: &SqliteDbState,
     settings: &crate::settings::types::AppSettings,
 ) -> Result<(), String> {
@@ -235,7 +235,7 @@ async fn perform_webdav_backup(
 
 /// Perform a local backup
 async fn perform_local_backup(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     settings: &crate::settings::types::AppSettings,
 ) -> Result<(), String> {
     let generated = generate_backup_file(app_handle, None).await?;
@@ -263,7 +263,7 @@ async fn perform_local_backup(
 /// client so the retention cleanup reuses the same repository/directory/credentials
 /// instead of re-reading settings that may have changed during the upload.
 async fn perform_repository_backup(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     db_state: &SqliteDbState,
     repository_settings: super::repository_settings::BackupRepositorySettings,
 ) -> Result<super::repository::RepositoryClient, String> {

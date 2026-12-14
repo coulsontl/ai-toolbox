@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use hyper::Method;
 use serde_json::{json, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -1025,7 +1025,7 @@ async fn account_call(context: &ServerContext, body: Value, call: AccountCall) -
     Ok(redacted(value))
 }
 
-fn manager_state(context: &ServerContext) -> tauri::State<'_, PluginManagerState> {
+fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
 }
 

@@ -115,9 +115,9 @@ async fn resolve_context(db: &SqliteDbState) -> Result<OmoExtensionContext, Stri
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_extensions(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OmoNativeExtensionListResult, String> {
     let db = state.db();
     let context = resolve_context(&db).await?;
@@ -140,10 +140,10 @@ pub async fn list_omo_native_extensions(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn install_omo_native_extension(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativeExtensionInstallInput,
 ) -> Result<OmoNativeExtensionCommandResult, String> {
     let db = state.db();
@@ -165,10 +165,10 @@ pub async fn install_omo_native_extension(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn uninstall_omo_native_extension(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativeExtensionActionInput,
 ) -> Result<OmoNativeExtensionCommandResult, String> {
     let db = state.db();
@@ -193,10 +193,10 @@ pub async fn uninstall_omo_native_extension(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_omo_native_extensions(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: Option<OmoNativeExtensionUpdateInput>,
 ) -> Result<OmoNativeExtensionCommandResult, String> {
     let db = state.db();
@@ -219,10 +219,10 @@ pub async fn update_omo_native_extensions(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_omo_native_extension_enabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativeExtensionEnabledInput,
 ) -> Result<(), String> {
     let db = state.db();

@@ -31,7 +31,7 @@ mod types;
 mod tests;
 
 use serde_json::json;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use crate::plugins::PluginManagerState;
 
@@ -64,7 +64,7 @@ pub use types::{
     DEFAULT_PERSONA_GITHUB_REPO,
 };
 
-pub(super) fn emit_persona_changed(app: &tauri::AppHandle) {
+pub(super) fn emit_persona_changed(app: &crate::host::AppHandle) {
     let _ = app.emit("config-changed", "plugins");
     let _ = app.emit(
         "plugins-updated",

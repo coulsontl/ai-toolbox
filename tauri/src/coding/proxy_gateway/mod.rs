@@ -25,4 +25,6 @@ pub mod usage_stats;
 pub use commands::*;
 #[cfg(test)]
 pub(crate) use runtime::provider_from_record_for_test;
-pub use runtime::ProxyGatewayState;
+pub use runtime::{
+    set_internal_peer_secret, set_server_fail_closed, ProxyGatewayState,
+};

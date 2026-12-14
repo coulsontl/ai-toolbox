@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tauri::Emitter;
+use crate::host::Emitter;
 use walkdir::WalkDir;
 
 use crate::coding::runtime_location;
@@ -291,9 +291,9 @@ async fn validate_requested_path(
     Ok(path)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_opencode_markdown_agents(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OpenCodeMarkdownAgent>, String> {
     let roots = markdown_agent_config_dirs(state.db()).await?;
     let mut agents = Vec::new();
@@ -340,10 +340,10 @@ pub async fn list_opencode_markdown_agents(
     Ok(agents)
 }
 
-#[tauri::command]
-pub async fn save_opencode_markdown_agent<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_opencode_markdown_agent<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     request: SaveOpenCodeMarkdownAgentRequest,
 ) -> Result<OpenCodeMarkdownAgent, String> {
     let path = validate_requested_path(state.db(), &request.path).await?;
@@ -378,10 +378,10 @@ pub async fn save_opencode_markdown_agent<R: tauri::Runtime>(
     Ok(saved)
 }
 
-#[tauri::command]
-pub async fn delete_opencode_markdown_agent<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn delete_opencode_markdown_agent<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     request: DeleteOpenCodeMarkdownAgentRequest,
 ) -> Result<(), String> {
     let path = validate_requested_path(state.db(), &request.path).await?;

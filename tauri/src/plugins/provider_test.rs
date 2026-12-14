@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::State;
+use crate::host::State;
 
 use crate::coding::open_code::models_api::{
     build_connectivity_url, build_default_body, ConnectivityTestRequest,
@@ -326,7 +326,7 @@ fn extract_error_message(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_test_provider_model(
     manager: State<'_, PluginManagerState>,
     input: TestPluginProviderModelInput,

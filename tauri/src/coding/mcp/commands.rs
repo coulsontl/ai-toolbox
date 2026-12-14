@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use tauri::{AppHandle, Emitter, Runtime, State};
+use crate::host::{AppHandle, Emitter, Runtime, State};
 
 use super::adapter::parse_sync_details_dto;
 use super::config_sync::{
@@ -41,7 +41,7 @@ fn normalize_optional_text(value: Option<String>) -> Option<String> {
 // ==================== MCP Server CRUD ====================
 
 /// List all MCP servers
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_list_servers(
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<McpServerDto>, String> {
@@ -71,7 +71,7 @@ pub async fn mcp_list_servers(
 }
 
 /// Resolve latest package versions for MCP stdio runner packages.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_resolve_package_versions(
     state: State<'_, SqliteDbState>,
     requests: Vec<McpPackageVersionResolveRequest>,
@@ -81,7 +81,7 @@ pub async fn mcp_resolve_package_versions(
 
 /// Create a new MCP server
 /// After creation, automatically sync to all enabled tools
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_create_server<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, SqliteDbState>,
@@ -170,7 +170,7 @@ pub async fn mcp_create_server<R: Runtime>(
 
 /// Update an existing MCP server
 /// After update, automatically re-sync to all enabled tools
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_update_server<R: Runtime>(
     app: AppHandle<R>,
@@ -329,7 +329,7 @@ async fn run_update_sync(
 }
 
 /// Delete an MCP server
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_delete_server<R: Runtime>(
     app: AppHandle<R>,
@@ -362,7 +362,7 @@ pub async fn mcp_delete_server<R: Runtime>(
 }
 
 /// Toggle a tool's enabled state for an MCP server
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_toggle_tool<R: Runtime>(
     app: AppHandle<R>,
@@ -450,7 +450,7 @@ pub async fn mcp_toggle_tool<R: Runtime>(
 /// `disabled_previous_tools` so the frontend can confirm which historical tools to restore
 /// through `mcp_sync_to_tool` (which emits its own events). No events are emitted here on
 /// re-enable — the restore confirmation step must not trigger an early WSL projection.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_set_management_enabled<R: Runtime>(
     app: AppHandle<R>,
@@ -498,7 +498,7 @@ pub async fn mcp_set_management_enabled<R: Runtime>(
 /// `mcp_sync_to_tool`). Rejects servers that are not management-enabled: the only way back
 /// from a disabled server is re-enable + this explicit restore flow. Emits
 /// `config-changed` + `mcp-changed` exactly once so tray and WSL auto-sync follow.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_restore_tools<R: Runtime>(
     app: AppHandle<R>,
@@ -574,7 +574,7 @@ pub async fn mcp_restore_tools<R: Runtime>(
 }
 
 /// Reorder MCP servers
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_reorder_servers(
     state: State<'_, SqliteDbState>,
     ids: Vec<String>,
@@ -583,7 +583,7 @@ pub async fn mcp_reorder_servers(
 }
 
 /// Update MCP server user-managed metadata only.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_update_metadata(
     state: State<'_, SqliteDbState>,
@@ -723,7 +723,7 @@ async fn load_group_inventory_plan(
 
 /// Export every managed server's group assignment as a JSON inventory file so it
 /// can be curated manually (or by an AI assistant) and imported back.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_export_group_inventory(
     state: State<'_, SqliteDbState>,
@@ -751,7 +751,7 @@ pub async fn mcp_export_group_inventory(
 }
 
 /// Validate a group-inventory JSON and report what would change, without writing.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_preview_group_inventory_import(
     state: State<'_, SqliteDbState>,
@@ -763,7 +763,7 @@ pub async fn mcp_preview_group_inventory_import(
 
 /// Apply a validated group-inventory JSON: reassign each matched server's group
 /// (note and tags are preserved untouched) and emit refresh events once.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_apply_group_inventory_import<R: Runtime>(
     app: AppHandle<R>,
@@ -794,7 +794,7 @@ pub async fn mcp_apply_group_inventory_import<R: Runtime>(
 // ==================== Managed Groups ====================
 
 /// List managed MCP groups for the group management modal.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_list_groups(state: State<'_, SqliteDbState>) -> Result<Vec<McpGroup>, String> {
     mcp_store::get_mcp_groups(&state).await
 }
@@ -802,7 +802,7 @@ pub async fn mcp_list_groups(state: State<'_, SqliteDbState>) -> Result<Vec<McpG
 /// Create or update a managed group. Renaming an existing group also moves
 /// every server whose `user_group` matched the old name to the new name so the
 /// name-based membership follows the entity.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_save_group<R: Runtime>(
     app: AppHandle<R>,
@@ -886,7 +886,7 @@ pub async fn mcp_save_group<R: Runtime>(
 
 /// Delete a managed group. Servers keep their own config but fall back to
 /// ungrouped when their `user_group` matched the deleted name.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_delete_group<R: Runtime>(
     app: AppHandle<R>,
@@ -927,7 +927,7 @@ pub async fn mcp_delete_group<R: Runtime>(
 // ==================== Sync Operations ====================
 
 /// Sync all enabled servers to a specific tool
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_sync_to_tool<R: Runtime>(
     app: AppHandle<R>,
@@ -991,7 +991,7 @@ pub async fn mcp_sync_to_tool<R: Runtime>(
 }
 
 /// Sync all servers to all enabled tools
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_sync_all<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, SqliteDbState>,
@@ -1086,7 +1086,7 @@ async fn mcp_sync_all_internal<R: Runtime>(
 /// sync targets come from the CCS `enabled_*` markers instead of the shared
 /// `enabledTools` selection. Servers with no marker are imported without any tool
 /// enabled.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_import_from_tool<R: Runtime>(
     app: AppHandle<R>,
@@ -1290,7 +1290,7 @@ pub async fn mcp_import_from_tool<R: Runtime>(
 // ==================== Tools API ====================
 
 /// Get all tools that support MCP
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_get_tools(state: State<'_, SqliteDbState>) -> Result<Vec<RuntimeToolDto>, String> {
     let custom_tools = custom_store::get_custom_tools(&state)
         .await
@@ -1309,7 +1309,7 @@ pub async fn mcp_get_tools(state: State<'_, SqliteDbState>) -> Result<Vec<Runtim
 }
 
 /// Scan all installed MCP tools and return discovered servers (excluding already imported ones)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_scan_servers(state: State<'_, SqliteDbState>) -> Result<McpScanResultDto, String> {
     // Add 30 second timeout to prevent hanging
     match tokio::time::timeout(
@@ -1474,14 +1474,14 @@ async fn mcp_scan_servers_inner(state: &SqliteDbState) -> Result<McpScanResultDt
 // ==================== Preferences ====================
 
 /// Get MCP show in tray setting
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_get_show_in_tray(state: State<'_, SqliteDbState>) -> Result<bool, String> {
     let prefs = mcp_store::get_mcp_preferences(&state).await?;
     Ok(prefs.show_in_tray)
 }
 
 /// Set MCP show in tray setting
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_set_show_in_tray(
     state: State<'_, SqliteDbState>,
     enabled: bool,
@@ -1493,7 +1493,7 @@ pub async fn mcp_set_show_in_tray(
 }
 
 /// Get MCP preferred tools
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_get_preferred_tools(
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<String>, String> {
@@ -1502,7 +1502,7 @@ pub async fn mcp_get_preferred_tools(
 }
 
 /// Set MCP preferred tools
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_set_preferred_tools(
     state: State<'_, SqliteDbState>,
     tools: Vec<String>,
@@ -1514,7 +1514,7 @@ pub async fn mcp_set_preferred_tools(
 }
 
 /// Get whether MCP card add-more menus are limited to preferred tools.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_get_limit_add_more_to_preferred_tools(
     state: State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
@@ -1523,7 +1523,7 @@ pub async fn mcp_get_limit_add_more_to_preferred_tools(
 }
 
 /// Set whether MCP card add-more menus are limited to preferred tools.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_set_limit_add_more_to_preferred_tools(
     state: State<'_, SqliteDbState>,
     enabled: bool,
@@ -1535,7 +1535,7 @@ pub async fn mcp_set_limit_add_more_to_preferred_tools(
 }
 
 /// Get sync disabled to opencode setting
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_get_sync_disabled_to_opencode(
     state: State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
@@ -1546,7 +1546,7 @@ pub async fn mcp_get_sync_disabled_to_opencode(
 /// Set sync disabled to opencode setting
 /// When toggled ON: sync all unlinked MCP servers to opencode with enabled=false
 /// When toggled OFF: remove disabled entries from opencode config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_set_sync_disabled_to_opencode<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, SqliteDbState>,
@@ -1658,7 +1658,7 @@ async fn cleanup_opencode_disabled(
 // ==================== Custom Tool Management ====================
 
 /// Add or update a custom tool with MCP fields (preserves existing Skills fields)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_add_custom_tool(
     state: State<'_, SqliteDbState>,
@@ -1727,7 +1727,7 @@ pub async fn mcp_add_custom_tool(
 }
 
 /// Remove a custom tool (only if it has no Skills fields, otherwise just clear MCP fields)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_remove_custom_tool(
     state: State<'_, SqliteDbState>,
     key: String,
@@ -1762,7 +1762,7 @@ pub async fn mcp_remove_custom_tool(
 // ==================== Favorite MCP ====================
 
 /// List all favorite MCPs
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_list_favorites(
     state: State<'_, SqliteDbState>,
 ) -> Result<Vec<FavoriteMcpDto>, String> {
@@ -1785,7 +1785,7 @@ pub async fn mcp_list_favorites(
 }
 
 /// Create or update a favorite MCP (upsert by name)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_upsert_favorite(
     state: State<'_, SqliteDbState>,
     input: FavoriteMcpInput,
@@ -1839,7 +1839,7 @@ pub async fn mcp_upsert_favorite(
 }
 
 /// Delete a favorite MCP
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(non_snake_case)]
 pub async fn mcp_delete_favorite(
     state: State<'_, SqliteDbState>,
@@ -1887,7 +1887,7 @@ const DEFAULT_FAVORITE_MCP_PRESETS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn mcp_init_default_favorites(state: State<'_, SqliteDbState>) -> Result<usize, String> {
     let prefs = mcp_store::get_mcp_preferences(&state).await?;
     let now = now_ms();

@@ -636,7 +636,7 @@ where
     let display_path_owned = display_path.to_string();
     match tokio::time::timeout(
         MEMORIES_FILE_IO_TIMEOUT,
-        tauri::async_runtime::spawn_blocking(operation),
+        crate::host::async_runtime::spawn_blocking(operation),
     )
     .await
     {
@@ -655,9 +655,9 @@ where
 // Tauri commands
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_memories(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
     relative_path: Option<String>,
 ) -> Result<CodexMemoriesListResult, String> {
@@ -693,9 +693,9 @@ pub async fn list_codex_memories(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_codex_memory_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
     relative_path: String,
 ) -> Result<CodexMemoryFileContent, String> {
@@ -712,9 +712,9 @@ pub async fn read_codex_memory_file(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn write_codex_memory_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
     relative_path: String,
     content: String,
@@ -738,9 +738,9 @@ pub async fn write_codex_memory_file(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn rename_codex_memory_entry(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
     relative_path: String,
     new_name: String,
@@ -758,9 +758,9 @@ pub async fn rename_codex_memory_entry(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codex_memory_entries(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
     relative_paths: Vec<String>,
 ) -> Result<(), String> {
@@ -777,9 +777,9 @@ pub async fn delete_codex_memory_entries(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clear_codex_memories(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -795,9 +795,9 @@ pub async fn clear_codex_memories(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_codex_memories_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     source_mode: Option<String>,
 ) -> Result<(), String> {
     let db = state.db();

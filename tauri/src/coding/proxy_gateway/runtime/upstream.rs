@@ -102,7 +102,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use crate::host::Emitter;
 use uuid::Uuid;
 
 const ONE_M_CONTEXT_MARKER: &str = "[1m]";
@@ -1726,6 +1726,121 @@ fn local_openai_models_aggregate_unsupported_response(
     response
 }
 
+fn server_fail_closed_error(status: u16, error: &str, message: &str) -> DebugHttpResponse {
+    let mut response = json_response(
+        status,
+        status_text_for(status),
+        json!({ "error": error, "message": message }),
+        "gateway_access",
+        None,
+        message,
+    );
+    response.error_category = Some(error.to_string());
+    response
+}
+
+/// Paths that stay reachable without an API key in server fail-closed mode:
+/// `/health` and GET/HEAD probe endpoints only.
+fn is_unauthenticated_probe_request(request: &DebugHttpRequest) -> bool {
+    let (path, _) = split_request_target(&request.path);
+    if path == "/health" {
+        return true;
+    }
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    if match_plugin_route(&request.path)
+        .is_some_and(|route| route.kind == PluginRouteKind::Probe)
+    {
+        return true;
+    }
+    if match_agent_route(&request.path)
+        .is_some_and(|route| route.kind == AgentRouteKind::Probe)
+    {
+        return true;
+    }
+    match_gateway_route(&request.path).is_some_and(|route| {
+        is_cli_route_probe(request, &route) || is_gateway_hello_probe(request, &route)
+    })
+}
+
+/// Server-mode guard for every non-local gateway request.
+///
+/// When [`super::set_server_fail_closed`] is enabled and the effective peer is
+/// non-local (including a loopback connection whose verified internal peer
+/// header supplies a remote address), every inference, catalog and MCP route
+/// requires auth to be enabled, a valid API key, the global source allowlist
+/// and the key's own IP allowlist. Missing or invalid keys are always 401
+/// `invalid_api_key`; IP allowlist failures are 403 `api_key_ip_forbidden`.
+pub(super) fn authorize_server_fail_closed_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> Result<(), DebugHttpResponse> {
+    authorize_server_fail_closed_request_with_mode(
+        super::server_fail_closed(),
+        request,
+        context,
+        options,
+    )
+}
+
+pub(super) fn authorize_server_fail_closed_request_with_mode(
+    fail_closed: bool,
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> Result<(), DebugHttpResponse> {
+    if !fail_closed || options.is_loopback_peer {
+        return Ok(());
+    }
+    if is_unauthenticated_probe_request(request) {
+        return Ok(());
+    }
+    let invalid_key_message = "A valid plugin API key is required for this endpoint.";
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Err(server_fail_closed_error(
+            401,
+            "invalid_api_key",
+            invalid_key_message,
+        ));
+    };
+    let api_keys = manager.api_keys();
+    if !api_keys.auth_enabled() {
+        return Err(server_fail_closed_error(
+            401,
+            "invalid_api_key",
+            invalid_key_message,
+        ));
+    }
+    let (_, query) = split_request_target(&request.path);
+    let key = match api_keys.authenticate(&request.headers, query.as_deref()) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(_) => {
+            return Err(server_fail_closed_error(
+                401,
+                "invalid_api_key",
+                invalid_key_message,
+            ));
+        }
+    };
+    if !api_keys.allows_global_peer(options.peer_ip) {
+        return Err(server_fail_closed_error(
+            403,
+            "api_key_ip_forbidden",
+            "This source address is not allowed to use the gateway.",
+        ));
+    }
+    if !key.allowed_ips.is_empty() && !options.peer_ip.is_some_and(|ip| key.allows_ip(ip)) {
+        return Err(server_fail_closed_error(
+            403,
+            "api_key_ip_forbidden",
+            "This API key is not allowed to connect from this IP address.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn route_request_with_options(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
@@ -1757,12 +1872,16 @@ async fn route_request_with_options_inner(
         );
     }
 
+    if let Err(response) = authorize_server_fail_closed_request(request, context, options) {
+        return response;
+    }
+
     // The plugin tools MCP server is served by the gateway itself: no
     // provider routing, no token accounting, just the JSON-RPC reply.
     if request_path == crate::plugins::tools_mcp::MCP_PATH
         || request_path == crate::plugins::tools_mcp::MCP_ALIAS_PATH
     {
-        return route_plugin_tools_mcp(request, context, options.is_loopback_peer).await;
+        return route_plugin_tools_mcp(request, context, options).await;
     }
 
     if let Some(plugin_route) = match_plugin_route(&request.path) {
@@ -1787,7 +1906,10 @@ async fn route_request_with_options_inner(
     // Non-local connections may only reach `/health` and the authenticated
     // `/plugin/*` routes. Every provider route is loopback-only: it forwards
     // to a stored vendor credential and must never be exposed to the LAN.
-    if !options.is_loopback_peer {
+    // In server fail-closed mode the authenticated caller already passed the
+    // API key and IP allowlist checks above, so all gateway routes are
+    // reachable; desktop builds keep provider routes loopback-only.
+    if !options.is_loopback_peer && !super::server_fail_closed() {
         let mut response = json_response(
             403,
             "Forbidden",
@@ -2315,9 +2437,9 @@ fn provider_backs_model_route_target(
 async fn route_plugin_tools_mcp(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
-    is_loopback_peer: bool,
+    options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
-    if !is_loopback_peer {
+    if !options.is_loopback_peer && !super::server_fail_closed() {
         return json_response(
             403,
             "Forbidden",
@@ -2522,8 +2644,11 @@ async fn route_plugin_request(
     let mut route = plugin_gateway_route(plugin_route);
     // Non-local connections are served only by the plugin routes, and only
     // while plugin API key authentication is on. The global source allowlist
-    // applies to every route including the unauthenticated probes.
-    if !options.is_loopback_peer {
+    // applies to every route; server fail-closed mode exempts GET/HEAD probes.
+    let server_mode_probe = plugin_route.kind == PluginRouteKind::Probe
+        && matches!(request.method.as_str(), "GET" | "HEAD")
+        && super::server_fail_closed();
+    if !options.is_loopback_peer && !server_mode_probe {
         let Some(manager) = context.plugin_manager.as_ref() else {
             return plugin_denied_response(
                 &route,
@@ -20394,6 +20519,7 @@ fn should_skip_forwarded_request_header(name: &str) -> bool {
         "x-magpie-account",
         "x-magpie-session",
         "x-ai-toolbox-host-token",
+        "x-ai-toolbox-internal-peer",
     ]
     .iter()
     .any(|skip| name.eq_ignore_ascii_case(skip))
@@ -26248,7 +26374,7 @@ data: {data}\r\n\r\n"
             .to_vec()),
         ]));
         let mut converted = convert_ollama_ndjson_stream_to_openai_chat_sse(stream);
-        let chunks = tauri::async_runtime::block_on(async move {
+        let chunks = crate::host::async_runtime::block_on(async move {
             let mut chunks = Vec::new();
             while let Some(chunk) = converted.next().await {
                 chunks.push(String::from_utf8(chunk.unwrap()).unwrap());
@@ -27675,7 +27801,7 @@ data: {data}\r\n\r\n"
             .as_bytes()
             .to_vec())]));
         let (raw, body) =
-            tauri::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
+            crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
                 .expect("aggregate responses sse");
         let value: Value = serde_json::from_slice(&body).unwrap();
 
@@ -27699,7 +27825,7 @@ data: {data}\r\n\r\n"
             .as_bytes()
             .to_vec())]));
         let error =
-            tauri::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
+            crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
                 .expect_err("missing Responses terminal event must fail closed");
 
         assert_eq!(error.kind, GatewayFailureKind::Connection);
@@ -27718,7 +27844,7 @@ data: {data}\r\n\r\n"
             .as_bytes()
             .to_vec())]));
         let (_, body) =
-            tauri::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
+            crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
                 .expect("aggregate responses sse");
         let value: Value = serde_json::from_slice(&body).unwrap();
 
@@ -27753,7 +27879,7 @@ data: {data}\r\n\r\n"
                 .as_bytes()
                 .to_vec())]));
             let (_, body) =
-                tauri::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
+                crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
                     .expect("aggregate incomplete Responses SSE");
             let value: Value = serde_json::from_slice(&body).unwrap();
 
@@ -33217,7 +33343,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             let mut request = debug_request(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
             request.path = path.to_string();
 
-            let denied = tauri::async_runtime::block_on(route_request_with_options(
+            let denied = crate::host::async_runtime::block_on(route_request_with_options(
                 &request,
                 &context,
                 &GatewayRequestOptions {
@@ -33235,7 +33361,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
             // A loopback peer reaches the handler; without a plugin runtime it
             // answers 503, but never the loopback-only rejection.
-            let allowed = tauri::async_runtime::block_on(route_request_with_options(
+            let allowed = crate::host::async_runtime::block_on(route_request_with_options(
                 &request,
                 &context,
                 &GatewayRequestOptions::default(),
@@ -33328,7 +33454,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         )
         .unwrap();
         let manager = crate::plugins::PluginManager::new(plugin_db, root.join("app-data"));
-        tauri::async_runtime::block_on(manager.middleware().reload());
+        crate::host::async_runtime::block_on(manager.middleware().reload());
         manager
     }
 
@@ -33336,7 +33462,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let middleware = manager.middleware().clone();
         let info = RequestInfo::default();
         let state = MiddlewareState::new();
-        tauri::async_runtime::block_on(middleware.open_event_session(&info, &state))
+        crate::host::async_runtime::block_on(middleware.open_event_session(&info, &state))
             .expect("event session")
     }
 
@@ -33364,7 +33490,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let middleware = manager.middleware().clone();
         let info = RequestInfo::default();
         let state = MiddlewareState::new();
-        let selected = tauri::async_runtime::block_on(account_after_middleware(
+        let selected = crate::host::async_runtime::block_on(account_after_middleware(
             &manager,
             &middleware,
             &reference,
@@ -33404,7 +33530,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let middleware = manager.middleware().clone();
         let info = RequestInfo::default();
         let state = MiddlewareState::new();
-        let selected = tauri::async_runtime::block_on(account_after_middleware(
+        let selected = crate::host::async_runtime::block_on(account_after_middleware(
             &manager,
             &middleware,
             &reference,
@@ -33430,7 +33556,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             model: "m".to_string(),
             switched: Arc::new(Mutex::new(None)),
         };
-        assert!(tauri::async_runtime::block_on(
+        assert!(crate::host::async_runtime::block_on(
             guard.allows("rotated".to_string())
         ));
         // The response reports the account that actually served the request.
@@ -33451,7 +33577,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         // OpenAI Chat / Gemini frames carry no `event:` line.
         let frame = b"data: {\"a\":1}\n\n";
         let output =
-            tauri::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
+            crate::host::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "data: {\"replaced\":true}\n\n"
@@ -33468,7 +33594,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let session = gateway_event_session(&manager);
         let frame = b"event: content_block_delta\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\n";
         let output =
-            tauri::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
+            crate::host::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "event: content_block_delta\r\nid: 7\r\ndata: {\"replaced\":true}\r\n\r\n"
@@ -33476,12 +33602,12 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         // A sentinel payload and a multi-line payload are never rewritten.
         let done = b"data: [DONE]\n\n";
         assert_eq!(
-            tauri::async_runtime::block_on(rewrite_sse_frame(&session, done)).unwrap(),
+            crate::host::async_runtime::block_on(rewrite_sse_frame(&session, done)).unwrap(),
             done.to_vec()
         );
         let multiline = b"data: {\"a\":\ndata: 1}\n\n";
         assert_eq!(
-            tauri::async_runtime::block_on(rewrite_sse_frame(&session, multiline)).unwrap(),
+            crate::host::async_runtime::block_on(rewrite_sse_frame(&session, multiline)).unwrap(),
             multiline.to_vec()
         );
     }
@@ -33500,7 +33626,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         ];
         let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(chunks));
         let wrapped = sse_middleware_stream(stream, session);
-        let output = tauri::async_runtime::block_on(async { wrapped.collect::<Vec<_>>().await });
+        let output = crate::host::async_runtime::block_on(async { wrapped.collect::<Vec<_>>().await });
         let mut chunks = Vec::new();
         for chunk in output {
             chunks.push(chunk.expect("chunk"));
@@ -34411,7 +34537,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
 
-        let openai = tauri::async_runtime::block_on(route_request(
+        let openai = crate::host::async_runtime::block_on(route_request(
             &request_with_method("GET", &format!("/plugin/{channel_id}/v1/models")),
             &context,
         ));
@@ -34421,7 +34547,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         assert_eq!(body["data"][0]["name"], "public-model");
         assert_eq!(body["data"][0]["owned_by"], channel_id.as_str());
 
-        let gemini = tauri::async_runtime::block_on(route_request(
+        let gemini = crate::host::async_runtime::block_on(route_request(
             &request_with_method("GET", &format!("/plugin/{channel_id}/v1beta/models")),
             &context,
         ));
@@ -34429,7 +34555,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let body: Value = serde_json::from_slice(&gemini.body).unwrap();
         assert_eq!(body["models"][0]["name"], "models/public-model");
 
-        let missing = tauri::async_runtime::block_on(route_request(
+        let missing = crate::host::async_runtime::block_on(route_request(
             &request_with_method("GET", "/plugin/custom-missing/v1/models"),
             &context,
         ));
@@ -34499,7 +34625,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         )));
 
         let body = br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#;
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path("POST", "/plugin/model-router/v1/chat/completions", body),
             &context,
         ));
@@ -34694,7 +34820,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
         let body = br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}]}"#;
 
-        let first = tauri::async_runtime::block_on(route_request(
+        let first = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path(
                 "POST",
                 &format!("/plugin/{channel_id}/v1/chat/completions"),
@@ -34704,7 +34830,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         ));
         assert_eq!(first.status_code, 200, "{:?}", first.body);
 
-        let second = tauri::async_runtime::block_on(route_request(
+        let second = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path(
                 "POST",
                 &format!("/plugin/{channel_id}/v1/chat/completions"),
@@ -34747,7 +34873,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path(
                 "POST",
                 &format!("/plugin/{channel_id}/v1/chat/completions"),
@@ -34833,7 +34959,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         // No plugin manager: this is the pure zero-Bun custom-channel path.
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path(
                 "POST",
                 &format!("/plugin/{channel_id}/v1/chat/completions"),
@@ -34908,7 +35034,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         .id;
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path(
                 "POST",
                 &format!("/plugin/{channel_id}/v1/messages"),
@@ -35035,7 +35161,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let channel_id = create_mapped_reasoning_custom_channel(&db, &base_url);
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path(
                 "POST",
                 &format!("/plugin/{channel_id}/v1/chat/completions"),
@@ -35101,7 +35227,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         // custom channel from SQLite and send over native HTTP.
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
         let body = br#"{"model":"public-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request_with_path("POST", "/anthropic/v1/messages", body),
             &context,
         ));
@@ -35967,7 +36093,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     fn magpie_models_reject_non_read_methods() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
-        let response = tauri::async_runtime::block_on(route_magpie_models_request(
+        let response = crate::host::async_runtime::block_on(route_magpie_models_request(
             &request_with_method("POST", "/v1/models"),
             &context,
             &GatewayRequestOptions::default(),
@@ -36020,7 +36146,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         for secret in ["secret-access-token", "secret-access-2", "secret-api-key"] {
             assert!(!text.contains(secret), "quota rows leaked {secret}");
         }
-        assert!(!tauri::async_runtime::block_on(manager.host().status()).running);
+        assert!(!crate::host::async_runtime::block_on(manager.host().status()).running);
     }
 
     #[test]
@@ -36150,7 +36276,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 headers: Vec::new(),
                 body: body.to_vec(),
             };
-            let response = tauri::async_runtime::block_on(route_magpie_compat_request(
+            let response = crate::host::async_runtime::block_on(route_magpie_compat_request(
                 &request,
                 &context,
                 &route,
@@ -36167,7 +36293,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         }
 
         let get_request = request_with_method("GET", "/v1/chat/completions");
-        let response = tauri::async_runtime::block_on(route_magpie_compat_request(
+        let response = crate::host::async_runtime::block_on(route_magpie_compat_request(
             &get_request,
             &context,
             &route,

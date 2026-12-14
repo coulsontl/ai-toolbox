@@ -45,8 +45,8 @@ impl StartupRecovery {
 /// Returns the recovery error message if the app booted into recovery mode,
 /// otherwise `None` (normal boot). The frontend uses this to decide whether
 /// to render the recovery update screen or the normal app.
-#[tauri::command]
-pub fn get_startup_recovery(state: tauri::State<'_, StartupRecovery>) -> Option<String> {
+#[ai_toolbox_rpc_macros::command]
+pub fn get_startup_recovery(state: crate::host::State<'_, StartupRecovery>) -> Option<String> {
     state.message.lock().ok().and_then(|m| m.clone())
 }
 
@@ -54,8 +54,15 @@ pub fn get_startup_recovery(state: tauri::State<'_, StartupRecovery>) -> Option<
 /// failed auto-update). Mirrors `tray::request_app_exit`: sets the
 /// `APP_EXIT_REQUESTED` flag so shutdown hooks treat it as a user-requested
 /// exit, then `app.exit(0)`.
-#[tauri::command]
-pub fn exit_app(app: tauri::AppHandle) {
+#[ai_toolbox_rpc_macros::command]
+pub fn exit_app(app: crate::host::AppHandle) {
     crate::APP_EXIT_REQUESTED.store(true, Ordering::SeqCst);
-    app.exit(0);
+    #[cfg(feature = "desktop")]
+    {
+        app.exit(0);
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = app;
+    }
 }

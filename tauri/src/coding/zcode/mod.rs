@@ -6,6 +6,7 @@ pub mod oauth_login;
 pub mod official_accounts;
 pub mod projection;
 pub mod templates;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 

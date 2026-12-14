@@ -9,7 +9,7 @@
 use chrono::Local;
 use serde_json::json;
 use std::path::PathBuf;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use super::constants;
 use super::types::{OmoNativePromptConfig, OmoNativePromptConfigContent, OmoNativePromptConfigInput};
@@ -34,7 +34,7 @@ async fn get_prompt_path_async(db: &SqliteDbState) -> Result<PathBuf, String> {
     Ok(location.host_path.join(constants::OMO_NATIVE_PROMPT_FILE))
 }
 
-fn emit_config_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_config_changed<R: crate::host::Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "omo_native");
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-omo-native", ());
@@ -97,9 +97,9 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&path, content, PRODUCT_NAME)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmoNativePromptConfig>, String> {
     let db = state.db();
     let mut prompts = db.with_conn(|conn| {
@@ -118,10 +118,10 @@ pub async fn list_omo_native_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_omo_native_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativePromptConfigInput,
 ) -> Result<OmoNativePromptConfig, String> {
     let db = state.db();
@@ -157,10 +157,10 @@ pub async fn create_omo_native_prompt_config(
     })))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_omo_native_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativePromptConfigInput,
 ) -> Result<OmoNativePromptConfig, String> {
     let config_id = input
@@ -188,10 +188,10 @@ pub async fn update_omo_native_prompt_config(
         .ok_or_else(|| format!("Prompt config '{}' not found after update", config_id))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omo_native_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // 只删数据库记录，保留磁盘上的 `AGENTS.md`——与其余 CLI 一致：
@@ -202,10 +202,10 @@ pub async fn delete_omo_native_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_omo_native_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_omo_native_prompt_config_internal(&state.db(), &config_id).await?;
@@ -213,15 +213,15 @@ pub async fn apply_omo_native_prompt_config(
     Ok(())
 }
 
-/// 托盘用的版本：接受泛型 `AppHandle<R>`（`#[tauri::command]` 只收具体的
+/// 托盘用的版本：接受泛型 `AppHandle<R>`（`#[ai_toolbox_rpc_macros::command]` 只收具体的
 /// `AppHandle`，托盘那边拿到的是 `AppHandle<R>`）。写盘逻辑与命令版共用。
-pub async fn apply_omo_native_prompt_config_from_tray<R: tauri::Runtime>(
+pub async fn apply_omo_native_prompt_config_from_tray<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_omo_native_prompt_config_internal(db, config_id).await?;
-    let _ = tauri::Emitter::emit(app, "config-changed", "omo_native");
+    let _ = crate::host::Emitter::emit(app, "config-changed", "omo_native");
     Ok(())
 }
 
@@ -256,10 +256,10 @@ async fn apply_omo_native_prompt_config_internal(
 }
 
 /// 停用已应用的预设：清掉全部 applied 标记并清空运行时文件，记录本身保留。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_omo_native_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -274,10 +274,10 @@ pub async fn disable_omo_native_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_omo_native_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -297,10 +297,10 @@ pub async fn reorder_omo_native_prompt_configs(
 }
 
 /// 把本地 `AGENTS.md` 收编成一条预设并立即应用。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativePromptConfigInput,
 ) -> Result<OmoNativePromptConfig, String> {
     let db = state.db();

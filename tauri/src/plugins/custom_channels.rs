@@ -19,7 +19,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tauri::{AppHandle, Emitter, State};
+use crate::host::{AppHandle, Emitter, State};
 
 use crate::coding::open_code::models_api::{
     self, ApiType, ConnectivityApiFormat, ConnectivityTestRequest, FetchModelsRequest,
@@ -3237,15 +3237,15 @@ fn detect_probe_headers(
 
 // ---- Tauri commands ---------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_custom_channels(
     db: State<'_, SqliteDbState>,
 ) -> Result<Vec<CustomChannelView>, String> {
     list_custom_channel_views(db.inner())
 }
 
-#[tauri::command]
-pub fn plugins_create_custom_channel<R: tauri::Runtime>(
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_create_custom_channel<R: crate::host::Runtime>(
     app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     input: CustomChannelCreateInput,
@@ -3256,8 +3256,8 @@ pub fn plugins_create_custom_channel<R: tauri::Runtime>(
     Ok(view)
 }
 
-#[tauri::command]
-pub fn plugins_update_custom_channel<R: tauri::Runtime>(
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_update_custom_channel<R: crate::host::Runtime>(
     app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     input: CustomChannelUpdateInput,
@@ -3268,8 +3268,8 @@ pub fn plugins_update_custom_channel<R: tauri::Runtime>(
     Ok(view)
 }
 
-#[tauri::command]
-pub fn plugins_delete_custom_channel<R: tauri::Runtime>(
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_delete_custom_channel<R: crate::host::Runtime>(
     app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     id: String,
@@ -3280,7 +3280,7 @@ pub fn plugins_delete_custom_channel<R: tauri::Runtime>(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_fetch_custom_channel_models(
     db: State<'_, SqliteDbState>,
     input: FetchCustomChannelModelsInput,
@@ -3288,8 +3288,8 @@ pub async fn plugins_fetch_custom_channel_models(
     fetch_custom_channel_models(db.inner(), input).await
 }
 
-#[tauri::command]
-pub async fn plugins_sync_custom_channel_models<R: tauri::Runtime>(
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_sync_custom_channel_models<R: crate::host::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, PluginManagerState>,
     input: SyncCustomChannelModelsInput,
@@ -3302,7 +3302,7 @@ pub async fn plugins_sync_custom_channel_models<R: tauri::Runtime>(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_test_custom_channel_model(
     db: State<'_, SqliteDbState>,
     manager: State<'_, PluginManagerState>,
@@ -3311,7 +3311,7 @@ pub async fn plugins_test_custom_channel_model(
     test_custom_channel_model(db.inner(), Some(manager.paths()), input).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_detect_custom_channel_endpoints(
     db: State<'_, SqliteDbState>,
     input: DetectCustomChannelEndpointsInput,

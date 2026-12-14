@@ -6,6 +6,7 @@ pub mod plugin_metadata_sync;
 pub mod plugin_state;
 pub mod plugin_types;
 pub mod settings_merge;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 

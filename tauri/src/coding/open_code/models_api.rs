@@ -625,9 +625,9 @@ fn append_google_native_key(url: String, api_key: Option<&str>) -> String {
 }
 
 /// Fetch models list from provider API
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_provider_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: FetchModelsRequest,
 ) -> Result<FetchModelsResponse, String> {
     fetch_provider_models_with_db(state.inner(), request).await
@@ -1887,9 +1887,9 @@ pub(crate) async fn run_connectivity_test_for_model_with_transforms(
     result
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn test_provider_model_connectivity(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ConnectivityTestRequest,
 ) -> Result<ConnectivityTestResponse, String> {
     let timeout_secs = request.timeout_secs.unwrap_or(30);

@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 use walkdir::WalkDir;
 
 mod antigravity;
@@ -507,7 +507,7 @@ pub fn start_rebuild_with_plugins(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         claim_rebuild_slot(&mut task)?;
     }
-    let app_handle = tauri::async_runtime::spawn(async move {
+    let app_handle = crate::host::async_runtime::spawn(async move {
         // A panic must still free the single slot: `claim_rebuild_slot` only
         // accepts a finished progress record, and nothing else would ever
         // write one, so an unwind here would keep the slot claimed until the
@@ -608,7 +608,7 @@ pub async fn rebuild_session_usage_with_plugins(
     let sources = {
         let db = db.clone();
         let cli_keys = cli_keys.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::host::async_runtime::spawn_blocking(move || {
             let mut scan_keys = cli_keys;
             // Rebuilding `qoder_ide` / `qoder_ide_cn` alone must also rescan
             // the shared `.qoder/projects` (and `logs/runs`) tree because
@@ -638,7 +638,7 @@ pub async fn rebuild_session_usage_with_plugins(
     let result = {
         let db = db.clone();
         let now = Utc::now().timestamp();
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::host::async_runtime::spawn_blocking(move || {
             rebuild_sources_with_plugins(&db, &sources, &cli_keys, now, plugins.as_ref())
         })
         .await
@@ -1102,7 +1102,7 @@ async fn import_session_usage_core(
         let db = db.clone();
         let plugins = plugins.clone();
         let cli_keys = cli_keys.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        crate::host::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let sources = match sources_override {
                 Some(sources) => sources,
                 None => cli_keys
@@ -1213,7 +1213,7 @@ async fn collect_and_commit_plugin_agents(
             let db = db.clone();
             let agent = prepared.agent.clone();
             let plugins = plugins.cloned();
-            tauri::async_runtime::spawn_blocking(move || {
+            crate::host::async_runtime::spawn_blocking(move || {
                 // Re-prepare after acquiring `plugin_agent_sync_mutex` so a
                 // manual sync that waited behind an earlier collection starts
                 // from the watermark that just committed.
@@ -1261,7 +1261,7 @@ async fn collect_and_commit_plugin_agents(
         let agent_id = prepared.agent.id.clone();
         let committed = {
             let db = db.clone();
-            tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            crate::host::async_runtime::spawn_blocking(move || -> Result<_, String> {
                 let mut states = load_states(&db)?;
                 let mut claimed_proxies = claimed_proxies_from_states(&states);
                 let mut changes = GatewaySessionUsageImportResult::default();
@@ -1299,8 +1299,8 @@ async fn collect_and_commit_plugin_agents(
     result
 }
 
-pub fn start(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
+pub fn start(app: crate::host::AppHandle) {
+    crate::host::async_runtime::spawn(async move {
         let notify = schedule_notify();
         // Sync once right away (the previous `interval.tick()` semantics), then
         // wait for the configured interval, re-reading it every round so a
@@ -1335,7 +1335,7 @@ pub fn start(app: tauri::AppHandle) {
 }
 
 pub(super) fn notify_usage_changed(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     result: &GatewaySessionUsageImportResult,
 ) {
     let changed = result

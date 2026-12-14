@@ -104,9 +104,9 @@ async fn resolve_context(db: &SqliteDbState) -> Result<PiExtensionContext, Strin
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_pi_extensions(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<PiExtensionListResult, String> {
     let db = state.db();
     let context = resolve_context(&db).await?;
@@ -129,10 +129,10 @@ pub async fn list_pi_extensions(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn install_pi_extension(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiExtensionInstallInput,
 ) -> Result<PiExtensionCommandResult, String> {
     let db = state.db();
@@ -154,10 +154,10 @@ pub async fn install_pi_extension(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn uninstall_pi_extension(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiExtensionActionInput,
 ) -> Result<PiExtensionCommandResult, String> {
     let db = state.db();
@@ -182,10 +182,10 @@ pub async fn uninstall_pi_extension(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_pi_extensions(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: Option<PiExtensionUpdateInput>,
 ) -> Result<PiExtensionCommandResult, String> {
     let db = state.db();
@@ -208,10 +208,10 @@ pub async fn update_pi_extensions(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_pi_extension_enabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: PiExtensionEnabledInput,
 ) -> Result<(), String> {
     let db = state.db();

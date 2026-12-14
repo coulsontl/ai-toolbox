@@ -589,7 +589,7 @@ pub(crate) fn bundled_preset_model_ids() -> Vec<String> {
 // ============================================================================
 
 /// Load preset models: local cache first, then bundled defaults as fallback.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn load_cached_preset_models() -> Result<Option<Value>, String> {
     // Try local cache first
     if let Some(data) = read_cache_file() {
@@ -603,9 +603,9 @@ pub fn load_cached_preset_models() -> Result<Option<Value>, String> {
 
 /// Fetch preset models JSON from a remote URL, save to local cache,
 /// and return the data to the frontend.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_remote_preset_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     url: String,
 ) -> Result<Value, String> {
     let client = http_client::client_with_timeout(&state, 30).await?;

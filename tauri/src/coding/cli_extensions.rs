@@ -22,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 use tokio::process::Command;
 
 use crate::coding::cli_resolver::{apply_create_no_window_tokio, build_local_tokio_command};
@@ -1896,7 +1896,7 @@ pub async fn list_cli_extensions(
 
 pub async fn install_cli_extension(
     spec: &CliExtensionSpec,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     payload: &str,
     program: &ResolvedCliProgram,
     runtime_location: &RuntimeLocationInfo,
@@ -1920,7 +1920,7 @@ pub async fn install_cli_extension(
 
 pub async fn uninstall_cli_extension(
     spec: &CliExtensionSpec,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     payload: &str,
     program: &ResolvedCliProgram,
     runtime_location: &RuntimeLocationInfo,
@@ -1961,7 +1961,7 @@ pub async fn uninstall_cli_extension(
 
 pub async fn update_cli_extensions(
     spec: &CliExtensionSpec,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     payload: &str,
     program: &ResolvedCliProgram,
     runtime_location: &RuntimeLocationInfo,
@@ -2010,7 +2010,7 @@ pub async fn update_cli_extensions(
 /// 编辑的运行时根 settings 里。
 pub async fn set_cli_extension_enabled(
     spec: &CliExtensionSpec,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     payload: &str,
     settings_path: &Path,
     input: &CliExtensionEnabledInput,
@@ -2085,7 +2085,7 @@ fn write_settings_object(path: &Path, value: &Value) -> Result<(), String> {
         .map_err(|error| format!("Failed to write {}: {error}", path.display()))
 }
 
-fn emit_extensions_changed(spec: &CliExtensionSpec, app: &tauri::AppHandle, payload: &str) {
+fn emit_extensions_changed(spec: &CliExtensionSpec, app: &crate::host::AppHandle, payload: &str) {
     let _ = app.emit("config-changed", payload);
     // settings.json 是 WSL/SSH 的文件映射，不请求同步就会让远端留着旧配置。
     let _ = app.emit(spec.wsl_sync_event, ());

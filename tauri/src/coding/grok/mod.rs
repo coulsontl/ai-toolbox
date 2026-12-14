@@ -3,6 +3,7 @@ pub mod commands;
 pub mod constants;
 pub mod official_accounts;
 pub mod plugin_ops;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 

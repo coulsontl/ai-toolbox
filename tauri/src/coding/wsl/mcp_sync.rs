@@ -7,7 +7,7 @@
 use log::info;
 use serde_json::Value;
 use std::collections::HashSet;
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 
 use super::adapter;
 use super::commands::{resolve_dynamic_paths_with_db, sync_file_mapping_preserving_host_local};
@@ -20,7 +20,7 @@ use crate::db::helpers::{db_get, db_list};
 use crate::db::schema::{DbTable, SyncEntityKind};
 use crate::SqliteDbState;
 
-/// Read WSL sync config directly from database (without tauri::State wrapper)
+/// Read WSL sync config directly from database (without crate::host::State wrapper)
 async fn get_wsl_config(state: &SqliteDbState) -> Result<WSLSyncConfig, String> {
     let db = state.db();
     let record = db.with_conn(|conn| db_get(conn, DbTable::SyncEntity(SyncEntityKind::WslConfig), "config"))?;

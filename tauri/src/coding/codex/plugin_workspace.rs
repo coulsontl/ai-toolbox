@@ -436,7 +436,7 @@ async fn clone_remote_git(
             };
             let url_owned = url.to_string();
             let cache_owned = cache_dir.to_path_buf();
-            let join_result = tauri::async_runtime::spawn_blocking(move || {
+            let join_result = crate::host::async_runtime::spawn_blocking(move || {
                 git_fetcher::set_proxy(proxy_mode);
                 git_fetcher::clone_or_pull(&url_owned, &cache_owned, None)
             })
@@ -541,7 +541,7 @@ async fn download_marketplace_json(
     // file_io-with-timeout rule used for Codex config reads.
     let write_result = tokio::time::timeout(
         Duration::from_secs(JSON_WRITE_TIMEOUT_SECS),
-        tauri::async_runtime::spawn_blocking(move || -> std::io::Result<()> {
+        crate::host::async_runtime::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir_path)?;
             std::fs::write(&target_path, body_bytes)
         }),

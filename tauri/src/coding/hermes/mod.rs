@@ -7,12 +7,13 @@
 pub mod adapter;
 pub mod commands;
 pub mod constants;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 pub mod web_ui;
 
 // NOTE: tray_support is intentionally NOT glob-reexported. Its
 // `apply_hermes_prompt_config` would collide with the same-name
-// `#[tauri::command]` in commands. Access it via `hermes::tray_support::*`
+// `#[ai_toolbox_rpc_macros::command]` in commands. Access it via `hermes::tray_support::*`
 // (same convention as pi/oh_my_pi).
 pub use commands::*;

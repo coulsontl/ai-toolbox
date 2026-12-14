@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use hyper::Method;
 use serde_json::{Map, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -247,7 +247,7 @@ fn parse_limit(object: &Map<String, Value>) -> ApiResult<Option<usize>> {
 
 // ---- Shared helpers ---------------------------------------------------------
 
-fn manager_state(context: &ServerContext) -> tauri::State<'_, PluginManagerState> {
+fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
 }
 

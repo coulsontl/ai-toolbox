@@ -542,13 +542,21 @@ pub fn detect_clipboard_for_flow(flow_id: &str) -> Result<Option<String>, String
     let Some(state) = state else {
         return Ok(None);
     };
-    let Ok(mut clipboard) = arboard::Clipboard::new() else {
-        return Ok(None);
-    };
-    let Ok(text) = clipboard.get_text() else {
-        return Ok(None);
-    };
-    Ok(validate_callback_url(&state, &text))
+    #[cfg(feature = "desktop")]
+    {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return Ok(None);
+        };
+        let Ok(text) = clipboard.get_text() else {
+            return Ok(None);
+        };
+        Ok(validate_callback_url(&state, &text))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = state;
+        Ok(None)
+    }
 }
 
 pub async fn cancel_login(flow_id: &str) -> Result<bool, String> {
@@ -578,7 +586,10 @@ pub async fn cancel_pending_for_switch() {
     }
 }
 
-pub async fn reopen_login(flow_id: &str) -> Result<(), String> {
+pub async fn reopen_login(
+    app: &crate::host::AppHandle,
+    flow_id: &str,
+) -> Result<(), String> {
     let manager = login_manager();
     let _transition = manager.transition.lock().await;
     enum Reopen {
@@ -600,7 +611,7 @@ pub async fn reopen_login(flow_id: &str) -> Result<(), String> {
         }
     };
     match action {
-        Reopen::Url(url) => tauri_plugin_opener::open_url(&url, None::<&str>)
+        Reopen::Url(url) => crate::host::open_external_url(app, &url)
             .map_err(|error| format!("Failed to open the Antigravity sign-in page: {error}")),
         Reopen::Terminal(bin, proxy_url) => launch_terminal(&bin, proxy_url.as_deref()),
         Reopen::Desktop(target) => launch_desktop(target.as_deref()),

@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use crate::coding::open_code::models_api::{
     run_connectivity_test_for_model, ConnectivityApiFormat, ConnectivityTestRequest,
@@ -203,7 +203,7 @@ fn gateway_origin(gateway_state: &ProxyGatewayState) -> Result<(bool, Option<Str
     Ok((status.running, status.base_url))
 }
 
-fn emit_config_changed(app: &tauri::AppHandle) {
+fn emit_config_changed(app: &crate::host::AppHandle) {
     let _ = app.emit("config-changed", "window");
 }
 
@@ -605,9 +605,9 @@ pub(crate) fn save_agent_provider_internal(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_agents_list(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
 ) -> Result<AgentCliListDto, String> {
     let (agents, errors) = discover(&manager)?;
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
@@ -628,10 +628,10 @@ pub fn plugins_agents_list(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_agents_set_enabled(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     enabled: bool,
 ) -> Result<AgentCliInfo, String> {
@@ -652,10 +652,10 @@ pub fn plugins_agents_set_enabled(
 
 /// Install a built-in agent from the plugin market. Installing also enables
 /// it, so the top-level tab and the installed list appear immediately.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_agents_install(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<AgentCliInfo, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -677,10 +677,10 @@ pub fn plugins_agents_install(
 /// Uninstall a built-in agent. It returns to the market's uninstalled state,
 /// its tab disappears, but its providers, accounts and configuration stay on
 /// disk so reinstalling resumes where the user left off.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_agents_uninstall(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<(), String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -701,10 +701,10 @@ pub fn plugins_agents_uninstall(
 }
 
 /// Persist where the official-account card sits inside the provider list.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_agents_set_official_account_index(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     index: i64,
 ) -> Result<(), String> {
@@ -720,9 +720,9 @@ pub fn plugins_agents_set_official_account_index(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_providers_list(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentProviderDto>, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -734,9 +734,9 @@ pub fn plugins_cli_providers_list(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_provider_create(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     input: AgentProviderInput,
 ) -> Result<AgentProviderDto, String> {
@@ -752,11 +752,11 @@ pub fn plugins_cli_provider_create(
 /// Atomic save used by the agent provider page. `providerId: None` creates a
 /// row; otherwise the existing row is updated. Returns the take-over status
 /// only when the save re-engaged the CLI.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_provider_save(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: Option<String>,
     input: AgentProviderInput,
@@ -774,10 +774,10 @@ pub fn plugins_cli_provider_save(
 
 /// Legacy update command kept for older frontends. It shares the atomic save
 /// path (including the re-takeover rules) but only returns the provider DTO.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_provider_update(
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
     input: AgentProviderInput,
@@ -792,11 +792,11 @@ pub fn plugins_cli_provider_update(
     .provider)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_provider_delete(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
 ) -> Result<(), String> {
@@ -821,11 +821,11 @@ pub fn plugins_cli_provider_delete(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_provider_set_disabled(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
     disabled: bool,
@@ -853,10 +853,10 @@ pub fn plugins_cli_provider_set_disabled(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_providers_reorder(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     ordered_ids: Vec<String>,
 ) -> Result<(), String> {
@@ -954,11 +954,11 @@ pub(crate) fn apply_agent_provider_internal_with_mode(
 /// `useGateway: false` forces a direct projection; omitted keeps the current
 /// mode (gateway when the provider needs it or the takeover is gateway-routed,
 /// direct otherwise).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_provider_apply(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
     provider_id: String,
     use_gateway: Option<bool>,
@@ -997,10 +997,10 @@ fn preview_gateway_origin(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_preview_config(
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
 ) -> Result<Vec<agent_proxy::AgentConfigPreview>, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -1052,18 +1052,18 @@ pub fn plugins_cli_preview_config(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_official_accounts_status(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<agent_rt::AgentOfficialAccountsStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
     agent_rt::official_accounts_status(&agent)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_common_config_get(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<agent_proxy::AgentCommonConfig, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -1074,9 +1074,9 @@ pub fn plugins_cli_common_config_get(
     agent_proxy::read_common_config(&gateway_paths(&manager), &agent)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_common_config_save(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     value: Value,
 ) -> Result<(), String> {
@@ -1088,11 +1088,11 @@ pub fn plugins_cli_common_config_save(
     agent_proxy::save_common_config(&gateway_paths(&manager), &agent, &value)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_restore_direct(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -1107,10 +1107,10 @@ pub fn plugins_cli_restore_direct(
     Ok(status)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_takeover_status(
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -1123,18 +1123,18 @@ pub fn plugins_cli_takeover_status(
     ))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_diagnose(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<Value>, String> {
     let agent = find_agent(&manager, &agent_id)?;
     agent_proxy::diagnose_agent(&agent)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_list_models(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentModelDto>, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -1213,9 +1213,9 @@ fn connectivity_custom_headers(meta: Option<&Value>) -> Option<Value> {
     (!headers.is_empty()).then(|| Value::Object(headers))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_test_connectivity(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     input: AgentProviderConnectivityInput,
 ) -> Result<AgentProviderConnectivityResult, String> {

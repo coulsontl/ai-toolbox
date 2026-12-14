@@ -191,7 +191,7 @@ pub fn preset_models_for_base_url(base_url: &str) -> Vec<KimiPresetModel> {
 }
 
 /// Tauri command: preset catalog models for a provider base URL.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_kimi_preset_models(base_url: String) -> Result<Vec<KimiPresetModel>, String> {
     Ok(preset_models_for_base_url(&base_url))
 }

@@ -11,7 +11,7 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath};
 use crate::db::SqliteDbState;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 fn default_global_config() -> OhMyOpenCodeSlimGlobalConfig {
     OhMyOpenCodeSlimGlobalConfig {
@@ -102,9 +102,9 @@ async fn get_oh_my_opencode_slim_config_path_and_source(
 // ============================================================================
 
 /// List all oh-my-opencode-slim configs ordered by name
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_oh_my_opencode_slim_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OhMyOpenCodeSlimConfig>, String> {
     let db = state.db();
 
@@ -286,10 +286,10 @@ async fn load_temp_global_config_from_file(
 }
 
 /// Create a new oh-my-opencode-slim config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_oh_my_opencode_slim_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenCodeSlimConfigInput,
 ) -> Result<OhMyOpenCodeSlimConfig, String> {
     let db = state.db();
@@ -321,11 +321,11 @@ pub async fn create_oh_my_opencode_slim_config(
 }
 
 /// Update an existing oh-my-opencode-slim config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(unused_variables)]
 pub async fn update_oh_my_opencode_slim_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenCodeSlimConfigInput,
 ) -> Result<OhMyOpenCodeSlimConfig, String> {
     let db = state.db();
@@ -391,10 +391,10 @@ pub async fn update_oh_my_opencode_slim_config(
 }
 
 /// Delete an oh-my-opencode-slim config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_oh_my_opencode_slim_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -405,10 +405,10 @@ pub async fn delete_oh_my_opencode_slim_config(
 }
 
 /// Clear the currently applied runtime config file without deleting the saved profile.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clear_oh_my_opencode_slim_applied_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     if config_id == crate::coding::local_bridge::LOCAL_CONFIG_ID {
@@ -616,10 +616,10 @@ pub async fn apply_config_to_file_public(
 }
 
 /// Apply an oh-my-opencode-slim config to the JSON file
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_oh_my_opencode_slim_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -628,26 +628,26 @@ pub async fn apply_oh_my_opencode_slim_config(
 }
 
 /// Internal function to apply config
-pub async fn apply_config_internal<R: tauri::Runtime>(
+pub async fn apply_config_internal<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, config_id, from_tray, true).await
 }
 
-pub async fn apply_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_config_internal_without_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, config_id, false, false).await
 }
 
-async fn apply_config_internal_with_events<R: tauri::Runtime>(
+async fn apply_config_internal_with_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -672,9 +672,9 @@ async fn apply_config_internal_with_events<R: tauri::Runtime>(
 }
 
 /// Reorder oh-my-opencode-slim configs
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_oh_my_opencode_slim_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -695,9 +695,9 @@ pub async fn reorder_oh_my_opencode_slim_configs(
 }
 
 /// Get oh-my-opencode-slim config file path info
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_oh_my_opencode_slim_config_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     let db = state.db();
     let (config_path, source) = get_oh_my_opencode_slim_config_path_and_source(&db).await?;
@@ -710,9 +710,9 @@ pub async fn get_oh_my_opencode_slim_config_path_info(
 }
 
 /// Check if local oh-my-opencode-slim config file exists
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn check_oh_my_opencode_slim_config_exists(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let db = state.db();
     let config_path = get_oh_my_opencode_slim_config_path(&db).await?;
@@ -724,9 +724,9 @@ pub async fn check_oh_my_opencode_slim_config_exists(
 // ============================================================================
 
 /// Get oh-my-opencode-slim global config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_oh_my_opencode_slim_global_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OhMyOpenCodeSlimGlobalConfig, String> {
     let db = state.db();
     if let Some(config) = get_global_config_from_sqlite(db)? {
@@ -739,11 +739,11 @@ pub async fn get_oh_my_opencode_slim_global_config(
 }
 
 /// Save oh-my-opencode-slim global config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(unused_variables)]
 pub async fn save_oh_my_opencode_slim_global_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenCodeSlimGlobalConfigInput,
 ) -> Result<OhMyOpenCodeSlimGlobalConfig, String> {
     let db = state.db();
@@ -789,10 +789,10 @@ pub async fn save_oh_my_opencode_slim_global_config(
 }
 
 /// Toggle is_disabled status for a config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_oh_my_opencode_slim_config_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -824,10 +824,10 @@ pub async fn toggle_oh_my_opencode_slim_config_disabled(
 /// Save local config (both Agents Profile and Global Config) into database
 /// This is used when saving __local__ temporary config to database
 /// Input can include config and/or globalConfig; missing parts will be loaded from local files
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_oh_my_opencode_slim_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OhMyOpenCodeSlimLocalConfigInput,
 ) -> Result<(), String> {
     let db = state.db();

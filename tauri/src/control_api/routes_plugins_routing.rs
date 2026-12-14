@@ -19,7 +19,7 @@
 
 use hyper::Method;
 use serde_json::{json, Map, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -984,17 +984,17 @@ fn forbid_channel_connection_overrides(object: &Map<String, Value>) -> ApiResult
 
 // ---- Shared helpers ---------------------------------------------------------
 
-fn manager_state(context: &ServerContext) -> tauri::State<'_, PluginManagerState> {
+fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
 }
 
-fn db_state(context: &ServerContext) -> tauri::State<'_, crate::db::SqliteDbState> {
+fn db_state(context: &ServerContext) -> crate::host::State<'_, crate::db::SqliteDbState> {
     context.app.state::<crate::db::SqliteDbState>()
 }
 
 fn gateway_state(
     context: &ServerContext,
-) -> tauri::State<'_, crate::coding::proxy_gateway::ProxyGatewayState> {
+) -> crate::host::State<'_, crate::coding::proxy_gateway::ProxyGatewayState> {
     context
         .app
         .state::<crate::coding::proxy_gateway::ProxyGatewayState>()

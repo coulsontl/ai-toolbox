@@ -540,9 +540,9 @@ async fn run(db: &SqliteDbState, root_path: &str, action: Action<'_>) -> OmpCode
     account_operation(&root, action, configured_account_block(&root))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_omp_codex_account_usage(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     root_path: String,
     account_id: String,
 ) -> Result<OmpCodexAccountUsage, String> {
@@ -573,26 +573,26 @@ pub async fn get_omp_codex_account_usage(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omp_codex_accounts(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     root_path: String,
 ) -> Result<OmpCodexAccountsResult, String> {
     Ok(run(state.db(), &root_path, Action::List).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn import_omp_codex_account(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     root_path: String,
     auth_json: String,
 ) -> Result<OmpCodexAccountsResult, String> {
     Ok(run(state.db(), &root_path, Action::Import(&auth_json)).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn switch_omp_codex_account(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     root_path: String,
     account_id: String,
 ) -> Result<OmpCodexAccountsResult, String> {

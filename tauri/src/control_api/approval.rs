@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
 use super::error::{ApiError, ApiResult};
@@ -251,16 +251,24 @@ pub async fn require_approval(
 /// The rebuild path is required by the app-wide lightweight-mode contract:
 /// `get_webview_window("main")` returns `None` while the window is destroyed.
 pub fn focus_main_window(app: &AppHandle) {
-    if crate::lightweight::is_lightweight_mode() {
-        if let Err(error) = crate::lightweight::exit_lightweight_mode(app) {
-            log::warn!("Failed to rebuild the main window for a control API approval: {error}");
-            return;
+    #[cfg(feature = "desktop")]
+    {
+        use crate::host::Manager as _;
+        if crate::lightweight::is_lightweight_mode() {
+            if let Err(error) = crate::lightweight::exit_lightweight_mode(app) {
+                log::warn!("Failed to rebuild the main window for a control API approval: {error}");
+                return;
+            }
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
         }
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = app;
     }
 }
 

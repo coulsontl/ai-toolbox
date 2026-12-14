@@ -216,7 +216,7 @@ fn trigger_background_refresh(state: &SqliteDbState) {
         return;
     }
     let db_state = state.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         if IS_REFRESHING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
@@ -613,7 +613,7 @@ fn get_auth_json_path() -> Result<PathBuf, String> {
     Ok(get_opencode_data_root()?.join("auth.json"))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_opencode_auth_config_path() -> Result<String, String> {
     let path = get_auth_json_path()?;
     Ok(path.to_string_lossy().to_string())

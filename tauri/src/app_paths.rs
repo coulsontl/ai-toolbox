@@ -233,8 +233,9 @@ fn same_directory(left: &Path, right: &Path) -> bool {
         }
 }
 
-pub(crate) fn configure_image_asset_scope<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+#[cfg(feature = "desktop")]
+pub(crate) fn configure_image_asset_scope<R: crate::host::Runtime>(
+    app: &crate::host::AppHandle<R>,
     data_dir: &Path,
 ) -> tauri::Result<()> {
     use tauri::Manager;
@@ -396,16 +397,16 @@ pub(crate) fn ensure_no_pending_data_dir_change() -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Read the current data-directory configuration for the settings UI.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_app_data_dir_info() -> AppDataDirInfo {
     get_override_info()
 }
 
 /// Set or clear the custom data directory. Requires a restart to take effect.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_app_data_dir_override(path: Option<String>) -> Result<AppDataDirInfo, String> {
     let _transition = DATA_DIR_CHANGE_LOCK.lock().await;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         set_override(path.as_deref())?;
         Ok(get_override_info())
     })
@@ -723,6 +724,7 @@ mod tests {
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn default_paths_match_tauri_and_custom_assets_are_readable_without_exposing_db() {
         use tauri::{

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::db::SqliteDbState;
 
@@ -490,7 +490,7 @@ pub fn start(app: AppHandle) {
         return;
     }
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         tokio::time::sleep(GLOBAL_INITIAL_DELAY).await;
         loop {
             tokio::time::sleep(TICK_GRANULARITY).await;
@@ -545,7 +545,7 @@ pub async fn run_pass(
     let result = run_pass_inner(app, state).await?;
     if emit_events && (result.adopted > 0 || result.refreshed > 0) {
         let _ = app.emit("skills-changed", "auto");
-        if let Err(error) = crate::tray::refresh_tray_menus(app).await {
+        if let Err(error) = crate::host::refresh_tray_menu(app).await {
             log::debug!("skills auto-discover tray refresh failed: {error}");
         }
     }

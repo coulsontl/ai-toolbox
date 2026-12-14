@@ -15,11 +15,17 @@ edition = "2021"
 name = "ai_toolbox_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "ai-toolbox"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [features]
 default = ["desktop"]
 # Desktop GUI build: native Tauri IPC, tray, dialogs, OS keyring and updater.
 desktop = [
     "dep:tauri",
+    "tauri/test",
     "dep:tauri-build",
     "dep:tauri-plugin-dialog",
     "dep:tauri-plugin-fs",
@@ -87,7 +93,7 @@ tar = "0.4"
 brotli = "7"
 zstd = "0.13"
 walkdir = "2.5.0"
-reqwest = { version = "0.12.28", features = ["json", "multipart", "socks", "system-proxy", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12.28", features = ["json", "multipart", "socks", "system-proxy", "rustls-tls-native-roots", "stream"] }
 rust_decimal = "1.39.0"
 bytes = "1.11.0"
 http-body-util = "0.1.3"
@@ -214,11 +220,11 @@ secret-service = { version = "5.2.0", default-features = false, features = [
 # startup helpers, so it is not part of the desktop feature.
 libc = "0.2"
 
-[dev-dependencies]
-# Reuse the tauri version already declared in [dependencies]; only enable the
-# `test` feature (tauri::test::mock_app) during test builds. Keeping a loose
-# "2" range avoids re-pinning the exact version in two places.
-tauri = { version = "2", features = ["test"] }
+# Note: the desktop-only `tauri` test helpers are enabled through the `desktop`
+# feature (`tauri/test`) above, so the headless dependency tree contains no
+# Tauri/GUI crates at all. Do not re-add a `[dev-dependencies] tauri` entry:
+# dev-dependencies are resolved even for `cargo tree --no-default-features
+# --features headless` and would leak wry/tao/gtk into the audit.
 
 [profile.release]
 lto = true

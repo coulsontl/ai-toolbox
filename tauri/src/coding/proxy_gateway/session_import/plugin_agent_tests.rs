@@ -1140,7 +1140,7 @@ fn a_slow_plugin_collection_does_not_block_a_builtin_cli_import() {
         let db = db.clone();
         let claude_root = claude_root.clone();
         std::thread::spawn(move || {
-            tauri::async_runtime::block_on(import_session_usage_for_test(
+            crate::host::async_runtime::block_on(import_session_usage_for_test(
                 db,
                 vec![GatewayUsageTool::Claude, GatewayUsageTool::Agent],
                 vec![(GatewayUsageTool::Claude, claude_root)],
@@ -1153,7 +1153,7 @@ fn a_slow_plugin_collection_does_not_block_a_builtin_cli_import() {
 
     // A plain built-in import must complete while the plugin is still blocked.
     let started = std::time::Instant::now();
-    let second = tauri::async_runtime::block_on(import_session_usage_for_test(
+    let second = crate::host::async_runtime::block_on(import_session_usage_for_test(
         db.clone(),
         vec![GatewayUsageTool::Claude],
         vec![(GatewayUsageTool::Claude, claude_root.clone())],
@@ -1207,7 +1207,7 @@ fn a_rebuild_during_collection_discards_the_stale_plugin_commit() {
         let db = db.clone();
         let claude_root = claude_root.clone();
         std::thread::spawn(move || {
-            tauri::async_runtime::block_on(import_session_usage_for_test(
+            crate::host::async_runtime::block_on(import_session_usage_for_test(
                 db,
                 vec![GatewayUsageTool::Claude, GatewayUsageTool::Agent],
                 vec![(GatewayUsageTool::Claude, claude_root)],
@@ -1255,7 +1255,7 @@ fn a_background_tick_skips_plugin_collection_while_one_is_still_running() {
         .try_lock()
         .expect("the plugin collection mutex is free");
     let started = std::time::Instant::now();
-    let result = tauri::async_runtime::block_on(import_session_usage_for_test(
+    let result = crate::host::async_runtime::block_on(import_session_usage_for_test(
         db.clone(),
         vec![GatewayUsageTool::Claude, GatewayUsageTool::Agent],
         vec![(GatewayUsageTool::Claude, claude_root)],

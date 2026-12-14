@@ -22,7 +22,7 @@ use crate::db::schema::{
     Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec,
 };
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 /// Top-level YAML keys managed by this module (or by Hermes itself) and thus
 /// hidden from / preserved across the "Other settings" editor.
@@ -406,7 +406,7 @@ fn replace_yaml_section(raw: &str, section_key: &str, value: &Value) -> Result<S
 /// cc-switch). Backs up the pre-write raw once when anything changed, and
 /// skips the write entirely when the result is identical to the current file.
 fn write_yaml_sections_with_backup<R: Runtime>(
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_path: &Path,
     sections: &[(&str, Value)],
 ) -> Result<(), String> {
@@ -456,7 +456,7 @@ const HERMES_CONFIG_BACKUP_RETAIN: usize = 10;
 /// `HERMES_CONFIG_BACKUP_RETAIN` copies are kept. No-op when the file is
 /// missing or blank.
 fn backup_hermes_config<R: Runtime>(
-    _app: &tauri::AppHandle<R>,
+    _app: &crate::host::AppHandle<R>,
     config_path: &Path,
 ) -> Result<(), String> {
     if !config_path.exists() {
@@ -946,7 +946,7 @@ fn builtin_providers() -> Vec<HermesBuiltinProvider> {
         .collect()
 }
 
-fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>, payload: &str) {
+fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>, payload: &str) {
     let _ = app.emit("config-changed", payload);
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-hermes", ());
@@ -956,19 +956,19 @@ fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>, payload: &str) {
 // Root / path commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_default_config_dir() -> Result<String, String> {
     default_hermes_config_dir().map(|path| path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_config_dir_without_db() -> Result<String, String> {
     resolve_hermes_config_dir_without_db().map(|path| path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<HermesPathInfo, String> {
     get_hermes_root_path_info_from_db_async(state.db()).await
 }
@@ -977,9 +977,9 @@ pub async fn get_hermes_root_path_info(
 // Settings commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<HermesSettingsConfig>, String> {
     Ok(state
         .db()
@@ -993,10 +993,10 @@ pub async fn get_hermes_settings_config(
         .map(adapter::settings_from_db_value))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_hermes_settings_config<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     input: HermesSettingsConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1035,9 +1035,9 @@ pub async fn save_hermes_settings_config<R: Runtime>(
 // Runtime config
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_hermes_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<HermesRuntimeConfig, String> {
     let db = state.db();
     let root_path_info = get_hermes_root_path_info_from_db_async(&db).await?;
@@ -1065,10 +1065,10 @@ pub async fn read_hermes_runtime_config(
 // Provider commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub async fn save_hermes_models_provider<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_hermes_models_provider<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     input: HermesModelsProviderInput,
 ) -> Result<HermesRuntimeConfig, String> {
     let provider_key = input.provider_key.trim();
@@ -1094,7 +1094,7 @@ pub async fn save_hermes_models_provider<R: tauri::Runtime>(
 /// on-disk fields the caller did not send, and replaces only the
 /// `custom_providers` section so comments and other sections survive.
 pub(crate) fn upsert_hermes_models_provider_at<R: Runtime>(
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_path: &Path,
     provider_key: &str,
     provider: Value,
@@ -1187,10 +1187,10 @@ fn model_section_targets_provider(config: &Value, provider_key: &str) -> bool {
         == Some(provider_key)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_hermes_runtime_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_key: String,
 ) -> Result<HermesRuntimeConfig, String> {
     let provider_key = provider_key.trim();
@@ -1283,10 +1283,10 @@ fn order_providers_by_keys(providers: &[Value], provider_keys: &[String]) -> Vec
 /// (a stale payload, or a provider added between render and drop) keep their
 /// existing relative order after the listed ones — dropping them would delete
 /// providers on an out-of-date drag.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_hermes_providers(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_keys: Vec<String>,
 ) -> Result<HermesRuntimeConfig, String> {
     let db = state.db();
@@ -1328,10 +1328,10 @@ pub async fn reorder_hermes_providers(
 // Model settings
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_hermes_model_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: HermesModelSettingsInput,
 ) -> Result<HermesRuntimeConfig, String> {
     let db = state.db();
@@ -1371,7 +1371,7 @@ pub async fn save_hermes_model_settings(
 
 pub async fn apply_hermes_model_internal<R: Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_key: &str,
     model_id: &str,
     from_tray: bool,
@@ -1486,9 +1486,9 @@ async fn hermes_memory_path_async(
 }
 
 /// Read a Hermes memory file as a markdown blob; missing file becomes `""`.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_memory(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     kind: HermesMemoryKind,
 ) -> Result<String, String> {
     let path = hermes_memory_path_async(state.db(), kind).await?;
@@ -1500,9 +1500,9 @@ pub async fn get_hermes_memory(
 }
 
 /// Atomically replace a Hermes memory file (creates `memories/` as needed).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_hermes_memory(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     kind: HermesMemoryKind,
     content: String,
 ) -> Result<(), String> {
@@ -1511,9 +1511,9 @@ pub async fn set_hermes_memory(
 }
 
 /// Read memory budgets + toggles from the `memory:` section of config.yaml.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_memory_limits(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<HermesMemoryLimits, String> {
     let config_path = get_hermes_config_path_async(state.db()).await?;
     let config = read_yaml_object_or_empty(&config_path)?;
@@ -1522,10 +1522,10 @@ pub async fn get_hermes_memory_limits(
 
 /// Toggle the on/off flag for one memory blob, preserving every other field in
 /// the `memory:` section (budgets, external provider settings, ...).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_hermes_memory_enabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     kind: HermesMemoryKind,
     enabled: bool,
 ) -> Result<HermesMemoryLimits, String> {
@@ -1556,10 +1556,10 @@ pub async fn set_hermes_memory_enabled(
 // Other settings
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_hermes_other_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     other_settings: Value,
 ) -> Result<HermesRuntimeConfig, String> {
     if !other_settings.is_object() {
@@ -1657,9 +1657,9 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&path, content, "Hermes")
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_hermes_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<HermesPromptConfig>, String> {
     let db = state.db();
     let mut prompts = db.with_conn(|conn| {
@@ -1680,10 +1680,10 @@ pub async fn list_hermes_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_hermes_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: HermesPromptConfigInput,
 ) -> Result<HermesPromptConfig, String> {
     let db = state.db();
@@ -1719,10 +1719,10 @@ pub async fn create_hermes_prompt_config(
     })))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_hermes_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: HermesPromptConfigInput,
 ) -> Result<HermesPromptConfig, String> {
     let config_id = input
@@ -1751,10 +1751,10 @@ pub async fn update_hermes_prompt_config(
         .ok_or_else(|| format!("Prompt config '{config_id}' not found after update"))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_hermes_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record. The live SOUL.md on disk is kept so
@@ -1773,8 +1773,8 @@ pub async fn delete_hermes_prompt_config(
 }
 
 pub async fn apply_hermes_prompt_config_internal<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -1782,16 +1782,16 @@ pub async fn apply_hermes_prompt_config_internal<R: Runtime>(
 }
 
 pub async fn apply_hermes_prompt_config_internal_without_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_hermes_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
 async fn apply_hermes_prompt_config_internal_with_events<R: Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1826,10 +1826,10 @@ async fn apply_hermes_prompt_config_internal_with_events<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_hermes_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_hermes_prompt_config_internal(state, &app, &config_id, false).await
@@ -1837,10 +1837,10 @@ pub async fn apply_hermes_prompt_config(
 
 /// Disable the applied Hermes prompt: clear every applied flag and empty the
 /// live `SOUL.md`, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_hermes_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1860,10 +1860,10 @@ pub async fn disable_hermes_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_hermes_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1882,10 +1882,10 @@ pub async fn reorder_hermes_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_hermes_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: HermesPromptConfigInput,
 ) -> Result<HermesPromptConfig, String> {
     let db = state.db();
@@ -1917,19 +1917,22 @@ pub async fn save_hermes_local_prompt_config(
 
 /// 打开 Hermes Web UI:探测本地服务在线后,用系统浏览器打开。
 /// 服务离线返回 `Err`,前端据此引导用户启动 dashboard。
-#[tauri::command]
-pub async fn open_hermes_web_ui(path: Option<String>) -> Result<(), String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn open_hermes_web_ui(
+    app: crate::host::AppHandle,
+    path: Option<String>,
+) -> Result<(), String> {
     use super::web_ui;
 
     let port = web_ui::resolve_web_port();
     if !web_ui::probe_web_up(port).await {
         return Err("Hermes Web UI 未运行,请先启动 Hermes dashboard".to_string());
     }
-    web_ui::open_web_ui_browser(port, path.as_deref())
+    web_ui::open_web_ui_browser(&app, port, path.as_deref())
 }
 
 /// 在用户终端里非阻塞启动 `hermes dashboard`(Hermes 的 web dashboard 进程)。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn launch_hermes_dashboard() -> Result<(), String> {
     use super::web_ui;
 
@@ -2376,7 +2379,7 @@ model:
 // All API Hub import (Hermes)
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_hermes_all_api_hub_providers(
 ) -> Result<crate::coding::all_api_hub::AllApiHubProvidersResult, String> {
     let discovery = crate::coding::all_api_hub::list_provider_candidates()?;
@@ -2392,9 +2395,9 @@ pub async fn list_hermes_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_hermes_all_api_hub_providers(
-    state: tauri::State<'_, crate::db::SqliteDbState>,
+    state: crate::host::State<'_, crate::db::SqliteDbState>,
     request: crate::coding::all_api_hub::AllApiHubResolveRequest,
 ) -> Result<Vec<crate::coding::all_api_hub::AllApiHubProviderItem>, String> {
     let providers = crate::coding::all_api_hub::resolve_provider_candidates_with_keys(

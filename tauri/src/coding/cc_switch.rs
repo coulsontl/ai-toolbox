@@ -812,7 +812,7 @@ fn list_from_db(path: &Path, app_type: &str) -> Result<Vec<CcSwitchProviderCandi
     Ok(providers)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn has_cc_switch_db() -> bool {
     if let Ok(guard) = CC_SWITCH_DB_CACHE.lock() {
         if let Some((cached, at)) = *guard {
@@ -837,7 +837,7 @@ pub fn has_cc_switch_db() -> bool {
     found
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn list_cc_switch_providers(
     app_type: String,
     db_path: Option<String>,

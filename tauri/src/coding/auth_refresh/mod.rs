@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
-use tauri::Manager;
+use crate::host::AppHandle;
+use crate::host::Manager;
 
 use crate::db::SqliteDbState;
 
@@ -117,7 +117,7 @@ pub fn start(app: AppHandle) {
         return;
     }
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut states: Vec<ToolScheduleState> = OfficialAuthTool::ALL
             .into_iter()
             .map(|tool| ToolScheduleState {

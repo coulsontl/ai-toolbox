@@ -25,7 +25,7 @@ use base64::Engine as _;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use crate::coding::db_new_id;
 use crate::coding::local_bridge::LOCAL_CONFIG_ID;
@@ -716,7 +716,7 @@ fn refresh_file_account(
     ))
 }
 
-fn emit_config_changed(app: &tauri::AppHandle) {
+fn emit_config_changed(app: &crate::host::AppHandle) {
     let _ = app.emit("config-changed", "window");
 }
 
@@ -742,9 +742,9 @@ fn clear_gateway_conflict_takeover(
 
 // ---- Commands ---------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_list(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentOfficialAccountDto>, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -767,10 +767,10 @@ fn file_login_unsupported(agent: &AgentManifest, action: &str) -> String {
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_save_local(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<AgentOfficialAccountDto, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -789,11 +789,11 @@ pub async fn plugins_cli_official_accounts_save_local(
     Ok(account)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_apply(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
     agent_id: String,
     account_id: String,
 ) -> Result<AgentOfficialApplyResultDto, String> {
@@ -840,10 +840,10 @@ fn require_antigravity_driver(agent: &AgentManifest, allow_write: bool) -> Resul
 }
 
 /// Live Antigravity process status for the plugin page's restart affordance.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_antigravity_process_status(
     agent_id: String,
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
 ) -> Result<crate::plugins::antigravity_accounts::AntigravityProcessStatus, String> {
     let agent = find_agent(&manager, &agent_id)?;
     require_antigravity_driver(&agent, false)?;
@@ -855,10 +855,10 @@ pub async fn plugins_cli_antigravity_process_status(
 
 /// Stop the running `agy` / desktop processes and relaunch the desktop app so
 /// they pick up the credential that was just written.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_antigravity_restart_processes(
     agent_id: String,
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
 ) -> Result<crate::plugins::antigravity_accounts::AntigravityProcessRestartResult, String> {
     let agent = find_agent(&manager, &agent_id)?;
     require_antigravity_driver(&agent, true)?;
@@ -868,10 +868,10 @@ pub async fn plugins_cli_antigravity_restart_processes(
         .map_err(|error| format!("Failed to restart Antigravity processes: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_delete(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
 ) -> Result<(), String> {
@@ -892,9 +892,9 @@ pub async fn plugins_cli_official_accounts_delete(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_refresh(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
     force: Option<bool>,
@@ -916,9 +916,9 @@ pub async fn plugins_cli_official_accounts_refresh(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_login_start(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<AgentOfficialLoginStartDto, String> {
     let agent = find_agent(&manager, &agent_id)?;
@@ -942,10 +942,10 @@ pub async fn plugins_cli_official_accounts_login_start(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_login_poll(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     flow_id: String,
 ) -> Result<Option<AgentOfficialAccountDto>, String> {
@@ -967,9 +967,9 @@ pub async fn plugins_cli_official_accounts_login_poll(
     Ok(account)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_login_submit(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     flow_id: String,
     value: String,
@@ -983,9 +983,9 @@ pub async fn plugins_cli_official_accounts_login_submit(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_login_cancel(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     flow_id: String,
 ) -> Result<bool, String> {
@@ -998,9 +998,10 @@ pub async fn plugins_cli_official_accounts_login_cancel(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_login_reopen(
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     flow_id: String,
 ) -> Result<(), String> {
@@ -1008,14 +1009,14 @@ pub async fn plugins_cli_official_accounts_login_reopen(
     match resolve_driver(&agent, true)? {
         OfficialAccountDriver::File(_) => Err(file_login_unsupported(&agent, "login_reopen")),
         OfficialAccountDriver::Antigravity => {
-            crate::plugins::antigravity_accounts::login_flow::reopen_login(&flow_id).await
+            crate::plugins::antigravity_accounts::login_flow::reopen_login(&app, &flow_id).await
         }
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_login_detect_clipboard(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     flow_id: String,
 ) -> Result<Option<String>, String> {
@@ -1030,10 +1031,10 @@ pub async fn plugins_cli_official_accounts_login_detect_clipboard(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_update_meta(
-    app: tauri::AppHandle,
-    manager: tauri::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
     note: Option<String>,
@@ -1059,9 +1060,9 @@ pub async fn plugins_cli_official_accounts_update_meta(
     Ok(account)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_cli_official_accounts_copy_token(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
     account_id: String,
     token_kind: String,

@@ -13,7 +13,7 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tauri::Manager;
+use crate::host::Manager;
 use zip::ZipArchive;
 
 use super::credentials::{self, backup_error};
@@ -455,7 +455,7 @@ fn pending_restore_missing_error() -> String {
     )
 }
 
-async fn stop_plugin_runtimes_for_restore(app_handle: &tauri::AppHandle) {
+async fn stop_plugin_runtimes_for_restore(app_handle: &crate::host::AppHandle) {
     if let Some(manager) = app_handle.try_state::<crate::plugins::PluginManagerState>() {
         manager.stop_runtimes_for_restore().await;
     }
@@ -463,9 +463,9 @@ async fn stop_plugin_runtimes_for_restore(app_handle: &tauri::AppHandle) {
 
 /// Restore from a session created by an `ask` conflict. Always removes the
 /// session's temp file, whether the restore succeeds or fails.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn complete_pending_restore(
-    app_handle: tauri::AppHandle,
+    app_handle: crate::host::AppHandle,
     session_token: String,
     plugin_conflict_policy: String,
 ) -> Result<RestoreResult, String> {
@@ -495,7 +495,7 @@ pub async fn complete_pending_restore(
     result
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn cancel_pending_restore(session_token: String) -> Result<(), String> {
     if let Some(session) = PENDING_RESTORES.take(&session_token) {
         let _ = fs::remove_file(&session.temp_zip_path);
@@ -528,7 +528,7 @@ struct RestoreExecutionPlan {
 }
 
 fn build_restore_plan<R: Read + Seek>(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     archive: &mut ZipArchive<R>,
 ) -> Result<RestoreExecutionPlan, String> {
     // Check if this is a new format backup (with db/ prefix) or old format
@@ -586,7 +586,7 @@ fn build_restore_plan<R: Read + Seek>(
 /// write. On an `ask` conflict the plaintext archive is staged into a temp file
 /// and a `pluginConflict` error carries the session token back to the UI.
 pub(crate) async fn restore_from_archive<R: Read + Seek>(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     archive: &mut ZipArchive<R>,
     skip_cli_custom_roots: bool,
     plugin_conflict_policy: PluginConflictPolicy,
@@ -652,7 +652,7 @@ pub(crate) async fn restore_from_archive<R: Read + Seek>(
 }
 
 fn restore_from_archive_with_plan<R: Read + Seek>(
-    app_handle: &tauri::AppHandle,
+    app_handle: &crate::host::AppHandle,
     archive: &mut ZipArchive<R>,
     skip_cli_custom_roots: bool,
     plugin_conflict_policy: PluginConflictPolicy,

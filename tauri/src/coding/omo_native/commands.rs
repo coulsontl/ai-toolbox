@@ -10,7 +10,7 @@ use chrono::Local;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use super::constants;
 use super::providers;
@@ -274,9 +274,9 @@ fn shared_base_view(config: &Value) -> Value {
 // 路径信息与设置
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_omo_native_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OmoNativePathInfo, String> {
     let db = state.db();
     let location = runtime_location::get_omo_native_runtime_location_async(&db).await?;
@@ -286,19 +286,19 @@ pub async fn get_omo_native_root_path_info(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_omo_native_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OmoNativeSettingsConfig>, String> {
     let db = state.db();
     let value = db.with_conn(|conn| db_get(conn, DbTable::CliConfig(Cli::OmoNative, CliConfigKind::Settings), "common"))?;
     Ok(value.map(super::adapter::settings_from_db_value))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: OmoNativeSettingsConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -326,9 +326,9 @@ pub async fn save_omo_native_settings_config(
 }
 
 /// 读取 Native 运行时配置：生效视图 + 各文件原文。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_omo_native_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OmoNativeRuntimeConfig, String> {
     let db = state.db();
     let location = runtime_location::get_omo_native_runtime_location_async(&db).await?;
@@ -386,10 +386,10 @@ pub async fn read_omo_native_runtime_config(
 ///
 /// 每个字段：`Some("非空")` 写入，`Some("")` 删除该键（回落引擎默认），
 /// `None` 表示这次不动它。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_model_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativeModelSettingsInput,
 ) -> Result<OmoNativeRuntimeConfig, String> {
     let db = state.db();
@@ -398,11 +398,11 @@ pub async fn save_omo_native_model_settings(
     read_omo_native_runtime_config(state).await
 }
 
-/// 托盘用的版本：接受泛型 `AppHandle<R>`（`#[tauri::command]` 只收具体的
+/// 托盘用的版本：接受泛型 `AppHandle<R>`（`#[ai_toolbox_rpc_macros::command]` 只收具体的
 /// `AppHandle`，托盘那边拿到的是 `AppHandle<R>`）。写盘逻辑与命令版共用。
-pub async fn save_omo_native_model_settings_from_tray<R: tauri::Runtime>(
+pub async fn save_omo_native_model_settings_from_tray<R: crate::host::Runtime>(
     db: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     input: &OmoNativeModelSettingsInput,
 ) -> Result<(), String> {
     save_omo_native_model_settings_internal(db, input).await?;
@@ -448,10 +448,10 @@ async fn save_omo_native_model_settings_internal(
 ///
 /// 键的增删：传入里有的键覆盖，原来有、传入里没有的键删除（用户在编辑器里
 /// 删掉一个键就是要删掉它）。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_other_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: Value,
 ) -> Result<(), String> {
     if !config.is_object() {
@@ -518,10 +518,10 @@ pub async fn save_omo_native_other_config(
 /// ⚠️ 写入会把整份文件按 strict JSON 重新序列化：`settings.json(c)` 是引擎自己的
 /// 状态文件，引擎保存时也是 `JSON.stringify`，所以**不保证保留注释**。前端用
 /// `JsoncEditor` 是为了读取带注释的文件时不误报语法错误，不是承诺注释持久化。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_other_settings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OmoNativeOtherSettingsInput,
 ) -> Result<OmoNativeRuntimeConfig, String> {
     if !has_effective_other_settings_change(&input) {
@@ -559,10 +559,10 @@ pub async fn save_omo_native_other_settings(
 /// `!cmd` 执行 shell、`$$` / `$!` 是字面量转义），所以磁盘上是转义后的文本。
 /// 读取端（`read_omo_native_runtime_config` 的 `auth_content`）已经把 `key`
 /// 还原成真值给编辑器看，这里必须再转义一次写回——否则每存一次就多一层 `$`。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_auth_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: Value,
 ) -> Result<(), String> {
     if !config.is_object() {
@@ -602,7 +602,7 @@ pub async fn save_omo_native_auth_config(
 // ============================================================================
 
 /// 检测 `omo` 二进制并读取版本。复用 `cli_resolver` 的手动路径覆盖与有界超时探测。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_omo_native_cli_info() -> Result<OmoNativeCliInfo, String> {
     let program = crate::coding::cli_resolver::resolve_local_cli_by_name("omo");
     let Some(program) = program else {
@@ -785,9 +785,9 @@ fn read_auth_provider_keys(agent_dir: &std::path::Path) -> Vec<String> {
 ///
 /// 代价：引擎没有批量接口，只能逐个查，实测 12 路并发约 8 秒。所以由页面加载时
 /// 调用一次，而不是每次渲染都调。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_builtin_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmoNativeBuiltinProvider>, String> {
     let Some(program) = crate::coding::cli_resolver::resolve_local_cli_by_name("omo") else {
         return Ok(Vec::new());
@@ -895,9 +895,9 @@ fn get_agents_config_from_sqlite(
     Ok(value.map(super::adapter::agents_from_db_value))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_omo_native_agents_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OmoNativeAgentsConfig>, String> {
     let db = state.db();
     let configs = list_agents_configs_from_sqlite(&db)?;
@@ -991,9 +991,9 @@ fn build_agents_config_content(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_omo_native_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     config: OmoNativeAgentsConfigInput,
 ) -> Result<OmoNativeAgentsConfig, String> {
     let db = state.db();
@@ -1007,9 +1007,9 @@ pub async fn create_omo_native_agents_config(
         .ok_or_else(|| "Failed to read back the created config".to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_omo_native_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     config: OmoNativeAgentsConfigInput,
 ) -> Result<OmoNativeAgentsConfig, String> {
     let db = state.db();
@@ -1049,9 +1049,9 @@ pub async fn update_omo_native_agents_config(
         .ok_or_else(|| "Failed to read back the updated config".to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_omo_native_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1068,9 +1068,9 @@ pub async fn delete_omo_native_agents_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_omo_native_agents_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1088,10 +1088,10 @@ pub async fn reorder_omo_native_agents_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_omo_native_agents_config_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -1134,10 +1134,10 @@ pub async fn toggle_omo_native_agents_config_disabled(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_omo_native_agents_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1152,10 +1152,10 @@ pub async fn apply_omo_native_agents_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clear_omo_native_applied_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1172,9 +1172,9 @@ pub async fn clear_omo_native_applied_config(
 }
 
 /// 把 `__local__` 桥接态收编进数据库。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_omo_native_local_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     config: OmoNativeAgentsConfigInput,
 ) -> Result<OmoNativeAgentsConfig, String> {
     let db = state.db();

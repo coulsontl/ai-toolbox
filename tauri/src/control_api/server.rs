@@ -12,7 +12,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use tauri::Manager;
+use crate::host::Manager;
 use tokio::net::TcpListener;
 
 use super::discovery::{self, DiscoveryFile};
@@ -20,6 +20,16 @@ use super::error::{ApiError, ApiResult};
 use super::{routes, ControlApiState, ServerContext};
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Port of the currently running Control API listener, or zero while stopped.
+/// Used by OAuth callback replay to refuse calling privileged local services.
+static RUNNING_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// Return the running Control API port, if the listener is active.
+pub fn running_port() -> Option<u16> {
+    let port = RUNNING_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    (port != 0).then_some(port)
+}
 
 pub async fn start(state: &ControlApiState) -> Result<(), String> {
     let token = generate_token()?;
@@ -33,6 +43,7 @@ pub async fn start(state: &ControlApiState) -> Result<(), String> {
         .context
         .port
         .store(addr.port(), std::sync::atomic::Ordering::Relaxed);
+    RUNNING_PORT.store(addr.port(), std::sync::atomic::Ordering::Relaxed);
 
     let discovery_path = discovery::default_discovery_path();
     let info = DiscoveryFile {
@@ -51,6 +62,7 @@ pub async fn start(state: &ControlApiState) -> Result<(), String> {
             .context
             .port
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        RUNNING_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
         return Err(error);
     }
 
@@ -105,6 +117,7 @@ pub async fn stop(state: &ControlApiState) -> Result<(), String> {
         .context
         .port
         .store(0, std::sync::atomic::Ordering::Relaxed);
+    RUNNING_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -328,7 +341,7 @@ fn redact_strings(value: &mut Value) {
 }
 
 /// Small helper used by command handlers that need the live context.
-pub fn context_for(app: &tauri::AppHandle) -> Option<std::sync::Arc<ServerContext>> {
+pub fn context_for(app: &crate::host::AppHandle) -> Option<std::sync::Arc<ServerContext>> {
     app.try_state::<ControlApiState>()
         .map(|state| state.context.clone())
 }

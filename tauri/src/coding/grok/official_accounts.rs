@@ -10,7 +10,7 @@ use chrono::Local;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 use tempfile::NamedTempFile;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
@@ -112,10 +112,10 @@ struct GrokUsageSnapshot {
     limit_monthly_reset_at: Option<i64>,
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn start_grok_official_account_device_auth(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<GrokDeviceAuthStartResult, String> {
     ensure_official_provider(state.db(), &provider_id)?;
@@ -177,7 +177,7 @@ pub async fn start_grok_official_account_device_auth(
     emit_status(&app, &session_id, "waiting_for_user", None, None);
     let poll_session_id = session_id.clone();
     let poll_provider_id = provider_id.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         poll_device_authorization(
             app,
             poll_session_id,
@@ -203,7 +203,7 @@ pub async fn start_grok_official_account_device_auth(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn cancel_grok_official_account_device_auth(session_id: String) -> Result<(), String> {
     let sender = AUTH_SESSIONS
         .lock()
@@ -215,7 +215,7 @@ pub fn cancel_grok_official_account_device_auth(session_id: String) -> Result<()
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_grok_official_account_auth_status(session_id: String) -> Result<String, String> {
     AUTH_SESSION_STATUSES
         .lock()
@@ -225,9 +225,9 @@ pub fn get_grok_official_account_auth_status(session_id: String) -> Result<Strin
         .ok_or_else(|| format!("Grok auth session '{session_id}' not found"))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn list_grok_official_accounts(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
 ) -> Result<Vec<GrokOfficialAccount>, String> {
     let order = OrderSpec::new(vec![
@@ -248,9 +248,9 @@ pub fn list_grok_official_accounts(
         })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_grok_official_local_account(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
     name: Option<String>,
 ) -> Result<GrokOfficialAccount, String> {
@@ -277,10 +277,10 @@ pub async fn save_grok_official_local_account(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_grok_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<(), String> {
     let account = get_account(state.db(), &account_id)?
@@ -306,10 +306,10 @@ pub async fn apply_grok_official_account(
 }
 
 /// Force-refresh OAuth tokens for a Grok official account (not subscription limits).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn refresh_grok_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<GrokOfficialAccount, String> {
     let account = get_account(state.db(), &account_id)?
@@ -328,10 +328,10 @@ pub async fn refresh_grok_official_account(
 
 /// Fetch Grok CLI subscription / weekly credits from cli-chat-proxy and persist limit fields.
 /// Refreshes OAuth first when the access token is near expiry. Does not change is_applied.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn refresh_grok_official_account_limits(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<GrokOfficialAccount, String> {
     let account = get_account(state.db(), &account_id)?
@@ -367,10 +367,10 @@ pub async fn refresh_grok_official_account_limits(
     persist_usage_snapshot(state.db(), &account_id, &usage)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_grok_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<(), String> {
     let account = get_account(state.db(), &account_id)?;
@@ -408,10 +408,10 @@ pub async fn delete_grok_official_account(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn logout_grok_official_runtime(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<(), String> {
     let auth_path = get_grok_auth_path_async(state.db()).await?;
     let scope_keys = match read_auth_json_or_empty(&auth_path)? {
@@ -448,7 +448,7 @@ pub async fn logout_grok_official_runtime(
 }
 
 async fn poll_device_authorization(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     session_id: String,
     provider_id: String,
     issuer: String,
@@ -1061,7 +1061,7 @@ fn format_xai_token_refresh_error(status: u16, body_text: &str, token: &TokenRes
 /// When applied, also merges the new snapshot into live auth.json.
 async fn ensure_fresh_grok_account_auth(
     db: &SqliteDbState,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
     account: GrokOfficialAccount,
     force: bool,
 ) -> Result<GrokOfficialAccount, String> {
@@ -1238,7 +1238,7 @@ async fn ensure_fresh_grok_account_auth(
 /// `ensure_fresh` only writes live `auth.json` when the account is applied.
 pub async fn refresh_applied_grok_accounts_if_needed(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> Result<(), String> {
     let order = OrderSpec::new(vec![
         OrderField::json_integer("sort_index", OrderDirection::Asc)?,
@@ -1780,7 +1780,7 @@ fn set_auth_permissions(_path: &Path) -> Result<(), String> {
 }
 
 fn emit_status(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     session_id: &str,
     status: &str,
     message: Option<String>,
@@ -1806,12 +1806,12 @@ fn emit_status(
 }
 
 #[cfg(target_os = "windows")]
-fn emit_grok_sync(app: &tauri::AppHandle) {
+fn emit_grok_sync(app: &crate::host::AppHandle) {
     let _ = app.emit("wsl-sync-request-grok", ());
 }
 
 #[cfg(not(target_os = "windows"))]
-fn emit_grok_sync(_app: &tauri::AppHandle) {}
+fn emit_grok_sync(_app: &crate::host::AppHandle) {}
 
 fn unix_now() -> i64 {
     SystemTime::now()

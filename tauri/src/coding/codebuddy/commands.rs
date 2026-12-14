@@ -28,7 +28,7 @@ use crate::db::schema::{
 };
 use crate::db::SqliteDbState;
 use chrono::Local;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 /// Serializes every read-modify-write of `models.json`.
 ///
@@ -68,7 +68,7 @@ pub(crate) async fn config_root_from_db(db: &SqliteDbState) -> (PathBuf, String)
     }
 }
 
-fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "window");
 }
 
@@ -80,12 +80,12 @@ fn read_document(root: &Path) -> Result<ModelsDocument, String> {
 // Path info / settings
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codebuddy_default_config_dir() -> Result<String, String> {
     Ok(paths::default_config_dir()?.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_codebuddy_config_dir_without_db() -> String {
     paths::resolve_path_without_db()
         .0
@@ -93,9 +93,9 @@ pub fn get_codebuddy_config_dir_without_db() -> String {
         .into_owned()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codebuddy_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<CodebuddyPathInfo, String> {
     let (path, source) = config_root_from_db(&state).await;
     Ok(CodebuddyPathInfo {
@@ -104,9 +104,9 @@ pub async fn get_codebuddy_path_info(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codebuddy_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<CodebuddySettingsConfig>, String> {
     let record = state
         .with_conn(|conn| {
@@ -120,11 +120,11 @@ pub async fn get_codebuddy_settings_config(
     Ok(record.map(adapter::settings_from_db_value))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codebuddy_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodebuddySettingsConfigInput,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<(), String> {
     let normalized = if input.clear_config_dir {
         None
@@ -176,9 +176,9 @@ pub async fn save_codebuddy_settings_config(
 ///
 /// Returned verbatim rather than parsed: AI Toolbox does not own this file, and
 /// a JSON round trip would drop key order and comments.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_codebuddy_settings_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<String>, String> {
     let (root, _) = config_root_from_db(&state).await;
     let path = root.join(CODEBUDDY_SETTINGS_FILE);
@@ -199,9 +199,9 @@ pub async fn read_codebuddy_settings_file(
 /// Never rebuild the text from `FamilyRuntimeConfig`: the channel view drops
 /// entries without a URL, reorders fields and loses product-owned keys, so a
 /// round-tripped preview would show a file the user does not have.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_codebuddy_models_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<String>, String> {
     let (root, _) = config_root_from_db(&state).await;
     let path = root.join(models_json::MODELS_FILE_NAME);
@@ -213,20 +213,20 @@ pub async fn read_codebuddy_models_file(
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_codebuddy_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<FamilyRuntimeConfig, String> {
     let (root, _) = config_root_from_db(&state).await;
     let document = read_document(&root)?;
     Ok(build_runtime_config(&root, &document))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codebuddy_model(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodebuddyModelInput,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<FamilyRuntimeConfig, String> {
     let model_id = input.id.trim().to_string();
     if model_id.is_empty() {
@@ -256,11 +256,11 @@ pub async fn save_codebuddy_model(
     Ok(build_runtime_config(&root, &document))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codebuddy_model(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     model_id: String,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<FamilyRuntimeConfig, String> {
     crate::coding::workbuddy_family::ensure_models_file_direct(
         crate::coding::proxy_gateway::types::GatewayCliKey::Codebuddy,
@@ -279,12 +279,12 @@ pub async fn delete_codebuddy_model(
 }
 
 /// Deletes every model entry of one channel.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codebuddy_provider(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     base_url: String,
     api_key: String,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<FamilyRuntimeConfig, String> {
     crate::coding::workbuddy_family::ensure_models_file_direct(
         crate::coding::proxy_gateway::types::GatewayCliKey::Codebuddy,
@@ -372,9 +372,9 @@ fn local_prompt_config(root: &Path) -> Result<Option<CodebuddyPromptConfig>, Str
     }))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codebuddy_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodebuddyPromptConfig>, String> {
     let order = prompt_order()?;
     let prompts = state
@@ -401,10 +401,10 @@ pub async fn list_codebuddy_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_codebuddy_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodebuddyPromptConfigInput,
 ) -> Result<CodebuddyPromptConfig, String> {
     let now = Local::now().to_rfc3339();
@@ -429,10 +429,10 @@ pub async fn create_codebuddy_prompt_config(
     Ok(prompt_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_codebuddy_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodebuddyPromptConfigInput,
 ) -> Result<CodebuddyPromptConfig, String> {
     let id = input
@@ -470,10 +470,10 @@ pub async fn update_codebuddy_prompt_config(
     Ok(prompt_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codebuddy_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB record. Keep the live CODEBUDDY.md on disk.
@@ -494,10 +494,10 @@ pub async fn delete_codebuddy_prompt_config(
 /// The shared prompt card calls this when the user edits the `__local__`
 /// bridge row, which is not a DB record: the edit becomes a real preset the
 /// user can then keep, rename or delete.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codebuddy_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodebuddyPromptConfigInput,
 ) -> Result<CodebuddyPromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {
@@ -524,10 +524,10 @@ pub async fn save_codebuddy_local_prompt_config(
     Ok(get_prompt(state.db(), &created.id)?.unwrap_or(created))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_codebuddy_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_codebuddy_prompt_internal(state.db(), &app, &config_id).await
@@ -536,7 +536,7 @@ pub async fn apply_codebuddy_prompt_config(
 /// Marks one preset applied and writes it to `CODEBUDDY.md`.
 async fn apply_codebuddy_prompt_internal(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     config_id: &str,
 ) -> Result<(), String> {
     apply_codebuddy_prompt_internal_without_events(db, config_id).await?;
@@ -573,10 +573,10 @@ pub async fn apply_codebuddy_prompt_internal_without_events(
 /// Takes the id of the record being disabled only to mirror the shared
 /// `GlobalPromptApi.disableConfig(configId)` contract; the effect is global,
 /// exactly like every other CLI's disable command.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_codebuddy_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     get_prompt(state.db(), &config_id)?
@@ -598,10 +598,10 @@ pub async fn disable_codebuddy_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_codebuddy_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let now = Local::now().to_rfc3339();

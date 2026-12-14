@@ -2,7 +2,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use super::adapter;
 use super::types::*;
@@ -371,7 +371,7 @@ fn sanitize_opencode_config(config: &OpenCodeConfig) -> OpenCodeConfig {
 }
 
 async fn write_opencode_config_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     config: &OpenCodeConfig,
 ) -> Result<(), String> {
     let config_path_str = get_opencode_config_path(state).await?;
@@ -789,7 +789,7 @@ mod tests {
 }
 
 async fn get_opencode_prompt_file_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<std::path::PathBuf, String> {
     let config_path_str = get_opencode_config_path(state).await?;
     let config_path = Path::new(&config_path_str);
@@ -802,7 +802,7 @@ async fn get_opencode_prompt_file_path(
 }
 
 async fn get_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OpenCodePromptConfig>, String> {
     let prompt_path = get_opencode_prompt_file_path(state).await?;
     let Some(prompt_content) = read_prompt_content_file(&prompt_path, "OpenCode")? else {
@@ -822,14 +822,14 @@ async fn get_local_prompt_config(
 }
 
 async fn write_prompt_content_to_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     prompt_content: Option<&str>,
 ) -> Result<(), String> {
     let prompt_path = get_opencode_prompt_file_path(state).await?;
     write_prompt_content_file(&prompt_path, prompt_content, "OpenCode")
 }
 
-fn emit_prompt_sync_requests<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+fn emit_prompt_sync_requests<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) {
     #[cfg(target_os = "windows")]
     let _ = _app.emit("wsl-sync-request-opencode", ());
 }
@@ -891,9 +891,9 @@ fn put_opencode_prompt_to_sqlite(
 // ============================================================================
 
 /// Get OpenCode config file path with priority: common config > system env > shell config > default
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_config_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     get_opencode_config_path_from_db(&state)
 }
@@ -937,19 +937,19 @@ pub(crate) fn get_opencode_config_path_from_db(db: &SqliteDbState) -> Result<Str
 }
 
 /// Whether the active OpenCode config is currently stored in the V2 format.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_v2_config_mode(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let config_path = get_opencode_config_path(state).await?;
     Ok(v2_migration::is_active(Path::new(&config_path)))
 }
 
 /// Convert the active OpenCode config to V2, or restore its original V1 backup.
-#[tauri::command]
-pub async fn set_opencode_v2_config_mode<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn set_opencode_v2_config_mode<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     enabled: bool,
 ) -> Result<bool, String> {
     let path_info = get_opencode_config_path_info(state.clone()).await?;
@@ -975,9 +975,9 @@ pub async fn set_opencode_v2_config_mode<R: tauri::Runtime>(
 }
 
 /// Get OpenCode config path info including source
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_config_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     // 1. Check common config (highest priority)
     if let Some(common_config) = get_opencode_common_config(state.clone()).await? {
@@ -1062,9 +1062,9 @@ pub(crate) fn default_config_dir() -> Result<PathBuf, String> {
 }
 
 /// Read OpenCode configuration file with detailed result
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_opencode_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ReadConfigResult, String> {
     let config_path_str = get_opencode_config_path(state).await?;
     let config_path = Path::new(&config_path_str);
@@ -1182,9 +1182,9 @@ pub async fn read_opencode_config(
 }
 
 /// Read raw config + auth.json file contents for the file-based preview modal.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_preview(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenCodePreviewData, String> {
     let config_path_str = get_opencode_config_path(state).await?;
     let auth_path_str = super::free_models::get_opencode_auth_config_path()?;
@@ -1212,9 +1212,9 @@ pub async fn get_opencode_preview(
 ///
 /// ⚠️ **不做 config value 转义**（与 OmO 不同）：OpenCode 的 `auth.json` 值按
 /// 字面量使用，`$` 不会被插值，写进去什么就是什么。
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_opencode_auth_config(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     config: Value,
     original: Value,
 ) -> Result<(), String> {
@@ -1289,9 +1289,9 @@ pub async fn save_opencode_auth_config(
 }
 
 /// Backup OpenCode configuration file by renaming it with .bak.{timestamp} suffix
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn backup_opencode_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let config_path_str = get_opencode_config_path(state).await?;
     let config_path = Path::new(&config_path_str);
@@ -1313,19 +1313,19 @@ pub async fn backup_opencode_config(
 }
 
 /// Save OpenCode configuration file
-#[tauri::command]
-pub async fn save_opencode_config<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_opencode_config<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     config: OpenCodeConfig,
 ) -> Result<(), String> {
     apply_config_internal(state, &app, config, false).await
 }
 
 /// Internal function to save config and emit events
-pub async fn apply_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config: OpenCodeConfig,
     from_tray: bool,
 ) -> Result<(), String> {
@@ -1344,7 +1344,7 @@ pub async fn apply_config_internal<R: tauri::Runtime>(
     // reintroduce spellings the file has already normalized away.
     let favorite_provider_config = sanitize_opencode_config(&config);
     let db = state.db().clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         if let Err(e) = sync_providers_from_config(&db, &favorite_provider_config).await {
             eprintln!("Background sync_providers_from_config failed: {}", e);
         }
@@ -1357,9 +1357,9 @@ pub async fn apply_config_internal<R: tauri::Runtime>(
 // OpenCode Prompt Config Commands
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_opencode_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OpenCodePromptConfig>, String> {
     let prompts = list_opencode_prompts_from_sqlite(&state)?;
     if prompts.is_empty() {
@@ -1370,10 +1370,10 @@ pub async fn list_opencode_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_opencode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OpenCodePromptConfigInput,
 ) -> Result<OpenCodePromptConfig, String> {
     let now = chrono::Local::now().to_rfc3339();
@@ -1412,10 +1412,10 @@ pub async fn create_opencode_prompt_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_opencode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OpenCodePromptConfigInput,
 ) -> Result<OpenCodePromptConfig, String> {
     let config_id = input
@@ -1464,10 +1464,10 @@ pub async fn update_opencode_prompt_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_opencode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     state.with_conn(|conn| {
@@ -1484,26 +1484,26 @@ pub async fn delete_opencode_prompt_config(
     Ok(())
 }
 
-pub async fn apply_prompt_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, from_tray, true).await
 }
 
-pub async fn apply_prompt_config_internal_without_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal_without_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
-async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+async fn apply_prompt_config_internal_with_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1548,10 +1548,10 @@ async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_opencode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_prompt_config_internal(state, &app, &config_id, false).await
@@ -1559,10 +1559,10 @@ pub async fn apply_opencode_prompt_config(
 
 /// Disable the applied OpenCode prompt: clear every applied flag and empty
 /// the prompt file, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_opencode_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     get_opencode_prompt_from_sqlite(&state, &config_id)?
@@ -1584,10 +1584,10 @@ pub async fn disable_opencode_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_opencode_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     for (index, id) in ids.iter().enumerate() {
@@ -1609,10 +1609,10 @@ pub async fn reorder_opencode_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_opencode_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: OpenCodePromptConfigInput,
 ) -> Result<OpenCodePromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {
@@ -1645,9 +1645,9 @@ pub async fn save_opencode_local_prompt_config(
 // ============================================================================
 
 /// Get OpenCode common config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<OpenCodeCommonConfig>, String> {
     state.with_conn(|conn| {
         Ok(db_get(
@@ -1660,10 +1660,10 @@ pub async fn get_opencode_common_config(
 }
 
 /// Save OpenCode common config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_opencode_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: OpenCodeCommonConfig,
 ) -> Result<(), String> {
     let existing_config = get_opencode_common_config(state.clone()).await?;
@@ -1710,9 +1710,9 @@ pub async fn save_opencode_common_config(
 
 /// Get OpenCode free models from opencode channel
 /// Returns free models where cost.input and cost.output are both 0
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_free_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     force_refresh: Option<bool>,
 ) -> Result<GetFreeModelsResponse, String> {
     let (free_models, from_cache, updated_at) =
@@ -1729,9 +1729,9 @@ pub async fn get_opencode_free_models(
 
 /// Get provider models data by provider_id
 /// Returns the complete model information for a specific provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_provider_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
 ) -> Result<Option<ProviderModelsData>, String> {
     super::free_models::get_provider_models_internal(&state, &provider_id).await
@@ -1743,9 +1743,9 @@ pub async fn get_provider_models(
 
 /// Get unified model list combining custom providers and official providers from auth.json
 /// Returns all available models sorted by display name
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_unified_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<UnifiedModelOption>, String> {
     // Read auth.json to get official provider ids
     let auth_channels = super::free_models::read_auth_channels();
@@ -1771,9 +1771,9 @@ pub async fn get_opencode_unified_models(
 
 /// Get official auth providers data from auth.json
 /// Returns providers split into standalone (not in custom config) and merged (models only)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_opencode_auth_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GetAuthProvidersResponse, String> {
     // Read config to get custom providers
     let result = read_opencode_config(state.clone()).await?;
@@ -1936,9 +1936,9 @@ fn find_favorite_provider_record(
 
 /// List all favorite plugins
 /// Auto-initializes default plugins if database is empty
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_opencode_favorite_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OpenCodeFavoritePlugin>, String> {
     let db = state.db();
 
@@ -1963,9 +1963,9 @@ pub async fn list_opencode_favorite_plugins(
 
 /// Add a favorite plugin
 /// Returns the created plugin, or existing one if already exists
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn add_opencode_favorite_plugin(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     plugin_name: String,
 ) -> Result<OpenCodeFavoritePlugin, String> {
     let db = state.db();
@@ -2000,9 +2000,9 @@ pub async fn add_opencode_favorite_plugin(
 }
 
 /// Delete a favorite plugin by plugin name
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_opencode_favorite_plugin(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     plugin_name: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2139,9 +2139,9 @@ async fn sync_providers_from_config(
 
 /// List all favorite providers
 /// Pure SELECT query - sync is handled by apply_config_internal on config save
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_opencode_favorite_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<OpenCodeFavoriteProvider>, String> {
     let db = state.db();
 
@@ -2154,9 +2154,9 @@ pub async fn list_opencode_favorite_providers(
 
 /// Upsert (create or update) a favorite provider
 /// Called automatically when user adds/modifies a provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn upsert_opencode_favorite_provider(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
     provider_config: OpenCodeProvider,
     diagnostics: Option<OpenCodeDiagnosticsConfig>,
@@ -2212,9 +2212,9 @@ pub async fn upsert_opencode_favorite_provider(
 }
 
 /// Delete a favorite provider from database
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_opencode_favorite_provider(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2240,9 +2240,9 @@ pub async fn delete_opencode_favorite_provider(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_opencode_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenCodeAllApiHubProvidersResult, String> {
     let _ = state;
     let discovery = all_api_hub::list_provider_candidates()?;
@@ -2289,9 +2289,9 @@ pub async fn list_opencode_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_opencode_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ResolveOpenCodeAllApiHubProvidersRequest,
 ) -> Result<Vec<OpenCodeAllApiHubProvider>, String> {
     let providers =

@@ -57,18 +57,11 @@ pub(super) fn notification_body(detail: &PrivacyDetail) -> Option<String> {
 
 /// Show one desktop notification for a finished privacy request. Failures are
 /// logged only: a missing notification system must not affect the response.
-pub(super) fn notify_privacy_masked(app: &tauri::AppHandle, detail: &PrivacyDetail) {
+pub(super) fn notify_privacy_masked(app: &crate::host::AppHandle, detail: &PrivacyDetail) {
     let Some(body) = notification_body(detail) else {
         return;
     };
-    use tauri_plugin_notification::NotificationExt;
-    if let Err(error) = app
-        .notification()
-        .builder()
-        .title(NOTIFICATION_TITLE)
-        .body(body)
-        .show()
-    {
+    if let Err(error) = crate::host::send_notification(app, NOTIFICATION_TITLE, &body) {
         log::warn!("Failed to show the privacy masking notification: {error}");
     }
 }

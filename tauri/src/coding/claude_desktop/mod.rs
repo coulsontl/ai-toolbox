@@ -14,6 +14,7 @@ pub mod commands;
 pub mod config_writer;
 pub mod constants;
 pub mod prompt;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 

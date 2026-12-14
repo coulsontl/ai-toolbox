@@ -17,7 +17,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::update::apply_update_github_mirror;
+use crate::update_mirror::apply_update_github_mirror;
 
 use super::dist;
 use super::paths::PluginPaths;

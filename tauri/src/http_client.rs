@@ -327,6 +327,26 @@ pub fn create_client_no_proxy(timeout_secs: u64) -> Result<Client, String> {
 ///
 /// # Returns
 /// A reqwest::Client that respects environment proxy settings
+/// Create a loopback HTTP client with redirects disabled.
+///
+/// Used for the local OAuth callback replay: no proxy, a hard timeout, and
+/// redirects are never followed so a local response cannot bounce the server
+/// to another host.
+pub fn create_client_no_proxy_no_redirect(timeout_secs: u64) -> Result<Client, String> {
+    Client::builder()
+        .use_rustls_tls()
+        .http1_title_case_headers()
+        .timeout(Duration::from_secs(timeout_secs))
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
 pub fn create_client_with_env_proxy(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .use_rustls_tls()

@@ -44,7 +44,7 @@ use crate::db::schema::{
 use crate::db::SqliteDbState;
 use crate::http_client;
 use chrono::Local;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 /// Runtime-owned `config.toml` sections AI Toolbox never manages.
 ///
@@ -807,9 +807,9 @@ async fn fetch_remote_codex_model_catalog(
     Ok(models)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_codex_official_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     plan_type: String,
 ) -> Result<CodexOfficialModelsResponse, String> {
     let tier = normalize_codex_model_tier(&plan_type);
@@ -863,18 +863,18 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&prompt_path, prompt_content, "Codex")
 }
 
-fn emit_prompt_sync_requests<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+fn emit_prompt_sync_requests<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) {
     #[cfg(target_os = "windows")]
     let _ = _app.emit("wsl-sync-request-codex", ());
 }
 
-fn emit_codex_runtime_config_changed<R: Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_codex_runtime_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "window");
     #[cfg(target_os = "windows")]
     let _ = app.emit("wsl-sync-request-codex", ());
 }
 
-fn codex_gateway_takeover_active<R: Runtime>(_app: &tauri::AppHandle<R>) -> bool {
+fn codex_gateway_takeover_active<R: Runtime>(_app: &crate::host::AppHandle<R>) -> bool {
     let paths = ProxyGatewayPaths::new(crate::app_paths::resolved_data_dir());
     cli_proxy::provider_switch_locked_by_manifest(&paths, GatewayCliKey::Codex)
 }
@@ -938,9 +938,9 @@ pub(crate) fn get_codex_provider_from_sqlite(
 /// `$CODEX_HOME/aitb-launch-*.config.toml`, runs `codex --profile ...`, and
 /// deletes the file when the CLI exits. The live `config.toml` / `auth.json`
 /// and `is_applied` are never touched.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn launch_codex_provider_cli(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
     full_access: Option<bool>,
     cwd: Option<String>,
@@ -1066,83 +1066,83 @@ fn put_codex_common_to_sqlite(sqlite_state: &SqliteDbState, data: &Value) -> Res
     sqlite_state.with_conn(|conn| db_put(conn, DbTable::CliConfig(Cli::Codex, CliConfigKind::Common), "common", data))
 }
 
-fn emit_codex_plugin_config_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_codex_plugin_config_changed<R: crate::host::Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "window");
     emit_prompt_sync_requests(app);
 }
 
 /// Get Codex config directory path
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_config_dir_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let db = state.db();
     let config_dir = get_codex_config_dir_from_db_async(&db).await?;
     Ok(config_dir.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_plugin_runtime_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<CodexPluginRuntimeStatus, String> {
     let db = state.db();
     plugin_state::get_codex_plugin_runtime_status(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_installed_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodexInstalledPlugin>, String> {
     let db = state.db();
     plugin_state::list_codex_installed_plugins(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_marketplaces(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodexPluginMarketplace>, String> {
     let db = state.db();
     plugin_state::list_codex_marketplaces(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_marketplace_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodexMarketplacePlugin>, String> {
     let db = state.db();
     plugin_state::list_codex_marketplace_plugins(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_plugin_workspace_roots(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodexPluginWorkspaceRoot>, String> {
     let db = state.db();
     plugin_workspace::list_codex_plugin_workspace_roots(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn add_codex_plugin_workspace_root(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodexPluginWorkspaceRootInput,
 ) -> Result<(), String> {
     let db = state.db();
     plugin_workspace::add_codex_plugin_workspace_root(&db, &input.path).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn remove_codex_plugin_workspace_root(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodexPluginWorkspaceRootInput,
 ) -> Result<(), String> {
     let db = state.db();
     plugin_workspace::remove_codex_plugin_workspace_root(&db, &input.path).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn install_codex_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1151,10 +1151,10 @@ pub async fn install_codex_plugin(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn enable_codex_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1163,10 +1163,10 @@ pub async fn enable_codex_plugin(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_codex_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1175,10 +1175,10 @@ pub async fn disable_codex_plugin(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_codex_installed_plugins_enabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPluginBulkActionInput,
 ) -> Result<CodexPluginBulkActionResult, String> {
     let db = state.db();
@@ -1187,10 +1187,10 @@ pub async fn set_codex_installed_plugins_enabled(
     Ok(CodexPluginBulkActionResult { updated_count })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn uninstall_codex_plugin(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1199,10 +1199,10 @@ pub async fn uninstall_codex_plugin(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn enable_codex_plugins_feature(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<(), String> {
     let db = state.db();
     plugin_ops::ensure_codex_plugins_feature_enabled(&db).await?;
@@ -1210,44 +1210,44 @@ pub async fn enable_codex_plugins_feature(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     let db = state.db();
     get_codex_root_path_info_from_db_async(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_history_sync_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: Option<CodexHistorySourceInput>,
 ) -> Result<history_sync::CodexHistorySyncStatus, String> {
     let target = resolve_codex_history_source_target(&state.db(), input.as_ref()).await?;
     let root_dir = target.root_dir.clone();
     let mut status =
-        tauri::async_runtime::spawn_blocking(move || history_sync::get_status(&root_dir))
+        crate::host::async_runtime::spawn_blocking(move || history_sync::get_status(&root_dir))
             .await
             .map_err(|error| format!("Failed to get Codex history sync status: {error}"))??;
     decorate_codex_history_status(&mut status, &target);
     Ok(status)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn backup_codex_history(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: Option<CodexHistorySourceInput>,
 ) -> Result<history_sync::CodexHistoryBackupResult, String> {
     let target = resolve_codex_history_source_target(&state.db(), input.as_ref()).await?;
     let root_dir = target.root_dir;
-    tauri::async_runtime::spawn_blocking(move || history_sync::backup(&root_dir, "manual"))
+    crate::host::async_runtime::spawn_blocking(move || history_sync::backup(&root_dir, "manual"))
         .await
         .map_err(|error| format!("Failed to backup Codex history: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn sync_codex_history(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: Option<CodexHistorySourceInput>,
 ) -> Result<history_sync::CodexHistorySyncResult, String> {
     let selection = input
@@ -1255,7 +1255,7 @@ pub async fn sync_codex_history(
         .and_then(CodexHistorySourceInput::sync_selection);
     let target = resolve_codex_history_source_target(&state.db(), input.as_ref()).await?;
     let root_dir = target.root_dir.clone();
-    let mut result = tauri::async_runtime::spawn_blocking(move || {
+    let mut result = crate::host::async_runtime::spawn_blocking(move || {
         history_sync::sync(&root_dir, selection.as_ref())
     })
     .await
@@ -1264,26 +1264,26 @@ pub async fn sync_codex_history(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_history_legacy_hint(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: Option<CodexHistorySourceInput>,
 ) -> Result<history_sync::CodexHistoryLegacyHint, String> {
     let target = resolve_codex_history_source_target(&state.db(), input.as_ref()).await?;
-    tauri::async_runtime::spawn_blocking(move || history_sync::get_legacy_hint(&target.root_dir))
+    crate::host::async_runtime::spawn_blocking(move || history_sync::get_legacy_hint(&target.root_dir))
         .await
         .map_err(|error| format!("Failed to inspect Codex history legacy providers: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn restore_latest_codex_history_backup(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: Option<CodexHistorySourceInput>,
 ) -> Result<history_sync::CodexHistoryRestoreResult, String> {
     let target = resolve_codex_history_source_target(&state.db(), input.as_ref()).await?;
     let root_dir = target.root_dir.clone();
     let mut result =
-        tauri::async_runtime::spawn_blocking(move || history_sync::restore_latest(&root_dir))
+        crate::host::async_runtime::spawn_blocking(move || history_sync::restore_latest(&root_dir))
             .await
             .map_err(|error| format!("Failed to restore Codex history backup: {error}"))??;
     decorate_codex_history_status(&mut result.status, &target);
@@ -1306,10 +1306,10 @@ pub struct CodexUnifiedSessionHistoryUpdateResult {
     pub migration: Option<unified_history::CodexUnifiedHistoryMigrationResult>,
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_codex_unified_session_history(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexUnifiedSessionHistoryInput,
 ) -> Result<CodexUnifiedSessionHistoryUpdateResult, String> {
     if codex_gateway_takeover_active(&app) {
@@ -1363,7 +1363,7 @@ pub async fn set_codex_unified_session_history(
     let migration = if input.enabled && input.migrate_existing {
         let root_dir = get_codex_root_dir_from_db_async(&db).await?;
         Some(
-            match tauri::async_runtime::spawn_blocking(move || {
+            match crate::host::async_runtime::spawn_blocking(move || {
                 unified_history::migrate_official_history_to_unified(&root_dir)
             })
             .await
@@ -1423,10 +1423,10 @@ pub struct CodexPreserveOfficialAuthOnSwitchUpdateResult {
 /// live `auth.json` / `config.toml` pick up the new projection immediately.
 /// Gateway takeover reuses `apply_or_switch_provider` (restore direct → apply →
 /// re-engage single/failover).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_codex_preserve_official_auth_on_switch(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPreserveOfficialAuthOnSwitchInput,
 ) -> Result<CodexPreserveOfficialAuthOnSwitchUpdateResult, String> {
     let db = state.db();
@@ -1488,9 +1488,9 @@ pub struct CodexDaemonRestartModeUpdateResult {
 /// which reads it back from the store before each apply. Unlike the auth
 /// preservation toggle this does not reproject live config — it changes no
 /// files, only how the next apply reports itself.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_codex_daemon_restart_mode(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodexDaemonRestartModeInput,
 ) -> Result<CodexDaemonRestartModeUpdateResult, String> {
     // Reject unknown values instead of silently persisting something the
@@ -1513,27 +1513,27 @@ pub async fn set_codex_daemon_restart_mode(
     Ok(CodexDaemonRestartModeUpdateResult { mode: input.mode })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn has_codex_unified_history_backup(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let root_dir = get_codex_root_dir_from_db_async(&state.db()).await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         unified_history::has_codex_unified_history_backup(&root_dir)
     })
     .await
     .map_err(|error| format!("Failed to inspect Codex unified history backup: {error}"))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn restore_codex_unified_session_history(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<unified_history::CodexUnifiedHistoryRestoreResult, String> {
     let db = state.db();
     let settings = crate::settings::store::load_settings_from_sqlite_state(&db)?;
     let unified_history_enabled = settings.codex_unified_session_history_enabled;
     let root_dir = get_codex_root_dir_from_db_async(&db).await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         unified_history::restore_official_history_from_unified_backups(
             &root_dir,
             unified_history_enabled,
@@ -1544,9 +1544,9 @@ pub async fn restore_codex_unified_session_history(
 }
 
 /// Get Codex config.toml file path
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_config_file_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let db = state.db();
     let config_path = get_codex_config_path_from_db_async(&db).await?;
@@ -1554,9 +1554,9 @@ pub async fn get_codex_config_file_path(
 }
 
 /// Reveal Codex config folder in file explorer
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_codex_config_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let db = state.db();
     let config_dir = get_codex_config_dir_from_db_async(&db).await?;
@@ -1602,9 +1602,9 @@ pub async fn reveal_codex_config_folder(
 /// List all Codex providers ordered by sort_index
 /// If database is empty, persists a local official login as the default provider before
 /// falling back to a temporary provider loaded from local config files.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodexProvider>, String> {
     list_codex_providers_for_db(state.db()).await
 }
@@ -5276,9 +5276,9 @@ async fn get_current_applied_managed_codex_config(
 
 /// 修复损坏的 Codex provider 数据
 /// 删除所有 provider 记录，需要重新创建
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn repair_codex_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let db = state.db();
     db.with_conn(|conn| db_delete_all(conn, DbTable::CliProvider(Cli::Codex)).map(|_| ()))?;
@@ -5287,20 +5287,20 @@ pub async fn repair_codex_providers(
 }
 
 /// Create a new Codex provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_codex_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: CodexProviderInput,
 ) -> Result<CodexProvider, String> {
     create_codex_provider_inner(&state, &app, provider).await
 }
 
 /// Pure async core of `create_codex_provider`, callable in-process (e.g. from
-/// the deep-link import path) without a `tauri::State` wrapper.
-pub async fn create_codex_provider_inner<R: tauri::Runtime>(
+/// the deep-link import path) without a `crate::host::State` wrapper.
+pub async fn create_codex_provider_inner<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider: CodexProviderInput,
 ) -> Result<CodexProvider, String> {
     let db = state.db();
@@ -5359,10 +5359,10 @@ pub async fn create_codex_provider_inner<R: tauri::Runtime>(
 }
 
 /// Update an existing Codex provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_codex_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: CodexProvider,
 ) -> Result<CodexProvider, String> {
     let db = state.db();
@@ -5469,10 +5469,10 @@ pub async fn update_codex_provider(
 }
 
 /// Delete a Codex provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codex_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     if id == CODEX_LOCAL_PROVIDER_ID {
@@ -5488,9 +5488,9 @@ pub async fn delete_codex_provider(
 }
 
 /// Reorder Codex providers
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_codex_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     if ids.iter().any(|id| id == CODEX_LOCAL_PROVIDER_ID) {
@@ -5521,10 +5521,10 @@ pub async fn reorder_codex_providers(
 }
 
 /// Select a Codex provider and mark it as applied in SQLite.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_codex_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     if id == CODEX_LOCAL_PROVIDER_ID {
@@ -5781,10 +5781,10 @@ async fn write_codex_config_files(
 }
 
 /// Apply Codex config to files
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_codex_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<(), String> {
     if provider_id == CODEX_LOCAL_PROVIDER_ID {
@@ -5801,10 +5801,10 @@ pub async fn apply_codex_config(
 }
 
 /// Toggle is_disabled status for a provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_codex_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -5842,18 +5842,18 @@ pub async fn toggle_codex_provider_disabled(
 }
 
 /// Internal function to apply config
-pub async fn apply_config_internal<R: tauri::Runtime>(
+pub async fn apply_config_internal<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_config_internal_with_sync(db, app, provider_id, from_tray, true).await
 }
 
-pub async fn apply_config_internal_with_sync<R: tauri::Runtime>(
+pub async fn apply_config_internal_with_sync<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_sync_request: bool,
@@ -5862,17 +5862,17 @@ pub async fn apply_config_internal_with_sync<R: tauri::Runtime>(
         .await
 }
 
-pub async fn apply_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_config_internal_without_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, provider_id, false, false, false).await
 }
 
-async fn apply_config_internal_with_events<R: tauri::Runtime>(
+async fn apply_config_internal_with_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_config_changed: bool,
@@ -5976,9 +5976,9 @@ pub struct CodexPaseoModelSyncToggleResult {
 /// Persist the "sync Codex models to Paseo" switch and, when switching on,
 /// immediately mirror the currently applied provider into the local Paseo
 /// config. WSL/SSH copies follow on their next sync.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_codex_paseo_model_sync_enabled(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: CodexPaseoModelSyncToggleInput,
 ) -> Result<CodexPaseoModelSyncToggleResult, String> {
     let db = state.db();
@@ -6045,9 +6045,9 @@ fn record_last_used_best_effort(db: &crate::db::SqliteDbState, module: &str, pro
 // Codex Prompt Config Commands
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<CodexPromptConfig>, String> {
     let db = state.db();
 
@@ -6060,10 +6060,10 @@ pub async fn list_codex_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_codex_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPromptConfigInput,
 ) -> Result<CodexPromptConfig, String> {
     let db = state.db();
@@ -6106,10 +6106,10 @@ pub async fn create_codex_prompt_config(
     Ok(created_config)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_codex_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPromptConfigInput,
 ) -> Result<CodexPromptConfig, String> {
     let config_id = input
@@ -6159,10 +6159,10 @@ pub async fn update_codex_prompt_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_codex_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record.
@@ -6175,26 +6175,26 @@ pub async fn delete_codex_prompt_config(
     Ok(())
 }
 
-pub async fn apply_prompt_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, from_tray, true).await
 }
 
-pub async fn apply_prompt_config_internal_without_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal_without_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
-async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+async fn apply_prompt_config_internal_with_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -6235,10 +6235,10 @@ async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_codex_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_prompt_config_internal(state, &app, &config_id, false).await
@@ -6268,10 +6268,10 @@ fn disable_prompt_config_at_root(
     db.with_conn_mut(|conn| db_update_applied_status(conn, DbTable::CliConfig(Cli::Codex, CliConfigKind::Prompt), None, &now))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_codex_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -6283,10 +6283,10 @@ pub async fn disable_codex_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_codex_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -6312,10 +6312,10 @@ pub async fn reorder_codex_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codex_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexPromptConfigInput,
 ) -> Result<CodexPromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {
@@ -6345,9 +6345,9 @@ pub async fn save_codex_local_prompt_config(
     Ok(get_codex_prompt_from_sqlite(db, &created.id)?.unwrap_or(created))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_codex_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<CodexAllApiHubProvidersResult, String> {
     let _ = state;
     let discovery = all_api_hub::list_provider_candidates()?;
@@ -6397,9 +6397,9 @@ pub async fn list_codex_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_codex_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ResolveCodexAllApiHubProvidersRequest,
 ) -> Result<Vec<CodexAllApiHubProvider>, String> {
     let providers =
@@ -6443,9 +6443,9 @@ pub async fn resolve_codex_all_api_hub_providers(
 }
 
 /// Read current Codex settings from files
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_codex_settings(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<CodexSettings, String> {
     let db = state.db();
     read_codex_settings_from_disk(Some(&db)).await
@@ -9746,7 +9746,7 @@ wire_api = "responses"
         )
         .unwrap();
 
-        let preview = tauri::async_runtime::block_on(read_codex_catalog_preview(
+        let preview = crate::host::async_runtime::block_on(read_codex_catalog_preview(
             &config_path,
             Some(&config_text),
         ));
@@ -9766,7 +9766,7 @@ wire_api = "responses"
         let config_path = root.join("config.toml");
 
         let relative_config = "model_catalog_json = \"catalogs/sub.json\"\n";
-        let sub_preview = tauri::async_runtime::block_on(read_codex_catalog_preview(
+        let sub_preview = crate::host::async_runtime::block_on(read_codex_catalog_preview(
             &config_path,
             Some(relative_config),
         ));
@@ -9777,7 +9777,7 @@ wire_api = "responses"
         // Single-quoted TOML literal string: Windows absolute paths contain
         // backslashes that a basic string would treat as escapes.
         let absolute_config = format!("model_catalog_json = '{}'", absolute_pointer.display());
-        let absolute_preview = tauri::async_runtime::block_on(read_codex_catalog_preview(
+        let absolute_preview = crate::host::async_runtime::block_on(read_codex_catalog_preview(
             &config_path,
             Some(&absolute_config),
         ));
@@ -9799,7 +9799,7 @@ wire_api = "responses"
 
         // A provider applied without model mappings removes the pointer but
         // keeps the file; the preview must still surface that leftover.
-        let preview = tauri::async_runtime::block_on(read_codex_catalog_preview(
+        let preview = crate::host::async_runtime::block_on(read_codex_catalog_preview(
             &config_path,
             Some("model_provider = \"custom\"\n"),
         ));
@@ -9817,7 +9817,7 @@ wire_api = "responses"
         let config_path = temp_dir.path().join("config.toml");
 
         // No pointer and no leftover AI Toolbox file: nothing to show.
-        let no_pointer = tauri::async_runtime::block_on(read_codex_catalog_preview(
+        let no_pointer = crate::host::async_runtime::block_on(read_codex_catalog_preview(
             &config_path,
             Some("model_provider = \"custom\"\n"),
         ));
@@ -9831,7 +9831,7 @@ wire_api = "responses"
             "model_catalog_json = [\"a.json\"]\n",
             "model_catalog_json = [\"unterminated",
         ] {
-            let preview = tauri::async_runtime::block_on(read_codex_catalog_preview(
+            let preview = crate::host::async_runtime::block_on(read_codex_catalog_preview(
                 &config_path,
                 Some(config_text),
             ));
@@ -9841,7 +9841,7 @@ wire_api = "responses"
 
         // Dangling pointer: the pointer counts as active so the preview can
         // surface the missing file, but there is no content to show.
-        let dangling_preview = tauri::async_runtime::block_on(read_codex_catalog_preview(
+        let dangling_preview = crate::host::async_runtime::block_on(read_codex_catalog_preview(
             &config_path,
             Some("model_catalog_json = \"missing-catalog.json\"\n"),
         ));
@@ -11817,27 +11817,27 @@ approval_policy = "never"
 
 /// Get Codex common config
 /// If database is empty, returns empty config (Codex doesn't have common config in local files)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<CodexCommonConfig>, String> {
     let db = state.db();
     get_codex_common_from_sqlite(db)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn extract_codex_common_config_from_current_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<CodexCommonConfig, String> {
     let db = state.db();
     extract_codex_common_config_from_current_files_with_db(&db).await
 }
 
 /// Save Codex common config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codex_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexCommonConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -11898,10 +11898,10 @@ pub async fn save_codex_common_config(
 
 /// Save local config (provider and/or common) into database
 /// Input can include provider and/or commonConfig; missing parts will be loaded from local files
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_codex_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: CodexLocalConfigInput,
 ) -> Result<(), String> {
     let db = state.db();

@@ -30,20 +30,20 @@ use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, SyncEnti
 use crate::db::SqliteDbState;
 use chrono::Local;
 use std::path::Path;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 // ============================================================================
 // WSL Detection Commands
 // ============================================================================
 
 /// Detect WSL availability and get distro list
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn wsl_detect() -> WSLDetectResult {
     sync::detect_wsl()
 }
 
 /// Check if a specific WSL distro is available
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn wsl_check_distro(distro: String) -> WSLErrorResult {
     match sync::get_effective_distro(&distro) {
         Ok(_) => WSLErrorResult {
@@ -58,7 +58,7 @@ pub fn wsl_check_distro(distro: String) -> WSLErrorResult {
 }
 
 /// Get running state of a specific WSL distro
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn wsl_get_distro_state(distro: String) -> String {
     match sync::get_effective_distro(&distro) {
         Ok(effective_distro) => sync::get_wsl_distro_state(&effective_distro),
@@ -126,9 +126,9 @@ fn load_wsl_file_mappings(state: &SqliteDbState) -> Result<Vec<FileMapping>, Str
 }
 
 /// Get WSL sync configuration
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_get_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<WSLSyncConfig, String> {
     let db = state.db();
 
@@ -147,10 +147,10 @@ pub async fn wsl_get_config(
 }
 
 /// Save WSL sync configuration
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_save_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config: WSLSyncConfig,
 ) -> Result<(), String> {
     // Check if WSL sync is being enabled (was disabled, now enabled)
@@ -214,10 +214,10 @@ fn validate_file_mapping_cleanup_paths(mapping: &FileMapping) -> Result<(), Stri
 }
 
 /// Add a new file mapping
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_add_file_mapping(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mapping: FileMapping,
 ) -> Result<(), String> {
     validate_file_mapping_cleanup_paths(&mapping)?;
@@ -230,10 +230,10 @@ pub async fn wsl_add_file_mapping(
 }
 
 /// Update an existing file mapping
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_update_file_mapping(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mapping: FileMapping,
 ) -> Result<(), String> {
     validate_file_mapping_cleanup_paths(&mapping)?;
@@ -246,10 +246,10 @@ pub async fn wsl_update_file_mapping(
 }
 
 /// Delete a file mapping
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_delete_file_mapping(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     state.with_conn(|conn| db_delete(conn, DbTable::SyncEntity(SyncEntityKind::WslFileMapping), &id).map(|_| ()))?;
@@ -260,10 +260,10 @@ pub async fn wsl_delete_file_mapping(
 }
 
 /// Delete all file mappings (reset)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_reset_file_mappings(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<(), String> {
     state.with_conn(|conn| db_delete_all(conn, DbTable::SyncEntity(SyncEntityKind::WslFileMapping)).map(|_| ()))?;
 
@@ -284,7 +284,7 @@ pub async fn wsl_reset_file_mappings(
 /// serialized so a later write never lands on top of an earlier read.
 pub(super) async fn do_full_sync(
     state: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     config: &WSLSyncConfig,
     module: Option<&str>,
     skip_modules: Option<&[String]>,
@@ -606,7 +606,7 @@ struct GatewayWslRewriteContext {
 
 fn build_gateway_wsl_rewrite_context(
     db: &SqliteDbState,
-    _app: &tauri::AppHandle,
+    _app: &crate::host::AppHandle,
 ) -> Option<GatewayWslRewriteContext> {
     let settings = match proxy_gateway_settings::load_settings_from_sqlite_state(db) {
         Ok(settings) => settings,
@@ -633,7 +633,7 @@ fn sync_mappings_with_progress(
     distro: &str,
     module_filter: Option<&str>,
     skip_modules: Option<&[String]>,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     gateway_wsl_rewrite_context: Option<&GatewayWslRewriteContext>,
 ) -> SyncResult {
     let mut synced_files = vec![];
@@ -1002,10 +1002,10 @@ fn sync_codex_model_catalog_in_wsl(
 }
 
 /// Sync all files or specific module to WSL
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_sync(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     module: Option<String>,
     skip_modules: Option<Vec<String>>,
 ) -> Result<SyncResult, String> {
@@ -1091,9 +1091,9 @@ pub async fn remove_auto_synced_wsl_mapping_target(
 }
 
 /// Get current WSL sync status
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn wsl_get_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<WSLStatusResult, String> {
     let config = wsl_get_config(state).await?;
 
@@ -1114,14 +1114,14 @@ pub async fn wsl_get_status(
 }
 
 /// Test if a Windows path exists and can be accessed
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn wsl_test_path(windows_path: String) -> Result<bool, String> {
     let expanded = sync::expand_env_vars(&windows_path)?;
     Ok(std::path::Path::new(&expanded).exists())
 }
 
 /// Get default file mappings
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn wsl_get_default_mappings() -> Vec<FileMapping> {
     default_file_mappings()
 }
@@ -1131,7 +1131,7 @@ pub fn wsl_get_default_mappings() -> Vec<FileMapping> {
 // ============================================================================
 
 /// Open WSL terminal for a specific distro
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[cfg(target_os = "windows")]
 pub fn wsl_open_terminal(distro: String) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -1148,14 +1148,14 @@ pub fn wsl_open_terminal(distro: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[cfg(not(target_os = "windows"))]
 pub fn wsl_open_terminal(_distro: String) -> Result<(), String> {
     Err("WSL is only available on Windows".to_string())
 }
 
 /// Open Windows Explorer to WSL user's home directory
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[cfg(target_os = "windows")]
 pub fn wsl_open_folder(distro: String) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -1194,7 +1194,7 @@ pub fn wsl_open_folder(distro: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[cfg(not(target_os = "windows"))]
 pub fn wsl_open_folder(_distro: String) -> Result<(), String> {
     Err("WSL is only available on Windows".to_string())

@@ -308,29 +308,43 @@ impl PluginPageServer {
         let _ = stream.shutdown().await;
     }
 
-    async fn handle_request(&self, request: &HttpRequest) -> HttpResponse {
-        if request.method != "GET" && request.method != "HEAD" {
-            return HttpResponse::text(405, "Method Not Allowed").with_allow_get();
+    async fn handle_request(&self, request: &HttpRequest) -> PageServerHttpResponse {
+        self.handle_http_request(&request.method, &request.target)
+            .await
+    }
+
+    /// Socket-independent HTTP handler for plugin pages.
+    ///
+    /// Shared by the desktop loopback listener and the headless single-port
+    /// server: performs token validation, path canonicalization, MIME lookup,
+    /// CSP construction and the embedded `page_bridge.js` response.
+    pub async fn handle_http_request(
+        &self,
+        method: &str,
+        raw_path: &str,
+    ) -> PageServerHttpResponse {
+        if method != "GET" && method != "HEAD" {
+            return PageServerHttpResponse::text(405, "Method Not Allowed").with_allow_get();
         }
 
-        let raw_path = request.target.split(['?', '#']).next().unwrap_or_default();
+        let raw_path = raw_path.split(['?', '#']).next().unwrap_or_default();
         let Some(rest) = raw_path.strip_prefix(PAGE_PREFIX) else {
-            return HttpResponse::text(404, "Not Found");
+            return PageServerHttpResponse::text(404, "Not Found");
         };
         let Some((token, relative)) = rest.split_once('/') else {
-            return HttpResponse::text(404, "Not Found");
+            return PageServerHttpResponse::text(404, "Not Found");
         };
         if token.len() != TOKEN_LENGTH || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return HttpResponse::text(404, "Not Found");
+            return PageServerHttpResponse::text(404, "Not Found");
         }
         let Some(route) = self.route(token) else {
-            return HttpResponse::text(404, "Not Found");
+            return PageServerHttpResponse::text(404, "Not Found");
         };
         let Some(relative) = percent_decode(relative) else {
-            return HttpResponse::text(400, "Bad Request");
+            return PageServerHttpResponse::text(400, "Bad Request");
         };
         if relative.contains('\0') || relative.contains('\\') {
-            return HttpResponse::text(403, "Forbidden");
+            return PageServerHttpResponse::text(403, "Forbidden");
         }
         let segments: Vec<&str> = if relative.is_empty() {
             Vec::new()
@@ -338,17 +352,17 @@ impl PluginPageServer {
             relative.split('/').collect()
         };
         if segments.iter().any(|segment| *segment == "..") {
-            return HttpResponse::text(403, "Forbidden");
+            return PageServerHttpResponse::text(403, "Forbidden");
         }
         if segments
             .iter()
             .any(|segment| segment.is_empty() || *segment == ".")
         {
-            return HttpResponse::text(404, "Not Found");
+            return PageServerHttpResponse::text(404, "Not Found");
         }
 
         if segments == ["_magpie", "bridge.js"] {
-            return HttpResponse::file(
+            return PageServerHttpResponse::file(
                 200,
                 "OK",
                 "application/javascript; charset=utf-8",
@@ -368,18 +382,18 @@ impl PluginPageServer {
         };
         let canonical = match tokio::fs::canonicalize(&candidate).await {
             Ok(path) => path,
-            Err(_) => return HttpResponse::text(404, "Not Found"),
+            Err(_) => return PageServerHttpResponse::text(404, "Not Found"),
         };
         if !canonical.starts_with(&route.root) {
-            return HttpResponse::text(403, "Forbidden");
+            return PageServerHttpResponse::text(403, "Forbidden");
         }
         match tokio::fs::metadata(&canonical).await {
             Ok(metadata) if metadata.is_file() => {}
-            _ => return HttpResponse::text(404, "Not Found"),
+            _ => return PageServerHttpResponse::text(404, "Not Found"),
         }
         let bytes = match tokio::fs::read(&canonical).await {
             Ok(bytes) => bytes,
-            Err(_) => return HttpResponse::text(404, "Not Found"),
+            Err(_) => return PageServerHttpResponse::text(404, "Not Found"),
         };
         let csp = if is_html(&canonical) {
             let origin = self.origin_prefix(token).unwrap_or_default();
@@ -389,7 +403,7 @@ impl PluginPageServer {
         } else {
             None
         };
-        HttpResponse::file(200, "OK", content_type_for(&canonical), bytes, csp)
+        PageServerHttpResponse::file(200, "OK", content_type_for(&canonical), bytes, csp)
     }
 }
 
@@ -398,16 +412,16 @@ struct HttpRequest {
     target: String,
 }
 
-struct HttpResponse {
-    status: u16,
-    reason: &'static str,
-    content_type: &'static str,
-    body: Vec<u8>,
-    csp: Option<String>,
-    allow: bool,
+pub struct PageServerHttpResponse {
+    pub status: u16,
+    pub reason: &'static str,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+    pub csp: Option<String>,
+    pub allow: bool,
 }
 
-impl HttpResponse {
+impl PageServerHttpResponse {
     fn text(status: u16, reason: &'static str) -> Self {
         Self {
             status,

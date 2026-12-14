@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use crate::db::SqliteDbState;
 
@@ -31,7 +31,7 @@ pub fn start(app: AppHandle) {
         return;
     }
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         // The built-in Skill must exist on a fresh launch even before the user
         // opens the Skills page. This task is started once during app setup,
         // so it doubles as the startup wiring for that idempotent ensure.
@@ -99,7 +99,7 @@ pub fn start(app: AppHandle) {
 
 fn run_update_pass(app: &AppHandle, kind: &'static str) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let Some(db) = app.try_state::<SqliteDbState>() else {
             return;
         };

@@ -44,9 +44,13 @@ pub async fn probe_web_up(port: u16) -> bool {
 }
 
 /// 用系统浏览器打开 Control UI(调用前应先用 `probe_web_up` 确认为在线)。
-pub fn open_browser(port: u16, path: Option<&str>) -> Result<(), String> {
+pub fn open_browser(
+    app: &crate::host::AppHandle,
+    port: u16,
+    path: Option<&str>,
+) -> Result<(), String> {
     let url = build_web_url(port, path);
-    tauri_plugin_opener::open_url(url, None::<&str>)
+    crate::host::open_external_url(app, &url)
         .map_err(|e| format!("打开 OpenClaw Control UI 失败: {e}"))
 }
 

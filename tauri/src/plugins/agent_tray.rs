@@ -7,7 +7,7 @@
 //! `agent_prompt::apply_for_agent`, so the tray never grows a second write
 //! path.
 
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::coding::local_bridge::LOCAL_CONFIG_ID;

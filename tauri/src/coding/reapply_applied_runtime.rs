@@ -11,7 +11,7 @@ use log::{info, warn};
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::coding::proxy_gateway::cli_proxy;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;

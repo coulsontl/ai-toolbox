@@ -1,3 +1,4 @@
+#[cfg(feature = "desktop")]
 #[allow(unused_imports)]
 use tauri::{Emitter, Listener, Manager};
 
@@ -6,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, feature = "desktop", target_os = "windows"))]
 #[link(name = "resource", kind = "static")]
 extern "C" {}
 
@@ -15,47 +16,67 @@ use simplelog::{
     ColorChoice, CombinedLogger, ConfigBuilder, LevelFilter, TermLogger, TerminalMode, WriteLogger,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 use std::sync::Mutex as StdMutex;
 
 // Module declarations
 pub mod app_paths;
+#[cfg(feature = "desktop")]
 pub mod auto_launch;
+#[cfg(feature = "desktop")]
 pub mod clipboard;
 pub mod coding;
 pub mod control_api;
 pub mod db;
 pub mod host;
 pub mod http_client;
+#[cfg(feature = "desktop")]
 pub mod keep_awake;
+#[cfg(feature = "desktop")]
 pub mod lightweight;
+#[cfg(feature = "desktop")]
 pub mod linux_webview;
+#[cfg(feature = "desktop")]
 pub mod mini_browser;
 pub mod plugins;
+#[cfg(feature = "headless")]
+pub mod rpc;
 pub mod settings;
+#[cfg(feature = "desktop")]
 pub mod single_instance;
 pub mod startup_recovery;
+#[cfg(feature = "desktop")]
 pub mod tray;
+#[cfg(feature = "desktop")]
 mod tray_usage;
+#[cfg(feature = "desktop")]
 pub mod update;
+mod update_mirror;
 
 // Re-export SqliteDbState for use in other modules
 pub use db::SqliteDbState;
 pub(crate) static APP_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "desktop")]
 const DEFAULT_APP_WINDOW_TITLE: &str = "AI Toolbox";
+#[cfg(feature = "desktop")]
 const APP_WINDOW_TITLE_ENV: &str = "AI_TOOLBOX_WINDOW_TITLE";
 
+#[cfg(feature = "desktop")]
 const DEFAULT_WINDOW_WIDTH: f64 = 1200.0;
+#[cfg(feature = "desktop")]
 const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
+#[cfg(feature = "desktop")]
 /// Conservative allowance for the native title bar and window border in logical
 /// pixels. `work_area` describes the decorated window, while `inner_size`
 /// excludes them.
 const WINDOW_CHROME_WIDTH: f64 = 16.0;
+#[cfg(feature = "desktop")]
 const WINDOW_CHROME_HEIGHT: f64 = 48.0;
 
+#[cfg(feature = "desktop")]
 /// Persisted window-state flags.
 ///
 /// `VISIBLE` is deliberately excluded: the plugin's restore path calls
@@ -67,6 +88,7 @@ pub(crate) const WINDOW_STATE_FLAGS: tauri_plugin_window_state::StateFlags =
         .union(tauri_plugin_window_state::StateFlags::SIZE)
         .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
 
+#[cfg(feature = "desktop")]
 fn configured_window_title(value: Option<&str>) -> String {
     value
         .map(str::trim)
@@ -75,11 +97,12 @@ fn configured_window_title(value: Option<&str>) -> String {
         .to_string()
 }
 
+#[cfg(feature = "desktop")]
 fn app_window_title() -> String {
     configured_window_title(std::env::var(APP_WINDOW_TITLE_ENV).ok().as_deref())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod app_identity_tests {
     use super::*;
 
@@ -99,7 +122,7 @@ mod app_identity_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod window_geometry_tests {
     use super::*;
 
@@ -144,6 +167,7 @@ mod window_geometry_tests {
 /// returns `None` for any window that is not a single-webview window
 /// (`Window::is_webview_window()`). Callers that only need window-level
 /// behaviour (show / hide / focus / size / position) must use this helper.
+#[cfg(feature = "desktop")]
 pub(crate) fn main_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Option<tauri::Window<R>> {
@@ -155,6 +179,7 @@ pub(crate) fn main_window<R: tauri::Runtime>(
 /// matching `inner_size`. The work area is reserved for the decorated window,
 /// so the chrome allowance is subtracted before slicing the inner size; the
 /// persisted-state path bypasses this and restores the exact saved size.
+#[cfg(feature = "desktop")]
 fn default_window_size(work_area_size: Option<(f64, f64)>) -> (f64, f64) {
     match work_area_size {
         Some((available_width, available_height)) => (
@@ -167,6 +192,7 @@ fn default_window_size(work_area_size: Option<(f64, f64)>) -> (f64, f64) {
 
 /// Center the window inside the work area instead of the full monitor rect, so
 /// the taskbar cannot cover its bottom edge on first launch.
+#[cfg(feature = "desktop")]
 fn centered_in_work_area(
     work_area_origin: (f64, f64),
     work_area_size: (f64, f64),
@@ -182,6 +208,7 @@ fn centered_in_work_area(
 ///
 /// Returns `None` when no monitor information is available; callers then fall
 /// back to Tauri's own `center()`.
+#[cfg(feature = "desktop")]
 fn primary_monitor_work_area<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Option<((f64, f64), (f64, f64))> {
@@ -209,6 +236,7 @@ fn primary_monitor_work_area<R: tauri::Runtime>(
 /// both paths produce the same window. `geometry` (logical units) restores the
 /// pre-destroy window placement; `None` centers a default-sized window inside
 /// the primary monitor's work area.
+#[cfg(feature = "desktop")]
 pub(crate) fn build_main_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     geometry: Option<lightweight::WindowGeometry>,
@@ -259,6 +287,7 @@ pub(crate) fn build_main_window<R: tauri::Runtime>(
     builder.build()
 }
 
+#[cfg(feature = "desktop")]
 /// Set window background color (affects macOS titlebar color)
 #[tauri::command]
 fn set_window_background_color(window: tauri::Window, r: u8, g: u8, b: u8) -> Result<(), String> {
@@ -268,6 +297,7 @@ fn set_window_background_color(window: tauri::Window, r: u8, g: u8, b: u8) -> Re
         .map_err(|e| format!("Failed to set background color: {}", e))
 }
 
+#[cfg(feature = "desktop")]
 /// Open a folder in the system file manager
 /// If the path is a file, opens the parent directory
 /// Creates the directory if it doesn't exist
@@ -291,6 +321,7 @@ fn open_folder(path: String) -> Result<(), String> {
     open_folder_in_file_manager(folder)
 }
 
+#[cfg(feature = "desktop")]
 /// Open an existing folder in the system file manager.
 /// If the path is a file, opens the parent directory.
 #[tauri::command]
@@ -308,6 +339,7 @@ fn open_existing_folder(path: String) -> Result<(), String> {
     open_folder_in_file_manager(folder)
 }
 
+#[cfg(feature = "desktop")]
 fn open_folder_in_file_manager(folder: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -325,7 +357,7 @@ fn open_folder_in_file_manager(folder: &Path) -> Result<(), String> {
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
         std::process::Command::new("xdg-open")
             .arg(folder)
@@ -336,6 +368,7 @@ fn open_folder_in_file_manager(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 /// 初始化日志系统
 /// debug 模式下日志输出到控制台，release 模式下写入文件
 fn init_logging() -> Option<std::path::PathBuf> {
@@ -420,6 +453,7 @@ fn init_logging() -> Option<std::path::PathBuf> {
     Some(log_file)
 }
 
+#[cfg(feature = "desktop")]
 /// 设置 panic hook，将 panic 信息写入日志
 fn setup_panic_hook() {
     let default_hook = std::panic::take_hook();
@@ -454,7 +488,7 @@ fn setup_panic_hook() {
     }));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn set_env_if_missing(key: &str, value: &str) -> bool {
     if std::env::var_os(key).is_some() {
         return false;
@@ -464,7 +498,7 @@ fn set_env_if_missing(key: &str, value: &str) -> bool {
     true
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn is_wayland_session() -> bool {
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
     if session_type.eq_ignore_ascii_case("wayland") {
@@ -473,7 +507,7 @@ fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn is_appimage_runtime() -> bool {
     std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some()
 }
@@ -486,7 +520,7 @@ fn is_appimage_runtime() -> bool {
 /// to the webview. The XWayland path (`GDK_BACKEND=x11`, workaround level 4)
 /// does support IME, and also sidesteps the Mesa/Zink GPU failures that are
 /// typical under WSLg (issue #341).
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn is_wsl_runtime() -> bool {
     // WSL2 sets WSL_DISTRO_NAME / WSL_INTEROP / ROOTFS in the environment.
     if std::env::var_os("WSL_DISTRO_NAME").is_some()
@@ -501,10 +535,10 @@ fn is_wsl_runtime() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 const APPIMAGE_WAYLAND_PRELOAD_APPLIED_ENV: &str = "AI_TOOLBOX_APPIMAGE_WAYLAND_PRELOAD_APPLIED";
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 const SYSTEM_WAYLAND_CLIENT_LIBRARY_PATHS: &[&str] = &[
     "/usr/lib64/libwayland-client.so.0",
     "/usr/lib/libwayland-client.so.0",
@@ -515,14 +549,14 @@ const SYSTEM_WAYLAND_CLIENT_LIBRARY_PATHS: &[&str] = &[
     "/lib/aarch64-linux-gnu/libwayland-client.so.0",
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn env_var_has_value(key: &str) -> bool {
     std::env::var_os(key)
         .map(|value| !value.as_os_str().is_empty())
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn should_reexec_for_appimage_wayland_preload(
     workaround_disabled: bool,
     is_appimage: bool,
@@ -539,7 +573,7 @@ fn should_reexec_for_appimage_wayland_preload(
         && system_library_found
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn find_system_wayland_client_library() -> Option<std::path::PathBuf> {
     SYSTEM_WAYLAND_CLIENT_LIBRARY_PATHS
         .iter()
@@ -547,7 +581,7 @@ fn find_system_wayland_client_library() -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn appimage_reexec_target() -> Result<std::path::PathBuf, String> {
     if let Some(appimage_path) = std::env::var_os("APPIMAGE") {
         if !appimage_path.as_os_str().is_empty() {
@@ -566,7 +600,7 @@ fn appimage_reexec_target() -> Result<std::path::PathBuf, String> {
         .map_err(|error| format!("Failed to resolve current executable: {error}"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn maybe_reexec_appimage_with_system_wayland_client() {
     let workaround_disabled =
         std::env::var_os("AI_TOOLBOX_DISABLE_WAYLAND_WEBVIEW_WORKAROUND").is_some();
@@ -645,10 +679,10 @@ fn maybe_reexec_appimage_with_system_wayland_client() {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", test)))]
 const WAYLAND_WEBVIEW_WORKAROUND_MAX_LEVEL: u8 = 4;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn wayland_webview_workaround_level_path() -> Option<std::path::PathBuf> {
     let base_dir = app_paths::resolved_data_dir();
     Some(
@@ -663,7 +697,7 @@ fn wayland_webview_workaround_level_path() -> Option<std::path::PathBuf> {
 /// from the default level: a downgrade forced by an old WebKitGTK regression must
 /// not permanently pin newer releases (and newer system WebKitGTK builds) to a
 /// slower rendering path (issue #301).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", test)))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WaylandWorkaroundLevelRecord {
     level: u8,
@@ -675,7 +709,7 @@ struct WaylandWorkaroundLevelRecord {
 // Pure helpers are compiled under `test` on every platform so the version-reset
 // semantics can be unit-tested on Windows dev machines; Linux-only callers use
 // them through the normal `target_os = "linux"` cfg.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", test)))]
 fn parse_wayland_workaround_level_record_for_mode(
     raw: &str,
     current_app_version: &str,
@@ -691,7 +725,7 @@ fn parse_wayland_workaround_level_record_for_mode(
     record.level.min(WAYLAND_WEBVIEW_WORKAROUND_MAX_LEVEL)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", test)))]
 fn render_wayland_workaround_level_record_for_mode(
     level: u8,
     app_version: &str,
@@ -705,7 +739,7 @@ fn render_wayland_workaround_level_record_for_mode(
     .unwrap_or_else(|_| level.min(WAYLAND_WEBVIEW_WORKAROUND_MAX_LEVEL).to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 fn parse_wayland_workaround_level_record(raw: &str, version: &str) -> u8 {
     parse_wayland_workaround_level_record_for_mode(
         raw,
@@ -714,7 +748,7 @@ fn parse_wayland_workaround_level_record(raw: &str, version: &str) -> u8 {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 fn render_wayland_workaround_level_record(level: u8, version: &str) -> String {
     render_wayland_workaround_level_record_for_mode(
         level,
@@ -723,7 +757,7 @@ fn render_wayland_workaround_level_record(level: u8, version: &str) -> String {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn read_wayland_webview_workaround_level(mode: linux_webview::RenderingMode) -> u8 {
     let Some(path) = wayland_webview_workaround_level_path() else {
         return 0;
@@ -734,7 +768,7 @@ fn read_wayland_webview_workaround_level(mode: linux_webview::RenderingMode) -> 
     parse_wayland_workaround_level_record_for_mode(&raw, env!("CARGO_PKG_VERSION"), mode)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn write_wayland_webview_workaround_level(level: u8) {
     let Some(path) = wayland_webview_workaround_level_path() else {
         return;
@@ -752,7 +786,7 @@ fn write_wayland_webview_workaround_level(level: u8) {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn try_acquire_single_instance_lock_with_optional_retry(
 ) -> Result<single_instance::SingleInstanceLock, String> {
     if std::env::var_os("AI_TOOLBOX_RESTART_WAIT_LOCK").is_none() {
@@ -773,7 +807,7 @@ fn try_acquire_single_instance_lock_with_optional_retry(
     Err(last_err.unwrap_or_else(|| "Failed to acquire single instance lock".to_string()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn setup_linux_wayland_egl_failure_monitor(
     egl_failure_flag: Arc<std::sync::atomic::AtomicBool>,
 ) -> Arc<std::sync::atomic::AtomicBool> {
@@ -847,7 +881,7 @@ fn setup_linux_wayland_egl_failure_monitor(
     egl_failure_flag
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn start_linux_wayland_webview_auto_downgrade_watchdog(
     app_handle: tauri::AppHandle,
     current_level: u8,
@@ -964,7 +998,7 @@ fn start_linux_wayland_webview_auto_downgrade_watchdog(
 /// 历史环境中 AMD/Intel 的 Skia 规避效果不同；本机 2.50.4 的 Level 0 比 1/2 更流畅，
 /// 不能按显卡品牌保证某一级有效。用户设置的环境覆盖保持最高优先级。
 /// AppImage 的系统 Wayland 库预加载发生在这段逻辑之前，不受性能模式选择影响。
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn setup_linux_wayland_webview_workaround() -> u8 {
     let mode = linux_webview::load_startup_mode();
     if std::env::var_os("AI_TOOLBOX_DISABLE_WAYLAND_WEBVIEW_WORKAROUND").is_some() {
@@ -1046,6 +1080,7 @@ fn setup_linux_wayland_webview_workaround() -> u8 {
     level
 }
 
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Resolve the app data directory *before* anything else: logging, panic
@@ -1071,13 +1106,13 @@ pub fn run() {
     info!("架构: {}", std::env::consts::ARCH);
     info!("========================================");
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     maybe_reexec_appimage_with_system_wayland_client();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     let wayland_webview_workaround_level = setup_linux_wayland_webview_workaround();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     let auto_downgrade_enabled = std::env::var_os("AI_TOOLBOX_DISABLE_WAYLAND_WEBVIEW_WORKAROUND")
         .is_none()
         && std::env::var_os("AI_TOOLBOX_WAYLAND_WEBVIEW_WORKAROUND_LEVEL").is_none()
@@ -1085,7 +1120,7 @@ pub fn run() {
         && (!cfg!(debug_assertions)
             || std::env::var_os("AI_TOOLBOX_ENABLE_WAYLAND_WEBVIEW_AUTO_DOWNGRADE").is_some());
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     let egl_failure_flag: Option<Arc<std::sync::atomic::AtomicBool>> = if auto_downgrade_enabled {
         Some(setup_linux_wayland_egl_failure_monitor(Arc::new(
             std::sync::atomic::AtomicBool::new(false),
@@ -1096,12 +1131,12 @@ pub fn run() {
 
     // Linux: Try to acquire file-based single instance lock as fallback
     // This is needed because D-Bus based detection may not work in all environments
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     let single_instance_lock_holder: Arc<
         StdMutex<Option<single_instance::SingleInstanceLock>>,
     > = Arc::new(StdMutex::new(None));
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
         let lock = match try_acquire_single_instance_lock_with_optional_retry() {
             Ok(lock) => {
@@ -1163,7 +1198,7 @@ pub fn run() {
             info!("开始执行 setup()...");
             let app_handle = app.handle().clone();
 
-            #[cfg(target_os = "linux")]
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
             if auto_downgrade_enabled {
                 start_linux_wayland_webview_auto_downgrade_watchdog(
                     app_handle.clone(),
@@ -3405,7 +3440,7 @@ pub fn run() {
         });
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
 mod linux_startup_tests {
     use super::*;
 
@@ -3436,7 +3471,7 @@ mod linux_startup_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod wayland_workaround_level_record_tests {
     use super::*;
 
@@ -3474,7 +3509,7 @@ mod wayland_workaround_level_record_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod rendering_mode_fallback_tests {
     use super::*;
     use linux_webview::RenderingMode::{Compatible, Performance};

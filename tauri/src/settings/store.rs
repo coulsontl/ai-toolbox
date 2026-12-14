@@ -20,7 +20,7 @@ pub async fn load_settings_from_sqlite_state_async(
     sqlite_state: &SqliteDbState,
 ) -> Result<AppSettings, String> {
     let sqlite_state = sqlite_state.clone();
-    tauri::async_runtime::spawn_blocking(move || load_settings_from_sqlite_state(&sqlite_state))
+    crate::host::async_runtime::spawn_blocking(move || load_settings_from_sqlite_state(&sqlite_state))
         .await
         .map_err(|error| format!("Failed to join settings load task: {error}"))?
 }

@@ -19,7 +19,7 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 /// Resolve the applied prompt file path (`AGENTS.md`) inside the Claude Desktop
 /// normal config directory.
@@ -113,9 +113,9 @@ async fn write_prompt_content_to_file(prompt_content: Option<&str>) -> Result<()
 
 /// List all Claude Desktop prompt configs; fall back to the local `AGENTS.md`
 /// when no managed preset exists yet.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_desktop_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<ClaudeDesktopPromptConfig>, String> {
     let db = state.db();
     let records = list_prompts_from_sqlite(db)?;
@@ -128,10 +128,10 @@ pub async fn list_claude_desktop_prompt_configs(
 }
 
 /// Create a new Claude Desktop prompt config.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_claude_desktop_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeDesktopPromptConfigInput,
 ) -> Result<ClaudeDesktopPromptConfig, String> {
     let db = state.db();
@@ -176,10 +176,10 @@ pub async fn create_claude_desktop_prompt_config(
 }
 
 /// Update an existing Claude Desktop prompt config; rewrite `AGENTS.md` if applied.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_claude_desktop_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeDesktopPromptConfigInput,
 ) -> Result<ClaudeDesktopPromptConfig, String> {
     let config_id = input
@@ -225,10 +225,10 @@ pub async fn update_claude_desktop_prompt_config(
 }
 
 /// Delete a Claude Desktop prompt config.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_claude_desktop_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -239,18 +239,18 @@ pub async fn delete_claude_desktop_prompt_config(
     Ok(())
 }
 
-pub async fn apply_prompt_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, from_tray, true).await
 }
 
-async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+async fn apply_prompt_config_internal_with_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -304,10 +304,10 @@ async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
 }
 
 /// Apply a Claude Desktop prompt config (write `AGENTS.md` + update applied state).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_claude_desktop_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_prompt_config_internal(state, &app, &config_id, false).await
@@ -315,10 +315,10 @@ pub async fn apply_claude_desktop_prompt_config(
 
 /// Disable the applied Claude Desktop prompt: clear every applied flag and
 /// empty `AGENTS.md`, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_claude_desktop_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -336,10 +336,10 @@ pub async fn disable_claude_desktop_prompt_config(
 }
 
 /// Reorder Claude Desktop prompt configs by a full ordered id list.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_claude_desktop_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -366,10 +366,10 @@ pub async fn reorder_claude_desktop_prompt_configs(
 }
 
 /// Adopt the current local `AGENTS.md` as a managed preset and apply it.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_claude_desktop_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeDesktopPromptConfigInput,
 ) -> Result<ClaudeDesktopPromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {

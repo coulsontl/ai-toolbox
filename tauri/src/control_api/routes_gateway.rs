@@ -7,7 +7,7 @@ use std::str::FromStr;
 use hyper::Method;
 use rust_decimal::Decimal;
 use serde_json::{json, Map, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
@@ -921,11 +921,11 @@ fn gateway_stop_error(error: String) -> ApiError {
     }
 }
 
-fn gateway_state(context: &ServerContext) -> tauri::State<'_, ProxyGatewayState> {
+fn gateway_state(context: &ServerContext) -> crate::host::State<'_, ProxyGatewayState> {
     context.app.state::<ProxyGatewayState>()
 }
 
-fn sqlite_state(context: &ServerContext) -> tauri::State<'_, SqliteDbState> {
+fn sqlite_state(context: &ServerContext) -> crate::host::State<'_, SqliteDbState> {
     context.app.state::<SqliteDbState>()
 }
 

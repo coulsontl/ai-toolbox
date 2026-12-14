@@ -356,9 +356,9 @@ async fn run_doctor_command(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_magic_context_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: MagicContextConfigRequest,
 ) -> Result<MagicContextConfigFile, String> {
     let db = state.db();
@@ -367,9 +367,9 @@ pub async fn read_magic_context_config(
     read_config_file(request.harness, resolved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_magic_context_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: MagicContextSaveInput,
 ) -> Result<MagicContextConfigFile, String> {
     validate_config_content(&input.content)?;
@@ -381,9 +381,9 @@ pub async fn save_magic_context_config(
     read_config_file(input.harness, resolved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_magic_context_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: MagicContextConfigRequest,
 ) -> Result<MagicContextConfigFile, String> {
     let db = state.db();
@@ -396,9 +396,9 @@ pub async fn create_magic_context_config(
     read_config_file(request.harness, resolved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn run_magic_context_doctor(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: MagicContextDoctorInput,
 ) -> Result<MagicContextCommandResult, String> {
     let db = state.db();

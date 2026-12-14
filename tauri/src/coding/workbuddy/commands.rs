@@ -10,7 +10,7 @@ use crate::coding::workbuddy_family::runtime_config::{build_runtime_config, Fami
 use crate::db::helpers::db_get;
 use crate::db::schema::{Cli, CliConfigKind, DbTable};
 use crate::db::SqliteDbState;
-use tauri::{Emitter, Runtime};
+use crate::host::{Emitter, Runtime};
 
 /// Serializes every read-modify-write of `models.json`.
 ///
@@ -50,7 +50,7 @@ pub(crate) async fn config_root_from_db(db: &SqliteDbState) -> (PathBuf, String)
     }
 }
 
-fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "window");
 }
 
@@ -58,12 +58,12 @@ fn emit_config_changed<R: Runtime>(app: &tauri::AppHandle<R>) {
 // Path info / settings
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_workbuddy_default_config_dir() -> Result<String, String> {
     Ok(paths::default_config_dir()?.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_workbuddy_config_dir_without_db() -> String {
     paths::resolve_path_without_db()
         .0
@@ -71,9 +71,9 @@ pub fn get_workbuddy_config_dir_without_db() -> String {
         .into_owned()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_workbuddy_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<WorkbuddyPathInfo, String> {
     let (path, source) = config_root_from_db(&state).await;
     Ok(WorkbuddyPathInfo {
@@ -82,9 +82,9 @@ pub async fn get_workbuddy_path_info(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_workbuddy_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<WorkbuddySettingsConfig>, String> {
     let record = state
         .with_conn(|conn| {
@@ -98,11 +98,11 @@ pub async fn get_workbuddy_settings_config(
     Ok(record.map(adapter::settings_from_db_value))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_workbuddy_settings_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: WorkbuddySettingsConfigInput,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<(), String> {
     let normalized = if input.clear_config_dir {
         None
@@ -158,9 +158,9 @@ fn read_document(root: &Path) -> Result<ModelsDocument, String> {
     ModelsDocument::load(root)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_workbuddy_runtime_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<FamilyRuntimeConfig, String> {
     let (root, _) = config_root_from_db(&state).await;
     let document = read_document(&root)?;
@@ -172,9 +172,9 @@ pub async fn read_workbuddy_runtime_config(
 /// Never rebuild the text from `FamilyRuntimeConfig`: the channel view drops
 /// entries without a URL, reorders fields and loses product-owned keys, so a
 /// round-tripped preview would show a file the user does not have.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_workbuddy_models_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<String>, String> {
     let (root, _) = config_root_from_db(&state).await;
     let path = root.join(models_json::MODELS_FILE_NAME);
@@ -186,11 +186,11 @@ pub async fn read_workbuddy_models_file(
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_workbuddy_model(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: WorkbuddyModelInput,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<FamilyRuntimeConfig, String> {
     let model_id = input.id.trim().to_string();
     if model_id.is_empty() {
@@ -232,11 +232,11 @@ pub async fn save_workbuddy_model(
     Ok(build_runtime_config(&root, &document))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_workbuddy_model(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     model_id: String,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<FamilyRuntimeConfig, String> {
     crate::coding::workbuddy_family::ensure_models_file_direct(
         crate::coding::proxy_gateway::types::GatewayCliKey::Workbuddy,
@@ -255,12 +255,12 @@ pub async fn delete_workbuddy_model(
 }
 
 /// Deletes every model entry of one channel.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_workbuddy_provider(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     base_url: String,
     api_key: String,
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<FamilyRuntimeConfig, String> {
     crate::coding::workbuddy_family::ensure_models_file_direct(
         crate::coding::proxy_gateway::types::GatewayCliKey::Workbuddy,

@@ -28,7 +28,7 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 /// Serializes all read-modify-write passes over the live config.toml. Each
 /// pass builds the next document from its own read snapshot; two concurrent
@@ -43,7 +43,7 @@ use tauri::Emitter;
 /// this lock.
 static CONFIG_WRITE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 
-pub(super) fn kimi_gateway_takeover_active<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) -> bool {
+pub(super) fn kimi_gateway_takeover_active<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) -> bool {
     let paths = ProxyGatewayPaths::new(crate::app_paths::resolved_data_dir());
     ensure_gateway_direct_for_paths(&paths).is_err()
 }
@@ -60,8 +60,8 @@ pub(super) fn ensure_gateway_direct_for_paths(paths: &ProxyGatewayPaths) -> Resu
     Ok(())
 }
 
-pub(super) fn ensure_kimi_gateway_direct<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+pub(super) fn ensure_kimi_gateway_direct<R: crate::host::Runtime>(
+    app: &crate::host::AppHandle<R>,
 ) -> Result<(), String> {
     if kimi_gateway_takeover_active(app) {
         return Err(
@@ -107,9 +107,9 @@ pub async fn get_kimi_prompt_path_async(db: &SqliteDbState) -> Result<PathBuf, S
     runtime_location::get_kimi_prompt_path_async(db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_kimi_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<KimiPathInfo, String> {
     let location = runtime_location::get_kimi_runtime_location_async(state.db()).await?;
     Ok(KimiPathInfo {
@@ -118,9 +118,9 @@ pub async fn get_kimi_root_path_info(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_kimi_config_dir_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     Ok(get_kimi_root_dir_from_db_async(state.db())
         .await?
@@ -128,9 +128,9 @@ pub async fn get_kimi_config_dir_path(
         .to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_kimi_config_file_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     Ok(get_kimi_config_path_async(state.db())
         .await?
@@ -138,9 +138,9 @@ pub async fn get_kimi_config_file_path(
         .to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_kimi_config_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let config_dir = get_kimi_root_dir_from_db_async(state.db()).await?;
     fs::create_dir_all(&config_dir)
@@ -160,9 +160,9 @@ pub async fn reveal_kimi_config_folder(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_kimi_settings(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<KimiSettings, String> {
     // Preview must show the exact live runtime files with no redaction.
     let db = state.db();
@@ -171,9 +171,9 @@ pub async fn read_kimi_settings(
     Ok(KimiSettings { config })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_kimi_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<KimiProvider>, String> {
     // Lazy-adopt the on-disk setup as a real row on the first listing so it
     // survives once the user adds their own providers. This stays in the
@@ -208,10 +208,10 @@ pub fn list_kimi_providers_for_db(db: &SqliteDbState) -> Result<Vec<KimiProvider
         })
 }
 
-#[tauri::command]
-pub async fn create_kimi_provider<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle<R>,
+#[ai_toolbox_rpc_macros::command]
+pub async fn create_kimi_provider<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle<R>,
     provider: KimiProviderInput,
 ) -> Result<KimiProvider, String> {
     validate_provider_settings(&provider.settings_config, &provider.category)?;
@@ -306,10 +306,10 @@ pub fn ensure_kimi_official_provider(db: &SqliteDbState) -> Result<KimiProvider,
     Ok(provider_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_kimi_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: KimiProvider,
 ) -> Result<KimiProvider, String> {
     validate_provider_settings(&provider.settings_config, &provider.category)?;
@@ -386,10 +386,10 @@ pub async fn update_kimi_provider(
     Ok(provider_from_content(provider.id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_kimi_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     delete_kimi_provider_internal(state.inner(), &id).await?;
@@ -422,9 +422,9 @@ pub async fn delete_kimi_provider_internal(db: &SqliteDbState, id: &str) -> Resu
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_kimi_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let now = Local::now().to_rfc3339();
@@ -445,10 +445,10 @@ pub async fn reorder_kimi_providers(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_kimi_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
     disabled: bool,
 ) -> Result<(), String> {
@@ -470,26 +470,26 @@ pub async fn toggle_kimi_provider_disabled(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_kimi_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     select_kimi_provider_internal(state.inner(), &app, &id).await
 }
 
-pub async fn select_kimi_provider_internal<R: tauri::Runtime>(
+pub async fn select_kimi_provider_internal<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     id: &str,
 ) -> Result<(), String> {
     select_kimi_provider_internal_with_sync(state, app, id, false, true).await
 }
 
-pub async fn select_kimi_provider_internal_with_sync<R: tauri::Runtime>(
+pub async fn select_kimi_provider_internal_with_sync<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -532,9 +532,9 @@ fn record_last_used_best_effort(state: &SqliteDbState, module: &str, provider_id
     }
 }
 
-pub async fn select_kimi_model_internal<R: tauri::Runtime>(
+pub async fn select_kimi_model_internal<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     model_key: &str,
 ) -> Result<(), String> {
     let normalized_model_key = model_key.trim();
@@ -733,16 +733,16 @@ fn migrate_deprecated_loop_control_fields(document: &mut DocumentMut) {
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_kimi_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<KimiCommonConfig>, String> {
     get_common_config(state.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn extract_kimi_common_config_from_current_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<KimiCommonConfig, String> {
     // Read only config.toml with timeout; do not touch credentials.
     let path = get_kimi_config_path_async(state.db()).await?;
@@ -766,10 +766,10 @@ pub async fn extract_kimi_common_config_from_current_file(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_kimi_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: KimiCommonConfigInput,
 ) -> Result<(), String> {
     ensure_kimi_gateway_direct(&app)?;
@@ -827,10 +827,10 @@ pub async fn save_kimi_common_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_kimi_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: KimiLocalConfigInput,
 ) -> Result<String, String> {
     // Returns the freshly created provider id so callers can re-engage the
@@ -958,9 +958,9 @@ pub async fn save_kimi_local_config(
     Ok(provider_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_kimi_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<KimiPromptConfig>, String> {
     let order = prompt_order()?;
     let prompts = state
@@ -980,10 +980,10 @@ pub async fn list_kimi_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_kimi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: KimiPromptConfigInput,
 ) -> Result<KimiPromptConfig, String> {
     let now = Local::now().to_rfc3339();
@@ -1008,10 +1008,10 @@ pub async fn create_kimi_prompt_config(
     Ok(prompt_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_kimi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: KimiPromptConfigInput,
 ) -> Result<KimiPromptConfig, String> {
     let id = input
@@ -1048,10 +1048,10 @@ pub async fn update_kimi_prompt_config(
     Ok(prompt_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_kimi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record. Keep the live AGENTS.md on disk.
@@ -1062,10 +1062,10 @@ pub async fn delete_kimi_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_kimi_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: KimiPromptConfigInput,
 ) -> Result<KimiPromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {
@@ -1092,10 +1092,10 @@ pub async fn save_kimi_local_prompt_config(
     Ok(get_prompt(state.db(), &created.id)?.unwrap_or(created))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_kimi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_kimi_prompt_config_internal(state.inner(), &app, &config_id).await
@@ -1114,10 +1114,10 @@ pub async fn disable_kimi_prompt_runtime(state: &SqliteDbState) -> Result<(), St
 
 /// Disable the applied Kimi prompt: clear every applied flag and empty the
 /// live `AGENTS.md`, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_kimi_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1129,9 +1129,9 @@ pub async fn disable_kimi_prompt_config(
     Ok(())
 }
 
-pub async fn apply_kimi_prompt_config_internal<R: tauri::Runtime>(
+pub async fn apply_kimi_prompt_config_internal<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_kimi_prompt_config_internal_with_payload(state, app, config_id, "window").await
@@ -1139,25 +1139,25 @@ pub async fn apply_kimi_prompt_config_internal<R: tauri::Runtime>(
 
 /// Tray-initiated prompt switches must emit the `tray` payload so the main
 /// window reloads, matching `select_kimi_model_internal`.
-pub(super) async fn apply_kimi_prompt_config_internal_from_tray<R: tauri::Runtime>(
+pub(super) async fn apply_kimi_prompt_config_internal_from_tray<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_kimi_prompt_config_internal_with_payload(state, app, config_id, "tray").await
 }
 
-pub async fn apply_kimi_prompt_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_kimi_prompt_config_internal_without_events<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    _app: &tauri::AppHandle<R>,
+    _app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     write_kimi_prompt_and_mark_applied(state, config_id).await
 }
 
-async fn apply_kimi_prompt_config_internal_with_payload<R: tauri::Runtime>(
+async fn apply_kimi_prompt_config_internal_with_payload<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     payload: &str,
 ) -> Result<(), String> {
@@ -1181,9 +1181,9 @@ pub async fn write_kimi_prompt_and_mark_applied(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_kimi_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     for (index, id) in ids.iter().enumerate() {
@@ -2107,7 +2107,7 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn emit_kimi_sync<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+pub(super) fn emit_kimi_sync<R: crate::host::Runtime>(app: &crate::host::AppHandle<R>) {
     // Mirror the other root-dir CLIs: one per-tool event consumed by the
     // lib.rs WSL auto-sync listener. SSH sync stays manual and has no
     // event-driven auto-sync listener.
@@ -2239,13 +2239,13 @@ pub fn list_kimi_plugins_from_dir(plugins_dir: &Path) -> Vec<KimiPlugin> {
     plugins
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_kimi_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<KimiPlugin>, String> {
     let root_dir = get_kimi_root_dir_from_db_async(state.db()).await?;
     let plugins_dir = root_dir.join(KIMI_PLUGINS_DIR);
-    tauri::async_runtime::spawn_blocking(move || list_kimi_plugins_from_dir(&plugins_dir))
+    crate::host::async_runtime::spawn_blocking(move || list_kimi_plugins_from_dir(&plugins_dir))
         .await
         .map_err(|error| format!("Failed to list Kimi plugins: {error}"))
 }

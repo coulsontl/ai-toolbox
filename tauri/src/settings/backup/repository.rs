@@ -787,9 +787,9 @@ async fn repository_client(
 
 /// Test repository reachability using the submitted draft (empty token falls back
 /// to the stored credential). Read-only: repository, branch, and directory checks.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn test_backup_repository_connection(
-    db: tauri::State<'_, SqliteDbState>,
+    db: crate::host::State<'_, SqliteDbState>,
     config: BackupRepositoryConfig,
     token: Option<String>,
 ) -> Result<(), String> {
@@ -798,9 +798,9 @@ pub async fn test_backup_repository_connection(
 }
 
 /// List managed backup files stored in the configured repository directory.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_repository_backups(
-    db: tauri::State<'_, SqliteDbState>,
+    db: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<RemoteBackupFileInfo>, String> {
     let settings = load_backup_repository_settings(&db)?;
     let client = repository_client_from_settings(&db, &settings).await?;
@@ -808,10 +808,10 @@ pub async fn list_repository_backups(
 }
 
 /// Backup to the configured GitHub/Gitee repository via the shared generation layer.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn backup_to_repository(
-    app_handle: tauri::AppHandle,
-    db: tauri::State<'_, SqliteDbState>,
+    app_handle: crate::host::AppHandle,
+    db: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let settings = load_backup_repository_settings(&db)?;
     let client = repository_client_from_settings(&db, &settings).await?;
@@ -824,10 +824,10 @@ pub async fn backup_to_repository(
 
 /// Restore a repository backup. Downloads by the listed SHA, decrypts when needed,
 /// then runs the shared restore pipeline.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn restore_from_repository(
-    app_handle: tauri::AppHandle,
-    db: tauri::State<'_, SqliteDbState>,
+    app_handle: crate::host::AppHandle,
+    db: crate::host::State<'_, SqliteDbState>,
     filename: String,
     sha: String,
     skip_cli_custom_roots: Option<bool>,
@@ -840,7 +840,7 @@ pub async fn restore_from_repository(
     let settings = load_backup_repository_settings(&db)?;
     let client = repository_client_from_settings(&db, &settings).await?;
     let bytes = client.read_file(&filename, Some(&sha)).await?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
+    let bytes = crate::host::async_runtime::spawn_blocking(move || {
         super::restore::prepare_backup_bytes(bytes, restore_password.as_deref())
     })
     .await
@@ -859,9 +859,9 @@ pub async fn restore_from_repository(
 }
 
 /// Delete one repository backup bound to its listed SHA.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_repository_backup(
-    db: tauri::State<'_, SqliteDbState>,
+    db: crate::host::State<'_, SqliteDbState>,
     filename: String,
     sha: String,
 ) -> Result<(), String> {

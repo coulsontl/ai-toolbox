@@ -1,12 +1,12 @@
 //! Per-CLI dispatch for providers, models, global config files and prompts.
 //!
 //! This module deliberately contains no configuration parsing of its own. Each
-//! arm calls the same `#[tauri::command]` implementation the desktop page uses,
+//! arm calls the same `#[ai_toolbox_rpc_macros::command]` implementation the desktop page uses,
 //! via `AppHandle::state()`, so provider normalization, self-loop checks,
 //! backups, event broadcasts and WSL sync requests are inherited automatically.
 
 use serde_json::{json, Map, Value};
-use tauri::Manager;
+use crate::host::Manager;
 
 use super::error::{ApiError, ApiResult};
 use super::redact::{has_secret_value, redact_json_string, redact_text, redact_value};
@@ -117,11 +117,11 @@ pub fn capability_matrix() -> Value {
     json!({ "clis": rows })
 }
 
-fn app(context: &ServerContext) -> tauri::AppHandle {
+fn app(context: &ServerContext) -> crate::host::AppHandle {
     context.app.clone()
 }
 
-fn db_state(context: &ServerContext) -> tauri::State<'_, SqliteDbState> {
+fn db_state(context: &ServerContext) -> crate::host::State<'_, SqliteDbState> {
     context.app.state::<SqliteDbState>()
 }
 

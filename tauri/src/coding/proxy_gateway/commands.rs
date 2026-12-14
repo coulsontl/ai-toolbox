@@ -33,13 +33,13 @@ use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 
 pub async fn proxy_gateway_start_if_enabled_on_startup(
     db_state: &SqliteDbState,
     sqlite_state: &SqliteDbState,
     gateway_state: &ProxyGatewayState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> Result<Option<ProxyGatewayStatus>, String> {
     let settings = settings::load_settings_from_sqlite_state(sqlite_state)?;
     let paths = proxy_gateway_paths(app)?;
@@ -64,24 +64,24 @@ pub async fn proxy_gateway_start_if_enabled_on_startup(
         .map(Some)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_get_settings(
-    sqlite_state: tauri::State<'_, SqliteDbState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ProxyGatewaySettings, String> {
     settings::load_settings_from_sqlite_state(&sqlite_state)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_get_privacy_settings(
-    sqlite_state: tauri::State<'_, SqliteDbState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<super::privacy::PrivacySettings, String> {
     super::privacy::load_settings(&sqlite_state)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_update_privacy_settings(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    sqlite_state: tauri::State<'_, SqliteDbState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
     update: super::privacy::PrivacySettingsUpdate,
 ) -> Result<super::privacy::PrivacySettings, String> {
     // Serialize with start/restart and other policy updates. Publish only after persistence succeeds.
@@ -94,7 +94,7 @@ pub async fn proxy_gateway_update_privacy_settings(
     Ok(settings)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_preview_privacy(
     rules: super::privacy::PrivacyRules,
     text: String,
@@ -104,7 +104,7 @@ pub async fn proxy_gateway_preview_privacy(
 
 /// Full-settings preview (actions and words included). The preview always runs
 /// with `enabled=true` and never sends text or a notification.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_preview_privacy_settings(
     settings: super::privacy::PrivacySettings,
     text: String,
@@ -114,7 +114,7 @@ pub async fn proxy_gateway_preview_privacy_settings(
 
 /// Opt-in read of the in-memory originals aligned with one recorded request's
 /// privacy hits. Returns `None` after the TTL expires or a process restart.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_reveal_privacy_values(
     trace_id: String,
 ) -> Result<Option<Vec<Option<String>>>, String> {
@@ -122,20 +122,20 @@ pub async fn proxy_gateway_reveal_privacy_values(
 }
 
 /// Status of the optional local model (files, download progress, runtime).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_get_privacy_model_status(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
 ) -> Result<super::privacy::models::PrivacyModelStatus, String> {
     Ok(gateway_state.privacy_models()?.status())
 }
 
 /// Model picker contents: the built-in model plus every enabled plugin's
 /// validated `options.models`. Available while the gateway is stopped.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_get_privacy_model_catalog(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    plugin_manager: tauri::State<'_, crate::plugins::PluginManagerState>,
-    sqlite_state: tauri::State<'_, SqliteDbState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    plugin_manager: crate::host::State<'_, crate::plugins::PluginManagerState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<super::privacy::plugin_models::PrivacyModelCatalog, String> {
     let builtin = gateway_state.privacy_models()?.status();
     let settings = super::privacy::load_settings(&sqlite_state)?;
@@ -159,19 +159,19 @@ pub async fn proxy_gateway_get_privacy_model_catalog(
 
 /// Download and verify the pinned model files. The frontend polls the status
 /// command while this future is pending.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_download_privacy_model(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
 ) -> Result<(), String> {
     let store = gateway_state.privacy_models()?;
     store.download().await.map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_update_settings(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    sqlite_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     mut settings: ProxyGatewaySettings,
 ) -> Result<ProxyGatewaySettings, String> {
     // Normalize/validate before touching runtime so invalid expressions never
@@ -241,19 +241,19 @@ pub async fn proxy_gateway_update_settings(
     // The settings are already saved; a tray refresh failure is reported as a
     // warning rather than rolling back a valid save.
     if tray_usage_changed {
-        if let Err(error) = crate::tray::refresh_tray_menus(&app).await {
+        if let Err(error) = crate::host::refresh_tray_menu(&app).await {
             log::warn!("Failed to refresh tray after updating gateway settings: {error}");
         }
     }
     Ok(saved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_start(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    sqlite_state: tauri::State<'_, SqliteDbState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     settings: Option<ProxyGatewaySettings>,
 ) -> Result<ProxyGatewayStatus, String> {
     let mut settings = match settings {
@@ -289,12 +289,12 @@ pub async fn proxy_gateway_start(
     Ok(status)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_stop(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    sqlite_state: tauri::State<'_, SqliteDbState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<ProxyGatewayStatus, String> {
     let current_status = {
         let manager = gateway_state
@@ -333,11 +333,11 @@ pub async fn proxy_gateway_stop(
 /// Keeps takeover manifests and settings, rebuilds runtime state, and resets
 /// blocking runtime health/cache so network-switch recovery does not require
 /// disengaging CLIs first.
-#[tauri::command]
-pub async fn proxy_gateway_restart(app: tauri::AppHandle) -> Result<ProxyGatewayStatus, String> {
+#[ai_toolbox_rpc_macros::command]
+pub async fn proxy_gateway_restart(app: crate::host::AppHandle) -> Result<ProxyGatewayStatus, String> {
     let paths = proxy_gateway_paths(&app)?;
     let db = {
-        use tauri::Manager;
+        use crate::host::Manager;
         app.state::<SqliteDbState>().db().clone()
     };
     // The manager's stop path aborts the gateway task and immediately rebinds.
@@ -346,8 +346,8 @@ pub async fn proxy_gateway_restart(app: tauri::AppHandle) -> Result<ProxyGateway
     // so the restart always failed and left the gateway stopped. The blocking
     // pool lets the async runtime finish the abort while the retry loop waits.
     let app_for_task = app.clone();
-    let (restart_result, running) = tauri::async_runtime::spawn_blocking(move || {
-        use tauri::Manager;
+    let (restart_result, running) = crate::host::async_runtime::spawn_blocking(move || {
+        use crate::host::Manager;
         let gateway_state = app_for_task.state::<ProxyGatewayState>();
         let mut manager = match gateway_state.manager.lock() {
             Ok(manager) => manager,
@@ -377,7 +377,7 @@ pub async fn proxy_gateway_restart(app: tauri::AppHandle) -> Result<ProxyGateway
 
     if restart_result.is_ok() {
         // Restart keeps the service running; preserve auto-restore marker.
-        use tauri::Manager;
+        use crate::host::Manager;
         let sqlite_state = app.state::<SqliteDbState>();
         let mut settings = settings::load_settings_from_sqlite_state(&sqlite_state)?;
         if !settings.enabled_on_startup {
@@ -395,9 +395,9 @@ pub async fn proxy_gateway_restart(app: tauri::AppHandle) -> Result<ProxyGateway
     restart_result
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_status(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
 ) -> Result<ProxyGatewayStatus, String> {
     let manager = gateway_state
         .manager
@@ -411,9 +411,9 @@ pub fn proxy_gateway_status(
 /// Backed by the in-memory registry only; an empty list means either "nothing
 /// is in flight" or "the gateway is stopped". The same payload is pushed on
 /// `gateway-live-requests-changed`.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_live_requests(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
 ) -> Result<Vec<super::types::GatewayLiveRequestItem>, String> {
     let manager = gateway_state
         .manager
@@ -422,9 +422,9 @@ pub fn proxy_gateway_live_requests(
     Ok(manager.live_requests())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_health_check(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
 ) -> Result<ProxyGatewayHealthCheckResult, String> {
     let addr = {
         let manager = gateway_state
@@ -439,7 +439,7 @@ pub async fn proxy_gateway_health_check(
     Ok(crate::coding::proxy_gateway::runtime::health_check_socket_async(addr).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_check_port_available(
     input: ProxyGatewayPortCheckInput,
 ) -> Result<ProxyGatewayPortCheckResult, String> {
@@ -456,7 +456,7 @@ pub fn proxy_gateway_check_port_available(
 /// Deliberately narrower than `GatewayCliKey::supported_mvp()` (which also
 /// lists CLIs the gateway tracks but cannot rewrite) and than the
 /// usage-collection tool list (collecting usage does not imply takeover).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_supported_cli_keys() -> Result<Vec<String>, String> {
     Ok(GatewayCliKey::supported_mvp()
         .into_iter()
@@ -465,11 +465,11 @@ pub fn proxy_gateway_supported_cli_keys() -> Result<Vec<String>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_cli_statuses(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<Vec<GatewayCliTakeoverStatus>, String> {
     let status = {
         let manager = gateway_state
@@ -482,11 +482,11 @@ pub async fn proxy_gateway_cli_statuses(
     Ok(cli_proxy::cli_takeover_statuses(db_state.db(), &paths, &status).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_cli_status(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
 ) -> Result<GatewayCliTakeoverStatus, String> {
     let status = {
@@ -500,11 +500,11 @@ pub async fn proxy_gateway_cli_status(
     Ok(cli_proxy::cli_takeover_status(db_state.db(), &paths, cli_key, &status).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_engage_single(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
     provider_id: String,
 ) -> Result<GatewayCliTakeoverStatus, String> {
@@ -525,11 +525,11 @@ pub async fn proxy_gateway_engage_single(
     Ok(next_status)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_engage_failover(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
 ) -> Result<GatewayCliTakeoverStatus, String> {
     let _data_dir_transition = crate::app_paths::DATA_DIR_CHANGE_LOCK.lock().await;
@@ -554,11 +554,11 @@ pub async fn proxy_gateway_engage_failover(
 /// `provider_ids` is the user's selected sites in display order; `separator` is
 /// the string placed between the site id and the model name in the generated
 /// catalog (default `.`).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_engage_aggregate(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
     provider_ids: Vec<String>,
     separator: Option<String>,
@@ -612,9 +612,9 @@ pub async fn proxy_gateway_engage_aggregate(
 
 /// Read the saved aggregate draft: the site selection the settings page shows
 /// while aggregate mode is not engaged.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_aggregate_draft(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
 ) -> Result<Option<GatewayAggregateConfig>, String> {
     let paths = proxy_gateway_paths(&app)?;
@@ -626,10 +626,10 @@ pub async fn proxy_gateway_aggregate_draft(
 /// This is not an engage command: the gateway does not have to be running and no
 /// CLI runtime config is rewritten, so a user can prepare the site selection
 /// first and enable it later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_save_aggregate_draft(
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
     provider_ids: Vec<String>,
     separator: Option<String>,
@@ -674,10 +674,10 @@ pub async fn proxy_gateway_save_aggregate_draft(
 /// this before the mode is engaged, because the exposure selection is part of
 /// what the user has to make before it may engage at all.
 ///
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_subagent_catalog(
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
     provider_ids: Option<Vec<String>>,
 ) -> Result<GatewaySubagentCatalog, String> {
@@ -826,11 +826,11 @@ async fn read_generated_bare_model_names(db: &SqliteDbState) -> Vec<String> {
         .collect()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_disengage_failover(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
 ) -> Result<GatewayCliTakeoverStatus, String> {
     let status = {
@@ -848,11 +848,11 @@ pub async fn proxy_gateway_disengage_failover(
     Ok(next_status)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_restore_cli_direct(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
 ) -> Result<GatewayCliTakeoverStatus, String> {
     let status = {
@@ -870,9 +870,9 @@ pub async fn proxy_gateway_restore_cli_direct(
     Ok(next_status)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_switch_primary_provider(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
     provider_id: String,
 ) -> Result<GatewayCliTakeoverStatus, String> {
@@ -881,29 +881,29 @@ pub async fn proxy_gateway_switch_primary_provider(
 
 /// Thin frontend half of the shared re-attach flow: restore direct first, then
 /// let the page run its existing save command.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_begin_provider_write(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
 ) -> Result<Option<crate::coding::proxy_gateway::types::GatewayProviderWriteSnapshot>, String> {
     provider_switch::begin_provider_write(&app, cli_key).await
 }
 
 /// Re-engage the takeover captured by `proxy_gateway_begin_provider_write`.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_finish_provider_write(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     cli_key: GatewayCliKey,
     snapshot: crate::coding::proxy_gateway::types::GatewayProviderWriteSnapshot,
 ) -> Result<GatewayCliTakeoverStatus, String> {
     provider_switch::finish_provider_write(&app, cli_key, snapshot).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_stop_preflight(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<ProxyGatewayStopPreflight, String> {
     let status = {
         let manager = gateway_state
@@ -916,9 +916,9 @@ pub async fn proxy_gateway_stop_preflight(
     Ok(cli_proxy::stop_preflight(db_state.db(), &paths, &status).await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_request_logs(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     filters: Option<GatewayRequestLogFilters>,
     page: Option<u32>,
     page_size: Option<u32>,
@@ -936,10 +936,10 @@ pub fn proxy_gateway_request_logs(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_request_log_detail(
-    app: tauri::AppHandle,
-    db_state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
     trace_id: String,
 ) -> Result<Option<GatewayRequestLogDetail>, String> {
     let db = db_state.inner().clone();
@@ -947,7 +947,7 @@ pub async fn proxy_gateway_request_log_detail(
     // offloaded to a blocking task so a huge residual JSONL scan can no longer
     // freeze the webview (issue #324).
     let paths = proxy_gateway_paths(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         load_request_log_detail(&paths, &db, &trace_id).map(|opt| {
             opt.map(truncate_bodies_for_display)
                 .map(sanitize_request_log_detail_for_display)
@@ -957,16 +957,16 @@ pub async fn proxy_gateway_request_log_detail(
     .map_err(|join_error| format!("Gateway request detail load failed: {join_error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_export_request_log_detail(
-    app: tauri::AppHandle,
-    db_state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
     trace_id: String,
     export_path: String,
 ) -> Result<(), String> {
     let db = db_state.inner().clone();
     let paths = proxy_gateway_paths(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let detail = load_request_log_detail(&paths, &db, &trace_id)?
             .ok_or_else(|| "Gateway request detail not found".to_string())?;
         let export_json = build_request_log_detail_export(&detail);
@@ -1611,9 +1611,9 @@ mod tests {
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_usage_summary(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
@@ -1628,9 +1628,9 @@ pub fn proxy_gateway_usage_summary(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_usage_summary_by_cli(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
 ) -> Result<Vec<GatewayUsageSummaryByCli>, String> {
@@ -1638,9 +1638,9 @@ pub fn proxy_gateway_usage_summary_by_cli(
     usage_stats::usage_summary_by_cli(&db_state, start_date, end_date, include_session)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_usage_trends(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
@@ -1655,9 +1655,9 @@ pub fn proxy_gateway_usage_trends(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_provider_stats(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
@@ -1672,9 +1672,9 @@ pub fn proxy_gateway_provider_stats(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_model_stats(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
@@ -1689,9 +1689,9 @@ pub fn proxy_gateway_model_stats(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_project_stats(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
@@ -1707,10 +1707,10 @@ pub fn proxy_gateway_project_stats(
 }
 
 /// Installed plugin CLI agents plus agents that only remain in usage history.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_usage_tools(
-    db_state: tauri::State<'_, SqliteDbState>,
-    plugin_manager: tauri::State<'_, crate::plugins::PluginManagerState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    plugin_manager: crate::host::State<'_, crate::plugins::PluginManagerState>,
 ) -> Result<Vec<GatewayDynamicUsageTool>, String> {
     let include_session = session_usage_enabled(&db_state)?;
     let agents = crate::plugins::agent_commands::active_agents(&plugin_manager)?;
@@ -1721,9 +1721,9 @@ pub fn proxy_gateway_usage_tools(
 /// recent `limit` session rows (default 20, clamped to `1..=100`) and reports
 /// which matching rule fired or why none did. Never writes anything, and never
 /// returns request/response bodies, message content, paths or credentials.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_diagnose_session_dedupe(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     input: Option<GatewaySessionDedupeDiagnosticInput>,
 ) -> Result<GatewaySessionDedupeReportDto, String> {
     let input = input.unwrap_or_default();
@@ -1731,19 +1731,19 @@ pub fn proxy_gateway_diagnose_session_dedupe(
     session_import::diagnose_session_dedupe(&db_state, input.cli_key.as_ref(), limit)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_data_source_breakdown(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     input: Option<DataSourceBreakdownInput>,
 ) -> Result<Vec<DataSourceBreakdownItem>, String> {
     let include_session = session_usage_enabled(&db_state)?;
     usage_stats::data_source_breakdown(&db_state, input.unwrap_or_default(), include_session)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_import_session_usage(
-    app: tauri::AppHandle,
-    db_state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
     input: GatewaySessionUsageImportInput,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     // Gating by `session_usage_enabled` lives inside `import_session_usage`, so
@@ -1764,10 +1764,10 @@ pub async fn proxy_gateway_import_session_usage(
 /// projection of files still on disk, so a parser fix only reaches history by
 /// dropping the projection and rebuilding it. Proxy rows are untouched — they
 /// have no on-disk source. A database backup is written first.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_rebuild_session_usage(
-    app: tauri::AppHandle,
-    db_state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
     input: GatewaySessionUsageImportInput,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let plugins = app
@@ -1785,10 +1785,10 @@ pub async fn proxy_gateway_rebuild_session_usage(
 /// The awaited command above stays for callers that want the final figures;
 /// the UI uses this pair so a rebuild that legitimately takes minutes is not
 /// shown as an unresponsive spinner.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_start_session_usage_rebuild(
-    app: tauri::AppHandle,
-    db_state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    db_state: crate::host::State<'_, SqliteDbState>,
     input: GatewaySessionUsageImportInput,
 ) -> Result<(), String> {
     let plugins = app
@@ -1802,7 +1802,7 @@ pub fn proxy_gateway_start_session_usage_rebuild(
 /// A finished snapshot is returned once and then cleared, so switching away
 /// from the page mid-rebuild and coming back still reports the outcome
 /// without re-reporting it on every later visit.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_session_usage_rebuild_progress(
 ) -> Option<session_import::SessionRebuildProgress> {
     session_import::take_rebuild_progress()
@@ -1813,24 +1813,24 @@ fn session_usage_enabled(db_state: &SqliteDbState) -> Result<bool, String> {
     Ok(settings::load_settings_from_sqlite_state(db_state)?.session_usage_enabled)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn get_model_pricing_list(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<ModelPricing>, String> {
     pricing::get_model_pricing_list(&db_state)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn upsert_model_pricing(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     pricing: ModelPricing,
 ) -> Result<ModelPricing, String> {
     pricing::upsert_model_pricing(&db_state, pricing)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn delete_model_pricing(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
     model_id: String,
 ) -> Result<(), String> {
     pricing::delete_model_pricing(&db_state, model_id)
@@ -1839,19 +1839,19 @@ pub fn delete_model_pricing(
 /// Sync the official price list. Sources are owned by the backend (primary plus
 /// mirror fallback), so callers no longer pass a URL — which also removes a
 /// webview-controlled arbitrary fetch.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_remote_model_pricing(
-    db_state: tauri::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<model_pricing_seed::ModelPricingSyncResult, String> {
     model_pricing_seed::fetch_remote_model_pricing(&db_state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_model_health_entries(
-    app: tauri::AppHandle,
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    sqlite_state: tauri::State<'_, SqliteDbState>,
-    db_state: tauri::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GatewayModelHealthItem>, String> {
     let paths = proxy_gateway_paths(&app)?;
     let settings = settings::load_settings_from_sqlite_state(&sqlite_state)?;
@@ -1888,7 +1888,7 @@ pub async fn proxy_gateway_model_health_entries(
 /// desktop UI has no standalone reset entry, and the control API owns the
 /// approval gate. Persistence failures are surfaced instead of logged.
 pub fn proxy_gateway_reset_model_health(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     gateway_state: &ProxyGatewayState,
 ) -> Result<Value, String> {
     let (running, reset) = {
@@ -1916,11 +1916,11 @@ pub fn proxy_gateway_reset_model_health(
     Ok(serde_json::json!({ "reset": reset || !running, "running": running }))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn proxy_gateway_test_provider_model_connectivity(
-    gateway_state: tauri::State<'_, ProxyGatewayState>,
-    db_state: tauri::State<'_, SqliteDbState>,
-    plugin_manager: tauri::State<'_, crate::plugins::PluginManagerState>,
+    gateway_state: crate::host::State<'_, ProxyGatewayState>,
+    db_state: crate::host::State<'_, SqliteDbState>,
+    plugin_manager: crate::host::State<'_, crate::plugins::PluginManagerState>,
     request: GatewayConnectivityTestRequest,
 ) -> Result<GatewayConnectivityTestResponse, String> {
     {
@@ -1946,13 +1946,13 @@ pub async fn proxy_gateway_test_provider_model_connectivity(
     .await
 }
 
-fn proxy_gateway_paths(app: &tauri::AppHandle) -> Result<ProxyGatewayPaths, String> {
+fn proxy_gateway_paths(app: &crate::host::AppHandle) -> Result<ProxyGatewayPaths, String> {
     let app_data_dir = crate::app_paths::resolved_data_dir();
     let _ = app; // data dir is resolved from the bootstrap override cache
     Ok(ProxyGatewayPaths::new(app_data_dir))
 }
 
-fn emit_gateway_cli_wsl_sync_request(app: &tauri::AppHandle, cli_key: GatewayCliKey) {
+fn emit_gateway_cli_wsl_sync_request(app: &crate::host::AppHandle, cli_key: GatewayCliKey) {
     let event_name = match cli_key {
         GatewayCliKey::Claude => "wsl-sync-request-claude",
         GatewayCliKey::ClaudeDesktop => "wsl-sync-request-claudedesktop",

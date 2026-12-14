@@ -1,7 +1,7 @@
 //! Per-CLI applied-account refresh passes used by the shared scheduler.
 
-use tauri::AppHandle;
-use tauri::Manager;
+use crate::host::AppHandle;
+use crate::host::Manager;
 
 use crate::db::SqliteDbState;
 

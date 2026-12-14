@@ -15,6 +15,7 @@ pub mod config_cleanup;
 pub mod config_patch;
 // Shared host (local vs WSL Direct) for provider config value resolution.
 pub mod config_value_host;
+#[cfg(feature = "desktop")]
 pub mod deeplink;
 pub mod dsh;
 pub mod gemini_cli;
@@ -39,6 +40,7 @@ pub mod omo_native;
 // Resolver for OMP-style config values (exact env name or literal / !command).
 pub mod omp_config_value;
 pub mod open_claw;
+pub mod oauth_relay;
 pub mod open_code;
 // Mirror applied Claude Code / Codex model lists into Paseo's config.json.
 pub mod paseo;

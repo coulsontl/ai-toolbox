@@ -138,9 +138,34 @@ impl Default for EventBus {
 }
 
 /// Lightweight `tauri::AppHandle` replacement for headless builds.
-#[derive(Clone)]
-pub struct HeadlessAppHandle {
+///
+/// The optional `R` type parameter mirrors `tauri::AppHandle<R>` so shared
+/// helper code generic over `R: host::Runtime` compiles unchanged in both
+/// builds. The runtime type is purely a type-level marker and carries no data.
+pub struct HeadlessAppHandle<R = HeadlessRuntime> {
     inner: Arc<HeadlessAppInner>,
+    runtime: PhantomData<fn() -> R>,
+}
+
+/// Marker runtime used by the headless [`HeadlessAppHandle`] default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeadlessRuntime;
+
+/// Host runtime marker: `tauri::Runtime` on desktop, a local marker trait in
+/// headless builds.
+#[cfg(not(feature = "desktop"))]
+pub trait Runtime: Send + Sync + 'static {}
+
+#[cfg(not(feature = "desktop"))]
+impl Runtime for HeadlessRuntime {}
+
+impl<R> Clone for HeadlessAppHandle<R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            runtime: PhantomData,
+        }
+    }
 }
 
 struct HeadlessAppInner {
@@ -150,7 +175,7 @@ struct HeadlessAppInner {
     capabilities: RuntimeCapabilities,
 }
 
-impl HeadlessAppHandle {
+impl HeadlessAppHandle<HeadlessRuntime> {
     pub fn new(data_dir: impl Into<PathBuf>, capabilities: RuntimeCapabilities) -> Self {
         Self {
             inner: Arc::new(HeadlessAppInner {
@@ -159,9 +184,12 @@ impl HeadlessAppHandle {
                 data_dir: data_dir.into(),
                 capabilities,
             }),
+            runtime: PhantomData,
         }
     }
+}
 
+impl<R> HeadlessAppHandle<R> {
     /// Insert managed state. Returns `false` when state of this type is already
     /// managed, matching Tauri's `Manager::manage` contract.
     pub fn manage<T: Send + Sync + 'static>(&self, state: T) -> bool {
@@ -230,6 +258,7 @@ impl HeadlessAppHandle {
     }
 }
 
+
 /// Borrowed managed state with `tauri::State<'a, T>`-compatible semantics.
 pub struct HeadlessState<'a, T> {
     value: Arc<T>,
@@ -272,7 +301,16 @@ impl HeadlessPathResolver {
 }
 
 #[cfg(feature = "desktop")]
-pub type AppHandle = tauri::AppHandle<tauri::Wry>;
+pub use tauri::Runtime;
+
+#[cfg(feature = "desktop")]
+pub type DefaultRuntime = tauri::Wry;
+
+#[cfg(not(feature = "desktop"))]
+pub type DefaultRuntime = HeadlessRuntime;
+
+#[cfg(feature = "desktop")]
+pub type AppHandle<R = tauri::Wry> = tauri::AppHandle<R>;
 
 #[cfg(feature = "desktop")]
 pub type State<'a, T> = tauri::State<'a, T>;
@@ -281,7 +319,7 @@ pub type State<'a, T> = tauri::State<'a, T>;
 pub use tauri::{async_runtime, Emitter, Manager};
 
 #[cfg(not(feature = "desktop"))]
-pub type AppHandle = HeadlessAppHandle;
+pub type AppHandle<R = HeadlessRuntime> = HeadlessAppHandle<R>;
 
 #[cfg(not(feature = "desktop"))]
 pub type State<'a, T> = HeadlessState<'a, T>;
@@ -293,7 +331,7 @@ pub trait Emitter {
 }
 
 #[cfg(not(feature = "desktop"))]
-impl Emitter for HeadlessAppHandle {
+impl<R> Emitter for HeadlessAppHandle<R> {
     fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) -> Result<(), String> {
         HeadlessAppHandle::emit(self, event, payload)
     }
@@ -316,7 +354,7 @@ pub trait Manager {
 }
 
 #[cfg(not(feature = "desktop"))]
-impl Manager for HeadlessAppHandle {
+impl<R> Manager for HeadlessAppHandle<R> {
     fn manage<T: Send + Sync + 'static>(&self, state: T) -> bool {
         HeadlessAppHandle::manage(self, state)
     }
@@ -357,15 +395,27 @@ impl<T: Manager + ?Sized> Manager for &T {
 #[cfg(not(feature = "desktop"))]
 pub mod async_runtime {
     use std::future::Future;
+    use std::sync::LazyLock;
 
     pub use tokio::task::JoinHandle;
+
+    /// Process-wide runtime shared by every headless `spawn`/`spawn_blocking`/`block_on`
+    /// call, mirroring Tauri's global `async_runtime`. Keeping it alive between calls
+    /// preserves background tasks (for example middleware workers) and their channels.
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("ai-toolbox-headless")
+            .build()
+            .expect("failed to build headless async runtime")
+    });
 
     pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        tokio::spawn(future)
+        RUNTIME.spawn(future)
     }
 
     pub fn spawn_blocking<F, R>(function: F) -> JoinHandle<R>
@@ -373,17 +423,13 @@ pub mod async_runtime {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        tokio::task::spawn_blocking(function)
+        RUNTIME.spawn_blocking(function)
     }
 
     pub fn block_on<F: Future>(future: F) -> F::Output {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => handle.block_on(future),
-            Err(_) => tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("failed to build headless async runtime")
-                .block_on(future),
+            Err(_) => RUNTIME.block_on(future),
         }
     }
 }
@@ -402,6 +448,92 @@ fn current_runtime_capabilities(app: &AppHandle) -> RuntimeCapabilities {
 #[ai_toolbox_rpc_macros::command]
 pub fn get_runtime_capabilities(app: crate::host::AppHandle) -> RuntimeCapabilities {
     current_runtime_capabilities(&app)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform host hooks used by shared business modules
+// ---------------------------------------------------------------------------
+
+/// Refresh the tray menu after a configuration change.
+///
+/// Desktop rebuilds the native tray menu; headless builds have no tray, so
+/// this is a no-op.
+pub async fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        crate::tray::refresh_tray_menus(app).await
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+/// Refresh the tray usage line when its persisted range or data changed.
+pub async fn refresh_tray_usage<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        crate::tray::refresh_tray_usage_if_changed(app).await
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+/// Open a URL in the user's browser.
+///
+/// Headless hosts publish a `host-open-url` event so the web shell can open
+/// the link in the browser on the client side.
+pub fn open_external_url<R: Runtime>(app: &AppHandle<R>, url: &str) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        let _ = app;
+        tauri_plugin_opener::open_url(url, None::<&str>)
+            .map_err(|error| format!("Failed to open URL: {error}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        app.event_bus()
+            .publish("host-open-url", serde_json::json!({ "url": url }))
+            .map(|_| ())
+    }
+}
+
+/// Show a desktop notification. Headless hosts publish a `host-notification`
+/// event on the event bus instead of touching a desktop notification daemon.
+pub fn send_notification<R: Runtime>(
+    app: &AppHandle<R>,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        app.notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+            .map_err(|error| format!("Desktop notification failed: {error}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        app.event_bus()
+            .publish(
+                "host-notification",
+                serde_json::json!({ "title": title, "body": body }),
+            )
+            .map(|_| ())
+    }
+}
+
+/// File-backed encrypted credential store for the current data directory.
+/// Headless builds use this in place of the OS keyring.
+pub fn file_credential_store() -> FileCredentialStore {
+    FileCredentialStore::new(crate::app_paths::resolved_data_dir())
 }
 
 #[cfg(test)]

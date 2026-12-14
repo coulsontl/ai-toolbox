@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::db::helpers::{db_delete, db_get, db_list, db_max_i64, db_put, db_update_applied_status};
@@ -353,7 +353,7 @@ fn align_provider_family_domain(provider: &str) {
 /// Runs under [`LIVE_WRITE_LOCK`].
 async fn apply_snapshot(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     root_dir: &Path,
     account_id: &str,
     content: &ZcodeOfficialAccountContent,
@@ -401,9 +401,9 @@ async fn apply_snapshot(
 /// is the truth about what is applied, and an account the user just logged into
 /// through ZCode itself belongs in the list even though AI Toolbox never
 /// captured it.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_zcode_official_accounts(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<super::types::ZcodeOfficialAccount>, String> {
     let db = state.db();
     let root_dir = resolve_zcode_root_dir(&db)?;
@@ -453,10 +453,10 @@ pub async fn list_zcode_official_accounts(
 }
 
 /// Saves the current login so it can be switched back to later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_zcode_official_local_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
 ) -> Result<super::types::ZcodeOfficialAccount, String> {
     let db = state.db();
     let _guard = LIVE_WRITE_LOCK.lock().await;
@@ -472,10 +472,10 @@ pub async fn save_zcode_official_local_account(
 /// The login being replaced is saved first. Losing it would mean re-running the
 /// whole browser flow to get back, and the user has no way to know it was about
 /// to be discarded.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_zcode_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<ZcodeOfficialAccountApplyResult, String> {
     let db = state.db();
@@ -510,10 +510,10 @@ pub async fn apply_zcode_official_account(
 
 /// Forgets a saved account. The live login is left alone: deleting a row is not
 /// a log-out, and the entry that mirrors the live login reappears on its own.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_zcode_official_account(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     account_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -529,10 +529,10 @@ pub async fn delete_zcode_official_account(
 ///
 /// The command resolves when the flow does, so the page can hold a modal open
 /// on the promise and abandon it through [`cancel_zcode_official_account_oauth`].
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn start_zcode_official_account_oauth(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<super::types::ZcodeOfficialAccount, String> {
     let db = state.db();
@@ -545,7 +545,7 @@ pub async fn start_zcode_official_account_oauth(
 
     LOGIN_CANCELLED.store(false, Ordering::SeqCst);
     let flow = oauth_login::start_flow(&db, &provider_id, device_mid.as_deref()).await?;
-    open_in_browser(&flow.authorize_url)?;
+    open_in_browser(&app, &flow.authorize_url)?;
 
     let material = wait_for_login(&db, &flow, device_mid.as_deref()).await?;
     apply_login(&db, &app, &root_dir, &provider_id, &material).await
@@ -581,7 +581,7 @@ async fn wait_for_login(
 /// Folds a completed login into the live credentials and saves it.
 async fn apply_login(
     db: &SqliteDbState,
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     root_dir: &Path,
     provider: &str,
     material: &ZcodeLoginMaterial,
@@ -638,14 +638,14 @@ async fn apply_login(
 }
 
 /// Abandons a login flow that is waiting on the browser.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn cancel_zcode_official_account_oauth() -> Result<(), String> {
     LOGIN_CANCELLED.store(true, Ordering::SeqCst);
     Ok(())
 }
 
-fn open_in_browser(url: &str) -> Result<(), String> {
-    tauri_plugin_opener::open_url(url, None::<&str>)
+fn open_in_browser(app: &crate::host::AppHandle, url: &str) -> Result<(), String> {
+    crate::host::open_external_url(app, url)
         .map_err(|error| format!("Failed to open the browser for ZCode login: {error}"))
 }
 

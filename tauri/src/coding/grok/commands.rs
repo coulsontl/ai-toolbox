@@ -25,7 +25,7 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
-use tauri::Emitter;
+use crate::host::Emitter;
 
 /// Serializes all read-modify-write passes over the live config.toml
 /// (`apply_grok_provider_to_file_with_previous_settings`), plus the
@@ -77,9 +77,9 @@ pub async fn get_grok_prompt_path_async(db: &SqliteDbState) -> Result<PathBuf, S
     runtime_location::get_grok_prompt_path_async(db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_grok_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GrokPathInfo, String> {
     let location = runtime_location::get_grok_runtime_location_async(state.db()).await?;
     Ok(GrokPathInfo {
@@ -88,9 +88,9 @@ pub async fn get_grok_root_path_info(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_grok_config_dir_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     Ok(get_grok_root_dir_from_db_async(state.db())
         .await?
@@ -98,9 +98,9 @@ pub async fn get_grok_config_dir_path(
         .to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_grok_config_file_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     Ok(get_grok_config_path_async(state.db())
         .await?
@@ -108,9 +108,9 @@ pub async fn get_grok_config_file_path(
         .to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_grok_config_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let config_dir = get_grok_root_dir_from_db_async(state.db()).await?;
     fs::create_dir_all(&config_dir)
@@ -130,9 +130,9 @@ pub async fn reveal_grok_config_folder(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn fetch_grok_official_models(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GrokOfficialModelsResponse, String> {
     match run_grok_models_command(state.db()).await {
         Ok(output) => {
@@ -254,9 +254,9 @@ async fn run_grok_models_command(db: &SqliteDbState) -> Result<String, String> {
     Err(if stderr.is_empty() { stdout } else { stderr })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_grok_settings(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GrokSettings, String> {
     // Preview must show the exact live runtime files with no redaction.
     let db = state.db();
@@ -267,9 +267,9 @@ pub async fn read_grok_settings(
     Ok(GrokSettings { auth, config })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GrokProvider>, String> {
     let providers = list_grok_providers_for_db(state.db())?;
     if !providers.is_empty() {
@@ -294,20 +294,20 @@ pub fn list_grok_providers_for_db(db: &SqliteDbState) -> Result<Vec<GrokProvider
         })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_grok_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: GrokProviderInput,
 ) -> Result<GrokProvider, String> {
     create_grok_provider_inner(&state, &app, provider).await
 }
 
 /// Pure async core of `create_grok_provider`, callable in-process (e.g. from
-/// the deep-link import path) without a `tauri::State` wrapper.
-pub async fn create_grok_provider_inner<R: tauri::Runtime>(
+/// the deep-link import path) without a `crate::host::State` wrapper.
+pub async fn create_grok_provider_inner<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider: GrokProviderInput,
 ) -> Result<GrokProvider, String> {
     validate_provider_settings(&provider.settings_config, &provider.category)?;
@@ -354,10 +354,10 @@ pub async fn create_grok_provider_inner<R: tauri::Runtime>(
     Ok(provider_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_grok_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: GrokProvider,
 ) -> Result<GrokProvider, String> {
     validate_provider_settings(&provider.settings_config, &provider.category)?;
@@ -416,10 +416,10 @@ pub async fn update_grok_provider(
     Ok(provider_from_content(provider.id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_grok_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     if id == GROK_LOCAL_PROVIDER_ID {
@@ -441,9 +441,9 @@ pub async fn delete_grok_provider(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_grok_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let now = Local::now().to_rfc3339();
@@ -464,10 +464,10 @@ pub async fn reorder_grok_providers(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_grok_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
     disabled: bool,
 ) -> Result<(), String> {
@@ -489,26 +489,26 @@ pub async fn toggle_grok_provider_disabled(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_grok_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     select_grok_provider_internal(state.inner(), &app, &id).await
 }
 
-pub async fn select_grok_provider_internal<R: tauri::Runtime>(
+pub async fn select_grok_provider_internal<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     id: &str,
 ) -> Result<(), String> {
     select_grok_provider_internal_with_sync(state, app, id, false, true).await
 }
 
-pub async fn select_grok_provider_internal_with_sync<R: tauri::Runtime>(
+pub async fn select_grok_provider_internal_with_sync<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -552,17 +552,17 @@ fn record_last_used_best_effort(state: &SqliteDbState, module: &str, provider_id
     }
 }
 
-pub async fn select_grok_provider_internal_without_events<R: tauri::Runtime>(
+pub async fn select_grok_provider_internal_without_events<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     id: &str,
 ) -> Result<(), String> {
     select_grok_provider_internal_with_sync(state, app, id, false, false).await
 }
 
-pub async fn select_grok_model_internal<R: tauri::Runtime>(
+pub async fn select_grok_model_internal<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     model_key: &str,
 ) -> Result<(), String> {
     let normalized_model_key = model_key.trim();
@@ -698,16 +698,16 @@ async fn apply_grok_provider_to_file_with_previous_settings(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_grok_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<GrokCommonConfig>, String> {
     get_common_config(state.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn extract_grok_common_config_from_current_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<GrokCommonConfig, String> {
     // Read only config.toml with timeout; do not touch auth.json.
     let path = get_grok_config_path_async(state.db()).await?;
@@ -740,10 +740,10 @@ pub async fn extract_grok_common_config_from_current_file(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_grok_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokCommonConfigInput,
 ) -> Result<(), String> {
     validate_common_config(&input.config)?;
@@ -795,10 +795,10 @@ pub async fn save_grok_common_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_grok_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokLocalConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -915,24 +915,24 @@ pub async fn save_grok_local_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<OpenCodeAllApiHubProvidersResult, String> {
     crate::coding::open_code::commands::list_opencode_all_api_hub_providers(state).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_grok_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ResolveOpenCodeAllApiHubProvidersRequest,
 ) -> Result<Vec<OpenCodeAllApiHubProvider>, String> {
     crate::coding::open_code::commands::resolve_opencode_all_api_hub_providers(state, request).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_grok_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<GrokPromptConfig>, String> {
     let order = prompt_order()?;
     let prompts = state
@@ -952,10 +952,10 @@ pub async fn list_grok_prompt_configs(
     Ok(prompts)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_grok_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPromptConfigInput,
 ) -> Result<GrokPromptConfig, String> {
     let now = Local::now().to_rfc3339();
@@ -980,10 +980,10 @@ pub async fn create_grok_prompt_config(
     Ok(prompt_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_grok_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPromptConfigInput,
 ) -> Result<GrokPromptConfig, String> {
     let id = input
@@ -1020,10 +1020,10 @@ pub async fn update_grok_prompt_config(
     Ok(prompt_from_content(id, content))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_grok_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     // Only delete the DB prompt record.
@@ -1037,10 +1037,10 @@ pub async fn delete_grok_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_grok_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: GrokPromptConfigInput,
 ) -> Result<GrokPromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {
@@ -1067,10 +1067,10 @@ pub async fn save_grok_local_prompt_config(
     Ok(get_prompt(state.db(), &created.id)?.unwrap_or(created))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_grok_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_grok_prompt_config_internal(state.inner(), &app, &config_id).await
@@ -1078,10 +1078,10 @@ pub async fn apply_grok_prompt_config(
 
 /// Disable the applied Grok prompt: clear every applied flag and empty the
 /// live `AGENTS.md`, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_grok_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1096,25 +1096,25 @@ pub async fn disable_grok_prompt_config(
     Ok(())
 }
 
-pub async fn apply_grok_prompt_config_internal<R: tauri::Runtime>(
+pub async fn apply_grok_prompt_config_internal<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_grok_prompt_config_internal_with_events(state, app, config_id, true).await
 }
 
-pub async fn apply_grok_prompt_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_grok_prompt_config_internal_without_events<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_grok_prompt_config_internal_with_events(state, app, config_id, false).await
 }
 
-async fn apply_grok_prompt_config_internal_with_events<R: tauri::Runtime>(
+async fn apply_grok_prompt_config_internal_with_events<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     emit_events: bool,
 ) -> Result<(), String> {
@@ -1132,9 +1132,9 @@ async fn apply_grok_prompt_config_internal_with_events<R: tauri::Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_grok_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     for (index, id) in ids.iter().enumerate() {
@@ -1879,12 +1879,12 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn emit_grok_sync<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_grok_sync<R: crate::host::Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("wsl-sync-request-grok", ());
 }
 
 #[cfg(not(target_os = "windows"))]
-fn emit_grok_sync<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
+fn emit_grok_sync<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) {}
 
 #[cfg(test)]
 mod tests {

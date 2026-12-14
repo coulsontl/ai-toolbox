@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Emitter;
+use crate::host::Emitter;
 
 use crate::coding::db_new_id;
 use crate::coding::local_bridge::{LOCAL_CONFIG_ID, LOCAL_CONFIG_NAME};
@@ -523,13 +523,13 @@ pub(crate) fn scan_local_rule_files(
     Ok(files)
 }
 
-fn emit_config_changed(app: &tauri::AppHandle) {
+fn emit_config_changed(app: &crate::host::AppHandle) {
     let _ = app.emit("config-changed", "window");
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_configs_list(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentPromptConfigDto>, String> {
     let (agent, target) = resolve_prompt_context(&manager, &agent_id)?;
@@ -540,10 +540,10 @@ pub fn plugins_cli_prompt_configs_list(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_config_create(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     input: AgentPromptConfigInput,
 ) -> Result<AgentPromptConfigDto, String> {
@@ -562,10 +562,10 @@ pub fn plugins_cli_prompt_config_create(
     Ok(created)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_config_update(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     input: AgentPromptConfigInput,
 ) -> Result<AgentPromptConfigDto, String> {
@@ -580,10 +580,10 @@ pub fn plugins_cli_prompt_config_update(
     Ok(updated)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_config_delete(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     id: String,
 ) -> Result<(), String> {
@@ -593,10 +593,10 @@ pub fn plugins_cli_prompt_config_delete(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_config_apply(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     config_id: String,
 ) -> Result<(), String> {
@@ -611,10 +611,10 @@ pub fn plugins_cli_prompt_config_apply(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_config_disable(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     config_id: String,
 ) -> Result<(), String> {
@@ -629,10 +629,10 @@ pub fn plugins_cli_prompt_config_disable(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_configs_reorder(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     ids: Vec<String>,
 ) -> Result<(), String> {
@@ -642,10 +642,10 @@ pub fn plugins_cli_prompt_configs_reorder(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_local_save(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     agent_id: String,
     input: AgentPromptConfigInput,
 ) -> Result<AgentPromptConfigDto, String> {
@@ -661,9 +661,9 @@ pub fn plugins_cli_prompt_local_save(
 }
 
 /// Read-only local rule files for the prompt section's footer.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_cli_prompt_local_files(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     agent_id: String,
 ) -> Result<Vec<AgentPromptLocalFile>, String> {
     let (agent, _) = resolve_prompt_context(&manager, &agent_id)?;

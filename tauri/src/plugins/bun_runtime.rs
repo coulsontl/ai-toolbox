@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::coding::cli_resolver::{apply_create_no_window_tokio, resolve_local_cli_by_name};
 use crate::db::SqliteDbState;
-use crate::update::apply_update_github_mirror;
+use crate::update_mirror::apply_update_github_mirror;
 
 use super::dist;
 use super::paths::PluginPaths;

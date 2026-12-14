@@ -4,6 +4,7 @@ pub mod free_models;
 pub mod markdown_agents;
 pub mod models_api;
 pub mod shell_env;
+#[cfg(feature = "desktop")]
 pub mod tray_support;
 pub mod types;
 pub mod v2_migration;

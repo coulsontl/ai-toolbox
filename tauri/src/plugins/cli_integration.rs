@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter, State};
+use crate::host::{AppHandle, Emitter, State};
 
 use crate::coding::dsh::types::DshCredentialInput;
 use crate::coding::preset_models::{find_preset_model_for_id_with_npms, PresetModelCost};
@@ -496,7 +496,7 @@ fn cli_targets_for_manager(manager: &PluginManagerState) -> Vec<PluginCliTarget>
     targets
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_cli_targets(
     manager: State<'_, PluginManagerState>,
 ) -> Vec<PluginCliTarget> {
@@ -601,7 +601,7 @@ fn file_cli(cli_key: &str) -> Option<FileCli> {
 
 /// Keep each direct-route module's own change/sync event contract; the generic
 /// `config-changed` is emitted once by the command itself.
-fn emit_file_cli_sync_events<R: tauri::Runtime>(app: &AppHandle<R>, cli: FileCli) {
+fn emit_file_cli_sync_events<R: crate::host::Runtime>(app: &AppHandle<R>, cli: FileCli) {
     if cli == FileCli::OpenClaw {
         let _ = app.emit("openclaw-config-changed", "window");
     }
@@ -1656,7 +1656,7 @@ fn upsert_plugin_provider_record(
     })
 }
 
-async fn upsert_plugin_file_provider<R: tauri::Runtime>(
+async fn upsert_plugin_file_provider<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     db: &SqliteDbState,
     cli: FileCli,
@@ -1956,8 +1956,8 @@ fn apply_workbuddy_models(
     }
 }
 
-#[tauri::command]
-pub async fn plugins_add_provider_to_cli<R: tauri::Runtime>(
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_add_provider_to_cli<R: crate::host::Runtime>(
     app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     manager: State<'_, PluginManagerState>,
@@ -2169,7 +2169,7 @@ fn patch_entry_models(cli: FileCli, entry: &mut Value, profiles: &[ResolvedCliMo
     object.insert("models".to_string(), models_value);
 }
 
-async fn sync_file_provider_models<R: tauri::Runtime>(
+async fn sync_file_provider_models<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     db: &SqliteDbState,
     cli: FileCli,
@@ -2552,8 +2552,8 @@ fn count_model_changes(old: &[String], models: &[PluginModelInfo]) -> (usize, us
     (added, updated)
 }
 
-#[tauri::command]
-pub async fn plugins_sync_cli_provider_models<R: tauri::Runtime>(
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_sync_cli_provider_models<R: crate::host::Runtime>(
     app: AppHandle<R>,
     db: State<'_, SqliteDbState>,
     manager: State<'_, PluginManagerState>,
@@ -2759,9 +2759,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn model_router_takeover_add_and_sync_are_idempotent() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -2774,7 +2775,7 @@ mod tests {
         install_model_router_route(&db, "beta-model");
 
         for _ in 0..2 {
-            let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            let result = crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
                 app.handle().clone(),
                 app.state::<SqliteDbState>(),
                 app.state::<PluginManagerState>(),
@@ -2812,7 +2813,7 @@ mod tests {
         assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "alpha-model");
 
         for _ in 0..2 {
-            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            let result = crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
                 app.handle().clone(),
                 app.state::<SqliteDbState>(),
                 app.state::<PluginManagerState>(),
@@ -2831,9 +2832,10 @@ mod tests {
         assert_eq!(rows.len(), 1, "syncing must not duplicate the record");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn model_router_file_cli_add_and_sync_are_idempotent() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -2856,7 +2858,7 @@ mod tests {
         install_model_router_route(&db, "beta-model");
 
         for _ in 0..2 {
-            let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+            let result = crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
                 app.handle().clone(),
                 app.state::<SqliteDbState>(),
                 app.state::<PluginManagerState>(),
@@ -2895,7 +2897,7 @@ mod tests {
         assert!(model_ids.contains(&"beta-model".to_string()));
 
         for _ in 0..2 {
-            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            let result = crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
                 app.handle().clone(),
                 app.state::<SqliteDbState>(),
                 app.state::<PluginManagerState>(),
@@ -2962,9 +2964,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn custom_channel_takeover_add_and_sync_fill_preset_capabilities() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -2975,7 +2978,7 @@ mod tests {
         app.manage(ProxyGatewayState::default());
         let channel_id = custom_channel_with_model(&db, "deepseek-chat");
 
-        let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+        let result = crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -3023,7 +3026,7 @@ mod tests {
         );
 
         for _ in 0..2 {
-            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            let result = crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
                 app.handle().clone(),
                 app.state::<SqliteDbState>(),
                 app.state::<PluginManagerState>(),
@@ -3052,9 +3055,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn custom_channel_file_cli_add_and_sync_are_idempotent() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -3075,7 +3079,7 @@ mod tests {
         app.manage(ProxyGatewayState::default());
         let channel_id = custom_channel_with_model(&db, "deepseek-chat");
 
-        let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+        let result = crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -3110,7 +3114,7 @@ mod tests {
         );
 
         for _ in 0..2 {
-            let result = tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+            let result = crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
                 app.handle().clone(),
                 app.state::<SqliteDbState>(),
                 app.state::<PluginManagerState>(),
@@ -3365,9 +3369,10 @@ mod tests {
         assert_eq!(records[0].name, "claude-sonnet");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn model_router_cards_reach_agent_cli_models() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -3413,7 +3418,7 @@ mod tests {
             model_ids: Vec::new(),
             api_key_id: None,
         };
-        let result = tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+        let result = crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -3464,7 +3469,7 @@ mod tests {
             },
         )
         .expect("update the model card");
-        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+        crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -3794,6 +3799,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn hermes_provider_write_preserves_other_sections_and_providers() {
         let app = tauri::test::mock_app();
@@ -4476,9 +4482,10 @@ mod tests {
         assert_eq!(entry["tool_call"], true);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn syncing_an_opencode_provider_restores_preset_capabilities() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -4499,7 +4506,7 @@ mod tests {
         app.manage(ProxyGatewayState::default());
         install_model_router_route(&db, "Claude-Sonnet-5-5");
 
-        tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+        crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -4522,7 +4529,7 @@ mod tests {
             json!({ "name": "Claude Sonnet 5.5" });
         std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
 
-        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+        crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -4550,9 +4557,10 @@ mod tests {
         assert_eq!(synced["variants"]["high"]["effort"], "high");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn syncing_a_codex_provider_restores_preset_catalog_capabilities() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -4563,7 +4571,7 @@ mod tests {
         app.manage(ProxyGatewayState::default());
         install_model_router_route(&db, "Claude-Sonnet-5-5");
 
-        tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+        crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -4605,7 +4613,7 @@ mod tests {
         })
         .expect("write stripped codex provider");
 
-        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+        crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -4641,9 +4649,10 @@ mod tests {
         assert_eq!(synced["defaultReasoningLevel"], "high");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn syncing_an_agent_cli_provider_backfills_preset_capabilities() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
@@ -4656,7 +4665,7 @@ mod tests {
             .expect("install built-in agent");
         install_model_router_route(&db, "Claude-Sonnet-5-5");
 
-        tauri::async_runtime::block_on(plugins_add_provider_to_cli(
+        crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),
@@ -4687,7 +4696,7 @@ mod tests {
         assert!(model.supports_images);
         assert!(model.supports_thinking);
 
-        tauri::async_runtime::block_on(plugins_sync_cli_provider_models(
+        crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
             app.handle().clone(),
             app.state::<SqliteDbState>(),
             app.state::<PluginManagerState>(),

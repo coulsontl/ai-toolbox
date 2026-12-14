@@ -69,7 +69,7 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 /// Host services a sandbox run may use for notifications.
 #[derive(Clone, Default)]
 pub struct SandboxNotifyContext {
-    pub app: Option<tauri::AppHandle>,
+    pub app: Option<crate::host::AppHandle>,
     pub client: Option<reqwest::Client>,
     pub paths: Option<PluginPaths>,
     pub settings: Option<TaskNotifySettingsRecord>,

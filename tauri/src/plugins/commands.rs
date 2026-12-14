@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use crate::host::{AppHandle, Emitter, Manager, State};
 
 use crate::db::SqliteDbState;
 
@@ -210,8 +210,8 @@ fn sync_manifest_tasks(
 /// must never block install/enable/uninstall/reload.
 fn refresh_tray_after_plugin_change(app: &AppHandle) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = crate::tray::refresh_tray_menus(&app).await {
+    crate::host::async_runtime::spawn(async move {
+        if let Err(error) = crate::host::refresh_tray_menu(&app).await {
             log::warn!("Failed to refresh tray menus after a plugin change: {error}");
         }
     });
@@ -268,7 +268,7 @@ pub async fn reload_plugins(
     Ok(records)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_reload(
     manager: State<'_, PluginManagerState>,
     app: AppHandle,
@@ -304,7 +304,7 @@ pub async fn update_plugins(
     Ok(summary)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_check_updates(
     manager: State<'_, PluginManagerState>,
     plugin_id: Option<String>,
@@ -318,7 +318,7 @@ pub async fn plugins_check_updates(
     }
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_update_plugins(
     manager: State<'_, PluginManagerState>,
     app: AppHandle,
@@ -373,7 +373,7 @@ fn list_installed_with_builtin_agents(
     Ok(records)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_installed(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<InstalledPluginRecord>, String> {
@@ -384,7 +384,7 @@ pub fn plugins_list_installed(
     list_installed_with_builtin_agents(manager.inner(), installed)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_install(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -462,7 +462,7 @@ fn release_plugin_agents(
     Ok(agent_ids)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_uninstall(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -511,7 +511,7 @@ pub async fn plugins_uninstall(
     purge_result
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_set_enabled(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -547,7 +547,7 @@ pub async fn plugins_set_enabled(
     Ok(record)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_set_options(
     manager: State<'_, PluginManagerState>,
     app: AppHandle,
@@ -566,7 +566,7 @@ pub async fn plugins_set_options(
 
 /// Persist the middleware order the user dragged into place and reload the
 /// runtimes so `onRequest` / `onProvider` run in the new order immediately.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_reorder_plugins(
     manager: State<'_, PluginManagerState>,
     app: AppHandle,
@@ -585,14 +585,14 @@ pub async fn plugins_reorder_plugins(
 
 // ---- custom pages ----------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_pages(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<RegisteredPluginPage>, String> {
     page_bridge::list_registered_pages(manager.db(), manager.paths())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_open_page(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -602,7 +602,7 @@ pub async fn plugins_open_page(
     page_bridge::open_page(&manager, &plugin_id, page_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_page_bridge_read(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -618,7 +618,7 @@ pub fn plugins_page_bridge_read(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_page_bridge_set_options(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -642,7 +642,7 @@ pub async fn plugins_page_bridge_set_options(
     Ok(saved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_close_page(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -656,14 +656,14 @@ pub async fn plugins_close_page(
 
 // ---- extension tabs (`aiToolbox.tabs`) --------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_tabs(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<RegisteredPluginTab>, String> {
     page_bridge::list_registered_tabs(manager.db(), manager.paths())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_open_tab(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -673,7 +673,7 @@ pub async fn plugins_open_tab(
     page_bridge::open_tab(&manager, &plugin_id, &tab_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_close_tab(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -684,7 +684,7 @@ pub async fn plugins_close_tab(
 
 // ---- extension file/sqlite grants (`aiToolbox.fsRoots`) --------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_list_grants(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -692,7 +692,7 @@ pub fn plugins_extension_list_grants(
     extension_fs::list_grants(manager.db(), manager.paths(), &plugin_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_list_declared_roots(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -700,7 +700,7 @@ pub fn plugins_extension_list_declared_roots(
     extension_fs::list_declared_roots_status(manager.db(), manager.paths(), &plugin_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_approve_declared_root(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -709,7 +709,7 @@ pub fn plugins_extension_approve_declared_root(
     extension_fs::approve_declared_root(manager.db(), manager.paths(), &plugin_id, &declared_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_register_picked_grant(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -729,7 +729,7 @@ pub fn plugins_extension_register_picked_grant(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_revoke_grant(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -738,7 +738,7 @@ pub fn plugins_extension_revoke_grant(
     extension_fs::revoke_grant(manager.paths(), &plugin_id, &grant_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_fs_op(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -747,7 +747,7 @@ pub fn plugins_extension_fs_op(
     extension_fs::fs_op(manager.db(), manager.paths(), &plugin_id, &request)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_sqlite_op(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -760,7 +760,7 @@ pub fn plugins_extension_sqlite_op(
 
 /// Validate one `extension.process.launch` / `extension.process.exec`
 /// request. Nothing runs until the frontend confirms with the returned token.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_process_prepare(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -770,7 +770,7 @@ pub fn plugins_extension_process_prepare(
 }
 
 /// Consume an approval token and run the prepared process.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_process_confirm(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -789,7 +789,7 @@ pub async fn plugins_extension_process_confirm(
 }
 
 /// Drop a pending approval token the user declined.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_process_cancel(
     plugin_id: String,
     approval_token: String,
@@ -797,7 +797,7 @@ pub fn plugins_extension_process_cancel(
     extension_process::cancel_pending_process(&plugin_id, &approval_token)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_process_list_grants(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -805,7 +805,7 @@ pub fn plugins_extension_process_list_grants(
     extension_process::list_process_grants(manager.db(), manager.paths(), &plugin_id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_process_revoke_grant(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -816,7 +816,7 @@ pub fn plugins_extension_process_revoke_grant(
 
 // ---- extension network (`aiToolbox.net.allowHosts`) ------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_net_fetch(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -828,7 +828,7 @@ pub async fn plugins_extension_net_fetch(
 
 // ---- extension native webviews (`webview:embed`) ---------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn plugins_extension_webview_mount(
     app: AppHandle,
@@ -854,7 +854,7 @@ pub async fn plugins_extension_webview_mount(
     .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_webview_set_bounds(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -867,7 +867,7 @@ pub async fn plugins_extension_webview_set_bounds(
     extension_webview::set_bounds(&app, &plugin_id, &slot_id, bounds).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_webview_set_visible(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -880,7 +880,7 @@ pub async fn plugins_extension_webview_set_visible(
     extension_webview::set_visible(&app, &plugin_id, &slot_id, visible).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_webview_navigate(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -893,7 +893,7 @@ pub async fn plugins_extension_webview_navigate(
     extension_webview::navigate(&app, &plugin_id, &slot_id, &url).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_webview_reload(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -905,7 +905,7 @@ pub async fn plugins_extension_webview_reload(
     extension_webview::reload(&app, &plugin_id, &slot_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_webview_destroy(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -917,7 +917,7 @@ pub async fn plugins_extension_webview_destroy(
     extension_webview::destroy(&app, &plugin_id, &slot_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn plugins_extension_webview_open_window(
     app: AppHandle,
@@ -947,7 +947,7 @@ pub async fn plugins_extension_webview_open_window(
 
 /// Cleanup path: removes every native webview of one plugin even when its
 /// record is already gone, so it intentionally does not check permissions.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_webview_destroy_for_plugin(
     app: AppHandle,
     plugin_id: String,
@@ -960,7 +960,7 @@ pub async fn plugins_extension_webview_destroy_for_plugin(
 
 /// Replace one plugin's tray menu at runtime. Requires `tray:menu`; the menu
 /// is validated with the same rules as a static `aiToolbox.tray` manifest.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_tray_set_items(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -975,7 +975,7 @@ pub async fn plugins_extension_tray_set_items(
 
 /// Drop the runtime override so the static `aiToolbox.tray` menu is effective
 /// again (or no menu at all when the package declared none).
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_tray_clear_items(
     app: AppHandle,
     _manager: State<'_, PluginManagerState>,
@@ -989,7 +989,7 @@ pub async fn plugins_extension_tray_clear_items(
 }
 
 /// The tray menu one plugin currently shows.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_extension_tray_get_items(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -999,7 +999,7 @@ pub fn plugins_extension_tray_get_items(
 
 /// Run one tray item as if the user clicked it. Shares the click dispatch
 /// chain, including check-state flips and `openTab` navigation.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_extension_tray_trigger_item(
     app: AppHandle,
     _manager: State<'_, PluginManagerState>,
@@ -1073,7 +1073,7 @@ fn registered_panels(records: &[InstalledPluginRecord]) -> Vec<RegisteredPluginP
     panels
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_actions(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<RegisteredPluginAction>, String> {
@@ -1081,7 +1081,7 @@ pub fn plugins_list_actions(
     Ok(registered_actions(&records))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_panels(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<RegisteredPluginPanel>, String> {
@@ -1117,18 +1117,22 @@ async fn open_panel_session(
     let token = manager
         .page_server()
         .register_page(&record.id, &route_id, &entry, None)?;
-    let address = manager.page_server().ensure_started().await?;
     let entry_name = entry
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
+    let encoded_entry = page_bridge::encode_path_segment(entry_name);
+    #[cfg(feature = "desktop")]
+    let url = {
+        let address = manager.page_server().ensure_started().await?;
+        format!("http://{address}/_plugin/{token}/{encoded_entry}")
+    };
+    #[cfg(not(feature = "desktop"))]
+    let url = format!("/_plugin/{token}/{encoded_entry}");
     Ok(PluginPageSession {
         plugin_id: record.id,
         page_id: panel.id.clone(),
-        url: format!(
-            "http://{address}/_plugin/{token}/{}",
-            page_bridge::encode_path_segment(entry_name)
-        ),
+        url,
         service_url: None,
         options: record.options,
         permissions: record.permissions,
@@ -1142,7 +1146,7 @@ fn close_panel(manager: &PluginManager, plugin_id: &str, panel_id: &str) {
         .revoke_plugin_page(plugin_id, &format!("panel:{panel_id}"));
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_open_panel(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -1152,7 +1156,7 @@ pub async fn plugins_open_panel(
     open_panel_session(&manager, &plugin_id, &panel_id).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_close_panel(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -1201,7 +1205,7 @@ fn gateway_hook_states(
     output
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_gateway_hook_states(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<GatewayHookStateDto>, String> {
@@ -1211,14 +1215,14 @@ pub async fn plugins_gateway_hook_states(
     Ok(gateway_hook_states(&states, &records))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_page_bridge_copy_image(data_base64: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || page_bridge::copy_image_base64(&data_base64))
         .await
         .map_err(|error| format!("Clipboard task failed: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_page_bridge_save_image(
     data_base64: String,
     filename: Option<String>,
@@ -1230,7 +1234,7 @@ pub async fn plugins_page_bridge_save_image(
     .map_err(|error| format!("Image save task failed: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_page_bridge_kv(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -1250,7 +1254,7 @@ pub fn plugins_page_bridge_kv(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_page_bridge_files(
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
@@ -1273,14 +1277,14 @@ pub async fn plugins_page_bridge_files(
     .map_err(|error| format!("Plugin file task failed: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_markets(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<MarketSourceRecord>, String> {
     store::list_market_sources(manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_add_market(
     manager: State<'_, PluginManagerState>,
     name: String,
@@ -1318,7 +1322,7 @@ pub async fn plugins_add_market(
     store::upsert_market_source(manager.db(), &record)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_update_market(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -1359,7 +1363,7 @@ pub async fn plugins_update_market(
     store::upsert_market_source(db, &record)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_remove_market(
     manager: State<'_, PluginManagerState>,
     id: String,
@@ -1367,7 +1371,7 @@ pub fn plugins_remove_market(
     store::delete_market_source(manager.db(), &id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_refresh_markets(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<MarketSourceRecord>, String> {
@@ -1451,7 +1455,7 @@ fn builtin_agent_market_listings(
     market::filter_market_listings(listings, search, kind)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_market_listings(
     manager: State<'_, PluginManagerState>,
     search: Option<String>,
@@ -1567,14 +1571,14 @@ pub async fn plugins_market_listings(
     Ok(builtin)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_get_settings(
     manager: State<'_, PluginManagerState>,
 ) -> Result<PluginSettings, String> {
     store::get_plugin_settings(manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_save_settings(
     manager: State<'_, PluginManagerState>,
     settings: PluginSettings,
@@ -1640,7 +1644,7 @@ pub(crate) fn validate_host_reader_target(
     crate::coding::proxy_gateway::session_import::validate_reader_target(&tool_key, &source_kind)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_list_readers(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<RegisteredPluginReader>, String> {
@@ -1736,7 +1740,7 @@ fn agent_reader_probe_roots(
 /// With a `toolKey` the command resolves the declared source root and runs a
 /// discovery sample. Without one it only performs the initialize + shutdown
 /// handshake. Nothing is persisted and the usage ledger is untouched.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_probe_reader(
     manager: State<'_, PluginManagerState>,
     input: ReaderProbeInput,
@@ -1756,7 +1760,7 @@ pub async fn plugins_probe_reader(
 /// `<path> --version` after resolving an empty path the same way a reader
 /// would. Operational failures stay in the payload (`ok: false`) so the UI can
 /// show the reason next to the input.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_probe_reader_runtime_path(
     manager: State<'_, PluginManagerState>,
     runtime: String,
@@ -1768,7 +1772,7 @@ pub async fn plugins_probe_reader_runtime_path(
 
 // ---- Bun runtime -----------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_bun_status(
     manager: State<'_, PluginManagerState>,
 ) -> Result<BunRuntimeStatus, String> {
@@ -1776,7 +1780,7 @@ pub async fn plugins_bun_status(
     Ok(manager.bun().status().await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_bun_ensure(
     manager: State<'_, PluginManagerState>,
 ) -> Result<BunRuntimeStatus, String> {
@@ -1785,7 +1789,7 @@ pub async fn plugins_bun_ensure(
     Ok(manager.bun().status().await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_bun_probe_path(
     manager: State<'_, PluginManagerState>,
     path: String,
@@ -1796,7 +1800,7 @@ pub async fn plugins_bun_probe_path(
 
 // ---- Bun host --------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_host_status(
     manager: State<'_, PluginManagerState>,
 ) -> Result<BunHostStatus, String> {
@@ -1804,7 +1808,7 @@ pub async fn plugins_host_status(
     Ok(manager.host().status().await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_host_restart(
     manager: State<'_, PluginManagerState>,
 ) -> Result<BunHostStatus, String> {
@@ -1815,7 +1819,7 @@ pub async fn plugins_host_restart(
     Ok(manager.host().status().await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_runtime_logs(
     manager: State<'_, PluginManagerState>,
     limit: Option<usize>,
@@ -1823,13 +1827,13 @@ pub fn plugins_runtime_logs(
     Ok(manager.host().logs(limit.unwrap_or(200)))
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_clear_runtime_logs(manager: State<'_, PluginManagerState>) -> Result<(), String> {
     manager.host().clear_logs();
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_middleware_states(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<MiddlewareStateView>, String> {
@@ -1838,7 +1842,7 @@ pub fn plugins_middleware_states(
 
 // ---- provider plugins ------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_list_providers(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Value, String> {
@@ -1874,7 +1878,7 @@ pub async fn plugins_list_providers(
     attach_provider_settings(manager.db(), listing)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_refresh_provider_models(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Value, String> {
@@ -1901,7 +1905,7 @@ pub async fn plugins_refresh_provider_models(
     attach_provider_settings(manager.db(), listing)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_prompt(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -1919,7 +1923,7 @@ pub async fn plugins_login_prompt(
         .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_validate(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -1939,7 +1943,7 @@ pub async fn plugins_login_validate(
         .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_authorize(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -1961,7 +1965,7 @@ pub async fn plugins_login_authorize(
         .await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_callback(
     manager: State<'_, PluginManagerState>,
     session: String,
@@ -1976,7 +1980,7 @@ pub async fn plugins_login_callback(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_api_key(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -2002,7 +2006,7 @@ pub async fn plugins_login_api_key(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_import_files(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -2018,13 +2022,13 @@ pub async fn plugins_login_import_files(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_login_cancel(manager: State<'_, PluginManagerState>) -> Result<usize, String> {
     let manager = manager.inner().clone();
     Ok(manager.host().abort_signin().await)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_list_accounts(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<PluginAccountSummary>, String> {
@@ -2034,7 +2038,7 @@ pub async fn plugins_list_accounts(
         .map_err(|error| format!("Plugin account task failed: {error}"))?
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_account_sign_out(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -2098,7 +2102,7 @@ fn record_usage_snapshot(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_account_check(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -2121,7 +2125,7 @@ pub async fn plugins_account_check(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_account_usage(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -2141,7 +2145,7 @@ pub async fn plugins_account_usage(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_account_checkin(
     manager: State<'_, PluginManagerState>,
     provider: String,
@@ -2167,7 +2171,7 @@ pub async fn plugins_account_checkin(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_account_set_auto_checkin(
     manager: State<'_, PluginManagerState>,
     account: String,
@@ -2193,7 +2197,7 @@ pub fn plugins_account_set_auto_checkin(
     store::upsert_account_meta(manager.db(), &record)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_set_provider_auto_checkin(
     manager: State<'_, PluginManagerState>,
     provider_id: String,
@@ -2204,7 +2208,7 @@ pub fn plugins_set_provider_auto_checkin(
 
 /// Persist one channel-level account scheduling strategy and return its
 /// canonical spelling.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_set_provider_account_strategy(
     manager: State<'_, PluginManagerState>,
     provider_id: String,
@@ -2283,7 +2287,7 @@ fn reorder_plugin_accounts(
     auth::list_accounts(manager.db(), manager.paths())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_reorder_accounts(
     manager: State<'_, PluginManagerState>,
     provider_id: String,
@@ -2293,7 +2297,7 @@ pub fn plugins_reorder_accounts(
     reorder_plugin_accounts(manager.inner(), &provider_id, &plugin_id, &account_keys)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_account_set_enabled(
     manager: State<'_, PluginManagerState>,
     account: String,
@@ -2323,7 +2327,7 @@ pub fn plugins_account_set_enabled(
     store::upsert_account_meta(manager.db(), &record)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_set_provider_option(
     manager: State<'_, PluginManagerState>,
     provider_id: String,
@@ -2422,7 +2426,7 @@ async fn find_plugin_tools_mcp_server(
 /// Every tool the enabled provider plugins offer, plus where the gateway
 /// serves them. Reading the list never starts Bun unless a provider plugin is
 /// enabled.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_list_tools(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -2551,7 +2555,7 @@ async fn upsert_plugin_tools_mcp_server(
 
 /// Create or refresh the central `ai-toolbox-plugins` MCP server so every
 /// tool's config points at the gateway, then re-sync all MCP servers.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_sync_tools_mcp_server(
     app: AppHandle,
     manager: State<'_, PluginManagerState>,
@@ -3059,10 +3063,34 @@ mod tests {
         // Panels never receive a local service.
         assert!(session.service_url.is_none());
         assert!(session.url.contains("/_plugin/"));
-        assert_eq!(http_status(&session.url).await, 200);
+        #[cfg(feature = "desktop")]
+        {
+            assert_eq!(http_status(&session.url).await, 200);
 
-        close_panel(&manager, "panel-plugin", "settings-1");
-        assert_eq!(http_status(&session.url).await, 404);
+            close_panel(&manager, "panel-plugin", "settings-1");
+            assert_eq!(http_status(&session.url).await, 404);
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(session.url.starts_with("/_plugin/"));
+            assert_eq!(
+                manager
+                    .page_server()
+                    .handle_http_request("GET", &session.url)
+                    .await
+                    .status,
+                200
+            );
+            close_panel(&manager, "panel-plugin", "settings-1");
+            assert_eq!(
+                manager
+                    .page_server()
+                    .handle_http_request("GET", &session.url)
+                    .await
+                    .status,
+                404
+            );
+        }
 
         // A disabled plugin has no panel to open.
         store::set_plugin_enabled(&db, "panel-plugin", false).unwrap();

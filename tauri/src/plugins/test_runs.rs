@@ -24,7 +24,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
-use tauri::State;
+use crate::host::State;
 
 use crate::plugins::bun_host::redact_secrets;
 use crate::plugins::paths::PluginPaths;
@@ -498,7 +498,7 @@ fn sanitize_text(text: &str, limit: usize) -> String {
 }
 
 /// `GET /v1/plugins/test-runs` and the desktop equivalent.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_list_test_runs(
     manager: State<'_, PluginManagerState>,
     filter: Option<ListTestRunsFilter>,

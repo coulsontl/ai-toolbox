@@ -27,15 +27,15 @@ use crate::db::helpers::{
 };
 use crate::db::schema::{Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec};
 use crate::db::SqliteDbState;
-use tauri::Emitter;
+use crate::host::Emitter;
 
-fn claude_gateway_takeover_active<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) -> bool {
+fn claude_gateway_takeover_active<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) -> bool {
     let paths = ProxyGatewayPaths::new(crate::app_paths::resolved_data_dir());
     cli_proxy::provider_switch_locked_by_manifest(&paths, GatewayCliKey::Claude)
 }
 
-fn ensure_claude_gateway_direct<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+fn ensure_claude_gateway_direct<R: crate::host::Runtime>(
+    app: &crate::host::AppHandle<R>,
 ) -> Result<(), String> {
     if claude_gateway_takeover_active(app) {
         return Err(
@@ -471,7 +471,7 @@ async fn write_prompt_content_to_file(
     write_prompt_content_file(&prompt_path, prompt_content, "Claude Code")
 }
 
-fn emit_prompt_sync_requests<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+fn emit_prompt_sync_requests<R: crate::host::Runtime>(_app: &crate::host::AppHandle<R>) {
     #[cfg(target_os = "windows")]
     let _ = _app.emit("wsl-sync-request-claude", ());
 }
@@ -611,9 +611,9 @@ fn put_claude_common_to_sqlite(
 // ============================================================================
 
 /// List all Claude Code providers ordered by sort_index
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<ClaudeCodeProvider>, String> {
     let db = state.db();
     let records = list_claude_providers_from_sqlite(db)?;
@@ -628,20 +628,20 @@ pub async fn list_claude_providers(
 /// Load a temporary provider from settings.json without writing to database
 /// This is used when the database is empty and we want to show the local config
 /// Create a new Claude Code provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_claude_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: ClaudeCodeProviderInput,
 ) -> Result<ClaudeCodeProvider, String> {
     create_claude_provider_inner(&state, &app, provider).await
 }
 
 /// Pure async core of `create_claude_provider`, callable in-process (e.g. from
-/// the deep-link import path) without a `tauri::State` wrapper.
-pub async fn create_claude_provider_inner<R: tauri::Runtime>(
+/// the deep-link import path) without a `crate::host::State` wrapper.
+pub async fn create_claude_provider_inner<R: crate::host::Runtime>(
     state: &SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider: ClaudeCodeProviderInput,
 ) -> Result<ClaudeCodeProvider, String> {
     let db = state.db();
@@ -702,10 +702,10 @@ pub async fn create_claude_provider_inner<R: tauri::Runtime>(
 }
 
 /// Update an existing Claude Code provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_claude_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider: ClaudeCodeProvider,
 ) -> Result<ClaudeCodeProvider, String> {
     let db = state.db();
@@ -820,10 +820,10 @@ pub async fn update_claude_provider(
 }
 
 /// Delete a Claude Code provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_claude_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -836,9 +836,9 @@ pub async fn delete_claude_provider(
 }
 
 /// Reorder Claude Code providers
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_claude_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -875,10 +875,10 @@ pub async fn reorder_claude_providers(
 
 /// Select a Claude Code provider (mark as applied in database, but not write to file)
 /// This sets the provider as "current" using is_applied field
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn select_claude_provider(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     ensure_claude_gateway_direct(&app)?;
@@ -926,27 +926,27 @@ pub async fn select_claude_provider(
 // ============================================================================
 
 /// Get Claude config file path (~/.claude/settings.json)
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_config_path(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let db = state.db();
     let config_path = get_claude_settings_path_from_db_async(&db).await?;
     Ok(config_path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_root_path_info(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ConfigPathInfo, String> {
     let db = state.db();
     get_claude_root_path_info_from_db_async(&db).await
 }
 
 /// Reveal Claude config folder in file explorer
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reveal_claude_config_folder(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<(), String> {
     let db = state.db();
     let config_dir = get_claude_root_dir_from_db_async(&db).await?;
@@ -987,9 +987,9 @@ pub async fn reveal_claude_config_folder(
 
 /// Launch Claude Code CLI with a temporary provider settings file.
 /// Does not rewrite the applied settings.json and does not change is_applied.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn launch_claude_provider_cli(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     provider_id: String,
     full_access: Option<bool>,
     cwd: Option<String>,
@@ -1021,9 +1021,9 @@ pub async fn launch_claude_provider_cli(
 }
 
 /// Read Claude settings.json file
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn read_claude_settings(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ClaudeSettings, String> {
     let db = state.db();
     let config_path = get_claude_settings_path_from_db_async(&db).await?;
@@ -1124,10 +1124,10 @@ pub async fn apply_config_to_file_public(
     apply_config_to_file_with_previous_common_config(db, provider_id, None).await
 }
 /// Toggle is_disabled status for a provider
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn toggle_claude_code_provider_disabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
     is_disabled: bool,
 ) -> Result<(), String> {
@@ -1173,10 +1173,10 @@ pub async fn toggle_claude_code_provider_disabled(
 }
 
 /// Apply Claude Code provider configuration to settings.json
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_claude_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     provider_id: String,
 ) -> Result<(), String> {
     ensure_claude_gateway_direct(&app)?;
@@ -1187,18 +1187,18 @@ pub async fn apply_claude_config(
 
 /// Internal function to apply config: writes to file and updates database
 /// This is the single source of truth for applying a Claude Code provider config
-pub async fn apply_config_internal<R: tauri::Runtime>(
+pub async fn apply_config_internal<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_config_internal_with_sync(db, app, provider_id, from_tray, true).await
 }
 
-pub async fn apply_config_internal_with_sync<R: tauri::Runtime>(
+pub async fn apply_config_internal_with_sync<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_sync_request: bool,
@@ -1207,17 +1207,17 @@ pub async fn apply_config_internal_with_sync<R: tauri::Runtime>(
         .await
 }
 
-pub async fn apply_config_internal_without_events<R: tauri::Runtime>(
+pub async fn apply_config_internal_without_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
 ) -> Result<(), String> {
     apply_config_internal_with_events(db, app, provider_id, false, false, false).await
 }
 
-async fn apply_config_internal_with_events<R: tauri::Runtime>(
+async fn apply_config_internal_with_events<R: crate::host::Runtime>(
     db: &crate::db::SqliteDbState,
-    app: &tauri::AppHandle<R>,
+    app: &crate::host::AppHandle<R>,
     provider_id: &str,
     from_tray: bool,
     emit_config_changed: bool,
@@ -1338,9 +1338,9 @@ pub struct ClaudePaseoModelSyncToggleResult {
 /// Persist the "sync Claude models to Paseo" switch and, when switching on,
 /// immediately mirror the currently applied provider into the local Paseo
 /// config. WSL/SSH copies follow on their next sync.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_claude_paseo_model_sync_enabled(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     input: ClaudePaseoModelSyncToggleInput,
 ) -> Result<ClaudePaseoModelSyncToggleResult, String> {
     let db = state.db();
@@ -1411,9 +1411,9 @@ fn record_provider_last_used_best_effort(
 // Claude Prompt Config Commands
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<ClaudePromptConfig>, String> {
     let db = state.db();
     let records = list_claude_prompts_from_sqlite(db)?;
@@ -1425,10 +1425,10 @@ pub async fn list_claude_prompt_configs(
     Ok(records)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn create_claude_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePromptConfigInput,
 ) -> Result<ClaudePromptConfig, String> {
     let db = state.db();
@@ -1472,10 +1472,10 @@ pub async fn create_claude_prompt_config(
     Ok(created_config)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_claude_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePromptConfigInput,
 ) -> Result<ClaudePromptConfig, String> {
     let config_id = input
@@ -1521,10 +1521,10 @@ pub async fn update_claude_prompt_config(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn delete_claude_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1535,26 +1535,26 @@ pub async fn delete_claude_prompt_config(
     Ok(())
 }
 
-pub async fn apply_prompt_config_internal<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, from_tray, true).await
 }
 
-pub async fn apply_prompt_config_internal_without_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+pub async fn apply_prompt_config_internal_without_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
 ) -> Result<(), String> {
     apply_prompt_config_internal_with_events(state, app, config_id, false, false).await
 }
 
-async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
-    state: tauri::State<'_, SqliteDbState>,
-    app: &tauri::AppHandle<R>,
+async fn apply_prompt_config_internal_with_events<R: crate::host::Runtime>(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: &crate::host::AppHandle<R>,
     config_id: &str,
     from_tray: bool,
     emit_events: bool,
@@ -1610,10 +1610,10 @@ async fn apply_prompt_config_internal_with_events<R: tauri::Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_claude_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     apply_prompt_config_internal(state, &app, &config_id, false).await
@@ -1621,10 +1621,10 @@ pub async fn apply_claude_prompt_config(
 
 /// Disable the applied Claude Code prompt: clear every applied flag and empty
 /// `CLAUDE.md`, while keeping the DB record so it can be re-applied later.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_claude_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     config_id: String,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1642,10 +1642,10 @@ pub async fn disable_claude_prompt_config(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn reorder_claude_prompt_configs(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1671,10 +1671,10 @@ pub async fn reorder_claude_prompt_configs(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_claude_local_prompt_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePromptConfigInput,
 ) -> Result<ClaudePromptConfig, String> {
     let prompt_content = if input.content.trim().is_empty() {
@@ -1709,9 +1709,9 @@ pub async fn save_claude_local_prompt_config(
 // ============================================================================
 
 /// Get Claude common config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_common_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Option<ClaudeCommonConfig>, String> {
     let db = state.db();
     if let Some(config) = get_claude_common_from_sqlite(db)? {
@@ -1723,9 +1723,9 @@ pub async fn get_claude_common_config(
     Ok(None)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn extract_claude_common_config_from_current_file(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ClaudeCommonConfig, String> {
     let db = state.db();
     load_temp_common_config_from_file_with_db(&db).await
@@ -1734,10 +1734,10 @@ pub async fn extract_claude_common_config_from_current_file(
 /// Load a temporary common config from settings.json without writing to database
 /// This extracts non-env fields and unknown env fields from settings.json
 /// Save Claude common config
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_claude_common_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeCommonConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1808,10 +1808,10 @@ pub async fn save_claude_common_config(
 
 /// Save local config (provider and/or common) into database
 /// Input can include provider and/or commonConfig; missing parts will be loaded from settings.json
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn save_claude_local_config(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeLocalConfigInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -1968,7 +1968,7 @@ fn is_plugin_config_enabled(content: &str) -> bool {
     }
 }
 
-fn emit_claude_plugin_config_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn emit_claude_plugin_config_changed<R: crate::host::Runtime>(app: &crate::host::AppHandle<R>) {
     let _ = app.emit("config-changed", "window");
     let _ = app.emit("mcp-changed", "window");
     let _ = app.emit("skills-changed", "window");
@@ -1978,9 +1978,9 @@ fn emit_claude_plugin_config_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R
 }
 
 /// Get Claude plugin integration status
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_plugin_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ClaudePluginStatus, String> {
     let db = state.db();
     let config_path = get_claude_plugin_config_path_from_db_async(&db).await?;
@@ -2005,9 +2005,9 @@ pub async fn get_claude_plugin_status(
 }
 
 /// Apply Claude plugin configuration
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_claude_plugin_config(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     enabled: bool,
 ) -> Result<bool, String> {
     let db = state.db();
@@ -2066,42 +2066,42 @@ pub async fn apply_claude_plugin_config(
 // Claude Plugins Marketplace Commands
 // ============================================================================
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_plugin_runtime_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<super::plugin_types::ClaudePluginRuntimeStatus, String> {
     let db = state.db();
     plugin_state::get_claude_plugin_runtime_status(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_installed_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<super::plugin_types::ClaudeInstalledPlugin>, String> {
     let db = state.db();
     plugin_state::list_claude_installed_plugins(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_known_marketplaces(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<super::plugin_types::ClaudeKnownMarketplace>, String> {
     let db = state.db();
     plugin_state::list_claude_known_marketplaces(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_marketplace_plugins(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<Vec<super::plugin_types::ClaudeMarketplacePlugin>, String> {
     let db = state.db();
     plugin_state::list_claude_marketplace_plugins(&db).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn add_claude_marketplace(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeMarketplaceAddInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2120,10 +2120,10 @@ pub async fn add_claude_marketplace(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_claude_marketplace(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeMarketplaceUpdateInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2142,10 +2142,10 @@ pub async fn update_claude_marketplace(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_claude_marketplace_auto_update(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeMarketplaceAutoUpdateInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2159,10 +2159,10 @@ pub async fn set_claude_marketplace_auto_update(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn remove_claude_marketplace(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudeMarketplaceRemoveInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2181,10 +2181,10 @@ pub async fn remove_claude_marketplace(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn install_claude_plugin_user_scope(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2198,10 +2198,10 @@ pub async fn install_claude_plugin_user_scope(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn enable_claude_plugin_user_scope(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2215,10 +2215,10 @@ pub async fn enable_claude_plugin_user_scope(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn disable_claude_plugin_user_scope(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2232,10 +2232,10 @@ pub async fn disable_claude_plugin_user_scope(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn set_claude_plugins_user_scope_enabled(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePluginBulkActionInput,
 ) -> Result<ClaudePluginBulkActionResult, String> {
     let db = state.db();
@@ -2269,10 +2269,10 @@ pub async fn set_claude_plugins_user_scope_enabled(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn update_claude_plugin_user_scope(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2286,10 +2286,10 @@ pub async fn update_claude_plugin_user_scope(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn uninstall_claude_plugin_user_scope(
-    state: tauri::State<'_, SqliteDbState>,
-    app: tauri::AppHandle,
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
     input: ClaudePluginActionInput,
 ) -> Result<(), String> {
     let db = state.db();
@@ -2410,9 +2410,9 @@ async fn get_claude_mcp_config_path(
 
 /// Get Claude onboarding status
 /// Returns true if hasCompletedOnboarding is set to true in ~/.claude.json
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_claude_onboarding_status(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let db = state.db();
     let config_path = get_claude_mcp_config_path(&db).await?;
@@ -2437,9 +2437,9 @@ pub async fn get_claude_onboarding_status(
 
 /// Skip Claude Code initial setup confirmation
 /// Writes hasCompletedOnboarding=true to ~/.claude.json
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn apply_claude_onboarding_skip(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let db = state.db();
     let config_path = get_claude_mcp_config_path(&db).await?;
@@ -2496,9 +2496,9 @@ pub async fn apply_claude_onboarding_skip(
 /// field. Removing it would make "the user asked to reset" indistinguishable
 /// from "this machine never had the status", and the Windows -> WSL onboarding
 /// sync deliberately leaves the WSL side alone in the latter case.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn clear_claude_onboarding_skip(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<bool, String> {
     let db = state.db();
     let config_path = get_claude_mcp_config_path(&db).await?;
@@ -2544,9 +2544,9 @@ pub async fn clear_claude_onboarding_skip(
     Ok(true)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn list_claude_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<ClaudeAllApiHubProvidersResult, String> {
     let _ = state;
     let discovery = all_api_hub::list_provider_candidates()?;
@@ -2596,9 +2596,9 @@ pub async fn list_claude_all_api_hub_providers(
     })
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn resolve_claude_all_api_hub_providers(
-    state: tauri::State<'_, SqliteDbState>,
+    state: crate::host::State<'_, SqliteDbState>,
     request: ResolveClaudeAllApiHubProvidersRequest,
 ) -> Result<Vec<ClaudeAllApiHubProvider>, String> {
     let providers =

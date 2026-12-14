@@ -179,7 +179,7 @@ fn desktop_app_running() -> bool {
 }
 
 /// Every process currently holding the Codex config.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn get_codex_daemon_status() -> Result<CodexDaemonStatus, String> {
     let mut holders = Vec::new();
     let mut app_server_version = None;
@@ -219,7 +219,7 @@ pub async fn get_codex_daemon_status() -> Result<CodexDaemonStatus, String> {
 /// start from a socket-less state where the CLI falls back to a fresh embedded
 /// server. The desktop app has no CLI entry point, so it is terminated and
 /// relaunched through the shell.
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn restart_codex_daemon() -> Result<(), String> {
     let status = get_codex_daemon_status().await?;
     if status.holders.is_empty() {

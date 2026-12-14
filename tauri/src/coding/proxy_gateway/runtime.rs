@@ -56,7 +56,9 @@ use self::routes::{
 use self::upstream::build_upstream_headers;
 #[cfg(test)]
 use self::upstream::route_request;
-use self::upstream::{route_request_with_options, GatewayRequestOptions};
+use self::upstream::{
+    authorize_server_fail_closed_request, route_request_with_options, GatewayRequestOptions,
+};
 use super::listen::bind_gateway_listener;
 use super::model_health::ModelHealthRegistry;
 use super::paths::ProxyGatewayPaths;
@@ -82,8 +84,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tauri::async_runtime::JoinHandle as TauriJoinHandle;
-use tauri::{AppHandle, Manager};
+use crate::host::async_runtime::JoinHandle as TauriJoinHandle;
+use crate::host::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
 
@@ -93,6 +95,77 @@ const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(30);
 const RESTART_BIND_RETRY_ATTEMPTS: u32 = 10;
 const RESTART_BIND_RETRY_DELAY: Duration = Duration::from_millis(100);
 const BUSY_RESPONSE_BODY: &[u8] = br#"{"error":"gateway_busy","message":"too many connections"}"#;
+const INTERNAL_PEER_HEADER: &str = "x-ai-toolbox-internal-peer";
+
+/// Secret shared with the in-process reverse proxy. A loopback TCP peer may
+/// present `x-ai-toolbox-internal-peer: <secret>:<client ip>` to supply the
+/// real remote address; requests without a valid secret keep the socket peer.
+static INTERNAL_PEER_SECRET: RwLock<Option<String>> = RwLock::new(None);
+/// Server deployments reject unauthenticated non-local gateway requests even
+/// when API key enforcement is switched off.
+static SERVER_FAIL_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Configure the shared secret that trusts the internal peer-IP header.
+/// Passing an empty or whitespace-only string disables the override.
+pub fn set_internal_peer_secret(secret: String) {
+    let trimmed = secret.trim();
+    let stored = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    if let Ok(mut guard) = INTERNAL_PEER_SECRET.write() {
+        *guard = stored;
+    }
+}
+
+/// Enable or disable the headless/server fail-closed authentication guard.
+/// Desktop builds leave this off, preserving their existing behaviour.
+pub fn set_server_fail_closed(enabled: bool) {
+    SERVER_FAIL_CLOSED.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn server_fail_closed() -> bool {
+    SERVER_FAIL_CLOSED.load(Ordering::SeqCst)
+}
+
+fn parse_internal_peer_header(value: &str) -> Option<IpAddr> {
+    let expected = INTERNAL_PEER_SECRET.read().ok()?.clone()?;
+    let prefix_len = expected.len();
+    let bytes = value.as_bytes();
+    if bytes.get(prefix_len) != Some(&b':') {
+        return None;
+    }
+    if ring::constant_time::verify_slices_are_equal(
+        &bytes[..prefix_len],
+        expected.as_bytes(),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let ip_text = value.get(prefix_len + 1..)?.trim();
+    let ip = ip_text.parse::<IpAddr>().ok()?;
+    Some(crate::plugins::api_keys::unmap_ip(ip))
+}
+
+/// Remove every internal-peer header and, when the TCP peer is loopback and the
+/// secret matches, return the client address it carries. The header is always
+/// stripped so it can never reach a plugin or an upstream provider.
+fn take_internal_peer_override(
+    headers: &mut Vec<(String, String)>,
+    tcp_peer_is_loopback: bool,
+) -> Option<IpAddr> {
+    let mut values = Vec::new();
+    headers.retain(|(name, value)| {
+        if name.eq_ignore_ascii_case(INTERNAL_PEER_HEADER) {
+            values.push(value.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if !tcp_peer_is_loopback || values.len() != 1 {
+        return None;
+    }
+    parse_internal_peer_header(&values[0])
+}
 
 fn bind_gateway_listener_with_retry(
     settings: &ProxyGatewaySettings,
@@ -148,6 +221,14 @@ impl ProxyGatewayState {
             .lock()
             .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
         manager.clear_provider_cache()
+    }
+
+    /// The socket address of the running gateway listener, or `None` while
+    /// the gateway is stopped. Used by the single-port server to reverse proxy
+    /// gateway traffic to the locally bound listener.
+    pub fn active_listen_addr(&self) -> Option<SocketAddr> {
+        let manager = self.manager.lock().ok()?;
+        manager.runtime.as_ref().map(|runtime| runtime.addr)
     }
 }
 
@@ -213,7 +294,7 @@ fn refresh_plugin_host_gateway_addr(manager: Option<crate::plugins::PluginManage
     let Some(manager) = manager else {
         return;
     };
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         if let Err(error) = manager.host().restart_if_gateway_addr_changed().await {
             log::warn!(
                 "[proxy-gateway] failed to refresh the plugin host gateway address: {error}"
@@ -611,7 +692,7 @@ impl ProxyGatewayRuntime {
             let listener = TcpListener::from_std(bound.listener)
                 .map_err(|error| format!("Failed to create async gateway listener: {error}"))?;
             (
-                GatewayTaskHandle::Tauri(tauri::async_runtime::spawn(run_health_server(
+                GatewayTaskHandle::Tauri(crate::host::async_runtime::spawn(run_health_server(
                     listener,
                     server_running,
                     context,
@@ -1100,7 +1181,7 @@ impl GatewayRuntimeContext {
             log::warn!("Failed to snapshot proxy gateway model health: lock poisoned");
             return;
         };
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::host::async_runtime::spawn_blocking(move || {
             if let Err(error) = snapshot.save(&path) {
                 log::warn!("Failed to flush proxy gateway model health: {error}");
             }
@@ -1195,15 +1276,6 @@ fn peer_ip_addr(stream: &TokioTcpStream) -> Option<IpAddr> {
         .peer_addr()
         .ok()
         .map(|addr| crate::plugins::api_keys::unmap_ip(addr.ip()))
-}
-
-/// Whether a gateway connection came from this machine.
-///
-/// `Ipv4Addr::is_loopback` does not see the IPv4-mapped IPv6 form
-/// (`::ffff:127.0.0.1`), so the allowlist helper checks both. A peer address
-/// that cannot be read is not proven local.
-fn peer_is_loopback(stream: &TokioTcpStream) -> bool {
-    peer_ip_addr(stream).is_some_and(crate::plugins::api_keys::is_loopback_ip)
 }
 
 async fn handle_connection_with_body_limit(
@@ -1302,6 +1374,18 @@ async fn handle_connection_with_body_limit(
         }
     };
 
+    let tcp_peer_ip = peer_ip_addr(stream);
+    let tcp_peer_is_loopback =
+        tcp_peer_ip.is_some_and(crate::plugins::api_keys::is_loopback_ip);
+    // Consume the internal reverse-proxy header before any routing, logging or
+    // forwarding code sees it. Only a loopback TCP peer with the shared secret
+    // can override the effective client address.
+    let effective_peer_ip =
+        take_internal_peer_override(&mut request.headers, tcp_peer_is_loopback)
+            .or(tcp_peer_ip);
+    let effective_peer_is_loopback =
+        effective_peer_ip.is_some_and(crate::plugins::api_keys::is_loopback_ip);
+
     if let Some(rejection) =
         check_local_browser_guard(&request, context.listen_addr(), &settings.listen_host)
     {
@@ -1321,23 +1405,38 @@ async fn handle_connection_with_body_limit(
     }
 
     if websocket::is_upgrade_request(&request) {
-        // WebSocket upgrades only exist on provider routes, which stay
-        // loopback-only. Rejecting them here closes the path that would
-        // otherwise bypass the HTTP route guard.
-        if !peer_is_loopback(stream) {
-            let mut response = json_response(
-                403,
-                "Forbidden",
-                json!({
-                    "error": "remote_route_forbidden",
-                    "message": "Only authenticated /plugin/* routes are accessible from non-local addresses.",
-                }),
-                "remote_access",
-                None,
-                "rejected a non-local WebSocket upgrade",
-            );
-            response.error_category = Some("remote_route_forbidden".to_string());
-            return write_response(stream, &mut response, started_instant, &settings).await;
+        // WebSocket upgrades only exist on provider routes. In server
+        // fail-closed mode a valid API key and IP allowlist admit a non-local
+        // upgrade; desktop builds keep rejecting non-local upgrades.
+        if !effective_peer_is_loopback {
+            if server_fail_closed() {
+                let gateway_options = GatewayRequestOptions {
+                    is_loopback_peer: false,
+                    peer_ip: effective_peer_ip,
+                    ..GatewayRequestOptions::default()
+                };
+                if let Err(mut response) = authorize_server_fail_closed_request(
+                    &request,
+                    context,
+                    &gateway_options,
+                ) {
+                    return write_response(stream, &mut response, started_instant, &settings).await;
+                }
+            } else {
+                let mut response = json_response(
+                    403,
+                    "Forbidden",
+                    json!({
+                        "error": "remote_route_forbidden",
+                        "message": "Only authenticated /plugin/* routes are accessible from non-local addresses.",
+                    }),
+                    "remote_access",
+                    None,
+                    "rejected a non-local WebSocket upgrade",
+                );
+                response.error_category = Some("remote_route_forbidden".to_string());
+                return write_response(stream, &mut response, started_instant, &settings).await;
+            }
         }
         return websocket::handle_upgrade_with_limit(stream, request, context, max_body_bytes)
             .await;
@@ -1354,11 +1453,10 @@ async fn handle_connection_with_body_limit(
             live_request = begin_live_request(&request, context, &settings);
             // The plugin tools MCP endpoint executes local tools, so routing
             // needs to know whether this connection really came from this
-            // machine.
-            let peer_ip = peer_ip_addr(stream);
+            // machine (after any verified internal-proxy override).
             let gateway_options = GatewayRequestOptions {
-                is_loopback_peer: peer_ip.is_some_and(crate::plugins::api_keys::is_loopback_ip),
-                peer_ip,
+                is_loopback_peer: effective_peer_is_loopback,
+                peer_ip: effective_peer_ip,
                 live_request: live_request.clone(),
                 ..GatewayRequestOptions::default()
             };
@@ -1983,7 +2081,7 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
     #[test]
     fn privacy_plugin_manager_lives_only_while_the_gateway_runs() {
         let port = next_available_port();
-        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_db_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
         let mut manager = ProxyGatewayManager::default();
@@ -2039,7 +2137,7 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
     #[test]
     fn restart_keeps_same_port_and_resets_runtime_health() {
         let port = next_available_port();
-        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_db_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
         let health_path = paths.model_health_path();
@@ -2106,7 +2204,7 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
     #[test]
     fn restart_rebinds_between_loopback_and_wildcard_when_settings_change() {
         let port = next_available_port();
-        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_db_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
         let mut manager = ProxyGatewayManager::default();
@@ -2181,7 +2279,7 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
 
     #[test]
     fn apply_remote_listen_fallback_enforces_loopback_when_auth_disabled() {
-        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_db_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let wildcard_settings = || ProxyGatewaySettings {
             listen_host: "0.0.0.0".to_string(),
             ..ProxyGatewaySettings::default()
@@ -2207,7 +2305,7 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
     #[test]
     fn restart_when_not_running_returns_error() {
         let mut manager = ProxyGatewayManager::default();
-        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_db_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
 
@@ -2347,7 +2445,7 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
     #[test]
     fn running_gateway_applies_request_log_setting_updates() {
         let port = next_available_port();
-        let (_db_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_db_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
         let mut manager = ProxyGatewayManager::default();
@@ -2529,7 +2627,7 @@ base_url = "https://openai.example.com/v1"
 
     #[test]
     fn request_rate_counts_external_arrivals_but_not_local_probes_or_imported_usage() {
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let context = GatewayRuntimeContext::new(
             ProxyGatewaySettings {
                 request_log_enabled: false,
@@ -2556,7 +2654,7 @@ base_url = "https://openai.example.com/v1"
             ("HEAD", "/anthropic/api/hello"),
             ("GET", "/not-a-gateway-route"),
         ] {
-            tauri::async_runtime::block_on(route_request(
+            crate::host::async_runtime::block_on(route_request(
                 &debug_request(method, path, b""),
                 &context,
             ));
@@ -2568,10 +2666,10 @@ base_url = "https://openai.example.com/v1"
             br#"{"model":"claude-sonnet-4-6","messages":[]}"#,
         );
         // Both fail before a provider can be selected, but they are real arrivals.
-        tauri::async_runtime::block_on(route_request(&request, &context));
-        tauri::async_runtime::block_on(route_request(&request, &context));
+        crate::host::async_runtime::block_on(route_request(&request, &context));
+        crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(context.requests_per_minute(), 2);
-        tauri::async_runtime::block_on(route_request(
+        crate::host::async_runtime::block_on(route_request(
             &debug_request("GET", "/openai/v1/models", b""),
             &context,
         ));
@@ -2595,7 +2693,7 @@ base_url = "https://openai.example.com/v1"
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").unwrap();
         });
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_claude_provider(
             &db,
             json!({
@@ -2614,7 +2712,7 @@ base_url = "https://openai.example.com/v1"
             None,
         );
         let request_context = context.clone();
-        let task = tauri::async_runtime::spawn(async move {
+        let task = crate::host::async_runtime::spawn(async move {
             route_request(
                 &debug_request(
                     "POST",
@@ -2630,7 +2728,7 @@ base_url = "https://openai.example.com/v1"
             .expect("request reached upstream");
         assert_eq!(context.requests_per_minute(), 1);
         release_tx.send(()).unwrap();
-        let response = tauri::async_runtime::block_on(task).unwrap();
+        let response = crate::host::async_runtime::block_on(task).unwrap();
         assert_eq!(response.status_code, 200);
         assert_eq!(context.requests_per_minute(), 1);
         upstream_thread.join().unwrap();
@@ -2643,8 +2741,8 @@ base_url = "https://openai.example.com/v1"
             br#"{"model":"claude-sonnet-4-6","reasoning_effort":"low","output_config":{"effort":"high"},"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages?debug=1", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -2672,7 +2770,7 @@ base_url = "https://openai.example.com/v1"
             Some(db),
             Some(ProxyGatewayPaths::new(log_dir.path())),
         );
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert_eq!(response.body, br#"{"ok":true}"#);
         assert!(response
@@ -2716,7 +2814,7 @@ base_url = "https://openai.example.com/v1"
                     (base_url, rx)
                 }
             };
-            let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+            let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
             insert_claude_provider(
                 &db,
                 json!({
@@ -2744,7 +2842,7 @@ base_url = "https://openai.example.com/v1"
             }))
             .unwrap();
             let request = debug_request("POST", "/anthropic/v1/messages", &body);
-            let response = tauri::async_runtime::block_on(route_request(&request, &context));
+            let response = crate::host::async_runtime::block_on(route_request(&request, &context));
             let captured = captured_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(
                 captured.starts_with("POST /responses HTTP/1.1"),
@@ -2767,8 +2865,8 @@ base_url = "https://openai.example.com/v1"
         let body = br#"{"model":"claude-sonnet-4-6","max_tokens":128,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -2799,7 +2897,7 @@ base_url = "https://openai.example.com/v1"
             Some(db),
             Some(ProxyGatewayPaths::new(log_dir.path())),
         );
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         let response_value: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(
@@ -2840,7 +2938,7 @@ base_url = "https://openai.example.com/v1"
         let request = debug_request("HEAD", "/anthropic", b"");
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 204);
         assert_eq!(response.body, Vec::<u8>::new());
@@ -2858,7 +2956,7 @@ base_url = "https://openai.example.com/v1"
         let request = debug_request("HEAD", "/claude-desktop/api/hello", b"");
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(response.cli_key, Some(GatewayCliKey::ClaudeDesktop));
@@ -2872,7 +2970,7 @@ base_url = "https://openai.example.com/v1"
         let request = debug_request("GET", "/anthropic/api/hello", b"");
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(response.cli_key, Some(GatewayCliKey::Claude));
@@ -2886,8 +2984,8 @@ base_url = "https://openai.example.com/v1"
         let body = br#"{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -2910,16 +3008,16 @@ base_url = "https://openai.example.com/v1"
         });
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), None);
-        let mut response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let mut response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert!(response.is_streaming);
         assert!(response.body.is_empty());
 
         let mut body_stream = response.body_stream.take().expect("stream body");
-        let first_chunk = tauri::async_runtime::block_on(body_stream.next())
+        let first_chunk = crate::host::async_runtime::block_on(body_stream.next())
             .expect("first stream chunk")
             .expect("first stream chunk ok");
-        let second_chunk = tauri::async_runtime::block_on(body_stream.next())
+        let second_chunk = crate::host::async_runtime::block_on(body_stream.next())
             .expect("second stream chunk")
             .expect("second stream chunk ok");
         assert!(String::from_utf8_lossy(&first_chunk).contains("message_start"));
@@ -2947,8 +3045,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"claude-sonnet-4-6","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -2981,14 +3079,14 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             Some(db),
             None,
         );
-        let mut response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let mut response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert!(response.is_streaming);
         assert!(response.body.is_empty());
 
         let mut body_stream = response.body_stream.take().expect("stream body");
         let mut converted_body = Vec::new();
-        while let Some(chunk) = tauri::async_runtime::block_on(body_stream.next()) {
+        while let Some(chunk) = crate::host::async_runtime::block_on(body_stream.next()) {
             converted_body.extend(chunk.expect("stream chunk ok"));
         }
         let converted_body = String::from_utf8_lossy(&converted_body);
@@ -3018,8 +3116,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -3049,7 +3147,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             Some(db),
             None,
         );
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 502);
         assert!(!response.is_streaming);
@@ -3075,8 +3173,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let first_settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": first_base_url,
@@ -3127,7 +3225,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             Some(db),
             None,
         );
-        let mut response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let mut response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(
@@ -3137,7 +3235,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         assert!(response.failover);
         assert!(response.is_streaming);
         let mut body_stream = response.body_stream.take().expect("stream body");
-        let first_chunk = tauri::async_runtime::block_on(body_stream.next())
+        let first_chunk = crate::host::async_runtime::block_on(body_stream.next())
             .expect("first stream chunk")
             .expect("first stream chunk ok");
         assert!(String::from_utf8_lossy(&first_chunk).contains("message_start"));
@@ -3161,8 +3259,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"claude-sonnet-4-6","max_tokens":128,"messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let first_settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": first_base_url,
@@ -3206,7 +3304,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         });
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(
@@ -3235,8 +3333,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     #[test]
     fn started_gateway_forwards_provider_route_with_database_context() {
         let (base_url, captured_rx) = start_test_upstream();
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -3301,10 +3399,10 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             br#"{"model":"claude-opus-4-6[1M]","messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
-        let provider_id = tauri::async_runtime::block_on(async {
+        let provider_id = crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -3334,7 +3432,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
 
         let context =
             GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), Some(paths));
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert_eq!(
             response.upstream_model_id.as_deref(),
@@ -3355,10 +3453,10 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
-        let provider_id = tauri::async_runtime::block_on(async {
+        let provider_id = crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -3388,7 +3486,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
 
         let context =
             GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), Some(paths));
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert_eq!(
             response.upstream_model_id.as_deref(),
@@ -3410,8 +3508,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             br#"{"model":"claude-opus-4-7","messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let first_settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": first_base_url,
@@ -3455,7 +3553,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         });
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert_eq!(response.provider_name.as_deref(), Some("Second Upstream"));
         assert_eq!(response.requested_model.as_deref(), Some("claude-opus-4-7"));
@@ -3488,8 +3586,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             br#"{"model":"claude-opus-4-7","messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let first_settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": first_base_url,
@@ -3533,7 +3631,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         });
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert_eq!(response.provider_name.as_deref(), Some("Second Upstream"));
         assert_eq!(response.requested_model.as_deref(), Some("claude-opus-4-7"));
@@ -3684,7 +3782,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"gpt-5.6-luna","input":"say hi"}"#;
         let request = debug_request("POST", "/openai/v1/responses", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         // The relay is *second* in candidate order: without the filter the
         // mirror would be tried first and fail, which is exactly the wasted
         // request this feature removes.
@@ -3694,7 +3792,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let mut settings = ProxyGatewaySettings::default();
         settings.skip_undeclared_models = true;
         let context = GatewayRuntimeContext::new(settings, Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(response.provider_name.as_deref(), Some("Relay"));
@@ -3722,12 +3820,12 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"gpt-5.6-luna","input":"say hi"}"#;
         let request = debug_request("POST", "/openai/v1/responses", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_codex_catalog_provider(&db, "Mirror", &mirror_base_url, 0, None, &["gpt-5.6-sol"]);
         insert_codex_catalog_provider(&db, "Relay", &relay_base_url, 1, None, &["gpt-5.6-luna"]);
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(response.provider_name.as_deref(), Some("Relay"));
@@ -3756,7 +3854,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"gpt-5.6-luna","input":"say hi"}"#;
         let request = debug_request("POST", "/openai/v1/responses", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         // Both declare nothing, mirroring a deployment where the user never
         // fetched a model list.
         insert_codex_catalog_provider(&db, "First", &first_base_url, 0, None, &[]);
@@ -3765,7 +3863,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let mut settings = ProxyGatewaySettings::default();
         settings.skip_undeclared_models = true;
         let context = GatewayRuntimeContext::new(settings, Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 200);
         assert_eq!(response.provider_name.as_deref(), Some("First"));
@@ -3785,7 +3883,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"gpt-5.6-luna","input":"say hi"}"#;
         let request = debug_request("POST", "/openai/v1/responses", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         // Two candidates on purpose: with a single candidate the filter
         // short-circuits (`is_single_provider`) and this 503 is unreachable.
         insert_codex_catalog_provider(&db, "Relay", &base_url, 0, None, &["gpt-5.6-sol"]);
@@ -3794,7 +3892,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let mut settings = ProxyGatewaySettings::default();
         settings.skip_undeclared_models = true;
         let context = GatewayRuntimeContext::new(settings, Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         assert_eq!(response.status_code, 503);
         assert_eq!(
@@ -3825,7 +3923,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let body = br#"{"model":"gpt-5.6-luna","input":"say hi"}"#;
         let request = debug_request("POST", "/openai/v1/responses", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         // The mirror *does* maintain a catalog, which is what arms the filter;
         // the chat-model site maintains none, so only the default-model
         // allowance can keep it in the candidate set.
@@ -3835,7 +3933,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let mut settings = ProxyGatewaySettings::default();
         settings.skip_undeclared_models = true;
         let context = GatewayRuntimeContext::new(settings, Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
 
         // The mirror is genuinely undeclared and gets skipped; the legacy site
         // is asked (with the request rewritten to its `[chat].model`).
@@ -3853,8 +3951,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let chat_body = br#"{"id":"chatcmpl_test","object":"chat.completion","created":1764561600,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
         let (second_base_url, second_rx) = start_test_upstream_with_response(200, "OK", chat_body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        let second_provider_id = tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        let second_provider_id = crate::host::async_runtime::block_on(async {
             let first_settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
@@ -3903,7 +4001,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             )
         });
 
-        let response = tauri::async_runtime::block_on(test_gateway_provider_model_connectivity(
+        let response = crate::host::async_runtime::block_on(test_gateway_provider_model_connectivity(
             ProxyGatewaySettings::default(),
             db,
             GatewayConnectivityTestRequest {
@@ -3938,8 +4036,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         // fail with "does not require Gateway protocol conversion") and must report the
         // client status, the upstream status and the upstream URL.
         let (base_url, captured_rx) = start_test_upstream();
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        let provider_id = tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        let provider_id = crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "auth": { "OPENAI_API_KEY": "native-key" },
                 "config": format!(
@@ -3969,7 +4067,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             .to_string()
         });
 
-        let response = tauri::async_runtime::block_on(test_gateway_provider_model_connectivity(
+        let response = crate::host::async_runtime::block_on(test_gateway_provider_model_connectivity(
             ProxyGatewaySettings::default(),
             db,
             GatewayConnectivityTestRequest {
@@ -4014,10 +4112,10 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let app_dir = tempfile::tempdir().expect("temp app dir");
         let paths = ProxyGatewayPaths::new(app_dir.path());
-        let provider_id = tauri::async_runtime::block_on(async {
+        let provider_id = crate::host::async_runtime::block_on(async {
             let settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": base_url,
@@ -4041,7 +4139,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
 
         let context =
             GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), Some(paths));
-        let response = tauri::async_runtime::block_on(route_request_with_options(
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
             &request,
             &context,
             &GatewayRequestOptions {
@@ -4172,8 +4270,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"say hi"}]}"#;
         let request = debug_request("POST", "/anthropic/v1/messages", body);
 
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
-        tauri::async_runtime::block_on(async {
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
+        crate::host::async_runtime::block_on(async {
             let first_settings_config = json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": first_base_url,
@@ -4217,7 +4315,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         });
 
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), Some(db), None);
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         assert_eq!(response.provider_name.as_deref(), Some("Second Upstream"));
         assert_eq!(response.error_category, None);
@@ -4344,14 +4442,14 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         .unwrap();
 
         let manager = crate::plugins::PluginManager::new(plugin_db, root.join("app-data"));
-        tauri::async_runtime::block_on(manager.middleware().reload());
+        crate::host::async_runtime::block_on(manager.middleware().reload());
         manager
     }
 
     #[test]
     fn plugin_middleware_rewrites_the_request_body_before_forwarding() {
         let (base_url, captured_rx) = start_test_upstream();
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_claude_provider(
             &db,
             json!({
@@ -4387,7 +4485,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         )
         .with_plugin_manager(manager);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request(
                 "POST",
                 "/anthropic/v1/messages",
@@ -4410,7 +4508,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     #[test]
     fn plugin_middleware_reject_prevents_the_upstream_request() {
         let (base_url, captured_rx) = start_test_upstream();
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_claude_provider(
             &db,
             json!({
@@ -4445,7 +4543,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         )
         .with_plugin_manager(manager);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request(
                 "POST",
                 "/anthropic/v1/messages",
@@ -4469,7 +4567,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let (first_base_url, first_rx) =
             start_test_upstream_with_response(500, "Internal Server Error", br#"{"error":"boom"}"#);
         let (second_base_url, second_rx) = start_test_upstream();
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         for (name, base_url, sort_index) in [
             ("First Upstream", first_base_url, 0),
             ("Second Upstream", second_base_url, 1),
@@ -4513,7 +4611,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         )
         .with_plugin_manager(manager);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request(
                 "POST",
                 "/anthropic/v1/messages",
@@ -4549,7 +4647,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     fn plugin_middleware_on_provider_reports_target_and_source_protocols() {
         let chat_body = br#"{"id":"chatcmpl_test","object":"chat.completion","created":1764561600,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
         let (base_url, captured_rx) = start_test_upstream_with_response(200, "OK", chat_body);
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_claude_provider(
             &db,
             json!({
@@ -4589,7 +4687,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         )
         .with_plugin_manager(manager);
 
-        let response = tauri::async_runtime::block_on(route_request(
+        let response = crate::host::async_runtime::block_on(route_request(
             &debug_request(
                 "POST",
                 "/anthropic/v1/messages",
@@ -4612,7 +4710,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     #[test]
     fn plugin_middleware_header_edits_reach_the_upstream_but_not_credentials() {
         let (base_url, captured_rx) = start_test_upstream();
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_claude_provider(
             &db,
             json!({
@@ -4669,7 +4767,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         request
             .headers
             .push(("x-provider-drop".to_string(), "1".to_string()));
-        let response = tauri::async_runtime::block_on(route_request(&request, &context));
+        let response = crate::host::async_runtime::block_on(route_request(&request, &context));
         assert_eq!(response.status_code, 200);
         let captured = captured_rx
             .recv_timeout(Duration::from_secs(2))
@@ -4716,10 +4814,10 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         ];
         let stream: self::http_io::DebugBodyStream = Box::pin(futures_util::stream::iter(chunks));
         let state = crate::plugins::middleware_rt::MiddlewareState::new();
-        let session = tauri::async_runtime::block_on(middleware.open_event_session(&info, &state))
+        let session = crate::host::async_runtime::block_on(middleware.open_event_session(&info, &state))
             .expect("event session");
         let wrapped = sse_middleware_stream(stream, session);
-        let output = tauri::async_runtime::block_on(async {
+        let output = crate::host::async_runtime::block_on(async {
             wrapped
                 .collect::<Vec<_>>()
                 .await
@@ -4769,7 +4867,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             "test response",
         );
         let state = crate::plugins::middleware_rt::MiddlewareState::new();
-        tauri::async_runtime::block_on(apply_response_middleware(
+        crate::host::async_runtime::block_on(apply_response_middleware(
             &context,
             &request,
             &route,
@@ -4791,7 +4889,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         );
         let plain = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, None);
         let plain_state = crate::plugins::middleware_rt::MiddlewareState::new();
-        tauri::async_runtime::block_on(apply_response_middleware(
+        crate::host::async_runtime::block_on(apply_response_middleware(
             &plain,
             &request,
             &route,
@@ -4831,7 +4929,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
 
     #[test]
     fn local_openai_models_serves_the_plugin_catalog() {
-        let (_dir, db) = tauri::async_runtime::block_on(create_test_db());
+        let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         let settings_config = json!({
             "auth": {"OPENAI_API_KEY": "plugin-managed"},
             "config": "model = \"alpha-model\"\nmodel_provider = \"custom\"\n\n[model_providers.custom]\nname = \"AI Toolbox Plugin\"\nbase_url = \"https://plugin.local\"\nwire_api = \"chat\"\n",
@@ -4885,7 +4983,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             None,
         );
 
-        let get_response = tauri::async_runtime::block_on(route_request(
+        let get_response = crate::host::async_runtime::block_on(route_request(
             &debug_request("GET", "/openai/v1/models", b""),
             &context,
         ));
@@ -4906,7 +5004,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         // Model list requests stay part of the documented arrival count.
         assert_eq!(context.requests_per_minute(), 1);
 
-        let head_response = tauri::async_runtime::block_on(route_request(
+        let head_response = crate::host::async_runtime::block_on(route_request(
             &debug_request("HEAD", "/openai/v1/models", b""),
             &context,
         ));
@@ -4920,13 +5018,13 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     fn plugin_route_probe_is_answered_locally() {
         let context = GatewayRuntimeContext::new(ProxyGatewaySettings::default(), None, None);
         for path in ["/plugin/demo", "/plugin/demo/v1", "/plugin/demo/v1beta"] {
-            let response = tauri::async_runtime::block_on(route_request(
+            let response = crate::host::async_runtime::block_on(route_request(
                 &debug_request("GET", path, b""),
                 &context,
             ));
             assert_eq!(response.status_code, 200);
         }
-        let missing = tauri::async_runtime::block_on(route_request(
+        let missing = crate::host::async_runtime::block_on(route_request(
             &debug_request("GET", "/plugin/demo/v1/models", b""),
             &context,
         ));
@@ -4950,6 +5048,90 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             first.status().state,
             crate::coding::proxy_gateway::privacy::models::PrivacyModelState::Absent
         );
+    }
+
+    #[test]
+    fn gateway_state_active_listen_addr_is_none_while_stopped() {
+        let state = ProxyGatewayState::default();
+        assert_eq!(state.active_listen_addr(), None);
+    }
+
+    #[test]
+    fn internal_peer_header_requires_secret_and_is_always_stripped() {
+        struct SecretGuard;
+
+        impl Drop for SecretGuard {
+            fn drop(&mut self) {
+                set_internal_peer_secret(String::new());
+            }
+        }
+
+        let _guard = SecretGuard;
+        set_internal_peer_secret("shared-secret".to_string());
+
+        let mut headers = vec![
+            (
+                "X-Ai-Toolbox-Internal-Peer".to_string(),
+                "shared-secret:192.168.31.25".to_string(),
+            ),
+            ("Host".to_string(), "127.0.0.1".to_string()),
+        ];
+        assert_eq!(
+            take_internal_peer_override(&mut headers, true),
+            Some("192.168.31.25".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            headers,
+            vec![("Host".to_string(), "127.0.0.1".to_string())]
+        );
+
+        let mut mapped_headers = vec![(
+            "x-ai-toolbox-internal-peer".to_string(),
+            "shared-secret:::ffff:192.168.31.25".to_string(),
+        )];
+        assert_eq!(
+            take_internal_peer_override(&mut mapped_headers, true),
+            Some("192.168.31.25".parse::<IpAddr>().unwrap())
+        );
+        assert!(mapped_headers.is_empty());
+
+        let mut wrong_secret = vec![(
+            "x-ai-toolbox-internal-peer".to_string(),
+            "wrong-secret:192.168.31.25".to_string(),
+        )];
+        assert_eq!(take_internal_peer_override(&mut wrong_secret, true), None);
+        assert!(wrong_secret.is_empty(), "forged header must still be stripped");
+
+        let mut non_loopback_socket = vec![(
+            "x-ai-toolbox-internal-peer".to_string(),
+            "shared-secret:192.168.31.25".to_string(),
+        )];
+        assert_eq!(
+            take_internal_peer_override(&mut non_loopback_socket, false),
+            None
+        );
+        assert!(non_loopback_socket.is_empty());
+
+        let mut duplicate_headers = vec![
+            (
+                "x-ai-toolbox-internal-peer".to_string(),
+                "shared-secret:192.168.31.25".to_string(),
+            ),
+            (
+                "x-ai-toolbox-internal-peer".to_string(),
+                "shared-secret:192.168.31.26".to_string(),
+            ),
+        ];
+        assert_eq!(take_internal_peer_override(&mut duplicate_headers, true), None);
+        assert!(duplicate_headers.is_empty());
+
+        set_internal_peer_secret("   ".to_string());
+        let mut disabled = vec![(
+            "x-ai-toolbox-internal-peer".to_string(),
+            "shared-secret:192.168.31.25".to_string(),
+        )];
+        assert_eq!(take_internal_peer_override(&mut disabled, true), None);
+        assert!(disabled.is_empty());
     }
 }
 

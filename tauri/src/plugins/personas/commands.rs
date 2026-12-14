@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
-use tauri::{Emitter, Manager};
+use crate::host::{Emitter, Manager};
 
 use crate::coding::proxy_gateway::cli_proxy::{self, agent::AgentTakeoverState};
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
@@ -39,7 +39,7 @@ use super::{emit_persona_changed, refresh_persona_runtime};
 /// mode never touches a CLI prompt file. Sync failures only warn: they must
 /// never block saving the persona or its settings.
 async fn sync_active_persona_to_prompts_if_enabled(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     settings: &PersonaSettings,
 ) -> Vec<PersonaPushCliResult> {
     if !settings.enabled {
@@ -111,7 +111,7 @@ pub(super) fn persona_rollback_targets(
 /// upsert/delete/import commands, so rapid persona switches cannot write CLI
 /// files out of order.
 async fn save_settings_and_sync(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     manager: &PluginManagerState,
     incoming: Value,
 ) -> Result<PersonaSettings, String> {
@@ -137,7 +137,7 @@ async fn save_settings_and_sync(
 }
 
 pub async fn set_persona_enabled(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     manager: &PluginManagerState,
     enabled: bool,
 ) -> Result<PersonaSettings, String> {
@@ -145,7 +145,7 @@ pub async fn set_persona_enabled(
 }
 
 pub async fn set_active_persona(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     manager: &PluginManagerState,
     persona_id: Option<String>,
 ) -> Result<PersonaSettings, String> {
@@ -199,7 +199,7 @@ const GATEWAY_CLI_TARGETS: &[(GatewayCliKey, &str)] = &[
 ];
 
 pub async fn list_persona_gateway_targets(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> Result<Vec<PersonaGatewayTarget>, String> {
     let manager = app.state::<PluginManagerState>();
     let gateway_state = app.state::<ProxyGatewayState>();
@@ -339,25 +339,25 @@ pub async fn list_persona_gateway_targets(
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_list(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
 ) -> Result<Vec<PersonaRecord>, String> {
     list_personas(manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_get(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     id: String,
 ) -> Result<Option<PersonaRecord>, String> {
     get_persona(manager.db(), &id)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_upsert(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     input: PersonaRecord,
     allow_overwrite: Option<bool>,
 ) -> Result<PersonaRecord, String> {
@@ -374,10 +374,10 @@ pub async fn plugins_persona_upsert(
     Ok(saved)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_delete(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     id: String,
 ) -> Result<(), String> {
     let _sync_guard = manager.personas().lock_sync().await;
@@ -394,10 +394,10 @@ pub async fn plugins_persona_delete(
     Ok(())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_delete_batch(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<usize, String> {
     let _sync_guard = manager.personas().lock_sync().await;
@@ -417,10 +417,10 @@ pub async fn plugins_persona_delete_batch(
     Ok(deleted_count)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_reorder(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     ids: Vec<String>,
 ) -> Result<Vec<PersonaRecord>, String> {
     let personas = reorder_personas(manager.db(), &ids)?;
@@ -429,25 +429,25 @@ pub fn plugins_persona_reorder(
     Ok(personas)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_get_settings(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
 ) -> Result<PersonaSettings, String> {
     get_persona_settings(manager.db())
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_save_settings(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     settings: Value,
 ) -> Result<PersonaSettings, String> {
     save_settings_and_sync(&app, &manager, settings).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_preview(
-    manager: tauri::State<'_, PluginManagerState>,
+    manager: crate::host::State<'_, PluginManagerState>,
     input: PersonaPreviewInput,
 ) -> Result<PersonaPreviewResult, String> {
     let protocol = AiProtocol::from_api_format(&input.protocol)
@@ -497,15 +497,15 @@ pub fn plugins_persona_preview(
     )
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_detect_agent_purge() -> Result<AgentPurgeDetection, String> {
     detect_agent_purge_personas()
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_import(
-    manager: tauri::State<'_, PluginManagerState>,
-    app: tauri::AppHandle,
+    manager: crate::host::State<'_, PluginManagerState>,
+    app: crate::host::AppHandle,
     input: PersonaImportInput,
 ) -> Result<PersonaImportResult, String> {
     // Import writes personas and may persist the GitHub mirror; share the
@@ -563,23 +563,23 @@ pub async fn plugins_persona_import(
     Ok(result)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_list_gateway_targets(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<Vec<PersonaGatewayTarget>, String> {
     list_persona_gateway_targets(&app).await
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_persona_list_prompt_targets(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
 ) -> Result<Vec<super::types::PersonaPromptTarget>, String> {
     list_persona_prompt_targets(&app)
 }
 
-#[tauri::command]
+#[ai_toolbox_rpc_macros::command]
 pub async fn plugins_persona_push_to_clis(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     persona_id: String,
     cli_keys: Vec<String>,
 ) -> Result<Vec<PersonaPushCliResult>, String> {

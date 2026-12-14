@@ -56,9 +56,6 @@ pub const MINI_BROWSER_LABEL_PREFIX: &str = "mini-browser-";
 /// prefix while their host window stays `main`.
 const MAIN_WINDOW_LABEL: &str = "main";
 
-/// Saved-page list is bounded so a runaway caller cannot grow it forever.
-const MAX_URL_LEN: usize = 2048;
-
 /// Profile ids become window labels *and* directory names, so they are limited
 /// to the characters that are safe in both.
 const MAX_PROFILE_LEN: usize = 64;
@@ -78,39 +75,7 @@ const PROFILE_CLEAR_RETRY_DELAY: std::time::Duration = std::time::Duration::from
 /// `file:`, `data:` — is rejected rather than silently rewritten, because those
 /// are the vectors that would let a pasted string escape the browser sandbox.
 pub fn normalise_browser_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a URL to open".to_string());
-    }
-    if trimmed.len() > MAX_URL_LEN {
-        return Err("That URL is too long".to_string());
-    }
-    // Reject control characters before parsing: they can be used to smuggle a
-    // second value past a naive consumer.
-    if trimmed.chars().any(char::is_control) {
-        return Err("That URL contains control characters".to_string());
-    }
-
-    let has_scheme = trimmed.split_once("://").is_some_and(|(scheme, _)| {
-        !scheme.is_empty()
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-    });
-    let candidate = if has_scheme {
-        trimmed.to_string()
-    } else {
-        format!("https://{trimmed}")
-    };
-
-    let parsed = tauri::Url::parse(&candidate).map_err(|error| format!("Invalid URL: {error}"))?;
-    if !is_navigable_url(&parsed) {
-        return Err("Only http and https addresses can be opened".to_string());
-    }
-    if parsed.host_str().is_none() {
-        return Err("That URL is missing a host".to_string());
-    }
-    Ok(parsed.to_string())
+    crate::coding::url_utils::normalise_browser_url(raw)
 }
 
 /// Whether the mini browser may navigate to `url`.
