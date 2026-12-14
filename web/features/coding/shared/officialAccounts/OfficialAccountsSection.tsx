@@ -323,29 +323,46 @@ const OfficialAccountsSection: React.FC<OfficialAccountsSectionProps> = ({
                     <Text type="danger" style={{ fontSize: 11 }}>
                       {account.lastError}
                     </Text>
-                  ) : (account.metaLines?.length ?? 0) > 0 ? (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 6,
-                      }}
-                    >
-                      {(account.metaLines ?? []).map((line, index) => (
-                        <React.Fragment key={line}>
-                          {index > 0 && (
-                            <Text type="secondary" style={{ fontSize: 11, opacity: 0.45 }}>
-                              |
-                            </Text>
-                          )}
-                          <Text type="secondary" style={{ fontSize: 11 }}>
-                            {line}
-                          </Text>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  ) : null}
+                  ) : (
+                    <>
+                      {(account.metaLines?.length ?? 0) > 0 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                          }}
+                        >
+                          {(account.metaLines ?? []).map((line, index) => (
+                            <React.Fragment key={line}>
+                              {index > 0 && (
+                                <Text type="secondary" style={{ fontSize: 11, opacity: 0.45 }}>
+                                  |
+                                </Text>
+                              )}
+                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                {line}
+                              </Text>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      )}
+                      {account.subMeta !== undefined && account.subMeta !== null && (
+                        <div
+                          style={{
+                            fontSize: 10,
+                            lineHeight: 1.4,
+                            color: 'var(--color-text-tertiary)',
+                            minWidth: 0,
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
+                          {account.subMeta}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
 
                 <Space size={4} wrap>

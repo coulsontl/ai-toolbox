@@ -84,6 +84,7 @@ export function reconcileOfficialAccountUsage(
     limitWeeklyResetAt: usage.limitWeeklyResetAt,
     limitMonthlyResetAt: usage.limitMonthlyResetAt,
     resetCreditsAvailable: usage.resetCreditsAvailable,
+    resetCreditsExpiresAt: usage.resetCreditsExpiresAt,
     credits: usage.credits,
     lastLimitsFetchedAt: usage.lastLimitsFetchedAt,
     lastError: usage.lastError,

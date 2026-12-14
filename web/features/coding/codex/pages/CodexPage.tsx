@@ -70,7 +70,13 @@ import { codexPromptApi } from '@/services/codexPromptApi';
 import CodexBrowserOAuthModal from '../components/CodexBrowserOAuthModal';
 import CodexDeviceAuthModal from '../components/CodexDeviceAuthModal';
 import { refreshTrayMenu, hasAllApiHubExtension } from '@/services/appApi';
-import { formatQuotaResetRemainingText, formatOfficialAccountCredits } from '../utils/codexQuotaDisplay';
+import {
+  formatOfficialAccountCredits,
+  formatQuotaResetRemainingText,
+  formatResetCreditGroupLine,
+  groupResetCreditExpiries,
+  resolveActiveResetCredits,
+} from '../utils/codexQuotaDisplay';
 import {
   formatCodexOfficialAccountError,
   matchesOfficialAccountRefresh,
@@ -493,6 +499,26 @@ const CodexPage: React.FC = () => {
     provider: CodexProvider;
     account: CodexOfficialAccount;
   } | null>(null);
+  const [detailsNowSeconds, setDetailsNowSeconds] = React.useState(
+    () => Math.floor(Date.now() / 1000),
+  );
+  const hasOfficialAccountDetailsResetTimer = Boolean(
+    officialAccountDetails && (
+      officialAccountDetails.account.limit5hResetAt != null
+      || officialAccountDetails.account.limitWeeklyResetAt != null
+      || officialAccountDetails.account.limitMonthlyResetAt != null
+      || (officialAccountDetails.account.resetCreditsExpiresAt?.length ?? 0) > 0
+    ),
+  );
+  React.useEffect(() => {
+    if (!hasOfficialAccountDetailsResetTimer) {
+      return;
+    }
+    const syncNow = () => setDetailsNowSeconds(Math.floor(Date.now() / 1000));
+    syncNow();
+    const timer = window.setInterval(syncNow, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasOfficialAccountDetailsResetTimer]);
 
   // Modal states
   const [providerModalOpen, setProviderModalOpen] = React.useState(false);
@@ -1215,9 +1241,51 @@ const CodexPage: React.FC = () => {
     const absolute = new Date(value * 1000).toLocaleString();
     const remaining = formatQuotaResetRemainingText(value, {
       expiredLabel: t('codex.provider.officialAccountResetDone'),
+      nowSeconds: detailsNowSeconds,
     });
     return remaining ? `${absolute} (${remaining})` : absolute;
-  }, [t]);
+  }, [detailsNowSeconds, t]);
+
+  const renderOfficialAccountDetailsResetCredits = (account: CodexOfficialAccount) => {
+    const resolved = resolveActiveResetCredits(account, detailsNowSeconds);
+    if (!resolved) {
+      return ACCOUNT_DETAILS_EMPTY_VALUE;
+    }
+    const countText = t('codex.provider.officialAccountResetCredits', { count: resolved.count });
+    const countStyle = resolved.expiringSoon
+      ? { color: 'var(--color-status-warning)' }
+      : undefined;
+    if (resolved.count === 0) {
+      return <span style={countStyle}>{countText}</span>;
+    }
+    const groups = groupResetCreditExpiries(resolved.expiresAt, detailsNowSeconds);
+    if (groups.length === 0) {
+      return <span style={countStyle}>{countText}</span>;
+    }
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <span style={countStyle}>{countText}</span>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 2,
+            fontSize: 11,
+            color: 'var(--color-text-secondary)',
+          }}
+        >
+          {groups.map((group) => (
+            <div
+              key={group.key}
+              style={group.expiringSoon ? { color: 'var(--color-status-warning)' } : undefined}
+            >
+              {formatResetCreditGroupLine(group, t)}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
 
   // 拖拽排序处理
   const handleDragEnd = async (event: DragEndEvent) => {
@@ -3248,11 +3316,7 @@ const CodexPage: React.FC = () => {
                   ?? t('codex.provider.officialAccountCreditsUnknown')}
               </Descriptions.Item>
               <Descriptions.Item label={t('codex.provider.officialAccountResetCreditsLabel')}>
-                {typeof officialAccountDetails.account.resetCreditsAvailable === 'number'
-                  ? t('codex.provider.officialAccountResetCredits', {
-                    count: officialAccountDetails.account.resetCreditsAvailable,
-                  })
-                  : ACCOUNT_DETAILS_EMPTY_VALUE}
+                {renderOfficialAccountDetailsResetCredits(officialAccountDetails.account)}
               </Descriptions.Item>
               <Descriptions.Item label={t('codex.provider.officialAccountLastLimitRefreshAt')}>
                 {formatDateTime(officialAccountDetails.account.lastLimitsFetchedAt)}

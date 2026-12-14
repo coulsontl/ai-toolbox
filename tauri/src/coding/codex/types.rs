@@ -291,6 +291,10 @@ pub struct CodexOfficialAccountRecord {
     pub limit_monthly_reset_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_credits_available: Option<i64>,
+    /// Expiry of each available reset credit, in ascending expiry order; `None`
+    /// entries are credits without an expiry. Missing on legacy rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_credits_expires_at: Option<Vec<Option<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<CodexCredits>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -345,6 +349,11 @@ pub struct CodexOfficialAccount {
     pub limit_monthly_reset_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_credits_available: Option<i64>,
+    /// Expiry of each available reset credit, in ascending expiry order; `None`
+    /// entries are credits without an expiry. Exposed over IPC as
+    /// `resetCreditsExpiresAt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_credits_expires_at: Option<Vec<Option<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<CodexCredits>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +392,7 @@ impl From<CodexOfficialAccountRecord> for CodexOfficialAccount {
             limit_weekly_reset_at: record.limit_weekly_reset_at,
             limit_monthly_reset_at: record.limit_monthly_reset_at,
             reset_credits_available: record.reset_credits_available,
+            reset_credits_expires_at: record.reset_credits_expires_at,
             credits: record.credits,
             last_limits_fetched_at: record.last_limits_fetched_at,
             last_error: record.last_error,
@@ -427,6 +437,10 @@ pub struct CodexOfficialAccountContent {
     pub limit_monthly_reset_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_credits_available: Option<i64>,
+    /// Expiry of each available reset credit, in ascending expiry order; `None`
+    /// entries are credits without an expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_credits_expires_at: Option<Vec<Option<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<CodexCredits>,
     #[serde(skip_serializing_if = "Option::is_none")]

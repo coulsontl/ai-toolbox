@@ -314,6 +314,9 @@ pub fn from_db_value_official_account(value: Value) -> CodexOfficialAccount {
         reset_credits_available: value
             .get("reset_credits_available")
             .and_then(|v| v.as_i64()),
+        reset_credits_expires_at: value
+            .get("reset_credits_expires_at")
+            .and_then(|v| serde_json::from_value::<Vec<Option<String>>>(v.clone()).ok()),
         credits: value.get("credits").and_then(credits_from_db_value),
         last_limits_fetched_at: value
             .get("last_limits_fetched_at")
@@ -422,6 +425,22 @@ pub fn to_db_value_official_account(content: &CodexOfficialAccountContent) -> Va
         map.insert(
             "reset_credits_available".to_string(),
             Value::Number(reset_credits_available.into()),
+        );
+    }
+    if let Some(ref reset_credits_expires_at) = content.reset_credits_expires_at {
+        map.insert(
+            "reset_credits_expires_at".to_string(),
+            Value::Array(
+                reset_credits_expires_at
+                    .iter()
+                    .map(|expires_at| {
+                        expires_at
+                            .clone()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect(),
+            ),
         );
     }
     if let Some(ref credits) = content.credits {
@@ -602,5 +621,72 @@ mod tests {
                 .and_then(Value::as_str),
             Some("requested"),
         );
+    }
+
+    #[test]
+    fn codex_official_account_adapter_round_trips_reset_credit_expiries() {
+        let content = CodexOfficialAccountContent {
+            provider_id: "provider-a".to_string(),
+            name: "Account".to_string(),
+            kind: "oauth".to_string(),
+            email: Some("user@example.com".to_string()),
+            auth_snapshot: "{}".to_string(),
+            auth_mode: Some("chatgpt".to_string()),
+            account_id: Some("account-1".to_string()),
+            plan_type: Some("plus".to_string()),
+            last_refresh: None,
+            limit_short_label: Some("5h".to_string()),
+            limit_5h_text: None,
+            limit_weekly_text: None,
+            limit_monthly_text: None,
+            limit_5h_reset_at: None,
+            limit_weekly_reset_at: None,
+            limit_monthly_reset_at: None,
+            reset_credits_available: Some(2),
+            reset_credits_expires_at: Some(vec![
+                Some("2026-10-08T12:00:00+00:00".to_string()),
+                None,
+            ]),
+            credits: None,
+            last_limits_fetched_at: Some("2026-10-04T00:00:00+00:00".to_string()),
+            last_error: None,
+            sort_index: None,
+            is_applied: true,
+            created_at: "2026-10-04T00:00:00+00:00".to_string(),
+            updated_at: "2026-10-04T00:00:00+00:00".to_string(),
+        };
+
+        let db_value = to_db_value_official_account(&content);
+        assert_eq!(
+            db_value.get("reset_credits_expires_at"),
+            Some(&json!(["2026-10-08T12:00:00+00:00", null]))
+        );
+
+        let account = from_db_value_official_account(db_value);
+        assert_eq!(account.reset_credits_available, Some(2));
+        assert_eq!(
+            account.reset_credits_expires_at,
+            Some(vec![
+                Some("2026-10-08T12:00:00+00:00".to_string()),
+                None
+            ])
+        );
+        let wire = serde_json::to_value(&account).expect("serialize wire account");
+        assert_eq!(
+            wire.get("resetCreditsExpiresAt"),
+            Some(&json!(["2026-10-08T12:00:00+00:00", null]))
+        );
+        assert!(wire.get("reset_credits_expires_at").is_none());
+
+        // Legacy rows without the field read as `None`.
+        let legacy = from_db_value_official_account(json!({
+            "id": "legacy-account",
+            "auth_snapshot": "{}",
+            "reset_credits_available": 1
+        }));
+        assert_eq!(legacy.reset_credits_available, Some(1));
+        assert_eq!(legacy.reset_credits_expires_at, None);
+        let legacy_wire = serde_json::to_value(&legacy).expect("serialize legacy wire account");
+        assert!(legacy_wire.get("resetCreditsExpiresAt").is_none());
     }
 }

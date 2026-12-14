@@ -83,6 +83,47 @@ test('virtual usage survives same-login reloads, but never crosses runtime ident
   assert.equal(reconcileOfficialAccountUsage(switched, result, 0), switched);
 });
 
+test('reconciles detailed reset card expiries with the same usage override semantics', () => {
+  const listed = {
+    ...account,
+    resetCreditsAvailable: 2,
+    resetCreditsExpiresAt: ['2026-11-01T00:00:00Z', null],
+  };
+  const refreshedExpiries = ['2026-11-08T00:00:00Z'];
+  const result = {
+    account: { ...account, resetCreditsExpiresAt: refreshedExpiries },
+    revision: 1,
+  };
+  const merged = reconcileOfficialAccountUsage(listed, result, 0);
+  assert.deepEqual(merged.resetCreditsExpiresAt, refreshedExpiries);
+
+  const clearedResult = {
+    account: { ...account, resetCreditsExpiresAt: undefined },
+    revision: 2,
+  };
+  const cleared = reconcileOfficialAccountUsage(listed, clearedResult, 1);
+  assert.equal(cleared.resetCreditsExpiresAt, undefined);
+});
+
+test('virtual account reloads keep the latest detailed reset card expiries', () => {
+  const listedWithoutDetail = {
+    ...account,
+    resetCreditsAvailable: 1,
+    resetCreditsExpiresAt: undefined,
+  };
+  const refreshedExpiries = ['2026-11-10T00:00:00Z', null];
+  const result = {
+    account: { ...account, resetCreditsExpiresAt: refreshedExpiries },
+    revision: 1,
+  };
+  // The backend never persists virtual usage, so a later list read only carries
+  // the base row; reconcile keeps the fresh expiry details for the same login.
+  const merged = reconcileOfficialAccountUsage(listedWithoutDetail, result, 5);
+  assert.deepEqual(merged.resetCreditsExpiresAt, refreshedExpiries);
+  const switched = { ...listedWithoutDetail, accountId: 'login-b' };
+  assert.equal(reconcileOfficialAccountUsage(switched, result, 0), switched);
+});
+
 test('saved-account results only override list reads started before completion', () => {
   const saved = { ...account, id: 'saved-a', isVirtual: false };
   const listed = { ...saved, credits: { hasCredits: true, balance: 1 } };

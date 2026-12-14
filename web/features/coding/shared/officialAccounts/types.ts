@@ -41,6 +41,12 @@ export interface OfficialAccountRowView {
   /** Secondary lines shown below the account name, separated by `|` (quotas, resets, etc.). */
   metaLines?: string[];
   /**
+   * Optional compact secondary metadata row rendered under `metaLines` (e.g.
+   * Codex reset schedule & reset cards). Omitted by CLIs that have nothing to
+   * add; rendered only when the row has no `lastError`.
+   */
+  subMeta?: ReactNode;
+  /**
    * The account the CLI is currently using. Drives the bold name and the
    * "default" tag. The caller must AND this with any state that hides runtime
    * state (Codex hides it during gateway takeover) before passing it in.
