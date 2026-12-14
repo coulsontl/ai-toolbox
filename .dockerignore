@@ -1,0 +1,38 @@
+# Keep the Docker build context limited to inputs consumed by Dockerfile.
+# Sources: web/ (frontend), tauri/ (server crate + workspace), cli/ (CLI crate),
+# scripts/build-web.mjs, package manifests and license files.
+
+.git
+.github
+.husky
+.vscode
+.idea
+.claude
+.agents
+.pnpm-store
+.tmp
+
+# Frontend / Rust build outputs and dependencies
+node_modules
+**/node_modules
+target
+**/target
+target-test
+dist
+dist-web
+dist-ssr
+tauri/binaries
+*.log
+*.local
+
+# Files not needed inside the image
+docs
+data
+bucket
+Casks
+screenshots
+
+# Never send local secrets into the build context
+.env
+.env.*
+!.env.example

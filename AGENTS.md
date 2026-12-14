@@ -101,6 +101,7 @@ This document provides essential information for AI coding agents working on thi
 | `tauri/src/db/` | SQLite JSONB 存储层：schema/迁移、读改写语义、change hook 与备份拷贝边界 |
 | `tauri/src/host/` | 桌面/无头共用宿主抽象：运行时能力、无头 `AppHandle`/事件总线、文件加密凭据与 `async_runtime` 别名 |
 | `tauri/crates/rpc-macros/` | 命令过程宏：桌面展开原生 Tauri 命令，headless 展开 `__rpc_*` JSON 桥接函数 |
+| `tauri/crates/server/` | 无头 Docker/远程服务端 `ai-toolbox-server`：环境变量配置、面板认证、单端口/分端口监听、反向代理与优雅停机 |
 | `tauri/src/settings/` | 应用设置存储、adapter 全量替换语义、CLI 路径覆盖与托盘联动 |
 | `tauri/src/settings/backup/` | 备份恢复（本地/WebDAV/GitHub-Gitee 仓库）、可选加密、自动备份与恢复后续链路 |
 | `tauri/src/plugins/` | Magpie 兼容插件宿主：SQLite v38 `plugin_entity`、多市场源注册、按需 Bun Provider 宿主、`rquickjs` 网关中间件与 16 个内置 CLI + 动态 agent CLI 集成桥接 |

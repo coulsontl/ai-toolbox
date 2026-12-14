@@ -11,6 +11,7 @@ target
 target-test
 node_modules
 dist
+dist-web
 dist-ssr
 *.local
 

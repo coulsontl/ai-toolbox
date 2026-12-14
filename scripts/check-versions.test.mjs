@@ -8,9 +8,22 @@ import { findVersionMismatches } from './check-versions.mjs';
 
 const BETA_VERSION = '1.2.5-beta.261130c';
 
-async function writeFixture(root, versions) {
-  await mkdir(path.join(root, 'tauri'), { recursive: true });
+async function writeFixture(root, overrides) {
+  await mkdir(path.join(root, 'tauri', 'crates', 'server'), { recursive: true });
+  await mkdir(path.join(root, 'tauri', 'crates', 'rpc-macros'), { recursive: true });
   await mkdir(path.join(root, 'cli'), { recursive: true });
+  const versions = {
+    tauriConfig: BETA_VERSION,
+    tauriCargo: BETA_VERSION,
+    tauriLock: BETA_VERSION,
+    serverCargo: BETA_VERSION,
+    serverLock: BETA_VERSION,
+    rpcMacrosCargo: BETA_VERSION,
+    rpcMacrosLock: BETA_VERSION,
+    cliCargo: BETA_VERSION,
+    cliLock: BETA_VERSION,
+    ...overrides,
+  };
 
   await writeFile(
     path.join(root, 'tauri', 'tauri.conf.json'),
@@ -19,6 +32,14 @@ async function writeFixture(root, versions) {
   await writeFile(
     path.join(root, 'tauri', 'Cargo.toml'),
     `[package]\nname = "ai-toolbox"\nversion = "${versions.tauriCargo}"\n`,
+  );
+  await writeFile(
+    path.join(root, 'tauri', 'crates', 'server', 'Cargo.toml'),
+    `[package]\nname = "ai-toolbox-server"\nversion = "${versions.serverCargo}"\n`,
+  );
+  await writeFile(
+    path.join(root, 'tauri', 'crates', 'rpc-macros', 'Cargo.toml'),
+    `[package]\nname = "ai-toolbox-rpc-macros"\nversion = "${versions.rpcMacrosCargo}"\n`,
   );
   await writeFile(
     path.join(root, 'tauri', 'Cargo.lock'),
@@ -32,6 +53,14 @@ async function writeFixture(root, versions) {
       '[[package]]',
       'name = "ai-toolbox"',
       `version = "${versions.tauriLock}"`,
+      '',
+      '[[package]]',
+      'name = "ai-toolbox-server"',
+      `version = "${versions.serverLock}"`,
+      '',
+      '[[package]]',
+      'name = "ai-toolbox-rpc-macros"',
+      `version = "${versions.rpcMacrosLock}"`,
       '',
     ].join('\n'),
   );
@@ -56,31 +85,22 @@ async function writeFixture(root, versions) {
   );
 }
 
-async function makeFixture(t, versions) {
+async function makeFixture(t, overrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'aitb-check-versions-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await writeFixture(root, versions);
+  await writeFixture(root, overrides);
   return root;
 }
 
-test('accepts five manifests carrying the injected version', async (t) => {
-  const root = await makeFixture(t, {
-    tauriConfig: BETA_VERSION,
-    tauriCargo: BETA_VERSION,
-    tauriLock: BETA_VERSION,
-    cliCargo: BETA_VERSION,
-    cliLock: BETA_VERSION,
-  });
+test('accepts all manifests carrying the injected version', async (t) => {
+  const root = await makeFixture(t);
 
   assert.deepEqual(await findVersionMismatches(root, BETA_VERSION), []);
 });
 
 test('reports every manifest that missed the injected version', async (t) => {
   const root = await makeFixture(t, {
-    tauriConfig: BETA_VERSION,
     tauriCargo: '1.2.4',
-    tauriLock: BETA_VERSION,
-    cliCargo: BETA_VERSION,
     cliLock: '1.2.4',
   });
 
@@ -95,6 +115,27 @@ test('reports every manifest that missed the injected version', async (t) => {
     [
       { expected: BETA_VERSION, actual: '1.2.4' },
       { expected: BETA_VERSION, actual: '1.2.4' },
+    ],
+  );
+});
+
+test('reports server and rpc-macros manifests and lock entries', async (t) => {
+  const root = await makeFixture(t, {
+    serverCargo: '1.2.4',
+    serverLock: '1.2.4',
+    rpcMacrosCargo: '0.1.0',
+    rpcMacrosLock: '0.1.0',
+  });
+
+  const mismatches = await findVersionMismatches(root, BETA_VERSION);
+
+  assert.deepEqual(
+    mismatches.map(({ file }) => file).sort(),
+    [
+      'tauri/Cargo.lock (ai-toolbox-rpc-macros)',
+      'tauri/Cargo.lock (ai-toolbox-server)',
+      'tauri/crates/rpc-macros/Cargo.toml',
+      'tauri/crates/server/Cargo.toml',
     ],
   );
 });

@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
  * Verifies that the rolling beta version reached every manifest the build
- * consumes: tauri.conf.json, the desktop crate (`tauri/Cargo.toml` +
- * `tauri/Cargo.lock`) and the `aitoolbox` CLI crate (`cli/Cargo.toml` +
- * `cli/Cargo.lock`).
+ * consumes: tauri.conf.json, the Cargo manifests + lockfile entries for the
+ * desktop crate (`tauri/Cargo.toml`), the headless server crate
+ * (`tauri/crates/server/Cargo.toml`), the proc-macro crate
+ * (`tauri/crates/rpc-macros/Cargo.toml`) and the `aitoolbox` CLI crate
+ * (`cli/Cargo.toml` + `cli/Cargo.lock`).
  *
  * The release workflow injects the version right before building. A file
  * missed by that injection ships a binary whose logs disagree with
@@ -73,14 +75,26 @@ export async function collectVersions(root) {
   const tauriConfig = JSON.parse(
     await readFile(path.join(root, 'tauri', 'tauri.conf.json'), 'utf8'),
   );
+  const tauriLockContent = await readFile(path.join(root, 'tauri', 'Cargo.lock'), 'utf8');
   return {
     'tauri/tauri.conf.json': tauriConfig.version,
     'tauri/Cargo.toml': readCargoTomlVersion(
       await readFile(path.join(root, 'tauri', 'Cargo.toml'), 'utf8'),
     ),
-    'tauri/Cargo.lock': readCargoLockVersion(
-      await readFile(path.join(root, 'tauri', 'Cargo.lock'), 'utf8'),
-      'ai-toolbox',
+    'tauri/Cargo.lock': readCargoLockVersion(tauriLockContent, 'ai-toolbox'),
+    'tauri/crates/server/Cargo.toml': readCargoTomlVersion(
+      await readFile(path.join(root, 'tauri', 'crates', 'server', 'Cargo.toml'), 'utf8'),
+    ),
+    'tauri/Cargo.lock (ai-toolbox-server)': readCargoLockVersion(
+      tauriLockContent,
+      'ai-toolbox-server',
+    ),
+    'tauri/crates/rpc-macros/Cargo.toml': readCargoTomlVersion(
+      await readFile(path.join(root, 'tauri', 'crates', 'rpc-macros', 'Cargo.toml'), 'utf8'),
+    ),
+    'tauri/Cargo.lock (ai-toolbox-rpc-macros)': readCargoLockVersion(
+      tauriLockContent,
+      'ai-toolbox-rpc-macros',
     ),
     'cli/Cargo.toml': readCargoTomlVersion(
       await readFile(path.join(root, 'cli', 'Cargo.toml'), 'utf8'),

@@ -1,0 +1,73 @@
+# AI Toolbox Docker 部署（单容器：面板 + OpenAI 兼容代理网关）。
+#
+# 快速启动：
+#   mkdir -p data && sudo chown -R 65532:65532 data
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# 面板与网关：
+#   - 单端口模式（默认）：http://<主机>:37123 同时提供管理面板与网关
+#     网关入口为 http://<主机>:37123/v1（API Key 在面板「Plugins / 网关 Key」中创建）。
+#   - 分端口模式（可选）：在 .env 设置 AI_TOOLBOX_PANEL_PORT=37124，
+#     取消下方第二个 ports 映射的注释；面板监听 37124，网关仍监听 37123。
+#     只想让面板留在内网时，可改成 "127.0.0.1:37124:37124" 仅绑定宿主回环。
+#
+# 数据卷：
+#   全部状态（SQLite、日志、插件、缓存）都落在 ./data 一个目录里，对应容器内 /data。
+#   容器以非 root 用户 nonroot（uid=65532, gid=65532）运行。如果 ./data 由 Docker
+#   自动创建会归 root 所有，必须先手动创建并 chown：
+#     mkdir -p data && sudo chown -R 65532:65532 data
+#   否则容器会因无法写入数据目录而启动失败。
+#
+# 首次管理员：
+#   默认首次打开面板时在登录页注册管理员（密码至少 8 位）；
+#   无人值守部署可在 .env 中设置 AI_TOOLBOX_ADMIN_USER / AI_TOOLBOX_ADMIN_PASSWORD，
+#   仅在数据库中还没有管理员记录时生效一次。
+
+services:
+  ai-toolbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-toolbox:local
+    container_name: ai-toolbox
+    restart: unless-stopped
+    # 进程内优雅停机预算为 55 秒（停止接收 HTTP → 在途请求/SSE 排空 → 停止网关与
+    # 插件运行时 → 清理临时文件 → SQLite WAL checkpoint），默认 10 秒会被 SIGKILL。
+    stop_grace_period: 65s
+    ports:
+      # 单端口模式：面板 + 网关共用此端口（容器内监听同一个端口）
+      - "${AI_TOOLBOX_GATEWAY_PORT:-37123}:${AI_TOOLBOX_GATEWAY_PORT:-37123}"
+      # 分端口模式示例（取消注释，并在 .env 中设置 AI_TOOLBOX_PANEL_PORT=37124）：
+      # - "${AI_TOOLBOX_PANEL_PORT:-37124}:${AI_TOOLBOX_PANEL_PORT:-37124}"
+      # 仅绑定本机回环的面板端口示例：
+      # - "127.0.0.1:37124:37124"
+    environment:
+      # 报表 / 日志按天切分与定时任务使用的时区
+      TZ: ${TZ:-Asia/Shanghai}
+      # 容器内监听地址：保持 0.0.0.0，否则宿主端口映射无法访问
+      AI_TOOLBOX_HOST: ${AI_TOOLBOX_HOST:-0.0.0.0}
+      AI_TOOLBOX_GATEWAY_PORT: ${AI_TOOLBOX_GATEWAY_PORT:-37123}
+      # 留空 = 单端口模式；设为不同于网关端口的值（如 37124）启用分端口
+      AI_TOOLBOX_PANEL_PORT: ${AI_TOOLBOX_PANEL_PORT:-}
+      AI_TOOLBOX_DATA_DIR: ${AI_TOOLBOX_DATA_DIR:-/data}
+      AI_TOOLBOX_UI_DIR: ${AI_TOOLBOX_UI_DIR:-/app/ui}
+      AI_TOOLBOX_IS_DOCKER: ${AI_TOOLBOX_IS_DOCKER:-1}
+      # 对外访问地址（公网 URL，可带子路径），用于面板展示外部网关端点
+      AI_TOOLBOX_PUBLIC_URL: ${AI_TOOLBOX_PUBLIC_URL:-}
+      # 可信反向代理白名单（逗号分隔 CIDR，例如 "127.0.0.1/32,172.16.0.0/12"）。
+      # 只有来自这些地址的连接才信任 X-Forwarded-For / X-Forwarded-Proto。
+      AI_TOOLBOX_TRUSTED_PROXIES: ${AI_TOOLBOX_TRUSTED_PROXIES:-}
+      # 首次启动播种管理员（仅在数据库还没有管理员记录时生效）
+      AI_TOOLBOX_ADMIN_USER: ${AI_TOOLBOX_ADMIN_USER:-}
+      AI_TOOLBOX_ADMIN_PASSWORD: ${AI_TOOLBOX_ADMIN_PASSWORD:-}
+      AI_TOOLBOX_ADMIN_PASSWORD_HASH: ${AI_TOOLBOX_ADMIN_PASSWORD_HASH:-}
+      # 默认 0（Fail-Closed）：没有启用的 API Key 时拒绝网关请求；仅内网可信环境可设 1
+      AI_TOOLBOX_ALLOW_NO_KEY: ${AI_TOOLBOX_ALLOW_NO_KEY:-0}
+      # 容器内本机 Control API 审批策略：read_only | web_approve | auto_approve
+      AI_TOOLBOX_CONTROL_API_MODE: ${AI_TOOLBOX_CONTROL_API_MODE:-read_only}
+      # 可选：无头凭据加密主密钥（64 位 hex 或 base64 编码的 32 字节）；留空自动生成
+      AI_TOOLBOX_MASTER_KEY: ${AI_TOOLBOX_MASTER_KEY:-}
+    volumes:
+      # SQLite 数据库、日志、插件、缓存、凭据等全部持久化在这个目录
+      - ./data:/data

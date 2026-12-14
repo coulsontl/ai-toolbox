@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 /**
  * Writes the given semver string into tauri/tauri.conf.json's `version`, the
- * same version into the desktop crate (`tauri/Cargo.toml` + `tauri/Cargo.lock`)
- * and into the `aitoolbox` CLI crate (`cli/Cargo.toml` + `cli/Cargo.lock`) so
- * the executable, `app.getVersion()` and the bundled CLI all report the app
- * version.
+ * same version into every Cargo crate that reports the app version:
+ * the desktop crate (`tauri/Cargo.toml` + `tauri/Cargo.lock`), the headless
+ * server crate (`tauri/crates/server/Cargo.toml` + its lock entry), the
+ * internal proc-macro crate (`tauri/crates/rpc-macros/Cargo.toml` + its lock
+ * entry) and the `aitoolbox` CLI crate (`cli/Cargo.toml` + `cli/Cargo.lock`) so
+ * the executable, `app.getVersion()`, `ai-toolbox-server` health/log version
+ * and the bundled CLI all report the app version.
  *
  * Used by the release workflow to inject the rolling beta version right
  * before building, so `env!("CARGO_PKG_VERSION")`, `app.getVersion()`,
@@ -19,14 +22,14 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { updateCargoLockVersion, updateCargoTomlVersion } from './sync-tauri-version.mjs';
+import {
+  VERSION_SYNC_TARGETS,
+  updateCargoLockVersion,
+  updateCargoTomlVersion,
+} from './sync-tauri-version.mjs';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const configPath = path.join(repositoryRoot, 'tauri', 'tauri.conf.json');
-const tauriCargoTomlPath = path.join(repositoryRoot, 'tauri', 'Cargo.toml');
-const tauriCargoLockPath = path.join(repositoryRoot, 'tauri', 'Cargo.lock');
-const cliCargoTomlPath = path.join(repositoryRoot, 'cli', 'Cargo.toml');
-const cliCargoLockPath = path.join(repositoryRoot, 'cli', 'Cargo.lock');
 
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
@@ -74,10 +77,12 @@ async function main() {
   }
   const { previous } = await writeTauriVersion(configPath, version);
   console.log(`tauri.conf.json version: ${previous} -> ${version}`);
-  await writeCrateVersion(tauriCargoTomlPath, tauriCargoLockPath, 'ai-toolbox', version);
-  console.log(`tauri/Cargo.toml + tauri/Cargo.lock version: ${version}`);
-  await writeCrateVersion(cliCargoTomlPath, cliCargoLockPath, 'aitoolbox', version);
-  console.log(`cli/Cargo.toml + cli/Cargo.lock version: ${version}`);
+  for (const target of VERSION_SYNC_TARGETS) {
+    const manifestPath = path.join(repositoryRoot, target.manifestPath);
+    const lockPath = path.join(repositoryRoot, target.lockPath);
+    await writeCrateVersion(manifestPath, lockPath, target.packageName, version);
+    console.log(`${target.manifestPath} + ${target.lockPath} (${target.packageName}) version: ${version}`);
+  }
 }
 
 if (process.argv[1] && process.argv[1].endsWith('set-tauri-version.mjs')) {

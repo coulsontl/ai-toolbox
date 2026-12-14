@@ -1,6 +1,6 @@
 [package]
 name = "ai-toolbox-rpc-macros"
-version = "0.1.0"
+version = "1.2.6"
 description = "Command attribute macro with Tauri and headless JSON-RPC expansion"
 authors = ["you"]
 license = "AGPL-3.0-or-later"

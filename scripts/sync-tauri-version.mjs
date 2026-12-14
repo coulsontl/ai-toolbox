@@ -6,12 +6,37 @@ const currentFilePath = fileURLToPath(import.meta.url);
 const scriptsDirectory = path.dirname(currentFilePath);
 const projectRoot = path.resolve(scriptsDirectory, '..');
 
-const packageJsonPath = path.join(projectRoot, 'package.json');
-const tauriConfigPath = path.join(projectRoot, 'tauri', 'tauri.conf.json');
-const cargoTomlPath = path.join(projectRoot, 'tauri', 'Cargo.toml');
-const cargoLockPath = path.join(projectRoot, 'tauri', 'Cargo.lock');
-const cliCargoTomlPath = path.join(projectRoot, 'cli', 'Cargo.toml');
-const cliCargoLockPath = path.join(projectRoot, 'cli', 'Cargo.lock');
+/**
+ * Every Cargo manifest that must report the app version, together with the
+ * lockfile entry that has to move with it (`cargo build --locked` fails when a
+ * workspace member's version and its Cargo.lock entry disagree).
+ *
+ * `ai-toolbox-server` exposes its `CARGO_PKG_VERSION` in logs and `/health`, so
+ * it ships the same version as the desktop app; `ai-toolbox-rpc-macros` is an
+ * internal workspace member and stays in lockstep for the same reason.
+ */
+export const VERSION_SYNC_TARGETS = [
+  {
+    packageName: 'ai-toolbox',
+    manifestPath: 'tauri/Cargo.toml',
+    lockPath: 'tauri/Cargo.lock',
+  },
+  {
+    packageName: 'ai-toolbox-server',
+    manifestPath: 'tauri/crates/server/Cargo.toml',
+    lockPath: 'tauri/Cargo.lock',
+  },
+  {
+    packageName: 'ai-toolbox-rpc-macros',
+    manifestPath: 'tauri/crates/rpc-macros/Cargo.toml',
+    lockPath: 'tauri/Cargo.lock',
+  },
+  {
+    packageName: 'aitoolbox',
+    manifestPath: 'cli/Cargo.toml',
+    lockPath: 'cli/Cargo.lock',
+  },
+];
 
 function detectLineEnding(fileContent) {
   return fileContent.includes('\r\n') ? '\r\n' : '\n';
@@ -109,7 +134,7 @@ export function updateCargoTomlVersion(cargoTomlContent, tauriVersion) {
     };
   }
 
-  throw new Error('Failed to locate [package].version in tauri/Cargo.toml');
+  throw new Error('Failed to locate [package].version in Cargo.toml');
 }
 
 export function updateCargoLockVersion(cargoLockContent, tauriVersion, packageName = 'ai-toolbox') {
@@ -167,8 +192,9 @@ export function updateCargoLockVersion(cargoLockContent, tauriVersion, packageNa
   throw new Error(`Failed to locate ${packageName} version in the Cargo.lock`);
 }
 
-export async function syncVersionFromTauriConfig() {
-  const tauriConfigContent = await readFile(tauriConfigPath, 'utf8');
+export async function syncVersionFromTauriConfig(root = projectRoot) {
+  const configPath = path.join(root, 'tauri', 'tauri.conf.json');
+  const tauriConfigContent = await readFile(configPath, 'utf8');
   const tauriConfig = JSON.parse(tauriConfigContent);
   const tauriVersion = tauriConfig.version;
 
@@ -176,50 +202,39 @@ export async function syncVersionFromTauriConfig() {
     throw new Error('tauri.conf.json version is missing or invalid');
   }
 
-  const packageJsonContent = await readFile(packageJsonPath, 'utf8');
+  const packageJsonFile = path.join(root, 'package.json');
+  const packageJsonContent = await readFile(packageJsonFile, 'utf8');
   const packageJsonUpdate = updatePackageJsonVersion(packageJsonContent, tauriVersion);
+  let changedFileCount = 0;
   if (packageJsonUpdate.changed) {
-    await writeFile(packageJsonPath, packageJsonUpdate.content, 'utf8');
+    await writeFile(packageJsonFile, packageJsonUpdate.content, 'utf8');
     console.log(`Synced package.json version: ${packageJsonUpdate.previousVersion} -> ${tauriVersion}`);
+    changedFileCount += 1;
   }
 
-  const cargoTomlContent = await readFile(cargoTomlPath, 'utf8');
-  const cargoTomlUpdate = updateCargoTomlVersion(cargoTomlContent, tauriVersion);
-  if (cargoTomlUpdate.changed) {
-    await writeFile(cargoTomlPath, cargoTomlUpdate.content, 'utf8');
-    console.log(`Synced tauri/Cargo.toml version: ${cargoTomlUpdate.previousVersion} -> ${tauriVersion}`);
+  for (const target of VERSION_SYNC_TARGETS) {
+    const manifestFile = path.join(root, target.manifestPath);
+    const manifestContent = await readFile(manifestFile, 'utf8');
+    const manifestUpdate = updateCargoTomlVersion(manifestContent, tauriVersion);
+    if (manifestUpdate.changed) {
+      await writeFile(manifestFile, manifestUpdate.content, 'utf8');
+      console.log(`Synced ${target.manifestPath} version: ${manifestUpdate.previousVersion} -> ${tauriVersion}`);
+      changedFileCount += 1;
+    }
+
+    const lockFile = path.join(root, target.lockPath);
+    const lockContent = await readFile(lockFile, 'utf8');
+    const lockUpdate = updateCargoLockVersion(lockContent, tauriVersion, target.packageName);
+    if (lockUpdate.changed) {
+      await writeFile(lockFile, lockUpdate.content, 'utf8');
+      console.log(
+        `Synced ${target.lockPath} (${target.packageName}) version: ${lockUpdate.previousVersion} -> ${tauriVersion}`,
+      );
+      changedFileCount += 1;
+    }
   }
 
-  const cargoLockContent = await readFile(cargoLockPath, 'utf8');
-  const cargoLockUpdate = updateCargoLockVersion(cargoLockContent, tauriVersion);
-  if (cargoLockUpdate.changed) {
-    await writeFile(cargoLockPath, cargoLockUpdate.content, 'utf8');
-    console.log(`Synced tauri/Cargo.lock version: ${cargoLockUpdate.previousVersion} -> ${tauriVersion}`);
-  }
-
-  // The `aitoolbox` CLI ships inside the installer, so `aitoolbox --version`
-  // must match the desktop app version.
-  const cliCargoTomlContent = await readFile(cliCargoTomlPath, 'utf8');
-  const cliCargoTomlUpdate = updateCargoTomlVersion(cliCargoTomlContent, tauriVersion);
-  if (cliCargoTomlUpdate.changed) {
-    await writeFile(cliCargoTomlPath, cliCargoTomlUpdate.content, 'utf8');
-    console.log(`Synced cli/Cargo.toml version: ${cliCargoTomlUpdate.previousVersion} -> ${tauriVersion}`);
-  }
-
-  const cliCargoLockContent = await readFile(cliCargoLockPath, 'utf8');
-  const cliCargoLockUpdate = updateCargoLockVersion(cliCargoLockContent, tauriVersion, 'aitoolbox');
-  if (cliCargoLockUpdate.changed) {
-    await writeFile(cliCargoLockPath, cliCargoLockUpdate.content, 'utf8');
-    console.log(`Synced cli/Cargo.lock version: ${cliCargoLockUpdate.previousVersion} -> ${tauriVersion}`);
-  }
-
-  if (
-    !packageJsonUpdate.changed &&
-    !cargoTomlUpdate.changed &&
-    !cargoLockUpdate.changed &&
-    !cliCargoTomlUpdate.changed &&
-    !cliCargoLockUpdate.changed
-  ) {
+  if (changedFileCount === 0) {
     console.log(`Versions already in sync: ${tauriVersion}`);
   }
 }

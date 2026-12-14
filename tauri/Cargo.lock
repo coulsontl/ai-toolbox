@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "ai-toolbox-rpc-macros"
-version = "0.1.0"
+version = "1.2.6"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
