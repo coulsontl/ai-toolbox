@@ -65,7 +65,10 @@ sequenceDiagram
 - **`TARGET_SCHEMA_VERSION` 是全局单调游标，分叉期间极易撞号且双向静默**：在 worktree/分支上新增迁移时，若分叉之后 `main` 也推了迁移，两边可能选中同一个 `vN`。此时 `run_all` 的 `if current_version < N` 对**已经把版本号推上去的库**永不成立——你新加的表/列一张也不会建，且不报任何错；反过来，如果你改写了 main 那一段，全新库则会**永久缺少 main 的列**，在别人的功能上造成回归。写迁移前必须 `git log --oneline $(git merge-base HEAD main)..main -- tauri/src/db/migrations.rs` 确认 main 这期间有没有动版本号，新版本号取 `max(分叉点, main 当前) + 1`。撞号时把 main 那一段**逐字还原**，自己的内容顺延到更高版本号，不要合并进同一个 `migrate_vN`。回归用例必须从「`user_version` 已是旧迁移版本、但缺新表/新列」的真实形状起步（`v32_migration_adds_workbuddy_tables_to_an_already_v31_database`）；把版本号降回去再跑是假通过。
 - **迁移前快照只对真实文件库做**：`in_memory_for_test` / `initialize_connection` 不产生快照；文件库在 `0 < user_version < TARGET` 时写到 `<db 目录>/sqlite-migration-backups/`，写不出来就阻断升级（错误信息里带 from/to 版本）。
 - **`change_hook` 目前只在测试里用**：`install_change_recorder` 记录 `(action, database, table, row_id)`，但生产启动路径没有安装它——**DB 层不发任何 Tauri 事件**。需要「改完通知前端」的模块必须自己 `emit`（如 `config-changed`），不要假设写库会触发同步或缓存失效。
-- **`backup::backup_to_path` 是唯一的安全拷贝入口**（先 `wal_checkpoint(TRUNCATE)` 再 `conn.backup`）：迁移前快照、备份 zip、恢复前回滚点都用它，不要另写 `conn.backup` 直调。`vacuum` 目前没有生产调用点。
+- **SQLite 快照与自动收缩入口**：
+  - `backup::backup_to_path` 保留「先 `wal_checkpoint(TRUNCATE)` 再 `conn.backup`」语义，用于迁移前快照、恢复前安全回滚点、会话导入前备份等需要完整旧态的场景；不要在业务代码里另写 `conn.backup` 直调。
+  - `backup::backup_compact_to_path` 用于用户备份 zip 的 `sqlite/ai-toolbox.db` 快照：先 `wal_checkpoint(TRUNCATE)`，目标文件已存在则先删除（忽略 `NotFound`，`VACUUM INTO` 要求目标不存在），再执行 `VACUUM INTO ?1`，导出的快照不含 freelist 空闲页；目标路径必须是 UTF-8，失败信息带路径。恢复前安全回滚点继续使用 `backup_to_path`。
+  - `backup::vacuum_if_bloated` 在 `initialize_connection_inner` 的 `quick_check` 之后执行，且仅当 `db_path_for_migration_backup.is_some()`（真实文件库；内存库跳过）：默认阈值为 freelist ≥ 16 MiB 且占页数 ≥ 25%（`vacuum_if_bloated_with_thresholds` 为可测内部入口）。命中后执行 `vacuum` + `wal_checkpoint(TRUNCATE)`，返回 `(before_bytes, after_bytes)` 并记 `info!`；失败只记 `warn!`，绝不阻断数据库打开和启动。`vacuum` 目前只由该自动收缩路径调用。
 - **模型定价 seed 只增不改**：缓存文件、内置资源、远端同步一律 `INSERT OR IGNORE`，绝不覆盖用户改过的行；缓存文件解析失败只 `warn` 并跳过（不阻断启动）；远端同步成功后用 tmp + rename 写缓存。`set_cache_dir` 是 `OnceLock`，只能在启动时设置一次。唯一例外是 `repair_known_outdated_pricing`：它只修正内置默认价变更过的行，且要求四列仍精确等于旧默认值，用户手改过的行不受影响；改默认价必须同时维护 `PRICING_REPAIRS`。
 - **同步 DB 调用不能进 async 热路径**：`with_conn` 闭包持有全局锁，长闭包会卡住整个运行时；async 上下文读设置用 `settings::store::load_settings_from_sqlite_state_async`（内部 `spawn_blocking`），新增同类 helper 照此办理。
 - `db_create` 生成 32 位 hex id 并回读一次记录；需要指定 id 时用固定约定（`settings/app`、`*_common_config/common`）或 `coding::db_id::db_new_id`。
@@ -74,7 +77,7 @@ sequenceDiagram
 
 - 被全仓依赖：业务模块通过 `db::helpers` + `db::schema::DbTable` 读写，通过 `db::SqliteDbState`（`lib.rs` re-export）拿连接。
 - 对外契约：JSONB 记录形状与 `id`/`created_at`/`updated_at` 注入语义、`DbTable` 枚举与它的作用域语义（新增表必须同时进 `ALL_TABLES`）、`TARGET_SCHEMA_VERSION` 与迁移函数顺序、`AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW` 前缀。
-- 被 `settings/backup` 依赖：打包用 `backup_to_path` + `migrations::get_user_version`，恢复用「原地 `conn.restore` → 同连接 `run_all` 迁移 → 失败回滚」。
+- 被 `settings/backup` 依赖：用户备份 zip 打包用 `backup_compact_to_path` + `migrations::get_user_version`（恢复前安全回滚点、迁移前快照与会话使用量重建前备份仍用 `backup_to_path`），恢复用「原地 `conn.restore` → 同连接 `run_all` 迁移 → 失败回滚」。
 - 新增**表**：`DbTable` + `ALL_TABLES` + 一个新的 `migrate_vN`（建表 + `create_json_index`）；只加普通业务字段不需要迁移。
 - 新增一个 **CLI**：只在 `schema::Cli` 里加一行，**不建表、不写迁移**。这是 v33/v34 合并的目的——`cli_provider` / `cli_official_account` / `cli_config` 三张表以 `cli_key` 承载所有 CLI。
 - 新增一种 **CLI 专属数据**：在 `schema::CliConfigKind` 加一行，落在 `cli_config`，**不建 CLI 独立表**。v34 起收藏列表、workspace roots 也走这条路径；任何直接写物理表名的原生 SQL 都要同步改成带 `cli_key` / `kind` 谓词的 `cli_config` 查询。

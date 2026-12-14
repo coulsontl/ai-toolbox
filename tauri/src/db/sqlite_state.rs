@@ -126,6 +126,22 @@ fn initialize_connection_inner(
         );
     }
     health::quick_check(conn)?;
+    if db_path_for_migration_backup.is_some() {
+        match backup::vacuum_if_bloated(conn) {
+            Ok(Some((before_bytes, after_bytes))) => {
+                log::info!(
+                    "[SQLite] Auto-vacuumed bloated database: {} -> {} bytes (reclaimed {} bytes)",
+                    before_bytes,
+                    after_bytes,
+                    before_bytes.saturating_sub(after_bytes)
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("[SQLite] Auto-vacuum check failed (continuing startup): {error}");
+            }
+        }
+    }
     Ok(())
 }
 

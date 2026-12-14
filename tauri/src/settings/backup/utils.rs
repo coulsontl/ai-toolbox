@@ -45,7 +45,7 @@ pub fn add_sqlite_database_snapshot_to_zip<W: Write + Seek>(
     ));
 
     let backup_result = sqlite_state.with_conn(|conn| {
-        crate::db::backup::backup_to_path(conn, &temp_path)
+        crate::db::backup::backup_compact_to_path(conn, &temp_path)
             .map(|_| ())
             .map_err(|error| format!("Failed to create SQLite backup snapshot: {error}"))
     });
@@ -55,10 +55,13 @@ pub fn add_sqlite_database_snapshot_to_zip<W: Write + Seek>(
         return Err(error);
     }
 
-    zip.add_directory("sqlite/", options)
-        .map_err(|error| format!("Failed to add sqlite directory to backup zip: {error}"))?;
-    add_path_to_zip(zip, &temp_path, SQLITE_BACKUP_ZIP_PATH, options)?;
+    let write_result = (|| -> Result<(), String> {
+        zip.add_directory("sqlite/", options)
+            .map_err(|error| format!("Failed to add sqlite directory to backup zip: {error}"))?;
+        add_path_to_zip(zip, &temp_path, SQLITE_BACKUP_ZIP_PATH, options)
+    })();
     let _ = std::fs::remove_file(&temp_path);
+    write_result?;
 
     let manifest = build_db_manifest("sqlite", i64::from(schema_version));
     add_text_to_zip(
@@ -4189,6 +4192,53 @@ async fn write_external_configs_to_backup_zip<W: Write + Seek>(
     Ok(())
 }
 
+fn write_skills_dir_to_zip<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    skills_dir: &Path,
+    options: SimpleFileOptions,
+) -> Result<(), String> {
+    zip.add_directory("skills/", options)
+        .map_err(|e| format!("Failed to add skills directory: {}", e))?;
+
+    let staging_prefix = crate::coding::skills::installer::SKILL_UPDATE_STAGING_PREFIX;
+    for entry in WalkDir::new(skills_dir).into_iter().filter_entry(|entry| {
+        let file_type = entry.file_type();
+        !(entry.depth() == 1
+            && (file_type.is_dir() || file_type.is_symlink())
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(staging_prefix))
+    }) {
+        let entry = entry.map_err(|e| format!("Failed to read skills entry: {}", e))?;
+        let path = entry.path();
+        let relative_path = path
+            .strip_prefix(skills_dir)
+            .map_err(|e| format!("Failed to get relative path: {}", e))?;
+
+        if path.is_file() {
+            // Skip system files
+            if let Some(file_name) = path.file_name() {
+                let name_str = file_name.to_string_lossy();
+                if name_str == ".DS_Store" || name_str.starts_with("._") {
+                    continue;
+                }
+            }
+
+            let relative_str = relative_path.to_string_lossy().replace('\\', "/");
+            let name = format!("skills/{}", relative_str);
+            add_file_to_zip(zip, path, &name, options)?;
+        } else if path.is_dir() && !relative_path.as_os_str().is_empty() {
+            let relative_str = relative_path.to_string_lossy().replace('\\', "/");
+            let name = format!("skills/{}/", relative_str);
+            zip.add_directory(name, options)
+                .map_err(|e| format!("Failed to add skills subdirectory: {}", e))?;
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
     zip: &mut ZipWriter<W>,
     app_handle: &tauri::AppHandle,
@@ -4280,35 +4330,7 @@ pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
     // Backup skills directory if exists
     let skills_dir = get_skills_dir(app_handle)?;
     if skills_dir.exists() {
-        zip.add_directory("skills/", options)
-            .map_err(|e| format!("Failed to add skills directory: {}", e))?;
-
-        for entry in WalkDir::new(&skills_dir) {
-            let entry = entry.map_err(|e| format!("Failed to read skills entry: {}", e))?;
-            let path = entry.path();
-            let relative_path = path
-                .strip_prefix(&skills_dir)
-                .map_err(|e| format!("Failed to get relative path: {}", e))?;
-
-            if path.is_file() {
-                // Skip system files
-                if let Some(file_name) = path.file_name() {
-                    let name_str = file_name.to_string_lossy();
-                    if name_str == ".DS_Store" || name_str.starts_with("._") {
-                        continue;
-                    }
-                }
-
-                let relative_str = relative_path.to_string_lossy().replace('\\', "/");
-                let name = format!("skills/{}", relative_str);
-                add_file_to_zip(zip, path, &name, options)?;
-            } else if path.is_dir() && !relative_path.as_os_str().is_empty() {
-                let relative_str = relative_path.to_string_lossy().replace('\\', "/");
-                let name = format!("skills/{}/", relative_str);
-                zip.add_directory(name, options)
-                    .map_err(|e| format!("Failed to add skills subdirectory: {}", e))?;
-            }
-        }
+        write_skills_dir_to_zip(zip, &skills_dir, options)?;
     }
 
     if include_image_assets {
@@ -4401,7 +4423,7 @@ mod tests {
         should_exclude_from_backup, should_filter_external_config_entry,
         should_reapply_applied_runtime, should_skip_external_config_on_restore,
         should_use_backup_root_overrides, should_use_root_override_for_tool,
-        CUSTOM_BACKUP_MANIFEST_PATH, SQLITE_BACKUP_ZIP_PATH,
+        write_skills_dir_to_zip, CUSTOM_BACKUP_MANIFEST_PATH, SQLITE_BACKUP_ZIP_PATH,
     };
     // Used by unix-only permission hardening tests.
     #[cfg(unix)]
@@ -6346,5 +6368,70 @@ mod tests {
         clear_restored_cli_custom_roots(&sqlite_state)?;
 
         Ok(())
+    }
+
+    #[test]
+    fn skills_zip_excludes_top_level_update_staging_dirs() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let skills_dir = temp_dir.path().join("skills");
+        let normal_skill_dir = skills_dir.join("my-skill");
+        fs::create_dir_all(&normal_skill_dir).expect("create normal skill");
+        fs::write(normal_skill_dir.join("SKILL.md"), "# My Skill\n").expect("write skill");
+        fs::write(normal_skill_dir.join(".DS_Store"), "skip").expect("write .DS_Store");
+        fs::write(normal_skill_dir.join("._resource"), "skip").expect("write AppleDouble file");
+        let nested_staging_dir = normal_skill_dir.join(".skills-update-nested");
+        fs::create_dir_all(&nested_staging_dir).expect("create nested staging dir");
+        fs::write(nested_staging_dir.join("keep.txt"), "keep").expect("write nested staging file");
+        fs::write(skills_dir.join(".skills-update-note.txt"), "keep note")
+            .expect("write top-level staging-named file");
+
+        let staging_dir = skills_dir.join(".skills-update-test-uuid");
+        fs::create_dir_all(staging_dir.join("nested")).expect("create staging dir");
+        fs::write(staging_dir.join("nested").join("foo.txt"), "stale").expect("write staging file");
+        fs::write(staging_dir.join("root.txt"), "stale").expect("write root staging file");
+
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buffer);
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            write_skills_dir_to_zip(&mut zip, &skills_dir, options).expect("write skills to zip");
+            zip.finish().expect("finish zip");
+        }
+
+        let mut archive =
+            ZipArchive::new(Cursor::new(buffer.into_inner())).expect("open backup zip");
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .expect("read zip entry")
+                    .name()
+                    .to_string()
+            })
+            .collect();
+
+        assert!(names.iter().any(|name| name == "skills/my-skill/SKILL.md"));
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "skills/my-skill/.skills-update-nested/keep.txt"),
+            "nested staging-named directories must be preserved: {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "skills/.skills-update-note.txt"),
+            "top-level staging-named files must be preserved: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains(".skills-update-test-uuid")),
+            "staging dir entries must be excluded: {names:?}"
+        );
+        assert!(!names
+            .iter()
+            .any(|name| name.ends_with(".DS_Store") || name.ends_with("._resource")));
     }
 }

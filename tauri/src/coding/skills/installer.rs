@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -26,6 +28,181 @@ use super::tool_adapters::{
 use super::types::{now_ms, GitSkillCandidate, InstallResult, Skill, UpdateResult};
 use crate::http_client;
 use crate::SqliteDbState;
+
+pub const SKILL_UPDATE_STAGING_PREFIX: &str = ".skills-update-";
+
+static ACTIVE_STAGING_DIR_NAMES: OnceLock<Mutex<HashSet<OsString>>> = OnceLock::new();
+
+fn active_staging_dir_names() -> &'static Mutex<HashSet<OsString>> {
+    ACTIVE_STAGING_DIR_NAMES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_active_staging_dir_name(path: &Path) {
+    if let Some(name) = path.file_name() {
+        active_staging_dir_names()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(name.to_os_string());
+    }
+}
+
+fn unregister_active_staging_dir_name(path: &Path) {
+    if let Some(name) = path.file_name() {
+        active_staging_dir_names()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(name);
+    }
+}
+
+fn is_active_staging_dir_name(name: &OsStr) -> bool {
+    active_staging_dir_names()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(name)
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    if metadata.file_type().is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
+fn remove_dir_all_with_retry(path: &Path) -> std::io::Result<()> {
+    const RETRY_DELAYS_MS: [u64; 3] = [100, 200, 400];
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    clear_readonly_recursive(path);
+                }
+                if attempt >= RETRY_DELAYS_MS.len() {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+struct StagingDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        register_active_staging_dir_name(&path);
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(path) = self.path.take() {
+            unregister_active_staging_dir_name(&path);
+        }
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            if let Err(error) = remove_dir_all_with_retry(&path) {
+                log::warn!(
+                    "[update] failed to remove staging dir {:?}: {}",
+                    path,
+                    error
+                );
+            }
+            unregister_active_staging_dir_name(&path);
+        }
+    }
+}
+
+pub fn cleanup_stale_update_staging_dirs(central_dir: &Path) -> usize {
+    if !central_dir.exists() {
+        return 0;
+    }
+    let entries = match std::fs::read_dir(central_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!(
+                "[skills] failed to read central repo dir {:?}: {}",
+                central_dir,
+                error
+            );
+            return 0;
+        }
+    };
+
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                log::warn!(
+                    "[skills] failed to read entry in central repo dir {:?}: {}",
+                    central_dir,
+                    error
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if is_active_staging_dir_name(&name) {
+            continue;
+        }
+        if !name
+            .to_string_lossy()
+            .starts_with(SKILL_UPDATE_STAGING_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                log::warn!(
+                    "[skills] failed to inspect stale staging path {:?}: {}",
+                    path,
+                    error
+                );
+                continue;
+            }
+        }
+        match remove_dir_all_with_retry(&path) {
+            Ok(()) => {
+                removed += 1;
+            }
+            Err(error) => {
+                log::warn!(
+                    "[skills] failed to remove stale staging dir {:?}: {}",
+                    path,
+                    error
+                );
+            }
+        }
+    }
+    removed
+}
 
 /// Validate a user-supplied custom skill alias name.
 pub fn validate_custom_skill_name(raw: &str) -> Result<String> {
@@ -612,7 +789,9 @@ pub async fn update_managed_skill_from_source(
     let now = now_ms();
 
     // Build new content in a staging dir
-    let staging_dir = central_parent.join(format!(".skills-update-{}", Uuid::new_v4()));
+    let staging_dir =
+        central_parent.join(format!("{}{}", SKILL_UPDATE_STAGING_PREFIX, Uuid::new_v4()));
+    let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
     if staging_dir.exists() {
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
@@ -657,10 +836,7 @@ pub async fn update_managed_skill_from_source(
         anyhow::bail!("unsupported source_type for update: {}", record.source_type);
     }
 
-    if let Err(err) = sync_skill_md_name_to_record(&staging_dir, &record.name) {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err(err);
-    }
+    sync_skill_md_name_to_record(&staging_dir, &record.name)?;
 
     // Skip the swap when the staged content is identical to what is already in
     // the central repo: an update pass must not rewrite the directory (and
@@ -671,7 +847,6 @@ pub async fn update_managed_skill_from_source(
     let staged_hash = compute_content_hash(&staging_dir);
     let current_hash = compute_content_hash(&central_path);
     if staged_hash.is_some() && staged_hash == current_hash {
-        let _ = std::fs::remove_dir_all(&staging_dir);
         log::debug!(
             "[update] content unchanged, skipping swap for '{}'",
             record.name
@@ -728,11 +903,15 @@ pub async fn update_managed_skill_from_source(
     // Swap: remove old dir and rename staging into place
     std::fs::remove_dir_all(&central_path)
         .with_context(|| format!("failed to remove old central dir {:?}", central_path))?;
-    if let Err(err) = std::fs::rename(&staging_dir, &central_path) {
-        copy_dir_recursive(&staging_dir, &central_path)
-            .with_context(|| format!("fallback copy {:?} -> {:?}", staging_dir, central_path))?;
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        log::warn!("[update] rename warning: {}", err);
+    match std::fs::rename(&staging_dir, &central_path) {
+        Ok(()) => staging_guard.disarm(),
+        Err(err) => {
+            copy_dir_recursive(&staging_dir, &central_path).with_context(|| {
+                format!("fallback copy {:?} -> {:?}", staging_dir, central_path)
+            })?;
+            drop(staging_guard);
+            log::warn!("[update] rename warning: {}", err);
+        }
     }
 
     let content_hash = compute_content_hash(&central_path);
@@ -1488,5 +1667,151 @@ mod tests {
                 .as_deref(),
             Some("review-team-b")
         );
+    }
+
+    #[test]
+    fn cleanup_stale_update_staging_dirs_removes_only_staging_dirs() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let central_dir = temp.path().join("central");
+        let normal_skill = central_dir.join("my-skill");
+        std::fs::create_dir_all(&normal_skill).expect("create normal skill");
+        std::fs::write(normal_skill.join("SKILL.md"), "# My Skill\n").expect("write skill");
+
+        let stale_staging = central_dir.join(format!("{}test-uuid", SKILL_UPDATE_STAGING_PREFIX));
+        std::fs::create_dir_all(stale_staging.join("nested")).expect("create staging dir");
+        std::fs::write(stale_staging.join("nested").join("foo.txt"), "stale")
+            .expect("write staging file");
+
+        let staging_named_file = central_dir.join(format!("{}.txt", SKILL_UPDATE_STAGING_PREFIX));
+        std::fs::write(&staging_named_file, "keep file").expect("write staging-named file");
+        let hidden_dir = central_dir.join(".other-hidden");
+        std::fs::create_dir_all(&hidden_dir).expect("create hidden dir");
+        std::fs::write(hidden_dir.join("marker.txt"), "keep").expect("write hidden file");
+        let hidden_file = central_dir.join(".DS_Store");
+        std::fs::write(&hidden_file, "keep").expect("write hidden file");
+
+        assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 1);
+        assert!(!stale_staging.exists());
+        assert!(normal_skill.join("SKILL.md").is_file());
+        assert!(staging_named_file.is_file());
+        assert!(hidden_dir.join("marker.txt").is_file());
+        assert!(hidden_file.is_file());
+        assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 0);
+        assert_eq!(
+            cleanup_stale_update_staging_dirs(&temp.path().join("missing")),
+            0
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_update_staging_dirs_does_not_follow_directory_symlinks() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let central_dir = temp.path().join("central");
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(&central_dir).expect("create central dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+        std::fs::write(outside_dir.join("precious.txt"), "keep").expect("write outside file");
+
+        let link_path = central_dir.join(format!("{}symlink-uuid", SKILL_UPDATE_STAGING_PREFIX));
+        #[cfg(unix)]
+        let link_result = std::os::unix::fs::symlink(&outside_dir, &link_path);
+        #[cfg(windows)]
+        let link_result = std::os::windows::fs::symlink_dir(&outside_dir, &link_path);
+        #[cfg(not(any(unix, windows)))]
+        let link_result: std::io::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks unsupported on this platform",
+        ));
+
+        if link_result.is_err() {
+            // Windows without symlink privileges cannot create the link; the
+            // direct-child directory/file boundary is covered by the previous test.
+            return;
+        }
+
+        assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 0);
+        assert!(outside_dir.join("precious.txt").is_file());
+        assert!(std::fs::symlink_metadata(&link_path)
+            .expect("metadata of symlink")
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn staging_dir_guard_removes_dir_on_drop_unless_disarmed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+
+        let dropped_path = temp.path().join("drop-me");
+        std::fs::create_dir_all(&dropped_path).expect("create dropped staging dir");
+        std::fs::write(dropped_path.join("file.txt"), "stale").expect("write file");
+        {
+            let _guard = StagingDirGuard::new(dropped_path.clone());
+        }
+        assert!(!dropped_path.exists());
+
+        let kept_path = temp.path().join("keep-me");
+        std::fs::create_dir_all(&kept_path).expect("create kept staging dir");
+        {
+            let mut guard = StagingDirGuard::new(kept_path.clone());
+            guard.disarm();
+        }
+        assert!(kept_path.is_dir());
+    }
+
+    #[test]
+    fn cleanup_stale_update_staging_dirs_skips_active_guards() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let central_dir = temp.path().join("central");
+        let active_staging = central_dir.join(".skills-update-active");
+        let stale_staging = central_dir.join(".skills-update-stale");
+        std::fs::create_dir_all(&active_staging).expect("create active staging dir");
+        std::fs::write(active_staging.join("in-progress.txt"), "active")
+            .expect("write active file");
+        std::fs::create_dir_all(&stale_staging).expect("create stale staging dir");
+        std::fs::write(stale_staging.join("stale.txt"), "stale").expect("write stale file");
+
+        let _active_guard = StagingDirGuard::new(active_staging.clone());
+
+        assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 1);
+        assert!(active_staging.join("in-progress.txt").is_file());
+        assert!(!stale_staging.exists());
+    }
+
+    #[test]
+    fn cleanup_stale_update_staging_dirs_removes_readonly_files() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let central_dir = temp.path().join("central");
+        let staging_dir = central_dir.join(format!("{}readonly-uuid", SKILL_UPDATE_STAGING_PREFIX));
+        std::fs::create_dir_all(&staging_dir).expect("create staging dir");
+        let readonly_file = staging_dir.join("readonly.txt");
+        std::fs::write(&readonly_file, "readonly").expect("write readonly file");
+        let mut permissions = std::fs::metadata(&readonly_file)
+            .expect("readonly metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&readonly_file, permissions).expect("mark readonly");
+
+        assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 1);
+        assert!(!staging_dir.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_stale_update_staging_dirs_does_not_follow_ntfs_junctions() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let central_dir = temp.path().join("central");
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(&central_dir).expect("create central dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+        std::fs::write(outside_dir.join("precious.txt"), "keep").expect("write outside file");
+
+        let junction_path =
+            central_dir.join(format!("{}junction-uuid", SKILL_UPDATE_STAGING_PREFIX));
+        junction::create(&outside_dir, &junction_path).expect("create junction");
+
+        assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 0);
+        assert!(outside_dir.join("precious.txt").is_file());
+        assert!(std::fs::symlink_metadata(&junction_path).is_ok());
+        assert!(junction::exists(&junction_path).unwrap_or(false));
     }
 }

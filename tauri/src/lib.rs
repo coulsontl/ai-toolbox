@@ -2070,6 +2070,40 @@ pub fn run() {
                     // Initial delay before first cleanup
                     tokio::time::sleep(Duration::from_secs(5)).await;
 
+                    // One-time startup cleanup of stale skill update staging dirs.
+                    let cleanup_app = app_clone.clone();
+                    match tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                        let db_state = cleanup_app.state::<crate::SqliteDbState>();
+                        let central_dir =
+                            coding::skills::central_repo::resolve_central_repo_path_sync(
+                                &cleanup_app,
+                                &db_state,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        Ok(coding::skills::installer::cleanup_stale_update_staging_dirs(
+                            &central_dir,
+                        ))
+                    })
+                    .await
+                    {
+                        Ok(Ok(removed)) if removed > 0 => {
+                            info!(
+                                "Skills startup cleanup: removed {} stale update staging dir(s)",
+                                removed
+                            );
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            warn!(
+                                "Skills startup cleanup skipped: failed to resolve central repo path: {}",
+                                error
+                            );
+                        }
+                        Err(error) => {
+                            warn!("Skills startup cleanup task failed: {}", error);
+                        }
+                    }
+
                     loop {
                         let db_state = app_clone.state::<crate::SqliteDbState>();
                         let days =

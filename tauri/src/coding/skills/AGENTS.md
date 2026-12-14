@@ -416,7 +416,8 @@ skills-git-cache/
    - 获取父目录用于临时目录
 
 3. **创建临时目录**
-   - 目录名：`.skills-update-{uuid}`
+   - 目录名：`{SKILL_UPDATE_STAGING_PREFIX}{uuid}`（前缀 `.skills-update-`）
+   - 用 `StagingDirGuard` RAII 托管：任何提前 `?` 返回、哈希一致提前返回或失败都会在 Drop 时调用 `remove_dir_all_with_retry` 清理 staging 目录（最多 3 次退避重试，间隔 100ms / 200ms / 400ms，`NotFound` 视为成功）；仅在 `rename` 成功时 `disarm`，rename 失败走 fallback copy 成功后显式 `drop` 清理
    - 用于构建新内容，避免更新失败导致数据丢失
 
 4. **根据 source_type 拉取内容**
@@ -434,8 +435,8 @@ skills-git-cache/
 
 5. **替换中央仓库内容**
    - 删除原 central_path 目录
-   - 尝试 rename 临时目录到 central_path
-   - 如果 rename 失败（跨分区），使用 copy + delete
+   - 尝试 rename 临时目录到 central_path；成功时调用 `staging_guard.disarm()` 转移所有权给正式目录
+   - 如果 rename 失败（跨分区），使用 copy + delete，完成后 `drop(staging_guard)` 清理残留临时目录（删除失败仅 `log::warn!`）
 
 6. **计算新的内容哈希**
    - 对更新后的目录计算哈希
@@ -482,6 +483,8 @@ skills-git-cache/
 - **Gotcha：** `skills_set_auto_update` 保存前必须校验 cron 可解析，避免 enabled 状态下持久化坏表达式；`skills_preview_auto_update_schedule` 的 count 钳制 1..=100（默认 10）。
 
 **更新替换前保护（installer::update_managed_skill_from_source）：** staging 构建完成后先调用 `sync_skill_md_name_to_record(&staging_dir, &record.name)` 将 `SKILL.md` frontmatter `name:` 对齐为当前 `record.name`（确保起过别名的 Skill 更新后仍保留别名，且上游无变更时不因原始 `name:` 不同而破坏哈希一致性），再与现有 central 目录做内容哈希比对，哈希一致直接跳过 swap：不重写目录、不重同步工具（`updated_targets` 为空），但仍然 `upsert_skill` 刷新 DB 行的 `updated_at`、把新拉的 git `source_revision` 落库、并归一 `status="ok"`，使该路径与其余三个刷新入口统一为「成功即改时间、失败不写库」；`central_path` 顺手 `to_relative_central_path` 归一。避免定时任务每次 tick 无谓重写目录、也避免"源内容未变"仍覆盖 mtime。哈希不一致需要替换时，先把旧 central 内容复制到 `{app_data}/skills-backup/{skill_id}-{ts}`（每 skill 保留最新 5 份）再删除重建；用户经 symlink 工具目录直接改写的 central 内容因此可恢复，备份失败只 warn 不阻断更新。
+
+**`.skills-update-*` 清理机制：** 正常更新由 `StagingDirGuard` 在未 disarm 时 Drop 调用 `remove_dir_all_with_retry` 清理，失败只 `log::warn!`。进程内活跃的 `StagingDirGuard` 会将目录名登记到活跃集合，启动一次性清扫会跳过活跃集合中的目录，避免与启动初期手动触发的更新竞态。历史遗留目录由启动时的一次性清扫处理：`lib.rs` 在启动延迟 5 秒后、进入每小时 Git cache 清理 `loop` **之前** 解析中央仓库路径并 `spawn_blocking` 调用 `installer::cleanup_stale_update_staging_dirs`。该函数只扫描中央仓库的直接子项，仅删除文件名以 `SKILL_UPDATE_STAGING_PREFIX`（`.skills-update-`）开头且 `symlink_metadata(&path).file_type().is_dir()` 为真实目录的项，绝不跟随 symlink；成功计数并在删除数 > 0 时 `info!`，路径解析或任务失败只 `warn!`，不影响后续 Git cache 清理。**该清理只在启动时执行一次，不要放进每小时循环。** 用户备份打包 `skills/` 时也会剪枝顶层 `.skills-update-*` 目录（见 settings/backup）。
 
 ### 4.6.2 自动发现与分发（issue #446）
 
