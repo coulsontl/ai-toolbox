@@ -45,6 +45,9 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useAppStore, useSettingsStore } from '@/stores';
+import { useRuntimeStore } from '@/stores/runtimeStore';
+import { AdminAccountSection } from '@/features/auth';
+import InlineNotice from '@/components/common/InlineNotice';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
@@ -325,6 +328,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setRightToolbarOrder,
   } = useSettingsStore();
   const { subTabs: pluginCustomSubTabs } = usePluginCustomTabs();
+  const { capabilities } = useRuntimeStore();
 
   const isWindows = React.useMemo(() => platform() === 'windows', []);
   const isLinux = React.useMemo(() => platform() === 'linux', []);
@@ -428,7 +432,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   // Auto check for updates on mount
   React.useEffect(() => {
-    if (autoCheckUpdate) {
+    if (autoCheckUpdate && capabilities.supportsDesktopUpdater) {
       handleCheckUpdate(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -537,6 +541,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   };
 
   const handleCheckUpdate = async (silent = false) => {
+    if (!capabilities.supportsDesktopUpdater) {
+      return;
+    }
     if (!silent && isCustomUpdateMirror) {
       const committed = await commitCustomUpdateMirror();
       if (!committed) {
@@ -1061,6 +1068,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   };
 
   const handleOpenDataDir = async () => {
+    if (!capabilities.supportsLocalFolderReveal) {
+      return;
+    }
     try {
       await openAppDataDir();
     } catch (error) {
@@ -1218,6 +1228,13 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     [isWindows, rightToolbarOrder],
   );
   const visibleRightTabs = orderedRightTabs.filter((key) => visibleTabs.includes(key));
+  const supportedRightTabs = orderedRightTabs.filter((key) => {
+    if (key === 'wsl') return capabilities.supportsWsl;
+    if (key === 'miniBrowser') return capabilities.supportsMiniBrowser;
+    return true;
+  });
+  const supportedVisibleRightTabs = visibleRightTabs.filter((key) =>
+    supportedRightTabs.includes(key));
 
   const [reorderMode, setReorderMode] = React.useState(false);
 
@@ -1375,73 +1392,94 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             style={{ width: 160 }}
           />
         </div>
-        {isLinux && <LinuxRenderingSetting />}
+        {isLinux && capabilities.runtimeMode === 'desktop' && <LinuxRenderingSetting />}
       </div>
 
-      <Divider />
+      {(capabilities.supportsAutoLaunch || capabilities.supportsTray || capabilities.supportsKeepAwake) && (
+        <>
+          <Divider />
 
-      {/* Window Settings */}
-      <SectionTitle icon={<DesktopOutlined style={{ color: '#13c2c2' }} />} title={t('settings.cards.window')} />
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 16 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.window.launchOnStartup')}</Text>
-          <Switch
-            checked={launchOnStartup}
-            onChange={setLaunchOnStartup}
-          />
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.window.startMinimized')}</Text>
-          <Switch
-            checked={startMinimized}
-            disabled={!launchOnStartup}
-            onChange={setStartMinimized}
-          />
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.window.startLightweight')}</Text>
-          <Switch
-            checked={startLightweight}
-            onChange={setStartLightweight}
-          />
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.window.minimizeToTrayOnClose')}</Text>
-          <Switch
-            checked={minimizeToTrayOnClose}
-            onChange={setMinimizeToTrayOnClose}
-          />
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.window.lightweightOnClose')}</Text>
-          <Switch
-            checked={lightweightOnClose}
-            disabled={!minimizeToTrayOnClose}
-            onChange={setLightweightOnClose}
-          />
-        </div>
-        <div className={styles.keepAwakeRow}>
-          <div className={styles.keepAwakeContent}>
-            <Text>{t('settings.window.keepComputerAwake')}</Text>
-            <Text type="secondary" className={styles.keepAwakeHint}>
-              {t('settings.window.keepComputerAwakeDesc')}
-            </Text>
-            {keepComputerAwakeError && (
-              <Text type="danger" className={styles.keepAwakeHint} role="alert" id="keep-awake-error">
-                {t('settings.window.keepComputerAwakeFailed', { error: keepComputerAwakeError })}
-              </Text>
+          {/* Window Settings */}
+          <SectionTitle icon={<DesktopOutlined style={{ color: '#13c2c2' }} />} title={t('settings.cards.window')} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 16 }}>
+            {capabilities.supportsAutoLaunch && (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text>{t('settings.window.launchOnStartup')}</Text>
+                  <Switch
+                    checked={launchOnStartup}
+                    onChange={setLaunchOnStartup}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text>{t('settings.window.startMinimized')}</Text>
+                  <Switch
+                    checked={startMinimized}
+                    disabled={!launchOnStartup}
+                    onChange={setStartMinimized}
+                  />
+                </div>
+              </>
+            )}
+            {capabilities.supportsTray && (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text>{t('settings.window.startLightweight')}</Text>
+                  <Switch
+                    checked={startLightweight}
+                    onChange={setStartLightweight}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text>{t('settings.window.minimizeToTrayOnClose')}</Text>
+                  <Switch
+                    checked={minimizeToTrayOnClose}
+                    onChange={setMinimizeToTrayOnClose}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text>{t('settings.window.lightweightOnClose')}</Text>
+                  <Switch
+                    checked={lightweightOnClose}
+                    disabled={!minimizeToTrayOnClose}
+                    onChange={setLightweightOnClose}
+                  />
+                </div>
+              </>
+            )}
+            {capabilities.supportsKeepAwake && (
+              <div className={styles.keepAwakeRow}>
+                <div className={styles.keepAwakeContent}>
+                  <Text>{t('settings.window.keepComputerAwake')}</Text>
+                  <Text type="secondary" className={styles.keepAwakeHint}>
+                    {t('settings.window.keepComputerAwakeDesc')}
+                  </Text>
+                  {keepComputerAwakeError && (
+                    <Text type="danger" className={styles.keepAwakeHint} role="alert" id="keep-awake-error">
+                      {t('settings.window.keepComputerAwakeFailed', { error: keepComputerAwakeError })}
+                    </Text>
+                  )}
+                </div>
+                <Switch
+                  checked={keepComputerAwake}
+                  loading={keepComputerAwakeUpdating}
+                  disabled={keepComputerAwakeUpdating}
+                  aria-label={t('settings.window.keepComputerAwake')}
+                  aria-describedby={keepComputerAwakeError ? 'keep-awake-error' : undefined}
+                  onChange={handleKeepComputerAwakeChange}
+                />
+              </div>
             )}
           </div>
-          <Switch
-            checked={keepComputerAwake}
-            loading={keepComputerAwakeUpdating}
-            disabled={keepComputerAwakeUpdating}
-            aria-label={t('settings.window.keepComputerAwake')}
-            aria-describedby={keepComputerAwakeError ? 'keep-awake-error' : undefined}
-            onChange={handleKeepComputerAwakeChange}
-          />
-        </div>
-      </div>
+        </>
+      )}
+
+      {capabilities.runtimeMode === 'server' && (
+        <>
+          <Divider />
+          <AdminAccountSection />
+        </>
+      )}
     </Card>
   );
 
@@ -1505,9 +1543,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             collisionDetection={closestCenter}
             onDragEnd={handleRightDragEnd}
           >
-            <SortableContext items={orderedRightTabs} strategy={rectSortingStrategy}>
+            <SortableContext items={supportedRightTabs} strategy={rectSortingStrategy}>
               <div className={styles.sortableChipList}>
-                {orderedRightTabs.map((key) => (
+                {supportedRightTabs.map((key) => (
                   <SortableTabChip
                     key={key}
                     id={key}
@@ -1528,13 +1566,13 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             {t('settings.tabVisibility.collapsedModules')}
           </Text>
           <div className={styles.tabVisibilityCollapsedContent}>
-            {visibleRightTabs.length === 0 ? (
+            {supportedVisibleRightTabs.length === 0 ? (
               <Text type="secondary" style={{ fontSize: 12 }}>
                 {t('settings.tabVisibility.collapsedEmpty')}
               </Text>
             ) : (
               <div className={styles.otherTabList}>
-                {visibleRightTabs.map((key) => (
+                {supportedVisibleRightTabs.map((key) => (
                   <div
                     key={key}
                     className={`${styles.tabPill} ${collapsedToolbarTabs.includes(key) ? styles.tabPillActive : styles.tabPillInactive}`}
@@ -1704,9 +1742,11 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         <Button icon={<CloudDownloadOutlined />} onClick={handleRestore} loading={restoreLoading}>
           {t('settings.backupSettings.restoreBackup')}
         </Button>
-        <Typography.Link onClick={handleOpenDataDir} style={{ fontSize: 14 }}>
-          {t('settings.backupSettings.openDataDir')}
-        </Typography.Link>
+        {capabilities.supportsLocalFolderReveal && (
+          <Typography.Link onClick={handleOpenDataDir} style={{ fontSize: 14 }}>
+            {t('settings.backupSettings.openDataDir')}
+          </Typography.Link>
+        )}
       </Space>
       {autoBackupEnabled && (
         <div style={{ marginTop: 12 }}>
@@ -1728,6 +1768,8 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           <Text>{t('settings.about.version')}:</Text>
           <Text strong>{appVersion || '-'}</Text>
         </div>
+        {capabilities.supportsDesktopUpdater ? (
+          <>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <Text>{t('settings.about.autoCheckUpdate')}</Text>
           <Switch
@@ -1813,7 +1855,20 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             {t('settings.about.github')}
           </Button>
         </Space>
+          </>
+        ) : (
+          <>
+            <InlineNotice type="info" title={t('settings.about.dockerUpgradeHint')} />
+            <Space wrap>
+              <Button icon={<GithubOutlined />} onClick={handleOpenGitHub}>
+                {t('settings.about.github')}
+              </Button>
+            </Space>
+          </>
+        )}
 
+        {capabilities.supportsDesktopUpdater && (
+          <>
         <Divider style={{ margin: 0 }} />
 
         <div className={styles.releaseNotes}>
@@ -1843,6 +1898,8 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             </Text>
           )}
         </div>
+          </>
+        )}
       </div>
     </Card>
   );

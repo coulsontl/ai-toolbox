@@ -2,6 +2,7 @@ import React from 'react';
 import { App, InputNumber, Modal, Select, Spin } from 'antd';
 import { Copy, Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import FieldHelp from '@/components/common/FieldHelp';
 import {
   getPluginModelRouterSettings,
@@ -33,6 +34,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
   onSaved,
 }) => {
   const { t } = useTranslation();
+  const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
   const { message } = App.useApp();
 
   const initializedRef = React.useRef(false);
@@ -116,8 +118,8 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
   ], [t]);
 
   const endpoints = React.useMemo(
-    () => deriveModelRouterEndpoints(current?.endpointUrl),
-    [current?.endpointUrl],
+    () => deriveModelRouterEndpoints(current?.endpointUrl, publicUrl),
+    [current?.endpointUrl, publicUrl],
   );
 
   const handleCopyEndpoint = async (endpointUrl: string) => {

@@ -2,6 +2,8 @@ import React from 'react';
 import { Alert, Typography } from 'antd';
 import { InfoCircleOutlined, WarningOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
+import { applyPublicUrl } from '@/utils/publicUrl';
 import type {
   AgentDiagnosticNotice,
   AgentTakeoverStatus,
@@ -41,6 +43,7 @@ const AgentPageNotices: React.FC<AgentPageNoticesProps> = ({
   agentEnabled,
 }) => {
   const { t } = useTranslation();
+  const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
 
   return (
     <>
@@ -64,7 +67,7 @@ const AgentPageNotices: React.FC<AgentPageNoticesProps> = ({
           {[
             takeoverStateLabel(takeoverWarning.state, t),
             takeoverWarning.baseOrigin
-              ? `${t('agentCli.gatewayOrigin')}: ${takeoverWarning.baseOrigin}`
+              ? `${t('agentCli.gatewayOrigin')}: ${applyPublicUrl(takeoverWarning.baseOrigin, publicUrl)}`
               : '',
             takeoverWarning.model
               ? `${t('agentCli.defaultModel')}: ${takeoverWarning.model}`

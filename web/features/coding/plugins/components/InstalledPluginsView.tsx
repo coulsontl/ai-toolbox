@@ -28,6 +28,8 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
+import { applyPublicUrl } from '@/utils/publicUrl';
 import {
   getPluginMarketListings,
   listPluginMarkets,
@@ -128,6 +130,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   onOpenTab,
 }) => {
   const { t, i18n } = useTranslation();
+  const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
   const { message } = App.useApp();
   const [filter, setFilter] = React.useState<PluginFilter>('all');
   const [search, setSearch] = React.useState('');
@@ -150,6 +153,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const [uninstallBusy, setUninstallBusy] = React.useState(false);
   const [grantsTarget, setGrantsTarget] = React.useState<InstalledPluginRecord | null>(null);
   const [toolsSummary, setToolsSummary] = React.useState<PluginToolsSummaryDto | null>(null);
+  const resolvedToolsEndpoint = applyPublicUrl(toolsSummary?.endpointUrl, publicUrl);
   const [syncingTools, setSyncingTools] = React.useState(false);
   const [marketListings, setMarketListings] = React.useState<MarketPluginListing[]>([]);
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
@@ -325,7 +329,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       return;
     }
     try {
-      await copyTextToClipboard(toolsSummary.endpointUrl);
+      await copyTextToClipboard(applyPublicUrl(toolsSummary.endpointUrl, useRuntimeStore.getState().capabilities.publicUrl));
       message.success(t('plugins.installed.tools.copySuccess'));
     } catch (error) {
       message.error(
@@ -807,8 +811,8 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                 {t('plugins.installed.tools.synced')}
               </span>
             ) : null}
-            <code className={styles.toolsEndpoint} title={toolsSummary.endpointUrl}>
-              {toolsSummary.endpointUrl}
+            <code className={styles.toolsEndpoint} title={resolvedToolsEndpoint}>
+              {resolvedToolsEndpoint}
             </code>
             {toolsSummary.gatewayRunning ? null : (
               <span className={styles.toolsGatewayHint}>

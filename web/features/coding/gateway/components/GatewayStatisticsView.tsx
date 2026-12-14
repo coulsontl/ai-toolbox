@@ -16,6 +16,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import { ManagementSegmented } from '../../shared/management';
 import {
   getGatewayUsageRange,
@@ -173,9 +174,10 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const { t, i18n } = useTranslation();
   // The status bar usage toggle only exists on platforms with a supported
   // status bar; Windows skips the control and its settings read entirely.
+  const { capabilities } = useRuntimeStore();
   const currentPlatform = React.useMemo(() => platform(), []);
   const isLinux = currentPlatform === 'linux';
-  const supportsStatusBarUsage = currentPlatform === 'macos' || currentPlatform === 'linux';
+  const supportsStatusBarUsage = capabilities.supportsTray && (currentPlatform === 'macos' || currentPlatform === 'linux');
   const [cliFilter, setCliFilter] = React.useState<GatewayCliFilter>('all');
   const [range, setRange] = React.useState<GatewayUsageRangeSelection>({ preset: 'today' });
   // The saved range is restored before the first query so the page never

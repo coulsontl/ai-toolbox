@@ -36,6 +36,8 @@ import {
 } from '@/utils/antigravityProcessRestartMode';
 import { createKeepAwakeSettingsSlice, type KeepAwakeSettingsState } from './keepAwakeSettings';
 import { backupSettingsStatePatch, buildLaunchOnStartupSettings } from './settingsStoreUtils';
+import { getCachedRuntimeCapabilities } from '@/platform/runtimeCapabilities';
+import { resolveVisibleTabsForRuntime } from '@/utils/runtimeVisibleTabs';
 
 // Re-export types for convenience (using camelCase for frontend)
 export interface WebDAVConfigFE {
@@ -352,7 +354,10 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         autoCheckUpdate: settings.auto_check_update ?? true,
         receiveBetaUpdates: settings.receive_beta_updates ?? false,
         updateGithubMirror: settings.update_github_mirror ?? '',
-        visibleTabs: settings.visible_tabs ?? defaultSettings.visible_tabs,
+        visibleTabs: resolveVisibleTabsForRuntime(
+          settings.visible_tabs ?? defaultSettings.visible_tabs,
+          getCachedRuntimeCapabilities(),
+        ),
         collapsedToolbarTabs: settings.collapsed_toolbar_tabs ?? [],
         rightToolbarOrder: settings.right_toolbar_order ?? [],
         sidebarHiddenByPage: normalizeSidebarHiddenByPage(settings.sidebar_hidden_by_page),

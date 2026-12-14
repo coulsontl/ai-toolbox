@@ -2,6 +2,7 @@ import React from 'react';
 import { App, Modal, Spin } from 'antd';
 import { Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
   getPluginModelRouterSettings,
@@ -40,6 +41,7 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
   onClose,
 }) => {
   const { t } = useTranslation();
+  const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
   const { message } = App.useApp();
 
   const [settings, setSettings] = React.useState<PluginModelRouterSettings | null>(null);
@@ -65,8 +67,8 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
   }, [loadEndpoints, open]);
 
   const endpoints = React.useMemo(
-    () => deriveModelRouterEndpoints(settings?.endpointUrl),
-    [settings?.endpointUrl],
+    () => deriveModelRouterEndpoints(settings?.endpointUrl, publicUrl),
+    [settings?.endpointUrl, publicUrl],
   );
 
   const lanEndpoints = React.useMemo(

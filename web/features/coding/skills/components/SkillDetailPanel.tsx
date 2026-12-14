@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import MarkdownPreview from '@/components/common/MarkdownPreview';
 import * as api from '../services/skillsApi';
 import type { ManagedSkill, SkillDocument, ToolOption } from '../types';
@@ -82,6 +83,7 @@ export const SkillDetailPanel: React.FC<SkillDetailPanelProps> = ({
   onEditMetadata,
 }) => {
   const { t } = useTranslation();
+  const supportsLocalFolderReveal = useRuntimeStore((state) => state.capabilities.supportsLocalFolderReveal);
   const [documents, setDocuments] = React.useState<SkillDocument[] | null>(null);
   const [docLoading, setDocLoading] = React.useState(false);
   const [activeDoc, setActiveDoc] = React.useState<string | null>(null);
@@ -495,7 +497,7 @@ export const SkillDetailPanel: React.FC<SkillDetailPanelProps> = ({
             <ExternalLink size={13} aria-hidden="true" />
             <span>{t('skills.openRepo')}</span>
           </button>
-        ) : (skill.source_type === 'local' && skill.source_ref) ? (
+        ) : (skill.source_type === 'local' && skill.source_ref && supportsLocalFolderReveal) ? (
           <button
             type="button"
             className={styles.footerBtn}
@@ -506,15 +508,17 @@ export const SkillDetailPanel: React.FC<SkillDetailPanelProps> = ({
             <span>{t('skills.openFolder')}</span>
           </button>
         ) : null}
-        <button
-          type="button"
-          className={styles.footerBtn}
-          title={t('skills.openDataDir')}
-          onClick={handleOpenCentral}
-        >
-          <FolderOpen size={13} aria-hidden="true" />
-          <span>{t('skills.openDataDir')}</span>
-        </button>
+        {supportsLocalFolderReveal && (
+          <button
+            type="button"
+            className={styles.footerBtn}
+            title={t('skills.openDataDir')}
+            onClick={handleOpenCentral}
+          >
+            <FolderOpen size={13} aria-hidden="true" />
+            <span>{t('skills.openDataDir')}</span>
+          </button>
+        )}
         {!builtin && (
           <>
             <button

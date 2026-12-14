@@ -29,6 +29,7 @@ import {
   type PluginProviderRow,
 } from '@/services';
 import { formatPluginError, pickLocalizedText } from '../utils/pluginFormatters';
+import OAuthCallbackPasteHelper from '@/features/auth/OAuthCallbackPasteHelper';
 import styles from './PluginModals.module.less';
 
 type LoginMode = 'methods' | 'prompt' | 'oauth' | 'apikey' | 'import';
@@ -624,6 +625,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
             )}
 
             {error ? <div className={styles.formError}>{error}</div> : null}
+            <OAuthCallbackPasteHelper compact />
             <div className={styles.footerActions}>
               <button type="button" className={styles.actionButton} onClick={handleClose}>
                 {t('common.cancel')}

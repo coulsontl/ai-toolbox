@@ -16,6 +16,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -104,6 +105,7 @@ const SkillCardContent = React.memo(function SkillCardContent({
   containerStyle,
 }: SkillCardContentProps) {
   const { t } = useTranslation();
+  const supportsLocalFolderReveal = useRuntimeStore((state) => state.capabilities.supportsLocalFolderReveal);
 
   const typeKey = skill.source_type.toLowerCase();
   const builtin = isBuiltinSkill(skill);
@@ -269,10 +271,10 @@ const SkillCardContent = React.memo(function SkillCardContent({
       return t('skills.openRepo');
     }
     if (skill.source_type === 'local' && skill.source_ref?.trim()) {
-      return t('skills.openFolder');
+      return supportsLocalFolderReveal ? t('skills.openFolder') : undefined;
     }
     return undefined;
-  }, [builtin, repoUrl, skill.source_ref, skill.source_type, t, typeKey]);
+  }, [builtin, repoUrl, skill.source_ref, skill.source_type, supportsLocalFolderReveal, t, typeKey]);
 
   const iconClickable = !!iconTooltip && !builtin;
 
@@ -408,15 +410,17 @@ const SkillCardContent = React.memo(function SkillCardContent({
             </span>
           )}
           <span className={styles.hoverActions}>
-            <button
-              type="button"
-              className={styles.miniBtn}
-              title={t('skills.openDataDir')}
-              aria-label={t('skills.openDataDir')}
-              onClick={handleOpenCentralPath}
-            >
-              <FolderOpen size={13} aria-hidden="true" />
-            </button>
+            {supportsLocalFolderReveal && (
+              <button
+                type="button"
+                className={styles.miniBtn}
+                title={t('skills.openDataDir')}
+                aria-label={t('skills.openDataDir')}
+                onClick={handleOpenCentralPath}
+              >
+                <FolderOpen size={13} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               className={styles.miniBtn}

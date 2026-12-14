@@ -3,6 +3,20 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 
 const host = process.env.TAURI_DEV_HOST;
+const isWebRuntime = process.env.VITE_RUNTIME === 'web';
+
+const webShimAliases = isWebRuntime
+  ? [
+      { find: '@tauri-apps/api/core', replacement: path.resolve(__dirname, './web/platform/web-shim/core.ts') },
+      { find: '@tauri-apps/api/event', replacement: path.resolve(__dirname, './web/platform/web-shim/event.ts') },
+      { find: '@tauri-apps/api/app', replacement: path.resolve(__dirname, './web/platform/web-shim/app.ts') },
+      { find: '@tauri-apps/plugin-opener', replacement: path.resolve(__dirname, './web/platform/web-shim/opener.ts') },
+      { find: '@tauri-apps/plugin-dialog', replacement: path.resolve(__dirname, './web/platform/web-shim/dialog.ts') },
+      { find: '@tauri-apps/plugin-os', replacement: path.resolve(__dirname, './web/platform/web-shim/os.ts') },
+      { find: '@tauri-apps/plugin-fs', replacement: path.resolve(__dirname, './web/platform/web-shim/fs.ts') },
+      { find: '@tauri-apps/plugin-shell', replacement: path.resolve(__dirname, './web/platform/web-shim/shell.ts') },
+    ]
+  : [];
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
@@ -10,10 +24,15 @@ export default defineConfig(() => ({
     react(),
   ],
 
+  define: {
+    __AI_TOOLBOX_WEB_RUNTIME__: JSON.stringify(isWebRuntime),
+  },
+
   resolve: {
-    alias: {
-      "@": path.resolve(__dirname, "./web"),
-    },
+    alias: [
+      { find: '@', replacement: path.resolve(__dirname, './web') },
+      ...webShimAliases,
+    ],
   },
 
   css: {

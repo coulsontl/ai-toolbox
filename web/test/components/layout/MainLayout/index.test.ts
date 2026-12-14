@@ -29,7 +29,7 @@ const enLocale = JSON.parse(readSource('../../../../i18n/locales/en-US.json')) a
 test('the browser toolbar entry is opt-in and gated by visibleTabs', () => {
   assert.match(
     mainLayoutSource,
-    /const isMiniBrowserVisible = visibleTabs\.includes\('miniBrowser'\);/,
+    /const isMiniBrowserVisible = capabilities\.supportsMiniBrowser && visibleTabs\.includes\('miniBrowser'\);/,
   );
   assert.match(mainLayoutSource, /if \(isMiniBrowserVisible\) \{/);
   assert.match(

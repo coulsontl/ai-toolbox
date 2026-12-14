@@ -4,6 +4,7 @@ import { FolderOpenOutlined, DeleteOutlined, PlusOutlined, ClearOutlined, Reload
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import InlineNotice from '@/components/common/InlineNotice';
 import type { ToolInfo, CustomTool, SkillViewMode, CentralRepoPathPreview, CentralRepoScan } from '../../types';
 import * as api from '../../services/skillsApi';
@@ -67,6 +68,8 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
   const [addingTool, setAddingTool] = React.useState(false);
   const [showAddCustomModal, setShowAddCustomModal] = React.useState(false);
   const [showInTray, setShowInTray] = React.useState(false);
+  const supportsTray = useRuntimeStore((state) => state.capabilities.supportsTray);
+  const supportsLocalFolderReveal = useRuntimeStore((state) => state.capabilities.supportsLocalFolderReveal);
   const [defaultViewMode, setDefaultViewMode] = React.useState<SkillViewMode>('flat');
   const [autoUpdateEnabled, setAutoUpdateEnabled] = React.useState(false);
   const [scheduleMode, setScheduleMode] = React.useState<'daily' | 'cron'>('daily');
@@ -506,16 +509,18 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
             {pathUsesDefault && (
               <span className={styles.pathTag}>{t('skills.globalDir.defaultTag')}</span>
             )}
-            <Tooltip title={t('skills.globalDir.openFolder')}>
-              <Button
-                type="text"
-                size="small"
-                className={styles.pathIconButton}
-                icon={<FolderOpenOutlined />}
-                aria-label={t('skills.globalDir.openFolder')}
-                onClick={handleOpenFolder}
-              />
-            </Tooltip>
+            {supportsLocalFolderReveal && (
+              <Tooltip title={t('skills.globalDir.openFolder')}>
+                <Button
+                  type="text"
+                  size="small"
+                  className={styles.pathIconButton}
+                  icon={<FolderOpenOutlined />}
+                  aria-label={t('skills.globalDir.openFolder')}
+                  onClick={handleOpenFolder}
+                />
+              </Tooltip>
+            )}
           </div>
           <Space size="small" wrap className={styles.pathActions}>
             <Button
@@ -556,15 +561,17 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
         </div>
       </div>
 
-      <div className={styles.section}>
-        <div className={styles.labelArea}>
-          <label className={styles.label}>{t('skills.showInTray')}</label>
+      {supportsTray && (
+        <div className={styles.section}>
+          <div className={styles.labelArea}>
+            <label className={styles.label}>{t('skills.showInTray')}</label>
+          </div>
+          <div className={styles.inputArea}>
+            <Switch checked={showInTray} onChange={handleShowInTrayChange} />
+            <p className={styles.hint}>{t('skills.showInTrayHint')}</p>
+          </div>
         </div>
-        <div className={styles.inputArea}>
-          <Switch checked={showInTray} onChange={handleShowInTrayChange} />
-          <p className={styles.hint}>{t('skills.showInTrayHint')}</p>
-        </div>
-      </div>
+      )}
 
       <div className={styles.section}>
         <div className={styles.labelArea}>

@@ -11,7 +11,7 @@ import { MODULES, type SubTab } from '@/constants';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import { resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
 import { partitionRightToolbarItems, resolveRightToolbarOrder } from '@/utils/toolbarCollapse';
-import { useAppStore, useSettingsStore } from '@/stores';
+import { useAppStore, useSettingsStore, useRuntimeStore } from '@/stores';
 import { useThemeStore } from '@/stores/themeStore';
 import { WSLStatusIndicator } from '@/features/settings/components/WSLStatusIndicator';
 import { WSLSyncModal } from '@/features/settings/components/WSLSyncModal';
@@ -78,6 +78,7 @@ const MainLayout: React.FC = () => {
   const location = useLocation();
   const { setCurrentModule, setCurrentSubTab, currentSubTab } = useAppStore();
   const { visibleTabs, collapsedToolbarTabs, rightToolbarOrder } = useSettingsStore();
+  const { capabilities } = useRuntimeStore();
   const { resolvedTheme } = useThemeStore();
   const { config, status, loadError } = useWSLSync();
   const { config: sshConfig, status: sshStatus } = useSSHSync();
@@ -99,9 +100,10 @@ const MainLayout: React.FC = () => {
   // window-wide listener mounted so events are queued instead of lost before
   // the frame handshakes and subscribes.
   React.useEffect(() => {
+    if (!capabilities.supportsTray) return;
     void ensureExtensionTrayClickListener().catch(() => undefined);
     void ensureExtensionTaskTriggerListener().catch(() => undefined);
-  }, []);
+  }, [capabilities.supportsTray]);
 
   // Listen for WSL settings open event
   React.useEffect(() => {
@@ -127,6 +129,7 @@ const MainLayout: React.FC = () => {
   // redirect for the rest of this mount until the tray target has landed.
   const trayNavigationPendingRef = React.useRef(false);
   React.useEffect(() => {
+    if (!capabilities.supportsTray) return;
     let disposed = false;
     const openTrayRoute = (route: string) => {
       trayNavigationPendingRef.current = true;
@@ -157,7 +160,7 @@ const MainLayout: React.FC = () => {
       disposed = true;
       unlisten?.();
     };
-  }, [navigate]);
+  }, [navigate, capabilities.supportsTray]);
 
   const isSettingsPage = location.pathname.startsWith('/settings');
   const isSkillsPage = location.pathname.startsWith('/skills');
@@ -185,7 +188,7 @@ const MainLayout: React.FC = () => {
   const isMcpVisible = visibleTabs.includes('mcp');
   // The browser toolbar entry stays gated by `visibleTabs`. It is off by
   // default: the tab is opt-in.
-  const isMiniBrowserVisible = visibleTabs.includes('miniBrowser');
+  const isMiniBrowserVisible = capabilities.supportsMiniBrowser && visibleTabs.includes('miniBrowser');
   const isStandalonePage =
     isSettingsPage
     || isSkillsPage
@@ -366,7 +369,7 @@ const MainLayout: React.FC = () => {
       />,
     );
   }
-  if (visibleTabs.includes('wsl') && isWindows) {
+  if (visibleTabs.includes('wsl') && isWindows && capabilities.supportsWsl) {
     rightToolbarNodeByKey.set(
       'wsl',
       <WSLStatusIndicator
@@ -589,7 +592,9 @@ const MainLayout: React.FC = () => {
       </main>
 
       {/* WSL Sync Modal - only render on Windows */}
-      {isWindows && <WSLSyncModal open={wslModalOpen} onClose={() => setWslModalOpen(false)} />}
+      {isWindows && capabilities.supportsWsl && (
+        <WSLSyncModal open={wslModalOpen} onClose={() => setWslModalOpen(false)} />
+      )}
 
       {/* SSH Sync Modal - all platforms */}
       <SSHSyncModal open={sshModalOpen} onClose={() => setSSHModalOpen(false)} />

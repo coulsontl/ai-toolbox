@@ -7,6 +7,7 @@
  */
 
 import type { TFunction } from 'i18next';
+import { applyPublicUrl } from '../../../../utils/publicUrl';
 import type { PresetModel } from '@/constants/presetModels';
 import type {
   ModelPricing,
@@ -388,8 +389,9 @@ export interface ModelRouterEndpoints {
  */
 export function deriveModelRouterEndpoints(
   endpointUrl: string | null | undefined,
+  publicUrl?: string | null,
 ): ModelRouterEndpoints | null {
-  const trimmed = endpointUrl?.trim().replace(/\/+$/, '') ?? '';
+  const trimmed = applyPublicUrl(endpointUrl, publicUrl).trim().replace(/\/+$/, '');
   if (!trimmed) {
     return null;
   }

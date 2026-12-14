@@ -17,6 +17,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
+import { applyPublicUrl } from '@/utils/publicUrl';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
@@ -117,6 +119,7 @@ const McpCardContent = React.memo(function McpCardContent({
   containerStyle,
 }: McpCardContentProps) {
   const { t } = useTranslation();
+  const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
 
   const mcpTools = React.useMemo(
     () => tools.filter((tool) => tool.supports_mcp),
@@ -151,8 +154,8 @@ const McpCardContent = React.memo(function McpCardContent({
       return config.command || 'stdio';
     }
     const config = server.server_config as { url?: string };
-    return config.url || 'http';
-  }, [server.server_config, server.server_type]);
+    return applyPublicUrl(config.url, publicUrl) || 'http';
+  }, [server.server_config, server.server_type, publicUrl]);
 
   // Second row: full command line. For stdio, command + args joined by spaces;
   // for http/sse, the endpoint URL.
@@ -165,8 +168,8 @@ const McpCardContent = React.memo(function McpCardContent({
       return `${config.command || 'stdio'}${args}`;
     }
     const config = server.server_config as { url?: string };
-    return config.url || 'http';
-  }, [server.server_config, server.server_type]);
+    return applyPublicUrl(config.url, publicUrl) || 'http';
+  }, [server.server_config, server.server_type, publicUrl]);
 
   const transportIconNode = React.useMemo(
     () => (server.server_type === 'stdio'

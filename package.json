@@ -7,6 +7,7 @@
   "packageManager": "pnpm@9.15.0",
   "scripts": {
     "build": "tsc && vite build",
+    "build:web": "node ./scripts/build-web.mjs",
     "design:lint": "designmd lint DESIGN.md",
     "dev": "vite",
     "dev:debug": "node ./scripts/dev-debug.mjs",

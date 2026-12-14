@@ -1853,7 +1853,8 @@
       "updateMirrorCustom": "Custom mirror",
       "updateMirrorPlaceholder": "https://gh-proxy.com or a template with {url}",
       "updateMirrorInvalidProtocol": "Only https:// mirror URLs are supported",
-      "updateMirrorInvalidUrl": "Enter a valid mirror URL (e.g. https://gh-proxy.com)"
+      "updateMirrorInvalidUrl": "Enter a valid mirror URL (e.g. https://gh-proxy.com)",
+      "dockerUpgradeHint": "For Docker deployments, upgrade by pulling the new image: docker compose pull && docker compose up -d."
     },
     "dataDir": {
       "title": "Data Directory",
@@ -9415,5 +9416,60 @@
     "title": "Send unredacted",
     "label": "This provider receives unredacted text",
     "warning": "When enabled, this provider receives unredacted request text. Request details will not store bodies or headers. Privacy block rules still take precedence."
+  },
+  "auth": {
+    "serverMeta": "Docker server panel",
+    "setupTitle": "Create admin account",
+    "loginTitle": "Sign in to panel",
+    "setupSubtitle": "Set the administrator username and password for first-time access.",
+    "loginSubtitle": "Enter the administrator credentials to access AI Toolbox.",
+    "usernameLabel": "Username",
+    "usernamePlaceholder": "Enter username",
+    "passwordLabel": "Password",
+    "passwordPlaceholder": "Enter password",
+    "passwordSetupPlaceholder": "At least 8 characters",
+    "confirmPasswordLabel": "Confirm password",
+    "confirmPasswordPlaceholder": "Re-enter password",
+    "passwordRuleHint": "Password must be at least 8 characters.",
+    "setupButton": "Create admin and continue",
+    "loginButton": "Sign in",
+    "setupFooterHint": "Administrator credentials are stored only in this server instance's local data.",
+    "loginFooterHint": "Your session is kept with a secure cookie; you will need to sign in again when it expires.",
+    "usernameRequired": "Username is required",
+    "passwordRequired": "Password is required",
+    "passwordMinLength": "Password must be at least 8 characters",
+    "passwordMismatch": "Passwords do not match",
+    "setupFailed": "Failed to initialize administrator",
+    "loginFailed": "Sign in failed",
+    "rateLimited": "Too many attempts. Try again in {{seconds}} seconds.",
+    "rateLimitedHint": "Repeated failures trigger a temporary lockout; please try again later.",
+    "sessionExpired": "Your session has expired. Please sign in again.",
+    "loadingStatus": "Checking panel status…",
+    "statusLoadFailedTitle": "Unable to reach panel",
+    "statusLoadFailed": "Failed to load panel status",
+    "retry": "Retry",
+    "admin": {
+      "title": "Admin account & security",
+      "subtitle": "Manage the panel administrator credentials and session.",
+      "currentUser": "Signed in as",
+      "logout": "Sign out",
+      "currentPasswordRequired": "Current password is required",
+      "changePassword": "Change password",
+      "currentPasswordPlaceholder": "Current password",
+      "newPasswordPlaceholder": "New password (at least 8 characters)",
+      "confirmPasswordPlaceholder": "Confirm new password",
+      "changePasswordButton": "Update password",
+      "passwordChanged": "Password updated.",
+      "passwordChangeFailed": "Failed to change password"
+    },
+    "oauthHelper": {
+      "title": "Remote OAuth callback helper",
+      "description": "A localhost callback in your browser cannot reach the server. Copy the full callback URL from the address bar and paste it here to finish authorization.",
+      "placeholder": "Paste the full callback URL (e.g. http://localhost:1455/auth/callback?code=...)",
+      "submit": "Submit callback URL",
+      "emptyUrl": "Paste a callback URL first",
+      "success": "Callback URL submitted; authorization is completing.",
+      "failed": "Failed to submit callback URL"
+    }
   }
 }

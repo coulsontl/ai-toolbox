@@ -28,7 +28,7 @@ import {
   wslCheckDistro,
   wslGetDefaultMappings,
 } from '@/services/wslSyncApi';
-import { useSettingsStore } from '@/stores';
+import { useSettingsStore, useRuntimeStore } from '@/stores';
 
 // Module-level state to share across hook instances and avoid duplicate listeners
 let globalConfig: WSLSyncConfig | null = null;
@@ -381,8 +381,10 @@ export function useWSLSync() {
     }
   }, [getDefaultMappings]);
 
-  // Load config and status on mount (only for first instance)
+  // Load config and status on mount (only for first instance).
+  // Server/Docker runtime has no WSL support; skip all backend probing there.
   useEffect(() => {
+    if (!useRuntimeStore.getState().capabilities.supportsWsl) return;
     setupWslEventListeners();
     if (globalConfig === null) {
       loadConfig();

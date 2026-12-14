@@ -8,6 +8,7 @@ import {
   cancelCodexOfficialAccountOauth,
   type CodexBrowserOAuthStartResult,
 } from '@/services/codexApi';
+import OAuthCallbackPasteHelper from '@/features/auth/OAuthCallbackPasteHelper';
 import styles from './CodexBrowserOAuthModal.module.less';
 
 const { Text } = Typography;
@@ -164,6 +165,7 @@ const CodexBrowserOAuthModal: React.FC<CodexBrowserOAuthModalProps> = ({
               seconds: remainingSeconds,
             })}
           </Text>
+          <OAuthCallbackPasteHelper compact />
         </div>
       )}
     </Modal>

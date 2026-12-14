@@ -10,6 +10,7 @@ import ControlApiApprovalModal from '@/components/common/ControlApiApprovalModal
 import { useDeepLinkImport } from '@/features/shared/deepLink/useDeepLinkImport';
 import type { DeepLinkErrorPayload } from '@/services/deeplinkApi';
 import { useAppStore, useSettingsStore } from '@/stores';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import { useThemeStore } from '@/stores/themeStore';
 import {
   checkForUpdates,
@@ -64,6 +65,7 @@ const DeepLinkImportMount: React.FC = () => {
 const AppInitializer: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { notification, message } = App.useApp();
   const hasCheckedUpdate = React.useRef(false);
+  const supportsDesktopUpdater = useRuntimeStore((state) => state.capabilities.supportsDesktopUpdater);
 
   // Update progress states
   const [updateModalOpen, setUpdateModalOpen] = React.useState(false);
@@ -162,6 +164,7 @@ const AppInitializer: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
   // Check for updates on app startup (at most once per hour)
   React.useEffect(() => {
+    if (!supportsDesktopUpdater) return;
     if (hasCheckedUpdate.current) return;
     hasCheckedUpdate.current = true;
 
@@ -211,7 +214,7 @@ const AppInitializer: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
     checkUpdate();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [notification]);
+  }, [notification, supportsDesktopUpdater]);
 
   // Keep a global fallback for tray-driven config changes so inactive pages and
   // subpanels that do not maintain their own listeners still resync to disk state.
@@ -270,6 +273,7 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
   const { language, isInitialized: appInitialized, initApp } = useAppStore();
   const { isInitialized: settingsInitialized, initSettings } = useSettingsStore();
   const { mode, resolvedTheme, isInitialized: themeInitialized, initTheme, updateResolvedTheme } = useThemeStore();
+  const runtimeMode = useRuntimeStore((state) => state.runtimeMode);
 
   const isLoading = !appInitialized || !settingsInitialized || !themeInitialized;
   const antdLocale = antdLocales[language];
@@ -324,12 +328,12 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
 
   // Set window background color for macOS titlebar
   React.useEffect(() => {
-    if (themeInitialized) {
+    if (themeInitialized && runtimeMode === 'desktop') {
       // Light theme: #ffffff, Dark theme: #1f1f1f
       const bgColor = resolvedTheme === 'dark' ? { r: 31, g: 31, b: 31 } : { r: 255, g: 255, b: 255 };
       setWindowBackgroundColor(bgColor.r, bgColor.g, bgColor.b).catch(console.error);
     }
-  }, [resolvedTheme, themeInitialized]);
+  }, [resolvedTheme, themeInitialized, runtimeMode]);
 
   // Sync i18n language when app language changes
   React.useEffect(() => {

@@ -1,3 +1,4 @@
+import { applyPublicUrl } from '../../../../utils/publicUrl';
 import type { GatewayCliKey, GatewayDynamicUsageTool, GatewayModelStats, GatewayRequestKind, GatewayRequestLogFilters, GatewayUsageTool, GatewayUsageToolFilter, ProxyGatewaySettings, ProxyGatewayStatus } from '@/services';
 
 export const joinClassNames = (...classNames: Array<string | false | null | undefined>) =>
@@ -84,14 +85,20 @@ export const deriveRequestLogLevel = (settings: ProxyGatewaySettings | null) => 
   return 'summary';
 };
 
-export const buildGatewayOrigin = (status: ProxyGatewayStatus | null) => {
+export const buildGatewayOrigin = (
+  status: ProxyGatewayStatus | null,
+  publicUrl?: string | null,
+) => {
   if (!status) {
     return '-';
   }
   if (status.base_url) {
-    return status.base_url;
+    return applyPublicUrl(status.base_url, publicUrl);
   }
-  return status.listen_port ? `http://${status.listen_host}:${status.listen_port}` : '-';
+  if (!status.listen_port) {
+    return '-';
+  }
+  return applyPublicUrl(`http://${status.listen_host}:${status.listen_port}`, publicUrl);
 };
 
 export const formatDuration = (durationMs: number) => {

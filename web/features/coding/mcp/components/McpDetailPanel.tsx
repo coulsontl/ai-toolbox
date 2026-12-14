@@ -13,6 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
+import { applyPublicUrl } from '@/utils/publicUrl';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import { formatRelativeTime } from '@/features/coding/shared/sessionManager/utils';
 import type { McpServer, McpTool } from '../types';
@@ -75,6 +77,7 @@ export const McpDetailPanel = React.memo(function McpDetailPanel({
   onSetManagementEnabled,
 }: McpDetailPanelProps) {
   const { t } = useTranslation();
+  const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
   const [tagEditorOpen, setTagEditorOpen] = React.useState(false);
   const [tagDraft, setTagDraft] = React.useState('');
 
@@ -256,7 +259,7 @@ export const McpDetailPanel = React.memo(function McpDetailPanel({
             : <Globe2 size={13} aria-hidden="true" />}
           {/* Detail panel keeps long references fully visible (no ellipsis). */}
           <span>
-            {stdioConfig?.command || httpConfig?.url || server.server_type}
+            {stdioConfig?.command || applyPublicUrl(httpConfig?.url, publicUrl) || server.server_type}
             {packageVersionDisplayText && (
               <> · {packageVersionDisplayText}</>
             )}
@@ -323,7 +326,7 @@ export const McpDetailPanel = React.memo(function McpDetailPanel({
                 <>
                   <div className={styles.configLine}>
                     <span className={styles.configKeyLabel}>url</span>
-                    <span className={styles.configValueMono}>{httpConfig.url || '—'}</span>
+                    <span className={styles.configValueMono}>{applyPublicUrl(httpConfig.url, publicUrl) || '—'}</span>
                   </div>
                   {headerKeys.length > 0 && (
                     <div className={styles.configLine}>

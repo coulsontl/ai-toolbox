@@ -10,6 +10,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 
 const { Text, Title, Link } = Typography;
 
@@ -79,6 +80,7 @@ const CodingPageHeader: React.FC<CodingPageHeaderProps> = ({
   extraActions,
 }) => {
   const { t } = useTranslation();
+  const supportsLocalFolderReveal = useRuntimeStore((state) => state.capabilities.supportsLocalFolderReveal);
 
   return (
     <div style={{ marginBottom: 16 }}>
@@ -140,7 +142,7 @@ const CodingPageHeader: React.FC<CodingPageHeaderProps> = ({
                 </span>
               </Tooltip>
             )}
-            {onOpenFolder && (
+            {onOpenFolder && supportsLocalFolderReveal && (
               <Button
                 type="text"
                 size="small"

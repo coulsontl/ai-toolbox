@@ -1853,7 +1853,8 @@
       "updateMirrorCustom": "自定义镜像",
       "updateMirrorPlaceholder": "https://gh-proxy.com 或包含 {url} 的模板",
       "updateMirrorInvalidProtocol": "仅支持 https:// 开头的镜像地址",
-      "updateMirrorInvalidUrl": "请输入有效的镜像地址（如 https://gh-proxy.com）"
+      "updateMirrorInvalidUrl": "请输入有效的镜像地址（如 https://gh-proxy.com）",
+      "dockerUpgradeHint": "Docker 部署请通过拉取新镜像升级：docker compose pull && docker compose up -d。"
     },
     "dataDir": {
       "title": "数据目录",
@@ -9412,5 +9413,60 @@
     "title": "不脱敏（发送原文）",
     "label": "此供应商接收原文",
     "warning": "开启后，此供应商会收到未经脱敏的原文；请求详情不保存正文和请求头。脱敏拦截（block）仍然优先。"
+  },
+  "auth": {
+    "serverMeta": "Docker 服务器面板",
+    "setupTitle": "初始化管理员账号",
+    "loginTitle": "登录管理面板",
+    "setupSubtitle": "首次启动需要设置管理员用户名和密码。",
+    "loginSubtitle": "输入管理员账号以访问 AI Toolbox。",
+    "usernameLabel": "用户名",
+    "usernamePlaceholder": "请输入用户名",
+    "passwordLabel": "密码",
+    "passwordPlaceholder": "请输入密码",
+    "passwordSetupPlaceholder": "至少 8 位密码",
+    "confirmPasswordLabel": "确认密码",
+    "confirmPasswordPlaceholder": "再次输入密码",
+    "passwordRuleHint": "密码至少需要 8 位字符。",
+    "setupButton": "创建管理员并进入",
+    "loginButton": "登录",
+    "setupFooterHint": "管理员凭据仅保存在当前服务器实例的本地数据中。",
+    "loginFooterHint": "登录状态通过安全 Cookie 保持；会话过期后需要重新登录。",
+    "usernameRequired": "请输入用户名",
+    "passwordRequired": "请输入密码",
+    "passwordMinLength": "密码至少需要 8 位字符",
+    "passwordMismatch": "两次输入的密码不一致",
+    "setupFailed": "初始化管理员失败",
+    "loginFailed": "登录失败",
+    "rateLimited": "尝试次数过多，请在 {{seconds}} 秒后重试",
+    "rateLimitedHint": "连续失败过多会触发临时锁定，请稍后再试。",
+    "sessionExpired": "登录会话已过期，请重新登录。",
+    "loadingStatus": "正在检查面板状态…",
+    "statusLoadFailedTitle": "无法连接面板",
+    "statusLoadFailed": "加载面板状态失败",
+    "retry": "重试",
+    "admin": {
+      "title": "管理员账号与安全",
+      "subtitle": "管理当前面板管理员凭据与登录会话。",
+      "currentUser": "当前管理员",
+      "logout": "退出登录",
+      "currentPasswordRequired": "请输入当前密码",
+      "changePassword": "修改密码",
+      "currentPasswordPlaceholder": "当前密码",
+      "newPasswordPlaceholder": "新密码（至少 8 位）",
+      "confirmPasswordPlaceholder": "确认新密码",
+      "changePasswordButton": "更新密码",
+      "passwordChanged": "密码已更新。",
+      "passwordChangeFailed": "修改密码失败"
+    },
+    "oauthHelper": {
+      "title": "远程 OAuth 回调助手",
+      "description": "浏览器回调到本机 localhost 无法直达服务器。请复制浏览器地址栏中完整的回调 URL 粘贴到这里完成授权。",
+      "placeholder": "粘贴完整回调 URL（例如 http://localhost:1455/auth/callback?code=...）",
+      "submit": "提交回调 URL",
+      "emptyUrl": "请先粘贴回调 URL",
+      "success": "回调 URL 已提交，正在完成授权。",
+      "failed": "提交回调 URL 失败"
+    }
   }
 }

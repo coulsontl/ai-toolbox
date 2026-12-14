@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal, Button, Checkbox, message, Form, Input, Space, Tooltip, Switch, Radio } from 'antd';
 import { ClearOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import type { McpServer, McpTool, StdioConfig, HttpConfig } from '../../types';
 import * as mcpApi from '../../services/mcpApi';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
@@ -51,6 +52,7 @@ export const McpSettingsModal: React.FC<McpSettingsModalProps> = ({
   const [showAddCustomModal, setShowAddCustomModal] = React.useState(false);
   const [addingTool, setAddingTool] = React.useState(false);
   const [showInTray, setShowInTray] = React.useState(false);
+  const supportsTray = useRuntimeStore((state) => state.capabilities.supportsTray);
   const [syncDisabledToOpencode, setSyncDisabledToOpencode] = React.useState(false);
   const [limitAddMoreToPreferredTools, setLimitAddMoreToPreferredTools] = React.useState(false);
   const [showClearAllModal, setShowClearAllModal] = React.useState(false);
@@ -294,15 +296,17 @@ export const McpSettingsModal: React.FC<McpSettingsModalProps> = ({
       footer={null}
       width={700}
     >
-      <div className={styles.section}>
-        <div className={styles.labelArea}>
-          <label className={styles.label}>{t('mcp.showInTray')}</label>
+      {supportsTray && (
+        <div className={styles.section}>
+          <div className={styles.labelArea}>
+            <label className={styles.label}>{t('mcp.showInTray')}</label>
+          </div>
+          <div className={styles.inputArea}>
+            <Switch checked={showInTray} onChange={handleShowInTrayChange} />
+            <p className={styles.hint}>{t('mcp.showInTrayHint')}</p>
+          </div>
         </div>
-        <div className={styles.inputArea}>
-          <Switch checked={showInTray} onChange={handleShowInTrayChange} />
-          <p className={styles.hint}>{t('mcp.showInTrayHint')}</p>
-        </div>
-      </div>
+      )}
 
       {cardColumnSetting !== undefined && cardColumnOptions && onCardColumnSettingChange && (
         <div className={styles.section}>

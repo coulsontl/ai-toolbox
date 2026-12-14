@@ -5,6 +5,8 @@ import { emit } from '@tauri-apps/api/event';
 import { router } from './routes';
 import { Providers } from './providers';
 import { getStartupRecovery } from '@/services';
+import { PanelAuthGate } from '@/features/auth';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import RecoveryApp from './RecoveryApp';
 
 type RecoveryState =
@@ -13,7 +15,10 @@ type RecoveryState =
   | { status: 'normal' };
 
 function App() {
-  const [state, setState] = React.useState<RecoveryState>({ status: 'loading' });
+  const webRuntime = isWebRuntime();
+  const [state, setState] = React.useState<RecoveryState>(() =>
+    webRuntime ? { status: 'normal' } : { status: 'loading' },
+  );
 
   React.useEffect(() => {
     const sendReady = () => {
@@ -25,6 +30,7 @@ function App() {
   }, []);
 
   React.useEffect(() => {
+    if (webRuntime) return;
     let cancelled = false;
     getStartupRecovery()
       .then((message) => {
@@ -40,7 +46,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [webRuntime]);
 
   if (state.status === 'loading') {
     return (
@@ -62,9 +68,11 @@ function App() {
   }
 
   return (
-    <Providers>
-      <RouterProvider router={router} />
-    </Providers>
+    <PanelAuthGate>
+      <Providers>
+        <RouterProvider router={router} />
+      </Providers>
+    </PanelAuthGate>
   );
 }
 

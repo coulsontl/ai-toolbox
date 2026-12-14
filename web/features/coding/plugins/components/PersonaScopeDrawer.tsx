@@ -2,6 +2,7 @@ import React from 'react';
 import { App, Checkbox, Drawer, Radio, Select, Spin, Switch } from 'antd';
 import { Save, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import {
   listPersonaGatewayTargets,
   listPersonaPromptTargets,
@@ -50,6 +51,7 @@ const PersonaScopeDrawer: React.FC<PersonaScopeDrawerProps> = ({
   const [appendPosition, setAppendPosition] = React.useState<PersonaAppendPosition>('prepend');
   const [skipSubagents, setSkipSubagents] = React.useState(false);
   const [showInTray, setShowInTray] = React.useState(true);
+  const supportsTray = useRuntimeStore((state) => state.capabilities.supportsTray);
   const [overrides, setOverrides] = React.useState<Record<string, PersonaTargetOverride>>({});
   const [applyTarget, setApplyTarget] = React.useState<PersonaApplyTarget>('gateway_only');
   const [syncPromptClis, setSyncPromptClis] = React.useState<string[]>([]);
@@ -314,22 +316,24 @@ const PersonaScopeDrawer: React.FC<PersonaScopeDrawerProps> = ({
             />
           </div>
 
-          <div className={styles.switchRow}>
-            <span className={styles.switchText}>
-              <span className={styles.switchLabel}>
-                {t('plugins.personas.scope.showInTray')}
+          {supportsTray && (
+            <div className={styles.switchRow}>
+              <span className={styles.switchText}>
+                <span className={styles.switchLabel}>
+                  {t('plugins.personas.scope.showInTray')}
+                </span>
+                <span className={styles.switchHint}>
+                  {t('plugins.personas.scope.showInTrayHint')}
+                </span>
               </span>
-              <span className={styles.switchHint}>
-                {t('plugins.personas.scope.showInTrayHint')}
-              </span>
-            </span>
-            <Switch
-              size="small"
-              checked={showInTray}
-              aria-label={t('plugins.personas.scope.showInTray')}
-              onChange={setShowInTray}
-            />
-          </div>
+              <Switch
+                size="small"
+                checked={showInTray}
+                aria-label={t('plugins.personas.scope.showInTray')}
+                onChange={setShowInTray}
+              />
+            </div>
+          )}
         </div>
 
         <div className={styles.sectionCard}>

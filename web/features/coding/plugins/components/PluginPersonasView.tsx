@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useRuntimeStore } from '@/stores/runtimeStore';
 import {
   deletePersona,
   deletePersonasBatch,
@@ -92,6 +93,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
   onPersonasCountChange,
 }) => {
   const { t } = useTranslation();
+  const supportsTray = useRuntimeStore((state) => state.capabilities.supportsTray);
   const { message, modal } = App.useApp();
 
   const [personas, setPersonas] = React.useState<PersonaRecord[]>([]);
@@ -1013,6 +1015,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
               onChange={(checked) => void handleToggleEnabled(checked)}
             />
           </div>
+          {supportsTray && (
           <div className={styles.headerSwitch}>
             <span className={styles.switchLabel}>{t('plugins.personas.tray.label')}</span>
             <Tooltip
@@ -1032,6 +1035,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
               </span>
             </Tooltip>
           </div>
+          )}
           <button
             type="button"
             className={styles.actionButton}
