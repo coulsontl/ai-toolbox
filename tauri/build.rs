@@ -4,6 +4,7 @@ use std::fs;
 fn main() {
     configure_windows_stack_size();
     embed_windows_test_manifest();
+    #[cfg(feature = "desktop")]
     tauri_build::build();
     link_windows_unit_test_resource();
 }

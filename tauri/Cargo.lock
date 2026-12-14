@@ -93,6 +93,7 @@ dependencies = [
 name = "ai-toolbox"
 version = "1.2.6"
 dependencies = [
+ "ai-toolbox-rpc-macros",
  "anyhow",
  "apple-native-keyring-store",
  "arboard",
@@ -177,6 +178,19 @@ dependencies = [
  "zeroize",
  "zip 2.4.2",
  "zstd",
+]
+
+[[package]]
+name = "ai-toolbox-rpc-macros"
+version = "0.1.0"
+dependencies = [
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.114",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,30 @@
+[package]
+name = "ai-toolbox-rpc-macros"
+version = "0.1.0"
+description = "Command attribute macro with Tauri and headless JSON-RPC expansion"
+authors = ["you"]
+license = "AGPL-3.0-or-later"
+edition = "2021"
+publish = false
+
+[lib]
+proc-macro = true
+
+[features]
+# These features exist so this crate's integration tests can select the
+# expansion branches. The generated `#[cfg(feature = "...")]` / `cfg_attr`
+# tokens are always evaluated against the *consuming* crate's features.
+default = ["headless"]
+headless = []
+desktop = []
+
+[dependencies]
+heck = "0.5"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

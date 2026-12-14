@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/rpc-macros"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "ai-toolbox"
 version = "1.2.6"
@@ -10,21 +15,56 @@ edition = "2021"
 name = "ai_toolbox_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["desktop"]
+# Desktop GUI build: native Tauri IPC, tray, dialogs, OS keyring and updater.
+desktop = [
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-dialog",
+    "dep:tauri-plugin-fs",
+    "dep:tauri-plugin-opener",
+    "dep:tauri-plugin-os",
+    "dep:tauri-plugin-shell",
+    "dep:tauri-plugin-updater",
+    "dep:tauri-plugin-window-state",
+    "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-deep-link",
+    "dep:tauri-plugin-notification",
+    "dep:auto-launch",
+    "dep:keepawake",
+    "dep:arboard",
+    "dep:keyring",
+    "dep:keyring-core",
+    "dep:windows-native-keyring-store",
+    "dep:apple-native-keyring-store",
+    "dep:zbus-secret-service-keyring-store",
+    "dep:secret-service",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+]
+# Headless server build: same backend without Tauri GUI dependencies.
+headless = []
+
 [build-dependencies]
-tauri-build = { version = "2.7.0", features = [] }
+tauri-build = { version = "2.7.0", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2.12.0", features = ["protocol-asset", "tray-icon", "image-png", "unstable"] }
-tauri-plugin-dialog = "2.6.0"
-tauri-plugin-fs = "2.4.5"
-tauri-plugin-opener = "2.5.3"
-tauri-plugin-os = "2"
-tauri-plugin-shell = "2.3.4"
-tauri-plugin-updater = "2.9.0"
-tauri-plugin-window-state = "2"
-tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
-tauri-plugin-deep-link = "2"
-tauri-plugin-notification = "2"
+# Expands `#[ai_toolbox_rpc_macros::command]` to native Tauri commands on desktop
+# and to the JSON-RPC bridge functions in headless builds.
+ai-toolbox-rpc-macros = { path = "crates/rpc-macros", default-features = false }
+tauri = { version = "2.12.0", features = ["protocol-asset", "tray-icon", "image-png", "unstable"], optional = true }
+tauri-plugin-dialog = { version = "2.6.0", optional = true }
+tauri-plugin-fs = { version = "2.4.5", optional = true }
+tauri-plugin-opener = { version = "2.5.3", optional = true }
+tauri-plugin-os = { version = "2", optional = true }
+tauri-plugin-shell = { version = "2.3.4", optional = true }
+tauri-plugin-updater = { version = "2.9.0", optional = true }
+tauri-plugin-window-state = { version = "2", optional = true }
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"], optional = true }
+tauri-plugin-deep-link = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
 
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
@@ -62,8 +102,8 @@ webpki-roots = "1.0.5"
 futures-util = "0.3.31"
 regex = "1.12.2"
 dirs = "5.0.1"
-auto-launch = "0.5.0"
-keepawake = "0.6"
+auto-launch = { version = "0.5.0", optional = true }
+keepawake = { version = "0.6", optional = true }
 log = "0.4"
 simplelog = "0.12"
 indexmap = { version = "2.13.0", features = ["serde"] }
@@ -77,12 +117,12 @@ sha2 = "0.10"
 md5 = "0.7"
 ring = "0.17"
 zeroize = "1"
-keyring = { version = "4.2", features = ["apple-native-keyring-store"] }
+keyring = { version = "4.2", features = ["apple-native-keyring-store"], optional = true }
 # Antigravity CLI (`agy`) stores its OAuth credential in the OS credential store
 # under a raw, non-keyring-rs target name (`gemini:antigravity`). keyring v4's
 # `Entry` always builds `service.user`, so it cannot address that entry; go
 # through `keyring-core` directly and pass an explicit `target` modifier.
-keyring-core = "1.0.0"
+keyring-core = { version = "1.0.0", optional = true }
 hex = "0.4"
 anyhow = "1.0"
 glob = "0.3"
@@ -103,7 +143,7 @@ base64 = "0.22"
 # clipboard may be unreachable, and this is the path `wl-copy`/`wl-paste` use.
 # arboard falls back to X11 on its own when the protocol is unavailable, and the
 # feature's dependency is gated to Unix (issue #384).
-arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+arboard = { version = "3.6.1", features = ["wayland-data-control"], optional = true }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Optional local privacy model (AstrLink Guard). `load-dynamic` matches the
 # official ONNX Runtime downloaded on demand by `privacy/onnx_runtime.rs`.
@@ -115,8 +155,10 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 
 [target.'cfg(windows)'.dependencies]
+# Headless Windows builds still run local skill sync and PATH management, so
+# these non-GUI system helpers stay enabled without the desktop feature.
 junction = "1.1"
-windows-native-keyring-store = "1.1"
+windows-native-keyring-store = { version = "1.1", optional = true }
 # Appends/removes the `aitoolbox` install directory on the per-user PATH without
 # rewriting REG_EXPAND_SZ entries as REG_SZ.
 winreg = "0.55"
@@ -133,11 +175,11 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reaches the same macOS Keychain items `agy` itself writes (service
 # `gemini`, account `antigravity`).
-apple-native-keyring-store = { version = "1", features = ["keychain"] }
+apple-native-keyring-store = { version = "1", features = ["keychain"], optional = true }
 # Styles the macOS status bar usage title with a negative baseline offset so
 # all-caps/numeric text aligns vertically with the template icon. Already in
 # the dependency tree via tray-icon.
-objc2 = "0.6"
+objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "objc2-core-foundation",
@@ -149,7 +191,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
-] }
+], optional = true }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSAttributedString",
@@ -158,16 +200,18 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSThread",
     "NSValue",
-] }
+], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Secret Service entries use the `gemini:antigravity` label/attribute pair.
-zbus-secret-service-keyring-store = "1"
+zbus-secret-service-keyring-store = { version = "1", optional = true }
 # Direct collection access so `agy`'s `login` collection and the desktop app's
 # default collection can both be read and updated.
 secret-service = { version = "5.2.0", default-features = false, features = [
     "rt-async-io-crypto-rust",
-] }
+], optional = true }
+# Headless Linux still uses libc for single-instance file locks and process
+# startup helpers, so it is not part of the desktop feature.
 libc = "0.2"
 
 [dev-dependencies]

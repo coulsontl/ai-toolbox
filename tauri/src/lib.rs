@@ -27,6 +27,7 @@ pub mod clipboard;
 pub mod coding;
 pub mod control_api;
 pub mod db;
+pub mod host;
 pub mod http_client;
 pub mod keep_awake;
 pub mod lightweight;
@@ -2410,6 +2411,8 @@ pub fn run() {
                     open_folder,
                     open_existing_folder,
             set_window_background_color,
+            // Runtime host
+            host::get_runtime_capabilities,
             // System clipboard (Monaco context menu + editor clipboard service)
             clipboard::copy_text_to_clipboard,
             clipboard::read_clipboard_text,
