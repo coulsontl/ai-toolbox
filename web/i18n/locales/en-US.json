@@ -7071,6 +7071,30 @@
         "plugin": "Plugins",
         "custom": "Custom"
       },
+      "tags": {
+        "label": "Tags",
+        "placeholder": "Type or select tags, press Enter to confirm",
+        "filterLabel": "Filter by tag",
+        "filterPlaceholder": "Filter by tag",
+        "filterOption": "{{tag}} ({{count}})",
+        "saveFailed": "Failed to save tags: {{error}}",
+        "bulk": {
+          "button": "Batch tags",
+          "title": "Manage tags in bulk",
+          "selectedHint": "Applies to {{count}} selected channel(s)",
+          "commonHint": "Shows tags shared by the selected channels; additions and removals apply to all selected channels.",
+          "noCommonHint": "Selected channels have no tags in common; tags you add here apply to all selected channels",
+          "apply": "Apply",
+          "applying": "Applying...",
+          "applied": "Updated tags for {{count}} channel(s)",
+          "applyFailed": "Failed to update tags: {{error}}",
+          "selectAll": "Select all filtered",
+          "selectRow": "Select {{name}}",
+          "selected": "{{count}} selected",
+          "manage": "Manage tags",
+          "exit": "Exit"
+        }
+      },
       "showEmptyPlugins": "Show empty plugins ({{count}})",
       "hideEmptyPlugins": "Hide empty plugins",
       "summary": "{{channels}} channels · {{models}} models",
@@ -7079,6 +7103,7 @@
       "table": {
         "channel": "Channel",
         "source": "Source",
+        "tags": "Tags",
         "endpoints": "Endpoints",
         "account": "Account / credential",
         "status": "Status",
@@ -7148,6 +7173,9 @@
           "currentKeys": "{{count}} keys saved: {{previews}}; leave blank to keep them",
           "keyStrategy": "Key strategy",
           "keyStrategyHint": "Chooses which key serves each request when several are saved.",
+          "tags": "Tags",
+          "tagsPlaceholder": "Type a tag and press Enter, or separate with commas",
+          "tagsHint": "Tags power list filtering and downstream channel search; optional.",
           "remark": "Remark",
           "remarkPlaceholder": "Optional note about quota, purpose or origin",
           "nameRequired": "Enter a channel name",

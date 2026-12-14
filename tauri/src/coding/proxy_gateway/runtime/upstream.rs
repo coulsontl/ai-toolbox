@@ -34348,6 +34348,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 transform_options: None,
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: model_id.to_string(),
                     name: String::new(),
@@ -34810,6 +34811,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 }),
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: "model-a".to_string(),
                     name: String::new(),
@@ -34839,6 +34841,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 transform_options: None,
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: None,
                 auto_sync_models: None,
                 auto_sync_model_pattern: None,
@@ -34910,6 +34913,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     path: "/v1/messages".to_string(),
                 }]),
                 model_protocols: None,
+                tags: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: "claude-3".to_string(),
                     name: String::new(),
@@ -34978,6 +34982,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 }),
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: "model-a".to_string(),
                     name: String::new(),
@@ -35378,6 +35383,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 transform_options: None,
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: model_id.to_string(),
                     name: String::new(),

@@ -719,6 +719,7 @@ pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> 
         "transformOptions": transform_options,
         "endpoints": view.endpoints,
         "modelProtocols": view.model_protocols,
+        "tags": view.tags,
         "models": view.models,
         "enabled": view.enabled,
         "remark": view.remark,
@@ -769,6 +770,7 @@ const CUSTOM_CHANNEL_EDITABLE_FIELDS: &[&str] = &[
     "transformOptions",
     "endpoints",
     "modelProtocols",
+    "tags",
     "models",
     "enabled",
     "remark",
@@ -779,6 +781,7 @@ fn parse_custom_channel_create(body: &Value) -> ApiResult<CustomChannelCreateInp
         .as_object()
         .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
     reject_masked_custom_channel_body(object)?;
+    let tags = optional_channel_tags(object)?;
     match object.get("apiKey") {
         None | Some(Value::Null) | Some(Value::String(_)) => {}
         Some(_) => return Err(ApiError::bad_request("'apiKey' must be a string")),
@@ -796,9 +799,10 @@ fn parse_custom_channel_create(body: &Value) -> ApiResult<CustomChannelCreateInp
             }
         }
     }
-    let input: CustomChannelCreateInput = serde_json::from_value(value).map_err(|error| {
+    let mut input: CustomChannelCreateInput = serde_json::from_value(value).map_err(|error| {
         ApiError::bad_request(format!("Invalid custom channel payload: {error}"))
     })?;
+    input.tags = tags;
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("'name' is required"));
     }
@@ -840,10 +844,32 @@ fn parse_custom_channel_update(body: &Value, id: &str) -> ApiResult<CustomChanne
         ));
     }
     reject_masked_custom_channel_body(object)?;
+    let tags = optional_channel_tags(object)?;
     let mut value = body.clone();
     value["id"] = Value::String(id.to_string());
-    serde_json::from_value(value)
-        .map_err(|error| ApiError::bad_request(format!("Invalid custom channel payload: {error}")))
+    let mut input: CustomChannelUpdateInput = serde_json::from_value(value)
+        .map_err(|error| ApiError::bad_request(format!("Invalid custom channel payload: {error}")))?;
+    input.tags = tags;
+    Ok(input)
+}
+
+fn optional_channel_tags(object: &Map<String, Value>) -> ApiResult<Option<Vec<String>>> {
+    match object.get("tags") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut tags = Vec::with_capacity(items.len());
+            for item in items {
+                let tag = item
+                    .as_str()
+                    .ok_or_else(|| ApiError::bad_request("'tags' must be an array of strings"))?;
+                tags.push(tag.to_string());
+            }
+            let normalized =
+                crate::plugins::types::normalize_channel_tags(&tags).map_err(ApiError::bad_request)?;
+            Ok(Some(normalized))
+        }
+        Some(_) => Err(ApiError::bad_request("'tags' must be an array of strings")),
+    }
 }
 
 fn optional_api_keys_array(object: &Map<String, Value>) -> ApiResult<Option<Vec<String>>> {
@@ -1274,6 +1300,7 @@ mod tests {
                 protocols: vec!["openai-chat".to_string(), "anthropic".to_string()],
                 enabled: true,
             }],
+            tags: Vec::new(),
             key_strategy: "round_robin".to_string(),
             models: vec![CustomChannelModel {
                 id: "model-a".to_string(),
@@ -1456,6 +1483,58 @@ mod tests {
         assert_eq!(model_protocols[0].model, "model-b");
         // The serde default keeps a rule enabled unless it says otherwise.
         assert!(model_protocols[0].enabled);
+    }
+
+    #[test]
+    fn public_channel_view_and_tag_parsing_handle_channel_tags() {
+        let mut view = channel_view();
+        view.tags = vec!["vip".to_string(), "fast".to_string()];
+        let value = public_custom_channel_value(view).unwrap();
+        assert_eq!(value["tags"], json!(["vip", "fast"]));
+
+        let input = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+            "tags": [" vip ", "fast", "vip", "", "  "],
+        }))
+        .unwrap();
+        assert_eq!(input.tags, Some(vec!["vip".to_string(), "fast".to_string()]));
+
+        let input = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+        }))
+        .unwrap();
+        assert_eq!(input.tags, None);
+
+        let input = parse_custom_channel_update(&json!({"tags": []}), "custom-1").unwrap();
+        assert_eq!(input.tags, Some(Vec::new()));
+        let input = parse_custom_channel_update(&json!({"tags": null}), "custom-1").unwrap();
+        assert_eq!(input.tags, None);
+        let input = parse_custom_channel_update(&json!({"tags": ["  cn "]}), "custom-1").unwrap();
+        assert_eq!(input.tags, Some(vec!["cn".to_string()]));
+
+        for body in [
+            json!({"name": "Demo", "protocol": "openai-chat", "baseUrl": "https://api.example.com", "apiKey": "sk-test", "tags": "vip"}),
+            json!({"name": "Demo", "protocol": "openai-chat", "baseUrl": "https://api.example.com", "apiKey": "sk-test", "tags": ["vip", 1]}),
+            json!({"name": "Demo", "protocol": "openai-chat", "baseUrl": "https://api.example.com", "apiKey": "sk-test", "tags": ["x".repeat(41)]}),
+            json!({"name": "Demo", "protocol": "openai-chat", "baseUrl": "https://api.example.com", "apiKey": "sk-test", "tags": (0..33).map(|index| format!("tag-{index}")).collect::<Vec<_>>()}),
+        ] {
+            let error = parse_custom_channel_create(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+        for body in [
+            json!({"tags": "vip"}),
+            json!({"tags": ["vip", 1]}),
+            json!({"tags": ["x".repeat(41)]}),
+        ] {
+            let error = parse_custom_channel_update(&body, "custom-1").unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
     }
 
     #[test]

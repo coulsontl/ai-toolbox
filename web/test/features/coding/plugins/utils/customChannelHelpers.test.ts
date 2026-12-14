@@ -22,19 +22,24 @@ import {
   canDeleteCustomChannelApiKeys,
   canDisableCustomChannelApiKey,
   CHANNEL_SCHEDULE_STRATEGIES,
+  collectAllChannelTags,
+  collectChannelTagCounts,
   collectPresetModelsForProtocol,
   computeChannelStats,
+  computeCommonChannelTags,
   countEnabledCustomChannelApiKeys,
   customChannelKeyStrategyLabel,
   customChannelKeyStrategyShortLabel,
   customChannelModelAliasLabel,
   customChannelToProviderRow,
   defaultEndpointPathForProtocol,
+  diffBulkChannelTags,
   filterChannelRows,
   filterCustomChannelModels,
   filterFetchedCustomChannelModels,
   findBlockingModelProtocolsForEndpointRemoval,
   formatCustomChannelKeyPreview,
+  getChannelRowTags,
   getCustomChannelOrigin,
   isBlankHeaderOverride,
   isCustomChannelProvider,
@@ -43,6 +48,7 @@ import {
   maskCustomChannelApiKey,
   mergeCustomChannelModels,
   mergeDetectedChannelEndpoints,
+  normalizeChannelTags,
   normalizeCustomChannelModel,
   normalizeReasoningEffortMapping,
   parseBodyOverrideValue,
@@ -87,6 +93,7 @@ const channelFixture = (patch: Partial<CustomChannelView> = {}): CustomChannelVi
   ],
   enabled: true,
   remark: '低价通道',
+  tags: [],
   referencedRouteCount: 0,
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
@@ -135,6 +142,12 @@ test('customChannelToProviderRow projects a custom channel into plugin shape', (
   assert.equal(row.models[0].npm, '@ai-sdk/openai-compatible');
   assert.deepEqual(row.models[0].outputs, ['text']);
   assert.equal(row.models[0].outputsSaid, true);
+});
+
+test('customChannelToProviderRow passes through channel tags', () => {
+  const tagged = customChannelToProviderRow(channelFixture({ tags: ['生产', '备用'] }));
+  assert.deepEqual(tagged.tags, ['生产', '备用']);
+  assert.deepEqual(customChannelToProviderRow(channelFixture()).tags, []);
 });
 
 test('customChannelToProviderRow falls back to the model id when apiId is empty', () => {
@@ -340,6 +353,144 @@ test('filterChannelRows searches channel fields, protocol, remark and models', (
   assert.deepEqual(search('sk-...a1b2'), ['custom-deepseek']);
   assert.deepEqual(search('REASONER'), ['custom-deepseek']);
   assert.deepEqual(search('deepseek.com'), ['custom-deepseek']);
+});
+
+test('normalizeChannelTags trims, drops blanks and dedupes in order', () => {
+  assert.deepEqual(normalizeChannelTags(undefined), []);
+  assert.deepEqual(normalizeChannelTags([]), []);
+  assert.deepEqual(
+    normalizeChannelTags([' 生产 ', '', '   ', '备用', '生产', ' 备用', '海外']),
+    ['生产', '备用', '海外'],
+  );
+});
+
+test('getChannelRowTags prefers custom channel tags and normalizes them', () => {
+  const customRow: ChannelListRow = {
+    provider: pluginRowFixture({ id: 'custom-a', tags: ['provider-tag'] }),
+    customChannel: channelFixture({
+      id: 'custom-a',
+      tags: [' custom-tag ', 'custom-tag', ''],
+    }),
+    accountCount: 1,
+  };
+  assert.deepEqual(getChannelRowTags(customRow), ['custom-tag']);
+
+  const pluginRow = channelRow({
+    provider: { id: 'p-tagged', tags: [' 插件 ', '备用', '插件'] },
+    accountCount: 1,
+  });
+  assert.deepEqual(getChannelRowTags(pluginRow), ['插件', '备用']);
+  assert.deepEqual(getChannelRowTags(channelRow({ channel: channelFixture() })), []);
+});
+
+test('collectChannelTagCounts counts channels per tag and sorts stably', () => {
+  const rows = [
+    channelRow({
+      provider: { id: 'p-b', tags: ['beta', 'alpha', 'beta', ' '] },
+      accountCount: 1,
+    }),
+    channelRow({
+      provider: { id: 'p-a', tags: ['alpha', 'gamma'] },
+      accountCount: 1,
+    }),
+    channelRow({ channel: channelFixture({ tags: ['gamma', 'alpha'] }) }),
+  ];
+
+  assert.deepEqual(collectChannelTagCounts(rows), [
+    { tag: 'alpha', count: 3 },
+    { tag: 'beta', count: 1 },
+    { tag: 'gamma', count: 2 },
+  ]);
+  assert.deepEqual(collectAllChannelTags(rows), ['alpha', 'beta', 'gamma']);
+  assert.deepEqual(collectAllChannelTags([]), []);
+});
+
+test('computeCommonChannelTags intersects selected rows in first-row order', () => {
+  const rows = [
+    channelRow({
+      provider: { id: 'p-1', tags: ['beta', 'alpha', 'shared'] },
+      accountCount: 1,
+    }),
+    channelRow({
+      provider: { id: 'p-2', tags: ['shared', 'beta', 'extra'] },
+      accountCount: 1,
+    }),
+    channelRow({
+      channel: channelFixture({ id: 'custom-1', tags: ['alpha', 'shared'] }),
+    }),
+  ];
+
+  assert.deepEqual(computeCommonChannelTags(rows, ['p-1', 'p-2']), ['beta', 'shared']);
+  assert.deepEqual(computeCommonChannelTags(rows, ['p-2', 'p-1']), ['shared', 'beta']);
+  assert.deepEqual(computeCommonChannelTags(rows, ['custom-1', 'p-1']), ['alpha', 'shared']);
+  assert.deepEqual(
+    computeCommonChannelTags(rows, ['p-1', 'missing']),
+    ['beta', 'alpha', 'shared'],
+  );
+  assert.deepEqual(computeCommonChannelTags(rows, []), []);
+  assert.deepEqual(computeCommonChannelTags(rows, ['p-1', 'custom-1', 'p-2']), ['shared']);
+});
+
+test('diffBulkChannelTags computes additions and removals from common tags', () => {
+  assert.deepEqual(diffBulkChannelTags(['a', 'b'], ['b', 'c']), {
+    addTags: ['c'],
+    removeTags: ['a'],
+  });
+  assert.deepEqual(diffBulkChannelTags([], ['a', 'a', ' b ']), {
+    addTags: ['a', 'b'],
+    removeTags: [],
+  });
+  assert.deepEqual(diffBulkChannelTags(['a', 'b'], ['a', 'b']), {
+    addTags: [],
+    removeTags: [],
+  });
+  assert.deepEqual(diffBulkChannelTags(['a', 'b'], []), {
+    addTags: [],
+    removeTags: ['a', 'b'],
+  });
+  assert.deepEqual(diffBulkChannelTags([' a ', 'a', ''], ['a', 'a']), {
+    addTags: [],
+    removeTags: [],
+  });
+});
+
+test('filterChannelRows filters by tag and searches tag names', () => {
+  const rows = [
+    channelRow({
+      provider: { id: 'p-prod', name: 'Prod Claude', tags: ['生产', 'VIP'] },
+      accountCount: 1,
+    }),
+    channelRow({
+      channel: channelFixture({ id: 'custom-deepseek', tags: ['备用', '生产'] }),
+    }),
+    channelRow({ provider: { id: 'p-untagged', name: 'Plain' }, accountCount: 1 }),
+  ];
+
+  assert.deepEqual(
+    filterChannelRows(rows, { tag: '生产' }).map((row) => row.provider.id),
+    ['p-prod', 'custom-deepseek'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { tag: ' 备用 ' }).map((row) => row.provider.id),
+    ['custom-deepseek'],
+  );
+  assert.deepEqual(filterChannelRows(rows, { tag: '不存在' }), []);
+  assert.deepEqual(
+    filterChannelRows(rows, { tag: '生产', source: 'custom' }).map((row) => row.provider.id),
+    ['custom-deepseek'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { tag: '   ' }).map((row) => row.provider.id),
+    ['p-prod', 'custom-deepseek', 'p-untagged'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { search: '备用' }).map((row) => row.provider.id),
+    ['custom-deepseek'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { search: 'vip' }).map((row) => row.provider.id),
+    ['p-prod'],
+  );
 });
 
 test('computeChannelStats counts channels, empty plugins and models', () => {

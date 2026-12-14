@@ -160,6 +160,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         name: channel.name || channel.id,
         source: 'custom' as const,
         enabled: channel.enabled,
+        tags: channel.tags ?? [],
       })),
     [],
   );
@@ -172,6 +173,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         name: provider.name || provider.id,
         source: 'plugin' as const,
         enabled: true,
+        tags: provider.tags ?? [],
       })),
       ...current.filter((option) => option.source === 'custom'),
     ]);

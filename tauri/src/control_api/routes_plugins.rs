@@ -378,6 +378,28 @@ async fn dispatch_nested(
             .map_err(ApiError::from)?;
             Ok(json!({ "provider": provider, "autoCheckin": saved }))
         }
+        // /plugins/providers/:provider/tags
+        (&Method::PUT, "providers", provider, "tags") => {
+            let tags = required_provider_tags(&body)?;
+            crate::plugins::types::normalize_channel_tags(&tags)
+                .map_err(ApiError::bad_request)?;
+            approve_write(
+                context,
+                RiskLevel::L1,
+                "plugin.provider.tags",
+                format!("Set plugin provider '{provider}' tags"),
+                Some(provider.to_string()),
+                false,
+            )
+            .await?;
+            let saved = plugin_commands::plugins_set_provider_tags(
+                manager_state(context),
+                provider.to_string(),
+                tags,
+            )
+            .map_err(ApiError::from)?;
+            Ok(json!({ "provider": provider, "tags": saved }))
+        }
         // /plugins/providers/:provider/refresh-models
         (&Method::POST, "providers", provider, "refresh-models") => {
             refresh_models(context, Some(provider)).await
@@ -747,6 +769,32 @@ fn required_bool(body: &Value, key: &str) -> ApiResult<bool> {
     body.get(key)
         .and_then(Value::as_bool)
         .ok_or_else(|| ApiError::bad_request(format!("'{key}' must be a boolean")))
+}
+
+fn required_provider_tags(body: &Value) -> ApiResult<Vec<String>> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    for key in object.keys() {
+        if key != "tags" {
+            return Err(ApiError::bad_request(format!(
+                "Unknown field '{key}'; only 'tags' is accepted"
+            )));
+        }
+    }
+    let items = object
+        .get("tags")
+        .ok_or_else(|| ApiError::bad_request("'tags' is required"))?
+        .as_array()
+        .ok_or_else(|| ApiError::bad_request("'tags' must be an array of strings"))?;
+    let mut tags = Vec::with_capacity(items.len());
+    for item in items {
+        let tag = item
+            .as_str()
+            .ok_or_else(|| ApiError::bad_request("'tags' must be an array of strings"))?;
+        tags.push(tag.to_string());
+    }
+    Ok(tags)
 }
 
 /// `aitoolbox plugin remove --purge-data` sends a query parameter; older callers
@@ -1319,6 +1367,44 @@ mod tests {
                 .status,
             400
         );
+    }
+
+    #[test]
+    fn provider_tags_body_is_strict_and_validated_before_approval() {
+        assert_eq!(
+            required_provider_tags(&json!({"tags": [" vip ", "fast"]})).unwrap(),
+            vec![" vip ".to_string(), "fast".to_string()]
+        );
+        assert_eq!(
+            crate::plugins::types::normalize_channel_tags(
+                &required_provider_tags(&json!({"tags": [" vip ", "fast", "vip"]})).unwrap()
+            )
+            .unwrap(),
+            vec!["vip".to_string(), "fast".to_string()]
+        );
+        assert_eq!(
+            required_provider_tags(&json!({"tags": []})).unwrap(),
+            Vec::<String>::new()
+        );
+        for body in [
+            json!({}),
+            json!([]),
+            json!({"tags": null}),
+            json!({"tags": "vip"}),
+            json!({"tags": ["vip", 1]}),
+            json!({"tags": ["vip"], "extra": true}),
+        ] {
+            let error = required_provider_tags(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+        let too_long = "x".repeat(crate::plugins::types::MAX_CHANNEL_TAG_CHARS + 1);
+        let error = crate::plugins::types::normalize_channel_tags(&[too_long]).unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+        let too_many: Vec<String> = (0..=crate::plugins::types::MAX_CHANNEL_TAGS)
+            .map(|index| format!("tag-{index}"))
+            .collect();
+        let error = crate::plugins::types::normalize_channel_tags(&too_many).unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
     }
 
     #[test]

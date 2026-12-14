@@ -9,6 +9,7 @@
 - 插件列表、自定义市场源、Bun 运行时状态、宿主状态、中间件性能统计、Provider 列表（含持久化 `optionValues`）与账号摘要全部以后端 `plugins_*` Tauri 命令（封装在 `web/services/pluginsApi.ts`）为准，前端不自行持久化插件配置或凭据。
 - 顶栏「插件」入口可见性由全局 `visibleTabs` 的 `'plugins'` 键决定（设置页「模块显示」位于右侧 `defaultRightTabs` / `orderedRightTabs`，不进 `CODING_TABS`，也不进 WSL/SSH runtime 同步集合）。隐藏入口仅隐藏 UI 并从 `/plugins*` 重定向，不卸载、不停用任何插件。
 - CLI 卡片识别插件来源的唯一纯函数源是 `web/features/coding/shared/gateway/providerProtocol.ts`（`getPluginProviderRef` / `isPluginBackedProvider` / `extractPluginProviderIdFromUrl` / `isPluginRoutedProvider`）与 `web/features/coding/shared/plugins/pluginCardMeta.ts`。
+- **渠道标签是前后端共享的自由文本筛选元数据**：插件渠道 `provider.tags` 与自定义渠道 `customChannel.tags` 统一经 `utils/customChannelHelpers.ts` 的 `normalizeChannelTags` / `getChannelRowTags` 归一化；「渠道与账号」表格单独一列展示前 2 个标签与 `+N` Tooltip，点击标签 chip 即按该标签筛选（再次点击取消），筛选栏在存在标签时渲染带计数的标签下拉（`collectChannelTagCounts` / `collectAllChannelTags`，支持搜索与清除），搜索框 haystack 也包含标签。编辑自定义渠道弹窗与插件渠道详情抽屉用 `ChannelTagsInput`（`Select mode="tags"`、逗号分隔、自动补全已有标签）维护；插件抽屉调用 `setPluginProviderTags`（`plugins_set_provider_tags`）并乐观回写父级、失败回滚，保存后失效 `providerCache`。批量管理：表格工具栏可进入批量模式勾选当前筛选行，打开 `ChannelBulkTagsModal`，草稿以所选渠道共同标签交集（`computeCommonChannelTags`）初始化，保存时用 `diffBulkChannelTags` 计算增删差量并一次调用 `bulkManageChannelTags`（`plugins_bulk_manage_channel_tags`），结果回写自定义渠道与插件渠道 `tags` 后退出批量模式。下游选择器（API 密钥编辑器的渠道选择、模型路由关联弹窗的渠道下拉与预览筛选、导入插件 Provider / 导入渠道模型弹窗）均按渠道名/ID/标签检索并展示标签 chip；归一化、计数、交集/差量、过滤等纯逻辑集中在 `utils/customChannelHelpers.ts` 并有单测。
 
 ## 核心设计决策（Why）
 

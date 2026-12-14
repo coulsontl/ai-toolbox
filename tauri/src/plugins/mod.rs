@@ -401,6 +401,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_account_set_auto_checkin,
         commands::plugins_set_provider_auto_checkin,
         commands::plugins_set_provider_account_strategy,
+        commands::plugins_set_provider_tags,
+        commands::plugins_bulk_manage_channel_tags,
         commands::plugins_reorder_accounts,
         commands::plugins_account_set_enabled,
         commands::plugins_set_provider_option,

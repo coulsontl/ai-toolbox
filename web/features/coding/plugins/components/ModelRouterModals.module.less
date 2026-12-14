@@ -82,6 +82,36 @@
   line-height: 1.35;
 }
 
+.providerOptionTags {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.providerOptionTag {
+  display: inline-block;
+  overflow: hidden;
+  max-width: 120px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--color-bg-hover);
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.providerOptionTagMore {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
 // ---- model info dialog ------------------------------------------------------
 
 .editorGrid {

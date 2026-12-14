@@ -12,7 +12,10 @@ import {
   type PluginModelRouteRecord,
   type PluginProviderRow,
 } from '@/services';
-import { isCustomChannelProvider } from '../utils/customChannelHelpers';
+import {
+  isCustomChannelProvider,
+  normalizeChannelTags,
+} from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   computePriorityWeightPreview,
@@ -477,6 +480,14 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
     [providers],
   );
 
+  const previewFilterProviderNameById = React.useMemo(
+    () => new Map(providers.map((provider) => [
+      provider.id,
+      [provider.name || provider.id, ...normalizeChannelTags(provider.tags)].join(' '),
+    ])),
+    [providers],
+  );
+
   const availableProviders = React.useMemo(
     () => providers.filter((provider) => (
       resolveModelRouteTargetChannelStatus(provider.id, channelAvailability) === 'available'
@@ -514,8 +525,12 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
   );
 
   const filteredPreviewGroups = React.useMemo(
-    () => filterModelRoutePreviewGroups(previewGroups, previewFilter, providerNameById),
-    [previewFilter, previewGroups, providerNameById],
+    () => filterModelRoutePreviewGroups(
+      previewGroups,
+      previewFilter,
+      previewFilterProviderNameById,
+    ),
+    [previewFilter, previewFilterProviderNameById, previewGroups],
   );
 
   const allRulesDisabled = targets.length > 0
@@ -964,9 +979,24 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       }`}
                     >
                     <Select<string>
-                      showSearch
+                      showSearch={{
+                        filterOption: (inputValue, option) => {
+                          const needle = inputValue.trim().toLowerCase();
+                          if (!needle) {
+                            return true;
+                          }
+                          const optionProvider = providerById.get(String(option?.value ?? ''));
+                          if (!optionProvider) {
+                            return String(option?.label ?? '').toLowerCase().includes(needle);
+                          }
+                          return [
+                            optionProvider.name,
+                            optionProvider.id,
+                            ...normalizeChannelTags(optionProvider.tags),
+                          ].join(' ').toLowerCase().includes(needle);
+                        },
+                      }}
                       loading={providersReloading}
-                      optionFilterProp="label"
                       status={channelUnavailable ? 'warning' : undefined}
                       value={target.providerId || undefined}
                       options={rowProviderOptions}

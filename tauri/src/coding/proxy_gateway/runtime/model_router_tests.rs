@@ -326,6 +326,7 @@ fn create_test_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
             transform_options: None,
             endpoints: None,
             model_protocols: None,
+            tags: None,
             models: vec![custom_channels::CustomChannelModel {
                 id: "public-model".to_string(),
                 name: String::new(),
@@ -2585,6 +2586,7 @@ fn model_router_skips_a_custom_channel_whose_model_was_removed() {
             transform_options: None,
             endpoints: None,
             model_protocols: None,
+            tags: None,
             models: Some(vec![custom_channels::CustomChannelModel {
                 id: "retired-model".to_string(),
                 name: String::new(),

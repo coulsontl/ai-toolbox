@@ -28,13 +28,14 @@ use super::store;
 use super::tasks;
 use super::tools_mcp;
 use super::types::{
-    empty_json_object, DeclaredFsRootStatus, ExtensionFsGrant, ExtensionProcessGrant,
-    ExtensionTrayItemsSnapshot, GatewayHookStateDto, InstalledPluginRecord, MarketPluginListing,
-    MarketSourceRecord, PluginAccountMetaRecord, PluginKind, PluginPageSession,
-    PluginProviderOptionValue, PluginSettings, PluginToolDto, PluginToolsSummaryDto,
-    PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult, ReaderRuntimePathProbe,
-    RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader,
-    RegisteredPluginTab,
+    empty_json_object, normalize_channel_tags, normalize_channel_tags_lenient,
+    BulkManageChannelTagsInput, BulkManageChannelTagsResult, DeclaredFsRootStatus,
+    ExtensionFsGrant, ExtensionProcessGrant, ExtensionTrayItemsSnapshot, GatewayHookStateDto,
+    InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginAccountMetaRecord,
+    PluginKind, PluginPageSession, PluginProviderOptionValue, PluginSettings, PluginToolDto,
+    PluginToolsSummaryDto, PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult,
+    ReaderRuntimePathProbe, RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel,
+    RegisteredPluginReader, RegisteredPluginTab,
 };
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
@@ -89,7 +90,9 @@ fn attach_provider_option_values(db: &SqliteDbState, listing: Value) -> Result<V
 /// so they must be merged in here for every provider list response.
 fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value, String> {
     let switches = store::resolve_provider_auto_checkin(db)?;
-    let strategies = store::get_plugin_settings(db)?.provider_account_strategy;
+    let settings = store::get_plugin_settings(db)?;
+    let strategies = settings.provider_account_strategy;
+    let provider_tags = settings.provider_tags;
     let Some(rows) = listing.as_array() else {
         return Ok(listing);
     };
@@ -112,6 +115,16 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
                 object.insert(
                     "accountStrategy".to_string(),
                     Value::String(strategy.to_string()),
+                );
+                let tags = normalize_channel_tags_lenient(
+                    provider_tags
+                        .get(&provider_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                );
+                object.insert(
+                    "tags".to_string(),
+                    Value::Array(tags.into_iter().map(Value::String).collect()),
                 );
             }
             row
@@ -2213,6 +2226,103 @@ pub fn plugins_set_provider_account_strategy(
     store::set_provider_account_strategy(manager.db(), &provider_id, &strategy)
 }
 
+/// Persist one provider channel's tags and return the normalized list.
+#[tauri::command]
+pub fn plugins_set_provider_tags(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    tags: Vec<String>,
+) -> Result<Vec<String>, String> {
+    store::set_provider_tags(manager.db(), &provider_id, &tags)
+}
+
+/// Shared implementation of bulk channel tag management, split from the
+/// command so it can be unit tested without a Tauri runtime.
+fn bulk_manage_channel_tags_for_db(
+    db: &SqliteDbState,
+    input: BulkManageChannelTagsInput,
+) -> Result<BulkManageChannelTagsResult, String> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let channel_ids: Vec<String> = input
+        .channel_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && seen_ids.insert(id.clone()))
+        .collect();
+    let add_tags = normalize_channel_tags(&input.add_tags)?;
+    let remove_tags = normalize_channel_tags(&input.remove_tags)?;
+    if channel_ids.is_empty() || (add_tags.is_empty() && remove_tags.is_empty()) {
+        return Ok(BulkManageChannelTagsResult::default());
+    }
+    let mut custom_ids = Vec::new();
+    let mut provider_ids = Vec::new();
+    for channel_id in &channel_ids {
+        if super::custom_channels::is_custom_provider(channel_id, None) {
+            custom_ids.push(channel_id.clone());
+        } else {
+            provider_ids.push(channel_id.clone());
+        }
+    }
+    // Validate and apply both stores inside one SQLite transaction so a
+    // failure on either side (for example a provider whose merged tags exceed
+    // the limit) rolls back every write and leaves both stores untouched.
+    let (custom_records, provider_tags) = db.with_conn(|conn| {
+        let transaction = conn
+            .unchecked_transaction()
+            .map_err(|error| format!("Failed to start bulk channel tags transaction: {error}"))?;
+        let custom_records = if custom_ids.is_empty() {
+            Vec::new()
+        } else {
+            super::custom_channels::bulk_manage_custom_channel_tags_in_conn(
+                &transaction,
+                &custom_ids,
+                &add_tags,
+                &remove_tags,
+            )?
+        };
+        let provider_tags = if provider_ids.is_empty() {
+            HashMap::new()
+        } else {
+            store::bulk_manage_provider_tags_in_conn(
+                &transaction,
+                &provider_ids,
+                &add_tags,
+                &remove_tags,
+            )?
+        };
+        transaction
+            .commit()
+            .map_err(|error| format!("Failed to commit bulk channel tags transaction: {error}"))?;
+        Ok((custom_records, provider_tags))
+    })?;
+    let custom_channels = if custom_records.is_empty() {
+        Vec::new()
+    } else {
+        super::custom_channels::custom_channel_views_for_records(db, &custom_records)?
+    };
+    Ok(BulkManageChannelTagsResult {
+        updated_count: custom_channels.len() + provider_tags.len(),
+        custom_channels,
+        provider_tags,
+    })
+}
+
+/// Add and/or remove tags across a mixed selection of custom and plugin
+/// channels.
+#[tauri::command]
+pub fn plugins_bulk_manage_channel_tags(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    input: BulkManageChannelTagsInput,
+) -> Result<BulkManageChannelTagsResult, String> {
+    let result = bulk_manage_channel_tags_for_db(manager.db(), input)?;
+    if !result.custom_channels.is_empty() {
+        let _ = app.emit("config-changed", "window");
+        let _ = app.emit("config-changed", "custom-channels");
+    }
+    Ok(result)
+}
+
 /// Persist the display order of one provider's accounts.
 ///
 /// `account_keys` is the user's order. Keys that do not belong to this
@@ -2756,6 +2866,229 @@ mod tests {
         assert_eq!(rows[0]["accountStrategy"], "priority");
         assert_eq!(rows[1]["accountStrategy"], "round_robin");
         assert_eq!(rows[2]["accountStrategy"], "round_robin");
+    }
+
+    #[test]
+    fn provider_listing_carries_channel_tags() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::set_provider_tags(
+            &db,
+            "demo",
+            &[" vip ".to_string(), "fast".to_string()],
+        )
+        .unwrap();
+
+        let listing = json!([
+            {"id": "demo", "name": "Demo"},
+            {"id": "unknown", "name": "Unknown"},
+            "not-an-object",
+        ]);
+        let merged = attach_provider_settings(&db, listing).unwrap();
+        let rows = merged.as_array().unwrap();
+        assert_eq!(rows[0]["tags"], json!(["vip", "fast"]));
+        assert_eq!(rows[1]["tags"], json!([]));
+        assert_eq!(rows[2], json!("not-an-object"));
+    }
+
+    #[test]
+    fn bulk_manage_channel_tags_handles_custom_and_plugin_channels_together() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let custom_input: crate::plugins::custom_channels::CustomChannelCreateInput =
+            serde_json::from_value(json!({
+                "name": "Custom",
+                "protocol": "openai-chat",
+                "baseUrl": "https://api.example.com",
+                "apiKey": "sk-test-1234567890",
+            }))
+            .unwrap();
+        let custom =
+            crate::plugins::custom_channels::create_custom_channel(&db, custom_input).unwrap();
+        store::set_provider_tags(&db, "plugin-a", &[" cn ".to_string()]).unwrap();
+
+        let result = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec![
+                    custom.id.clone(),
+                    " plugin-a ".to_string(),
+                    "custom-missing".to_string(),
+                    custom.id.clone(),
+                    "   ".to_string(),
+                ],
+                add_tags: vec![" vip ".to_string(), "fast".to_string()],
+                remove_tags: vec!["cn".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(result.updated_count, 2);
+        assert_eq!(result.custom_channels.len(), 1);
+        assert_eq!(result.custom_channels[0].id, custom.id);
+        assert_eq!(result.custom_channels[0].tags, vec!["vip", "fast"]);
+        assert_eq!(
+            result.provider_tags.get("plugin-a"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+        assert_eq!(result.provider_tags.len(), 1);
+        assert_eq!(
+            crate::plugins::custom_channels::get_custom_channel_record(&db, &custom.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            vec!["vip", "fast"]
+        );
+        assert_eq!(
+            store::get_plugin_settings(&db)
+                .unwrap()
+                .provider_tags
+                .get("plugin-a"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+
+        // Removing tags clears the provider entry in the map but still reports it.
+        let result = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec!["plugin-a".to_string()],
+                add_tags: Vec::new(),
+                remove_tags: vec!["vip".to_string(), "fast".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(result.updated_count, 1);
+        assert_eq!(result.provider_tags.get("plugin-a"), Some(&Vec::new()));
+        assert!(!store::get_plugin_settings(&db)
+            .unwrap()
+            .provider_tags
+            .contains_key("plugin-a"));
+
+        // Empty channel ids or no tag changes short-circuit to an empty result.
+        let empty = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec!["  ".to_string()],
+                add_tags: vec!["vip".to_string()],
+                remove_tags: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(empty, BulkManageChannelTagsResult::default());
+        let no_tags = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec![custom.id.clone()],
+                add_tags: Vec::new(),
+                remove_tags: vec!["   ".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(no_tags, BulkManageChannelTagsResult::default());
+
+        // Invalid tags are rejected before touching either store.
+        let error = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec![custom.id.clone(), "plugin-a".to_string()],
+                add_tags: vec!["x".repeat(41)],
+                remove_tags: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+        assert_eq!(
+            crate::plugins::custom_channels::get_custom_channel_record(&db, &custom.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            vec!["vip", "fast"]
+        );
+    }
+
+    #[test]
+    fn bulk_manage_channel_tags_is_atomic_across_custom_and_plugin_stores() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let custom_input: crate::plugins::custom_channels::CustomChannelCreateInput =
+            serde_json::from_value(json!({
+                "name": "Custom",
+                "protocol": "openai-chat",
+                "baseUrl": "https://api.example.com",
+                "apiKey": "sk-test-1234567890",
+                "tags": ["original"],
+            }))
+            .unwrap();
+        let custom =
+            crate::plugins::custom_channels::create_custom_channel(&db, custom_input).unwrap();
+        let full: Vec<String> = (0..crate::plugins::types::MAX_CHANNEL_TAGS)
+            .map(|index| format!("full-{index}"))
+            .collect();
+        store::set_provider_tags(&db, "plugin-full", &full).unwrap();
+
+        // The provider rejects the merged tag list; the custom channel write
+        // made earlier in the call must be rolled back as well.
+        let error = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec![custom.id.clone(), "plugin-full".to_string()],
+                add_tags: vec!["one-too-many".to_string()],
+                remove_tags: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+        assert_eq!(
+            crate::plugins::custom_channels::get_custom_channel_record(&db, &custom.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            vec!["original"]
+        );
+        assert_eq!(
+            store::get_plugin_settings(&db)
+                .unwrap()
+                .provider_tags
+                .get("plugin-full"),
+            Some(&full)
+        );
+
+        // Reverse direction: the custom channel rejects the merged tag list
+        // and the plugin provider must stay untouched.
+        let custom_full_input: crate::plugins::custom_channels::CustomChannelCreateInput =
+            serde_json::from_value(json!({
+                "name": "Custom Full",
+                "protocol": "openai-chat",
+                "baseUrl": "https://api.full.example.com",
+                "apiKey": "sk-test-0987654321",
+                "tags": full.clone(),
+            }))
+            .unwrap();
+        let custom_full =
+            crate::plugins::custom_channels::create_custom_channel(&db, custom_full_input)
+                .unwrap();
+        store::set_provider_tags(&db, "plugin-a", &["cn".to_string()]).unwrap();
+
+        let error = bulk_manage_channel_tags_for_db(
+            &db,
+            BulkManageChannelTagsInput {
+                channel_ids: vec!["plugin-a".to_string(), custom_full.id.clone()],
+                add_tags: vec!["overflow".to_string()],
+                remove_tags: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+        assert_eq!(
+            crate::plugins::custom_channels::get_custom_channel_record(&db, &custom_full.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            full
+        );
+        assert_eq!(
+            store::get_plugin_settings(&db)
+                .unwrap()
+                .provider_tags
+                .get("plugin-a"),
+            Some(&vec!["cn".to_string()])
+        );
     }
 
     fn provider_order_test_manager() -> (tempfile::TempDir, crate::plugins::PluginManagerState) {

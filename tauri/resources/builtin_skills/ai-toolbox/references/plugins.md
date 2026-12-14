@@ -2659,7 +2659,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 }
 ```
 
-- `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到与账号策略不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 同样会重建全部 Provider 的列表，不会只探测 URL 里的那一个。
+- `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到、账号策略与渠道标签不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 同样会重建全部 Provider 的列表，不会只探测 URL 里的那一个。
 - `plugin reload` 是 L1 可逆写操作。默认授权模式下会弹窗；设置页可以单独开启「本地插件重载免确认」，但只对本地目录来源生效。
 - 页面清单的 `file` 或 `service.port` 改动后，旧页面 token 会被撤销；下次打开页面重新签发，不要沿用旧标签页。
 - `plugin install` 本地目录是 L1；`npm` / `github:` 远程来源是 L2，每次都要用户确认。
@@ -2671,6 +2671,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 插件全局设置也可用 CLI 维护：`aitoolbox plugin settings` 读取；`--bun-path` / `--clear-bun-path`、`--node-path` / `--clear-node-path`、`--npm-registry` / `--china-mirror`、`--follow-app-proxy`、`--auto-update true|false`、`--auto-update-interval <HOURS>`、`--reader-max-file-mb <MB>`（0 不限或 16–4096）、`--reader-job-timeout-secs <SECS>`（0 不限或 60–7200）、`--reader-idle-timeout-secs <SECS>`（10–600）做局部更新。只想改一个字段时不要先 GET 再整体 PUT，后端会保留未传字段；`lastAutoUpdateCheckAt` 由后端维护，不要手工写。Reader 限额保存后对下一次同步/重建/探测立即生效。
 - `plugin update --check-only` 只查询版本，不写 `lastAutoUpdateCheckAt`；实际更新会下载并执行新版本代码（L2），并保留原 `spec` / `options` / `enabled` / `installedAt` / `marketId`。锁定版本、本地插件、GitHub check-only 会返回 `skipped`；全量 npm 检查包含已停用插件，更新后仍保持停用。
 - 渠道级每日自动签到用 `aitoolbox plugin provider-auto-checkin <provider> --enabled true|false`；渠道选项用 `aitoolbox plugin provider-options <provider> [--set '<JSON>']`。
+- 渠道标签：插件渠道标签存于 `PluginSettings.provider_tags`（按 provider id 映射，空列表会删除条目），随 `plugin providers` 每行以 `tags` 返回；自定义渠道标签存于自定义渠道记录的 `tags` 字段（随 `CustomChannelView` 返回）。用 `aitoolbox plugin provider-tags <provider> (--tag <tag>... | --clear)` 设置/清空插件渠道标签（L1，`PUT /v1/plugins/providers/:provider/tags`，body `{ "tags": [...] }`），自定义渠道用 `aitoolbox channel create/update --tag <tag>... / --clear-tags` 或 `--json-body` 的 `tags`；批量管理走桌面命令 `plugins_bulk_manage_channel_tags`。标签统一 trim、去空、去重保序，单标签最多 40 字符、最多 32 个，超限或类型错误在授权前返回 400。
 - Bun 宿主需要复位时用 `aitoolbox plugin host-restart`（L1，可逆但有中断）；`aitoolbox plugin bun-probe <path>` 只验证一个可执行文件，不写入设置。
 
 ### 9.2 Symptom → Check 故障表

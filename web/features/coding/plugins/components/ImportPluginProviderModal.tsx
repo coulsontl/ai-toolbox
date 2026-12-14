@@ -22,6 +22,7 @@ import {
 import {
   customChannelToProviderRow,
   isCustomChannelProvider,
+  normalizeChannelTags,
 } from '../utils/customChannelHelpers';
 import { buildModelRouterProviderRow } from '../utils/modelRouteHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
@@ -135,7 +136,15 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
       return providers;
     }
     return providers.filter((provider) =>
-      `${provider.name} ${provider.id} ${provider.spec} ${provider.npm}`
+      `${
+        [
+          provider.name,
+          provider.id,
+          provider.spec,
+          provider.npm,
+          ...normalizeChannelTags(provider.tags),
+        ].join(' ')
+      }`
         .toLowerCase()
         .includes(needle));
   }, [providers, search]);
@@ -231,40 +240,64 @@ const ImportPluginProviderModal: React.FC<ImportPluginProviderModalProps> = ({
                 </div>
               ) : (
                 <div className={styles.providerPicker}>
-                  {filteredProviders.map((provider) => (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      className={`${styles.providerOption} ${
-                        selectedProviderId === provider.id ? styles.providerOptionActive : ''
-                      }`}
-                      onClick={() => selectProvider(provider)}
-                    >
-                      <PluginIcon
-                        icon={provider.icon}
-                        name={provider.name || provider.id}
-                        size={30}
-                        fallbackIcon={provider.id === MODEL_ROUTER_PROVIDER_ID
-                          ? <Route size={17} aria-hidden="true" />
-                          : undefined}
-                      />
-                      <span className={styles.providerOptionBody}>
-                        <span className={styles.providerOptionName}>
-                          {provider.name || provider.id}
+                  {filteredProviders.map((provider) => {
+                    const providerTags = normalizeChannelTags(provider.tags);
+                    return (
+                      <button
+                        key={provider.id}
+                        type="button"
+                        className={`${styles.providerOption} ${
+                          selectedProviderId === provider.id ? styles.providerOptionActive : ''
+                        }`}
+                        onClick={() => selectProvider(provider)}
+                      >
+                        <PluginIcon
+                          icon={provider.icon}
+                          name={provider.name || provider.id}
+                          size={30}
+                          fallbackIcon={provider.id === MODEL_ROUTER_PROVIDER_ID
+                            ? <Route size={17} aria-hidden="true" />
+                            : undefined}
+                        />
+                        <span className={styles.providerOptionBody}>
+                          <span className={styles.providerOptionName}>
+                            {provider.name || provider.id}
+                          </span>
+                          <span className={styles.providerOptionMeta}>
+                            {isCustomChannelProvider(provider)
+                              ? t('plugins.accounts.source.custom')
+                              : provider.spec || provider.npm}
+                            {' · '}
+                            {t('plugins.accounts.modelsCount', { count: provider.models.length })}
+                          </span>
+                          {providerTags.length > 0 ? (
+                            <span className={styles.providerOptionTags}>
+                              {providerTags.slice(0, 2).map((tag) => (
+                                <span
+                                  key={tag}
+                                  className={styles.providerOptionTag}
+                                  title={tag}
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                              {providerTags.length > 2 ? (
+                                <span
+                                  className={styles.providerOptionTagMore}
+                                  title={providerTags.slice(2).join(' · ')}
+                                >
+                                  +{providerTags.length - 2}
+                                </span>
+                              ) : null}
+                            </span>
+                          ) : null}
                         </span>
-                        <span className={styles.providerOptionMeta}>
-                          {isCustomChannelProvider(provider)
-                            ? t('plugins.accounts.source.custom')
-                            : provider.spec || provider.npm}
-                          {' · '}
-                          {t('plugins.accounts.modelsCount', { count: provider.models.length })}
-                        </span>
-                      </span>
-                      {selectedProviderId === provider.id ? (
-                        <CheckCircle2 size={16} aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  ))}
+                        {selectedProviderId === provider.id ? (
+                          <CheckCircle2 size={16} aria-hidden="true" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </>

@@ -5,11 +5,12 @@
 //! `created_at` / `updated_at` columns; payloads that need to show a timestamp
 //! carry their own `installedAt` / `updatedAt` fields.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::plugins::custom_channels::CustomChannelView;
 use crate::plugins::tasks::types::{
     TaskActionDef, TaskFieldDef, TaskRunner, TaskSchedule, TaskStatusFieldDef,
 };
@@ -995,6 +996,78 @@ pub fn normalize_reader_idle_timeout_secs(value: u64) -> u64 {
     value.clamp(READER_IDLE_TIMEOUT_SECS_MIN, READER_IDLE_TIMEOUT_SECS_MAX)
 }
 
+/// Maximum number of tags one channel may carry.
+pub const MAX_CHANNEL_TAGS: usize = 32;
+/// Maximum number of characters in one channel tag.
+pub const MAX_CHANNEL_TAG_CHARS: usize = 40;
+
+/// Trim, drop blanks, de-duplicate and validate channel tags.
+///
+/// The first occurrence wins so user order is preserved. Blank input entries
+/// are skipped, oversized tags and too many distinct tags are rejected.
+pub fn normalize_channel_tags(tags: &[String]) -> Result<Vec<String>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in tags {
+        let tag = raw.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let char_count = tag.chars().count();
+        if char_count > MAX_CHANNEL_TAG_CHARS {
+            return Err(format!(
+                "Channel tag is too long: {char_count} characters (maximum {MAX_CHANNEL_TAG_CHARS})"
+            ));
+        }
+        if seen.insert(tag.to_string()) {
+            normalized.push(tag.to_string());
+        }
+    }
+    if normalized.len() > MAX_CHANNEL_TAGS {
+        return Err(format!(
+            "Too many channel tags: {} (maximum {})",
+            normalized.len(),
+            MAX_CHANNEL_TAGS
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Best-effort tag normalization for values read back from storage.
+///
+/// Trims, skips blank entries and removes duplicates in first-seen order
+/// without failing on legacy or over-limit data.
+pub fn normalize_channel_tags_lenient(tags: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    tags.iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+        .filter(|tag| seen.insert(tag.to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Input for bulk tag management across custom and plugin channels.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkManageChannelTagsInput {
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+}
+
+/// Result of one bulk channel tag management call.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkManageChannelTagsResult {
+    pub updated_count: usize,
+    pub custom_channels: Vec<CustomChannelView>,
+    pub provider_tags: HashMap<String, Vec<String>>,
+}
+
 /// The singleton plugin settings record (`plugin_entity` / `settings`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1035,6 +1108,11 @@ pub struct PluginSettings {
     /// preserves the stored map.
     #[serde(default)]
     pub provider_account_strategy: HashMap<String, String>,
+    /// Explicit per-channel tags, keyed by provider id. Written by
+    /// `store::set_provider_tags` / `store::bulk_manage_provider_tags`; the
+    /// generic settings save preserves the stored map.
+    #[serde(default)]
+    pub provider_tags: HashMap<String, Vec<String>>,
     /// Whether the background pass checks enabled, unpinned npm plugins.
     #[serde(default)]
     pub auto_update_enabled: bool,
@@ -1088,6 +1166,7 @@ impl Default for PluginSettings {
             follow_app_proxy: true,
             provider_auto_checkin: HashMap::new(),
             provider_account_strategy: HashMap::new(),
+            provider_tags: HashMap::new(),
             auto_update_enabled: false,
             auto_update_interval_hours: default_auto_update_interval_hours(),
             last_auto_update_check_at: None,
@@ -1749,5 +1828,101 @@ mod tests {
         assert!(!meta.auto_checkin);
         assert!(meta.quota.is_object());
         assert!(meta.checkin.is_object());
+    }
+
+    #[test]
+    fn normalize_channel_tags_trims_dedups_and_preserves_order() {
+        let normalized = normalize_channel_tags(&[
+            "  vip ".to_string(),
+            String::new(),
+            "   ".to_string(),
+            "fast".to_string(),
+            "vip".to_string(),
+            "fast".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(normalized, vec!["vip", "fast"]);
+
+        assert!(normalize_channel_tags(&[]).unwrap().is_empty());
+        assert!(normalize_channel_tags(&["   ".to_string()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn normalize_channel_tags_enforces_length_and_count_limits() {
+        let at_char_limit = "a".repeat(MAX_CHANNEL_TAG_CHARS);
+        assert_eq!(
+            normalize_channel_tags(std::slice::from_ref(&at_char_limit)).unwrap(),
+            vec![at_char_limit]
+        );
+        // Characters, not bytes: 40 multi-byte characters are accepted.
+        let unicode_at_limit = "标".repeat(MAX_CHANNEL_TAG_CHARS);
+        assert_eq!(
+            normalize_channel_tags(std::slice::from_ref(&unicode_at_limit)).unwrap(),
+            vec![unicode_at_limit]
+        );
+        let too_long = "a".repeat(MAX_CHANNEL_TAG_CHARS + 1);
+        let error = normalize_channel_tags(&[too_long]).unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+        let unicode_too_long = "标".repeat(MAX_CHANNEL_TAG_CHARS + 1);
+        assert!(normalize_channel_tags(&[unicode_too_long]).is_err());
+
+        let within_limit: Vec<String> = (0..MAX_CHANNEL_TAGS)
+            .map(|index| format!("tag-{index}"))
+            .collect();
+        assert_eq!(
+            normalize_channel_tags(&within_limit).unwrap().len(),
+            MAX_CHANNEL_TAGS
+        );
+        // Duplicates do not count toward the limit.
+        let mut with_duplicates = within_limit.clone();
+        with_duplicates.push("tag-0".to_string());
+        assert_eq!(
+            normalize_channel_tags(&with_duplicates).unwrap().len(),
+            MAX_CHANNEL_TAGS
+        );
+
+        let mut over_limit = within_limit;
+        over_limit.push("one-too-many".to_string());
+        let error = normalize_channel_tags(&over_limit).unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+    }
+
+    #[test]
+    fn normalize_channel_tags_lenient_never_fails_on_legacy_data() {
+        let over_limit_tags: Vec<String> = (0..(MAX_CHANNEL_TAGS + 5))
+            .map(|index| format!("long-{index}-{}", "x".repeat(MAX_CHANNEL_TAG_CHARS)))
+            .collect();
+        let mut tags = over_limit_tags;
+        tags.push("  ".to_string());
+        tags.push("long-".to_string());
+        let normalized = normalize_channel_tags_lenient(&tags);
+        assert!(normalized.len() > MAX_CHANNEL_TAGS);
+
+        assert_eq!(
+            normalize_channel_tags_lenient(&[
+                " a ".to_string(),
+                "".to_string(),
+                "a".to_string(),
+                " b".to_string(),
+            ]),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn plugin_settings_provider_tags_default_and_serialize_camel_case() {
+        let settings = PluginSettings::default();
+        assert!(settings.provider_tags.is_empty());
+        let parsed: PluginSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(parsed.provider_tags.is_empty());
+
+        let mut settings = settings;
+        settings
+            .provider_tags
+            .insert("demo".to_string(), vec!["vip".to_string()]);
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["providerTags"]["demo"], json!(["vip"]));
+        let roundtrip: PluginSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip.provider_tags.get("demo"), Some(&vec!["vip".to_string()]));
     }
 }

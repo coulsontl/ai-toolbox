@@ -7068,6 +7068,30 @@
         "plugin": "插件",
         "custom": "自定义"
       },
+      "tags": {
+        "label": "标签",
+        "placeholder": "输入或选择标签，回车确认",
+        "filterLabel": "按标签筛选",
+        "filterPlaceholder": "按标签筛选",
+        "filterOption": "{{tag}} ({{count}})",
+        "saveFailed": "保存标签失败：{{error}}",
+        "bulk": {
+          "button": "批量标签",
+          "title": "批量管理标签",
+          "selectedHint": "将统一应用到已选的 {{count}} 个渠道",
+          "commonHint": "此处显示所选渠道的共同标签；新增或移除会同步应用到所有已选渠道。",
+          "noCommonHint": "所选渠道暂无共同标签，输入或选择标签将统一添加到所有已选渠道",
+          "apply": "应用",
+          "applying": "应用中...",
+          "applied": "已更新 {{count}} 个渠道的标签",
+          "applyFailed": "批量更新标签失败：{{error}}",
+          "selectAll": "全选当前筛选",
+          "selectRow": "选择 {{name}}",
+          "selected": "已选 {{count}} 个",
+          "manage": "管理标签",
+          "exit": "退出"
+        }
+      },
       "showEmptyPlugins": "显示无账号插件（{{count}}）",
       "hideEmptyPlugins": "隐藏无账号插件",
       "summary": "{{channels}} 个渠道 · {{models}} 个模型",
@@ -7076,6 +7100,7 @@
       "table": {
         "channel": "渠道",
         "source": "来源",
+        "tags": "标签",
         "endpoints": "端点",
         "account": "账号 / 凭据",
         "status": "状态",
@@ -7145,6 +7170,9 @@
           "currentKeys": "当前已保存 {{count}} 个 Key：{{previews}}；留空保持不变",
           "keyStrategy": "Key 策略",
           "keyStrategyHint": "多 Key 时按该策略选择本次请求使用的 Key。",
+          "tags": "标签",
+          "tagsPlaceholder": "输入标签后按回车，或用逗号分隔",
+          "tagsHint": "标签用于列表筛选与下游渠道搜索，可留空。",
           "remark": "备注",
           "remarkPlaceholder": "可选说明，例如额度、用途或来源",
           "nameRequired": "请填写渠道名称",
