@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rpc-macros"]
+members = [".", "crates/rpc-macros", "crates/server"]
 default-members = ["."]
 resolver = "2"
 

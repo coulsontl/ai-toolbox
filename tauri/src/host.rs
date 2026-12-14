@@ -415,7 +415,14 @@ pub mod async_runtime {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        RUNTIME.spawn(future)
+        // Prefer the caller's Tokio runtime when one is active. The server
+        // binary owns its own runtime and gateway sockets/resources must stay
+        // on the runtime that created them; callers outside async contexts
+        // still fall back to the process-wide headless runtime.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.spawn(future),
+            Err(_) => RUNTIME.spawn(future),
+        }
     }
 
     pub fn spawn_blocking<F, R>(function: F) -> JoinHandle<R>

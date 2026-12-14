@@ -59,7 +59,7 @@ use self::upstream::route_request;
 use self::upstream::{
     authorize_server_fail_closed_request, route_request_with_options, GatewayRequestOptions,
 };
-use super::listen::bind_gateway_listener;
+use super::listen::{bind_gateway_listener, bind_gateway_listener_for_server};
 use super::model_health::ModelHealthRegistry;
 use super::paths::ProxyGatewayPaths;
 #[cfg(test)]
@@ -185,6 +185,39 @@ fn bind_gateway_listener_with_retry(
     Err(last_error.unwrap_or_else(|| "Failed to bind gateway listener".to_string()))
 }
 
+fn bind_gateway_listener_with_retry_override(
+    override_settings: &ServerListenOverride,
+) -> Result<super::listen::BoundGatewayListener, String> {
+    let mut last_error = None;
+    for attempt in 0..RESTART_BIND_RETRY_ATTEMPTS {
+        match bind_gateway_listener_for_server(
+            &override_settings.listen_host,
+            override_settings.listen_port,
+        ) {
+            Ok(bound) => return Ok(bound),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < RESTART_BIND_RETRY_ATTEMPTS {
+                    std::thread::sleep(RESTART_BIND_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "Failed to bind gateway listener".to_string()))
+}
+
+/// Server-mode listen override applied by the headless server binary.
+///
+/// When present, gateway starts and hot restarts bind exactly this host and
+/// port instead of the persisted gateway settings. `listen_port == 0` selects
+/// an ephemeral loopback port for single-port deployments. The override is
+/// never persisted to SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerListenOverride {
+    pub listen_host: String,
+    pub listen_port: u16,
+}
+
 #[derive(Default)]
 pub struct ProxyGatewayState {
     pub manager: Mutex<ProxyGatewayManager>,
@@ -197,13 +230,15 @@ pub struct ProxyGatewayState {
 }
 
 impl ProxyGatewayState {
-    pub(crate) fn with_model_store(root: PathBuf, db: Option<SqliteDbState>) -> Self {
+    pub fn with_model_store(root: PathBuf, db: Option<SqliteDbState>) -> Self {
+        let store = Arc::new(super::privacy::models::PrivacyModelStore::with_db(root, db));
         Self {
-            manager: Mutex::new(ProxyGatewayManager::default()),
+            manager: Mutex::new(ProxyGatewayManager {
+                privacy_model_store: Some(store.clone()),
+                ..ProxyGatewayManager::default()
+            }),
             provider_switch_lock: tokio::sync::Mutex::new(()),
-            privacy_models: Some(Arc::new(
-                super::privacy::models::PrivacyModelStore::with_db(root, db),
-            )),
+            privacy_models: Some(store),
         }
     }
 
@@ -240,6 +275,9 @@ pub struct ProxyGatewayManager {
     /// one worker and one cross-request cache for management commands and live
     /// requests.
     privacy_model_store: Option<Arc<super::privacy::models::PrivacyModelStore>>,
+    /// Headless server bind override. `None` keeps desktop behavior driven by
+    /// persisted settings.
+    server_listen_override: Option<ServerListenOverride>,
 }
 
 impl Default for ProxyGatewayManager {
@@ -249,6 +287,7 @@ impl Default for ProxyGatewayManager {
             last_settings: ProxyGatewaySettings::default(),
             last_error: None,
             privacy_model_store: None,
+            server_listen_override: None,
         }
     }
 }
@@ -304,6 +343,48 @@ fn refresh_plugin_host_gateway_addr(manager: Option<crate::plugins::PluginManage
 }
 
 impl ProxyGatewayManager {
+    /// Pin every subsequent gateway start/restart to a server-owned listener.
+    ///
+    /// Port `0` binds an ephemeral port (single-port mode). The override never
+    /// touches the persisted gateway settings record.
+    pub fn set_server_listen_override(
+        &mut self,
+        listen_host: impl Into<String>,
+        listen_port: u16,
+    ) -> Result<(), String> {
+        let raw_host = listen_host.into();
+        let trimmed = raw_host.trim();
+        if trimmed.is_empty() {
+            return Err("Server gateway listen host cannot be empty".to_string());
+        }
+        let normalized_host = if trimmed.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1".to_string()
+        } else {
+            trimmed
+                .parse::<IpAddr>()
+                .map_err(|_| format!("Invalid server gateway listen host: {trimmed}"))?
+                .to_string()
+        };
+        self.server_listen_override = Some(ServerListenOverride {
+            listen_host: normalized_host,
+            listen_port,
+        });
+        Ok(())
+    }
+
+    /// Clear a previously installed server listen override (used by tests).
+    pub fn clear_server_listen_override(&mut self) {
+        self.server_listen_override = None;
+    }
+
+    /// Reserve the live gateway port so loopback OAuth callback replay cannot
+    /// contact the gateway itself from the web-approval endpoint.
+    fn reserve_server_gateway_port(&self, port: u16) {
+        if self.server_listen_override.is_some() {
+            crate::coding::oauth_relay::OAuthCallbackRegistry::reserve_port(port);
+        }
+    }
+
     pub(crate) fn set_privacy_model_store(
         &mut self,
         store: Arc<super::privacy::models::PrivacyModelStore>,
@@ -402,20 +483,30 @@ impl ProxyGatewayManager {
             .as_ref()
             .map(|runtime| runtime.live_settings())
             .unwrap_or_else(|| self.last_settings.clone());
-        let running_listen_host = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.listen_host.clone())
-            .unwrap_or_else(|| live_settings.listen_host.clone());
-        // The running listener still reports the old address; bind the host the
-        // settings/network-access commands just persisted so switching between
-        // 127.0.0.1 and 0.0.0.0 takes effect on hot restart.
-        let listen_host = load_persisted_listen_host(&db).unwrap_or(running_listen_host);
-        let listen_port = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.listen_port)
-            .unwrap_or(live_settings.listen_port);
+        let server_override = self.server_listen_override.clone();
+        let (listen_host, listen_port) = match server_override.as_ref() {
+            Some(override_settings) => (
+                override_settings.listen_host.clone(),
+                override_settings.listen_port,
+            ),
+            None => {
+                let running_listen_host = self
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| runtime.listen_host.clone())
+                    .unwrap_or_else(|| live_settings.listen_host.clone());
+                // The running listener still reports the old address; bind the host the
+                // settings/network-access commands just persisted so switching between
+                // 127.0.0.1 and 0.0.0.0 takes effect on hot restart.
+                let persisted_host = load_persisted_listen_host(&db).unwrap_or(running_listen_host);
+                let running_port = self
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| runtime.listen_port)
+                    .unwrap_or(live_settings.listen_port);
+                (persisted_host, running_port)
+            }
+        };
 
         // Keep the user's original port_auto_select in live settings. Only the
         // restart bind path forces the current port so CLI origins do not drift.
@@ -424,9 +515,11 @@ impl ProxyGatewayManager {
             listen_port,
             ..live_settings
         };
-        // The running listener may still be wildcard while authentication was
-        // just disabled; never rebind it open.
-        apply_remote_listen_fallback(&mut restart_settings, Some(&db));
+        if server_override.is_none() {
+            // The running listener may still be wildcard while authentication was
+            // just disabled; never rebind it open.
+            apply_remote_listen_fallback(&mut restart_settings, Some(&db));
+        }
         let bind_settings = ProxyGatewaySettings {
             listen_host: restart_settings.listen_host.clone(),
             listen_port,
@@ -441,12 +534,20 @@ impl ProxyGatewayManager {
         // listener is being rebound.
         crate::plugins::set_gateway_addr(None);
 
-        let bound = match bind_gateway_listener_with_retry(&bind_settings) {
+        let bound = match server_override.as_ref() {
+            Some(override_settings) => bind_gateway_listener_with_retry_override(override_settings),
+            None => bind_gateway_listener_with_retry(&bind_settings),
+        };
+        let bound = match bound {
             Ok(bound) => bound,
             Err(error) => {
                 return Err(self.fail_restart_after_stop(restart_settings, error));
             }
         };
+        if server_override.is_some() {
+            restart_settings.listen_host = bound.listen_host.clone();
+            restart_settings.listen_port = bound.listen_port;
+        }
 
         let mut context = GatewayRuntimeContext::new_reset_health(
             restart_settings.clone(),
@@ -462,6 +563,7 @@ impl ProxyGatewayManager {
         match ProxyGatewayRuntime::spawn(bound, context) {
             Ok(runtime) => {
                 crate::plugins::set_gateway_addr(Some(runtime.addr));
+                self.reserve_server_gateway_port(runtime.addr.port());
                 self.last_settings = ProxyGatewaySettings {
                     listen_host: runtime.listen_host.clone(),
                     listen_port: runtime.listen_port,
@@ -500,12 +602,23 @@ impl ProxyGatewayManager {
         }
 
         let mut settings = settings;
-        apply_remote_listen_fallback(&mut settings, context.db.as_ref());
-        // The context was built from the original settings; publish the values
-        // actually used to bind so the host guard and health registry agree.
-        context.adopt_bind_settings(settings.clone());
+        let server_override = self.server_listen_override.clone();
+        match server_override.as_ref() {
+            Some(override_settings) => {
+                settings.listen_host = override_settings.listen_host.clone();
+                settings.listen_port = override_settings.listen_port;
+            }
+            None => apply_remote_listen_fallback(&mut settings, context.db.as_ref()),
+        }
 
-        let bound = match bind_gateway_listener(&settings) {
+        let bound = match server_override.as_ref() {
+            Some(override_settings) => bind_gateway_listener_for_server(
+                &override_settings.listen_host,
+                override_settings.listen_port,
+            ),
+            None => bind_gateway_listener(&settings),
+        };
+        let bound = match bound {
             Ok(bound) => bound,
             Err(error) => {
                 self.last_error = Some(error.clone());
@@ -513,10 +626,19 @@ impl ProxyGatewayManager {
             }
         };
 
+        if server_override.is_some() {
+            settings.listen_host = bound.listen_host.clone();
+            settings.listen_port = bound.listen_port;
+        }
+        // The context was built from the original settings; publish the values
+        // actually used to bind so the host guard and health registry agree.
+        context.adopt_bind_settings(settings.clone());
+
         let context = self.attach_privacy_model_store(context);
         let plugin_manager = context.plugin_manager.clone();
         let runtime = ProxyGatewayRuntime::spawn(bound, context)?;
         crate::plugins::set_gateway_addr(Some(runtime.addr));
+        self.reserve_server_gateway_port(runtime.addr.port());
         self.last_settings = ProxyGatewaySettings {
             listen_host: runtime.listen_host.clone(),
             listen_port: runtime.listen_port,
@@ -5175,8 +5297,11 @@ fn check_local_browser_guard(
         }
     }
 
-    let is_loopback_listener =
-        listen_addr.is_none_or(|addr| addr.ip().is_loopback() || addr.ip().is_unspecified());
+    // A wildcard listener accepts remote connections, so only an actual
+    // loopback socket is restricted to local host names. Treating `0.0.0.0` as
+    // loopback would reject public Host headers when the server runs in
+    // split-port mode behind a reverse proxy.
+    let is_loopback_listener = listen_addr.is_none_or(|addr| addr.ip().is_loopback());
     for (name, host_header) in &request.headers {
         if name.eq_ignore_ascii_case("host")
             && !is_allowed_gateway_host(host_header, configured_host, is_loopback_listener)

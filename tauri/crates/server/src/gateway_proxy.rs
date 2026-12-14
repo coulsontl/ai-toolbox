@@ -1,0 +1,288 @@
+//! Single-port reverse proxy that forwards gateway traffic to the internal
+//! loopback `proxy_gateway` listener.
+//!
+//! The proxy buffers only the request body (the gateway HTTP/1 parser expects
+//! a Content-Length body) and streams responses with `Body::from_stream` so
+//! SSE chunks pass through without buffering. WebSocket upgrades are relayed
+//! bidirectionally on the upgraded TCP streams.
+
+use std::net::IpAddr;
+
+use ai_toolbox_lib::coding::proxy_gateway::ProxyGatewayState;
+use axum::body::Body;
+use axum::response::Response;
+use http::header::{CONTENT_LENGTH, HOST};
+use http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+
+use crate::http::json_error;
+use crate::state::{AppState, ClientRequestContext};
+
+pub const INTERNAL_PEER_HEADER: &str = "x-ai-toolbox-internal-peer";
+const MAX_PROXY_REQUEST_BODY_BYTES: usize = 200 * 1024 * 1024;
+
+/// Whether a request path belongs to the proxy gateway surface that must be
+/// forwarded in single-port mode (and never handled by the SPA fallback).
+pub fn is_gateway_path(path: &str) -> bool {
+    let has_prefix = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+    path == "/v1"
+        || path.starts_with("/v1/")
+        || has_prefix("/plugin")
+        || has_prefix("/anthropic")
+        || has_prefix("/openai")
+        || has_prefix("/grok")
+        || has_prefix("/kimi")
+        || has_prefix("/gemini")
+        || has_prefix("/antigravity")
+        || has_prefix("/claude-desktop")
+        || has_prefix("/workbuddy")
+        || has_prefix("/codebuddy")
+        || has_prefix("/mcp")
+        || has_prefix("/agent")
+        || path == "/chat/completions"
+        || path == "/responses"
+        || path == "/messages"
+}
+
+fn request_is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_upgrade_websocket = headers
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"));
+    let has_websocket_key = headers.contains_key("sec-websocket-key");
+    has_upgrade_websocket || has_websocket_key
+}
+
+pub async fn proxy_request(state: AppState, mut req: Request<Body>) -> Response {
+    let Some(internal_secret) = state.internal_peer_secret.clone() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_proxy_unavailable",
+            "Single-port gateway proxy is not configured on this server",
+        );
+    };
+    let Some(gateway_state) = state.app.try_state::<ProxyGatewayState>() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_unavailable",
+            "Proxy gateway state is not available",
+        );
+    };
+    let Some(gateway_addr) = gateway_state.active_listen_addr() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_not_running",
+            "Proxy gateway is not running",
+        );
+    };
+    let request_context = req
+        .extensions()
+        .get::<ClientRequestContext>()
+        .copied()
+        .unwrap_or(ClientRequestContext {
+            peer: "127.0.0.1:0".parse().expect("valid loopback socket address"),
+            client_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            is_https: false,
+        });
+
+    let is_upgrade = request_is_websocket_upgrade(req.headers());
+    let downstream_upgrade = if is_upgrade {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
+
+    let (request_parts, request_body) = req.into_parts();
+    let request_body_bytes = match axum::body::to_bytes(request_body, MAX_PROXY_REQUEST_BODY_BYTES)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("Gateway request body could not be read: {error}"),
+            )
+        }
+    };
+
+    let path_and_query = request_parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+
+    let stream = match tokio::net::TcpStream::connect(gateway_addr).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            log::warn!("[server-gateway-proxy] connect failed: {error}");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "gateway_proxy_error",
+                "Failed to connect to the internal gateway listener",
+            );
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
+    let (mut sender, connection) = match hyper::client::conn::http1::handshake(io).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            log::warn!("[server-gateway-proxy] HTTP handshake failed: {error}");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "gateway_proxy_error",
+                "Failed to establish the internal gateway connection",
+            );
+        }
+    };
+    tokio::spawn(async move {
+        if let Err(error) = connection.with_upgrades().await {
+            log::debug!("[server-gateway-proxy] gateway connection ended: {error}");
+        }
+    });
+
+    let mut outgoing = Request::builder()
+        .method(request_parts.method.clone())
+        .uri(path_and_query.as_str());
+    for (name, value) in request_parts.headers.iter() {
+        let name_text = name.as_str();
+        if name_text == HOST.as_str()
+            || name_text == CONTENT_LENGTH.as_str()
+            || name_text.eq_ignore_ascii_case("transfer-encoding")
+            || name_text.eq_ignore_ascii_case(INTERNAL_PEER_HEADER)
+        {
+            continue;
+        }
+        outgoing = outgoing.header(name.clone(), value.clone());
+    }
+    let loopback_host = format!("127.0.0.1:{}", gateway_addr.port());
+    outgoing = outgoing
+        .header(HOST, loopback_host)
+        .header(CONTENT_LENGTH, request_body_bytes.len().to_string())
+        .header(
+            INTERNAL_PEER_HEADER,
+            format!("{internal_secret}:{}", request_context.client_ip),
+        );
+    let outgoing = match outgoing.body(http_body_util::Full::new(request_body_bytes)) {
+        Ok(request) => request,
+        Err(error) => {
+            log::warn!("[server-gateway-proxy] failed to build outgoing request: {error}");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "gateway_proxy_error",
+                "Failed to build the internal gateway request",
+            );
+        }
+    };
+
+    let mut upstream_response = match sender.send_request(outgoing).await {
+        Ok(response) => response,
+        Err(error) => {
+            log::warn!("[server-gateway-proxy] gateway request failed: {error}");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "gateway_proxy_error",
+                "The internal gateway did not answer the request",
+            );
+        }
+    };
+
+    if upstream_response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(downstream_upgrade) = downstream_upgrade else {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "gateway_proxy_error",
+                "Gateway returned an upgrade response to a non-upgrade request",
+            );
+        };
+        let upstream_upgrade = hyper::upgrade::on(&mut upstream_response);
+        let response_builder = build_upgrade_response(upstream_response.status(), upstream_response.headers());
+        let response = match response_builder {
+            Ok(response) => response,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "gateway_proxy_error",
+                    "Failed to relay the gateway upgrade response",
+                )
+            }
+        };
+        let mut shutdown_receiver = state.shutdown_receiver();
+        tokio::spawn(async move {
+            let (downstream, upstream) =
+                match tokio::try_join!(downstream_upgrade, upstream_upgrade) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        log::debug!("[server-gateway-proxy] WebSocket upgrade failed: {error}");
+                        return;
+                    }
+                };
+            let mut downstream = TokioIo::new(downstream);
+            let mut upstream = TokioIo::new(upstream);
+            tokio::select! {
+                result = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {
+                    if let Err(error) = result {
+                        log::debug!("[server-gateway-proxy] WebSocket relay ended: {error}");
+                    }
+                }
+                _ = async {
+                    loop {
+                        if *shutdown_receiver.borrow() {
+                            break;
+                        }
+                        if shutdown_receiver.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        });
+        return response;
+    }
+
+    let (response_parts, response_body) = upstream_response.into_parts();
+    let mut response_builder = Response::builder().status(response_parts.status);
+    for name in response_parts.headers.keys() {
+        if should_skip_proxy_response_header(name.as_str()) {
+            continue;
+        }
+        for value in response_parts.headers.get_all(name).iter() {
+            response_builder = response_builder.header(name, value);
+        }
+    }
+    let streamed_body = Body::from_stream(response_body.into_data_stream());
+    response_builder
+        .body(streamed_body)
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn should_skip_proxy_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn build_upgrade_response(status: StatusCode, headers: &HeaderMap) -> Result<Response, http::Error> {
+    let mut builder = Response::builder().status(status);
+    for name in headers.keys() {
+        if name.as_str().eq_ignore_ascii_case("content-length")
+            || name.as_str().eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        for value in headers.get_all(name).iter() {
+            builder = builder.header(name, value);
+        }
+    }
+    builder.body(Body::empty())
+}

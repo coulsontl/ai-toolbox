@@ -1,0 +1,2158 @@
+//! Unit and Router integration tests for the headless server crate.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ai_toolbox_lib::coding::oauth_relay::OAuthCallbackRegistry;
+use ai_toolbox_lib::coding::proxy_gateway::{
+    paths::ProxyGatewayPaths, set_internal_peer_secret, set_server_fail_closed,
+    settings as gateway_settings, ProxyGatewayState,
+};
+use ai_toolbox_lib::db::helpers::db_get;
+use ai_toolbox_lib::db::schema::DbTable;
+use ai_toolbox_lib::db::SqliteDbState;
+use ai_toolbox_lib::host::{
+    AppHandle, HeadlessAppHandle, RuntimeCapabilities, RuntimeMode,
+};
+use ai_toolbox_lib::plugins::{PluginManager, PluginManagerState};
+use ai_toolbox_lib::startup_recovery::StartupRecovery;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::Router;
+use bytes::Bytes;
+use http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
+    IF_NONE_MATCH, SET_COOKIE,
+};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+use crate::auth::{
+    AuthState, AuthTiming, ChangePasswordOutcome, LoginOutcome, RefreshOutcome, SetupOutcome,
+};
+use crate::config::{AdminSeed, ControlApiMode, ServerConfig, ENV_DATA_DIR};
+use crate::gateway_proxy::is_gateway_path;
+use crate::state::AppState;
+use crate::trusted_proxies::TrustedProxies;
+
+const TEST_INTERNAL_PEER_SECRET: &str = "test-internal-peer-secret";
+
+static GLOBAL_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct GlobalGatewayStateGuard;
+
+impl Drop for GlobalGatewayStateGuard {
+    fn drop(&mut self) {
+        set_server_fail_closed(false);
+        set_internal_peer_secret(String::new());
+    }
+}
+
+struct OAuthRegistryGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+
+impl Drop for OAuthRegistryGuard<'_> {
+    fn drop(&mut self) {
+        OAuthCallbackRegistry::clear();
+        OAuthCallbackRegistry::set_reserved_ports(Vec::<u16>::new());
+    }
+}
+
+#[derive(Default)]
+struct TestServerOptions {
+    trusted_proxies_raw: String,
+    panel_port: Option<u16>,
+    gateway_port: Option<u16>,
+    public_url: Option<String>,
+    is_docker: bool,
+    allow_no_key: bool,
+    missing_ui: bool,
+    auth_timing: Option<AuthTiming>,
+    admin_seed: Option<AdminSeed>,
+}
+
+struct TestServer {
+    tempdir: tempfile::TempDir,
+    data_dir: PathBuf,
+    ui_dir: PathBuf,
+    state: AppState,
+    app: AppHandle,
+    db: SqliteDbState,
+    plugin_manager: PluginManagerState,
+    router: Router,
+}
+
+impl TestServer {
+    async fn start(options: TestServerOptions) -> Self {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let data_dir = tempdir.path().join("data");
+        let uploads_dir = data_dir.join("tmp").join("uploads");
+        std::fs::create_dir_all(&uploads_dir).expect("create uploads dir");
+        let ui_dir = tempdir.path().join("ui");
+        if !options.missing_ui {
+            std::fs::create_dir_all(&ui_dir).expect("create ui dir");
+            std::fs::write(ui_dir.join("index.html"), "<html>test index</html>")
+                .expect("write index");
+        }
+        let db = SqliteDbState::open(data_dir.join("ai-toolbox.db")).expect("open test db");
+        let capabilities = RuntimeCapabilities {
+            runtime_mode: RuntimeMode::Server,
+            is_docker: options.is_docker,
+            supports_tray: false,
+            supports_auto_launch: false,
+            supports_keep_awake: false,
+            supports_mini_browser: false,
+            supports_wsl: false,
+            supports_local_folder_reveal: false,
+            supports_native_dialog: false,
+            supports_desktop_updater: false,
+            supports_local_cli_takeover: false,
+            default_hide_local_cli_tabs: true,
+            public_url: options.public_url.clone(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+        };
+        let app: AppHandle = HeadlessAppHandle::new(data_dir.clone(), capabilities);
+        let _ = app.manage(StartupRecovery::new());
+        let _ = app.manage(db.clone());
+        let plugin_manager = PluginManager::new(db.clone(), data_dir.clone());
+        let _ = app.manage(plugin_manager.clone());
+        let privacy_root = ProxyGatewayPaths::new(data_dir.clone()).privacy_models_dir();
+        let _ = app.manage(ProxyGatewayState::with_model_store(
+            privacy_root,
+            Some(db.clone()),
+        ));
+        let config = ServerConfig {
+            data_dir: data_dir.clone(),
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            gateway_port: options.gateway_port.unwrap_or(37123),
+            panel_port: options.panel_port,
+            ui_dir: ui_dir.clone(),
+            public_url: options.public_url.clone(),
+            is_docker: options.is_docker,
+            admin_seed: options.admin_seed.clone().unwrap_or_default(),
+            allow_no_key: options.allow_no_key,
+            trusted_proxies_raw: options.trusted_proxies_raw.clone(),
+            control_api_mode: ControlApiMode::ReadOnly,
+        };
+        let (trusted_proxies, _) = TrustedProxies::parse(&config.trusted_proxies_raw);
+        let auth = Arc::new(match options.auth_timing {
+            Some(timing) => AuthState::with_timing(db.clone(), timing),
+            None => AuthState::new(db.clone()),
+        });
+        if let Some(seed) = options.admin_seed.as_ref() {
+            auth.seed_admin_from_env(seed).expect("seed admin");
+        }
+        let internal_peer_secret = if config.single_port() {
+            Some(TEST_INTERNAL_PEER_SECRET.to_string())
+        } else {
+            None
+        };
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = AppState {
+            config: Arc::new(config),
+            trusted_proxies: Arc::new(trusted_proxies),
+            app: app.clone(),
+            db: db.clone(),
+            auth,
+            ui_dir: ui_dir.clone(),
+            uploads_dir,
+            shutdown_tx,
+            internal_peer_secret,
+            started_at: std::time::Instant::now(),
+        };
+        let router = crate::http::build_router(state.clone());
+        Self {
+            tempdir,
+            data_dir,
+            ui_dir,
+            state,
+            app,
+            db,
+            plugin_manager,
+            router,
+        }
+    }
+
+    fn stop_gateway(&self) {
+        if let Some(gateway_state) = self.app.try_state::<ProxyGatewayState>() {
+            if let Ok(mut manager) = gateway_state.manager.lock() {
+                let _ = manager.stop();
+            }
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop_gateway();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PanelSession {
+    cookie: String,
+    set_cookie: String,
+    access_token: String,
+    refresh_token: String,
+}
+
+fn parse_panel_session(headers: &HeaderMap) -> PanelSession {
+    let raw = headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("ai-toolbox-panel="))
+        .expect("panel session Set-Cookie header")
+        .to_string();
+    let cookie = raw
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_string();
+    let value = cookie
+        .strip_prefix("ai-toolbox-panel=")
+        .expect("panel cookie name");
+    let (access, refresh) = value.split_once('.').expect("dual token cookie");
+    let access_token = access.to_string();
+    let refresh_token = refresh.to_string();
+    PanelSession {
+        cookie,
+        set_cookie: raw,
+        access_token,
+        refresh_token,
+    }
+}
+
+fn clear_cookie_header(headers: &HeaderMap) -> String {
+    headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("ai-toolbox-panel="))
+        .expect("clear cookie Set-Cookie header")
+        .to_string()
+}
+
+fn request_builder(method: Method, uri: &str) -> http::request::Builder {
+    Request::builder().method(method).uri(uri)
+}
+
+async fn send(router: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("response body");
+    (status, headers, body)
+}
+
+fn body_json(body: &Bytes) -> Value {
+    serde_json::from_slice(body).expect("JSON response body")
+}
+
+fn json_request(
+    method: Method,
+    uri: &str,
+    payload: Option<&Value>,
+    cookie: Option<&str>,
+) -> Request<Body> {
+    let body = payload
+        .map(|value| serde_json::to_vec(value).expect("serialize JSON"))
+        .unwrap_or_default();
+    let mut builder = request_builder(method, uri).header(CONTENT_LENGTH, body.len().to_string());
+    if payload.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(COOKIE, cookie);
+    }
+    builder.body(Body::from(body)).expect("request")
+}
+
+fn raw_json_request(uri: &str, raw_body: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut builder = request_builder(Method::POST, uri)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, raw_body.len().to_string());
+    if let Some(cookie) = cookie {
+        builder = builder.header(COOKIE, cookie);
+    }
+    builder
+        .body(Body::from(raw_body.to_string()))
+        .expect("request")
+}
+
+fn with_peer(mut request: Request<Body>, peer: &str) -> Request<Body> {
+    let address: SocketAddr = peer.parse().expect("socket address");
+    request.extensions_mut().insert(ConnectInfo(address));
+    request
+}
+
+async fn setup_panel(server: &TestServer) -> PanelSession {
+    let request = json_request(
+        Method::POST,
+        "/api/panel/setup",
+        Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+        None,
+    );
+    let (status, headers, body) = send(&server.router, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "setup failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = body_json(&body);
+    assert_eq!(payload["ok"], json!(true));
+    assert_eq!(payload["username"], "admin");
+    let session = parse_panel_session(&headers);
+    assert_eq!(payload["token"], json!(session.access_token));
+    session
+}
+
+// ---------------------------------------------------------------------------
+// Config and trusted proxy unit tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn config_parses_defaults_and_env_overrides() {
+    let resolved = PathBuf::from("/var/lib/ai-toolbox");
+    let defaults = ServerConfig::from_lookup(|_| None, resolved.clone()).expect("defaults");
+    assert_eq!(defaults.data_dir, resolved);
+    assert_eq!(defaults.host, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(defaults.gateway_port, 37123);
+    assert_eq!(defaults.panel_port, None);
+    assert!(defaults.single_port());
+    assert_eq!(defaults.effective_panel_port(), 37123);
+    assert_eq!(defaults.ui_dir.file_name(), Some(std::ffi::OsStr::new("ui")));
+    assert_eq!(defaults.public_url, None);
+    assert_eq!(defaults.allow_no_key, false);
+    assert_eq!(defaults.control_api_mode, ControlApiMode::ReadOnly);
+    assert_eq!(
+        defaults.control_api_mode.approval_mode(),
+        ai_toolbox_lib::control_api::settings::ControlApiApprovalMode::ReadOnly
+    );
+    assert_eq!(
+        defaults.is_docker,
+        Path::new("/.dockerenv").exists()
+    );
+    assert!(defaults.admin_seed.username.is_none());
+
+    let values = HashMap::from([
+        (ENV_DATA_DIR, "custom-data"),
+        ("AI_TOOLBOX_HOST", "localhost"),
+        ("AI_TOOLBOX_GATEWAY_PORT", "40000"),
+        ("AI_TOOLBOX_PANEL_PORT", "40001"),
+        ("AI_TOOLBOX_UI_DIR", "custom-ui"),
+        ("AI_TOOLBOX_PUBLIC_URL", " https://toolbox.example.com "),
+        ("AI_TOOLBOX_IS_DOCKER", "1"),
+        ("AI_TOOLBOX_ADMIN_USER", "admin"),
+        ("AI_TOOLBOX_ADMIN_PASSWORD", "secret"),
+        ("AI_TOOLBOX_ADMIN_PASSWORD_HASH", "$2b$hash"),
+        ("AI_TOOLBOX_ALLOW_NO_KEY", "true"),
+        ("AI_TOOLBOX_TRUSTED_PROXIES", "10.0.0.1, 192.168.0.0/16"),
+        ("AI_TOOLBOX_CONTROL_API_MODE", "web_approve"),
+    ]);
+    let custom = ServerConfig::from_lookup(
+        |key| values.get(key).map(|value| (*value).to_string()),
+        resolved,
+    )
+    .expect("custom config");
+    assert!(custom.data_dir.is_absolute());
+    assert!(custom.data_dir.ends_with("custom-data"));
+    assert_eq!(custom.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(custom.gateway_port, 40000);
+    assert_eq!(custom.panel_port, Some(40001));
+    assert!(!custom.single_port());
+    assert_eq!(custom.effective_panel_port(), 40001);
+    assert!(custom.ui_dir.is_absolute());
+    assert!(custom.ui_dir.ends_with("custom-ui"));
+    assert_eq!(
+        custom.public_url.as_deref(),
+        Some("https://toolbox.example.com")
+    );
+    assert!(custom.is_docker);
+    assert_eq!(custom.admin_seed.username.as_deref(), Some("admin"));
+    assert_eq!(custom.admin_seed.password.as_deref(), Some("secret"));
+    assert_eq!(custom.admin_seed.password_hash.as_deref(), Some("$2b$hash"));
+    assert!(custom.allow_no_key);
+    assert_eq!(custom.trusted_proxies_raw, "10.0.0.1, 192.168.0.0/16");
+    assert_eq!(custom.control_api_mode, ControlApiMode::WebApprove);
+    assert_eq!(
+        custom.control_api_mode.approval_mode(),
+        ai_toolbox_lib::control_api::settings::ControlApiApprovalMode::AlwaysAsk
+    );
+    assert_eq!(
+        ControlApiMode::AutoApprove.approval_mode(),
+        ai_toolbox_lib::control_api::settings::ControlApiApprovalMode::AutoApprove
+    );
+
+    let disabled_docker = HashMap::from([("AI_TOOLBOX_IS_DOCKER", "0")]);
+    let config = ServerConfig::from_lookup(
+        |key| disabled_docker.get(key).map(|value| (*value).to_string()),
+        PathBuf::from("/tmp/data"),
+    )
+    .expect("docker off");
+    assert!(!config.is_docker);
+}
+
+#[test]
+fn config_rejects_invalid_values() {
+    let resolved = PathBuf::from("/tmp/data");
+
+    let conflict = HashMap::from([("AI_TOOLBOX_PANEL_PORT", "37123")]);
+    let error = ServerConfig::from_lookup(
+        |key| conflict.get(key).map(|value| (*value).to_string()),
+        resolved.clone(),
+    )
+    .expect_err("panel/gateway port conflict");
+    assert!(error.contains("must differ"), "{error}");
+
+    for (key, value, expected) in [
+        ("AI_TOOLBOX_HOST", "not-an-ip", "AI_TOOLBOX_HOST"),
+        ("AI_TOOLBOX_GATEWAY_PORT", "0", "AI_TOOLBOX_GATEWAY_PORT"),
+        ("AI_TOOLBOX_GATEWAY_PORT", "nope", "AI_TOOLBOX_GATEWAY_PORT"),
+        ("AI_TOOLBOX_PANEL_PORT", "70000", "AI_TOOLBOX_PANEL_PORT"),
+        ("AI_TOOLBOX_CONTROL_API_MODE", "yolo", "AI_TOOLBOX_CONTROL_API_MODE"),
+    ] {
+        let values = HashMap::from([(key, value)]);
+        let error = ServerConfig::from_lookup(
+            |name| values.get(name).map(|entry| (*entry).to_string()),
+            resolved.clone(),
+        )
+        .expect_err("invalid config value");
+        assert!(error.contains(expected), "{key}={value}: {error}");
+    }
+}
+
+#[test]
+fn trusted_proxies_parse_cidrs_and_resolve_client_ip_and_https() {
+    let (empty, invalid) = TrustedProxies::parse("  ");
+    assert!(empty.is_empty());
+    assert!(invalid.is_empty());
+
+    let (proxies, invalid) = TrustedProxies::parse(
+        "10.0.0.1, 192.168.10.0/24, ::1, 2001:db8::/32, garbage, 10.0.0.0/33",
+    );
+    assert_eq!(invalid, vec!["garbage".to_string(), "10.0.0.0/33".to_string()]);
+    assert_eq!(proxies.len(), 4);
+    assert!(proxies.contains("10.0.0.1".parse().unwrap()));
+    assert!(proxies.contains("192.168.10.42".parse().unwrap()));
+    assert!(!proxies.contains("192.168.11.1".parse().unwrap()));
+    assert!(proxies.contains("2001:db8::1234".parse().unwrap()));
+    assert!(proxies.contains("::ffff:10.0.0.1".parse().unwrap()));
+    assert!(proxies.contains("::1".parse().unwrap()));
+
+    let trusted_peer: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+    let untrusted_peer: SocketAddr = "10.0.0.99:5000".parse().unwrap();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("198.51.100.7, 10.0.0.1"),
+    );
+    assert_eq!(
+        proxies.resolve_client_ip(trusted_peer, &headers),
+        "198.51.100.7".parse::<IpAddr>().unwrap()
+    );
+
+    let mut untrusted_hop = HeaderMap::new();
+    untrusted_hop.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("198.51.100.7, 10.0.0.2"),
+    );
+    assert_eq!(
+        proxies.resolve_client_ip(trusted_peer, &untrusted_hop),
+        "10.0.0.2".parse::<IpAddr>().unwrap()
+    );
+    assert_eq!(
+        proxies.resolve_client_ip(untrusted_peer, &headers),
+        "10.0.0.99".parse::<IpAddr>().unwrap()
+    );
+
+    let mut malformed = HeaderMap::new();
+    malformed.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+    assert_eq!(proxies.resolve_client_ip(trusted_peer, &malformed), trusted_peer.ip());
+
+    let mut proto_https = HeaderMap::new();
+    proto_https.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+    assert!(proxies.request_is_https(None, trusted_peer, &proto_https));
+    assert!(!proxies.request_is_https(None, untrusted_peer, &proto_https));
+    assert!(proxies.request_is_https(
+        Some("https"),
+        untrusted_peer,
+        &HeaderMap::new()
+    ));
+
+    let mut proto_http = HeaderMap::new();
+    proto_http.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+    assert!(!proxies.request_is_https(None, trusted_peer, &proto_http));
+}
+
+// ---------------------------------------------------------------------------
+// Auth unit tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auth_seeds_env_only_once_and_stores_bcrypt_hash() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::open(tempdir.path().join("auth.db")).unwrap();
+    let auth = AuthState::new(db.clone());
+    assert!(!auth.is_initialized().unwrap());
+
+    let seed = AdminSeed {
+        username: Some("admin".to_string()),
+        password: Some("supersecret".to_string()),
+        password_hash: None,
+    };
+    assert!(auth.seed_admin_from_env(&seed).unwrap());
+    assert!(auth.is_initialized().unwrap());
+
+    let record = db
+        .with_conn(|conn| db_get(conn, DbTable::Settings, "panel_admin"))
+        .unwrap()
+        .expect("admin record");
+    assert_eq!(record["username"], "admin");
+    let hash = record["passwordHash"].as_str().expect("passwordHash");
+    assert!(hash.starts_with("$2"), "bcrypt hash expected: {hash}");
+    assert!(bcrypt::verify("supersecret", hash).unwrap());
+    assert!(!record.to_string().contains("supersecret"));
+
+    let replacement = AdminSeed {
+        username: Some("other".to_string()),
+        password: Some("otherpassword".to_string()),
+        password_hash: None,
+    };
+    assert!(!auth.seed_admin_from_env(&replacement).unwrap());
+    let stored = db
+        .with_conn(|conn| db_get(conn, DbTable::Settings, "panel_admin"))
+        .unwrap()
+        .expect("admin record");
+    assert_eq!(stored["username"], "admin");
+
+    match auth
+        .login(IpAddr::V4(Ipv4Addr::LOCALHOST), "admin", "supersecret")
+        .unwrap()
+    {
+        LoginOutcome::Issued(session) => assert_eq!(session.username, "admin"),
+        other => panic!("unexpected login outcome: {other:?}"),
+    }
+
+    let db2 = SqliteDbState::in_memory_for_test().unwrap();
+    let auth2 = AuthState::new(db2);
+    let hash = bcrypt::hash("fromhash", 4).unwrap();
+    let hash_seed = AdminSeed {
+        username: Some("admin".to_string()),
+        password: Some("ignored".to_string()),
+        password_hash: Some(format!("admin:{hash}")),
+    };
+    assert!(auth2.seed_admin_from_env(&hash_seed).unwrap());
+    match auth2
+        .login(IpAddr::V4(Ipv4Addr::LOCALHOST), "admin", "fromhash")
+        .unwrap()
+    {
+        LoginOutcome::Issued(_) => {}
+        other => panic!("hash seed login failed: {other:?}"),
+    }
+    match auth2
+        .login(IpAddr::V4(Ipv4Addr::LOCALHOST), "admin", "ignored")
+        .unwrap()
+    {
+        LoginOutcome::InvalidCredentials => {}
+        other => panic!("plaintext should be ignored when hash is present: {other:?}"),
+    }
+}
+
+#[test]
+fn auth_setup_validates_input_and_rejects_duplicate() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let auth = AuthState::new(db);
+    match auth.setup_admin("", "longpassword").unwrap() {
+        SetupOutcome::InvalidInput(_) => {}
+        other => panic!("empty username must be invalid: {other:?}"),
+    }
+    match auth.setup_admin("admin", "short").unwrap() {
+        SetupOutcome::InvalidInput(_) => {}
+        other => panic!("short password must be invalid: {other:?}"),
+    }
+    match auth.setup_admin("admin", "longpassword").unwrap() {
+        SetupOutcome::Issued(session) => assert_eq!(session.username, "admin"),
+        other => panic!("valid setup failed: {other:?}"),
+    }
+    match auth.setup_admin("admin", "anotherpassword").unwrap() {
+        SetupOutcome::AlreadyInitialized => {}
+        other => panic!("duplicate setup must fail: {other:?}"),
+    }
+    match auth.change_password(
+        &auth.authenticate_headers(&{
+            let mut headers = HeaderMap::new();
+            let session = match auth.login(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "admin",
+                "longpassword",
+            )
+            .unwrap()
+            {
+                LoginOutcome::Issued(session) => session,
+                other => panic!("login failed: {other:?}"),
+            };
+            headers.insert(
+                "x-panel-token",
+                HeaderValue::from_str(&session.access_token).unwrap(),
+            );
+            headers
+        })
+        .expect("authenticated"),
+        "wrong-current",
+        "newpassword",
+    )
+    .unwrap()
+    {
+        ChangePasswordOutcome::InvalidCurrentPassword => {}
+        other => panic!("wrong current password must fail: {other:?}"),
+    }
+}
+
+#[test]
+fn auth_refresh_rotation_grace_and_replay_revocation() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let timing = AuthTiming {
+        rotation_grace_secs: 60,
+        ..Default::default()
+    };
+    let auth = AuthState::with_timing(db, timing);
+    let initial = match auth.setup_admin("admin", "Passw0rd!").unwrap() {
+        SetupOutcome::Issued(session) => session,
+        other => panic!("setup failed: {other:?}"),
+    };
+    let now = crate::auth::now_unix_secs();
+    let rotated = match auth.refresh_at(&initial.refresh_token, now).unwrap() {
+        RefreshOutcome::Issued(session) => session,
+        other => panic!("first rotation failed: {other:?}"),
+    };
+    assert_ne!(rotated.refresh_token, initial.refresh_token);
+    assert_ne!(rotated.access_token, initial.access_token);
+
+    // Concurrent tab reuse inside the 60s grace window is allowed.
+    let concurrent = match auth.refresh_at(&initial.refresh_token, now + 5).unwrap() {
+        RefreshOutcome::Issued(session) => session,
+        other => panic!("grace reuse failed: {other:?}"),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-panel-token",
+        HeaderValue::from_str(&rotated.access_token).unwrap(),
+    );
+    assert!(auth.authenticate_headers(&headers).is_some());
+
+    // Replaying the rotated token after the grace window revokes the chain.
+    let replay = auth.refresh_at(&initial.refresh_token, now + 61).unwrap();
+    assert!(matches!(replay, RefreshOutcome::Replay), "got {replay:?}");
+    assert!(auth.authenticate_headers(&headers).is_none());
+    headers.insert(
+        "x-panel-token",
+        HeaderValue::from_str(&concurrent.access_token).unwrap(),
+    );
+    assert!(auth.authenticate_headers(&headers).is_none());
+    assert!(matches!(
+        auth.refresh_at(&rotated.refresh_token, now + 62).unwrap(),
+        RefreshOutcome::Invalid
+    ));
+    assert!(matches!(
+        auth.refresh_at(&concurrent.refresh_token, now + 62).unwrap(),
+        RefreshOutcome::Invalid
+    ));
+}
+
+#[test]
+fn auth_logout_with_access_token_revokes_refresh_chain() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let auth = AuthState::new(db);
+    let session = match auth.setup_admin("admin", "Passw0rd!").unwrap() {
+        SetupOutcome::Issued(session) => session,
+        other => panic!("setup failed: {other:?}"),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-panel-token",
+        HeaderValue::from_str(&session.access_token).unwrap(),
+    );
+    auth.logout(&headers).unwrap();
+    assert!(auth.authenticate_headers(&headers).is_none());
+    assert!(matches!(
+        auth.refresh(&session.refresh_token).unwrap(),
+        RefreshOutcome::Invalid
+    ));
+}
+
+#[test]
+fn auth_lockout_locks_for_duration_and_resets_after_expiry() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let timing = AuthTiming {
+        lockout_duration_secs: 2,
+        ..Default::default()
+    };
+    let auth = AuthState::with_timing(db, timing);
+    auth.setup_admin("admin", "Passw0rd!").unwrap();
+    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+    let now = crate::auth::now_unix_secs();
+    for _ in 0..5 {
+        match auth.login_at(ip, "admin", "wrong", now).unwrap() {
+            LoginOutcome::InvalidCredentials => {}
+            other => panic!("unexpected failure outcome: {other:?}"),
+        }
+    }
+    match auth.login_at(ip, "admin", "Passw0rd!", now + 1).unwrap() {
+        LoginOutcome::Locked { retry_after_secs } => assert_eq!(retry_after_secs, 1),
+        other => panic!("expected lockout, got {other:?}"),
+    }
+    match auth.login_at(ip, "admin", "Passw0rd!", now + 3).unwrap() {
+        LoginOutcome::Issued(_) => {}
+        other => panic!("expected unlock after expiry, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Router integration tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn router_panel_lifecycle_rpc_and_cookies() {
+    let server = TestServer::start(TestServerOptions {
+        public_url: Some("https://toolbox.example.com".to_string()),
+        is_docker: true,
+        ..Default::default()
+    })
+    .await;
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let health = body_json(&body);
+    assert_eq!(health["ok"], json!(true));
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health["mode"], "server");
+    assert_eq!(health["gatewayRunning"], json!(false));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let status_payload = body_json(&body);
+    assert_eq!(status_payload["ok"], json!(true));
+    assert_eq!(status_payload["runtimeMode"], "server");
+    assert_eq!(status_payload["initialized"], json!(false));
+    assert_eq!(status_payload["authenticated"], json!(false));
+    let capabilities = &status_payload["capabilities"];
+    assert_eq!(capabilities["runtimeMode"], "server");
+    assert_eq!(capabilities["isDocker"], json!(true));
+    assert_eq!(capabilities["publicUrl"], "https://toolbox.example.com");
+    assert_eq!(capabilities["supportsTray"], json!(false));
+    assert_eq!(capabilities["defaultHideLocalCliTabs"], json!(true));
+    assert_eq!(capabilities["appVersion"], env!("CARGO_PKG_VERSION"));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/setup",
+            Some(&json!({"username": "admin", "password": "short"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "invalid_input");
+
+    let session = setup_panel(&server).await;
+    assert!(session.set_cookie.contains("HttpOnly"));
+    assert!(session.set_cookie.contains("SameSite=Lax"));
+    assert!(session.set_cookie.contains("Path=/"));
+    assert!(session.set_cookie.contains("Max-Age=2592000"));
+    assert!(!session.set_cookie.contains("Secure"));
+    assert_ne!(session.access_token, session.refresh_token);
+    assert!(!session.access_token.is_empty());
+    assert!(!session.refresh_token.is_empty());
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/setup",
+            Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body_json(&body)["code"], "already_initialized");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "wrong-password"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "invalid_credentials");
+
+    // Direct https absolute-form request marks the cookie Secure.
+    let (status, headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "https://toolbox.example.com/api/panel/login",
+            Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let https_session = parse_panel_session(&headers);
+    assert!(https_session.set_cookie.contains("; Secure"));
+
+    // An untrusted direct peer cannot force Secure via X-Forwarded-Proto.
+    let mut untrusted_login = json_request(
+        Method::POST,
+        "/api/panel/login",
+        Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+        None,
+    );
+    untrusted_login
+        .headers_mut()
+        .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    let (status, headers, _body) = send(
+        &server.router,
+        with_peer(untrusted_login, "10.0.0.9:5000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!parse_panel_session(&headers).set_cookie.contains("; Secure"));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let status_payload = body_json(&body);
+    assert_eq!(status_payload["initialized"], json!(true));
+    assert_eq!(status_payload["authenticated"], json!(true));
+    assert_eq!(status_payload["username"], "admin");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .header("x-panel-token", &session.access_token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["authenticated"], json!(true));
+
+    // Protected endpoints reject unauthenticated requests.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/get_runtime_capabilities",
+            Some(&json!({})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "unauthorized");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/get_runtime_capabilities",
+            Some(&json!({})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc = body_json(&body);
+    assert_eq!(rpc["ok"], json!(true));
+    assert_eq!(rpc["data"]["runtimeMode"], "server");
+    assert_eq!(rpc["data"]["isDocker"], json!(true));
+    assert_eq!(rpc["data"]["publicUrl"], "https://toolbox.example.com");
+    assert_eq!(rpc["data"]["supportsTray"], json!(false));
+    assert_eq!(rpc["data"]["defaultHideLocalCliTabs"], json!(true));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/get_runtime_capabilities",
+            Some(&json!({})),
+            None,
+        )
+        .into_request_with_header("x-panel-token", &session.access_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["ok"], json!(true));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/definitely_not_a_command",
+            Some(&json!({})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc = body_json(&body);
+    assert_eq!(rpc["ok"], json!(false));
+    assert_eq!(rpc["code"], "unknown_command");
+    assert!(rpc["error"].as_str().is_some_and(|text| !text.is_empty()));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/open_folder",
+            Some(&json!({"path": "/tmp"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rpc = body_json(&body);
+    assert_eq!(rpc["ok"], json!(false));
+    assert_eq!(rpc["code"], "unsupported_in_headless");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/change-password",
+            Some(&json!({"currentPassword": "wrong", "newPassword": "NewPassw0rd!"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "invalid_current_password");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/change-password",
+            Some(&json!({"currentPassword": "Passw0rd!", "newPassword": "short"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "invalid_input");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/change-password",
+            Some(&json!({"currentPassword": "Passw0rd!", "newPassword": "NewPassw0rd!"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["changed"], json!(true));
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "NewPassw0rd!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let latest = parse_panel_session(&headers);
+    assert_ne!(latest.refresh_token, session.refresh_token);
+
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/logout",
+            Some(&json!({})),
+            Some(&latest.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["ok"], json!(true));
+    let clear_cookie = clear_cookie_header(&headers);
+    assert!(clear_cookie.contains("Max-Age=0"));
+    assert!(clear_cookie.contains("HttpOnly"));
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/get_runtime_capabilities",
+            Some(&json!({})),
+            Some(&latest.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/refresh",
+            Some(&json!({})),
+            Some(&latest.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "invalid_refresh");
+    assert!(clear_cookie_header(&headers).contains("Max-Age=0"));
+}
+
+trait RequestExt {
+    fn into_request_with_header(self, name: &str, value: &str) -> Request<Body>;
+}
+
+impl RequestExt for Request<Body> {
+    fn into_request_with_header(self, name: &str, value: &str) -> Request<Body> {
+        let (mut parts, body) = self.into_parts();
+        let header_name = http::header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        parts.headers.insert(
+            header_name,
+            HeaderValue::from_str(value).expect("header value"),
+        );
+        Request::from_parts(parts, body)
+    }
+}
+
+#[tokio::test]
+async fn router_login_lockout_uses_real_client_ip_via_trusted_proxy() {
+    let server = TestServer::start(TestServerOptions {
+        trusted_proxies_raw: "10.0.0.1/32".to_string(),
+        ..Default::default()
+    })
+    .await;
+    setup_panel(&server).await;
+
+    for _ in 0..5 {
+        let mut request = json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "wrong-password"})),
+            None,
+        );
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.50"));
+        let (status, _headers, body) =
+            send(&server.router, with_peer(request, "10.0.0.1:4000")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(&body)["code"], "invalid_credentials");
+    }
+
+    let mut locked_request = json_request(
+        Method::POST,
+        "/api/panel/login",
+        Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+        None,
+    );
+    locked_request
+        .headers_mut()
+        .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.50"));
+    let (status, headers, body) =
+        send(&server.router, with_peer(locked_request, "10.0.0.1:4000")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let payload = body_json(&body);
+    assert_eq!(payload["ok"], json!(false));
+    assert_eq!(payload["code"], "too_many_attempts");
+    assert!(payload["error"].as_str().is_some_and(|text| !text.is_empty()));
+    let retry_after = payload["retryAfterSecs"].as_u64().expect("retryAfterSecs");
+    assert!((1..=300).contains(&retry_after), "{retry_after}");
+    assert_eq!(payload["retryAfterSeconds"].as_u64(), Some(retry_after));
+    assert_eq!(
+        headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok()),
+        Some(retry_after)
+    );
+
+    // A different forwarded client IP through the same trusted proxy is not locked.
+    let mut other_client = json_request(
+        Method::POST,
+        "/api/panel/login",
+        Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+        None,
+    );
+    other_client
+        .headers_mut()
+        .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.51"));
+    other_client
+        .headers_mut()
+        .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    let (status, headers, _body) =
+        send(&server.router, with_peer(other_client, "10.0.0.1:4000")).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = parse_panel_session(&headers);
+    assert!(session.set_cookie.contains("; Secure"));
+}
+
+#[tokio::test]
+async fn router_lockout_ignores_forwarded_headers_from_untrusted_peer() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    setup_panel(&server).await;
+
+    for attempt in 0..5 {
+        let forwarded = format!("203.0.113.{}", 60 + attempt);
+        let mut request = json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "wrong-password"})),
+            None,
+        );
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_str(&forwarded).unwrap());
+        let (status, _headers, _body) =
+            send(&server.router, with_peer(request, "10.0.0.2:5000")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let mut locked_request = json_request(
+        Method::POST,
+        "/api/panel/login",
+        Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+        None,
+    );
+    locked_request
+        .headers_mut()
+        .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
+    let (status, _headers, body) =
+        send(&server.router, with_peer(locked_request, "10.0.0.2:5000")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(&body)["code"], "too_many_attempts");
+}
+
+#[tokio::test]
+async fn router_refresh_rotation_and_replay_revokes_chain() {
+    let server = TestServer::start(TestServerOptions {
+        auth_timing: Some(AuthTiming {
+            rotation_grace_secs: 0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    let session = setup_panel(&server).await;
+
+    // Malformed JSON does not clear a valid session.
+    let (status, headers, body) = send(
+        &server.router,
+        raw_json_request("/api/panel/refresh", "{broken", Some(&session.cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "invalid_json");
+    assert!(headers.get(SET_COOKIE).is_none());
+
+    // Missing and invalid refresh tokens return 401 and clear the cookie.
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(Method::POST, "/api/panel/refresh", Some(&json!({})), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "invalid_refresh");
+    assert!(clear_cookie_header(&headers).contains("Max-Age=0"));
+
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/refresh",
+            Some(&json!({})),
+            Some("ai-toolbox-panel=bogus.bogus-refresh"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "invalid_refresh");
+    assert!(clear_cookie_header(&headers).contains("Max-Age=0"));
+
+    // Rotate the refresh token via the dual-segment cookie.
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/refresh",
+            Some(&json!({})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated_payload = body_json(&body);
+    assert_eq!(rotated_payload["ok"], json!(true));
+    let rotated = parse_panel_session(&headers);
+    assert_ne!(rotated.access_token, session.access_token);
+    assert_ne!(rotated.refresh_token, session.refresh_token);
+    assert_eq!(rotated_payload["token"], json!(rotated.access_token));
+    assert!(rotated.set_cookie.contains("Max-Age=2592000"));
+
+    // Header-only refresh also works (x-panel-refresh).
+    let mut header_refresh = json_request(
+        Method::POST,
+        "/api/panel/refresh",
+        Some(&json!({})),
+        None,
+    );
+    header_refresh.headers_mut().insert(
+        "x-panel-refresh",
+        HeaderValue::from_str(&rotated.refresh_token).unwrap(),
+    );
+    let (status, headers, _body) = send(&server.router, header_refresh).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated_again = parse_panel_session(&headers);
+
+    // Replaying the original refresh token outside grace revokes the chain.
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/refresh",
+            Some(&json!({})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "refresh_replayed");
+    assert!(clear_cookie_header(&headers).contains("Max-Age=0"));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/refresh",
+            Some(&json!({})),
+            Some(&rotated_again.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["code"], "invalid_refresh");
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/_rpc/invoke/get_runtime_capabilities",
+            Some(&json!({})),
+            Some(&rotated_again.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn router_sse_events_push_and_shutdown() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/_rpc/events")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let request = request_builder(Method::GET, "/_rpc/events")
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = server
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("SSE response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache, no-transform")
+    );
+    assert_eq!(
+        headers
+            .get("x-accel-buffering")
+            .and_then(|value| value.to_str().ok()),
+        Some("no")
+    );
+    assert_eq!(
+        headers
+            .get(http::header::CONNECTION)
+            .and_then(|value| value.to_str().ok()),
+        Some("keep-alive")
+    );
+
+    let mut body = response.into_body();
+    let mut collected = String::new();
+    read_body_until(&mut body, &mut collected, ": connected").await;
+
+    server
+        .state
+        .app
+        .emit("panel-test-event", json!({"hello": "world"}))
+        .expect("emit event");
+    read_body_until(
+        &mut body,
+        &mut collected,
+        "event: panel-test-event\ndata: {\"hello\":\"world\"}\n\n",
+    )
+    .await;
+
+    server.state.shutdown_tx.send(true).expect("signal shutdown");
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match body.frame().await {
+                None => break true,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) => break true,
+            }
+        }
+    })
+    .await
+    .expect("SSE stream should close on shutdown");
+    assert!(ended);
+}
+
+async fn read_body_until(body: &mut Body, collected: &mut String, needle: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !collected.contains(needle) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for {needle:?}; collected: {collected:?}"
+        );
+        let frame = tokio::time::timeout(remaining, body.frame())
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for {needle:?}; collected: {collected:?}"))
+            .expect("body ended before needle")
+            .expect("body frame error");
+        if let Ok(data) = frame.into_data() {
+            collected.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+}
+
+#[tokio::test]
+async fn router_upload_download_asset_and_path_traversal_blocked() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    // Unauthenticated upload/download are rejected.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/_rpc/download?path=x")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let boundary = "----ai-toolbox-test-boundary";
+    let payload = "hello upload";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../nested/pwn.txt\"\r\nContent-Type: text/plain\r\n\r\n{payload}\r\n--{boundary}--\r\n"
+    );
+    let request = request_builder(Method::POST, "/_rpc/upload")
+        .header(
+            CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header(COOKIE, &session.cookie)
+        .header(CONTENT_LENGTH, multipart.len().to_string())
+        .body(Body::from(multipart))
+        .unwrap();
+    let (status, _headers, body) = send(&server.router, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "upload failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let upload = body_json(&body);
+    assert_eq!(upload["ok"], json!(true));
+    assert_eq!(upload["name"], "pwn.txt");
+    assert_eq!(upload["size"], json!(payload.len()));
+    let uploaded_path = upload["path"].as_str().expect("upload path").to_string();
+    assert!(Path::new(&uploaded_path).starts_with(server.data_dir.join("tmp").join("uploads")));
+    assert_eq!(std::fs::read_to_string(&uploaded_path).unwrap(), payload);
+
+    // Upload without a `file` field is rejected.
+    let missing_file = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nvalue\r\n--{boundary}--\r\n"
+    );
+    let request = request_builder(Method::POST, "/_rpc/upload")
+        .header(
+            CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header(COOKIE, &session.cookie)
+        .body(Body::from(missing_file))
+        .unwrap();
+    let (status, _headers, body) = send(&server.router, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "missing_file");
+
+    let encoded_upload = encode_query_value(&uploaded_path);
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, &format!("/_rpc/download?path={encoded_upload}"))
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), payload.as_bytes());
+    let disposition = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .expect("download Content-Disposition");
+    assert!(disposition.starts_with("attachment; filename=\""), "{disposition}");
+    assert!(disposition.contains("-pwn.txt\""), "{disposition}");
+    assert!(disposition.contains("filename*=UTF-8''"), "{disposition}");
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, &format!("/_rpc/asset?path={encoded_upload}"))
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), payload.as_bytes());
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert!(headers.get(CONTENT_DISPOSITION).is_none());
+
+    let png_path = server.data_dir.join("images").join("pic.png");
+    std::fs::create_dir_all(png_path.parent().unwrap()).unwrap();
+    std::fs::write(&png_path, [0x89_u8, b'P', b'N', b'G']).unwrap();
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_rpc/asset?path={}", encode_query_value(&png_path.to_string_lossy())),
+        )
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), &[0x89_u8, b'P', b'N', b'G']);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("image/png")
+    );
+
+    // Path traversal and outside-absolute paths are rejected.
+    let outside_file = server.tempdir.path().join("secret.txt");
+    std::fs::write(&outside_file, "top secret").unwrap();
+    for path in [
+        "../secret.txt".to_string(),
+        "sub/../../secret.txt".to_string(),
+        outside_file.to_string_lossy().to_string(),
+    ] {
+        let encoded = encode_query_value(&path);
+        let (status, _headers, body) = send(
+            &server.router,
+            request_builder(Method::GET, &format!("/_rpc/download?path={encoded}"))
+                .header(COOKIE, &session.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "path={path}");
+        assert_eq!(body_json(&body)["code"], "forbidden");
+    }
+
+    let directory_path = server.data_dir.join("images");
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_rpc/download?path={}", encode_query_value(&directory_path.to_string_lossy())),
+        )
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["code"], "not_found");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/_rpc/download?path=missing-file.bin")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["code"], "not_found");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/_rpc/download")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "missing_path");
+}
+
+fn encode_query_value(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+#[tokio::test]
+async fn router_oauth_complete_url_replays_pending_flow_and_rejects_reserved_port() {
+    let _guard = OAuthRegistryGuard(GLOBAL_STATE_LOCK.lock().await);
+    OAuthCallbackRegistry::clear();
+    OAuthCallbackRegistry::set_reserved_ports(Vec::<u16>::new());
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let callback_server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 4096];
+        let read = stream.read(&mut buffer).await.unwrap();
+        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsigned-in",
+            )
+            .await
+            .unwrap();
+        request
+    });
+    OAuthCallbackRegistry::register("state-http", "codex", port, "/auth/callback");
+
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+    let callback_url = format!("http://127.0.0.1:{port}/auth/callback?code=abc&state=state-http");
+
+    // Unauthenticated completion is rejected.
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/oauth/complete-url",
+            Some(&json!({"callbackUrl": callback_url})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/oauth/complete-url",
+            Some(&json!({"callbackUrl": callback_url})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "oauth callback failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = body_json(&body);
+    assert_eq!(payload["ok"], json!(true));
+    assert!(payload["message"].as_str().is_some_and(|text| !text.is_empty()));
+    let received = tokio::time::timeout(Duration::from_secs(3), callback_server)
+        .await
+        .expect("callback server timed out")
+        .unwrap();
+    assert!(
+        received.starts_with("GET /auth/callback?code=abc&state=state-http HTTP/1.1"),
+        "{received}"
+    );
+
+    // Reserved gateway/panel ports are refused.
+    OAuthCallbackRegistry::reserve_port(port);
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/oauth/complete-url",
+            Some(&json!({"callbackUrl": callback_url})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "oauth_callback_failed");
+
+    // Non-loopback hosts are refused.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/oauth/complete-url",
+            Some(&json!({"callbackUrl": "http://evil.example:1455/auth/callback?code=a"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "oauth_callback_failed");
+}
+
+#[tokio::test]
+async fn router_plugin_pages_require_auth_and_preserve_headers() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+    let path = "/_plugin/0123456789abcdef0123456789abcdef/index.html";
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, path).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, path)
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body.as_ref(), b"Not Found");
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("9")
+    );
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::HEAD, path)
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.is_empty());
+    assert_eq!(
+        headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("9")
+    );
+}
+
+#[tokio::test]
+async fn static_files_spa_cache_headers_and_security() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let assets_dir = server.ui_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    std::fs::write(server.ui_dir.join("index.html"), "<html>index</html>").unwrap();
+    std::fs::write(assets_dir.join("app.js"), "console.log('app');").unwrap();
+    std::fs::write(assets_dir.join("style.css"), "body{}").unwrap();
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<html>index</html>");
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store, no-cache, must-revalidate")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/assets/app.js")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"console.log('app');");
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+    let etag = headers
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("asset ETag")
+        .to_string();
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/assets/app.js")
+            .header(IF_NONE_MATCH, &etag)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    assert_eq!(
+        headers
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok()),
+        Some(etag.as_str())
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::HEAD, "/assets/app.js")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(
+        headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("19")
+    );
+
+    // Unknown non-reserved paths fall back to index.html for SPA routing.
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/settings/gateway")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<html>index</html>");
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store, no-cache, must-revalidate")
+    );
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/assets/missing.js")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/%2e%2e/Cargo.toml")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/unknown-endpoint")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["code"], "not_found");
+
+    let missing_ui = TestServer::start(TestServerOptions {
+        missing_ui: true,
+        ..Default::default()
+    })
+    .await;
+    let (status, _headers, _body) = send(
+        &missing_ui.router,
+        request_builder(Method::GET, "/").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _headers, body) = send(
+        &missing_ui.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["initialized"], json!(false));
+}
+
+#[test]
+fn gateway_path_classifier_matches_expected_prefixes() {
+    for path in [
+        "/v1",
+        "/v1/models",
+        "/plugin",
+        "/plugin/demo/v1/models",
+        "/anthropic",
+        "/anthropic/v1/messages",
+        "/openai",
+        "/openai/v1/models",
+        "/grok/v1/responses",
+        "/kimi/v1/chat/completions",
+        "/gemini/v1beta/models",
+        "/claude-desktop/api/hello",
+        "/antigravity/v1/models",
+        "/workbuddy/v1",
+        "/codebuddy/v1",
+        "/mcp/plugins",
+        "/agent/demo/v1/messages",
+        "/chat/completions",
+        "/responses",
+        "/messages",
+    ] {
+        assert!(is_gateway_path(path), "{path} should be a gateway path");
+    }
+    for path in [
+        "/",
+        "/index.html",
+        "/assets/app.js",
+        "/health",
+        "/api/panel/status",
+        "/_rpc/invoke/get_runtime_capabilities",
+        "/_plugin/token/index.html",
+        "/pluginx",
+        "/anthropicfoo",
+        "/v2/messages",
+    ] {
+        assert!(!is_gateway_path(path), "{path} should not be a gateway path");
+    }
+}
+
+#[tokio::test]
+async fn split_port_router_does_not_proxy_gateway_paths() {
+    let server = TestServer::start(TestServerOptions {
+        panel_port: Some(37124),
+        ..Default::default()
+    })
+    .await;
+    assert!(!server.state.config.single_port());
+    assert_eq!(server.state.config.effective_panel_port(), 37124);
+    assert!(server.state.internal_peer_secret.is_none());
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/anthropic/api/hello")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["code"], "not_found");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<html>test index</html>");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/unknown")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["code"], "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_port_gateway_proxy_routing_and_fail_closed_401() {
+    let _lock = GLOBAL_STATE_LOCK.lock().await;
+    let _guard = GlobalGatewayStateGuard;
+    let server = TestServer::start(TestServerOptions::default()).await;
+    assert!(server.state.config.single_port());
+    assert_eq!(
+        server.state.internal_peer_secret.as_deref(),
+        Some(TEST_INTERNAL_PEER_SECRET)
+    );
+
+    // Gateway is not running yet: the single-port fallback proxies to the
+    // gateway surface and reports its state instead of serving SPA HTML.
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/anthropic/api/hello")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let payload = body_json(&body);
+    assert_eq!(payload["ok"], json!(false));
+    assert_eq!(payload["code"], "gateway_not_running");
+
+    set_internal_peer_secret(TEST_INTERNAL_PEER_SECRET.to_string());
+    set_server_fail_closed(false);
+
+    let mut persisted = gateway_settings::load_settings_from_sqlite_state(&server.db).unwrap();
+    persisted.listen_host = "127.0.0.1".to_string();
+    persisted.listen_port = 45678;
+    gateway_settings::save_settings_to_sqlite_state(&server.db, persisted.clone()).unwrap();
+
+    let start_status = {
+        let gateway_state = server.app.state::<ProxyGatewayState>();
+        let mut manager = gateway_state.manager.lock().unwrap();
+        manager.set_server_listen_override("127.0.0.1", 0).unwrap();
+        manager
+            .start_with_context_and_app(
+                persisted.clone(),
+                server.db.clone(),
+                ProxyGatewayPaths::new(server.data_dir.clone()),
+                server.app.clone(),
+            )
+            .expect("start gateway with server override")
+    };
+    let gateway_port = start_status.listen_port.expect("gateway port");
+    assert!(start_status.running);
+    assert!(gateway_port > 0);
+    assert_ne!(gateway_port, 45678);
+    assert_eq!(start_status.listen_host, "127.0.0.1");
+
+    // The server listen override must never modify persisted gateway settings.
+    let stored = gateway_settings::load_settings_from_sqlite_state(&server.db).unwrap();
+    assert_eq!(stored.listen_host, "127.0.0.1");
+    assert_eq!(stored.listen_port, 45678);
+
+    // Local probe request is proxied through the internal gateway listener.
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/anthropic/api/hello")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "proxied hello failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // Fail-Closed: a remote client is identified by the signed internal peer
+    // header injected by the proxy. A forged client header is stripped.
+    set_server_fail_closed(true);
+    let forged_header = format!("{TEST_INTERNAL_PEER_SECRET}:127.0.0.1");
+    let body = r#"{"model":"m","messages":[]}"#;
+    let request = request_builder(Method::POST, "/anthropic/v1/messages")
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-ai-toolbox-internal-peer", forged_header)
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(Body::from(body))
+        .unwrap();
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(request, "203.0.113.10:5000"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "fail-closed body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "invalid_api_key");
+
+    // Loopback effective peers still bypass Fail-Closed.
+    set_server_fail_closed(false);
+    let mut loopback_request = request_builder(Method::GET, "/anthropic/api/hello")
+        .body(Body::empty())
+        .unwrap();
+    loopback_request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(
+            "127.0.0.1:5000".parse().expect("loopback peer"),
+        ));
+    let (status, _headers, body) = send(&server.router, loopback_request).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    server.stop_gateway();
+    let running = server
+        .app
+        .state::<ProxyGatewayState>()
+        .manager
+        .lock()
+        .unwrap()
+        .status()
+        .running;
+    assert!(!running);
+}
+
+#[tokio::test]
+async fn plugin_manager_state_is_available_for_handlers() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    assert!(server
+        .plugin_manager
+        .db()
+        .with_conn(|conn| db_get(conn, DbTable::Settings, "panel_admin"))
+        .is_ok());
+    assert!(std::path::Path::new(&server.data_dir).exists());
+}

@@ -196,6 +196,46 @@ pub fn bind_gateway_listener(
     ))
 }
 
+/// Bind the gateway listener for the headless server listen override.
+///
+/// Unlike user-configured settings, the server may bind port `0` to select an
+/// ephemeral loopback port (single-port mode) and may bind any valid IP host
+/// supplied through `AI_TOOLBOX_HOST` (split-port mode). The persisted gateway
+/// settings are never modified by this path.
+pub fn bind_gateway_listener_for_server(
+    host: &str,
+    port: u16,
+) -> Result<BoundGatewayListener, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("Gateway listen host cannot be empty".to_string());
+    }
+    let bind_host = if trimmed.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        trimmed
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| format!("Gateway listen host must be an IP address, got '{trimmed}'"))?
+            .to_string()
+    };
+    let listener = TcpListener::bind((bind_host.as_str(), port)).map_err(|error| {
+        format!("Failed to bind gateway listener on {bind_host}:{port} ({error})")
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("Failed to set gateway listener nonblocking: {error}"))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|error| format!("Failed to read gateway listener address: {error}"))?
+        .port();
+    Ok(BoundGatewayListener {
+        listener,
+        listen_host: bind_host.clone(),
+        listen_port: local_port,
+        base_url: format_listen_base_url(local_connect_host(&bind_host), local_port),
+    })
+}
+
 pub fn check_port_available(
     input: ProxyGatewayPortCheckInput,
 ) -> Result<ProxyGatewayPortCheckResult, String> {
