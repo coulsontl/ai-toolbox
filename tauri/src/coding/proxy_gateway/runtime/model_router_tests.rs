@@ -194,18 +194,25 @@ fn without_api_key(mut request: DebugHttpRequest) -> DebugHttpRequest {
 }
 
 fn provider_row(id: &str) -> PluginProviderRow {
+    provider_row_with_models(id, &["vendor-model"])
+}
+
+fn provider_row_with_models(id: &str, model_ids: &[&str]) -> PluginProviderRow {
     PluginProviderRow {
         id: id.to_string(),
         spec: format!("plugin-{id}"),
         name: format!("Channel {id}"),
         api: format!("https://{id}.example/v1"),
         npm: "@ai-sdk/openai-compatible".to_string(),
-        models: vec![PluginModelInfo {
-            id: "vendor-model".to_string(),
-            name: "Vendor Model".to_string(),
-            npm: "@ai-sdk/openai-compatible".to_string(),
-            ..PluginModelInfo::default()
-        }],
+        models: model_ids
+            .iter()
+            .map(|model_id| PluginModelInfo {
+                id: (*model_id).to_string(),
+                name: (*model_id).to_string(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                ..PluginModelInfo::default()
+            })
+            .collect(),
         ..PluginProviderRow::default()
     }
 }
@@ -2509,4 +2516,213 @@ fn single_key_ip_allowlist_rejects_other_remote_addresses() {
     ));
     assert_eq!(loopback.status_code, 200);
     assert_eq!(loopback.api_key_id.as_deref(), Some(key_id.as_str()));
+}
+
+// ---- real-time model-level channel availability ----------------------------
+
+#[test]
+fn model_router_skips_a_plugin_channel_whose_model_was_removed() {
+    let (_dir, db, context) = setup(Vec::new());
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .gateway()
+        .seed_provider_rows_for_test(vec![
+            provider_row_with_models("channel-high", &["other-model"]),
+            provider_row_with_models("channel-low", &["vendor-model"]),
+        ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-high", "channel-high", 100, 0),
+            target_with_id("target-low", "channel-low", 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = send_chat(&context, Some("removed-model-session"));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-low"));
+    assert_eq!(
+        response.attempt_count, 1,
+        "the skipped channel must not be counted as an attempted upstream"
+    );
+    assert!(!response.failover);
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec!["channel-low".to_string()],
+        "the high-priority channel that removed the model must never be contacted"
+    );
+}
+
+#[test]
+fn model_router_skips_a_custom_channel_whose_model_was_removed() {
+    let (_dir, db, context) = setup(Vec::new());
+    let removed_channel = create_test_custom_channel(&db, "https://removed.example/v1");
+    custom_channels::update_custom_channel(
+        &db,
+        custom_channels::CustomChannelUpdateInput {
+            id: removed_channel.clone(),
+            name: None,
+            protocol: None,
+            base_url: None,
+            api_key: None,
+            api_keys: None,
+            disabled_api_keys: None,
+            key_strategy: None,
+            header_overrides: None,
+            body_overrides: None,
+            transform_options: None,
+            endpoints: None,
+            model_protocols: None,
+            models: Some(vec![custom_channels::CustomChannelModel {
+                id: "retired-model".to_string(),
+                name: String::new(),
+                api_id: String::new(),
+            }]),
+            auto_sync_models: None,
+            auto_sync_model_pattern: None,
+            enabled: None,
+            remark: None,
+        },
+    )
+    .expect("remove the routed model from the custom channel");
+    let valid_channel = create_test_custom_channel(&db, "https://valid.example/v1");
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-removed", &removed_channel, 100, 0),
+            target_with_id("target-valid", &valid_channel, 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some(valid_channel.as_str()));
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec![valid_channel],
+        "the removed-model custom channel must be skipped without a request"
+    );
+}
+
+#[test]
+fn model_router_returns_502_when_every_channel_removed_the_target_model() {
+    let (_dir, db, context) = setup(vec![
+        provider_row_with_models("channel-a", &["retired-model"]),
+        provider_row_with_models("channel-b", &["another-model"]),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0), target("channel-b", 100, 1)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 502);
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "model_router_targets_unavailable");
+    assert_eq!(response.error_category.as_deref(), Some("model_router_targets_unavailable"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no channel whose model list lacks the target may be contacted"
+    );
+    assert_eq!(response.attempt_count, 0);
+}
+
+#[test]
+fn model_router_sticky_session_moves_off_a_target_whose_model_was_removed() {
+    let (_dir, db, context) = setup(vec![
+        provider_row_with_models("channel-a", &["vendor-model"]),
+        provider_row_with_models("channel-b", &["vendor-model"]),
+    ]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    // Priority 0 serves the first request, pinning the session to channel-a.
+    let first = send_chat(&context, Some("sticky-removed-model"));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-a"));
+
+    // channel-a removes its model: the next request skips the pinned target
+    // and re-pins the session to channel-b without contacting channel-a.
+    let manager = context.plugin_manager.as_ref().expect("plugin manager");
+    manager
+        .gateway()
+        .seed_provider_rows_for_test(vec![
+            provider_row_with_models("channel-a", &["retired-model"]),
+            provider_row_with_models("channel-b", &["vendor-model"]),
+        ]);
+    let second = send_chat(&context, Some("sticky-removed-model"));
+    assert_eq!(second.status_code, 200);
+    assert_eq!(second.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(second.attempt_count, 1);
+
+    // Restoring channel-a's model proves the sticky entry moved: channel-a is
+    // priority 0 again, yet the session stays pinned to channel-b.
+    manager
+        .gateway()
+        .seed_provider_rows_for_test(vec![
+            provider_row_with_models("channel-a", &["vendor-model"]),
+            provider_row_with_models("channel-b", &["vendor-model"]),
+        ]);
+    let third = send_chat(&context, Some("sticky-removed-model"));
+    assert_eq!(third.status_code, 200);
+    assert_eq!(third.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(third.attempt_count, 1);
+
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec![
+            "channel-a".to_string(),
+            "channel-b".to_string(),
+            "channel-b".to_string(),
+        ]
+    );
 }

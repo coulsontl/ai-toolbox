@@ -633,6 +633,9 @@ export type ModelRouteTargetChannelStatus =
   | 'no_enabled_accounts'
   | 'missing';
 
+/** Where one rule's channel and upstream model currently stand. */
+export type ModelRouteTargetStatus = ModelRouteTargetChannelStatus | 'model_missing';
+
 /**
  * Channel lists the router needs to judge whether a rule can serve traffic.
  *
@@ -648,6 +651,46 @@ export interface ModelRouteChannelAvailability {
   enabledCustomChannelIds: ReadonlySet<string>;
   /** Signed-in and enabled account counts keyed by plugin provider id. */
   enabledAccountCountByProvider: Readonly<Record<string, number>>;
+  /**
+   * Live upstream model IDs per channel (model id and apiId). Channels whose
+   * model list is unavailable (load error or empty custom channel) are omitted
+   * so their rules are never falsely flagged as missing a model.
+   */
+  providerModelIdsByProvider?: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/**
+ * Build the live model-id index used to detect rules whose upstream model was
+ * removed from the channel.
+ *
+ * Providers with a load error or an empty model list are omitted deliberately:
+ * a transient plugin failure or an unconfigured custom channel must not mark
+ * every existing rule as `model_missing`.
+ */
+export function buildModelRouteProviderModelIds(
+  providers: ReadonlyArray<Pick<PluginProviderRow, 'id' | 'models' | 'listError'>>,
+): Map<string, Set<string>> {
+  const result = new Map<string, Set<string>>();
+  for (const provider of providers) {
+    if (provider.listError?.trim() || provider.models.length === 0) {
+      continue;
+    }
+    const modelIds = new Set<string>();
+    for (const model of provider.models) {
+      const id = model.id.trim();
+      if (id) {
+        modelIds.add(id);
+      }
+      const apiId = model.apiId?.trim();
+      if (apiId) {
+        modelIds.add(apiId);
+      }
+    }
+    if (modelIds.size > 0) {
+      result.set(provider.id, modelIds);
+    }
+  }
+  return result;
 }
 
 /**
@@ -676,6 +719,32 @@ export function resolveModelRouteTargetChannelStatus(
   return 'no_enabled_accounts';
 }
 
+/**
+ * Resolve the availability of one rule's channel and upstream model.
+ *
+ * Channel-level problems keep precedence. When the channel is available, an
+ * upstream model that is no longer present in the channel's live model list is
+ * reported as `model_missing`. Rules without a model id and channels omitted
+ * from the model index (load error / empty list) stay `available`.
+ */
+export function resolveModelRouteTargetStatus(
+  target: Pick<ModelRouteTarget, 'providerId'> & { targetModel?: string },
+  availability: ModelRouteChannelAvailability,
+): ModelRouteTargetStatus {
+  const channelStatus = resolveModelRouteTargetChannelStatus(target.providerId, availability);
+  if (channelStatus !== 'available') {
+    return channelStatus;
+  }
+  const modelId = target.targetModel?.trim() ?? '';
+  if (modelId) {
+    const modelIds = availability.providerModelIdsByProvider?.get(target.providerId);
+    if (modelIds && !modelIds.has(modelId)) {
+      return 'model_missing';
+    }
+  }
+  return 'available';
+}
+
 export interface ModelRouteChannelAvailabilityCounts {
   /** Distinct channels of enabled rules that can currently serve traffic. */
   availableCount: number;
@@ -688,10 +757,12 @@ export interface ModelRouteChannelAvailabilityCounts {
  *
  * Duplicate rules pointing at the same channel count once, and disabled rules
  * are ignored entirely: they never reach the router, so they must not inflate
- * either side of the list badge.
+ * either side of the list badge. `available` and `unavailable` are mutually
+ * exclusive per channel: a channel with at least one available rule counts as
+ * available even if another rule on the same channel points at a removed model.
  */
 export function countRouteChannelAvailability(
-  targets: ReadonlyArray<Pick<ModelRouteTarget, 'providerId' | 'enabled'>>,
+  targets: ReadonlyArray<Pick<ModelRouteTarget, 'providerId' | 'enabled'> & { targetModel?: string }>,
   availability: ModelRouteChannelAvailability,
 ): ModelRouteChannelAvailabilityCounts {
   const available = new Set<string>();
@@ -700,9 +771,10 @@ export function countRouteChannelAvailability(
     if (!target.enabled) {
       continue;
     }
-    if (resolveModelRouteTargetChannelStatus(target.providerId, availability) === 'available') {
+    if (resolveModelRouteTargetStatus(target, availability) === 'available') {
       available.add(target.providerId);
-    } else {
+      unavailable.delete(target.providerId);
+    } else if (!available.has(target.providerId)) {
       unavailable.add(target.providerId);
     }
   }

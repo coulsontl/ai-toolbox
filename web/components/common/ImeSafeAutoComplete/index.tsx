@@ -34,13 +34,15 @@ import ImeSafeInput from '@/components/common/ImeSafeInput';
 function ImeSafeAutoComplete<
   ValueType = any,
   OptionType extends BaseOptionType | DefaultOptionType = DefaultOptionType,
->({ size, ...props }: AutoCompleteProps<ValueType, OptionType>): React.ReactElement {
+>({ size, status, ...props }: AutoCompleteProps<ValueType, OptionType>): React.ReactElement {
   // `size` belongs on the custom input, not on AutoComplete: with a customized
   // input antd ignores it there (and warns). Forwarding keeps dense call sites
-  // (the Kimi model table) at their intended height.
+  // (the Kimi model table) at their intended height. `status` likewise belongs
+  // on the custom input because customizeInput mode hands the border chrome to
+  // the child Input, so warning/error borders need it forwarded there too.
   return (
-    <AutoComplete {...props}>
-      <ImeSafeInput size={size} />
+    <AutoComplete status={status} {...props}>
+      <ImeSafeInput size={size} status={status} />
     </AutoComplete>
   );
 }

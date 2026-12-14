@@ -7529,8 +7529,8 @@
         "channels": "Available channels",
         "channelsTooltip": "{{count}} enabled channels with a signed-in account",
         "channelsNone": "No enabled channel with a signed-in account",
-        "channelsTooltipUnavailable": "{{count}} available channels ({{unavailable}} more disabled or unavailable)",
-        "channelsNoneUnavailable": "No available channels ({{unavailable}} linked channels disabled or unavailable)"
+        "channelsTooltipUnavailable": "{{count}} available channels ({{unavailable}} more with a disabled channel or unavailable model)",
+        "channelsNoneUnavailable": "No available channels ({{unavailable}} linked channels disabled or with an unavailable model)"
       },
       "batch": {
         "label": "Batch actions",
@@ -7552,7 +7552,8 @@
       "previewStatus": {
         "channelDisabled": "Channel off",
         "noEnabledAccounts": "No enabled accounts",
-        "channelMissing": "Channel not found"
+        "channelMissing": "Channel not found",
+        "modelMissing": "Model missing"
       },
       "emptyTitle": "No model routes yet",
       "emptyDesc": "Combine several plugin channels behind one model ID. Clients connect to the unified endpoint and the router picks an upstream by policy.",
@@ -7597,6 +7598,7 @@
         "channelStatusDisabled": "This channel is off. Requests will skip this rule.",
         "channelStatusNoAccounts": "This channel has no enabled account. Requests will skip this rule.",
         "channelStatusMissing": "Channel not found (plugin disabled or channel deleted). Requests will skip this rule.",
+        "targetModelStatusMissing": "This model is no longer in the channel's model list. Requests will skip this rule.",
         "customChannelDisabled": "Custom channel · Disabled",
         "customChannelEnabled": "Custom channel · Enabled",
         "noEnabledAccounts": "No enabled accounts",
@@ -7795,7 +7797,7 @@
         "saveSuccess": "Model associations saved",
         "saveFailed": "Failed to save associations: {{error}}",
         "emptyRulesHint": "This model is enabled but has no channel rules. After saving it stays out of the catalog and requests return 404.",
-        "allChannelsUnavailableHint": "Every enabled rule points at a disabled or unavailable channel. This model will be hidden from the catalog and its requests will fail.",
+        "allChannelsUnavailableHint": "Every enabled rule points at a disabled channel or an unavailable model. This model will be hidden from the catalog and its requests will fail.",
         "noRules": "No channel rules yet. This model will not appear in the catalog.",
         "previewFilterPlaceholder": "Filter by channel name...",
         "previewFilterEmpty": "No channels match the filter",

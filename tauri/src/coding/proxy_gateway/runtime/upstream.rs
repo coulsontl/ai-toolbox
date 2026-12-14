@@ -4531,6 +4531,23 @@ async fn forward_model_router_targets(
                 continue;
             }
         };
+        // Real-time model-level availability (AxonHub style): a channel whose
+        // current declared model list no longer contains the target model is
+        // skipped without contacting the upstream. Saved route records are
+        // untouched, and a missing model is not a transport failure, so it
+        // must not cool the target down or count toward failure health.
+        let target_model_available = match &endpoint {
+            ChannelEndpoint::PluginHost(endpoint) => {
+                model_router::plugin_models_contain_target(&endpoint.models, &target.target_model)
+            }
+            ChannelEndpoint::DirectHttp(endpoint) => model_router::custom_models_contain_target(
+                &endpoint.models,
+                &target.target_model,
+            ),
+        };
+        if !target_model_available {
+            continue;
+        }
         // A custom channel bypasses the Bun host entirely: it becomes a plain
         // native provider with the channel's own key and protocol. A plugin
         // channel keeps the existing host-backed provider shape.
