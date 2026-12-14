@@ -49,8 +49,11 @@ pub mod types;
 pub mod updater;
 mod version;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::db::SqliteDbState;
 use crate::http_client;
@@ -94,6 +97,66 @@ pub struct PluginManager {
 
 pub type PluginManagerState = Arc<PluginManager>;
 
+/// The proxy gateway's live listen address, or `None` while it is stopped.
+///
+/// The Bun host injects this as `MAGPIE_ADDR` when it starts. Publishing the
+/// address after a successful bind keeps a plugin's page service on the port
+/// the gateway actually owns, even when the configured port was auto-selected
+/// or changed while the host was running.
+fn gateway_addr_slot() -> &'static RwLock<Option<SocketAddr>> {
+    static SLOT: OnceLock<RwLock<Option<SocketAddr>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Publish (or clear) the gateway address the plugin host should call.
+pub fn set_gateway_addr(addr: Option<SocketAddr>) {
+    if let Ok(mut guard) = gateway_addr_slot().write() {
+        *guard = addr;
+    }
+}
+
+/// The gateway address a plugin host started right now would be told to use.
+pub fn running_gateway_addr() -> Option<SocketAddr> {
+    gateway_addr_slot().read().ok().and_then(|guard| *guard)
+}
+
+/// The process-local secret a Bun host presents on Magpie root routes.
+///
+/// A page service running inside the host is trusted local code, but it must
+/// reach the gateway even while the user's plugin API key authentication is
+/// on, without being handed a user key. The token lives only in this process:
+/// it is never persisted, logged, or returned by a command, and the host
+/// removes it from its environment before loading plugin code.
+fn gateway_host_token_slot() -> &'static OnceLock<String> {
+    static SLOT: OnceLock<String> = OnceLock::new();
+    &SLOT
+}
+
+/// The internal token a Bun host must present on Magpie root routes.
+pub fn gateway_host_token() -> &'static str {
+    gateway_host_token_slot().get_or_init(|| {
+        let mut bytes = [0_u8; 32];
+        if SystemRandom::new().fill(&mut bytes).is_err() {
+            // ring only fails when the OS random source is unusable. An empty
+            // token fails verification and closes the bypass; it is never a
+            // reason to fall back to a predictable value.
+            log::error!("Failed to generate the internal plugin host token");
+            return String::new();
+        }
+        hex::encode(bytes)
+    })
+}
+
+/// Whether `candidate` is the token handed to the current Bun host.
+#[allow(deprecated)]
+pub fn verify_gateway_host_token(candidate: &str) -> bool {
+    let expected = gateway_host_token();
+    !expected.is_empty()
+        && !candidate.is_empty()
+        && ring::constant_time::verify_slices_are_equal(expected.as_bytes(), candidate.as_bytes())
+            .is_ok()
+}
+
 impl PluginManager {
     pub fn new(db: SqliteDbState, app_data_dir: PathBuf) -> PluginManagerState {
         let paths = PluginPaths::new(app_data_dir);
@@ -120,11 +183,10 @@ impl PluginManager {
             log::warn!("Failed to initialize the plugin API key runtime: {error}");
         }
         let reader_log_host = host.clone();
-        let reader_log: reader::worker::ReaderLogSink = Arc::new(
-            move |source: &str, level: &str, message: &str| {
+        let reader_log: reader::worker::ReaderLogSink =
+            Arc::new(move |source: &str, level: &str, message: &str| {
                 reader_log_host.record_log(source, level, message);
-            },
-        );
+            });
         let readers = Arc::new(reader::ReaderManager::new(
             db.clone(),
             paths.clone(),
@@ -532,6 +594,18 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_host_token_verifies_only_the_exact_secret() {
+        let token = gateway_host_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|character| character.is_ascii_hexdigit()));
+        assert!(verify_gateway_host_token(token));
+        assert_eq!(gateway_host_token(), token, "the token is process-stable");
+        assert!(!verify_gateway_host_token(""));
+        assert!(!verify_gateway_host_token("not-the-token"));
+        assert!(!verify_gateway_host_token(&token[..token.len() - 1]));
+    }
 
     #[test]
     fn manager_resolves_paths_and_default_settings() {

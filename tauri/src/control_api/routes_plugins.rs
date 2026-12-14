@@ -87,7 +87,8 @@ pub async fn dispatch(
             .await;
     }
     if super::routes_plugins_tasks::is_task_route(segments) {
-        return super::routes_plugins_tasks::dispatch(context, method, segments, query, &body).await;
+        return super::routes_plugins_tasks::dispatch(context, method, segments, query, &body)
+            .await;
     }
     if super::routes_plugins_api_keys::is_api_key_route(segments) {
         return super::routes_plugins_api_keys::dispatch(context, method, segments, query, &body)
@@ -198,9 +199,7 @@ pub async fn dispatch(
                 .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(status)?))
         }
-        (&Method::POST, "bun")
-            if segments.get(2).map(String::as_str) == Some("ensure") =>
-        {
+        (&Method::POST, "bun") if segments.get(2).map(String::as_str) == Some("ensure") => {
             approve_write(
                 context,
                 RiskLevel::L1,
@@ -230,9 +229,7 @@ pub async fn dispatch(
                 .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(status)?))
         }
-        (&Method::POST, "host")
-            if segments.get(2).map(String::as_str) == Some("restart") =>
-        {
+        (&Method::POST, "host") if segments.get(2).map(String::as_str) == Some("restart") => {
             approve_write(
                 context,
                 RiskLevel::L1,
@@ -474,15 +471,14 @@ async fn dispatch_nested(
                 false,
             )
             .await?;
-            let record =
-                plugin_commands::plugins_set_enabled(
-                    context.app.clone(),
-                    manager_state(context),
-                    id.to_string(),
-                    true,
-                )
-                .await
-                .map_err(ApiError::from)?;
+            let record = plugin_commands::plugins_set_enabled(
+                context.app.clone(),
+                manager_state(context),
+                id.to_string(),
+                true,
+            )
+            .await
+            .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(record)?))
         }
         (&Method::POST, id, "disable", "") => {
@@ -495,15 +491,14 @@ async fn dispatch_nested(
                 false,
             )
             .await?;
-            let record =
-                plugin_commands::plugins_set_enabled(
-                    context.app.clone(),
-                    manager_state(context),
-                    id.to_string(),
-                    false,
-                )
-                .await
-                .map_err(ApiError::from)?;
+            let record = plugin_commands::plugins_set_enabled(
+                context.app.clone(),
+                manager_state(context),
+                id.to_string(),
+                false,
+            )
+            .await
+            .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(record)?))
         }
         (&Method::GET, id, "options", "") => {
@@ -529,6 +524,7 @@ async fn dispatch_nested(
                 .ok_or_else(|| ApiError::bad_request("'options' is required"))?;
             let record = plugin_commands::plugins_set_options(
                 manager_state(context),
+                context.app.clone(),
                 id.to_string(),
                 options,
             )
@@ -576,8 +572,8 @@ async fn dispatch_nested(
 /// one field (the CLI's `plugin settings`) cannot clear the others. The front
 /// end's settings form always sends the full object, so both styles work.
 async fn save_settings(context: &ServerContext, body: &Value) -> ApiResult<Value> {
-    let mut settings = plugin_commands::plugins_get_settings(manager_state(context))
-        .map_err(ApiError::from)?;
+    let mut settings =
+        plugin_commands::plugins_get_settings(manager_state(context)).map_err(ApiError::from)?;
     if !apply_settings_patch(&mut settings, body)? {
         return Err(ApiError::bad_request(
             "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled', 'autoUpdateIntervalHours', 'readerRuntimes', 'readerMaxFileSizeMb', 'readerJobTimeoutSecs' or 'readerIdleTimeoutSecs'",
@@ -677,8 +673,7 @@ fn apply_settings_patch(settings: &mut PluginSettings, body: &Value) -> ApiResul
         let secs = value.as_u64().ok_or_else(|| {
             ApiError::bad_request("'readerJobTimeoutSecs' must be a non-negative integer")
         })?;
-        if secs != 0
-            && !(READER_JOB_TIMEOUT_SECS_MIN..=READER_JOB_TIMEOUT_SECS_MAX).contains(&secs)
+        if secs != 0 && !(READER_JOB_TIMEOUT_SECS_MIN..=READER_JOB_TIMEOUT_SECS_MAX).contains(&secs)
         {
             return Err(ApiError::bad_request(format!(
                 "'readerJobTimeoutSecs' must be 0 (unlimited) or between {READER_JOB_TIMEOUT_SECS_MIN} and {READER_JOB_TIMEOUT_SECS_MAX}"
@@ -1314,7 +1309,10 @@ mod tests {
     fn auto_checkin_body_must_carry_a_boolean() {
         assert!(required_bool(&json!({"enabled": true}), "enabled").unwrap());
         assert!(!required_bool(&json!({"enabled": false}), "enabled").unwrap());
-        assert_eq!(required_bool(&json!({}), "enabled").unwrap_err().status, 400);
+        assert_eq!(
+            required_bool(&json!({}), "enabled").unwrap_err().status,
+            400
+        );
         assert_eq!(
             required_bool(&json!({"enabled": "true"}), "enabled")
                 .unwrap_err()

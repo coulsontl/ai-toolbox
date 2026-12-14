@@ -40,6 +40,12 @@ import { pathToFileURL } from "node:url"
 
 const rpcWrite = process.stdout.write.bind(process.stdout)
 
+// The gateway host token is captured once, before any plugin module runs, and
+// removed from the environment so plugin code can neither read it nor pass it
+// to a vendor. Only unsaid() may attach it, and only to the local gateway.
+const gatewayHostToken = String(process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN ?? "").trim()
+delete process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN
+
 // Everything the child writes goes through one ordered queue: a line goes out
 // only when the stream can take it, so a parent that stops reading bounds what
 // Bun buffers instead of it growing without bound. A caller may cancel its own
@@ -736,12 +742,77 @@ function asked(input, init) {
 // that a queue needn't be waited out (FallbackHeader), and the session and
 // subagent the agent named (SessionToPluginHeader, SubagentToPluginHeader)
 // and the effort asked of a model with variants (EffortHeader), and the
-// agent the request came from (CallerAgentHeader and the two beside it):
-// for the plugin to read, never for its vendor, so a plugin that sends on
-// the headers it was given sends them nowhere.
-const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-effort", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via"]
+// agent the request came from (CallerAgentHeader and the two beside it), and
+// the account a gateway request is pinned to (AccountHeader): for the plugin
+// to read, never for its vendor, so a plugin that sends on the headers it
+// was given sends them nowhere.
+const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-effort", "x-magpie-account", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via", "x-ai-toolbox-host-token"]
+
+// A request that names its own user key must keep it: the gateway validates
+// that explicit key and its channel scope instead of trusting the host token.
+const USER_AUTH_HEADERS = ["authorization", "x-api-key", "api-key", "x-goog-api-key", "x-google-api-key"]
+
+function offersUserAuth(headers) {
+  return USER_AUTH_HEADERS.some((name) => headers.has(name))
+}
+
+// gatewayPort is the local Magpie gateway's port, when the host was started
+// with MAGPIE_ADDR. A request back into the gateway carries the x-magpie-*
+// headers it needs (the session and pinned account); it is not a claim about
+// the agent's vendor and must not be stripped like an external fetch.
+const gatewayPort = (() => {
+  const raw = String(process.env.MAGPIE_ADDR ?? "").trim()
+  if (!raw) return ""
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`)
+    const host = u.hostname.replace(/^\[|\]$/g, "")
+    if (host !== "127.0.0.1" && host !== "localhost") return ""
+    return u.port || (u.protocol === "https:" ? "443" : "80")
+  } catch {
+    return ""
+  }
+})()
+
+// isLocalGateway reports whether a fetch targets the loopback gateway this
+// host was started beside. Only loopback hosts and the exact port count.
+function isLocalGateway(input) {
+  if (!gatewayPort) return false
+  let u
+  try {
+    u = new URL(input instanceof Request ? input.url : String(input instanceof URL ? input.href : input))
+  } catch {
+    return false
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false
+  const host = u.hostname.replace(/^\[|\]$/g, "")
+  if (host !== "127.0.0.1" && host !== "localhost") return false
+  return (u.port || (u.protocol === "https:" ? "443" : "80")) === gatewayPort
+}
 
 function unsaid(input, init) {
+  if (isLocalGateway(input)) {
+    // A page service calls back into the gateway without a user key. Attach
+    // the process-local token only when the request does not already name an
+    // explicit user key; an explicit key must still be validated as one.
+    if (gatewayHostToken) {
+      const inputHeaders = input instanceof Request ? input.headers : null
+      const initHeaders = init?.headers ? new Headers(init.headers) : null
+      const explicitAuth = (inputHeaders && offersUserAuth(inputHeaders)) || (initHeaders && offersUserAuth(initHeaders))
+      if (!explicitAuth) {
+        if (initHeaders) {
+          initHeaders.set("x-ai-toolbox-host-token", gatewayHostToken)
+          init = { ...init, headers: initHeaders }
+        } else if (inputHeaders) {
+          const h = new Headers(inputHeaders)
+          h.set("x-ai-toolbox-host-token", gatewayHostToken)
+          input = new Request(input, { headers: h })
+        } else {
+          init = { ...init, headers: { "x-ai-toolbox-host-token": gatewayHostToken } }
+        }
+      }
+    }
+    return [input, init]
+  }
   if (input instanceof Request && MAGPIE_ONLY.some((k) => input.headers.has(k))) {
     const h = new Headers(input.headers)
     for (const k of MAGPIE_ONLY) h.delete(k)

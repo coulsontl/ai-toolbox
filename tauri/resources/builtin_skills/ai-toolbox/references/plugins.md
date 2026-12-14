@@ -31,6 +31,8 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 4. 单文件中间件：`*.middleware.js`、`*.middleware.mjs`、`*.gateway.js`、`*.gateway.mjs`，在网关进程内 `rquickjs` 沙箱运行。
 5. 单文件异步钩子：`*.hooks.js`、`*.hooks.mjs`、`*.hooks.ts`、`*.hooks.mts`，在 Bun 宿主内运行；后缀与中间件、`magpie.gateway` 绝不重叠。
 
+插件包、dist 清单/tgz、市场 registry 与 Bun 归档都使用同一套下载策略：先请求官方直连地址，失败最多重试 3 次（间隔 500ms / 1.5s）；只有 HTTP 429/5xx 与 timeout / connect / request / body / decode 错误会重试，其它 4xx、非法 JSON、超大响应与完整性校验失败会立即结束该源的直连重试。直连最终失败且设置里配置了 `update_github_mirror` 时，改用镜像地址再试最多 2 次——即使直连返回的是非法 JSON，只要配置了镜像仍会按兜底尝试镜像一次。dist 响应会校验响应 host（固定官方 host 或配置镜像的 origin），dist tgz 必须通过 `sha512`，Bun 归档必须匹配编译期固定的 SHA-256；任何校验失败都不安装。日志与错误消息里的镜像 URL 会经 `redact_url_userinfo` 去掉 `user:pass@`，网络错误保留完整 source 链但不会包含可能带凭据的 URL。
+
 ### 2.2 多市场注册
 
 「插件中心 → 插件市场 → 管理市场源」可以注册任意 HTTPS JSON 地址。市场格式与 Magpie 兼容：
@@ -99,6 +101,8 @@ http://127.0.0.1:<gateway_port>/plugin/<provider_id>/v1
 ```
 
 网关会自动做跨协议转换，并使用该 Provider 账号的凭据与多账号轮询。
+
+声明 `page.service` 的页面插件还可以使用 Magpie 兼容根路由（`/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/magpie/quotas`、`/v1/magpie/route`），详见 §5.10。该面只聚合插件渠道与自定义渠道，鉴权与远端访问规则与 `/plugin/*` 一致。
 
 ### 2.5 API 密钥（网关鉴权）
 
@@ -557,7 +561,7 @@ export function onResponse(reply, ctx) {
 - `file` 必填，必须是插件根目录内的 `.html` / `.htm`，禁止绝对路径和 `..`。
 - `icon` 支持 `.svg` / `.png` / `.jpg` / `.jpeg` / `.webp` / `.ico`，最大 `256 KiB`。
 - `keepAlive` 默认 `false`，离开后闲置 10 分钟回收；设为 `true` 时持续保活。
-- `service` 可声明 `{ "port": 18080, "option": "port" }`。声明后 CSP 会放行对应 `127.0.0.1` 的 HTTP / WebSocket。
+- `service` 可声明 `{ "port": 18080, "option": "port" }`。声明后 CSP 会放行对应 `127.0.0.1` 的 HTTP / WebSocket。页面服务通过宿主环境里的 `MAGPIE_ADDR` 定位本机网关；只有声明了 `service` 的启用插件会在网关端口变化时触发 Bun 宿主重启，详见 §5.10。
 - 静态资源根目录严格限制在入口 HTML 的父目录内。
 
 ### 5.3 页面 Bridge
@@ -723,6 +727,34 @@ Bridge 会自动设置：
 - 安装成功但存在 `unsupportedFeatures` 时，插件中心会显示明确 warning；这是提示而非静默失效。
 - 如果包**只**声明了未消费的能力、又没有 provider/middleware/hooks/page/panel 入口，安装会失败，并在错误信息里逐项点名这些能力，而不是笼统报「不是插件」。
 - `hooks` / `panels` / `actions` / `agent` / `tabs` / `readers` / `tray` / 合法的 `privacyModels` launcher 已接入；不要把它们误写成不支持。
+
+### 5.10 页面服务（`service`）与 Magpie 兼容根路由
+
+页面声明 `service`、且插件包带宿主入口（`main` / `exports`）时，页面服务运行在 Bun 宿主内并监听固定端口，页面 CSP 的 `connect-src` 只放行该端口。页面服务读取宿主进程环境里的 `MAGPIE_ADDR` 来定位本机网关：
+
+- `MAGPIE_ADDR` 由网关运行时在 bind 成功后发布实际监听地址；网关停止时宿主回退到持久化设置的 `listen_port`。wildcard 绑定（`0.0.0.0` / `::`）会归一化为 `127.0.0.1`；绑定具体 IP 时沿用该地址（页面服务与网关在同一台机器）。
+- 网关重启或改端口时，只有当 Bun 宿主正在运行、且存在启用 `page.service` 的插件时才会自动重启宿主；重启前先排空在途请求，旧进程最多等 2 秒释放固定端口。纯 Provider / hooks 插件不读该环境变量，不会被地址变化打断。
+- `host.js` 的 `unsaid()` fetch 包装只对本机网关 origin（`127.0.0.1` / `localhost` 且端口等于 `MAGPIE_ADDR`）保留 `x-magpie-*` 内部头（session、账号等）；发往其它 origin 的请求会剥离这些头，避免泄漏给供应商。宿主启动时还会通过 `AI_TOOLBOX_GATEWAY_HOST_TOKEN` 拿到进程内令牌，`host.js` 顶层立即读取并从 `process.env` 删除；`unsaid()` 只对本机网关自动附加 `X-AI-Toolbox-Host-Token`，且请求已显式携带用户认证头（`authorization` / `x-api-key` / `api-key` / `x-goog-api-key` / `x-google-api-key`）时不附加。
+
+Magpie 兼容根路由只服务**插件渠道与自定义渠道**，6 个原生 CLI 接管渠道和 `group` / `model-router` 路由组都不参与：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET/HEAD /v1/models` | 聚合模型目录。条目 `id = "<provider>/<model>"`、`owned_by = provider`、`type = "chat"`、`modalities.output` 默认 `["text"]`、`native_endpoints` 由模型 npm 或自定义渠道端点推导、`reasoning_levels` 为 `[]`。存在账号但全部停用的渠道整条隐藏；只发布可对话模型（未声明 `outputs` 或包含 `text`）；复用插件 provider 列表的 60 秒缓存。HEAD 清空 body。 |
+| `POST /v1/chat/completions` | OpenAI Chat 推理；`model` 必须是 `<provider>/<model>`。 |
+| `POST /v1/responses` | OpenAI Responses 推理；模型格式同上。 |
+| `POST /v1/messages` | Anthropic Messages 推理；模型格式同上。 |
+| `GET/HEAD /v1/magpie/quotas` | 本地启用账号列表，条目 `{ provider, user, alias, kind: "subscription" }`；只读 `plugin-auth.json` + 账号元数据，不刷新上游、不启动 Bun。 |
+| `GET/HEAD /v1/magpie/route?session=<id>` | 查询最近一次带 `X-Magpie-Session` 的推理走了哪个 `provider` / `model` / `account`；进程内最多 256 条，不持久化。缺失 `session` 返回 400 `invalid_session`，未命中返回 404 `route_not_found`。 |
+
+推理请求的行为：
+
+- 模型名在第一个 `/` 拆分，模型 id 可以继续包含 `/`；缺失、任一侧为空、使用 `group` 或 `model-router`（大小写不敏感）返回 400 `invalid_model`。
+- `X-Magpie-Account` 指定该 provider 的启用账号：依次按账号 key、`user`、`email`、`display_name` 精确匹配，再做一次大小写不敏感匹配。provider 有账号列表但未命中时返回 404 `account_not_found`，**绝不静默换到其他账号**；provider 没有本地账号（无密钥渠道、自定义渠道、插件运行时缺失）时该头被忽略，禁用账号不参与匹配。
+- 响应回显 `X-Magpie-Provider` 与 `X-Magpie-Model: <provider>/<model>`；后者必须是请求的复合模型，而不是供应商映射后的 `upstream_model_id`。页面插件会用它和 `/v1/magpie/route` 校验路由一致性。
+- 请求体改写为供应商模型 id 后复用 `/plugin/<provider>` 的完整链路：API 密钥、渠道白名单、协议转换、账号策略（钉选账号固定 `Single`，不轮换）、请求日志与用量统计。`x-magpie-account` / `x-magpie-session` / `x-ai-toolbox-host-token` 均不会转发给外部上游；其中 `x-magpie-account` 与 `x-ai-toolbox-host-token` 也不会进入插件宿主看到的请求头（`x-magpie-session` 仍留给插件宿主提取 session，绝不外泄给供应商）。
+- 鉴权与远端规则同 `/plugin/*`：开启插件 API 密钥验证后，**所有**调用（含回环与远端）都必须带有效密钥；非本机来源还必须通过全局 / 单密钥 IP 白名单，否则返回 403（`remote_auth_required` / `api_key_ip_forbidden`）或 401 `invalid_api_key`。唯一例外是 Bun 宿主托管的 `page.service`：仅在本机回环、未携带显式用户密钥、且 `X-AI-Toolbox-Host-Token` 与进程内令牌匹配时免配置放行。显式用户密钥仍按正常密钥校验并受 `allowed_channel_ids` 约束；非本机连接即使带内部令牌也不放行。读取路由只接受 GET/HEAD，推理只接受 POST，其它方法 405。
+- 读取路由（目录、配额、会话路由）不写请求日志 / 统计；根推理按正常请求记录，响应 `route_name` 统一为 `"magpie"`，`app_type` 为对应 CLI key。
 
 ## 6. 插件工具与 MCP
 
@@ -2654,6 +2686,11 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | Provider 登录失败 | `aitoolbox plugin account-check <provider>`；OAuth 回调/设备码是否过期 | 重新登录；不要手工改 `plugin-auth.json` |
 | Provider 插件提示找不到 Bun | `aitoolbox plugin bun-status`；`bunManualPath` 与实际路径 | `aitoolbox plugin bun-ensure` 或 `plugin settings --bun-path <path>`；先 `plugin bun-probe <path>` 验证 |
 | Bun 宿主崩溃 / 请求一直 Pending | `aitoolbox plugin host-status`（`crashes`、`circuitOpen`）与 `plugin logs` | 修复插件代码后 `plugin reload`；必要时 `plugin host-restart` |
+| 页面插件报 `invalid_model` | 请求体 `model` 是否为 `<provider>/<model>`；是否使用了 `group` / `model-router` | 改为复合模型；插件只应请求 `/v1/models` 返回过的 id |
+| 页面插件报 `account_not_found` | `X-Magpie-Account` 是否指向该 provider 已启用账号的 key / user / email / display_name | 在插件账号页确认账号启用与名称；网关不会静默换号，修正选择器或让插件省略该头 |
+| 开启插件 API Key 后页面插件报 401 | 请求是否来自本应用 Bun 宿主的 `page.service`；`MAGPIE_ADDR` 是否指向当前网关；插件是否显式携带了无效用户密钥 | 重开页面或 `plugin host-restart` 刷新 `MAGPIE_ADDR` / 内部令牌；显式无效密钥不会被内部令牌绕过，改正或去掉该密钥 |
+| 页面插件报 `route_not_found` / `invalid_session` | 请求是否带 `X-Magpie-Session`；网关是否刚重启；session 是否已被 256 条上限淘汰 | 属正常的有界缓存行为；让插件在推理请求上携带 session，并在同一网关进程内查询 |
+| 网关改端口后页面插件仍连旧端口 | `aitoolbox plugin host-status`；是否存在启用 `page.service` 的插件；`MAGPIE_ADDR` 是否已刷新 | 网关只会为此类插件自动重启宿主；必要时 `plugin host-restart` 或重开页面 |
 | npm 安装插件很慢或超时 | `aitoolbox plugin settings` 的 `npmRegistry` 与 `followAppProxy` | 切国内镜像：`aitoolbox plugin settings --china-mirror true` |
 | Provider 模型列表为空 | `aitoolbox plugin refresh-models`；`auth.loader` 的 baseURL/apiKey；`provider.models` 返回值 | 修正 loader 或模型 hook 后 reload |
 | 模型连通性测试失败 | `aitoolbox plugin test-runs --target <id-or-name> --failed --json`；核对请求 URL/headers/body、上游响应 body 与状态码 | 按上游错误修正账号、模型 id、协议或渠道配置；留痕保留 7 天 |

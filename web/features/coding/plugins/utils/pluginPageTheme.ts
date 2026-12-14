@@ -16,6 +16,8 @@ export interface PluginBridgeTheme {
 const TOKEN_VARIABLES: Record<string, string> = {
   bg: '--color-bg-layout',
   card: '--color-bg-container',
+  // Toolbar/pane surface; Magpie's `--magpie-pane` falls back to the card.
+  pane: '--color-bg-container',
   fg: '--color-text-primary',
   'fg-2': '--color-text-secondary',
   muted: '--color-text-tertiary',

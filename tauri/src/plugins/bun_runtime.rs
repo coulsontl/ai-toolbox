@@ -19,13 +19,16 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use reqwest::Client;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::coding::cli_resolver::{apply_create_no_window_tokio, resolve_local_cli_by_name};
 use crate::db::SqliteDbState;
+use crate::update::apply_update_github_mirror;
 
+use super::dist;
 use super::paths::PluginPaths;
 use super::store;
 use super::version::{is_newer_version, parse_version};
@@ -403,53 +406,23 @@ impl BunRuntime {
             "https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSION}/{}.zip",
             asset.name
         );
-        log::info!("downloading Bun {BUN_VERSION} from {url}");
+        log::info!(
+            "downloading Bun {BUN_VERSION} from {}",
+            dist::redact_url_userinfo(&url)
+        );
 
         let archive_path = directory.join("bun.zip");
         let partial_path = directory.join("bun.zip.part");
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|error| format!("{BUN_UNAVAILABLE_PREFIX}: Bun download failed: {error}"))?
-            .error_for_status()
-            .map_err(|error| format!("{BUN_UNAVAILABLE_PREFIX}: Bun download failed: {error}"))?;
-        if let Some(length) = response.content_length() {
-            if length > MAX_ARCHIVE_BYTES {
-                return Err(format!(
-                    "{BUN_UNAVAILABLE_PREFIX}: Bun archive is unexpectedly large ({length} bytes)"
-                ));
-            }
-        }
+        let mirror = dist::configured_github_mirror(&self.db);
+        let digest = download_archive(
+            &client,
+            &url,
+            &partial_path,
+            mirror.as_deref(),
+            &dist::default_retry_delays(),
+        )
+        .await?;
 
-        let mut file = tokio::fs::File::create(&partial_path)
-            .await
-            .map_err(|error| format!("Failed to create '{}': {error}", partial_path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
-                format!("{BUN_UNAVAILABLE_PREFIX}: Bun download failed: {error}")
-            })?;
-            written += chunk.len() as u64;
-            if written > MAX_ARCHIVE_BYTES {
-                let _ = tokio::fs::remove_file(&partial_path).await;
-                return Err(format!(
-                    "{BUN_UNAVAILABLE_PREFIX}: Bun archive exceeded {MAX_ARCHIVE_BYTES} bytes"
-                ));
-            }
-            hasher.update(&chunk);
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| format!("Failed to write Bun archive: {error}"))?;
-        }
-        file.flush()
-            .await
-            .map_err(|error| format!("Failed to write Bun archive: {error}"))?;
-        drop(file);
-
-        let digest = hex::encode(hasher.finalize());
         if digest != asset.sha256 {
             let _ = tokio::fs::remove_file(&partial_path).await;
             return Err(format!(
@@ -478,6 +451,162 @@ impl BunRuntime {
             source: "managed".to_string(),
         })
     }
+}
+
+enum ArchiveAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn classify_archive_error(error: reqwest::Error) -> ArchiveAttemptError {
+    let retryable = dist::is_retryable_reqwest_error(&error);
+    let message = format!(
+        "{BUN_UNAVAILABLE_PREFIX}: Bun download failed: {}",
+        dist::format_reqwest_error(&error.without_url())
+    );
+    if retryable {
+        ArchiveAttemptError::Retryable(message)
+    } else {
+        ArchiveAttemptError::Fatal(message)
+    }
+}
+
+/// Download the pinned archive, retrying transient failures and then falling
+/// back to the configured GitHub mirror. Returns the SHA-256 of the bytes on
+/// disk; the caller still decides whether that digest is the pinned one.
+async fn download_archive(
+    client: &Client,
+    direct_url: &str,
+    partial_path: &Path,
+    mirror: Option<&str>,
+    retry_delays: &[Duration],
+) -> Result<String, String> {
+    match download_archive_with_retries(client, direct_url, partial_path, retry_delays).await {
+        Ok(digest) => Ok(digest),
+        Err(direct_error) => {
+            let Some(mirror) = mirror.map(str::trim).filter(|mirror| !mirror.is_empty()) else {
+                return Err(direct_error);
+            };
+            let mirror_url = apply_update_github_mirror(direct_url, mirror);
+            log::info!(
+                "Falling back to the configured GitHub mirror for the Bun download: {}",
+                dist::redact_url_userinfo(&mirror_url)
+            );
+            let mirror_retry_delays = &retry_delays[..retry_delays.len().min(1)];
+            match download_archive_with_retries(
+                client,
+                &mirror_url,
+                partial_path,
+                mirror_retry_delays,
+            )
+            .await
+            {
+                Ok(digest) => Ok(digest),
+                Err(mirror_error) => Err(format!(
+                    "{direct_error}. The configured GitHub mirror also failed: {mirror_error}"
+                )),
+            }
+        }
+    }
+}
+
+async fn download_archive_with_retries(
+    client: &Client,
+    url: &str,
+    partial_path: &Path,
+    retry_delays: &[Duration],
+) -> Result<String, String> {
+    let attempts = retry_delays.len() + 1;
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match download_archive_once(client, url, partial_path).await {
+            Ok(digest) => return Ok(digest),
+            Err(ArchiveAttemptError::Fatal(error)) => {
+                let _ = tokio::fs::remove_file(partial_path).await;
+                return Err(error);
+            }
+            Err(ArchiveAttemptError::Retryable(error)) => {
+                let _ = tokio::fs::remove_file(partial_path).await;
+                last_error = error;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(retry_delays[attempt]).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn download_archive_once(
+    client: &Client,
+    url: &str,
+    partial_path: &Path,
+) -> Result<String, ArchiveAttemptError> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(classify_archive_error)?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("{BUN_UNAVAILABLE_PREFIX}: Bun download failed: HTTP {status}");
+        return Err(if dist::is_retryable_http_status(status) {
+            ArchiveAttemptError::Retryable(message)
+        } else {
+            ArchiveAttemptError::Fatal(message)
+        });
+    }
+    if let Some(length) = response.content_length() {
+        if length > MAX_ARCHIVE_BYTES {
+            return Err(ArchiveAttemptError::Fatal(format!(
+                "{BUN_UNAVAILABLE_PREFIX}: Bun archive is unexpectedly large ({length} bytes)"
+            )));
+        }
+    }
+
+    let mut file = tokio::fs::File::create(partial_path)
+        .await
+        .map_err(|error| {
+            ArchiveAttemptError::Fatal(format!(
+                "Failed to create '{}': {error}",
+                partial_path.display()
+            ))
+        })?;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                drop(file);
+                return Err(classify_archive_error(error));
+            }
+        };
+        written += chunk.len() as u64;
+        if written > MAX_ARCHIVE_BYTES {
+            drop(file);
+            return Err(ArchiveAttemptError::Fatal(format!(
+                "{BUN_UNAVAILABLE_PREFIX}: Bun archive exceeded {MAX_ARCHIVE_BYTES} bytes"
+            )));
+        }
+        hasher.update(&chunk);
+        if let Err(error) = file.write_all(&chunk).await {
+            drop(file);
+            return Err(ArchiveAttemptError::Fatal(format!(
+                "Failed to write Bun archive: {error}"
+            )));
+        }
+    }
+    if let Err(error) = file.flush().await {
+        drop(file);
+        return Err(ArchiveAttemptError::Fatal(format!(
+            "Failed to write Bun archive: {error}"
+        )));
+    }
+    drop(file);
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn record_probe(path: PathBuf, version: String, source: &str, runtime: &BunRuntime) -> BunProbe {
@@ -591,6 +720,7 @@ fn extract_archive(archive_path: &Path, target: &Path, asset_name: &str) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use super::dist::test_http_server::{self, TestReply};
     use super::*;
 
     fn test_runtime() -> (tempfile::TempDir, BunRuntime) {
@@ -697,5 +827,63 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("has no"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn archive_download_retries_transient_failures() {
+        let server = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(500),
+            TestReply::Body(b"bun-archive".to_vec()),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let partial_path = root.path().join("bun.zip.part");
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        let digest = download_archive_with_retries(
+            &client,
+            &format!("{}/bun.zip", server.base_url),
+            &partial_path,
+            &[Duration::ZERO, Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(digest, hex::encode(Sha256::digest(b"bun-archive")));
+        assert_eq!(std::fs::read(&partial_path).unwrap(), b"bun-archive");
+        assert_eq!(server.hits(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn archive_download_falls_back_to_the_configured_mirror() {
+        let direct = test_http_server::start(vec![
+            TestReply::Status(500),
+            TestReply::Status(500),
+            TestReply::Status(500),
+        ])
+        .await;
+        let mirror = test_http_server::start(vec![TestReply::Body(b"bun-archive".to_vec())]).await;
+        let root = tempfile::tempdir().unwrap();
+        let partial_path = root.path().join("bun.zip.part");
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        let digest = download_archive(
+            &client,
+            &format!("{}/bun.zip", direct.base_url),
+            &partial_path,
+            Some(&mirror.base_url),
+            &[Duration::ZERO, Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(digest, hex::encode(Sha256::digest(b"bun-archive")));
+        assert_eq!(std::fs::read(&partial_path).unwrap(), b"bun-archive");
+        assert_eq!(direct.hits(), 3);
+        assert_eq!(mirror.hits(), 1);
+        direct.abort();
+        mirror.abort();
     }
 }

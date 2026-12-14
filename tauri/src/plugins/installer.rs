@@ -543,13 +543,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| package_name.clone());
     let description = package.description.trim().to_string();
-    let icon = resolve_package_icon(
-        path,
-        &magpie,
-        package.ai_toolbox.as_ref(),
-        &pages,
-        &tabs,
-    );
+    let icon = resolve_package_icon(path, &magpie, package.ai_toolbox.as_ref(), &pages, &tabs);
 
     Ok(PackageInspection {
         package_name,
@@ -2405,6 +2399,18 @@ pub async fn install_package_with_bun(
     client: Option<&reqwest::Client>,
     spec: &str,
 ) -> Result<(), String> {
+    install_package_with_bun_with_mirror(runtime, paths, client, spec, None).await
+}
+
+/// Same as [`install_package_with_bun`], with a GitHub mirror for the dist
+/// fallback.
+pub async fn install_package_with_bun_with_mirror(
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    client: Option<&reqwest::Client>,
+    spec: &str,
+    mirror: Option<&str>,
+) -> Result<(), String> {
     ensure_packages_dir(paths)?;
     let packages_dir = paths.packages_dir();
     mend_package_json(&packages_dir)?;
@@ -2433,7 +2439,7 @@ pub async fn install_package_with_bun(
     // A dependency left pointing at the same package is what Bun 1.3.x turns
     // into a `DependencyLoop` and 1.4.0 into duplicate dependency keys.
     rollback_workspace(&snapshot);
-    match install_package_from_dist(client, runtime, paths, package, requested).await {
+    match install_package_from_dist(client, runtime, paths, package, requested, mirror).await {
         Ok(()) => {
             dist::prune_unused_tarballs(paths);
             Ok(())
@@ -2456,12 +2462,26 @@ pub async fn install_package_from_dist_direct(
     package: &str,
     requested: Option<&str>,
 ) -> Result<(), String> {
+    install_package_from_dist_direct_with_mirror(client, runtime, paths, package, requested, None)
+        .await
+}
+
+/// Same as [`install_package_from_dist_direct`], with a GitHub mirror to fall
+/// back to for the index and tarball downloads.
+pub async fn install_package_from_dist_direct_with_mirror(
+    client: &reqwest::Client,
+    runtime: &BunRuntime,
+    paths: &PluginPaths,
+    package: &str,
+    requested: Option<&str>,
+    mirror: Option<&str>,
+) -> Result<(), String> {
     ensure_packages_dir(paths)?;
     let packages_dir = paths.packages_dir();
     mend_package_json(&packages_dir)?;
     mend_dist_lock(runtime, paths).await;
     let snapshot = WorkspaceDepsSnapshot::capture(&packages_dir);
-    match install_package_from_dist(client, runtime, paths, package, requested).await {
+    match install_package_from_dist(client, runtime, paths, package, requested, mirror).await {
         Ok(()) => {
             dist::prune_unused_tarballs(paths);
             Ok(())
@@ -2481,10 +2501,12 @@ async fn install_package_from_dist(
     paths: &PluginPaths,
     package: &str,
     requested: Option<&str>,
+    mirror: Option<&str>,
 ) -> Result<(), String> {
-    let loaded = dist::load_index(client, paths).await?;
+    let loaded = dist::load_index_with_mirror(client, paths, mirror).await?;
     let (version, entry) = dist::resolve_version(&loaded.index, package, requested)?;
-    let tarball = dist::ensure_tarball(client, paths, package, &version, &entry).await?;
+    let tarball =
+        dist::ensure_tarball_with_mirror(client, paths, package, &version, &entry, mirror).await?;
     let tarball_bytes = fs::read(&tarball)
         .map_err(|error| format!("Failed to read '{}': {error}", tarball.display()))?;
     let spec = dist_install_spec(paths, &tarball)?;
@@ -2778,6 +2800,7 @@ pub async fn install_plugin(
 ) -> Result<InstalledPluginRecord, String> {
     let source = parse_source(spec)?;
     let market_id = market_id.filter(|value| !value.trim().is_empty());
+    let mirror = dist::configured_github_mirror(db);
 
     let (id, inspection, source_type, local_path) = match &source {
         PluginSource::Local { path, .. } => {
@@ -2794,7 +2817,8 @@ pub async fn install_plugin(
             )
         }
         PluginSource::Npm { .. } | PluginSource::Github { .. } => {
-            install_package_with_bun(runtime, paths, client, spec).await?;
+            install_package_with_bun_with_mirror(runtime, paths, client, spec, mirror.as_deref())
+                .await?;
             let package_name = match &source {
                 PluginSource::Npm { package_name, .. } => package_name.clone(),
                 _ => installed_package_name_for_spec(&paths.packages_dir(), spec)?,
@@ -2840,7 +2864,16 @@ pub(super) async fn install_plugin_from_dist(
     market_id: Option<String>,
 ) -> Result<InstalledPluginRecord, String> {
     let market_id = market_id.filter(|value| !value.trim().is_empty());
-    install_package_from_dist_direct(client, runtime, paths, package, Some(version)).await?;
+    let mirror = dist::configured_github_mirror(db);
+    install_package_from_dist_direct_with_mirror(
+        client,
+        runtime,
+        paths,
+        package,
+        Some(version),
+        mirror.as_deref(),
+    )
+    .await?;
     let target = paths.packages_dir().join("node_modules").join(package);
     let inspection = inspect_installed_package(&target)?;
     if inspection.kind == PluginKind::Unknown {
@@ -3142,10 +3175,7 @@ mod tests {
         );
         fs::create_dir_all(brand.join("tab")).unwrap();
         fs::write(brand.join("tab/index.html"), "<html></html>").unwrap();
-        assert_eq!(
-            inspect_installed_package(&brand).unwrap().icon,
-            "deepseek"
-        );
+        assert_eq!(inspect_installed_package(&brand).unwrap().icon, "deepseek");
     }
 
     #[test]

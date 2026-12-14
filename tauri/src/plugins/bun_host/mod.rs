@@ -269,6 +269,9 @@ struct HostInner {
     /// The `{ plugins, options }` payload that was actually handed to the
     /// running host at `init`. `None` whenever no process owns it.
     loaded_signature: Option<Value>,
+    /// The `MAGPIE_ADDR` this process was started with. When the gateway moves,
+    /// a running page service must be restarted to read the new value.
+    loaded_gateway_addr: Option<String>,
 }
 
 impl HostInner {
@@ -285,6 +288,7 @@ impl HostInner {
             pending: HashMap::new(),
             tools: Vec::new(),
             loaded_signature: None,
+            loaded_gateway_addr: None,
         }
     }
 
@@ -356,6 +360,67 @@ impl BunHost {
             }
             None => false,
         }
+    }
+
+    /// The `MAGPIE_ADDR` a host process should be started with.
+    ///
+    /// The live listener wins: a page service must reach the port the gateway
+    /// actually owns. A wildcard bind is rewritten to loopback because the
+    /// plugin host runs on the same machine. With the gateway stopped, the
+    /// persisted settings (including the isolated launcher's
+    /// `AI_TOOLBOX_GATEWAY_PORT` override) predict the next start.
+    fn effective_gateway_addr(&self) -> String {
+        if let Some(addr) = super::running_gateway_addr() {
+            return normalize_gateway_addr(addr);
+        }
+        let port =
+            crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state(&self.db)
+                .unwrap_or_else(|error| {
+                    log::warn!(
+                        "Failed to read gateway settings for MAGPIE_ADDR, using defaults: {error}"
+                    );
+                    crate::coding::proxy_gateway::types::ProxyGatewaySettings::default()
+                })
+                .listen_port;
+        format!("127.0.0.1:{port}")
+    }
+
+    /// Restart a running host when the gateway moved and an enabled plugin
+    /// serves a page service.
+    ///
+    /// A page service reads `MAGPIE_ADDR` from the environment it was started
+    /// with, so moving the gateway requires a fresh process. Provider-only
+    /// plugins talk to the host through RPC and need no such refresh; a
+    /// stopped host is left alone and reads the new value when it next starts.
+    pub async fn restart_if_gateway_addr_changed(&self) -> Result<(), String> {
+        let effective = self.effective_gateway_addr();
+        let running_with_old_addr = {
+            let mut inner = self.inner.lock().await;
+            let running = match inner.process.as_mut() {
+                Some(process) => {
+                    process.child.try_wait().ok().flatten().is_none()
+                        && process.alive.load(Ordering::SeqCst)
+                }
+                None => false,
+            };
+            running && inner.loaded_gateway_addr.as_deref() != Some(effective.as_str())
+        };
+        if !running_with_old_addr || !self.has_enabled_page_service()? {
+            return Ok(());
+        }
+        self.drain_pending_before_restart(GRACEFUL_RESTART_DRAIN_TIMEOUT)
+            .await;
+        self.restart().await
+    }
+
+    /// Whether an enabled plugin declares a page service that may call the
+    /// local gateway.
+    fn has_enabled_page_service(&self) -> Result<bool, String> {
+        Ok(store::list_installed_plugins(&self.db)?
+            .into_iter()
+            .any(|record| {
+                record.enabled && record.pages.iter().any(|page| page.service_port.is_some())
+            }))
     }
 
     /// Run `gatewayRequest` with `operation: "begin"`.
@@ -489,6 +554,7 @@ impl BunHost {
             inner.generation = inner.generation.wrapping_add(1);
             inner.process = None;
             inner.loaded_signature = None;
+            inner.loaded_gateway_addr = None;
             inner.backoff_until = None;
         }
 
@@ -506,6 +572,9 @@ impl BunHost {
         let options = provider_options_map(&self.db);
         let signature = json!({ "plugins": items.clone(), "options": options.clone() });
         let init_params = self.init_params(&host_paths.pi, items, options);
+        // A page service asks the gateway where it lives through this value;
+        // it must be captured when the process starts, not read per call.
+        let gateway_addr = self.effective_gateway_addr();
 
         let mut command = tokio::process::Command::new(&bun.path);
         command
@@ -522,7 +591,12 @@ impl BunHost {
             .env_remove("NODE_OPTIONS")
             .env("DO_NOT_TRACK", "1")
             // Where a plugin's host code may keep persistent data.
-            .env("AI_TOOLBOX_PLUGINS_DATA_DIR", self.paths.data_dir());
+            .env("AI_TOOLBOX_PLUGINS_DATA_DIR", self.paths.data_dir())
+            // The local gateway a page service calls back into.
+            .env("MAGPIE_ADDR", &gateway_addr)
+            // A page service may reach it while plugin API key auth is on.
+            // The host removes this from its environment before plugins load.
+            .env("AI_TOOLBOX_GATEWAY_HOST_TOKEN", super::gateway_host_token());
         apply_create_no_window_tokio(&mut command);
 
         let mut child = command.spawn().map_err(|error| {
@@ -566,6 +640,7 @@ impl BunHost {
             });
             inner.started_at = Some(chrono::Local::now().to_rfc3339());
             inner.last_error = None;
+            inner.loaded_gateway_addr = Some(gateway_addr);
         }
 
         let stdin_task = tokio::spawn(write_stdin(
@@ -733,6 +808,7 @@ impl BunHost {
         }
         inner.tools.clear();
         inner.loaded_signature = None;
+        inner.loaded_gateway_addr = None;
         inner.last_error = Some(error.to_string());
         // A start that fails during `init` is as unusable as a crash; count
         // it so an always-failing plugin set cannot retry forever.
@@ -751,10 +827,11 @@ impl BunHost {
     pub async fn restart(&self) -> Result<(), String> {
         self.refresh_gateway_hooks_flag();
         let _guard = self.start_lock.lock().await;
-        {
+        let old_process = {
             let mut inner = self.inner.lock().await;
             inner.generation = inner.generation.wrapping_add(1);
-            if let Some(process) = inner.process.take() {
+            let old_process = inner.process.take();
+            if let Some(process) = old_process.as_ref() {
                 process.alive.store(false, Ordering::SeqCst);
             }
             for (_, pending) in inner.pending.drain() {
@@ -762,11 +839,20 @@ impl BunHost {
             }
             inner.tools.clear();
             inner.loaded_signature = None;
+            inner.loaded_gateway_addr = None;
             inner.crashes = 0;
             inner.circuit_open = false;
             inner.backoff_until = None;
             inner.last_error = None;
             inner.started_at = None;
+            old_process
+        };
+        // Wait for the old process to let go of its files and ports (a page
+        // service binds a fixed port) before the replacement starts. Dropping
+        // the handle only requests a kill.
+        if let Some(mut process) = old_process {
+            let _ = process.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await;
         }
         self.start_locked().await
     }
@@ -829,6 +915,7 @@ impl BunHost {
         }
         inner.tools.clear();
         inner.loaded_signature = None;
+        inner.loaded_gateway_addr = None;
         inner.started_at = None;
         for (_, pending) in inner.pending.drain() {
             pending.fail("The plugin host was stopped");
@@ -1354,6 +1441,20 @@ fn provider_options_map(db: &SqliteDbState) -> Value {
     Value::Object(map)
 }
 
+/// The loopback form of a gateway listen address.
+///
+/// A wildcard bind (`0.0.0.0` / `::`) reaches the same listener at loopback;
+/// a plugin page service runs on this machine, so it always uses that form.
+fn normalize_gateway_addr(addr: std::net::SocketAddr) -> String {
+    let port = addr.port();
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => format!("127.0.0.1:{port}"),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => format!("127.0.0.1:{port}"),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        std::net::IpAddr::V4(ip) => format!("{ip}:{port}"),
+    }
+}
+
 // ---- reader / writer -------------------------------------------------------
 
 async fn write_stdin(
@@ -1738,6 +1839,26 @@ mod tests {
         let paths = PluginPaths::new(root.path());
         let bun = Arc::new(BunRuntime::new(db.clone(), paths.clone()));
         (root, BunHost::new(db, paths, bun))
+    }
+
+    #[test]
+    fn magpie_addr_normalizes_wildcard_binds_to_loopback() {
+        assert_eq!(
+            normalize_gateway_addr("0.0.0.0:37123".parse().unwrap()),
+            "127.0.0.1:37123"
+        );
+        assert_eq!(
+            normalize_gateway_addr("[::]:37123".parse().unwrap()),
+            "127.0.0.1:37123"
+        );
+        assert_eq!(
+            normalize_gateway_addr("127.0.0.1:4000".parse().unwrap()),
+            "127.0.0.1:4000"
+        );
+        assert_eq!(
+            normalize_gateway_addr("[::1]:4000".parse().unwrap()),
+            "[::1]:4000"
+        );
     }
 
     #[test]

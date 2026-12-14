@@ -32,6 +32,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
+use crate::db::SqliteDbState;
+use crate::update::{apply_update_github_mirror, normalize_update_github_mirror};
+
 use super::paths::PluginPaths;
 use super::version::{is_newer_version, is_prerelease, parse_version};
 
@@ -52,6 +55,14 @@ const DIST_HOST: &str = "raw.githubusercontent.com";
 const DIST_INDEX_TIMEOUT_SECS: u64 = 30;
 const DIST_TARBALL_TIMEOUT_SECS: u64 = 90;
 const DIST_PACKAGE_PREFIX: &str = "@magpie-community/";
+
+/// Delays between retries of a transient network failure: 500 ms and 1.5 s,
+/// so one request gets at most three attempts. Tests pass zeroed delays.
+pub(crate) const RETRY_DELAYS_MS: [u64; 2] = [500, 1500];
+
+pub(crate) fn default_retry_delays() -> [Duration; 2] {
+    RETRY_DELAYS_MS.map(Duration::from_millis)
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DistIndex {
@@ -148,10 +159,229 @@ pub struct LoadedDistIndex {
     pub stale: bool,
 }
 
+/// Render a `reqwest::Error` with its full source chain but without the
+/// request URL, which can carry proxy or endpoint credentials.
+///
+/// Callers should pass `error.without_url()`; the URL suffix is also stripped
+/// defensively here because `reqwest::Error` cannot be cloned, so a borrowed
+/// error still reaches this helper without losing the guarantee.
+pub(crate) fn format_reqwest_error(error: &reqwest::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut top_level = error.to_string();
+    if let Some(url) = error.url() {
+        let suffix = format!(" for url ({url})");
+        if let Some(stripped) = top_level.strip_suffix(&suffix) {
+            top_level = stripped.to_string();
+        } else if let Some(index) = top_level.find(" for url (") {
+            // A future reqwest formatting change must not let the URL through.
+            top_level.truncate(index);
+        }
+    }
+    let top_level = top_level.trim();
+    if !top_level.is_empty() {
+        parts.push(top_level.to_string());
+    }
+    if is_generic_reqwest_text(top_level) {
+        let detail = if error.is_timeout() {
+            Some("timeout")
+        } else if error.is_connect() {
+            Some("connection error")
+        } else if error.is_body() {
+            Some("response body error")
+        } else if error.is_decode() {
+            Some("decode error")
+        } else {
+            None
+        };
+        if let Some(detail) = detail {
+            push_unique(&mut parts, detail);
+        }
+    }
+
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        push_unique(&mut parts, &current.to_string());
+        source = current.source();
+    }
+
+    if parts.is_empty() {
+        "unknown network error".to_string()
+    } else {
+        parts.join(": ")
+    }
+}
+
+/// Render a URL without its userinfo so a configured mirror such as
+/// `https://user:pass@host/...` never reaches a log line or an error message.
+///
+/// Only the username and password are removed; the scheme, host, port, path,
+/// query and fragment are preserved. Unparseable input is redacted textually
+/// so a malformed mirror cannot leak credentials either.
+pub(crate) fn redact_url_userinfo(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return redact_url_userinfo_textually(url);
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return url.to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
+}
+
+fn redact_url_userinfo_textually(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|index| authority_start + index)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!(
+        "{}{}{}",
+        &url[..authority_start],
+        &authority[at + 1..],
+        &url[authority_end..]
+    )
+}
+
+fn is_generic_reqwest_text(text: &str) -> bool {
+    matches!(
+        text,
+        "error sending request"
+            | "request or response body error"
+            | "error decoding response body"
+            | "builder error"
+            | "error following redirect"
+            | "error upgrading connection"
+    )
+}
+
+fn push_unique(parts: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() && !parts.iter().any(|existing| existing == value) {
+        parts.push(value.to_string());
+    }
+}
+
+/// The GitHub mirror configured in the application settings, normalized.
+///
+/// An absent, empty or invalid mirror returns `None`; it must never block the
+/// direct download path.
+pub(crate) fn configured_github_mirror(db: &SqliteDbState) -> Option<String> {
+    match crate::settings::store::load_settings_from_sqlite_state(db) {
+        Ok(settings) => normalize_github_mirror(Some(&settings.update_github_mirror)),
+        Err(error) => {
+            log::warn!("Failed to read the GitHub mirror setting: {error}");
+            None
+        }
+    }
+}
+
+pub(crate) fn normalize_github_mirror(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match normalize_update_github_mirror(raw) {
+        Ok(mirror) if !mirror.is_empty() => Some(mirror),
+        Ok(_) => None,
+        Err(error) => {
+            // The validator echoes the raw mirror in its error; redact any
+            // userinfo before that reaches a log line.
+            let safe_error = error.replace(raw, &redact_url_userinfo(raw));
+            log::warn!("Ignoring an invalid GitHub mirror: {safe_error}");
+            None
+        }
+    }
+}
+
+/// 429 and 5xx are transient: the same request may succeed on a retry.
+pub(crate) fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Connection failures, timeouts and interrupted request/body streams are
+/// worth retrying; builder and redirect errors are not.
+pub(crate) fn is_retryable_reqwest_error(error: &reqwest::Error) -> bool {
+    !error.is_builder()
+        && !error.is_redirect()
+        && (error.is_timeout()
+            || error.is_connect()
+            || error.is_request()
+            || error.is_body()
+            || error.is_decode())
+}
+
+enum RetryOutcome {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn classify_reqwest_error(error: reqwest::Error) -> RetryOutcome {
+    let retryable = is_retryable_reqwest_error(&error);
+    let message = format_reqwest_error(&error.without_url());
+    if retryable {
+        RetryOutcome::Retryable(message)
+    } else {
+        RetryOutcome::Fatal(message)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResponseOrigin<'a> {
+    /// The fixed official host; used for every direct download.
+    Official,
+    /// One exact origin; used by tests against a local loopback server.
+    #[cfg(test)]
+    Exact(&'a reqwest::Url),
+    /// A configured mirror's origin, plus the official host so a mirror that
+    /// redirects back to the source still works.
+    Mirror(&'a reqwest::Url),
+}
+
+fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn ensure_response_origin(url: &reqwest::Url, expected: ResponseOrigin<'_>) -> Result<(), String> {
+    let allowed = match expected {
+        ResponseOrigin::Official => is_official_dist_url(url),
+        #[cfg(test)]
+        ResponseOrigin::Exact(origin) => same_origin(url, origin),
+        ResponseOrigin::Mirror(origin) => same_origin(url, origin) || is_official_dist_url(url),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "Refusing a Magpie dist response from unexpected host '{}'",
+            url.host_str().unwrap_or("<unknown>")
+        ))
+    }
+}
+
 /// Load the dist index, preferring a fresh cache and falling back to a stale
 /// cache when the network fails. Only a failure with no cache at all is an
 /// error.
 pub async fn load_index(client: &Client, paths: &PluginPaths) -> Result<LoadedDistIndex, String> {
+    load_index_with_mirror(client, paths, None).await
+}
+
+/// Same as [`load_index`], with a GitHub mirror to fall back to when the
+/// direct request finally fails.
+pub async fn load_index_with_mirror(
+    client: &Client,
+    paths: &PluginPaths,
+    mirror: Option<&str>,
+) -> Result<LoadedDistIndex, String> {
     let cache_path = paths.dist_index_cache_path();
     let cached = read_index_cache(&cache_path);
     let now = Utc::now().timestamp();
@@ -164,7 +394,16 @@ pub async fn load_index(client: &Client, paths: &PluginPaths) -> Result<LoadedDi
         }
     }
 
-    match fetch_index(client).await {
+    let mirror = normalize_github_mirror(mirror);
+    match fetch_index_from(
+        client,
+        DIST_INDEX_URL,
+        mirror.as_deref(),
+        &default_retry_delays(),
+        ResponseOrigin::Official,
+    )
+    .await
+    {
         Ok(index) => {
             if let Err(error) = write_index_cache(&cache_path, now, &index) {
                 log::warn!("Failed to cache the Magpie dist index: {error}");
@@ -189,47 +428,123 @@ pub async fn load_index(client: &Client, paths: &PluginPaths) -> Result<LoadedDi
     }
 }
 
-async fn fetch_index(client: &Client) -> Result<DistIndex, String> {
-    let mut response = client
-        .get(DIST_INDEX_URL)
+async fn fetch_index_from(
+    client: &Client,
+    direct_url: &str,
+    mirror: Option<&str>,
+    retry_delays: &[Duration],
+    direct_origin: ResponseOrigin<'_>,
+) -> Result<DistIndex, String> {
+    match fetch_index_with_retries(client, direct_url, retry_delays, direct_origin).await {
+        Ok(index) => Ok(index),
+        Err(direct_error) => {
+            let Some(mirror) = mirror.map(str::trim).filter(|mirror| !mirror.is_empty()) else {
+                return Err(format!(
+                    "Failed to fetch the Magpie dist index: {direct_error}"
+                ));
+            };
+            let mirror_url = apply_update_github_mirror(direct_url, mirror);
+            let Ok(mirror_parsed) = reqwest::Url::parse(&mirror_url) else {
+                return Err(format!(
+                    "Failed to fetch the Magpie dist index: {direct_error}. The configured GitHub mirror produced an invalid URL"
+                ));
+            };
+            log::info!(
+                "Falling back to the configured GitHub mirror for the Magpie dist index: {}",
+                redact_url_userinfo(&mirror_url)
+            );
+            let mirror_retry_delays = &retry_delays[..retry_delays.len().min(1)];
+            match fetch_index_with_retries(
+                client,
+                &mirror_url,
+                mirror_retry_delays,
+                ResponseOrigin::Mirror(&mirror_parsed),
+            )
+            .await
+            {
+                Ok(index) => Ok(index),
+                Err(mirror_error) => Err(format!(
+                    "Failed to fetch the Magpie dist index: {direct_error}. The configured GitHub mirror also failed: {mirror_error}"
+                )),
+            }
+        }
+    }
+}
+
+async fn fetch_index_with_retries(
+    client: &Client,
+    url: &str,
+    retry_delays: &[Duration],
+    origin: ResponseOrigin<'_>,
+) -> Result<DistIndex, String> {
+    let attempts = retry_delays.len() + 1;
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match fetch_index_once(client, url, origin).await {
+            Ok(index) => return Ok(index),
+            Err(RetryOutcome::Fatal(error)) => return Err(error),
+            Err(RetryOutcome::Retryable(error)) => {
+                last_error = error;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(retry_delays[attempt]).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn fetch_index_once(
+    client: &Client,
+    url: &str,
+    origin: ResponseOrigin<'_>,
+) -> Result<DistIndex, RetryOutcome> {
+    let response = client
+        .get(url)
         .timeout(Duration::from_secs(DIST_INDEX_TIMEOUT_SECS))
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::USER_AGENT, "ai-toolbox")
         .send()
         .await
-        .map_err(|error| format!("Failed to fetch the Magpie dist index: {error}"))?;
-    ensure_official_dist_response(&response)?;
+        .map_err(classify_reqwest_error)?;
+    ensure_response_origin(response.url(), origin).map_err(RetryOutcome::Fatal)?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "The Magpie dist index returned HTTP {}",
-            response.status()
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("The Magpie dist index returned HTTP {status}");
+        return Err(if is_retryable_http_status(status) {
+            RetryOutcome::Retryable(message)
+        } else {
+            RetryOutcome::Fatal(message)
+        });
     }
     if let Some(length) = response.content_length() {
         if length > MAX_DIST_INDEX_BYTES as u64 {
-            return Err(format!(
+            return Err(RetryOutcome::Fatal(format!(
                 "The Magpie dist index is {length} bytes; the limit is {MAX_DIST_INDEX_BYTES}"
-            ));
+            )));
         }
     }
 
+    let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("Failed to read the Magpie dist index: {error}"))?
-    {
-        if body.len() + chunk.len() > MAX_DIST_INDEX_BYTES {
-            return Err(format!(
-                "The Magpie dist index exceeded the {MAX_DIST_INDEX_BYTES}-byte limit"
-            ));
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_DIST_INDEX_BYTES {
+                    return Err(RetryOutcome::Fatal(format!(
+                        "The Magpie dist index exceeded the {MAX_DIST_INDEX_BYTES}-byte limit"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => return Err(classify_reqwest_error(error)),
         }
-        body.extend_from_slice(&chunk);
     }
 
     serde_json::from_slice(&body)
-        .map_err(|error| format!("Invalid Magpie dist index JSON: {error}"))
+        .map_err(|error| RetryOutcome::Fatal(format!("Invalid Magpie dist index JSON: {error}")))
 }
 
 fn read_index_cache(path: &Path) -> Option<DistIndexCache> {
@@ -266,6 +581,47 @@ pub async fn ensure_tarball(
     version: &str,
     entry: &DistVersion,
 ) -> Result<PathBuf, String> {
+    ensure_tarball_with_mirror(client, paths, package, version, entry, None).await
+}
+
+/// Same as [`ensure_tarball`], with a GitHub mirror to fall back to when the
+/// direct download finally fails.
+pub async fn ensure_tarball_with_mirror(
+    client: &Client,
+    paths: &PluginPaths,
+    package: &str,
+    version: &str,
+    entry: &DistVersion,
+    mirror: Option<&str>,
+) -> Result<PathBuf, String> {
+    let mirror = normalize_github_mirror(mirror);
+    let direct_url = format!("{DIST_RAW_BASE}{}", entry.file);
+    ensure_tarball_from(
+        client,
+        paths,
+        package,
+        version,
+        entry,
+        &direct_url,
+        mirror.as_deref(),
+        &default_retry_delays(),
+        ResponseOrigin::Official,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_tarball_from(
+    client: &Client,
+    paths: &PluginPaths,
+    package: &str,
+    version: &str,
+    entry: &DistVersion,
+    direct_url: &str,
+    mirror: Option<&str>,
+    retry_delays: &[Duration],
+    direct_origin: ResponseOrigin<'_>,
+) -> Result<PathBuf, String> {
     validate_dist_file(&entry.file)?;
 
     let directory = paths.dist_tarball_dir();
@@ -286,43 +642,45 @@ pub async fn ensure_tarball(
         );
     }
 
-    let url = format!("{DIST_RAW_BASE}{}", entry.file);
-    let mut response = client
-        .get(&url)
-        .timeout(Duration::from_secs(DIST_TARBALL_TIMEOUT_SECS))
-        .header(reqwest::header::USER_AGENT, "ai-toolbox")
-        .send()
+    let safe_direct_url = redact_url_userinfo(direct_url);
+    let body = match download_tarball_with_retries(client, direct_url, retry_delays, direct_origin)
         .await
-        .map_err(|error| format!("Failed to download {url}: {error}"))?;
-    ensure_official_dist_response(&response)?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "Downloading {url} returned HTTP {}",
-            response.status()
-        ));
-    }
-    if let Some(length) = response.content_length() {
-        if length > MAX_DIST_TARBALL_BYTES as u64 {
-            return Err(format!(
-                "The tarball at {url} is {length} bytes; the limit is {MAX_DIST_TARBALL_BYTES}"
-            ));
-        }
-    }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("Failed to read {url}: {error}"))?
     {
-        if body.len() + chunk.len() > MAX_DIST_TARBALL_BYTES {
-            return Err(format!(
-                "The tarball at {url} exceeded the {MAX_DIST_TARBALL_BYTES}-byte limit"
-            ));
+        Ok(body) => body,
+        Err(direct_error) => {
+            let Some(mirror) = mirror.map(str::trim).filter(|mirror| !mirror.is_empty()) else {
+                return Err(format!(
+                    "Failed to download {safe_direct_url}: {direct_error}"
+                ));
+            };
+            let mirror_url = apply_update_github_mirror(direct_url, mirror);
+            let Ok(mirror_parsed) = reqwest::Url::parse(&mirror_url) else {
+                return Err(format!(
+                    "Failed to download {safe_direct_url}: {direct_error}. The configured GitHub mirror produced an invalid URL"
+                ));
+            };
+            log::info!(
+                "Falling back to the configured GitHub mirror for {safe_direct_url}: {}",
+                redact_url_userinfo(&mirror_url)
+            );
+            let mirror_retry_delays = &retry_delays[..retry_delays.len().min(1)];
+            match download_tarball_with_retries(
+                client,
+                &mirror_url,
+                mirror_retry_delays,
+                ResponseOrigin::Mirror(&mirror_parsed),
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(mirror_error) => {
+                    return Err(format!(
+                        "Failed to download {safe_direct_url}: {direct_error}. The configured GitHub mirror also failed: {mirror_error}"
+                    ))
+                }
+            }
         }
-        body.extend_from_slice(&chunk);
-    }
+    };
 
     let temporary = directory.join(temporary_tarball_name(&file_name));
     fs::write(&temporary, &body)
@@ -341,6 +699,80 @@ pub async fn ensure_tarball(
         format!("Failed to store '{}': {error}", target.display())
     })?;
     Ok(target)
+}
+
+async fn download_tarball_with_retries(
+    client: &Client,
+    url: &str,
+    retry_delays: &[Duration],
+    origin: ResponseOrigin<'_>,
+) -> Result<Vec<u8>, String> {
+    let attempts = retry_delays.len() + 1;
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match download_tarball_once(client, url, origin).await {
+            Ok(body) => return Ok(body),
+            Err(RetryOutcome::Fatal(error)) => return Err(error),
+            Err(RetryOutcome::Retryable(error)) => {
+                last_error = error;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(retry_delays[attempt]).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn download_tarball_once(
+    client: &Client,
+    url: &str,
+    origin: ResponseOrigin<'_>,
+) -> Result<Vec<u8>, RetryOutcome> {
+    let safe_url = redact_url_userinfo(url);
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(DIST_TARBALL_TIMEOUT_SECS))
+        .header(reqwest::header::USER_AGENT, "ai-toolbox")
+        .send()
+        .await
+        .map_err(classify_reqwest_error)?;
+    ensure_response_origin(response.url(), origin).map_err(RetryOutcome::Fatal)?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("Downloading {safe_url} returned HTTP {status}");
+        return Err(if is_retryable_http_status(status) {
+            RetryOutcome::Retryable(message)
+        } else {
+            RetryOutcome::Fatal(message)
+        });
+    }
+    if let Some(length) = response.content_length() {
+        if length > MAX_DIST_TARBALL_BYTES as u64 {
+            return Err(RetryOutcome::Fatal(format!(
+                "The tarball at {safe_url} is {length} bytes; the limit is {MAX_DIST_TARBALL_BYTES}"
+            )));
+        }
+    }
+
+    let mut response = response;
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_DIST_TARBALL_BYTES {
+                    return Err(RetryOutcome::Fatal(format!(
+                        "The tarball at {safe_url} exceeded the {MAX_DIST_TARBALL_BYTES}-byte limit"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => return Err(classify_reqwest_error(error)),
+        }
+    }
+    Ok(body)
 }
 
 /// The index may only point at a relative `tgz/...tgz` file. Anything else
@@ -417,17 +849,6 @@ fn is_official_dist_url(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some(DIST_HOST)
         && url.port_or_known_default() == Some(443)
-}
-
-fn ensure_official_dist_response(response: &reqwest::Response) -> Result<(), String> {
-    if is_official_dist_url(response.url()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "Refusing a Magpie dist response from unexpected host '{}'",
-            response.url()
-        ))
-    }
 }
 
 /// The first complete JSON object/array of `bun.lock`, which is what Bun
@@ -937,12 +1358,136 @@ pub fn verify_integrity(bytes: &[u8], integrity: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Minimal loopback HTTP server shared by the plugin download tests. It
+/// answers each accepted connection with the next canned reply, so a test can
+/// assert exactly how many attempts a request made.
+#[cfg(test)]
+pub(crate) mod test_http_server {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    pub(crate) enum TestReply {
+        Body(Vec<u8>),
+        Status(u16),
+        Redirect(String),
+    }
+
+    pub(crate) struct TestServer {
+        pub(crate) address: SocketAddr,
+        pub(crate) base_url: String,
+        hits: Arc<AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        pub(crate) fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn abort(self) {
+            self.handle.abort();
+        }
+    }
+
+    pub(crate) async fn start(replies: Vec<TestReply>) -> TestServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_task = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let attempt = hits_for_task.fetch_add(1, Ordering::SeqCst);
+                let reply = replies
+                    .get(attempt)
+                    .cloned()
+                    .unwrap_or(TestReply::Status(500));
+                tokio::spawn(async move {
+                    let mut request = [0u8; 8192];
+                    let _ = stream.read(&mut request).await;
+                    let response = match reply {
+                        TestReply::Body(body) => raw_response(200, &[], &body),
+                        TestReply::Status(status) => raw_response(status, &[], b""),
+                        TestReply::Redirect(location) => {
+                            raw_response(302, &[("Location", location.as_str())], b"")
+                        }
+                    };
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        TestServer {
+            address,
+            base_url: format!("http://{address}"),
+            hits,
+            handle,
+        }
+    }
+
+    fn raw_response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            status_text(status),
+            body.len()
+        )
+        .into_bytes();
+        for (name, value) in headers {
+            response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        response.extend_from_slice(b"\r\n");
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn status_text(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            302 => "Found",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            503 => "Service Unavailable",
+            _ => "Status",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_http_server::{self, TestReply};
     use super::*;
     use serde_json::json;
 
     const PAGE_DAY_CARD: &str = "@magpie-community/page-day-card";
+
+    #[test]
+    fn redact_url_userinfo_hides_mirror_credentials() {
+        assert_eq!(
+            redact_url_userinfo("https://user:pass@mirror.example.com/dist/index.json"),
+            "https://mirror.example.com/dist/index.json"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://user@mirror.example.com:8443/a/b?x=1#frag"),
+            "https://mirror.example.com:8443/a/b?x=1#frag"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://mirror.example.com/index.json"),
+            "https://mirror.example.com/index.json"
+        );
+        assert_eq!(redact_url_userinfo("not a url"), "not a url");
+        // Unparseable input still loses a userinfo-looking prefix.
+        assert_eq!(
+            redact_url_userinfo("https://user:pass@[bad/index.json"),
+            "https://[bad/index.json"
+        );
+    }
 
     fn sample_index() -> DistIndex {
         serde_json::from_value(json!({
@@ -1422,5 +1967,287 @@ mod tests {
         remove_tree_force(&directory);
 
         assert!(!directory.exists());
+    }
+
+    const TEST_DIST_INDEX_JSON: &str = r#"{
+        "packages": {
+            "@magpie-community/demo": {
+                "versions": {
+                    "1.0.0": {
+                        "file": "tgz/demo-1.0.0.tgz",
+                        "integrity": "sha512-AAAA"
+                    }
+                }
+            }
+        }
+    }"#;
+
+    fn sha512_integrity(bytes: &[u8]) -> String {
+        let digest = Sha512::digest(bytes);
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        )
+    }
+
+    fn test_client() -> Client {
+        Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn reqwest_errors_expose_the_underlying_cause_without_the_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let url = format!("http://alice:hunter2@{address}/private/path");
+        let error = test_client()
+            .get(&url)
+            .send()
+            .await
+            .expect_err("the port is closed");
+        let message = format_reqwest_error(&error);
+
+        assert!(!message.contains("alice"), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("private/path"), "{message}");
+        assert!(!message.contains(&url), "{message}");
+        let lower = message.to_lowercase();
+        assert!(
+            lower.contains("connect") || lower.contains("refused") || lower.contains("10061"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn configured_github_mirror_reads_and_validates_the_setting() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        assert_eq!(configured_github_mirror(&db), None);
+
+        let mut settings = crate::settings::store::load_settings_from_sqlite_state(&db).unwrap();
+        settings.update_github_mirror = " https://ghfast.top/ ".to_string();
+        crate::settings::store::save_settings_to_sqlite_state(&db, &settings).unwrap();
+        assert_eq!(
+            configured_github_mirror(&db).as_deref(),
+            Some("https://ghfast.top")
+        );
+
+        settings.update_github_mirror = "ftp://mirror.example".to_string();
+        crate::settings::store::save_settings_to_sqlite_state(&db, &settings).unwrap();
+        assert_eq!(configured_github_mirror(&db), None);
+    }
+
+    #[tokio::test]
+    async fn dist_index_retries_transient_server_errors() {
+        let server = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(503),
+            TestReply::Body(TEST_DIST_INDEX_JSON.as_bytes().to_vec()),
+        ])
+        .await;
+        let direct_url = format!("{}/index.json", server.base_url);
+        let direct_origin = reqwest::Url::parse(&direct_url).unwrap();
+
+        let index = fetch_index_from(
+            &test_client(),
+            &direct_url,
+            None,
+            &[Duration::ZERO, Duration::ZERO],
+            ResponseOrigin::Exact(&direct_origin),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(index.packages.len(), 1);
+        assert_eq!(server.hits(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dist_index_does_not_retry_client_errors() {
+        let server = test_http_server::start(vec![
+            TestReply::Status(404),
+            TestReply::Body(TEST_DIST_INDEX_JSON.as_bytes().to_vec()),
+        ])
+        .await;
+        let direct_url = format!("{}/index.json", server.base_url);
+        let direct_origin = reqwest::Url::parse(&direct_url).unwrap();
+
+        let result = fetch_index_from(
+            &test_client(),
+            &direct_url,
+            None,
+            &[Duration::ZERO, Duration::ZERO],
+            ResponseOrigin::Exact(&direct_origin),
+        )
+        .await;
+
+        assert!(result.unwrap_err().contains("404"));
+        assert_eq!(server.hits(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dist_index_falls_back_to_the_configured_mirror() {
+        let direct_server = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(503),
+            TestReply::Status(503),
+        ])
+        .await;
+        let mirror_server = test_http_server::start(vec![TestReply::Body(
+            TEST_DIST_INDEX_JSON.as_bytes().to_vec(),
+        )])
+        .await;
+        let direct_url = format!("{}/index.json", direct_server.base_url);
+        let direct_origin = reqwest::Url::parse(&direct_url).unwrap();
+
+        let index = fetch_index_from(
+            &test_client(),
+            &direct_url,
+            Some(&mirror_server.base_url),
+            &[Duration::ZERO, Duration::ZERO],
+            ResponseOrigin::Exact(&direct_origin),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(index.packages.len(), 1);
+        assert_eq!(direct_server.hits(), 3);
+        assert_eq!(mirror_server.hits(), 1);
+        direct_server.abort();
+        mirror_server.abort();
+    }
+
+    #[tokio::test]
+    async fn dist_tarball_falls_back_to_the_mirror_and_verifies_sha512() {
+        let tarball_bytes = b"magpie tarball bytes".to_vec();
+        let entry = DistVersion {
+            file: "tgz/demo-1.0.0.tgz".to_string(),
+            integrity: sha512_integrity(&tarball_bytes),
+        };
+        let direct_server = test_http_server::start(vec![
+            TestReply::Status(500),
+            TestReply::Status(500),
+            TestReply::Status(500),
+        ])
+        .await;
+        let mirror_server =
+            test_http_server::start(vec![TestReply::Body(tarball_bytes.clone())]).await;
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let direct_url = format!("{}/tgz/demo-1.0.0.tgz", direct_server.base_url);
+        let direct_origin = reqwest::Url::parse(&direct_url).unwrap();
+
+        let path = ensure_tarball_from(
+            &test_client(),
+            &paths,
+            "@magpie-community/demo",
+            "1.0.0",
+            &entry,
+            &direct_url,
+            Some(&mirror_server.base_url),
+            &[Duration::ZERO, Duration::ZERO],
+            ResponseOrigin::Exact(&direct_origin),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), tarball_bytes);
+        assert_eq!(direct_server.hits(), 3);
+        assert_eq!(mirror_server.hits(), 1);
+        direct_server.abort();
+        mirror_server.abort();
+    }
+
+    #[tokio::test]
+    async fn dist_tarball_rejects_a_bad_sha512_from_the_mirror() {
+        let expected_bytes = b"expected tarball".to_vec();
+        let entry = DistVersion {
+            file: "tgz/demo-1.0.0.tgz".to_string(),
+            integrity: sha512_integrity(&expected_bytes),
+        };
+        let direct_server = test_http_server::start(vec![
+            TestReply::Status(500),
+            TestReply::Status(500),
+            TestReply::Status(500),
+        ])
+        .await;
+        let mirror_server =
+            test_http_server::start(vec![TestReply::Body(b"tampered tarball".to_vec())]).await;
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let direct_url = format!("{}/tgz/demo-1.0.0.tgz", direct_server.base_url);
+        let direct_origin = reqwest::Url::parse(&direct_url).unwrap();
+
+        let error = ensure_tarball_from(
+            &test_client(),
+            &paths,
+            "@magpie-community/demo",
+            "1.0.0",
+            &entry,
+            &direct_url,
+            Some(&mirror_server.base_url),
+            &[Duration::ZERO, Duration::ZERO],
+            ResponseOrigin::Exact(&direct_origin),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("failed verification"), "{error}");
+        assert!(!paths
+            .dist_tarball_dir()
+            .join("magpie-community-demo-1.0.0.tgz")
+            .exists());
+        direct_server.abort();
+        mirror_server.abort();
+    }
+
+    #[tokio::test]
+    async fn dist_mirror_refuses_a_redirect_to_another_origin() {
+        let other_server =
+            test_http_server::start(vec![TestReply::Body(b"evil tarball".to_vec())]).await;
+        let mirror_server = test_http_server::start(vec![TestReply::Redirect(format!(
+            "{}/evil.tgz",
+            other_server.base_url
+        ))])
+        .await;
+        let direct_server = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(503),
+            TestReply::Status(503),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let direct_url = format!("{}/tgz/demo-1.0.0.tgz", direct_server.base_url);
+        let direct_origin = reqwest::Url::parse(&direct_url).unwrap();
+        let entry = DistVersion {
+            file: "tgz/demo-1.0.0.tgz".to_string(),
+            integrity: sha512_integrity(b"evil tarball"),
+        };
+
+        let error = ensure_tarball_from(
+            &test_client(),
+            &paths,
+            "@magpie-community/demo",
+            "1.0.0",
+            &entry,
+            &direct_url,
+            Some(&mirror_server.base_url),
+            &[Duration::ZERO, Duration::ZERO],
+            ResponseOrigin::Exact(&direct_origin),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("unexpected host"), "{error}");
+        assert!(!paths
+            .dist_tarball_dir()
+            .join("magpie-community-demo-1.0.0.tgz")
+            .exists());
+        direct_server.abort();
+        mirror_server.abort();
+        other_server.abort();
     }
 }

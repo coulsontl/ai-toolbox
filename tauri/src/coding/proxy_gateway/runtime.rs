@@ -48,7 +48,10 @@ use self::live_requests::{LiveRequestGuard, LiveRequestInit};
 use self::providers::json_object_string;
 #[cfg(test)]
 use self::routes::build_target_url;
-use self::routes::{match_gateway_route, AgentRouteKind, PluginRouteKind};
+use self::routes::{
+    match_gateway_route, match_magpie_compat_route, AgentRouteKind, MagpieCompatRouteKind,
+    PluginRouteKind,
+};
 #[cfg(test)]
 use self::upstream::build_upstream_headers;
 #[cfg(test)]
@@ -72,7 +75,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, HOST};
 use serde_json::json;
 #[cfg(test)]
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -174,10 +177,7 @@ impl Default for ProxyGatewayManager {
 /// The settings command already rejects that combination, but a hand-edited
 /// database or a stale in-memory snapshot must not expose every gateway route
 /// to the LAN. Falling back to loopback keeps the gateway usable locally.
-fn apply_remote_listen_fallback(
-    settings: &mut ProxyGatewaySettings,
-    db: Option<&SqliteDbState>,
-) {
+fn apply_remote_listen_fallback(settings: &mut ProxyGatewaySettings, db: Option<&SqliteDbState>) {
     if settings.listen_host.trim() != "0.0.0.0" {
         return;
     }
@@ -202,6 +202,24 @@ fn load_persisted_listen_host(db: &SqliteDbState) -> Option<String> {
     super::settings::load_settings_from_sqlite_state(db)
         .ok()
         .and_then(|settings| super::listen::validate_listen_host(&settings.listen_host).ok())
+}
+
+/// Tell a running Bun host that the gateway listener moved.
+///
+/// Only a page-service plugin reads `MAGPIE_ADDR`; the Bun host decides
+/// whether a restart is needed and leaves every other process alone. The
+/// restart is asynchronous so starting the gateway never waits for Bun.
+fn refresh_plugin_host_gateway_addr(manager: Option<crate::plugins::PluginManagerState>) {
+    let Some(manager) = manager else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = manager.host().restart_if_gateway_addr_changed().await {
+            log::warn!(
+                "[proxy-gateway] failed to refresh the plugin host gateway address: {error}"
+            );
+        }
+    });
 }
 
 impl ProxyGatewayManager {
@@ -338,6 +356,9 @@ impl ProxyGatewayManager {
         if let Some(mut runtime) = self.runtime.take() {
             runtime.stop();
         }
+        // A plugin page service must not keep calling the old port while the
+        // listener is being rebound.
+        crate::plugins::set_gateway_addr(None);
 
         let bound = match bind_gateway_listener_with_retry(&bind_settings) {
             Ok(bound) => bound,
@@ -355,9 +376,11 @@ impl ProxyGatewayManager {
             context = context.with_app_handle(app_handle);
         }
         context = self.attach_privacy_model_store(context);
+        let plugin_manager = context.plugin_manager.clone();
 
         match ProxyGatewayRuntime::spawn(bound, context) {
             Ok(runtime) => {
+                crate::plugins::set_gateway_addr(Some(runtime.addr));
                 self.last_settings = ProxyGatewaySettings {
                     listen_host: runtime.listen_host.clone(),
                     listen_port: runtime.listen_port,
@@ -365,6 +388,7 @@ impl ProxyGatewayManager {
                 };
                 self.last_error = None;
                 self.runtime = Some(runtime);
+                refresh_plugin_host_gateway_addr(plugin_manager);
                 Ok(self.status())
             }
             Err(error) => Err(self.fail_restart_after_stop(restart_settings, error)),
@@ -409,7 +433,9 @@ impl ProxyGatewayManager {
         };
 
         let context = self.attach_privacy_model_store(context);
+        let plugin_manager = context.plugin_manager.clone();
         let runtime = ProxyGatewayRuntime::spawn(bound, context)?;
+        crate::plugins::set_gateway_addr(Some(runtime.addr));
         self.last_settings = ProxyGatewaySettings {
             listen_host: runtime.listen_host.clone(),
             listen_port: runtime.listen_port,
@@ -417,6 +443,9 @@ impl ProxyGatewayManager {
         };
         self.last_error = None;
         self.runtime = Some(runtime);
+        // The plugin host may have started while the gateway was stopped and
+        // recorded the predicted address; give it the real one now.
+        refresh_plugin_host_gateway_addr(plugin_manager);
         Ok(self.status())
     }
 
@@ -424,6 +453,7 @@ impl ProxyGatewayManager {
         if let Some(mut runtime) = self.runtime.take() {
             runtime.stop();
         }
+        crate::plugins::set_gateway_addr(None);
         Ok(self.status())
     }
 
@@ -676,9 +706,49 @@ struct GatewayRuntimeContext {
     privacy: super::privacy::PrivacyRuntime,
     websocket_shutdown: tokio::sync::watch::Sender<bool>,
     listen_addr: Arc<RwLock<Option<SocketAddr>>>,
+    /// The route each Magpie root session took, bounded and never persisted.
+    /// A page plugin asks `/v1/magpie/route` right after its request finishes.
+    magpie_sessions: Arc<Mutex<MagpieSessionCache>>,
     /// Present when the app has the plugin system registered. Proxy gateway
     /// requests then reach plugin providers and run gateway middleware.
     plugin_manager: Option<crate::plugins::PluginManagerState>,
+}
+
+/// The route one Magpie root request took, as `/v1/magpie/route` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MagpieSessionRoute {
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) account: Option<String>,
+}
+
+/// `session -> route` memory for Magpie page plugins.
+///
+/// The gateway never persists it: a session is opaque, the map is bounded, and
+/// the oldest entry is evicted once the cap is reached.
+#[derive(Default)]
+struct MagpieSessionCache {
+    routes: HashMap<String, MagpieSessionRoute>,
+    order: VecDeque<String>,
+}
+
+const MAGPIE_SESSION_CACHE_CAPACITY: usize = 256;
+
+impl MagpieSessionCache {
+    fn record(&mut self, session: &str, route: MagpieSessionRoute) {
+        if self.routes.insert(session.to_string(), route).is_none() {
+            self.order.push_back(session.to_string());
+        }
+        while self.order.len() > MAGPIE_SESSION_CACHE_CAPACITY {
+            if let Some(evicted) = self.order.pop_front() {
+                self.routes.remove(&evicted);
+            }
+        }
+    }
+
+    fn get(&self, session: &str) -> Option<MagpieSessionRoute> {
+        self.routes.get(session).cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -750,8 +820,29 @@ impl GatewayRuntimeContext {
             live_requests: Arc::new(live_requests::LiveRequestRegistry::new()),
             websocket_shutdown: tokio::sync::watch::channel(false).0,
             listen_addr: Arc::new(RwLock::new(None)),
+            magpie_sessions: Arc::new(Mutex::new(MagpieSessionCache::default())),
             plugin_manager: None,
         }
+    }
+
+    /// Remember the route one Magpie root session took.
+    fn record_magpie_session_route(&self, session: &str, route: MagpieSessionRoute) {
+        let session = session.trim();
+        if session.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.magpie_sessions.lock() {
+            cache.record(session, route);
+        }
+    }
+
+    /// The route a previously seen Magpie session took, if it is still in the
+    /// bounded cache.
+    fn magpie_session_route(&self, session: &str) -> Option<MagpieSessionRoute> {
+        self.magpie_sessions
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(session.trim()))
     }
 
     fn set_listen_addr(&self, addr: SocketAddr) {
@@ -1399,6 +1490,18 @@ fn begin_live_request(
                     "plugin".to_string(),
                     cli_key.as_str().to_string(),
                     plugin_route.forwarded_path.clone(),
+                ),
+            }
+        } else if let Some(magpie_route) = match_magpie_compat_route(&request.path) {
+            match magpie_route.kind {
+                MagpieCompatRouteKind::Models
+                | MagpieCompatRouteKind::Quotas
+                | MagpieCompatRouteKind::Route => return None,
+                MagpieCompatRouteKind::Inference { cli_key, .. } => (
+                    cli_key.into(),
+                    "magpie".to_string(),
+                    cli_key.as_str().to_string(),
+                    magpie_route.forwarded_path.clone(),
                 ),
             }
         } else if let Some(route) = match_gateway_route(&request.path) {

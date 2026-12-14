@@ -97,7 +97,9 @@ impl AgentRoute {
             }
         };
         let source_protocol_override = match self.kind {
-            AgentRouteKind::Inference { source_protocol, .. } => Some(source_protocol),
+            AgentRouteKind::Inference {
+                source_protocol, ..
+            } => Some(source_protocol),
             AgentRouteKind::Probe | AgentRouteKind::Models | AgentRouteKind::Telemetry => None,
         };
         GatewayRoute {
@@ -123,9 +125,7 @@ pub(super) fn match_agent_route(request_target: &str) -> Option<AgentRoute> {
         return None;
     }
     let (kind, forwarded_path) = match tail.as_str() {
-        "" | "/" | "/v1" | "/v1/" | "/v1beta" | "/v1beta/" => {
-            (AgentRouteKind::Probe, tail.clone())
-        }
+        "" | "/" | "/v1" | "/v1/" | "/v1beta" | "/v1beta/" => (AgentRouteKind::Probe, tail.clone()),
         "/v1/models" => (AgentRouteKind::Models, tail.clone()),
         // Antigravity reports usage at `POST /v1beta:recordTelemetry`.
         tail if tail.starts_with("/v1beta:") => (AgentRouteKind::Telemetry, tail.to_string()),
@@ -322,6 +322,13 @@ pub(super) struct PluginRoute {
     pub(super) forwarded_path: String,
     pub(super) query: Option<String>,
     pub(super) kind: PluginRouteKind,
+    /// An account a Magpie root request pinned with `X-Magpie-Account`.
+    /// `/plugin/*` routes never set it and keep their rotation behavior.
+    pub(super) account_key: Option<String>,
+    /// Whether the in-process Bun host's token may stand in for a plugin API
+    /// key. Only Magpie's root inference surface sets this; direct
+    /// `/plugin/*` routes keep requiring a user key when authentication is on.
+    pub(super) allow_gateway_host_token: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +402,63 @@ pub(super) fn match_plugin_route(request_target: &str) -> Option<PluginRoute> {
         forwarded_path,
         query,
         kind,
+        account_key: None,
+        allow_gateway_host_token: false,
+    })
+}
+
+/// A root `/v1/*` request on the Magpie-compatible gateway surface.
+///
+/// Magpie's own gateway serves the model catalog, quota labels and the three
+/// inference protocols at the root, with the model named
+/// `<provider>/<model>` in the body. These routes are answered by, and only
+/// ever target, plugin and custom channels; the native CLI takeover routes
+/// keep their prefixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MagpieCompatRoute {
+    pub(super) forwarded_path: String,
+    pub(super) query: Option<String>,
+    pub(super) kind: MagpieCompatRouteKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MagpieCompatRouteKind {
+    /// `GET`/`HEAD /v1/models`: the aggregated plugin and custom catalog.
+    Models,
+    /// `GET`/`HEAD /v1/magpie/quotas`: local subscription account labels.
+    Quotas,
+    /// `GET`/`HEAD /v1/magpie/route?session=...`: the route one session took.
+    Route,
+    Inference {
+        source_protocol: AiProtocol,
+        cli_key: GatewayCliKey,
+    },
+}
+
+pub(super) fn match_magpie_compat_route(request_target: &str) -> Option<MagpieCompatRoute> {
+    let (path, query) = split_request_target(request_target);
+    let kind = match path.as_str() {
+        "/v1/models" => MagpieCompatRouteKind::Models,
+        "/v1/chat/completions" => MagpieCompatRouteKind::Inference {
+            source_protocol: AiProtocol::OpenAiChat,
+            cli_key: GatewayCliKey::Kimi,
+        },
+        "/v1/responses" => MagpieCompatRouteKind::Inference {
+            source_protocol: AiProtocol::OpenAiResponses,
+            cli_key: GatewayCliKey::Grok,
+        },
+        "/v1/messages" => MagpieCompatRouteKind::Inference {
+            source_protocol: AiProtocol::AnthropicMessages,
+            cli_key: GatewayCliKey::Claude,
+        },
+        "/v1/magpie/quotas" => MagpieCompatRouteKind::Quotas,
+        "/v1/magpie/route" => MagpieCompatRouteKind::Route,
+        _ => return None,
+    };
+    Some(MagpieCompatRoute {
+        forwarded_path: path,
+        query,
+        kind,
     })
 }
 
@@ -461,8 +525,8 @@ mod tests {
     fn plugin_routes_cover_the_common_client_endpoints() {
         let models = match_plugin_route("/plugin/demo/v1/models").expect("openai models");
         assert_eq!(models.kind, PluginRouteKind::Models { gemini: false });
-        let gemini_models = match_plugin_route("/plugin/demo/v1beta/models?key=x")
-            .expect("gemini models");
+        let gemini_models =
+            match_plugin_route("/plugin/demo/v1beta/models?key=x").expect("gemini models");
         assert_eq!(gemini_models.kind, PluginRouteKind::Models { gemini: true });
         assert_eq!(gemini_models.query.as_deref(), Some("key=x"));
 
@@ -491,6 +555,61 @@ mod tests {
         }
 
         assert!(match_plugin_route("/plugin/demo/v1/messages/unknown").is_none());
+    }
+
+    #[test]
+    fn magpie_compat_routes_cover_the_root_surface() {
+        let models = match_magpie_compat_route("/v1/models?x=1").expect("models");
+        assert_eq!(models.kind, MagpieCompatRouteKind::Models);
+        assert_eq!(models.forwarded_path, "/v1/models");
+        assert_eq!(models.query.as_deref(), Some("x=1"));
+
+        for (path, protocol, cli_key) in [
+            (
+                "/v1/chat/completions",
+                AiProtocol::OpenAiChat,
+                GatewayCliKey::Kimi,
+            ),
+            (
+                "/v1/responses",
+                AiProtocol::OpenAiResponses,
+                GatewayCliKey::Grok,
+            ),
+            (
+                "/v1/messages",
+                AiProtocol::AnthropicMessages,
+                GatewayCliKey::Claude,
+            ),
+        ] {
+            assert_eq!(
+                match_magpie_compat_route(path).expect(path).kind,
+                MagpieCompatRouteKind::Inference {
+                    source_protocol: protocol,
+                    cli_key,
+                },
+                "{path}"
+            );
+        }
+
+        assert_eq!(
+            match_magpie_compat_route("/v1/magpie/quotas")
+                .expect("quotas")
+                .kind,
+            MagpieCompatRouteKind::Quotas
+        );
+        assert_eq!(
+            match_magpie_compat_route("/v1/magpie/route?session=fp-1")
+                .expect("route")
+                .query
+                .as_deref(),
+            Some("session=fp-1")
+        );
+
+        assert!(match_magpie_compat_route("/v1/responses/compact").is_none());
+        assert!(match_magpie_compat_route("/v1/messages/count_tokens").is_none());
+        assert!(match_magpie_compat_route("/openai/v1/models").is_none());
+        assert!(match_magpie_compat_route("/plugin/demo/v1/models").is_none());
+        assert!(match_magpie_compat_route("/v1").is_none());
     }
 
     #[test]
@@ -563,9 +682,8 @@ mod tests {
         assert_eq!(probe.agent_id, "antigravity_app");
         assert_eq!(probe.kind, AgentRouteKind::Probe);
 
-        let models =
-            match_agent_route("/agent/antigravity_app/v1/models?format=antigravity_app")
-                .expect("agent models");
+        let models = match_agent_route("/agent/antigravity_app/v1/models?format=antigravity_app")
+            .expect("agent models");
         assert_eq!(models.forwarded_path, "/v1/models");
         assert_eq!(models.query.as_deref(), Some("format=antigravity_app"));
         assert_eq!(models.kind, AgentRouteKind::Models);
@@ -580,10 +698,7 @@ mod tests {
         );
         let route = chat.into_gateway_route();
         assert_eq!(route.agent_id.as_deref(), Some("my_agent"));
-        assert_eq!(
-            route.source_protocol_override,
-            Some(AiProtocol::OpenAiChat)
-        );
+        assert_eq!(route.source_protocol_override, Some(AiProtocol::OpenAiChat));
         assert_eq!(route.identity_label(), "agent:my_agent");
         assert!(route.is_agent());
 
@@ -592,8 +707,7 @@ mod tests {
         assert_eq!(native.identity_label(), GatewayCliKey::Kimi.as_str());
         assert!(!native.is_agent());
 
-        let messages =
-            match_agent_route("/agent/my_agent/v1/messages").expect("agent messages");
+        let messages = match_agent_route("/agent/my_agent/v1/messages").expect("agent messages");
         assert!(matches!(
             messages.kind,
             AgentRouteKind::Inference {

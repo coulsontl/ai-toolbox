@@ -891,6 +891,16 @@ pub fn select_plugin_account_with_session(
     session_key: Option<&str>,
 ) -> String {
     let candidates = enabled_accounts(manager, &reference.provider_id).unwrap_or_default();
+    // An explicitly pinned Single account is authoritative: the caller (a
+    // Magpie root request naming `X-Magpie-Account`) chose it, so a stale
+    // quota snapshot must not silently move the request to another account.
+    if reference.account_strategy == PluginAccountStrategy::Single {
+        if let Some(pinned) = reference.account_key.as_deref() {
+            if candidates.iter().any(|candidate| candidate == pinned) {
+                return pinned.to_string();
+            }
+        }
+    }
     let selectable = preferred_account_candidates(
         manager.db(),
         &reference.provider_id,
@@ -1294,14 +1304,20 @@ fn session_from_headers(headers: &HeaderMap) -> Option<&str> {
 
 /// Request headers forwarded to the host. Inbound placeholder credentials are
 /// dropped: the host injects the signed-in account's real key itself, and a
-/// stale gateway placeholder must never overwrite it.
+/// stale gateway placeholder must never overwrite it. `x-magpie-account` and
+/// the process-local `x-ai-toolbox-host-token` are gateway directives, never
+/// upstream headers, so plugin code must not see them either.
 fn header_map_to_json(headers: &HeaderMap) -> Value {
     let mut object = JsonMap::new();
     for (name, value) in headers {
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "authorization" | "x-api-key" | "x-goog-api-key"
+            "authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+                | "x-magpie-account"
+                | "x-ai-toolbox-host-token"
         ) {
             continue;
         }
@@ -1414,12 +1430,17 @@ mod tests {
             "x-goog-api-key",
             HeaderValue::from_static("gemini-placeholder"),
         );
+        headers.insert(
+            "x-ai-toolbox-host-token",
+            HeaderValue::from_static("process-local"),
+        );
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
 
         let value = header_map_to_json(&headers);
         assert!(value.get("authorization").is_none());
         assert!(value.get("x-api-key").is_none());
         assert!(value.get("x-goog-api-key").is_none());
+        assert!(value.get("x-ai-toolbox-host-token").is_none());
         assert_eq!(value["anthropic-version"], "2023-06-01");
     }
 

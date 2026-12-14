@@ -156,6 +156,12 @@ const PluginsPage: React.FC = () => {
   const mountedKeysRef = React.useRef(new Set<string>());
   const recycleTimersRef = React.useRef(new Map<string, number>());
   const actionSeqRef = React.useRef(0);
+  // Event listeners outlive a render; they read mounted pages through this ref
+  // so a `plugins-changed` callback never sees a stale list.
+  const mountedPagesRef = React.useRef<MountedPageEntry[]>(mountedPages);
+  React.useLayoutEffect(() => {
+    mountedPagesRef.current = mountedPages;
+  }, [mountedPages]);
 
   React.useEffect(() => {
     window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
@@ -375,6 +381,17 @@ const PluginsPage: React.FC = () => {
       )));
     }
   }, []);
+
+  // Options such as `page.service.option` (the loopback port) make the backend
+  // revoke the old page tokens and restart the host. Mounted service frames
+  // must open a fresh session or they keep loading a dead URL.
+  const refreshServicePageSessions = React.useCallback((pluginId: string) => {
+    for (const entry of mountedPagesRef.current) {
+      if (entry.page.pluginId !== pluginId) continue;
+      if (!entry.page.servicePort && !entry.page.serviceOption) continue;
+      void openPageSession(entry.page);
+    }
+  }, [openPageSession]);
 
   // Mount the page the route names, and refresh its metadata when the
   // installed record changes. A page recycled after being hidden remounts
@@ -673,7 +690,12 @@ const PluginsPage: React.FC = () => {
       void refreshAfterPluginUpdate();
     }));
     // Install / enable / disable / uninstall from the desktop or Control API.
-    subscribe(listen<{ id?: string | null }>('plugins-changed', () => {
+    subscribe(listen<{ id?: string | null }>('plugins-changed', (event) => {
+      const pluginId = event.payload?.id;
+      if (typeof pluginId === 'string' && pluginId) {
+        // Control API option writes also revoke service page tokens.
+        refreshServicePageSessions(pluginId);
+      }
       void refreshAfterPluginUpdate();
     }));
     // Scheduled-task mutations carry scriptId/taskId/status; the task page is
@@ -714,7 +736,12 @@ const PluginsPage: React.FC = () => {
         stop();
       }
     };
-  }, [refreshAfterPluginUpdate, refreshApiKeysCount, refreshTaskCount]);
+  }, [
+    refreshAfterPluginUpdate,
+    refreshApiKeysCount,
+    refreshServicePageSessions,
+    refreshTaskCount,
+  ]);
 
   const handleBunClick = async () => {
     if (bunStatus?.available || bunStatus?.downloading) {
@@ -770,6 +797,7 @@ const PluginsPage: React.FC = () => {
       current.map((plugin) => (plugin.id === record.id ? record : plugin)),
     );
     setOptionsTarget(null);
+    refreshServicePageSessions(record.id);
   };
 
   const handlePageOptionsChanged = (
@@ -781,6 +809,7 @@ const PluginsPage: React.FC = () => {
         plugin.id === pluginId ? { ...plugin, options: nextOptions } : plugin
       )),
     );
+    refreshServicePageSessions(pluginId);
   };
 
   const providerActions = React.useMemo(

@@ -40,14 +40,15 @@ use super::providers::{
 };
 use super::rectifier::*;
 use super::routes::{
-    build_target_url, match_agent_route, match_gateway_route, match_plugin_route,
-    split_request_target, AgentRoute, AgentRouteKind, GatewayRoute, PluginRoute, PluginRouteKind,
+    build_target_url, match_agent_route, match_gateway_route, match_magpie_compat_route,
+    match_plugin_route, split_request_target, AgentRoute, AgentRouteKind, GatewayRoute,
+    MagpieCompatRoute, MagpieCompatRouteKind, PluginRoute, PluginRouteKind,
 };
 use super::side_stores::{
     record_gemini_sse_stream, record_responses_sse_stream, GeminiShadowSessionKey,
 };
 use super::{cache_injector, thinking_budget};
-use super::{GatewayRuntimeContext, ProviderCandidates};
+use super::{GatewayRuntimeContext, MagpieSessionRoute, ProviderCandidates};
 use crate::coding::proxy_gateway::model_health::{self, GatewayFailureKind};
 use crate::coding::proxy_gateway::privacy::{PrivacyRequest, PrivacySkip};
 use crate::coding::proxy_gateway::transformer::{
@@ -1772,6 +1773,17 @@ async fn route_request_with_options_inner(
         return response;
     }
 
+    // Magpie's own gateway serves the catalog, quota labels, route lookups and
+    // the three inference protocols at the root. These routes are plugin /
+    // custom-channel-only and carry the same authentication and remote-access
+    // rules as `/plugin/*`; they must be dispatched before the blanket
+    // loopback-only rejection below.
+    if let Some(magpie_route) = match_magpie_compat_route(&request.path) {
+        let response = route_magpie_compat_request(request, context, &magpie_route, options).await;
+        context.notify_privacy_masked(&response);
+        return response;
+    }
+
     // Non-local connections may only reach `/health` and the authenticated
     // `/plugin/*` routes. Every provider route is loopback-only: it forwards
     // to a stored vendor credential and must never be exposed to the LAN.
@@ -2432,6 +2444,12 @@ fn authenticate_plugin_api_key(
     let Some(manager) = context.plugin_manager.as_ref() else {
         return Ok(None);
     };
+    // A Magpie page service runs inside the Bun host this process started. It
+    // may skip the key check only on the root surface, only over loopback,
+    // and only when it did not present a user key of its own.
+    if plugin_route.allow_gateway_host_token && is_trusted_gateway_host_request(request, options) {
+        return Ok(None);
+    }
     let auth_key = match manager
         .api_keys()
         .authenticate(&request.headers, plugin_route.query.as_deref())
@@ -2746,6 +2764,705 @@ async fn route_plugin_request(
                 }
             }
             response
+        }
+    }
+}
+
+// ---- Magpie-compatible root routes -----------------------------------------
+
+const MAGPIE_ROUTE_NAME: &str = "magpie";
+
+fn magpie_error_response(
+    status: u16,
+    error: &str,
+    message: &str,
+    cli_key: Option<GatewayCliKey>,
+) -> DebugHttpResponse {
+    let mut response = json_response(
+        status,
+        status_text_for(status),
+        json!({ "error": error, "message": message }),
+        MAGPIE_ROUTE_NAME,
+        None,
+        message,
+    );
+    response.error_category = Some(error.to_string());
+    response.cli_key = cli_key;
+    response
+}
+
+fn magpie_method_not_allowed(allowed: &str) -> DebugHttpResponse {
+    magpie_error_response(
+        405,
+        "method_not_allowed",
+        &format!("This Magpie endpoint only accepts {allowed}."),
+        None,
+    )
+}
+
+/// Whether a loopback request comes from the Bun host this process started.
+///
+/// The host token is a local-only stand-in for a user key: it is accepted
+/// only over loopback, only when the caller did not present an explicit user
+/// key (that key must keep its channel and IP scope), and only when it matches
+/// the process-local secret. Non-local peers never qualify, so the token can
+/// never be replayed from the LAN.
+fn is_trusted_gateway_host_request(
+    request: &DebugHttpRequest,
+    options: &GatewayRequestOptions,
+) -> bool {
+    if !options.is_loopback_peer {
+        return false;
+    }
+    let Some(token) = header_value_ci(&request.headers, "x-ai-toolbox-host-token") else {
+        return false;
+    };
+    if !crate::plugins::verify_gateway_host_token(token.trim()) {
+        return false;
+    }
+    let (_, query) = split_request_target(&request.path);
+    crate::plugins::api_keys::runtime::extract_api_key_from_request(
+        &request.headers,
+        query.as_deref(),
+    )
+    .is_none()
+}
+
+/// Authenticate one Magpie root request with the same rules `/plugin/*`
+/// applies: non-local peers need authentication enabled and to pass the
+/// global allowlist, every request needs a valid key while authentication is
+/// on, and a key's own IP allowlist binds non-local peers.
+///
+/// The one exception is the in-process Bun host serving a plugin page: see
+/// [`is_trusted_gateway_host_request`]. It requires loopback, the internal
+/// token, and no explicit user key.
+fn authorize_magpie_compat_request(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    options: &GatewayRequestOptions,
+) -> Result<Option<AuthenticatedApiKey>, DebugHttpResponse> {
+    if !options.is_loopback_peer {
+        let Some(manager) = context.plugin_manager.as_ref() else {
+            return Err(magpie_error_response(
+                403,
+                "remote_auth_required",
+                "Non-local connections require plugin API key authentication, but the plugin runtime is not available.",
+                None,
+            ));
+        };
+        let api_keys = manager.api_keys();
+        if !api_keys.auth_enabled() {
+            return Err(magpie_error_response(
+                403,
+                "remote_auth_required",
+                "Enable plugin API key authentication before allowing non-local connections.",
+                None,
+            ));
+        }
+        if !api_keys.allows_global_peer(options.peer_ip) {
+            return Err(magpie_error_response(
+                403,
+                "api_key_ip_forbidden",
+                "This source address is not allowed to use the plugin gateway.",
+                None,
+            ));
+        }
+    }
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Ok(None);
+    };
+    if is_trusted_gateway_host_request(request, options) {
+        return Ok(None);
+    }
+    let (_, query) = split_request_target(&request.path);
+    let auth_key = manager
+        .api_keys()
+        .authenticate(&request.headers, query.as_deref())
+        .map_err(|_| {
+            magpie_error_response(
+                401,
+                "invalid_api_key",
+                "A valid plugin API key is required for this endpoint.",
+                None,
+            )
+        })?;
+    if !options.is_loopback_peer {
+        if let Some(key) = auth_key.as_ref() {
+            if !key.allowed_ips.is_empty() && !options.peer_ip.is_some_and(|ip| key.allows_ip(ip)) {
+                return Err(magpie_error_response(
+                    403,
+                    "api_key_ip_forbidden",
+                    "This API key is not allowed to connect from this IP address.",
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(auth_key)
+}
+
+fn magpie_native_endpoint_path(protocol: AiProtocol) -> Option<&'static str> {
+    match protocol {
+        AiProtocol::OpenAiChat => Some("/v1/chat/completions"),
+        AiProtocol::OpenAiResponses => Some("/v1/responses"),
+        AiProtocol::AnthropicMessages => Some("/v1/messages"),
+        // Magpie's root inference surface does not serve Gemini's
+        // `:generateContent` paths.
+        AiProtocol::GeminiNative => None,
+    }
+}
+
+fn push_native_endpoint(endpoints: &mut Vec<String>, path: &str) {
+    if !endpoints.iter().any(|existing| existing == path) {
+        endpoints.push(path.to_string());
+    }
+}
+
+fn magpie_plugin_model_item(provider_id: &str, model: &PluginModelInfo) -> Value {
+    let display_name = if model.name.trim().is_empty() {
+        model.id.as_str()
+    } else {
+        model.name.trim()
+    };
+    let outputs = if model.outputs.is_empty() {
+        vec!["text".to_string()]
+    } else {
+        model.outputs.clone()
+    };
+    let mut native_endpoints = Vec::new();
+    for npm in std::iter::once(model.npm.as_str()).chain(model.also.iter().map(String::as_str)) {
+        if let Some(protocol) = gateway_bridge::npm_to_ai_protocol(npm) {
+            if let Some(path) = magpie_native_endpoint_path(protocol) {
+                push_native_endpoint(&mut native_endpoints, path);
+            }
+        }
+    }
+    json!({
+        "id": format!("{provider_id}/{}", model.id),
+        "object": "model",
+        "created": 0,
+        "owned_by": provider_id,
+        "name": display_name,
+        "display_name": display_name,
+        "type": "chat",
+        "modalities": { "output": outputs },
+        "native_endpoints": native_endpoints,
+        "reasoning_levels": [],
+    })
+}
+
+fn magpie_custom_channel_native_endpoints(
+    record: &custom_channels::CustomChannelRecord,
+) -> Vec<String> {
+    let effective = custom_channels::resolve_effective_endpoints(
+        &record.protocol,
+        &record.base_url,
+        &record.endpoints,
+    );
+    let mut native_endpoints = Vec::new();
+    for endpoint in effective {
+        let override_path = endpoint.path.trim();
+        if !override_path.is_empty() {
+            push_native_endpoint(&mut native_endpoints, override_path);
+            continue;
+        }
+        if let Some(protocol) = custom_channels::protocol_ai_protocol(&endpoint.protocol) {
+            if let Some(path) = magpie_native_endpoint_path(protocol) {
+                push_native_endpoint(&mut native_endpoints, path);
+            }
+        }
+    }
+    native_endpoints
+}
+
+fn magpie_custom_channel_model_item(
+    record: &custom_channels::CustomChannelRecord,
+    model: &custom_channels::CustomChannelModel,
+) -> Value {
+    let display_name = if model.name.trim().is_empty() {
+        model.id.as_str()
+    } else {
+        model.name.trim()
+    };
+    json!({
+        "id": format!("{}/{}", record.id, model.id),
+        "object": "model",
+        "created": 0,
+        "owned_by": record.id,
+        "name": display_name,
+        "display_name": display_name,
+        "type": "chat",
+        "modalities": { "output": ["text"] },
+        "native_endpoints": magpie_custom_channel_native_endpoints(record),
+        "reasoning_levels": [],
+    })
+}
+
+/// The aggregated `GET/HEAD /v1/models` catalog.
+///
+/// Plugin channels are listed from the host's cached provider listing; an
+/// account-backed channel is only offered while it has an enabled local
+/// account. Custom channels come from SQLite and need no Bun runtime. Both are
+/// filtered by an API key's channel allowlist.
+async fn route_magpie_models_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return magpie_method_not_allowed("GET and HEAD");
+    }
+    let auth_key = match authorize_magpie_compat_request(context, request, options) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+
+    let mut data = Vec::new();
+    if let Some(manager) = context.plugin_manager.as_ref() {
+        let (providers_with_accounts, providers_with_enabled_accounts) =
+            match gateway_bridge::list_account_summaries(manager) {
+                Ok(accounts) => {
+                    let mut with_accounts = HashSet::new();
+                    let mut with_enabled = HashSet::new();
+                    for account in accounts {
+                        with_accounts.insert(account.provider.clone());
+                        if account.enabled {
+                            with_enabled.insert(account.provider.clone());
+                        }
+                    }
+                    (with_accounts, with_enabled)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "[proxy-gateway] Magpie model catalog could not read plugin accounts: {error}"
+                    );
+                    (HashSet::new(), HashSet::new())
+                }
+            };
+        match gateway_bridge::list_plugin_provider_rows(manager, false).await {
+            Ok(rows) => {
+                for row in rows {
+                    if auth_key
+                        .as_ref()
+                        .is_some_and(|key| !key.allows_channel(&row.id))
+                    {
+                        continue;
+                    }
+                    if providers_with_accounts.contains(&row.id)
+                        && !providers_with_enabled_accounts.contains(&row.id)
+                    {
+                        continue;
+                    }
+                    for model in row
+                        .models
+                        .iter()
+                        .filter(|model| gateway_bridge::model_supports_chat(model))
+                    {
+                        data.push(magpie_plugin_model_item(&row.id, model));
+                    }
+                }
+            }
+            Err(error) => {
+                // A failed host listing must not hide custom channels; the
+                // page still gets everything else it can use.
+                log::warn!(
+                    "[proxy-gateway] Magpie model catalog could not list plugin providers: {error}"
+                );
+            }
+        }
+    }
+    if let Some(db) = context.db.as_ref() {
+        match custom_channels::list_custom_channel_records(db) {
+            Ok(records) => {
+                for record in records.into_iter().filter(|record| record.enabled) {
+                    if auth_key
+                        .as_ref()
+                        .is_some_and(|key| !key.allows_channel(&record.id))
+                    {
+                        continue;
+                    }
+                    for model in &record.models {
+                        data.push(magpie_custom_channel_model_item(&record, model));
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "[proxy-gateway] Magpie model catalog could not list custom channels: {error}"
+                );
+            }
+        }
+    }
+
+    let mut response = json_response(
+        200,
+        "OK",
+        json!({ "object": "list", "data": data }),
+        MAGPIE_ROUTE_NAME,
+        None,
+        "Magpie-compatible aggregated model catalog",
+    );
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
+    }
+    response
+}
+
+/// `GET/HEAD /v1/magpie/quotas`: enabled local subscription accounts.
+///
+/// This is a local read of `plugin-auth.json` plus the account metadata table.
+/// It never asks a vendor for a fresh reading and never starts the Bun host, so
+/// opening a page that shows the account list costs nothing upstream.
+fn route_magpie_quotas_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return magpie_method_not_allowed("GET and HEAD");
+    }
+    let auth_key = match authorize_magpie_compat_request(context, request, options) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let accounts = match context.plugin_manager.as_ref() {
+        Some(manager) => match gateway_bridge::list_account_summaries(manager) {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                return magpie_error_response(
+                    502,
+                    "accounts_unavailable",
+                    &format!("Failed to read the local plugin accounts: {error}"),
+                    None,
+                );
+            }
+        },
+        None => Vec::new(),
+    };
+    let data = accounts
+        .into_iter()
+        .filter(|account| account.enabled)
+        .filter(|account| {
+            auth_key
+                .as_ref()
+                .is_none_or(|key| key.allows_channel(&account.provider))
+        })
+        .map(|account| {
+            json!({
+                "provider": account.provider,
+                "user": account.account,
+                "alias": account.display_name,
+                "kind": "subscription",
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut response = json_response(
+        200,
+        "OK",
+        json!({ "data": data }),
+        MAGPIE_ROUTE_NAME,
+        None,
+        "Magpie-compatible local subscription account list",
+    );
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
+    }
+    response
+}
+
+/// The `session` query parameter, decoded.
+fn magpie_query_param(query: Option<&str>, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(query?.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// `GET/HEAD /v1/magpie/route?session=...`: the route one session took.
+fn route_magpie_session_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return magpie_method_not_allowed("GET and HEAD");
+    }
+    if let Err(response) = authorize_magpie_compat_request(context, request, options) {
+        return response;
+    }
+    let (_, query) = split_request_target(&request.path);
+    let Some(session) = magpie_query_param(query.as_deref(), "session") else {
+        return magpie_error_response(
+            400,
+            "invalid_session",
+            "The 'session' query parameter is required.",
+            None,
+        );
+    };
+    let Some(route) = context.magpie_session_route(&session) else {
+        return magpie_error_response(
+            404,
+            "route_not_found",
+            "No route was recorded for this session.",
+            None,
+        );
+    };
+    let mut route_value = json!({
+        "provider": route.provider,
+        "model": route.model,
+    });
+    if let Some(account) = route.account {
+        route_value["account"] = Value::String(account);
+    }
+    let mut response = json_response(
+        200,
+        "OK",
+        json!({ "route": route_value }),
+        MAGPIE_ROUTE_NAME,
+        None,
+        "Magpie-compatible session route lookup",
+    );
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
+    }
+    response
+}
+
+/// Split the Magpie `<provider>/<model>` body field.
+///
+/// The first `/` separates the provider; the model id keeps any further `/`.
+/// A missing or empty side and the built-in `group` router are invalid: this
+/// surface never resolves a route group.
+fn split_magpie_model(body: &[u8]) -> Option<(String, String)> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let model = value.get("model")?.as_str()?.trim();
+    let (provider_id, model_id) = model.split_once('/')?;
+    let provider_id = provider_id.trim();
+    let model_id = model_id.trim();
+    if provider_id.is_empty()
+        || model_id.is_empty()
+        || provider_id == "group"
+        || provider_id.eq_ignore_ascii_case("model-router")
+    {
+        return None;
+    }
+    Some((provider_id.to_string(), model_id.to_string()))
+}
+
+/// Replace the body's composite model with the plugin provider's own model id.
+fn rewrite_magpie_model(body: &[u8], model_id: &str) -> Option<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    value
+        .as_object_mut()?
+        .insert("model".to_string(), Value::String(model_id.to_string()));
+    serde_json::to_vec(&value).ok()
+}
+
+fn magpie_session_header(request: &DebugHttpRequest) -> Option<String> {
+    header_value_ci(&request.headers, "x-magpie-session")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn find_magpie_account(
+    accounts: &[crate::plugins::bun_host::auth::PluginAccountSummary],
+    selector: &str,
+) -> Option<String> {
+    let matches = |account: &crate::plugins::bun_host::auth::PluginAccountSummary,
+                   ignore_case: bool| {
+        [
+            &account.account,
+            &account.user,
+            &account.email,
+            &account.display_name,
+        ]
+        .into_iter()
+        .any(|value| {
+            let value = value.trim();
+            if value.is_empty() {
+                return false;
+            }
+            if ignore_case {
+                value.eq_ignore_ascii_case(selector)
+            } else {
+                value == selector
+            }
+        })
+    };
+    accounts
+        .iter()
+        .find(|account| matches(account, false))
+        .or_else(|| accounts.iter().find(|account| matches(account, true)))
+        .map(|account| account.account.clone())
+}
+
+/// Resolve `X-Magpie-Account` to one enabled local account key.
+///
+/// A provider with no enabled local account list (keyless, custom channel or
+/// no plugin runtime) ignores the selector. A provider that does have accounts
+/// but no match is a `404`: silently using another account would betray the
+/// caller's explicit choice.
+fn resolve_magpie_account(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    provider_id: &str,
+    cli_key: GatewayCliKey,
+) -> Result<Option<String>, DebugHttpResponse> {
+    let Some(raw) = header_value_ci(&request.headers, "x-magpie-account") else {
+        return Ok(None);
+    };
+    let selector = percent_decode(raw).trim().to_string();
+    if selector.is_empty() {
+        return Ok(None);
+    }
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Ok(None);
+    };
+    let accounts = gateway_bridge::list_account_summaries(manager).unwrap_or_default();
+    let provider_accounts = accounts
+        .into_iter()
+        .filter(|account| account.enabled && account.provider == provider_id)
+        .collect::<Vec<_>>();
+    if provider_accounts.is_empty() {
+        return Ok(None);
+    }
+    match find_magpie_account(&provider_accounts, &selector) {
+        Some(account) => Ok(Some(account)),
+        None => Err(magpie_error_response(
+            404,
+            "account_not_found",
+            &format!(
+                "No enabled account of provider '{provider_id}' matches the requested X-Magpie-Account."
+            ),
+            Some(cli_key),
+        )),
+    }
+}
+
+fn attach_magpie_route_headers(response: &mut DebugHttpResponse, provider_id: &str, model: &str) {
+    for (name, value) in [
+        ("X-Magpie-Provider", provider_id),
+        ("X-Magpie-Model", model),
+    ] {
+        response
+            .headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        response.headers.push((name.to_string(), value.to_string()));
+    }
+}
+
+/// The three root inference protocols.
+///
+/// The request model is `<provider>/<model>`; after splitting, the body is
+/// rewritten to the provider's own model id and the entire `/plugin/*`
+/// pipeline (authentication, channel checks, conversion, account routing,
+/// logging) runs unchanged.
+async fn route_magpie_inference_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    magpie_route: &MagpieCompatRoute,
+    source_protocol: AiProtocol,
+    cli_key: GatewayCliKey,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    if request.method != "POST" {
+        let mut response = magpie_method_not_allowed("POST");
+        response.cli_key = Some(cli_key);
+        return response;
+    }
+    let Some((provider_id, model_id)) = split_magpie_model(&request.body) else {
+        let mut response = magpie_error_response(
+            400,
+            "invalid_model",
+            "The request body must name a model as '<provider>/<model>'.",
+            Some(cli_key),
+        );
+        response.error_category = Some("invalid_model".to_string());
+        return response;
+    };
+    let pinned_account = match resolve_magpie_account(context, request, &provider_id, cli_key) {
+        Ok(account) => account,
+        Err(response) => return response,
+    };
+    let Some(rewritten_body) = rewrite_magpie_model(&request.body, &model_id) else {
+        return magpie_error_response(
+            400,
+            "invalid_model",
+            "The request body must be a JSON object naming a model.",
+            Some(cli_key),
+        );
+    };
+    let rewritten_request = DebugHttpRequest {
+        id: request.id,
+        method: request.method.clone(),
+        path: request.path.clone(),
+        headers: request.headers.clone(),
+        body: rewritten_body,
+    };
+    let plugin_route = PluginRoute {
+        provider_id: provider_id.clone(),
+        forwarded_path: magpie_route.forwarded_path.clone(),
+        query: magpie_route.query.clone(),
+        kind: PluginRouteKind::Inference {
+            source_protocol,
+            cli_key,
+        },
+        account_key: pinned_account,
+        allow_gateway_host_token: true,
+    };
+    let mut response =
+        route_plugin_request(&rewritten_request, context, &plugin_route, options).await;
+    // Root inference is its own surface even though it reuses the plugin
+    // pipeline; live rows and the persisted summary must agree with it.
+    response.route_name = MAGPIE_ROUTE_NAME.to_string();
+
+    // The page plugin compares both headers with the composite model it sent;
+    // echoing the vendor-mapped id would look like a provider/model mismatch.
+    let composite_model = format!("{provider_id}/{model_id}");
+    attach_magpie_route_headers(&mut response, &provider_id, &composite_model);
+    if let Some(session) = magpie_session_header(request) {
+        context.record_magpie_session_route(
+            &session,
+            MagpieSessionRoute {
+                provider: provider_id,
+                model: composite_model,
+                account: response.plugin_account.clone(),
+            },
+        );
+    }
+    response
+}
+
+/// Dispatch one Magpie-compatible root request.
+async fn route_magpie_compat_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    magpie_route: &MagpieCompatRoute,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    match magpie_route.kind {
+        MagpieCompatRouteKind::Models => {
+            route_magpie_models_request(request, context, options).await
+        }
+        MagpieCompatRouteKind::Quotas => route_magpie_quotas_request(request, context, options),
+        MagpieCompatRouteKind::Route => route_magpie_session_request(request, context, options),
+        MagpieCompatRouteKind::Inference {
+            source_protocol,
+            cli_key,
+        } => {
+            route_magpie_inference_request(
+                request,
+                context,
+                magpie_route,
+                source_protocol,
+                cli_key,
+                options,
+            )
+            .await
         }
     }
 }
@@ -3383,8 +4100,14 @@ async fn forward_plugin_inference(
         plugin_provider: Some(PluginProviderRef {
             plugin_spec: endpoint.plugin_spec.clone(),
             provider_id: endpoint.provider_id.clone(),
-            account_key: None,
-            account_strategy: PluginAccountStrategy::AutoRotate,
+            account_key: plugin_route.account_key.clone(),
+            // A Magpie root request that named an account never rotates away
+            // from it, not even on 401/429.
+            account_strategy: if plugin_route.account_key.is_some() {
+                PluginAccountStrategy::Single
+            } else {
+                PluginAccountStrategy::AutoRotate
+            },
         }),
     };
 
@@ -3701,16 +4424,13 @@ async fn forward_model_router_targets(
     // conditions. Keep the condition verdict separately so an empty chain can
     // distinguish "no channel fits this request" (503) from "the key may not
     // use any fitting channel" (403).
-    let any_enabled_matches_conditions =
-        route_record.targets.iter().any(|target| {
-            target.enabled
-                && match condition_context.as_mut() {
-                    Some(eval_context) => {
-                        matches_target_when(target.when.as_ref(), eval_context)
-                    }
-                    None => true,
-                }
-        });
+    let any_enabled_matches_conditions = route_record.targets.iter().any(|target| {
+        target.enabled
+            && match condition_context.as_mut() {
+                Some(eval_context) => matches_target_when(target.when.as_ref(), eval_context),
+                None => true,
+            }
+    });
     let targets = manager.model_router().select_targets_matching(
         &route_record,
         &policy,
@@ -3718,9 +4438,7 @@ async fn forward_model_router_targets(
         |target| {
             auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
                 && match condition_context.as_mut() {
-                    Some(eval_context) => {
-                        matches_target_when(target.when.as_ref(), eval_context)
-                    }
+                    Some(eval_context) => matches_target_when(target.when.as_ref(), eval_context),
                     None => true,
                 }
         },
@@ -19672,6 +20390,10 @@ fn should_skip_forwarded_request_header(name: &str) -> bool {
         "x-api-key",
         "x-goog-api-key",
         "x-goog-api-client",
+        // Magpie / AI Toolbox routing directives, never vendor headers.
+        "x-magpie-account",
+        "x-magpie-session",
+        "x-ai-toolbox-host-token",
     ]
     .iter()
     .any(|skip| name.eq_ignore_ascii_case(skip))
@@ -34889,6 +35611,878 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .is_none(),
             "a masked candidate must keep the original route"
         );
+    }
+
+    // ---- Magpie-compatible root routes ------------------------------------
+
+    fn magpie_provider_row(
+        id: &str,
+        models: Vec<PluginModelInfo>,
+        accounts: Vec<String>,
+    ) -> crate::plugins::gateway_bridge::PluginProviderRow {
+        crate::plugins::gateway_bridge::PluginProviderRow {
+            id: id.to_string(),
+            spec: format!("@{id}/test-plugin"),
+            name: format!("Provider {id}"),
+            api: String::new(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models,
+            accounts,
+            ..Default::default()
+        }
+    }
+
+    fn magpie_model(
+        id: &str,
+        npm: &str,
+        also: &[&str],
+        outputs: &[&str],
+        outputs_said: bool,
+    ) -> PluginModelInfo {
+        PluginModelInfo {
+            id: id.to_string(),
+            name: format!("{id} display"),
+            npm: npm.to_string(),
+            url: String::new(),
+            api_id: String::new(),
+            also: also.iter().map(|value| value.to_string()).collect(),
+            outputs: outputs.iter().map(|value| value.to_string()).collect(),
+            outputs_said,
+        }
+    }
+
+    fn magpie_test_manager(
+        db: &SqliteDbState,
+        root: &tempfile::TempDir,
+    ) -> crate::plugins::PluginManagerState {
+        crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"))
+    }
+
+    fn write_magpie_auth_file(manager: &crate::plugins::PluginManager) {
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            json!({
+                "demo": {
+                    "type": "oauth",
+                    "access": "secret-access-token",
+                    "refresh": "secret-refresh-token",
+                    "user": "北冥"
+                },
+                "demo#2": {
+                    "type": "oauth",
+                    "access": "secret-access-2",
+                    "email": "Second@Example.com",
+                    "user": "second"
+                },
+                "demo#3": {
+                    "type": "api",
+                    "key": "secret-api-key"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn seed_magpie_account_metas(db: &SqliteDbState) {
+        use crate::plugins::types::PluginAccountMetaRecord;
+
+        for (id, display_name, enabled) in [
+            ("demo", "主账号", true),
+            ("demo#2", "备用账号", true),
+            ("demo#3", "", false),
+        ] {
+            crate::plugins::store::upsert_account_meta(
+                db,
+                &PluginAccountMetaRecord {
+                    id: id.to_string(),
+                    plugin_id: "demo-plugin".to_string(),
+                    provider_id: "demo".to_string(),
+                    display_name: display_name.to_string(),
+                    enabled,
+                    ..PluginAccountMetaRecord::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    fn response_header<'a>(response: &'a DebugHttpResponse, name: &str) -> Option<&'a str> {
+        response
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[tokio::test]
+    async fn magpie_model_catalog_aggregates_plugin_and_custom_channels() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![magpie_provider_row(
+                "demo",
+                vec![
+                    magpie_model(
+                        "chat-model",
+                        "@ai-sdk/openai-compatible",
+                        &["@ai-sdk/anthropic"],
+                        &["text"],
+                        true,
+                    ),
+                    magpie_model(
+                        "image-model",
+                        "@ai-sdk/openai-compatible",
+                        &[],
+                        &["image"],
+                        true,
+                    ),
+                ],
+                Vec::new(),
+            )]);
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            "https://custom.example",
+            "custom-model",
+            "",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        let response = route_magpie_models_request(
+            &request_with_method("GET", "/v1/models"),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["object"], "list");
+        let data = body["data"].as_array().unwrap();
+        let ids = data
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"demo/chat-model"), "{ids:?}");
+        let custom_model_id = format!("{channel_id}/custom-model");
+        assert!(ids.contains(&custom_model_id.as_str()), "{ids:?}");
+        assert!(!ids.contains(&"demo/image-model"), "{ids:?}");
+
+        let plugin_model = data
+            .iter()
+            .find(|model| model["id"] == "demo/chat-model")
+            .unwrap();
+        assert_eq!(plugin_model["object"], "model");
+        assert_eq!(plugin_model["created"], 0);
+        assert_eq!(plugin_model["owned_by"], "demo");
+        assert_eq!(plugin_model["name"], "chat-model display");
+        assert_eq!(plugin_model["display_name"], "chat-model display");
+        assert_eq!(plugin_model["type"], "chat");
+        assert_eq!(plugin_model["modalities"]["output"], json!(["text"]));
+        assert_eq!(
+            plugin_model["native_endpoints"],
+            json!(["/v1/chat/completions", "/v1/messages"])
+        );
+        assert_eq!(plugin_model["reasoning_levels"], json!([]));
+
+        let custom_model = data
+            .iter()
+            .find(|model| model["id"] == custom_model_id.as_str())
+            .unwrap();
+        assert_eq!(custom_model["owned_by"], channel_id);
+        assert_eq!(
+            custom_model["native_endpoints"],
+            json!(["/v1/chat/completions"])
+        );
+
+        let head = route_magpie_models_request(
+            &request_with_method("HEAD", "/v1/models"),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(head.status_code, 200);
+        assert!(head.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn magpie_model_catalog_skips_account_backed_channels_without_enabled_accounts() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        write_magpie_auth_file(&manager);
+        seed_magpie_account_metas(&db);
+        manager.gateway().seed_provider_rows_for_test(vec![
+            magpie_provider_row(
+                "demo",
+                vec![magpie_model("m", "", &[], &[], false)],
+                vec!["demo".to_string(), "demo#2".to_string()],
+            ),
+            magpie_provider_row(
+                "other",
+                vec![magpie_model("n", "", &[], &[], false)],
+                Vec::new(),
+            ),
+        ]);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+
+        let response = route_magpie_models_request(
+            &request_with_method("GET", "/v1/models"),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let ids = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"demo/m".to_string()), "{ids:?}");
+        assert!(ids.contains(&"other/n".to_string()), "{ids:?}");
+
+        // Disable every account of `demo`: its models disappear while the
+        // keyless `other` channel stays.
+        crate::plugins::store::upsert_account_meta(
+            &db,
+            &crate::plugins::types::PluginAccountMetaRecord {
+                id: "demo".to_string(),
+                plugin_id: "demo-plugin".to_string(),
+                provider_id: "demo".to_string(),
+                enabled: false,
+                ..crate::plugins::types::PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        crate::plugins::store::upsert_account_meta(
+            &db,
+            &crate::plugins::types::PluginAccountMetaRecord {
+                id: "demo#2".to_string(),
+                plugin_id: "demo-plugin".to_string(),
+                provider_id: "demo".to_string(),
+                enabled: false,
+                ..crate::plugins::types::PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        let response = route_magpie_models_request(
+            &request_with_method("GET", "/v1/models"),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let ids = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(!ids.contains(&"demo/m".to_string()), "{ids:?}");
+        assert!(ids.contains(&"other/n".to_string()), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn magpie_model_catalog_obeys_api_key_channel_scope() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![magpie_provider_row(
+                "open",
+                vec![magpie_model("m", "", &[], &[], false)],
+                Vec::new(),
+            )]);
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).unwrap();
+        let (_, secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "catalog key".to_string(),
+                allowed_channel_ids: Some(vec!["open".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        let unauthorized = route_magpie_models_request(
+            &request_with_method("GET", "/v1/models"),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(unauthorized.status_code, 401);
+        let unauthorized_body: Value = serde_json::from_slice(&unauthorized.body).unwrap();
+        assert_eq!(unauthorized_body["error"], "invalid_api_key");
+
+        let mut request = request_with_method("GET", "/v1/models");
+        request
+            .headers
+            .push(("authorization".to_string(), format!("Bearer {secret}")));
+        let response =
+            route_magpie_models_request(&request, &context, &GatewayRequestOptions::default())
+                .await;
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let ids = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["open/m"]);
+    }
+
+    #[tokio::test]
+    async fn magpie_model_catalog_rejects_remote_peers_without_authentication() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let remote_options = GatewayRequestOptions {
+            is_loopback_peer: false,
+            peer_ip: Some("192.168.31.9".parse().unwrap()),
+            ..Default::default()
+        };
+        let response = route_magpie_models_request(
+            &request_with_method("GET", "/v1/models"),
+            &context,
+            &remote_options,
+        )
+        .await;
+        assert_eq!(response.status_code, 403);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "remote_auth_required");
+    }
+
+    #[test]
+    fn magpie_models_reject_non_read_methods() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let response = tauri::async_runtime::block_on(route_magpie_models_request(
+            &request_with_method("POST", "/v1/models"),
+            &context,
+            &GatewayRequestOptions::default(),
+        ));
+        assert_eq!(response.status_code, 405);
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("method_not_allowed")
+        );
+    }
+
+    #[test]
+    fn magpie_quotas_reads_local_accounts_without_starting_bun() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        write_magpie_auth_file(&manager);
+        seed_magpie_account_metas(&db);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager.clone());
+
+        let response = route_magpie_quotas_request(
+            &request_with_method("GET", "/v1/magpie/quotas?kept=1"),
+            &context,
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2, "{data:?}");
+        let primary = data
+            .iter()
+            .find(|account| account["user"] == "demo")
+            .unwrap();
+        assert_eq!(primary["provider"], "demo");
+        assert_eq!(primary["alias"], "主账号");
+        assert_eq!(primary["kind"], "subscription");
+        let secondary = data
+            .iter()
+            .find(|account| account["user"] == "demo#2")
+            .unwrap();
+        assert_eq!(secondary["alias"], "备用账号");
+        assert!(
+            !data.iter().any(|account| account["user"] == "demo#3"),
+            "disabled accounts must stay hidden: {data:?}"
+        );
+
+        // Nothing secret may leave through this local projection.
+        let text = String::from_utf8_lossy(&response.body).to_string();
+        for secret in ["secret-access-token", "secret-access-2", "secret-api-key"] {
+            assert!(!text.contains(secret), "quota rows leaked {secret}");
+        }
+        assert!(!tauri::async_runtime::block_on(manager.host().status()).running);
+    }
+
+    #[test]
+    fn magpie_quotas_follows_an_api_key_channel_scope() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        write_magpie_auth_file(&manager);
+        seed_magpie_account_metas(&db);
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).unwrap();
+        let (_, secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "other channel".to_string(),
+                allowed_channel_ids: Some(vec!["other".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        let mut request = request_with_method("GET", "/v1/magpie/quotas");
+        request
+            .headers
+            .push(("authorization".to_string(), format!("Bearer {secret}")));
+        let response =
+            route_magpie_quotas_request(&request, &context, &GatewayRequestOptions::default());
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["data"], json!([]));
+    }
+
+    #[test]
+    fn magpie_account_matching_reads_every_identity_field() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        write_magpie_auth_file(&manager);
+        seed_magpie_account_metas(&db);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        let with_account = |value: &str| DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![("x-magpie-account".to_string(), value.to_string())],
+            body: br#"{"model":"demo/model-a","messages":[]}"#.to_vec(),
+        };
+
+        for (selector, expected) in [
+            ("demo", "demo"),
+            ("demo#2", "demo#2"),
+            // The signed-in user recorded in the auth file, percent-encoded
+            // because an HTTP header value is ASCII.
+            ("%E5%8C%97%E5%86%A5", "demo"),
+            // Email, case-insensitively.
+            ("SECOND@example.com", "demo#2"),
+            // The local display name the quota list shows as the alias.
+            ("备用账号", "demo#2"),
+        ] {
+            let pinned = resolve_magpie_account(
+                &context,
+                &with_account(selector),
+                "demo",
+                GatewayCliKey::Kimi,
+            )
+            .unwrap_or_else(|_| panic!("{selector} should match"));
+            assert_eq!(pinned.as_deref(), Some(expected), "{selector}");
+        }
+
+        let missing = resolve_magpie_account(
+            &context,
+            &with_account("ghost"),
+            "demo",
+            GatewayCliKey::Kimi,
+        )
+        .expect_err("an unknown selector must not fall back to another account");
+        assert_eq!(missing.status_code, 404);
+        assert_eq!(missing.error_category.as_deref(), Some("account_not_found"));
+
+        // A disabled account is not routable even when named exactly.
+        let disabled = resolve_magpie_account(
+            &context,
+            &with_account("demo#3"),
+            "demo",
+            GatewayCliKey::Kimi,
+        )
+        .expect_err("a disabled account must not be pinned");
+        assert_eq!(disabled.status_code, 404);
+
+        // A provider without a local account list ignores the selector.
+        match resolve_magpie_account(
+            &context,
+            &with_account("ghost"),
+            "keyless-provider",
+            GatewayCliKey::Kimi,
+        ) {
+            Ok(keyless) => assert_eq!(keyless, None),
+            Err(_) => panic!("keyless providers must ignore X-Magpie-Account"),
+        }
+    }
+
+    #[test]
+    fn magpie_inference_rejects_an_invalid_model() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let route = match_magpie_compat_route("/v1/chat/completions").expect("magpie chat route");
+
+        for (body, method) in [
+            (&br#"{"messages":[]}"#[..], "POST"),
+            (&br#"{"model":""}"#[..], "POST"),
+            (&br#"{"model":"demo"}"#[..], "POST"),
+            (&br#"{"model":"/model-a"}"#[..], "POST"),
+            (&br#"{"model":"demo/"}"#[..], "POST"),
+            (&br#"{"model":"group/model-a"}"#[..], "POST"),
+            (&br#"{"model":"model-router/model-a"}"#[..], "POST"),
+            (&br#"{"model":"Model-Router/model-a"}"#[..], "POST"),
+            (&br#"not-json"#[..], "POST"),
+        ] {
+            let request = DebugHttpRequest {
+                id: 1,
+                method: method.to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: Vec::new(),
+                body: body.to_vec(),
+            };
+            let response = tauri::async_runtime::block_on(route_magpie_compat_request(
+                &request,
+                &context,
+                &route,
+                &GatewayRequestOptions::default(),
+            ));
+            assert_eq!(
+                response.status_code,
+                400,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            let value: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(value["error"], "invalid_model");
+        }
+
+        let get_request = request_with_method("GET", "/v1/chat/completions");
+        let response = tauri::async_runtime::block_on(route_magpie_compat_request(
+            &get_request,
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        ));
+        assert_eq!(response.status_code, 405);
+    }
+
+    fn enable_magpie_test_api_key_auth(
+        db: &SqliteDbState,
+        manager: &crate::plugins::PluginManager,
+    ) -> String {
+        crate::plugins::store::set_api_key_auth_enabled(db, true).unwrap();
+        let (_, secret) = crate::plugins::api_keys::store::create_api_key(
+            db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "gateway host token".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(db).unwrap();
+        secret
+    }
+
+    fn magpie_host_token_header() -> (String, String) {
+        (
+            "x-ai-toolbox-host-token".to_string(),
+            crate::plugins::gateway_host_token().to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn magpie_root_routes_require_a_key_or_the_in_process_host_token() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        let secret = enable_magpie_test_api_key_auth(&db, &manager);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+
+        for path in ["/v1/models", "/v1/magpie/quotas"] {
+            let route = match_magpie_compat_route(path).expect("magpie read route");
+            let blocked = route_magpie_compat_request(
+                &request_with_method("GET", path),
+                &context,
+                &route,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(blocked.status_code, 401, "{path}");
+            let body: Value = serde_json::from_slice(&blocked.body).unwrap();
+            assert_eq!(body["error"], "invalid_api_key", "{path}");
+
+            let mut request = request_with_method("GET", path);
+            request.headers.push(magpie_host_token_header());
+            let allowed = route_magpie_compat_request(
+                &request,
+                &context,
+                &route,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(allowed.status_code, 200, "{path}");
+
+            let mut request = request_with_method("GET", path);
+            request
+                .headers
+                .push(("authorization".to_string(), format!("Bearer {secret}")));
+            let keyed = route_magpie_compat_request(
+                &request,
+                &context,
+                &route,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(keyed.status_code, 200, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn magpie_root_inference_trusts_the_host_token_only_over_loopback() {
+        let (base_url, _captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id =
+            create_custom_channel_for_gateway(&db, "openai-chat", &base_url, "model-a", "");
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        let _secret = enable_magpie_test_api_key_auth(&db, &manager);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager);
+        let route = match_magpie_compat_route("/v1/chat/completions").expect("magpie chat route");
+        let body = format!(
+            r#"{{"model":"{channel_id}/model-a","messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        let inference = |headers: Vec<(String, String)>| DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers,
+            body: body.clone().into_bytes(),
+        };
+
+        let blocked = route_magpie_compat_request(
+            &inference(Vec::new()),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(blocked.status_code, 401);
+
+        let allowed = route_magpie_compat_request(
+            &inference(vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            allowed.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&allowed.body)
+        );
+        assert_eq!(allowed.route_name, "magpie");
+
+        let remote_options = GatewayRequestOptions {
+            is_loopback_peer: false,
+            peer_ip: Some("192.168.31.9".parse().unwrap()),
+            ..Default::default()
+        };
+        let remote = route_magpie_compat_request(
+            &inference(vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &remote_options,
+        )
+        .await;
+        assert_eq!(remote.status_code, 401);
+
+        let mut explicit_bad = vec![magpie_host_token_header()];
+        explicit_bad.push(("authorization".to_string(), "Bearer bad".to_string()));
+        let rejected = route_magpie_compat_request(
+            &inference(explicit_bad),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(rejected.status_code, 401);
+        let rejected_body: Value = serde_json::from_slice(&rejected.body).unwrap();
+        assert_eq!(rejected_body["error"], "invalid_api_key");
+    }
+
+    #[test]
+    fn magpie_internal_headers_are_never_forwarded_upstream() {
+        for name in [
+            "x-magpie-account",
+            "x-magpie-session",
+            "x-ai-toolbox-host-token",
+        ] {
+            assert!(should_skip_forwarded_request_header(name), "{name}");
+        }
+        assert!(!should_skip_forwarded_request_header("x-request-id"));
+    }
+
+    #[tokio::test]
+    async fn magpie_inference_records_the_session_route_and_reports_headers() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let route = match_magpie_compat_route("/v1/chat/completions").expect("magpie chat route");
+        let request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![("x-magpie-session".to_string(), "fp-session-1".to_string())],
+            body: br#"{"model":"demo/chat-model","messages":[{"role":"user","content":"hi"}]}"#
+                .to_vec(),
+        };
+        let response = route_magpie_compat_request(
+            &request,
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        // No plugin runtime is registered in this context, so the inference
+        // itself fails locally; the route identity must still be reported.
+        assert_eq!(response.status_code, 503);
+        assert_eq!(
+            response_header(&response, "X-Magpie-Provider"),
+            Some("demo")
+        );
+        assert_eq!(
+            response_header(&response, "X-Magpie-Model"),
+            Some("demo/chat-model")
+        );
+
+        let recorded = context
+            .magpie_session_route("fp-session-1")
+            .expect("session route");
+        assert_eq!(recorded.provider, "demo");
+        assert_eq!(recorded.model, "demo/chat-model");
+        assert_eq!(recorded.account, None);
+
+        let lookup = route_magpie_session_request(
+            &request_with_method("GET", "/v1/magpie/route?session=fp-session-1"),
+            &context,
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(lookup.status_code, 200);
+        let body: Value = serde_json::from_slice(&lookup.body).unwrap();
+        assert_eq!(body["route"]["provider"], "demo");
+        assert_eq!(body["route"]["model"], "demo/chat-model");
+        assert!(body["route"].get("account").is_none());
+
+        let missing = route_magpie_session_request(
+            &request_with_method("GET", "/v1/magpie/route?session=unknown"),
+            &context,
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(missing.status_code, 404);
+        let missing_body: Value = serde_json::from_slice(&missing.body).unwrap();
+        assert_eq!(missing_body["error"], "route_not_found");
+
+        let no_session = route_magpie_session_request(
+            &request_with_method("GET", "/v1/magpie/route"),
+            &context,
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(no_session.status_code, 400);
+
+        let head = route_magpie_session_request(
+            &request_with_method("HEAD", "/v1/magpie/route?session=fp-session-1"),
+            &context,
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(head.status_code, 200);
+        assert!(head.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn magpie_root_inference_reuses_the_custom_channel_pipeline() {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id =
+            create_custom_channel_for_gateway(&db, "openai-chat", &base_url, "model-a", "");
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let route = match_magpie_compat_route("/v1/chat/completions").expect("magpie chat route");
+        let request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![
+                ("x-magpie-session".to_string(), "fp-session-2".to_string()),
+                ("x-magpie-account".to_string(), "some-user".to_string()),
+            ],
+            body: format!(
+                r#"{{"model":"{channel_id}/model-a","messages":[{{"role":"user","content":"hi"}}]}}"#
+            )
+            .into_bytes(),
+        };
+        let response = route_magpie_compat_request(
+            &request,
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+        assert_eq!(
+            response_header(&response, "X-Magpie-Provider"),
+            Some(channel_id.as_str())
+        );
+        assert_eq!(
+            response_header(&response, "X-Magpie-Model"),
+            Some(format!("{channel_id}/model-a").as_str())
+        );
+
+        // The composite model is split before the body reaches the vendor.
+        let raw = captured.lock().unwrap().clone();
+        let sent: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("body"))
+            .expect("request json");
+        assert_eq!(sent["model"], "model-a");
+        assert!(
+            !raw.to_ascii_lowercase().contains("x-magpie-account"),
+            "the account directive must never reach the vendor: {raw}"
+        );
+
+        let recorded = context
+            .magpie_session_route("fp-session-2")
+            .expect("session route");
+        assert_eq!(recorded.provider, channel_id);
+        assert_eq!(recorded.model, format!("{channel_id}/model-a"));
+        assert_eq!(recorded.account, None);
+    }
+
+    #[test]
+    fn magpie_session_cache_is_bounded() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        for index in 0..300 {
+            context.record_magpie_session_route(
+                &format!("session-{index}"),
+                MagpieSessionRoute {
+                    provider: "demo".to_string(),
+                    model: "demo/model-a".to_string(),
+                    account: None,
+                },
+            );
+        }
+        assert!(context.magpie_session_route("session-0").is_none());
+        assert!(context.magpie_session_route("session-200").is_some());
+        assert!(context.magpie_session_route("session-299").is_some());
     }
 }
 

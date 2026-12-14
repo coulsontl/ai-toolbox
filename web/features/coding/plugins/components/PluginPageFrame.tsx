@@ -23,6 +23,13 @@ import {
   subscribeExtensionTaskTriggers,
 } from '../utils/extensionTaskEvents';
 import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
+import {
+  isEarlyServiceHelloMessage,
+  isPluginPageExtensionTaskBridgeAllowed,
+  resolvePluginPageLoadDecision,
+  resolveTrustedServiceOrigin,
+  shouldAcceptPluginPageBridgeMessage,
+} from '../utils/pluginPageBridgeGuard';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
 import type { PluginBridgeTheme } from '../utils/pluginPageTheme';
 import PluginPageGlyph from './PluginPageGlyph';
@@ -89,20 +96,46 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   // Counts loads of the same iframe URL. A second load without a frame/session
   // change means the page navigated itself away from the trusted entry point.
   const loadCountRef = React.useRef(0);
+  // True once a service-capable page handed the iframe over to its loopback
+  // web UI. Only `session.serviceUrl` pages can enter this mode.
+  const inServiceModeRef = React.useRef(false);
+  // True once the static entry page completed its nonce-bearing handshake.
+  // An early service `hello` is only trusted after that.
+  const entryHandshakenRef = React.useRef(false);
+  // A service page may answer `hello` before its own `load` event (slow
+  // subresources). The following load must not reset that fresh handshake.
+  const serviceHelloBeforeLoadRef = React.useRef(false);
   // The latest action seq this frame handed to the page; the same action must
   // not be dispatched twice when the prop object changes identity.
   const deliveredActionSeqRef = React.useRef(0);
   const deliveredTaskSeqRef = React.useRef(0);
   const [frameKey, setFrameKey] = React.useState(0);
+  // Bumped when a service page reloads so the handshake fuse starts again even
+  // though `frameKey` / `sessionUrl` did not change.
+  const [handshakeEpoch, setHandshakeEpoch] = React.useState(0);
   const [handshakeDone, setHandshakeDone] = React.useState(false);
   const [bridgeError, setBridgeError] = React.useState<BridgeError | null>(null);
 
   // The bridge listener is bound once per iframe, so everything it answers
   // reads from this latest-values ref instead of a stale closure.
-  const liveRef = React.useRef({ theme, options, visible, onOptionsChanged, onOpenInstall });
+  const liveRef = React.useRef({
+    theme,
+    options,
+    visible,
+    pendingAction,
+    onOptionsChanged,
+    onOpenInstall,
+  });
   React.useLayoutEffect(() => {
-    liveRef.current = { theme, options, visible, onOptionsChanged, onOpenInstall };
-  }, [onOpenInstall, onOptionsChanged, options, theme, visible]);
+    liveRef.current = {
+      theme,
+      options,
+      visible,
+      pendingAction,
+      onOptionsChanged,
+      onOpenInstall,
+    };
+  }, [onOpenInstall, onOptionsChanged, options, pendingAction, theme, visible]);
 
   const describeError = React.useCallback(
     (error: unknown) => formatPluginError(error),
@@ -110,6 +143,18 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   );
 
   const sessionUrl = session?.url ?? null;
+
+  // The service UI is framed with `allow-same-origin`, so its messages carry
+  // a real origin. Everything the frame sends to a service document is pinned
+  // to exactly that loopback origin; the opaque static entry only accepts '*'.
+  const expectedServiceOrigin = React.useMemo(
+    () => resolveTrustedServiceOrigin(session?.serviceUrl, window.location.origin),
+    [session?.serviceUrl],
+  );
+
+  const getBridgeTargetOrigin = (): string => (
+    inServiceModeRef.current && expectedServiceOrigin ? expectedServiceOrigin : '*'
+  );
 
   // Per-frame secret passed in the iframe URL fragment; an external page that
   // self-navigates into this sandboxed iframe does not receive the fragment and
@@ -134,6 +179,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
   React.useLayoutEffect(() => {
     handshakeRef.current = false;
+    inServiceModeRef.current = false;
+    entryHandshakenRef.current = false;
+    serviceHelloBeforeLoadRef.current = false;
     loadCountRef.current = 0;
     deliveredActionSeqRef.current = 0;
     setHandshakeDone(false);
@@ -142,23 +190,45 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
   const handleFrameLoad = React.useCallback(() => {
     loadCountRef.current += 1;
-    if (loadCountRef.current <= 1) {
+    const decision = resolvePluginPageLoadDecision({
+      serviceUrl: session?.serviceUrl ?? null,
+      loadCount: loadCountRef.current,
+    });
+    if (decision === 'entry') {
       return;
     }
-    // The iframe navigated itself (link click, form submit, script redirect).
-    // Its origin no longer matches the trusted plugin page, so stop talking to
-    // it rather than expose host capabilities to whatever it loaded.
+    if (decision === 'service' && serviceHelloBeforeLoadRef.current) {
+      // The service document already said `hello` before its `load` event.
+      // Keep that handshake; this load is only its late notification.
+      serviceHelloBeforeLoadRef.current = false;
+      return;
+    }
+    // The previous document is gone either way; its handshake and fuse no
+    // longer describe what is in the frame.
     if (helloTimerRef.current !== null) {
       window.clearTimeout(helloTimerRef.current);
       helloTimerRef.current = null;
     }
     handshakeRef.current = false;
     setHandshakeDone(false);
+    if (decision === 'service') {
+      // The static entry deliberately opened the plugin's own loopback UI.
+      // Wait for its fresh `hello` instead of treating the load as a hijack;
+      // `seq` dedupe is intentionally kept so actions already consumed by the
+      // entry page are not replayed.
+      inServiceModeRef.current = true;
+      setBridgeError(null);
+      setHandshakeEpoch((current) => current + 1);
+      return;
+    }
+    // The iframe navigated itself (link click, form submit, script redirect).
+    // Its origin no longer matches the trusted plugin page, so stop talking to
+    // it rather than expose host capabilities to whatever it loaded.
     setBridgeError({
       kind: 'navigation',
       detail: t('plugins.pageHost.navigationBlockedDetail'),
     });
-  }, [t]);
+  }, [session?.serviceUrl, t]);
 
   // A page hidden from the reader has not had its chance to answer yet; the
   // ten-second fuse only runs while the page is actually shown.
@@ -178,7 +248,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         helloTimerRef.current = null;
       }
     };
-  }, [frameKey, i18n, sessionUrl, visible]);
+  }, [frameKey, handshakeEpoch, i18n, sessionUrl, visible]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -186,9 +256,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'theme', data: theme },
-      '*',
+      getBridgeTargetOrigin(),
     );
-  }, [handshakeDone, session, theme]);
+  }, [expectedServiceOrigin, handshakeDone, session, theme]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -196,9 +266,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'visibility', data: { visible } },
-      '*',
+      getBridgeTargetOrigin(),
     );
-  }, [handshakeDone, session, visible]);
+  }, [expectedServiceOrigin, handshakeDone, session, visible]);
 
   // Hand one `magpie.actions` event to a page that has completed its
   // handshake. The bridge buffers it until the page registers `onAction`.
@@ -227,10 +297,17 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
           ...(pendingAction.agent ? { agent: pendingAction.agent } : {}),
         },
       },
-      '*',
+      getBridgeTargetOrigin(),
     );
     onActionDelivered?.(pendingAction.seq);
-  }, [bridgeNonce, handshakeDone, onActionDelivered, pendingAction, session]);
+  }, [
+    bridgeNonce,
+    expectedServiceOrigin,
+    handshakeDone,
+    onActionDelivered,
+    pendingAction,
+    session,
+  ]);
 
   // Scheduled-task triggers target one plugin tab/page. The page id is used as
   // the tab key so a page can register an event task without naming a tab.
@@ -245,10 +322,10 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       deliveredTaskSeqRef.current = payload.seq;
       iframeRef.current?.contentWindow?.postMessage(
         { magpie: 1, nonce: bridgeNonce, event: 'taskTrigger', data: payload },
-        '*',
+        getBridgeTargetOrigin(),
       );
     });
-  }, [bridgeNonce, handshakeDone, page.pageId, page.pluginId, session]);
+  }, [bridgeNonce, expectedServiceOrigin, handshakeDone, page.pageId, page.pluginId, session]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -257,10 +334,10 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     return subscribeExtensionTaskStatusChanges(page.pluginId, (payload) => {
       iframeRef.current?.contentWindow?.postMessage(
         { magpie: 1, nonce: bridgeNonce, event: 'taskStatusChange', data: payload },
-        '*',
+        getBridgeTargetOrigin(),
       );
     });
-  }, [bridgeNonce, handshakeDone, page.pluginId, session]);
+  }, [bridgeNonce, expectedServiceOrigin, handshakeDone, page.pluginId, session]);
 
   // Attach before the parent paints: an iframe served from the local page
   // server can start talking as soon as it is in the DOM.
@@ -285,12 +362,51 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       if (!message || message.magpie !== 1) {
         return;
       }
+      // A service-mode frame belongs to exactly one loopback origin. Any other
+      // document that replaced it (`"null"` from a CSP-sandboxed page, another
+      // loopback port, or a remote site) is an unsanctioned navigation: drop
+      // the bridge and unmount the frame immediately.
+      if (inServiceModeRef.current && event.origin !== expectedServiceOrigin) {
+        if (helloTimerRef.current !== null) {
+          window.clearTimeout(helloTimerRef.current);
+          helloTimerRef.current = null;
+        }
+        handshakeRef.current = false;
+        setHandshakeDone(false);
+        setBridgeError({
+          kind: 'navigation',
+          detail: t('plugins.pageHost.navigationBlockedDetail'),
+        });
+        return;
+      }
       // A panel reports its content height; a full page frame fills its view,
       // so `size` is acknowledged and ignored rather than treated as a request.
       if (message.method === 'size') {
         return;
       }
-      if (!bridgeNonce || message.nonce !== bridgeNonce) {
+      if (isEarlyServiceHelloMessage({
+        serviceUrl: session.serviceUrl ?? null,
+        expectedServiceOrigin,
+        eventOrigin: event.origin,
+        entryHandshaken: entryHandshakenRef.current,
+        inServiceMode: inServiceModeRef.current,
+        bridgeNonce,
+        method: message.method,
+        messageNonce: message.nonce,
+      })) {
+        // Adopt service mode now so this document's only `hello` is answered;
+        // the matching `onLoad` arrives later and keeps the handshake.
+        inServiceModeRef.current = true;
+        serviceHelloBeforeLoadRef.current = true;
+      }
+      if (!shouldAcceptPluginPageBridgeMessage({
+        serviceUrl: session.serviceUrl ?? null,
+        expectedServiceOrigin,
+        eventOrigin: event.origin,
+        inServiceMode: inServiceModeRef.current,
+        bridgeNonce,
+        messageNonce: message.nonce,
+      })) {
         return;
       }
 
@@ -314,7 +430,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       const respond = (payload: PluginBridgeResponse) => {
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
-          '*',
+          getBridgeTargetOrigin(),
         );
       };
 
@@ -330,6 +446,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
               helloTimerRef.current = null;
             }
             handshakeRef.current = true;
+            if (!inServiceModeRef.current) {
+              entryHandshakenRef.current = true;
+            }
             setHandshakeDone(true);
             setBridgeError((current) => (current?.kind === 'timeout' ? null : current));
             const current = liveRef.current;
@@ -339,7 +458,13 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
                 dark: current.theme.dark,
                 lang: current.theme.lang,
                 tokens: current.theme.tokens,
-                context: { pluginId: page.pluginId, pageId: page.pageId },
+                context: {
+                  pluginId: page.pluginId,
+                  pageId: page.pageId,
+                  ...(current.pendingAction?.provider
+                    ? { provider: current.pendingAction.provider }
+                    : {}),
+                },
                 service: session.serviceUrl ?? null,
                 visible: current.visible,
               },
@@ -555,6 +680,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             return { ok: true, result: true };
           }
           default: {
+            if (!isPluginPageExtensionTaskBridgeAllowed(inServiceModeRef.current)) {
+              return { ok: false, error: `unknown bridge method: ${message.method}` };
+            }
             const taskResponse = await handleExtensionTaskBridgeRequest(
               page.pluginId,
               message.method ?? '',
@@ -576,13 +704,22 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [bridgeNonce, describeError, page.pageId, page.pluginId, session, t]);
+  }, [bridgeNonce, describeError, expectedServiceOrigin, page.pageId, page.pluginId, session, t]);
 
   const handleReload = () => {
     handshakeRef.current = false;
+    inServiceModeRef.current = false;
+    entryHandshakenRef.current = false;
+    serviceHelloBeforeLoadRef.current = false;
     loadCountRef.current = 0;
     setBridgeError(null);
     setHandshakeDone(false);
+    // The backend revokes a service page's token when its options or the Bun
+    // host change; ask for a fresh session, then still bump the key so the
+    // frame reloads even if the URL comes back unchanged.
+    if (page.servicePort || session?.serviceUrl) {
+      onRetrySession();
+    }
     setFrameKey((current) => current + 1);
   };
 
@@ -653,13 +790,18 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
       <div className={styles.body}>
         {showFrame && session && frameSrc ? (
+          // Service pages need their real loopback origin for `event.origin`
+          // binding; the static entry is still forced opaque by the page
+          // server's `CSP: sandbox allow-scripts` header.
           <iframe
             key={frameKey}
             ref={iframeRef}
             className={styles.iframe}
             src={frameSrc}
             title={title}
-            sandbox="allow-scripts"
+            sandbox={expectedServiceOrigin
+              ? 'allow-scripts allow-same-origin'
+              : 'allow-scripts'}
             referrerPolicy="no-referrer"
             onLoad={handleFrameLoad}
           />

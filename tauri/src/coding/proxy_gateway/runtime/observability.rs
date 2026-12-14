@@ -712,6 +712,16 @@ pub(super) fn should_skip_observability(method: &str, request_path: &str) -> boo
     if method == "GET" && request_path == "/health" {
         return true;
     }
+    // Magpie's read-only root surface (catalog, cached quota labels, one
+    // session's route) is not model traffic and must not create request rows.
+    if matches!(method, "GET" | "HEAD")
+        && matches!(
+            request_path,
+            "/v1/models" | "/v1/magpie/quotas" | "/v1/magpie/route"
+        )
+    {
+        return true;
+    }
     // Direct plugin route probes are local health checks: like the CLI route
     // probes below, they must not create request rows or touch statistics.
     if matches!(method, "GET" | "HEAD")
@@ -1666,6 +1676,21 @@ mod tests {
         assert!(should_skip_observability("HEAD", "/gemini/v1beta"));
         assert!(!should_skip_observability("POST", "/anthropic"));
         assert!(!should_skip_observability("POST", "/anthropic/v1/messages"));
+    }
+
+    #[test]
+    fn skips_magpie_read_only_root_observability() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/v1/models", "/v1/magpie/quotas", "/v1/magpie/route"] {
+                assert!(
+                    should_skip_observability(method, path),
+                    "{method} {path} must not create a request row"
+                );
+            }
+        }
+        assert!(!should_skip_observability("POST", "/v1/models"));
+        assert!(!should_skip_observability("POST", "/v1/chat/completions"));
+        assert!(!should_skip_observability("GET", "/v1/chat/completions"));
     }
 
     fn detail_for_provider(

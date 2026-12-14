@@ -226,6 +226,7 @@ pub(super) async fn check_and_update_plugins_locked(
 ) -> Result<PluginUpdateSummary, String> {
     let settings = store::get_plugin_settings(manager.db())?;
     let records = store::list_installed_plugins(manager.db())?;
+    let github_mirror = dist::configured_github_mirror(manager.db());
     let checked_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
     let targets: Vec<&InstalledPluginRecord> = if !manual {
@@ -291,7 +292,14 @@ pub(super) async fn check_and_update_plugins_locked(
                             continue;
                         }
                         if dist_index.is_none() {
-                            dist_index = Some(dist::load_index(client, manager.paths()).await);
+                            dist_index = Some(
+                                dist::load_index_with_mirror(
+                                    client,
+                                    manager.paths(),
+                                    github_mirror.as_deref(),
+                                )
+                                .await,
+                            );
                         }
                         match dist_index
                             .as_ref()

@@ -17,6 +17,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::update::apply_update_github_mirror;
+
 use super::dist;
 use super::paths::PluginPaths;
 use super::types::{InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginKind};
@@ -166,43 +168,159 @@ pub fn fallback_market_listings() -> Vec<MarketListing> {
 /// Download and parse one registry, enforcing the size cap while streaming so
 /// a chunked response cannot exhaust memory before the check runs.
 pub async fn fetch_registry(client: &Client, url: &str) -> Result<Vec<MarketListing>, String> {
-    let mut response = client
+    fetch_registry_with_mirror(client, url, None).await
+}
+
+/// Same as [`fetch_registry`], with a GitHub mirror to fall back to when the
+/// direct request finally fails.
+///
+/// Only GitHub-hosted registries are rewritten: a custom market on another
+/// origin keeps its exact URL, because a mirror configured for GitHub has no
+/// meaning for it.
+pub async fn fetch_registry_with_mirror(
+    client: &Client,
+    url: &str,
+    mirror: Option<&str>,
+) -> Result<Vec<MarketListing>, String> {
+    let mirror = github_registry_mirror(url, mirror);
+    fetch_registry_from(
+        client,
+        url,
+        mirror.as_deref(),
+        &dist::default_retry_delays(),
+    )
+    .await
+}
+
+fn github_registry_mirror(url: &str, mirror: Option<&str>) -> Option<String> {
+    if is_github_registry_url(url) {
+        dist::normalize_github_mirror(mirror)
+    } else {
+        None
+    }
+}
+
+fn is_github_registry_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "raw.githubusercontent.com" || host == "github.com")
+}
+
+enum RegistryAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn classify_reqwest_error(error: reqwest::Error) -> RegistryAttemptError {
+    let retryable = dist::is_retryable_reqwest_error(&error);
+    let message = dist::format_reqwest_error(&error.without_url());
+    if retryable {
+        RegistryAttemptError::Retryable(message)
+    } else {
+        RegistryAttemptError::Fatal(message)
+    }
+}
+
+async fn fetch_registry_from(
+    client: &Client,
+    url: &str,
+    mirror: Option<&str>,
+    retry_delays: &[Duration],
+) -> Result<Vec<MarketListing>, String> {
+    match fetch_registry_with_retries(client, url, retry_delays).await {
+        Ok(listings) => Ok(listings),
+        Err(direct_error) => {
+            let Some(mirror) = mirror.map(str::trim).filter(|mirror| !mirror.is_empty()) else {
+                return Err(direct_error);
+            };
+            let mirror_url = apply_update_github_mirror(url, mirror);
+            log::info!(
+                "Falling back to the configured GitHub mirror for market registry {}: {}",
+                dist::redact_url_userinfo(url),
+                dist::redact_url_userinfo(&mirror_url)
+            );
+            let mirror_retry_delays = &retry_delays[..retry_delays.len().min(1)];
+            match fetch_registry_with_retries(client, &mirror_url, mirror_retry_delays).await {
+                Ok(listings) => Ok(listings),
+                Err(mirror_error) => Err(format!(
+                    "{direct_error}. The configured GitHub mirror also failed: {mirror_error}"
+                )),
+            }
+        }
+    }
+}
+
+async fn fetch_registry_with_retries(
+    client: &Client,
+    url: &str,
+    retry_delays: &[Duration],
+) -> Result<Vec<MarketListing>, String> {
+    let attempts = retry_delays.len() + 1;
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match fetch_registry_once(client, url).await {
+            Ok(listings) => return Ok(listings),
+            Err(RegistryAttemptError::Fatal(error)) => return Err(error),
+            Err(RegistryAttemptError::Retryable(error)) => {
+                last_error = error;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(retry_delays[attempt]).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn fetch_registry_once(
+    client: &Client,
+    url: &str,
+) -> Result<Vec<MarketListing>, RegistryAttemptError> {
+    let safe_url = dist::redact_url_userinfo(url);
+    let response = client
         .get(url)
         .timeout(Duration::from_secs(REGISTRY_FETCH_TIMEOUT_SECS))
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::USER_AGENT, "ai-toolbox")
         .send()
         .await
-        .map_err(|error| format!("Failed to fetch market registry {url}: {error}"))?;
+        .map_err(classify_reqwest_error)?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "Market registry {url} returned HTTP {}",
-            response.status()
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("Market registry {safe_url} returned HTTP {status}");
+        return Err(if dist::is_retryable_http_status(status) {
+            RegistryAttemptError::Retryable(message)
+        } else {
+            RegistryAttemptError::Fatal(message)
+        });
     }
     if let Some(length) = response.content_length() {
         if length > MAX_REGISTRY_BYTES as u64 {
-            return Err(format!(
-                "Market registry {url} is {length} bytes; the limit is {MAX_REGISTRY_BYTES}"
-            ));
+            return Err(RegistryAttemptError::Fatal(format!(
+                "Market registry {safe_url} is {length} bytes; the limit is {MAX_REGISTRY_BYTES}"
+            )));
         }
     }
 
+    let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("Failed to read market registry {url}: {error}"))?
-    {
-        if body.len() + chunk.len() > MAX_REGISTRY_BYTES {
-            return Err(format!(
-                "Market registry {url} exceeded the {MAX_REGISTRY_BYTES}-byte limit"
-            ));
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_REGISTRY_BYTES {
+                    return Err(RegistryAttemptError::Fatal(format!(
+                        "Market registry {safe_url} exceeded the {MAX_REGISTRY_BYTES}-byte limit"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => return Err(classify_reqwest_error(error)),
         }
-        body.extend_from_slice(&chunk);
     }
-    parse_registry(&body)
+    parse_registry(&body).map_err(RegistryAttemptError::Fatal)
 }
 
 pub fn write_market_cache(
@@ -324,7 +442,18 @@ pub async fn refresh_market_source(
     paths: &PluginPaths,
     source: &MarketSourceRecord,
 ) -> MarketFetchOutcome {
-    match fetch_registry(client, &source.url).await {
+    refresh_market_source_with_mirror(client, paths, source, None).await
+}
+
+/// Same as [`refresh_market_source`], with a GitHub mirror for GitHub-hosted
+/// sources.
+pub async fn refresh_market_source_with_mirror(
+    client: &Client,
+    paths: &PluginPaths,
+    source: &MarketSourceRecord,
+    mirror: Option<&str>,
+) -> MarketFetchOutcome {
+    match fetch_registry_with_mirror(client, &source.url, mirror).await {
         Ok(listings) => {
             if let Err(error) = write_market_cache(paths, &source.id, &listings) {
                 log::warn!("Failed to cache market {}: {error}", source.id);
@@ -654,6 +783,17 @@ pub async fn enrich_listings_with_dist_info(
     paths: &PluginPaths,
     listings: &mut [MarketPluginListing],
 ) {
+    enrich_listings_with_dist_info_with_mirror(client, paths, listings, None).await;
+}
+
+/// Same as [`enrich_listings_with_dist_info`], with a GitHub mirror to fall
+/// back to when the direct dist index request finally fails.
+pub async fn enrich_listings_with_dist_info_with_mirror(
+    client: &Client,
+    paths: &PluginPaths,
+    listings: &mut [MarketPluginListing],
+    mirror: Option<&str>,
+) {
     // Packages outside the official community scope cannot come from dist;
     // mark them unavailable without downloading the index.
     for listing in listings.iter_mut() {
@@ -674,7 +814,7 @@ pub async fn enrich_listings_with_dist_info(
         return;
     }
 
-    let loaded = match dist::load_index(client, paths).await {
+    let loaded = match dist::load_index_with_mirror(client, paths, mirror).await {
         Ok(loaded) => loaded,
         Err(error) => {
             log::warn!("Failed to load the Magpie dist index: {error}");
@@ -730,8 +870,12 @@ async fn fetch_npm_info(
         .send();
     let (latest, downloads) = tokio::join!(latest, downloads);
 
-    let latest =
-        latest.map_err(|error| format!("npm registry request for {package} failed: {error}"))?;
+    let latest = latest.map_err(|error| {
+        format!(
+            "npm registry request for {package} failed: {}",
+            dist::format_reqwest_error(&error.without_url())
+        )
+    })?;
     let status = latest.status();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -739,10 +883,12 @@ async fn fetch_npm_info(
     if !status.is_success() {
         return Err(format!("npm registry answered {status} for {package}"));
     }
-    let value = latest
-        .json::<Value>()
-        .await
-        .map_err(|error| format!("npm returned invalid JSON for {package}: {error}"))?;
+    let value = latest.json::<Value>().await.map_err(|error| {
+        format!(
+            "npm returned invalid JSON for {package}: {}",
+            dist::format_reqwest_error(&error.without_url())
+        )
+    })?;
     let version = value
         .get("version")
         .and_then(Value::as_str)
@@ -804,17 +950,24 @@ pub(super) async fn fetch_npm_latest_version(
         .timeout(Duration::from_secs(NPM_REQUEST_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|error| format!("npm registry request for {package} failed: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "npm registry request for {package} failed: {}",
+                dist::format_reqwest_error(&error.without_url())
+            )
+        })?;
     if !response.status().is_success() {
         return Err(format!(
             "npm registry returned HTTP {} for {package}",
             response.status()
         ));
     }
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("npm registry returned invalid JSON for {package}: {error}"))?;
+    let value: Value = response.json().await.map_err(|error| {
+        format!(
+            "npm registry returned invalid JSON for {package}: {}",
+            dist::format_reqwest_error(&error.without_url())
+        )
+    })?;
     let version = value
         .get("version")
         .and_then(Value::as_str)
@@ -893,14 +1046,21 @@ pub async fn search_npm(
         .timeout(Duration::from_secs(NPM_SEARCH_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|error| format!("npm search failed: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "npm search failed: {}",
+                dist::format_reqwest_error(&error.without_url())
+            )
+        })?;
     if !response.status().is_success() {
         return Err(format!("npm search returned HTTP {}", response.status()));
     }
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("npm search returned invalid JSON: {error}"))?;
+    let value: Value = response.json().await.map_err(|error| {
+        format!(
+            "npm search returned invalid JSON: {}",
+            dist::format_reqwest_error(&error.without_url())
+        )
+    })?;
 
     let mut results = Vec::new();
     for object in value
@@ -974,6 +1134,7 @@ pub async fn search_npm(
 
 #[cfg(test)]
 mod tests {
+    use super::dist::test_http_server::{self, TestReply};
     use super::*;
     use serde_json::json;
 
@@ -1443,5 +1604,96 @@ mod tests {
             "https://github.com/owner/repo"
         );
         assert_eq!(repository_url(&json!({ "url": "ftp://nope" })), "");
+    }
+
+    const TEST_REGISTRY_JSON: &str =
+        r#"{"version":1,"plugins":[{"package":"@scope/demo","name":"Demo"}]}"#;
+
+    fn test_client() -> Client {
+        Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_registry_with_mirror_leaves_non_github_sources_alone() {
+        let direct = test_http_server::start(vec![TestReply::Body(
+            TEST_REGISTRY_JSON.as_bytes().to_vec(),
+        )])
+        .await;
+        let mirror = test_http_server::start(vec![TestReply::Status(500)]).await;
+        let url = format!("{}/registry.json", direct.base_url);
+
+        let listings = fetch_registry_with_mirror(&test_client(), &url, Some(&mirror.base_url))
+            .await
+            .unwrap();
+
+        assert_eq!(listings.len(), 1);
+        assert_eq!(direct.hits(), 1);
+        assert_eq!(mirror.hits(), 0);
+        direct.abort();
+        mirror.abort();
+    }
+
+    #[test]
+    fn only_github_registry_hosts_use_the_mirror() {
+        assert!(is_github_registry_url(
+            "https://raw.githubusercontent.com/o/r/main/registry.json"
+        ));
+        assert!(is_github_registry_url("https://github.com/o/r"));
+        assert!(!is_github_registry_url("https://example.com/registry.json"));
+        assert!(!is_github_registry_url(
+            "https://raw.githubusercontent.com.evil.example/x"
+        ));
+
+        let mirror = Some("https://ghfast.top");
+        assert_eq!(
+            github_registry_mirror("https://github.com/o/r", mirror),
+            Some("https://ghfast.top".to_string())
+        );
+        assert_eq!(
+            github_registry_mirror("https://example.com/registry.json", mirror),
+            None
+        );
+        assert_eq!(
+            github_registry_mirror("https://github.com/o/r", Some("ftp://bad")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_registry_falls_back_for_github_sources() {
+        let direct = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(503),
+            TestReply::Status(503),
+        ])
+        .await;
+        let mirror = test_http_server::start(vec![TestReply::Body(
+            TEST_REGISTRY_JSON.as_bytes().to_vec(),
+        )])
+        .await;
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("github.com", direct.address)
+            .build()
+            .unwrap();
+        let url = format!("http://github.com:{}/registry.json", direct.address.port());
+
+        // The public wrapper only rewrites GitHub hosts; this test exercises
+        // the fallback itself with a validated local mirror, because the
+        // production mirror validator requires https.
+        let listings = fetch_registry_from(
+            &client,
+            &url,
+            Some(&mirror.base_url),
+            &[Duration::ZERO, Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(listings.len(), 1);
+        assert_eq!(direct.hits(), 3);
+        assert_eq!(mirror.hits(), 1);
+        direct.abort();
+        mirror.abort();
     }
 }

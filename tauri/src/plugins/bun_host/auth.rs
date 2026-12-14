@@ -21,6 +21,12 @@ pub struct PluginAccountSummary {
     /// Storage key: the provider id, or `id#<slot>`.
     pub account: String,
     pub provider: String,
+    /// Identity fields the vendor's sign-in recorded. Only `X-Magpie-Account`
+    /// matching reads them; the UI DTO must not expose them.
+    #[serde(skip)]
+    pub user: String,
+    #[serde(skip)]
+    pub email: String,
     /// `oauth` or `api`.
     pub auth_type: String,
     pub has_access: bool,
@@ -93,6 +99,18 @@ pub fn list_accounts(
             Some(PluginAccountSummary {
                 account: account.clone(),
                 provider: account.split('#').next().unwrap_or(account).to_string(),
+                user: object
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                email: object
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
                 auth_type,
                 has_access: has_text("access"),
                 has_refresh: has_text("refresh"),

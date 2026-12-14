@@ -11,11 +11,10 @@ use super::bun_host::auth::{self, PluginAccountSummary};
 use super::bun_host::{BunHostStatus, RuntimeLogEntry};
 use super::bun_runtime::{BunPathProbe, BunRuntimeStatus};
 use super::credential_schedule::{schedule_strategy_or_default, DEFAULT_SCHEDULE_STRATEGY};
+use super::dist;
 use super::extension_fs::{self, ExtensionFsRequest, ExtensionSqliteRequest};
 use super::extension_net::{self, ExtensionNetRequest};
-use super::extension_process::{
-    self, ExtensionProcessPrepareRequest, PreparedProcessRequest,
-};
+use super::extension_process::{self, ExtensionProcessPrepareRequest, PreparedProcessRequest};
 use super::extension_tray;
 use super::extension_webview::{self, ExtensionWebviewBounds};
 use super::gateway_bridge;
@@ -551,6 +550,7 @@ pub async fn plugins_set_enabled(
 #[tauri::command]
 pub async fn plugins_set_options(
     manager: State<'_, PluginManagerState>,
+    app: AppHandle,
     id: String,
     options: Value,
 ) -> Result<InstalledPluginRecord, String> {
@@ -558,6 +558,9 @@ pub async fn plugins_set_options(
     let _update_guard = manager.update_lock.lock().await;
     let record = store::set_plugin_options(manager.db(), &id, &options)?;
     reload_runtimes_for_plugin(&manager, Some(&record.id)).await;
+    // Options can move a page service port or a provider label; any surface
+    // that keeps one of those open refreshes without a manual reload.
+    let _ = app.emit("plugins-changed", json!({ "id": record.id }));
     Ok(record)
 }
 
@@ -1286,7 +1289,8 @@ pub async fn plugins_add_market(
     let manager = manager.inner().clone();
     let url = market::normalize_market_url(&url)?;
     let client = manager.http_client().await?;
-    let listings = market::fetch_registry(&client, &url).await?;
+    let mirror = dist::configured_github_mirror(manager.db());
+    let listings = market::fetch_registry_with_mirror(&client, &url, mirror.as_deref()).await?;
 
     let id = uuid::Uuid::new_v4().simple().to_string();
     market::write_market_cache(manager.paths(), &id, &listings)?;
@@ -1331,7 +1335,9 @@ pub async fn plugins_update_market(
         let url = market::normalize_market_url(url)?;
         if url != record.url {
             let client = manager.http_client().await?;
-            let listings = market::fetch_registry(&client, &url).await?;
+            let mirror = dist::configured_github_mirror(db);
+            let listings =
+                market::fetch_registry_with_mirror(&client, &url, mirror.as_deref()).await?;
             market::write_market_cache(manager.paths(), &record.id, &listings)?;
             record.url = url;
             record.plugin_count = listings.len();
@@ -1368,6 +1374,7 @@ pub async fn plugins_refresh_markets(
     let manager = manager.inner().clone();
     let db = manager.db();
     let client = manager.http_client().await?;
+    let mirror = dist::configured_github_mirror(db);
 
     let mut refreshed = Vec::new();
     for mut source in store::list_market_sources(db)? {
@@ -1375,7 +1382,13 @@ pub async fn plugins_refresh_markets(
             refreshed.push(source);
             continue;
         }
-        let outcome = market::refresh_market_source(&client, manager.paths(), &source).await;
+        let outcome = market::refresh_market_source_with_mirror(
+            &client,
+            manager.paths(),
+            &source,
+            mirror.as_deref(),
+        )
+        .await;
         source.plugin_count = outcome.listings.len();
         source.last_synced_at = Some(now_rfc3339());
         source.last_error = outcome.last_error;
@@ -1450,6 +1463,7 @@ pub async fn plugins_market_listings(
     let db = manager.db();
     let settings = store::get_plugin_settings(db)?;
     let client = manager.http_client().await?;
+    let mirror = dist::configured_github_mirror(db);
 
     let selected: Vec<MarketSourceRecord> = store::list_market_sources(db)?
         .into_iter()
@@ -1467,8 +1481,13 @@ pub async fn plugins_market_listings(
         let listings = match market::read_market_cache(manager.paths(), &source.id) {
             Some(cached) => cached,
             None => {
-                let outcome =
-                    market::refresh_market_source(&client, manager.paths(), &source).await;
+                let outcome = market::refresh_market_source_with_mirror(
+                    &client,
+                    manager.paths(),
+                    &source,
+                    mirror.as_deref(),
+                )
+                .await;
                 source.plugin_count = outcome.listings.len();
                 source.last_synced_at = Some(now_rfc3339());
                 source.last_error = outcome.last_error;
@@ -1499,7 +1518,13 @@ pub async fn plugins_market_listings(
         &mut listings,
     )
     .await;
-    market::enrich_listings_with_dist_info(&client, manager.paths(), &mut listings).await;
+    market::enrich_listings_with_dist_info_with_mirror(
+        &client,
+        manager.paths(),
+        &mut listings,
+        mirror.as_deref(),
+    )
+    .await;
     market::hide_unpublished_listings(&mut listings);
 
     if include_npm_search.unwrap_or(false) {
