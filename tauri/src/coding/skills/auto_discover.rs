@@ -14,6 +14,8 @@
 //! | `tool:<key>`        | a tool's runtime skills dir (built-in or custom)|
 //! | `extra:<key>`       | third-party store from `onboarding` extras      |
 //! | `plugin:<id>`       | a Claude Code plugin's `skills/` dir            |
+//! | `antigravity_plugin:<id>` | an Antigravity plugin's `skills/` dir      |
+//! | `antigravity_plugin:wsl:<distro>:<id>` | Antigravity plugin inside WSL |
 //! | `custom:<path>`     | a user-added directory                          |
 //!
 //! Only the central repo adopts in place (`source_type = "central"`), like the
@@ -150,6 +152,44 @@ pub(crate) async fn list_sources(
             kind: "plugin".to_string(),
             path,
             exists,
+        });
+    }
+
+    // Antigravity plugins: never pass `allow_wsl_probe = true` here so the 60s
+    // background loop cannot wake a stopped WSL VM.
+    let antigravity_plugins =
+        crate::coding::tools::antigravity_plugins::get_installed_plugins(state, false).await;
+    for plugin in antigravity_plugins {
+        let path = plugin.install_path.join("skills");
+        if !path.is_dir() {
+            continue;
+        }
+        let (id, label) = match plugin
+            .wsl_distro
+            .as_deref()
+            .filter(|distro| !distro.is_empty())
+        {
+            Some(distro) => (
+                format!(
+                    "antigravity_plugin:wsl:{}:{}",
+                    distro, plugin.plugin_id
+                ),
+                format!(
+                    "Antigravity Plugin (WSL {}): {}",
+                    distro, plugin.display_name
+                ),
+            ),
+            None => (
+                format!("antigravity_plugin:{}", plugin.plugin_id),
+                format!("Antigravity Plugin: {}", plugin.display_name),
+            ),
+        };
+        sources.push(ResolvedSource {
+            id,
+            label,
+            kind: "plugin".to_string(),
+            path,
+            exists: true,
         });
     }
 

@@ -8,7 +8,8 @@ use crate::host::{AppHandle, Emitter, Runtime, State};
 
 use super::adapter::parse_sync_details_dto;
 use super::config_sync::{
-    import_servers_from_path, import_servers_from_plugin_mcp_json, import_servers_from_tool_async,
+    import_servers_from_antigravity_plugin_mcp_json, import_servers_from_path,
+    import_servers_from_plugin_mcp_json, import_servers_from_tool_async,
     remove_server_from_tool_async, sync_server_to_tool_async,
     sync_server_to_tool_with_enabled_async,
 };
@@ -20,6 +21,7 @@ use super::types::{
     McpPackageVersionResolveRequest, McpPackageVersionResolveResult, McpScanResultDto, McpServer,
     McpServerDto, McpSyncDetail, McpSyncResultDto, UpdateMcpServerInput,
 };
+use crate::coding::tools::antigravity_plugins::{self, AntigravityPluginInfo};
 use crate::coding::tools::{
     custom_store, get_mcp_runtime_tools, is_tool_installed_with_db_async,
     resolve_mcp_config_path_with_db_async, runtime_tool_by_key, to_runtime_tool_dto_with_db_async,
@@ -36,6 +38,66 @@ fn normalize_optional_text(value: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AntigravityPluginSource<'a> {
+    Main { plugin_id: &'a str },
+    Wsl { distro: &'a str, plugin_id: &'a str },
+}
+
+fn antigravity_plugin_tool_key(plugin: &AntigravityPluginInfo) -> String {
+    match plugin
+        .wsl_distro
+        .as_deref()
+        .filter(|distro| !distro.is_empty())
+    {
+        Some(distro) => format!("antigravity_plugin::wsl::{}::{}", distro, plugin.plugin_id),
+        None => format!("antigravity_plugin::{}", plugin.plugin_id),
+    }
+}
+
+fn antigravity_plugin_tool_name(plugin: &AntigravityPluginInfo) -> String {
+    match plugin
+        .wsl_distro
+        .as_deref()
+        .filter(|distro| !distro.is_empty())
+    {
+        Some(distro) => format!(
+            "Antigravity Plugin (WSL {}): {}",
+            distro, plugin.display_name
+        ),
+        None => format!("Antigravity Plugin: {}", plugin.display_name),
+    }
+}
+
+fn antigravity_wsl_mcp_tool_key(distro: &str) -> String {
+    format!("antigravity_wsl_mcp::{}", distro)
+}
+
+fn antigravity_wsl_mcp_tool_name(distro: &str) -> String {
+    format!("Antigravity CLI (WSL {})", distro)
+}
+
+fn parse_antigravity_plugin_source(tool_key: &str) -> Option<AntigravityPluginSource<'_>> {
+    let rest = tool_key.strip_prefix("antigravity_plugin::")?;
+    if let Some(after_wsl) = rest.strip_prefix("wsl::") {
+        let (distro, plugin_id) = after_wsl.split_once("::")?;
+        if distro.is_empty() || plugin_id.is_empty() {
+            return None;
+        }
+        Some(AntigravityPluginSource::Wsl { distro, plugin_id })
+    } else if rest.is_empty() {
+        None
+    } else {
+        Some(AntigravityPluginSource::Main { plugin_id: rest })
+    }
+}
+
+fn parse_antigravity_wsl_mcp_distro(tool_key: &str) -> Option<&str> {
+    tool_key
+        .strip_prefix("antigravity_wsl_mcp::")
+        .filter(|distro| !distro.is_empty())
 }
 
 // ==================== MCP Server CRUD ====================
@@ -1142,6 +1204,51 @@ pub async fn mcp_import_from_tool<R: Runtime>(
         let mcp_json_path = plugin.install_path.join(".mcp.json");
         let servers = import_servers_from_plugin_mcp_json(&mcp_json_path)?;
         (servers, format!("Plugin: {}", plugin.display_name))
+    } else if let Some(source) = parse_antigravity_plugin_source(&toolKey) {
+        // Antigravity plugin source: find the plugin and read its mcp_config.json
+        let plugins = antigravity_plugins::get_installed_plugins(state.db(), true).await;
+        let plugin = plugins
+            .iter()
+            .find(|plugin| match source {
+                AntigravityPluginSource::Main { plugin_id } => {
+                    plugin.wsl_distro.is_none() && plugin.plugin_id == plugin_id
+                }
+                AntigravityPluginSource::Wsl { distro, plugin_id } => {
+                    plugin.plugin_id == plugin_id
+                        && plugin
+                            .wsl_distro
+                            .as_deref()
+                            .is_some_and(|plugin_distro| plugin_distro.eq_ignore_ascii_case(distro))
+                }
+            })
+            .ok_or_else(|| match source {
+                AntigravityPluginSource::Main { plugin_id } => {
+                    format!("Antigravity plugin not found: {}", plugin_id)
+                }
+                AntigravityPluginSource::Wsl { distro, plugin_id } => {
+                    format!(
+                        "Antigravity plugin not found: {} (WSL {})",
+                        plugin_id, distro
+                    )
+                }
+            })?;
+        let mcp_config_path = plugin.install_path.join("mcp_config.json");
+        let servers = import_servers_from_antigravity_plugin_mcp_json(&mcp_config_path)?;
+        (servers, antigravity_plugin_tool_name(plugin))
+    } else if let Some(distro) = parse_antigravity_wsl_mcp_distro(&toolKey) {
+        // Windows cross-end scan of the WSL-side Antigravity global MCP config.
+        let roots = antigravity_plugins::get_extra_wsl_config_roots(state.db(), true).await;
+        let root = roots
+            .iter()
+            .find(|root| {
+                root.wsl_distro
+                    .as_deref()
+                    .is_some_and(|root_distro| root_distro.eq_ignore_ascii_case(distro))
+            })
+            .ok_or_else(|| format!("Antigravity WSL config not found: {}", distro))?;
+        let mcp_config_path = root.config_dir.join("mcp_config.json");
+        let servers = import_servers_from_antigravity_plugin_mcp_json(&mcp_config_path)?;
+        (servers, antigravity_wsl_mcp_tool_name(distro))
     } else {
         // Standard tool source
         let tool = runtime_tool_by_key(&toolKey, &custom_tools)
@@ -1338,6 +1445,12 @@ async fn mcp_scan_servers_inner(state: &SqliteDbState) -> Result<McpScanResultDt
         existing_servers.iter().map(|s| s.name.clone()).collect();
     let claude_plugins =
         crate::coding::tools::claude_plugins::get_installed_plugins(&scan_db).await;
+    let antigravity_roots = antigravity_plugins::get_antigravity_config_roots(scan_db, true).await;
+    let extra_wsl_ag_roots: Vec<_> = antigravity_roots
+        .iter()
+        .filter(|root| root.wsl_distro.is_some())
+        .cloned()
+        .collect();
 
     let mut scan_targets = Vec::new();
     for tool in &mcp_tools {
@@ -1359,6 +1472,8 @@ async fn mcp_scan_servers_inner(state: &SqliteDbState) -> Result<McpScanResultDt
     // Run the blocking file system operations in a dedicated thread pool
     // to avoid blocking the tokio async runtime
     let scan_result = tokio::task::spawn_blocking(move || {
+        let antigravity_plugins =
+            antigravity_plugins::discover_plugins_in_config_roots(&antigravity_roots);
         let mut total_tools_scanned = 0;
         let mut servers: Vec<McpDiscoveredServerDto> = Vec::new();
 
@@ -1425,6 +1540,78 @@ async fn mcp_scan_servers_inner(state: &SqliteDbState) -> Result<McpScanResultDt
                 }
                 Err(e) => {
                     eprintln!("Failed to scan plugin {}: {}", plugin.plugin_id, e);
+                }
+            }
+        }
+
+        // Scan Antigravity WSL global MCP config (Windows cross-end read-only).
+        for root in &extra_wsl_ag_roots {
+            let Some(distro) = root.wsl_distro.as_deref() else {
+                continue;
+            };
+            let mcp_config_path = root.config_dir.join("mcp_config.json");
+            if !mcp_config_path.exists() {
+                continue;
+            }
+
+            let tool_key = antigravity_wsl_mcp_tool_key(distro);
+            let tool_name = antigravity_wsl_mcp_tool_name(distro);
+            total_tools_scanned += 1;
+
+            match import_servers_from_antigravity_plugin_mcp_json(&mcp_config_path) {
+                Ok(imported) => {
+                    for server in imported {
+                        if existing_names.contains(&server.name) {
+                            continue;
+                        }
+                        servers.push(McpDiscoveredServerDto {
+                            name: server.name,
+                            tool_key: tool_key.clone(),
+                            tool_name: tool_name.clone(),
+                            server_type: server.server_type,
+                            server_config: server.server_config,
+                            source_enabled_tools: Vec::new(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Failed to scan Antigravity WSL MCP ({}): {}", distro, e);
+                }
+            }
+        }
+
+        // Scan Antigravity plugins for MCP servers.
+        for plugin in &antigravity_plugins {
+            let mcp_config_path = plugin.install_path.join("mcp_config.json");
+            if !mcp_config_path.exists() {
+                continue;
+            }
+
+            let tool_key = antigravity_plugin_tool_key(plugin);
+            let tool_name = antigravity_plugin_tool_name(plugin);
+            total_tools_scanned += 1;
+
+            match import_servers_from_antigravity_plugin_mcp_json(&mcp_config_path) {
+                Ok(imported) => {
+                    for server in imported {
+                        if existing_names.contains(&server.name) {
+                            continue;
+                        }
+                        servers.push(McpDiscoveredServerDto {
+                            name: server.name,
+                            tool_key: tool_key.clone(),
+                            tool_name: tool_name.clone(),
+                            server_type: server.server_type,
+                            server_config: server.server_config,
+                            source_enabled_tools: Vec::new(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Failed to scan Antigravity plugin {}: {}",
+                        plugin.plugin_id, e
+                    );
                 }
             }
         }
@@ -1925,4 +2112,77 @@ pub async fn mcp_init_default_favorites(state: State<'_, SqliteDbState>) -> Resu
     mcp_store::save_mcp_preferences(&state, &prefs).await?;
 
     Ok(inserted_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn plugin_info(display_name: &str, wsl_distro: Option<&str>) -> AntigravityPluginInfo {
+        AntigravityPluginInfo {
+            plugin_id: "google-colab-cli".to_string(),
+            display_name: display_name.to_string(),
+            install_path: PathBuf::from(r"C:\fake\google-colab-cli"),
+            wsl_distro: wsl_distro.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn antigravity_plugin_tool_key_and_name_round_trip_for_local_plugin() {
+        let plugin = plugin_info("Google Colab", None);
+        let key = antigravity_plugin_tool_key(&plugin);
+        assert_eq!(key, "antigravity_plugin::google-colab-cli");
+        assert_eq!(
+            antigravity_plugin_tool_name(&plugin),
+            "Antigravity Plugin: Google Colab"
+        );
+        assert_eq!(
+            parse_antigravity_plugin_source(&key),
+            Some(AntigravityPluginSource::Main {
+                plugin_id: "google-colab-cli"
+            })
+        );
+    }
+
+    #[test]
+    fn antigravity_plugin_tool_key_and_name_round_trip_for_wsl_plugin() {
+        let plugin = plugin_info("Google Colab", Some("Ubuntu"));
+        let key = antigravity_plugin_tool_key(&plugin);
+        assert_eq!(key, "antigravity_plugin::wsl::Ubuntu::google-colab-cli");
+        assert_eq!(
+            antigravity_plugin_tool_name(&plugin),
+            "Antigravity Plugin (WSL Ubuntu): Google Colab"
+        );
+        assert_eq!(
+            parse_antigravity_plugin_source(&key),
+            Some(AntigravityPluginSource::Wsl {
+                distro: "Ubuntu",
+                plugin_id: "google-colab-cli"
+            })
+        );
+    }
+
+    #[test]
+    fn antigravity_wsl_mcp_tool_key_and_name_round_trip() {
+        let key = antigravity_wsl_mcp_tool_key("Ubuntu-22.04");
+        assert_eq!(key, "antigravity_wsl_mcp::Ubuntu-22.04");
+        assert_eq!(
+            antigravity_wsl_mcp_tool_name("Ubuntu-22.04"),
+            "Antigravity CLI (WSL Ubuntu-22.04)"
+        );
+        assert_eq!(parse_antigravity_wsl_mcp_distro(&key), Some("Ubuntu-22.04"));
+        assert_eq!(parse_antigravity_wsl_mcp_distro("antigravity_wsl_mcp::"), None);
+        assert_eq!(parse_antigravity_wsl_mcp_distro("cc_switch"), None);
+    }
+
+    #[test]
+    fn invalid_antigravity_plugin_keys_are_rejected() {
+        assert_eq!(parse_antigravity_plugin_source("antigravity_plugin::"), None);
+        assert_eq!(
+            parse_antigravity_plugin_source("antigravity_plugin::wsl::Ubuntu"),
+            None
+        );
+        assert_eq!(parse_antigravity_plugin_source("plugin::x"), None);
+    }
 }

@@ -8,6 +8,7 @@ use super::content_hash::hash_dir;
 use super::skill_store;
 use super::tool_adapters::{get_all_tool_adapters, RuntimeToolAdapter};
 use super::types::{OnboardingGroup, OnboardingPlan, OnboardingVariant};
+use crate::coding::tools::antigravity_plugins::AntigravityPluginInfo;
 use crate::coding::tools::claude_plugins::PluginInfo;
 use crate::SqliteDbState;
 
@@ -59,6 +60,8 @@ pub async fn build_onboarding_plan(
         .collect::<std::collections::HashSet<_>>();
     let claude_plugins =
         crate::coding::tools::claude_plugins::get_installed_plugins(&state.db()).await;
+    let antigravity_plugins =
+        crate::coding::tools::antigravity_plugins::get_installed_plugins(state, true).await;
 
     // Run the blocking file system operations in a dedicated thread pool
     // to avoid blocking the tokio async runtime
@@ -78,6 +81,7 @@ pub async fn build_onboarding_plan(
             &filter_ctx,
             &custom_tools,
             &claude_plugins,
+            &antigravity_plugins,
             &cc_switch_enabled,
         )
     })
@@ -90,6 +94,7 @@ fn build_onboarding_plan_in_home(
     filter_ctx: &FilterContext<'_>,
     custom_tools: &[super::types::CustomTool],
     claude_plugins: &[PluginInfo],
+    antigravity_plugins: &[AntigravityPluginInfo],
     cc_switch_enabled: &HashMap<String, Vec<String>>,
 ) -> Result<OnboardingPlan> {
     // Get all adapters (built-in + custom)
@@ -160,6 +165,43 @@ fn build_onboarding_plan_in_home(
         let adapter = RuntimeToolAdapter {
             key: format!("plugin::{}", plugin.plugin_id),
             display_name: format!("Plugin: {}", plugin.display_name),
+            relative_skills_dir: skills_dir.to_string_lossy().to_string(),
+            relative_detect_dir: skills_dir.to_string_lossy().to_string(),
+            is_custom: false,
+            force_copy: true,
+            icon_url: None,
+        };
+        scanned += 1;
+        let detected = scan_runtime_tool_dir(&adapter, &skills_dir)?;
+        all_detected.extend(filter_detected(detected, filter_ctx));
+    }
+
+    // Scan Antigravity plugins for skills
+    for plugin in antigravity_plugins {
+        let skills_dir = plugin.install_path.join("skills");
+        if !skills_dir.is_dir() {
+            continue;
+        }
+        let (key, display_name) = match plugin
+            .wsl_distro
+            .as_deref()
+            .filter(|distro| !distro.is_empty())
+        {
+            Some(distro) => (
+                format!("antigravity_plugin::wsl::{}::{}", distro, plugin.plugin_id),
+                format!(
+                    "Antigravity Plugin (WSL {}): {}",
+                    distro, plugin.display_name
+                ),
+            ),
+            None => (
+                format!("antigravity_plugin::{}", plugin.plugin_id),
+                format!("Antigravity Plugin: {}", plugin.display_name),
+            ),
+        };
+        let adapter = RuntimeToolAdapter {
+            key,
+            display_name,
             relative_skills_dir: skills_dir.to_string_lossy().to_string(),
             relative_detect_dir: skills_dir.to_string_lossy().to_string(),
             is_custom: false,
@@ -371,5 +413,95 @@ fn detect_link(path: &Path) -> (bool, Option<std::path::PathBuf>) {
                 (false, None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coding::tools::antigravity_plugins::AntigravityPluginInfo;
+
+    #[test]
+    fn onboarding_discovers_skills_from_antigravity_plugins() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("plugins/google-colab-cli");
+        let skill_dir = plugin_dir.join("skills/colab-operator");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: colab-operator\ndescription: test skill\n---\n\nbody\n",
+        )
+        .unwrap();
+
+        let plugins = vec![AntigravityPluginInfo {
+            plugin_id: "google-colab-cli".to_string(),
+            display_name: "Google Colab".to_string(),
+            install_path: plugin_dir,
+            wsl_distro: None,
+        }];
+
+        let plan = build_onboarding_plan_in_home(
+            temp.path(),
+            &FilterContext::default(),
+            &[],
+            &[],
+            &plugins,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert!(plan.total_tools_scanned >= 1);
+        assert!(plan.total_skills_found >= 1);
+        let variant = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.variants.iter())
+            .find(|variant| variant.tool == "antigravity_plugin::google-colab-cli")
+            .expect("Antigravity plugin skill should be discovered");
+        assert_eq!(variant.name, "colab-operator");
+        assert_eq!(variant.tool_display, "Antigravity Plugin: Google Colab");
+        assert_eq!(Path::new(&variant.path), skill_dir.as_path());
+    }
+
+    #[test]
+    fn onboarding_uses_wsl_key_and_label_for_wsl_antigravity_plugins() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("plugins/colab");
+        let skill_dir = plugin_dir.join("skills/colab-operator");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: colab-operator\n---\n",
+        )
+        .unwrap();
+
+        let plugins = vec![AntigravityPluginInfo {
+            plugin_id: "colab".to_string(),
+            display_name: "Google Colab".to_string(),
+            install_path: plugin_dir,
+            wsl_distro: Some("Ubuntu".to_string()),
+        }];
+
+        let plan = build_onboarding_plan_in_home(
+            temp.path(),
+            &FilterContext::default(),
+            &[],
+            &[],
+            &plugins,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let variant = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.variants.iter())
+            .find(|variant| variant.tool == "antigravity_plugin::wsl::Ubuntu::colab")
+            .expect("WSL Antigravity plugin skill should be discovered");
+        assert_eq!(variant.name, "colab-operator");
+        assert_eq!(
+            variant.tool_display,
+            "Antigravity Plugin (WSL Ubuntu): Google Colab"
+        );
     }
 }

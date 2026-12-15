@@ -91,7 +91,9 @@ pub struct SkillPreferences {
     /// Enable the background discover pass (issue #446).
     pub auto_sync_enabled: bool,
     /// Enabled scan source identities (see `auto_discover`), e.g. `central`,
-    /// `tool:codex`, `extra:cc_switch`, `plugin:<id>`, `custom:<path>`.
+    /// `tool:codex`, `extra:cc_switch`, `plugin:<id>`,
+    /// `antigravity_plugin:<id>` (WSL: `antigravity_plugin:wsl:<distro>:<id>`),
+    /// `custom:<path>`.
     /// `None` means "never configured" and resolves to central only.
     pub auto_sync_sources: Option<Vec<String>>,
     /// User-added directories shown in the source list. Kept separately from
@@ -475,7 +477,8 @@ pub struct AutoUpdateConfigDto {
 /// read time so WSL/custom runtime roots and cross-machine restores keep working.
 #[derive(Clone, Debug, Serialize)]
 pub struct AutoSyncSourceDto {
-    /// Stable identity: `central`, `tool:<key>`, `extra:<key>`, `plugin:<id>`, `custom:<path>`.
+    /// Stable identity: `central`, `tool:<key>`, `extra:<key>`, `plugin:<id>`,
+    /// `antigravity_plugin:<id>` (WSL: `antigravity_plugin:wsl:<distro>:<id>`), `custom:<path>`.
     pub id: String,
     pub label: String,
     /// `central` | `tool` | `extra` | `plugin` | `custom`

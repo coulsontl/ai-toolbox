@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::command_normalize;
-use super::format_configs::get_format_config;
+use super::format_configs::{get_format_config, ANTIGRAVITY_FORMAT};
 use super::types::{now_ms, McpServer, McpSyncDetail};
 use crate::coding::{
     expand_local_path, runtime_location,
@@ -1827,6 +1827,58 @@ pub fn import_servers_from_plugin_mcp_json(
     Ok(servers)
 }
 
+/// Import MCP servers from an Antigravity plugin's `mcp_config.json` (or the
+/// shared Antigravity user MCP config).
+///
+/// The standard shape is `{ "mcpServers": { ... } }`. Some early plugin
+/// bundles wrote the server map flat at the top level, so keep a defensive
+/// fallback limited to entries that actually look like MCP server definitions.
+pub fn import_servers_from_antigravity_plugin_mcp_json(
+    path: &std::path::Path,
+) -> Result<Vec<McpServer>, String> {
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read Antigravity plugin mcp_config.json: {}", e))?;
+    let content = content.trim();
+    if content.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let root: Value = json5::from_str(content)
+        .map_err(|e| format!("Failed to parse Antigravity plugin mcp_config.json: {}", e))?;
+
+    if root.get("mcpServers").is_some() {
+        return parse_mcp_servers_from_value(&root, "mcpServers", Some(&ANTIGRAVITY_FORMAT));
+    }
+
+    let Some(object) = root.as_object() else {
+        return Ok(vec![]);
+    };
+    let now = now_ms();
+    let mut servers = Vec::new();
+    for (name, server_config) in object {
+        let Some(entry) = server_config.as_object() else {
+            continue;
+        };
+        let looks_like_server = ["command", "url", "serverUrl", "httpUrl"]
+            .iter()
+            .any(|field| entry.contains_key(*field));
+        if !looks_like_server {
+            continue;
+        }
+        if let Some(server) =
+            parse_server_config(name, server_config, Some(&ANTIGRAVITY_FORMAT), now)
+        {
+            servers.push(server);
+        }
+    }
+
+    Ok(servers)
+}
+
 /// Import servers from TOML config file
 fn import_servers_from_toml(
     config_path: &PathBuf,
@@ -3201,5 +3253,107 @@ X-Test = "yes"
 
         assert_eq!(built["timeout"], json!(90));
         assert!(built.get("timeoutMs").is_none());
+    }
+
+    #[test]
+    fn antigravity_plugin_mcp_json_parses_stdio_and_remote_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &path,
+            json!({
+                "mcpServers": {
+                    "colab-mcp": {
+                        "command": "uvx",
+                        "args": ["git+https://github.com/googlecolab/colab-mcp"]
+                    },
+                    "remote-server-url": {
+                        "serverUrl": "https://example.com/mcp",
+                        "headers": { "Authorization": "Bearer token" }
+                    },
+                    "remote-url": { "url": "https://legacy.example.com/mcp" },
+                    "remote-http-url": { "httpUrl": "https://http.example.com/mcp" },
+                    "sse-server": {
+                        "type": "sse",
+                        "serverUrl": "https://sse.example.com/sse"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let servers = import_servers_from_antigravity_plugin_mcp_json(&path).unwrap();
+        assert_eq!(servers.len(), 5);
+
+        let colab = servers.iter().find(|s| s.name == "colab-mcp").unwrap();
+        assert_eq!(colab.server_type, "stdio");
+        assert_eq!(colab.server_config["command"], "uvx");
+        assert_eq!(
+            colab.server_config["args"],
+            json!(["git+https://github.com/googlecolab/colab-mcp"])
+        );
+
+        let remote = servers
+            .iter()
+            .find(|s| s.name == "remote-server-url")
+            .unwrap();
+        assert_eq!(remote.server_type, "http");
+        assert_eq!(remote.server_config["url"], "https://example.com/mcp");
+        assert_eq!(
+            remote.server_config["headers"]["Authorization"],
+            "Bearer token"
+        );
+
+        for (name, expected_url) in [
+            ("remote-url", "https://legacy.example.com/mcp"),
+            ("remote-http-url", "https://http.example.com/mcp"),
+        ] {
+            let server = servers.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(server.server_type, "http");
+            assert_eq!(server.server_config["url"], expected_url);
+        }
+
+        let sse = servers.iter().find(|s| s.name == "sse-server").unwrap();
+        assert_eq!(sse.server_type, "sse");
+        assert_eq!(sse.server_config["url"], "https://sse.example.com/sse");
+    }
+
+    #[test]
+    fn antigravity_plugin_mcp_json_supports_flat_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &path,
+            json!({
+                "colab": { "command": "uvx", "args": ["colab-mcp"] },
+                "remote": { "serverUrl": "https://example.com/mcp" },
+                "metadata": { "version": 1 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let servers = import_servers_from_antigravity_plugin_mcp_json(&path).unwrap();
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, vec!["colab", "remote"]);
+        assert_eq!(servers[0].server_type, "stdio");
+        assert_eq!(servers[1].server_type, "http");
+        assert_eq!(servers[1].server_config["url"], "https://example.com/mcp");
+    }
+
+    #[test]
+    fn antigravity_plugin_mcp_json_handles_missing_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert!(import_servers_from_antigravity_plugin_mcp_json(&missing)
+            .unwrap()
+            .is_empty());
+
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, "   \n").unwrap();
+        assert!(import_servers_from_antigravity_plugin_mcp_json(&empty)
+            .unwrap()
+            .is_empty());
     }
 }

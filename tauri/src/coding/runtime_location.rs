@@ -1939,7 +1939,7 @@ fn antigravity_prompt_path_for_location(location: &RuntimeLocationInfo) -> PathB
 ///
 /// Same WSL Direct rule as the prompt path: resolve from `linux_user_root`,
 /// never from the module runtime root.
-fn antigravity_gemini_home_dir_for_location(location: &RuntimeLocationInfo) -> PathBuf {
+pub fn antigravity_gemini_home_dir_for_location(location: &RuntimeLocationInfo) -> PathBuf {
     if location.mode == RuntimeLocationMode::WslDirect {
         if let Some(wsl) = location.wsl.as_ref() {
             let linux_path = expand_home_from_user_root(wsl.linux_user_root.as_deref(), "~/.gemini");
@@ -1959,6 +1959,27 @@ pub async fn get_antigravity_gemini_home_dir_async(
     Ok(antigravity_gemini_home_dir_for_location(
         &get_antigravity_runtime_location_async(db).await?,
     ))
+}
+
+/// Antigravity CLI's shared user-level MCP config: `$HOME/.gemini/config/mcp_config.json`.
+///
+/// Like the global rules file, this path depends on `$HOME` rather than the
+/// CLI runtime root, so WSL Direct resolves it through `linux_user_root`.
+fn antigravity_mcp_config_path_for_location(location: &RuntimeLocationInfo) -> PathBuf {
+    if location.mode == RuntimeLocationMode::WslDirect {
+        if let Some(wsl) = location.wsl.as_ref() {
+            let linux_path = expand_home_from_user_root(
+                wsl.linux_user_root.as_deref(),
+                "~/.gemini/config/mcp_config.json",
+            );
+            if !linux_path.starts_with('~') {
+                return build_windows_unc_path(&wsl.distro, &linux_path);
+            }
+        }
+    }
+    antigravity_gemini_home_dir_for_location(location)
+        .join("config")
+        .join("mcp_config.json")
 }
 
 pub fn get_antigravity_prompt_path_sync(db: &crate::db::SqliteDbState) -> Result<PathBuf, String> {
@@ -2515,6 +2536,9 @@ pub fn get_tool_mcp_config_path_sync(
         "codebuddy" => get_codebuddy_runtime_location_sync(db)
             .ok()
             .and_then(|location| location.host_path.parent().map(codebuddy_mcp_path_in)),
+        "antigravity_cli" => get_antigravity_runtime_location_sync(db)
+            .ok()
+            .map(|location| antigravity_mcp_config_path_for_location(&location)),
         _ => None,
     }
 }
@@ -2565,6 +2589,10 @@ pub async fn get_tool_mcp_config_path_async(
             .await
             .ok()
             .and_then(|location| location.host_path.parent().map(codebuddy_mcp_path_in)),
+        "antigravity_cli" => get_antigravity_runtime_location_async(db)
+            .await
+            .ok()
+            .map(|location| antigravity_mcp_config_path_for_location(&location)),
         _ => None,
     }
 }
@@ -3184,6 +3212,36 @@ mod tests {
             prompt_path.to_string_lossy(),
             r"\\wsl.localhost\Ubuntu\home\tester\.gemini\config\GEMINI.md"
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_cli_mcp_config_path_wsl_direct_uses_wsl_home() {
+        let _guard = TEST_RUNTIME_LOCATION_LOCK.lock().await;
+        clear_runtime_location_cache();
+        let (_temp_dir, db) = create_test_db().await;
+        let location = RuntimeLocationInfo {
+            mode: RuntimeLocationMode::WslDirect,
+            source: "custom".to_string(),
+            host_path: PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\tester\.gemini\antigravity-cli",
+            ),
+            wsl: Some(WslLocationInfo {
+                distro: "Ubuntu".to_string(),
+                linux_path: "/home/tester/.gemini/antigravity-cli".to_string(),
+                linux_user_root: Some("/home/tester".to_string()),
+            }),
+        };
+        set_cached_runtime_location("antigravity", location);
+
+        let sync_path = get_tool_mcp_config_path_sync(&db, "antigravity_cli")
+            .expect("sync antigravity_cli mcp path");
+        let async_path = get_tool_mcp_config_path_async(&db, "antigravity_cli")
+            .await
+            .expect("async antigravity_cli mcp path");
+
+        let expected = r"\\wsl.localhost\Ubuntu\home\tester\.gemini\config\mcp_config.json";
+        assert_eq!(sync_path.to_string_lossy(), expected);
+        assert_eq!(async_path.to_string_lossy(), expected);
     }
 
     #[test]

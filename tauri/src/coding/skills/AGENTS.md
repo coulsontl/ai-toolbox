@@ -198,6 +198,13 @@ Skills 模块提供 AI 编程工具技能的统一管理功能。用户可以从
 6. **扫描 Claude Code 插件 skills/**
    - 合成 tool key `plugin::{plugin_id}`，`force_copy: true`
 
+6.1 **扫描 Antigravity 插件 skills/**
+   - 通过 `tools::antigravity_plugins::get_installed_plugins(state, true)` 发现插件（含 Windows 跨端只读扫描的 WSL 根）
+   - 仅扫描含 `skills/` 子目录的插件
+   - 本机/Direct 合成 tool key `antigravity_plugin::{plugin_id}`、显示名 `Antigravity Plugin: {display_name}`
+   - WSL 根合成 tool key `antigravity_plugin::wsl::{distro}::{plugin_id}`、显示名 `Antigravity Plugin (WSL {distro}): {display_name}`
+   - 与 Claude 插件一致走 `scan_runtime_tool_dir` + `filter_detected`，`force_copy: true`
+
 7. **过滤已管理的技能**
    - 排除 link_target 指向中央仓库的技能
    - 排除已在 sync_details 中记录的目标路径
@@ -498,7 +505,10 @@ skills-git-cache/
 | `tool:<key>` | 工具运行时 skills 目录（内置 + 自定义工具，跟着 WSL/自定义根走） |
 | `extra:<key>` | 第三方 store，当前只有 `cc_switch`（与 `onboarding::EXTRA_SKILL_SOURCES` 保持同步） |
 | `plugin:<id>` | Claude Code 插件的 `skills/` |
+| `antigravity_plugin:<id>` | Antigravity 插件的 `skills/`；WSL 插件为 `antigravity_plugin:wsl:<distro>:<plugin_id>` |
 | `custom:<归一化路径>` | 用户添加的目录，存 `~/...` 形式 |
+
+- `auto_discover::list_sources` 调 `antigravity_plugins::get_installed_plugins(..., false)`（`allow_wsl_probe=false`），避免后台 60s 轮询唤醒已停止的 WSL VM；只把存在 `skills/` 目录的插件作为有效来源（`kind="plugin"`, `exists=true`），纯 MCP 插件不列入设置页。
 
 **纳管语义分裂是刻意的**：`central` 原地纳管（`source_type="central"`，不复制）；其余全部复制进中央仓库（`source_type="local"`、`source_ref=原目录`），因此删除来源目录不破坏已纳管内容，后续仍能从原目录拉更新。
 

@@ -2,7 +2,7 @@ mod adapter;
 mod commands;
 mod mcp_sync;
 mod skills_sync;
-mod sync;
+pub mod sync;
 mod sync_lock;
 mod types;
 
