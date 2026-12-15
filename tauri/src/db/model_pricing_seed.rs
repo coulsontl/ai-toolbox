@@ -687,6 +687,7 @@ mod tests {
                 .expect("bundled pricing");
 
         for (model_id, input, output, cache_read, cache_creation) in [
+            ("gpt-6.3-astra", "8", "40", "0.40", "10"),
             ("gpt-6-astra", "10", "50", "1", "12.5"),
             ("gpt-6.1-sol", "2", "10", "0.10", "2.5"),
             // Sonnet 5.5 ships at Sonnet 5's permanent $2/$10 rate; Anthropic
@@ -695,6 +696,9 @@ mod tests {
             // Sonnet 5.5's to $0.10 while Sonnet 5 stays at $0.20.
             ("claude-sonnet-5-5", "2", "10", "0.10", "2.50"),
             ("claude-sonnet-5", "2", "10", "0.20", "2.50"),
+            // Mythos 5.2 matches Fable 5.2's spec and price and is priced
+            // without a preset entry because it is invite-only.
+            ("claude-mythos-5-2", "8", "40", "0.20", "10"),
             ("gpt-5.6", "5", "30", "0.50", "6.25"),
             ("gpt-5.6-sol", "5", "30", "0.50", "6.25"),
             ("gpt-5.6-terra", "2", "12", "0.20", "2.50"),
@@ -719,6 +723,7 @@ mod tests {
             ("step-5", "1.00", "2.70", "0.10", "0"),
             ("qwen4-35b-a3b", "0.06", "0.36", "0.003", "0.075"),
             ("deepseek-v4.1-flash-1017", "0.3", "1.2", "0.006", "0"),
+            ("deepseek-v4.1-flash-1214", "0.3", "1.2", "0.006", "0"),
             ("gemini-4-carbon", "4", "20", "0.20", "0"),
             ("gemini-4-neon", "3", "15", "0.15", "0"),
             ("gemini-4-hydrogen", "1.50", "7.50", "0.075", "0"),

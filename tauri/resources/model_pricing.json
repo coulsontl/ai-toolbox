@@ -104,6 +104,14 @@
     "cache_creation_cost_per_million": "3.75"
   },
   {
+    "model_id": "gpt-6.3-astra",
+    "display_name": "GPT-6.3 Astra",
+    "input_cost_per_million": "8",
+    "output_cost_per_million": "40",
+    "cache_read_cost_per_million": "0.40",
+    "cache_creation_cost_per_million": "10"
+  },
+  {
     "model_id": "gpt-6.2-astra",
     "display_name": "GPT-6.2 Astra",
     "input_cost_per_million": "8",
@@ -666,6 +674,14 @@
   {
     "model_id": "claude-fable-5-2",
     "display_name": "Claude Fable 5.2",
+    "input_cost_per_million": "8",
+    "output_cost_per_million": "40",
+    "cache_read_cost_per_million": "0.20",
+    "cache_creation_cost_per_million": "10"
+  },
+  {
+    "model_id": "claude-mythos-5-2",
+    "display_name": "Claude Mythos 5.2",
     "input_cost_per_million": "8",
     "output_cost_per_million": "40",
     "cache_read_cost_per_million": "0.20",
@@ -2042,6 +2058,14 @@
   {
     "model_id": "deepseek-v4.1-flash-1017",
     "display_name": "DeepSeek V4.1 Flash 1017",
+    "input_cost_per_million": "0.3",
+    "output_cost_per_million": "1.2",
+    "cache_read_cost_per_million": "0.006",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "deepseek-v4.1-flash-1214",
+    "display_name": "DeepSeek V4.1 Flash 1214",
     "input_cost_per_million": "0.3",
     "output_cost_per_million": "1.2",
     "cache_read_cost_per_million": "0.006",
