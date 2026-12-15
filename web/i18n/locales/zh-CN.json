@@ -3203,6 +3203,42 @@
       "disabled": "已恢复 OpenCode V1 配置",
       "customizeDisabledReason": "已启用 V2 配置迁移，配置文件位置由迁移管理；请先在「更多选项」中关闭迁移再修改",
       "activeHint": "已启用 V2 配置迁移：保存时会自动转换为 V2 格式，关闭开关即可恢复 V1。"
+    },
+    "runtime": {
+      "manualRestart": "重启 OpenCode",
+      "notRunning": "未检测到运行中的 OpenCode 后台服务或桌面客户端。如果你在终端运行交互式 OpenCode CLI，请手动重启该进程以载入新配置。",
+      "probeFailed": "无法检测 OpenCode 运行状态：{{error}}",
+      "staleTitle": "OpenCode 后台服务仍在运行",
+      "staleDescription": "配置已写入，但 OpenCode 后台服务仍持有修改前的配置。需要重启该服务，下次打开 OpenCode 才会生效。",
+      "staleTitleDesktop": "OpenCode 桌面客户端仍在运行",
+      "staleDescriptionDesktop": "配置已写入，但 OpenCode 桌面客户端仍持有修改前的配置。重启客户端后才会生效。",
+      "staleTitleBoth": "OpenCode 后台服务和桌面客户端仍在运行",
+      "staleDescriptionBoth": "配置已写入，但 OpenCode 后台服务和桌面客户端都仍持有修改前的配置。重启后两者都会使用新配置。",
+      "restart": "重启后台服务",
+      "restartDesktopApp": "重启 OpenCode 客户端",
+      "restartBoth": "重启后台服务与客户端",
+      "dismiss": "稍后再说",
+      "restartConfirmTitle": "重启 OpenCode 后台服务？",
+      "restartConfirmTitleDesktop": "重启 OpenCode 桌面客户端？",
+      "restartConfirmTitleBoth": "重启 OpenCode 后台服务和桌面客户端？",
+      "restartConfirmDescription": "重启会中断该服务中正在进行的 OpenCode 对话或终端。确认后新配置立即生效。",
+      "restartConfirmDescriptionDesktop": "这会重启 OpenCode 桌面客户端，客户端内正在进行的对话会中断。重启后新配置立即生效。",
+      "restartConfirmDescriptionBoth": "这会重启 OpenCode 后台服务和桌面客户端，正在进行的对话或终端会中断。重启后新配置立即生效。",
+      "restartSuccess": "OpenCode 后台服务已重启，新配置已生效",
+      "restartFailed": "重启 OpenCode 失败：{{error}}",
+      "desktopAppRestarted": "OpenCode 桌面客户端已重启，新配置已生效",
+      "bothRestarted": "OpenCode 后台服务和桌面客户端已重启，新配置已生效",
+      "autoRestarting": "正在重启 OpenCode 以载入新配置…"
+    },
+    "settings": {
+      "runtimeRestartMode": "应用配置后的重启方式",
+      "runtimeRestartModeHint": "OpenCode 的后台服务和桌面客户端启动时会读入一份配置并一直持有。写入新配置时这些进程若仍在运行，这里决定如何处理。默认「提示后我再决定」。",
+      "runtimeRestartModePrompt": "提示后我再决定",
+      "runtimeRestartModeAuto": "自动重启，不询问",
+      "runtimeRestartModeOff": "不提示也不重启",
+      "runtimeRestartModePromptSaved": "已改为：写入后提示你重启",
+      "runtimeRestartModeAutoSaved": "已改为：写入后自动重启，无需确认",
+      "runtimeRestartModeOffSaved": "已改为：写入后不再提示，也不会自动重启"
     }
   },
   "claudecode": {
@@ -3981,12 +4017,21 @@
       "restartSuccess": "后台服务已重启，新配置已生效",
       "restartFailed": "重启后台服务失败：{{error}}",
       "staleTitleDesktop": "ChatGPT 客户端仍在运行",
+      "staleTitleBoth": "Codex 后台服务和 ChatGPT 客户端仍在运行",
       "staleDescriptionDesktop": "配置已写入，但 ChatGPT 客户端自带的 Codex 服务仍持有切换前的供应商。重启客户端后才会生效。",
       "staleDescriptionBoth": "配置已写入，但 Codex 后台服务和 ChatGPT 客户端都仍持有切换前的供应商。重启后两者都会使用新配置。",
       "restartConfirmDescriptionDesktop": "这会重启 ChatGPT 客户端，客户端内正在进行的对话会中断。重启后新配置立即生效。",
       "restartDesktopApp": "重启 ChatGPT 客户端",
       "desktopAppRestarted": "ChatGPT 客户端已重启，新配置已生效",
-      "autoRestarting": "正在重启 Codex 进程以载入新配置…"
+      "bothRestarted": "Codex 后台服务和 ChatGPT 客户端已重启，新配置已生效",
+      "autoRestarting": "正在重启 Codex 进程以载入新配置…",
+      "manualRestart": "重启 Codex",
+      "notRunning": "未检测到运行中的 Codex 后台服务或 ChatGPT 客户端。如果你在终端运行交互式 Codex CLI，请手动重启该进程以载入新配置。",
+      "probeFailed": "无法检测 Codex 运行状态：{{error}}",
+      "restartConfirmTitleDesktop": "重启 ChatGPT 客户端？",
+      "restartConfirmTitleBoth": "重启 Codex 后台服务和 ChatGPT 客户端？",
+      "restartConfirmDescriptionBoth": "这会重启 Codex 后台服务和 ChatGPT 客户端，两者中正在进行的对话会中断。重启后新配置立即生效。",
+      "restartBoth": "重启后台服务与客户端"
     }
   },
   "geminicli": {

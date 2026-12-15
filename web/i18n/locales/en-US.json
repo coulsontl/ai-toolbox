@@ -3206,6 +3206,42 @@
       "disabled": "OpenCode V1 config restored",
       "customizeDisabledReason": "V2 config migration manages the config file location. Turn it off in More Options before changing the path.",
       "activeHint": "V2 config migration is on: saves are converted to the V2 format automatically. Turn the switch off to restore V1."
+    },
+    "runtime": {
+      "manualRestart": "Restart OpenCode",
+      "notRunning": "No running OpenCode background service or desktop app was detected. If you are running the interactive OpenCode CLI in a terminal, restart that process manually to load the new configuration.",
+      "probeFailed": "Failed to check OpenCode runtime status: {{error}}",
+      "staleTitle": "OpenCode background service is still running",
+      "staleDescription": "The configuration was written, but the OpenCode background service still holds the previous configuration. Restart it so the next OpenCode launch uses the new settings.",
+      "staleTitleDesktop": "The OpenCode desktop app is still running",
+      "staleDescriptionDesktop": "The configuration was written, but the OpenCode desktop app still holds the previous configuration. Restart the app for it to take effect.",
+      "staleTitleBoth": "The OpenCode background service and desktop app are still running",
+      "staleDescriptionBoth": "The configuration was written, but both the OpenCode background service and desktop app still hold the previous configuration. Restarting applies the new configuration to both.",
+      "restart": "Restart background service",
+      "restartDesktopApp": "Restart OpenCode app",
+      "restartBoth": "Restart service and app",
+      "dismiss": "Not now",
+      "restartConfirmTitle": "Restart the OpenCode background service?",
+      "restartConfirmTitleDesktop": "Restart the OpenCode desktop app?",
+      "restartConfirmTitleBoth": "Restart the OpenCode background service and desktop app?",
+      "restartConfirmDescription": "Restarting interrupts any OpenCode conversation or terminal running in that service. Once confirmed, the new configuration takes effect immediately.",
+      "restartConfirmDescriptionDesktop": "This restarts the OpenCode desktop app and interrupts any conversation running in it. The new configuration takes effect right after the restart.",
+      "restartConfirmDescriptionBoth": "This restarts the OpenCode background service and desktop app and interrupts any running conversations or terminals. The new configuration takes effect right after the restart.",
+      "restartSuccess": "OpenCode background service restarted; the new configuration is now active",
+      "restartFailed": "Failed to restart OpenCode: {{error}}",
+      "desktopAppRestarted": "The OpenCode desktop app has been restarted; the new configuration is now active",
+      "bothRestarted": "OpenCode background service and desktop app restarted; the new config is now active",
+      "autoRestarting": "Restarting OpenCode so it picks up the new configuration…"
+    },
+    "settings": {
+      "runtimeRestartMode": "Restart behaviour after writing configuration",
+      "runtimeRestartModeHint": "OpenCode's background service and desktop app each hold a copy of the configuration they read at startup. This decides what happens when they are still running as new configuration is written. The default is to ask first.",
+      "runtimeRestartModePrompt": "Ask me first",
+      "runtimeRestartModeAuto": "Restart without asking",
+      "runtimeRestartModeOff": "Do nothing",
+      "runtimeRestartModePromptSaved": "Saved: you will be asked to restart after writing",
+      "runtimeRestartModeAutoSaved": "Saved: writing will restart automatically without asking",
+      "runtimeRestartModeOffSaved": "Saved: writing will neither prompt nor restart"
     }
   },
   "claudecode": {
@@ -3984,12 +4020,21 @@
       "restartSuccess": "Background service restarted; the new configuration is now active",
       "restartFailed": "Failed to restart the background service: {{error}}",
       "staleTitleDesktop": "The ChatGPT app is still running",
+      "staleTitleBoth": "Codex background service and ChatGPT app are still running",
       "staleDescriptionDesktop": "The configuration was written, but the Codex service bundled with the ChatGPT app still holds the previous provider. Restart the app for it to take effect.",
       "staleDescriptionBoth": "The configuration was written, but both the Codex background service and the ChatGPT app still hold the previous provider. Restarting applies the new configuration to both.",
       "restartConfirmDescriptionDesktop": "This restarts the ChatGPT app and interrupts any conversation running in it. The new configuration takes effect right after the restart.",
       "restartDesktopApp": "Restart the ChatGPT app",
       "desktopAppRestarted": "The ChatGPT app has been restarted; the new configuration is now active",
-      "autoRestarting": "Restarting Codex so it picks up the new configuration…"
+      "bothRestarted": "Codex background service and ChatGPT app restarted; the new config is now active",
+      "autoRestarting": "Restarting Codex so it picks up the new configuration…",
+      "manualRestart": "Restart Codex",
+      "notRunning": "No running Codex background service or ChatGPT app was detected. If you are running the interactive Codex CLI in a terminal, restart that process manually to load the new configuration.",
+      "probeFailed": "Failed to check Codex runtime status: {{error}}",
+      "restartConfirmTitleDesktop": "Restart the ChatGPT app?",
+      "restartConfirmTitleBoth": "Restart the Codex background service and ChatGPT app?",
+      "restartConfirmDescriptionBoth": "This restarts the Codex background service and the ChatGPT app and interrupts any conversation running in either. The new configuration takes effect right after the restart.",
+      "restartBoth": "Restart service and app"
     }
   },
   "geminicli": {

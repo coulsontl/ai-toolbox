@@ -52,6 +52,8 @@ interface OhMyOpenCodeSlimSettingsProps {
   allowClearAppliedConfig?: boolean;
   onConfigApplied?: (config: OhMyOpenCodeSlimConfig) => void;
   onConfigUpdated?: () => void;
+  /** Called after an action rewrote the live runtime config file on disk. */
+  onLiveConfigChanged?: () => void;
 }
 
 const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
@@ -61,6 +63,7 @@ const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
   allowClearAppliedConfig = false,
   onConfigApplied,
   onConfigUpdated,
+  onLiveConfigChanged,
 }) => {
   const { t } = useTranslation();
   const { omosConfigRefreshKey, incrementOmosConfigRefresh } = useRefreshStore();
@@ -189,6 +192,7 @@ const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
           if (onConfigUpdated) {
             onConfigUpdated();
           }
+          onLiveConfigChanged?.();
         } catch (error) {
           console.error('Failed to clear Oh My OpenCode Slim applied config:', error);
           message.error(t('opencode.ohMyOpenCode.clearAppliedError'));
@@ -245,6 +249,12 @@ const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
     try {
       // Check if this is a __local__ config (temporary config from local file)
       const isLocalConfig = editingConfig?.id === LOCAL_CONFIG_ID;
+      // Updating the applied config (or saving the local-file bridge, which
+      // re-applies the file) rewrites the live runtime config; creating or
+      // copying a record does not.
+      const rewritesLiveConfig = isLocalConfig
+        ? Boolean(editingConfig?.isApplied)
+        : Boolean(editingConfig && !isCopyMode && editingConfig.isApplied);
 
       if (isLocalConfig) {
         // Save local config to database using saveOhMyOpenCodeSlimLocalConfig
@@ -288,6 +298,9 @@ const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
       if (onConfigUpdated) {
         onConfigUpdated();
       }
+      if (rewritesLiveConfig) {
+        onLiveConfigChanged?.();
+      }
     } catch (error) {
       console.error('Failed to save config:', error);
       message.error(t('common.error'));
@@ -329,6 +342,9 @@ const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
       if (!isLocalConfig) {
         incrementOmosConfigRefresh();
         await refreshTrayMenu();
+      }
+      if (isLocalConfig || configs.some((config) => config.isApplied)) {
+        onLiveConfigChanged?.();
       }
     } catch (error) {
       console.error('Failed to save global config:', error);

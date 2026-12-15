@@ -35,6 +35,12 @@ interface GlobalPromptSettingsProps {
   refreshKey?: number;
   onUpdated?: () => Promise<void> | void;
   /**
+   * Fired only when a prompt preset actually rewrites the live prompt file on
+   * disk: apply, disable, saving the local file, or editing an applied preset.
+   * Creating an unapplied preset, deleting one, or reordering does not call it.
+   */
+  onLivePromptChanged?: () => Promise<void> | void;
+  /**
    * Whether the collapse panel should be opened on mount.
    * Used by pages that provide "jump to section" sidebars.
    */
@@ -65,6 +71,7 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
   collapseKey,
   refreshKey = 0,
   onUpdated,
+  onLivePromptChanged,
   defaultExpanded = false,
   toolName,
   promptFileName,
@@ -110,6 +117,15 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
     await onUpdated?.();
   };
 
+  const notifyLivePromptChanged = () => {
+    if (!onLivePromptChanged) {
+      return;
+    }
+    void Promise.resolve(onLivePromptChanged()).catch((error) => {
+      console.error('Failed to handle global prompt live change:', error);
+    });
+  };
+
   const handleAddConfig = () => {
     setEditingConfig(null);
     setConfigModalOpen(true);
@@ -144,6 +160,7 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
       message.success(t('common.prompt.applySuccess'));
       await loadConfigs();
       await notifyUpdated();
+      notifyLivePromptChanged();
     } catch (error) {
       console.error('Failed to apply global prompt config:', error);
       message.error(t('common.error'));
@@ -160,6 +177,7 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
           message.success(t('common.success'));
           await loadConfigs();
           await notifyUpdated();
+          notifyLivePromptChanged();
         } catch (error) {
           console.error('Failed to disable global prompt config:', error);
           message.error(t('common.error'));
@@ -169,6 +187,10 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
   };
 
   const handleConfigSuccess = async (values: GlobalPromptConfigFormValues) => {
+    const isEditingLocalConfig = editingConfig?.id === LOCAL_CONFIG_ID;
+    const updatesAppliedConfig = Boolean(editingConfig?.id)
+      && !isEditingLocalConfig
+      && Boolean(editingConfig?.isApplied);
     const payload: GlobalPromptConfigInput = {
       id: editingConfig?.id !== LOCAL_CONFIG_ID ? editingConfig?.id : undefined,
       name: values.name,
@@ -177,7 +199,7 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
     };
 
     try {
-      if (editingConfig?.id === LOCAL_CONFIG_ID) {
+      if (isEditingLocalConfig) {
         await service.saveLocalConfig(payload);
       } else if (editingConfig?.id) {
         await service.updateConfig(payload);
@@ -190,6 +212,9 @@ const GlobalPromptSettings: React.FC<GlobalPromptSettingsProps> = ({
       setEditingConfig(null);
       await loadConfigs();
       await notifyUpdated();
+      if (isEditingLocalConfig || updatesAppliedConfig) {
+        notifyLivePromptChanged();
+      }
     } catch (error) {
       console.error('Failed to save global prompt config:', error);
       message.error(t('common.error'));

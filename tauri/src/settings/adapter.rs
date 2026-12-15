@@ -104,6 +104,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         ),
         antigravity_process_restart_mode: get_antigravity_process_restart_mode(&value),
         codex_daemon_restart_mode: get_codex_daemon_restart_mode(&value),
+        opencode_runtime_restart_mode: get_opencode_runtime_restart_mode(&value),
         codex_unified_session_history_enabled: get_bool(
             &value,
             "codex_unified_session_history_enabled",
@@ -180,6 +181,18 @@ fn get_codex_daemon_restart_mode(value: &Value) -> String {
         .and_then(|v| v.as_str())
         .filter(|mode| matches!(*mode, "prompt" | "auto" | "off"))
         .unwrap_or(crate::settings::types::DEFAULT_CODEX_DAEMON_RESTART_MODE)
+        .to_string()
+}
+
+/// OpenCode runtime restart mode, whitelisted: an unknown or missing value
+/// (older database, hand-edited JSON) falls back to `prompt`, which is the
+/// behaviour users already had before this setting existed.
+fn get_opencode_runtime_restart_mode(value: &Value) -> String {
+    value
+        .get("opencode_runtime_restart_mode")
+        .and_then(|v| v.as_str())
+        .filter(|mode| matches!(*mode, "prompt" | "auto" | "off"))
+        .unwrap_or(crate::settings::types::DEFAULT_OPENCODE_RUNTIME_RESTART_MODE)
         .to_string()
 }
 
@@ -715,6 +728,7 @@ mod tests {
     use super::{from_db_value, to_db_value};
     use crate::settings::{
         DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE, DEFAULT_CODEX_DAEMON_RESTART_MODE,
+        DEFAULT_OPENCODE_RUNTIME_RESTART_MODE,
     };
     use serde_json::json;
 
@@ -1611,6 +1625,34 @@ mod tests {
         assert_eq!(
             settings.codex_daemon_restart_mode,
             DEFAULT_CODEX_DAEMON_RESTART_MODE
+        );
+    }
+
+    #[test]
+    fn opencode_runtime_restart_mode_defaults_to_prompt() {
+        assert_eq!(
+            from_db_value(json!({})).opencode_runtime_restart_mode,
+            DEFAULT_OPENCODE_RUNTIME_RESTART_MODE
+        );
+    }
+
+    #[test]
+    fn opencode_runtime_restart_mode_preserves_known_values() {
+        for mode in ["prompt", "auto", "off"] {
+            let settings = from_db_value(json!({ "opencode_runtime_restart_mode": mode }));
+            assert_eq!(settings.opencode_runtime_restart_mode, mode);
+
+            let round_tripped = from_db_value(to_db_value(&settings));
+            assert_eq!(round_tripped.opencode_runtime_restart_mode, mode);
+        }
+    }
+
+    #[test]
+    fn opencode_runtime_restart_mode_falls_back_on_unknown_value() {
+        let settings = from_db_value(json!({ "opencode_runtime_restart_mode": "sometimes" }));
+        assert_eq!(
+            settings.opencode_runtime_restart_mode,
+            DEFAULT_OPENCODE_RUNTIME_RESTART_MODE
         );
     }
 

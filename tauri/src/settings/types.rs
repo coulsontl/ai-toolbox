@@ -313,6 +313,12 @@ pub struct AppSettings {
     /// a future mode does not force a schema migration; unknown values fall back
     /// to `prompt` (see `web/utils/codexDaemonRestartMode.ts`).
     pub codex_daemon_restart_mode: String,
+    /// What to do after applying an OpenCode provider while a local runtime
+    /// (OpenCode 2.x background service or desktop app) still holds the previous
+    /// config: `prompt` shows the restart notification, `auto` restarts without
+    /// asking, `off` does neither. Stored as a string; unknown values fall back
+    /// to `prompt` (see `get_opencode_runtime_restart_mode`).
+    pub opencode_runtime_restart_mode: String,
     /// Let official Codex sessions use the shared custom history bucket (default: false)
     pub codex_unified_session_history_enabled: bool,
     /// Append --dangerously-skip-permissions when launching Claude provider CLI (default: false)
@@ -435,6 +441,7 @@ impl Default for AppSettings {
             codex_preserve_official_auth_on_switch: false,
             antigravity_process_restart_mode: default_antigravity_process_restart_mode(),
             codex_daemon_restart_mode: default_codex_daemon_restart_mode(),
+            opencode_runtime_restart_mode: default_opencode_runtime_restart_mode(),
             codex_unified_session_history_enabled: false,
             claude_cli_launch_full_access: false,
             codex_cli_launch_full_access: false,
@@ -467,6 +474,14 @@ pub const DEFAULT_CODEX_DAEMON_RESTART_MODE: &str = "prompt";
 
 pub fn default_codex_daemon_restart_mode() -> String {
     DEFAULT_CODEX_DAEMON_RESTART_MODE.to_string()
+}
+
+/// Default for `opencode_runtime_restart_mode`: keep the existing behaviour,
+/// where a running holder triggers the restart notification.
+pub const DEFAULT_OPENCODE_RUNTIME_RESTART_MODE: &str = "prompt";
+
+pub fn default_opencode_runtime_restart_mode() -> String {
+    DEFAULT_OPENCODE_RUNTIME_RESTART_MODE.to_string()
 }
 
 pub fn default_sidebar_hidden_by_page() -> HashMap<String, bool> {

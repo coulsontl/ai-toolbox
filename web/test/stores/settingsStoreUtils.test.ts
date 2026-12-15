@@ -83,6 +83,7 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     opencode_use_legacy_oh_my_config: false,
     opencode_omo_upgrade_confirmed: false,
     opencode_dual_write_reasoning_variant: false,
+    opencode_runtime_restart_mode: 'prompt',
     codex_preserve_official_auth_on_switch: false,
     antigravity_process_restart_mode: 'prompt',
     codex_daemon_restart_mode: 'prompt',

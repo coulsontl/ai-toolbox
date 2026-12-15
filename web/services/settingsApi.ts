@@ -6,6 +6,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type { CodexDaemonRestartMode } from '@/types/codex';
+import type { OpenCodeRuntimeRestartMode } from '@/types/opencode';
 import type { AntigravityProcessRestartMode } from '../utils/antigravityProcessRestartMode';
 
 // Types matching Rust structures
@@ -176,6 +177,12 @@ export interface AppSettings {
   opencode_use_legacy_oh_my_config: boolean;
   opencode_omo_upgrade_confirmed: boolean;
   opencode_dual_write_reasoning_variant: boolean;
+  /**
+   * What to do after writing OpenCode config while a runtime process still
+   * holds the previous config: `prompt` | `auto` | `off`. The backend already
+   * normalises unknown values to `prompt`.
+   */
+  opencode_runtime_restart_mode: OpenCodeRuntimeRestartMode;
   codex_preserve_official_auth_on_switch: boolean;
   /**
    * What to do when running `agy` / `agy acp` processes or the Antigravity
@@ -285,6 +292,7 @@ export const defaultSettings: AppSettings = {
   opencode_use_legacy_oh_my_config: false,
   opencode_omo_upgrade_confirmed: false,
   opencode_dual_write_reasoning_variant: false,
+  opencode_runtime_restart_mode: 'prompt',
   codex_preserve_official_auth_on_switch: false,
   antigravity_process_restart_mode: 'prompt',
   codex_daemon_restart_mode: 'prompt',
@@ -328,6 +336,7 @@ export const getSettings = async (): Promise<AppSettings> => {
       backup_plugins_enabled: settings.backup_plugins_enabled ?? true,
       codex_preserve_official_auth_on_switch: settings.codex_preserve_official_auth_on_switch ?? false,
       codex_daemon_restart_mode: settings.codex_daemon_restart_mode ?? 'prompt',
+      opencode_runtime_restart_mode: settings.opencode_runtime_restart_mode ?? 'prompt',
       codex_unified_session_history_enabled: settings.codex_unified_session_history_enabled ?? false,
       collapsed_toolbar_tabs: settings.collapsed_toolbar_tabs ?? [],
       right_toolbar_order: settings.right_toolbar_order ?? [],
