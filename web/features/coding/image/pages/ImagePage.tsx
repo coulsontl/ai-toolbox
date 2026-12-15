@@ -1428,7 +1428,7 @@ const ImagePage: React.FC = () => {
                   <Image
                     src={asset.previewUrl}
                     alt=""
-                    className={styles.resultImage}
+                    classNames={{ root: styles.resultImage }}
                     preview={{ mask: t('common.preview') }}
                   />
                   <span className={styles.resultBadge}>
@@ -1607,7 +1607,7 @@ const ImagePage: React.FC = () => {
                   <Image
                     src={convertFileSrc(job.output_assets[0].file_path)}
                     alt=""
-                    className={styles.historyPreviewImage}
+                    classNames={{ root: styles.historyPreviewImage }}
                     preview={{ mask: t('common.preview') }}
                   />
                 </div>
