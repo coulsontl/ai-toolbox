@@ -21,6 +21,8 @@ aitoolbox [--json] [--timeout 120] [--control-file PATH] <command>
 
 `--json` 输出机器可读结果；写操作默认等待桌面授权。`--timeout` 必须大于设置页的 `approvalTimeoutSecs`（默认 60 秒），否则本地 socket 会先超时、CLI 看不到真实的授权结果。120 秒是默认值；把 `--timeout` 调小不会缩短桌面弹窗，只会让 CLI 提前放弃。
 
+Docker / Headless 部署时，Control API 只监听容器内 `127.0.0.1`，请在宿主机用 `docker exec ai-toolbox aitoolbox status --json` 调用（镜像内置 `/usr/local/bin/aitoolbox`）；发现文件位于 `/data/home/.ai-toolbox/control.json`（`0600`），宿主机上的 `aitoolbox` 无法直达容器回环控制面。`AI_TOOLBOX_CONTROL_API_MODE` 默认 `read_only`（写操作返回 `read_only`、退出码 4），可设为 `web_approve`（写操作在面板审批）或 `auto_approve`（自动通过，仅限可信环境）；完整说明见 `references/docker.md`。
+
 ### 1.1 `aitoolbox` 不在 PATH 时
 
 `command not found` 只说明命令不在 PATH 中，不代表控制面没启动；不要先让用户重装应用。

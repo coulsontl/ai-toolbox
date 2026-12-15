@@ -656,4 +656,31 @@ mod tests {
         assert_eq!(event.event, "from-trait");
         assert_eq!(event.payload, json!(42));
     }
+
+    #[test]
+    fn desktop_capabilities_preserve_desktop_invariants() {
+        let capabilities = RuntimeCapabilities::desktop();
+        assert_eq!(capabilities.runtime_mode, RuntimeMode::Desktop);
+        assert!(
+            !capabilities.default_hide_local_cli_tabs,
+            "desktop must keep local CLI tabs visible by default"
+        );
+        assert!(capabilities.supports_tray, "desktop must keep the tray");
+        assert!(
+            capabilities.supports_local_cli_takeover,
+            "desktop must keep local CLI takeover"
+        );
+        assert!(
+            capabilities.supports_desktop_updater,
+            "desktop must keep the in-app updater"
+        );
+        assert_eq!(
+            capabilities.export_staging_dir, None,
+            "desktop uses native save dialogs instead of an export staging dir"
+        );
+        assert!(
+            !crate::coding::proxy_gateway::server_fail_closed_enabled(),
+            "server fail-closed mode must stay off by default in desktop builds"
+        );
+    }
 }

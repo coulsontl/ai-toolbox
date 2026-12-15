@@ -1,6 +1,6 @@
 ---
 name: ai-toolbox
-description: AI Toolbox 桌面应用的内置使用指南与 Agent 行动手册。当用户提到 AI Toolbox、aitoolbox 命令、本地控制 API / control API、Coding CLI 供应商与模型配置、Proxy Gateway 接管或故障切换、Magpie 插件、Skills/MCP 同步、WSL/SSH 同步、备份恢复时，先读本技能。也适用于排障：aitoolbox 退出码 3/4/5、approval_denied、approval_timeout、read_only、unsupported、gateway 端口占用或插件模型连不通。
+description: AI Toolbox 桌面应用与 Docker / Headless 部署（ai-toolbox-server）的内置使用指南与 Agent 行动手册。当用户提到 AI Toolbox、aitoolbox 命令、docker exec aitoolbox、本地控制 API / control API、Coding CLI 供应商与模型配置、Proxy Gateway 接管或故障切换、Magpie 插件、Skills/MCP 同步、WSL/SSH 同步、Docker / Headless 部署、备份恢复、Arch Linux 安装（.deb 转 pkg 的 debtap 转换）时，先读本技能。也适用于排障：aitoolbox 退出码 3/4/5、approval_denied、approval_timeout、read_only、unsupported、gateway 端口占用、Docker 容器无法启动/健康检查失败或插件模型连不通。
 ---
 
 # AI Toolbox 使用指南
@@ -19,6 +19,7 @@ aitoolbox status --json
 
 - 返回 `running: true` 才继续。
 - 退出码 `3` 表示应用没启动、控制面被关闭或令牌失效。请用户在「设置 → Agent 集成（本地控制）」中启用；默认不要读取/复制发现文件里的 token，只有本机找不到任何 `aitoolbox` 二进制时，才按 §3.9 的受限降级方式在内存中读取。
+- Docker / Headless 部署下，CLI 与发现文件都在容器内：用 `docker exec ai-toolbox aitoolbox status --json`，发现文件为 `/data/home/.ai-toolbox/control.json`（只监听容器内 `127.0.0.1`）；宿主机上的 `aitoolbox` 无法直达容器回环控制面。详见 §3.12 与 `references/docker.md`。
 - 需要完整命令树、退出码与 `cliKey` 枚举时，读 `references/control-cli.md`。
 
 ### 1.2 再确认能力边界
@@ -50,6 +51,7 @@ aitoolbox cli list --json
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
 - 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
+- Docker / Headless 部署中，以上命令在容器内执行：`docker exec ai-toolbox aitoolbox <command> ...`；审批策略由 `AI_TOOLBOX_CONTROL_API_MODE` 控制，默认 `read_only`（写操作返回 `read_only`、退出码 4），可设为 `web_approve`（写操作在面板审批）或 `auto_approve`（仅限可信环境）。
 - 每次写操作后做一次只读核对，不要只相信退出码。
 
 ### 1.4 授权与失败处理
@@ -86,6 +88,7 @@ aitoolbox cli list --json
 | 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖、按协议的端点覆盖（`endpoints`）、按模型的协议收窄（`modelProtocols`）、端点自动探测与模型发现/测试 | 插件中心的自定义渠道，或 `aitoolbox channel` |
 | 人设 | 保存可编辑的系统提示词，启用后在网关请求中替换/追加（replace/strict/append/off），可从 GitHub / 本地目录 / agent-purge 导入并推送到各 CLI 的提示词方案 | 插件中心的人设页面，或 `aitoolbox persona` |
 | 本地控制 API | 让本机 Agent 通过 `127.0.0.1` + Bearer Token 调用同一套配置能力，写操作默认弹窗授权 | `Settings` → Agent 集成 |
+| Docker / Headless 部署 | 零 GUI 依赖的 `ai-toolbox-server` 容器形态：单容器提供浏览器面板、OpenAI 兼容代理网关、内置 Bun 与 `aitoolbox` CLI，单卷 `/data`；默认单端口 `37123`，可选分端口 | 浏览器访问面板，或 `docker exec ai-toolbox aitoolbox`；见 `references/docker.md` |
 | 系统托盘 | 不打开主窗口即可切换常用供应商、模型、提示词、MCP 和 Skills | 托盘菜单 |
 | 深链接 | 通过 `aitoolbox://` 导入或分享供应商配置 | 浏览器 / 聊天应用 |
 
@@ -202,6 +205,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 - 自动发现每 60 秒扫描一次配置的来源目录，只把「本轮新纳管」的 Skill 分发到目标工具；不会把用户手动取消的工具绑定重新加回来。
 - 分组、备注、标签是 AI Toolbox 内部元数据，不写入 `SKILL.md`，也不触发工具同步。
 - 内置技能 `ai-toolbox` 随应用发布，不可删除、不可编辑，但可以自由取消 Universal 或任意工具的同步。
+- Docker / Headless 构建或设置了 `AI_TOOLBOX_DATA_DIR` 的隔离数据目录不会自动把内置 Skill 写入宿主机 `~/.agents/skills`，它只落在数据目录内的 Skills 中央仓库（容器默认 `/data/skills/ai-toolbox`）；需要时可手动勾选同步目标或作为 SSH 同步源。
 
 ### 3.5 MCP 管理
 
@@ -219,7 +223,8 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 ### 3.7 备份与恢复
 
 - 备份入口在 `Settings` → 备份；支持本地目录、WebDAV、GitHub/Gitee 私有仓库。
-- 可以选择备份项、排除敏感文件，并设置加密口令。加密口令保存在系统凭据库，不写进备份文件。
+- 可以选择备份项、排除敏感文件，并设置加密口令。桌面端加密口令保存在系统凭据库，不写进备份文件；Docker / Headless 等无系统钥匙串环境改用 AES-256-GCM 加密文件 `/data/plugins/keys/credentials.enc`，请连同主密钥（`AI_TOOLBOX_MASTER_KEY` 或 `/data/plugins/keys/master.key`）一起安全保存，否则加密备份无法解密。
+- Docker / Headless 环境没有原生保存对话框，导出与本地备份通过服务端暂存目录 `/data/tmp/exports` 与浏览器下载完成（`/_rpc/download` 只开放白名单子目录，会拒绝 `plugins/keys/`、`ai-toolbox.db`、`credentials.enc` 等敏感文件）。
 - 备份是「配置与元数据」备份，不是所有工具运行时目录的完整镜像。
 - 恢复后建议重启应用，让托盘、WSL/SSH 和网关重新读取配置。
 - 跨机器恢复时，路径会尽量按 `~/...`、`%APPDATA%/...` 这类可迁移形式解析；旧机器的绝对用户路径不保证可用。
@@ -229,6 +234,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 - 默认开启，只监听 `127.0.0.1:0`（随机端口），令牌写入私有 `control.json`；设置页只显示状态、策略和安装入口，**永远不显示 token**。
 - 默认「每次都询问」：写操作会在桌面弹窗等待用户确认；`approvalTimeoutSecs` 默认 60 秒（可设 15–300），CLI 的 `--timeout` 要大于它。
 - 安装：设置页「Agent 集成 → aitoolbox 命令行 → 安装到 PATH」，或直接运行仓库构建出的 `aitoolbox`。安装后重开终端；`command not found` 通常是 PATH 未刷新，`unknown subcommand` 通常是旧二进制，重新安装即可。安装过一次后，桌面端升级会在启动时自动把已安装的 `aitoolbox` 同步为新版本，不需要每次升级后重新安装。
+- Docker / Headless 部署中，镜像已内置 `/usr/local/bin/aitoolbox`；Control API 只监听容器内 `127.0.0.1`，在容器内执行 `docker exec ai-toolbox aitoolbox status --json` 等命令。审批策略由 `AI_TOOLBOX_CONTROL_API_MODE` 控制：默认 `read_only` 仅允许只读，`web_approve` 在面板弹出审批，`auto_approve` 自动通过所有写操作（仅限可信环境）。
 - 常用命令与退出码见 §1 和 `references/control-cli.md`，这里不再重复。
 
 ### 3.9 本机没有 `aitoolbox` 命令时
@@ -239,6 +245,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
    - Windows：`%LOCALAPPDATA%\AI Toolbox\bin\aitoolbox.exe`；或桌面端可执行文件同目录的 `aitoolbox.exe`。
    - macOS：`~/.local/bin/aitoolbox`；或 `/Applications/AI Toolbox.app/Contents/MacOS/aitoolbox`。
    - Linux：`~/.local/bin/aitoolbox`；或 `/usr/bin/aitoolbox`。
+   - Docker / Headless 容器：镜像内为 `/usr/local/bin/aitoolbox`，通常在宿主机用 `docker exec ai-toolbox aitoolbox status --json` 调用；发现文件位于 `/data/home/.ai-toolbox/control.json`，宿主机 CLI 不能直接访问容器回环控制面。
    - 本地开发仓：`cli/target/release/aitoolbox`、`cli/target/debug/aitoolbox`（Windows 带 `.exe`）。
 
    找到后先用 `<绝对路径> status --json` 验证，后续命令沿用同一路径。
@@ -291,6 +298,49 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 
 安全提醒：`ctx.form` 里的 `password` / `secret` 字段是解密后的明文，**不要把 secret 字段写进 `ctx.log` / `console` / 返回的 `message` 或 `status`**——运行记录的 `output` 与消息会持久化到磁盘。`ctx.log` 会做通用凭据脱敏，但不能替代你自己避免打印自定义 secret。完整字段、`ctx` API、返回值与示例见 `references/plugins.md` §8.8。
 
+### 3.12 Docker / Headless 部署与容器内操作
+
+Docker / Headless 形态使用零 GUI 依赖的 `ai-toolbox-server`（基于 `debian:13-slim`，`tini` 作 PID 1，`nonroot` 65532:65532，内置固定版本 Bun `1.4.2` 与 `aitoolbox` CLI，单卷 `/data`）。完整说明、环境变量对照表、安全边界与排障见 `references/docker.md`。
+
+- 快速启动：`mkdir -p data && sudo chown -R 65532:65532 data` → `cp .env.example .env` → `docker compose up -d --build`。默认单端口 `37123` 同时服务面板与网关（面板内部把网关路径反向代理到只监听 `127.0.0.1` 的内部端口，热重启网关不掉面板）；设置 `AI_TOOLBOX_PANEL_PORT=37124` 可启用分端口，公网只暴露网关端口。
+- 首次管理员：默认在面板登录页注册（`POST /api/panel/setup` 只能成功一次）；也可用 `AI_TOOLBOX_ADMIN_USER` + `AI_TOOLBOX_ADMIN_PASSWORD`（≥8 位）或合法 bcrypt 哈希 `AI_TOOLBOX_ADMIN_PASSWORD_HASH` 首次播种，仅在库中无 `panel_admin` 记录时生效，之后以数据库为准；初始化完成前不要把面板暴露公网。
+- Server Fail-Closed：`AI_TOOLBOX_ALLOW_NO_KEY` 默认 `0`，非回环来源的受保护网关/MCP 请求必须携带有效且已启用的 `sk-atb-...` Key（在面板创建并启用第一把 Key 即可放行）；`/mcp/plugins` 只允许不带渠道限制的全局 Key，渠道受限 Key 返回 `403 api_key_channel_forbidden`。
+- 反向代理必须配置 `AI_TOOLBOX_TRUSTED_PROXIES`（填写反代对端的具体 IP/CIDR），否则所有请求看起来都来自反代地址，容易触发按 IP 的 5 次失败锁定（5 分钟）；默认 Cookie 会话使用单 Cookie 双段轮换，宽限外重放会吊销整条会话链，重启容器后需重新登录。
+- 容器内操作：`docker exec ai-toolbox aitoolbox status --json`；Control API 只监听容器内 `127.0.0.1`，发现文件位于 `/data/home/.ai-toolbox/control.json`；`AI_TOOLBOX_CONTROL_API_MODE` 默认 `read_only`，可选 `web_approve` / `auto_approve`。
+- 与桌面端差异：默认隐藏 16 个本机 CLI Tab 与 WSL（可在「设置 → 通用设置 → 模块显示」手动开启 CLI Tab 作为配置库与 SSH 同步源）；无系统钥匙串时使用 AES-256-GCM 加密文件凭据 `/data/plugins/keys/credentials.enc`（生产推荐外置 `AI_TOOLBOX_MASTER_KEY`）；内置 Skill 在容器/隔离目录不写宿主机 `~/.agents/skills`；远程 OAuth 用「远程 OAuth 回调助手」提交 `http://localhost:<port>/...` 回调 URL 完成登录；导出与本地备份通过浏览器下载完成（`/_rpc/download` 严格白名单保护 `master.key` / `ai-toolbox.db`）；容器内无桌面自更新，升级需拉取新镜像重建容器。
+- 优雅停机：`SIGTERM` 55 秒预算（排空 HTTP → 停网关 → 停插件/Bun 宿主 → 清理临时文件与发现文件 → SQLite WAL checkpoint），Compose 需保留 `stop_grace_period: 65s`；健康检查 `ai-toolbox-server healthcheck` 校验 `/health` 返回 HTTP 200 且 `gatewayRunning != false`。
+
+### 3.13 Linux / Arch Linux 安装：将 `.deb` 转化为 Arch `.pkg.tar.zst`（Issue #197）
+
+Arch Linux 上可用 `debtap` 把发布页提供的 `.deb` 转换为 Arch 可安装包。以下用 `<version>` 表示目标版本号，并以 `0.9.2` 为例：
+
+1. 安装 `debtap`：
+
+   ```bash
+   paru -S debtap
+   ```
+
+2. 转换 `.deb`（前面的 Packager / License 提示一路回车使用默认值即可）：
+
+   ```bash
+   debtap -U AI.Toolbox_<version>_amd64.deb
+   ```
+
+   以 `0.9.2` 为例：
+
+   ```bash
+   debtap -U AI.Toolbox_0.9.2_amd64.deb
+   ```
+
+3. **关键步骤**：当提示是否编辑 `.PKGINFO` 和 `.INSTALL` 时，选择编辑器打开 `.PKGINFO`，**将依赖中的 `gtk` 删除，保留 `gtk3`**，保存并退出；`.INSTALL` 保持默认即可。
+4. 安装生成的包：
+
+   ```bash
+   sudo pacman -U ai-toolbox-<version>-1-x86_64.pkg.tar.zst
+   ```
+
+   `0.9.2` 对应 `sudo pacman -U ai-toolbox-0.9.2-1-x86_64.pkg.tar.zst`。若 `debtap` 输出的文件名与示例略有差异，以终端提示的实际文件名为准。
+
 ## 4. 常见问题排查
 
 ### 4.1 网关启动失败或端口占用
@@ -333,6 +383,7 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 - 退出码 `5`：看 `error.code`（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`），修正目标后重试一次。
 - 出现 `Host` / `Origin` 403 是安全防护，不要尝试伪造请求头；用 `aitoolbox` 或本机工具访问。
 - 发现文件路径以设置页显示为准；不要 `cat` 它，也不要把内容粘到聊天里。只有 §3.9 的受限降级才在内存中读取 `url`/`token`，且不回显。
+- Docker / Headless 部署：宿主机上 `aitoolbox status` 退出码 `3` 时，改用 `docker exec ai-toolbox aitoolbox status --json`（容器内发现文件为 `/data/home/.ai-toolbox/control.json`）；写操作返回 `read_only`（退出码 4）是 `AI_TOOLBOX_CONTROL_API_MODE=read_only` 的预期行为，可改 `web_approve`（在面板审批）或 `auto_approve`（仅限可信环境）。容器启动、端口、健康检查与 Fail-Closed 401/403 排障见 `references/docker.md`。
 
 ### 4.4 Windows 路径与 WSL Direct
 
@@ -369,3 +420,4 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 
 - `references/control-cli.md`：`aitoolbox` 完整命令树、`cliKey`/scope 枚举、授权风险等级、退出码与安全红线。
 - `references/plugins.md`：插件类型、清单、Bridge API、中间件沙箱、Provider 宿主、市场 `registry.json` 与本地热调试闭环。扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab、系统托盘快捷菜单、文件 / SQLite / 网络 / 原生 Webview）见 §8；数据源读取器见 §7；`magpie.agent` CLI Agent（会话浏览、用量采集与 Reader 桥接）见 §7.5。
+- `references/docker.md`：Docker / Headless 部署（`ai-toolbox-server`）的镜像构成、单端口/分端口拓扑、15 个环境变量对照表、首次管理员与 Fail-Closed 鉴权、容器内 `aitoolbox` 操作、Docker 与桌面端差异、优雅停机、升级与常见排障。

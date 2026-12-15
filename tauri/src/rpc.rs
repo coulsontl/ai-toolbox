@@ -114,7 +114,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "normalize_backup_custom_entry_path" | "list_backup_file_filter_path_options" | "set_auto_launch" | "get_auto_launch_status" |
         "set_keep_awake" | "restart_app" | "test_proxy_connection" | "backup_database" |
         "restore_database" | "complete_pending_restore" | "cancel_pending_restore" | "get_database_path" |
-        "open_app_data_dir" | "save_backup_settings" | "get_backup_repository_settings" | "get_backup_encryption_status" |
+        "save_backup_settings" | "get_backup_repository_settings" | "get_backup_encryption_status" |
         "backup_to_repository" | "list_repository_backups" | "restore_from_repository" | "delete_repository_backup" |
         "test_backup_repository_connection" | "get_app_data_dir_info" | "set_app_data_dir_override" | "backup_to_webdav" |
         "list_webdav_backups" | "restore_from_webdav" | "test_webdav_connection" | "delete_webdav_backup"
@@ -357,7 +357,6 @@ async fn host_settings(
         "complete_pending_restore" => invoke_rpc!(crate::settings::backup::restore::__rpc_complete_pending_restore, app, args),
         "cancel_pending_restore" => invoke_rpc!(crate::settings::backup::restore::__rpc_cancel_pending_restore, app, args),
         "get_database_path" => invoke_rpc!(crate::settings::backup::__rpc_get_database_path, app, args),
-        "open_app_data_dir" => invoke_rpc!(crate::settings::backup::__rpc_open_app_data_dir, app, args),
         "save_backup_settings" => invoke_rpc!(crate::settings::backup::__rpc_save_backup_settings, app, args),
         "get_backup_repository_settings" => invoke_rpc!(crate::settings::backup::__rpc_get_backup_repository_settings, app, args),
         "get_backup_encryption_status" => invoke_rpc!(crate::settings::backup::__rpc_get_backup_encryption_status, app, args),

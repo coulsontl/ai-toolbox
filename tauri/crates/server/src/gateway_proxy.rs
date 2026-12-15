@@ -45,7 +45,7 @@ pub fn is_gateway_path(path: &str) -> bool {
         || has_prefix("/claude-desktop")
         || has_prefix("/workbuddy")
         || has_prefix("/codebuddy")
-        || has_prefix("/mcp")
+        || path.starts_with("/mcp/")
         || has_prefix("/agent")
         || path == "/chat/completions"
         || path == "/responses"

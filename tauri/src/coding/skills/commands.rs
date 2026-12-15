@@ -1440,6 +1440,102 @@ mod skill_source_tests {
         assert!(doc.truncated);
         assert!(doc.content.len() <= SKILL_DOCUMENT_READ_CAP_BYTES + 16);
     }
+
+    #[test]
+    fn inventory_export_path_uses_home_for_desktop_default() {
+        let home = tempfile::tempdir().expect("temp home");
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let path = resolve_inventory_export_path(
+            true,
+            None,
+            Some(data_dir.path().to_path_buf()),
+            Some(home.path().to_path_buf()),
+            1_700_000_000_000,
+        )
+        .expect("desktop default export path");
+
+        assert_eq!(
+            path,
+            home.path().join("skill-group-1700000000000.json")
+        );
+    }
+
+    #[test]
+    fn inventory_export_path_uses_home_for_desktop_blank_env() {
+        let home = tempfile::tempdir().expect("temp home");
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let path = resolve_inventory_export_path(
+            true,
+            Some("   "),
+            Some(data_dir.path().to_path_buf()),
+            Some(home.path().to_path_buf()),
+            42,
+        )
+        .expect("desktop blank env export path");
+
+        assert_eq!(path, home.path().join("skill-group-42.json"));
+    }
+
+    #[test]
+    fn inventory_export_path_uses_data_dir_for_headless_build() {
+        let home = tempfile::tempdir().expect("temp home");
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let path = resolve_inventory_export_path(
+            false,
+            None,
+            Some(data_dir.path().to_path_buf()),
+            Some(home.path().to_path_buf()),
+            1_700_000_000_001,
+        )
+        .expect("headless export path");
+
+        assert_eq!(
+            path,
+            data_dir
+                .path()
+                .join("tmp")
+                .join("exports")
+                .join("skill-group-1700000000001.json")
+        );
+    }
+
+    #[test]
+    fn inventory_export_path_uses_data_dir_when_data_dir_env_set() {
+        let home = tempfile::tempdir().expect("temp home");
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let path = resolve_inventory_export_path(
+            true,
+            Some("/isolated/data"),
+            Some(data_dir.path().to_path_buf()),
+            Some(home.path().to_path_buf()),
+            99,
+        )
+        .expect("isolated desktop export path");
+
+        assert_eq!(
+            path,
+            data_dir
+                .path()
+                .join("tmp")
+                .join("exports")
+                .join("skill-group-99.json")
+        );
+    }
+
+    #[test]
+    fn inventory_export_path_falls_back_to_home_when_data_dir_unavailable() {
+        let home = tempfile::tempdir().expect("temp home");
+        let path = resolve_inventory_export_path(
+            false,
+            None,
+            None,
+            Some(home.path().to_path_buf()),
+            7,
+        )
+        .expect("fallback export path");
+
+        assert_eq!(path, home.path().join("skill-group-7.json"));
+    }
 }
 
 // --- Install Skills ---
@@ -2775,7 +2871,7 @@ pub async fn skills_export_inventory_file(
     state: State<'_, SqliteDbState>,
 ) -> Result<String, String> {
     let json = build_inventory_json(&app, &state).await?;
-    let path = default_inventory_export_path()?;
+    let path = default_inventory_export_path(&app)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create export directory: {}", e))?;
@@ -2838,9 +2934,46 @@ async fn build_inventory_json(
         .map_err(|e| format!("Failed to serialize inventory: {}", e))
 }
 
-fn default_inventory_export_path() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| "Failed to resolve home directory".to_string())?;
-    Ok(home.join(format!("skill-group-{}.json", now_ms())))
+/// Headless/server builds and desktop runs with an explicit isolated data
+/// directory must not export Inventory files into the host's home directory:
+/// the file would pollute the host and live outside the `/_rpc/download`
+/// whitelist (`<data_dir>/tmp/exports`).
+fn should_use_isolated_inventory_export_dir(
+    is_desktop_build: bool,
+    env_data_dir: Option<&str>,
+) -> bool {
+    !is_desktop_build || env_data_dir.is_some_and(|value| !value.trim().is_empty())
+}
+
+fn resolve_inventory_export_path(
+    is_desktop_build: bool,
+    env_data_dir: Option<&str>,
+    app_data_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    timestamp_ms: i64,
+) -> Result<PathBuf, String> {
+    let file_name = format!("skill-group-{timestamp_ms}.json");
+    if should_use_isolated_inventory_export_dir(is_desktop_build, env_data_dir) {
+        if let Some(app_data_dir) = app_data_dir {
+            return Ok(app_data_dir.join("tmp").join("exports").join(file_name));
+        }
+    }
+    let home = home_dir.ok_or_else(|| "Failed to resolve home directory".to_string())?;
+    Ok(home.join(file_name))
+}
+
+fn default_inventory_export_path(app: &crate::host::AppHandle) -> Result<PathBuf, String> {
+    // Resolve the session data dir the same way `resolve_central_repo_path`
+    // does: it honors `AI_TOOLBOX_DATA_DIR` and the desktop data-dir override,
+    // while Tauri's `app.path().app_data_dir()` ignores both.
+    let _ = app;
+    resolve_inventory_export_path(
+        cfg!(feature = "desktop"),
+        std::env::var("AI_TOOLBOX_DATA_DIR").ok().as_deref(),
+        Some(crate::app_paths::resolved_data_dir()),
+        dirs::home_dir(),
+        now_ms(),
+    )
 }
 
 #[ai_toolbox_rpc_macros::command]

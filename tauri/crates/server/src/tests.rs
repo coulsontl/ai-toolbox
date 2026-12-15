@@ -2340,6 +2340,7 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/workbuddy/v1",
         "/codebuddy/v1",
         "/mcp/plugins",
+        "/mcp/magpie/tools",
         "/agent/demo/v1/messages",
         "/chat/completions",
         "/responses",
@@ -2347,6 +2348,13 @@ fn gateway_path_classifier_matches_expected_prefixes() {
     ] {
         assert!(is_gateway_path(path), "{path} should be a gateway path");
     }
+    assert!(
+        !is_gateway_path("/mcp"),
+        "exact /mcp is a frontend SPA route, not a gateway endpoint"
+    );
+    assert!(is_gateway_path("/mcp/plugins"));
+    assert!(is_gateway_path("/mcp/magpie/tools"));
+
     for path in [
         "/",
         "/index.html",
@@ -2355,6 +2363,7 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/api/panel/status",
         "/_rpc/invoke/get_runtime_capabilities",
         "/_plugin/token/index.html",
+        "/mcp",
         "/pluginx",
         "/anthropicfoo",
         "/v2/messages",
@@ -2401,6 +2410,35 @@ async fn split_port_router_does_not_proxy_gateway_paths() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body_json(&body)["code"], "not_found");
+}
+
+#[tokio::test]
+async fn single_port_router_serves_spa_for_exact_mcp_path() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    assert!(server.state.config.single_port());
+
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/mcp")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /mcp must serve the SPA instead of proxying to the gateway: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.contains("text/html"),
+        "GET /mcp expected text/html SPA response, got content-type {content_type:?}"
+    );
+    assert_eq!(body.as_ref(), b"<html>test index</html>");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

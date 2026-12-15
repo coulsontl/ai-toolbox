@@ -25,6 +25,8 @@ const BUILTIN_PLUGINS_REFERENCE: &str =
     include_str!("../../../resources/builtin_skills/ai-toolbox/references/plugins.md");
 const BUILTIN_CONTROL_CLI_REFERENCE: &str =
     include_str!("../../../resources/builtin_skills/ai-toolbox/references/control-cli.md");
+const BUILTIN_DOCKER_REFERENCE: &str =
+    include_str!("../../../resources/builtin_skills/ai-toolbox/references/docker.md");
 
 pub const BUILTIN_SKILL_DELETE_ERROR: &str =
     "Built-in skills cannot be deleted. Uncheck the tools that should stop syncing this skill instead.";
@@ -70,11 +72,12 @@ pub fn guard_builtin_overwrite(skill: &Skill) -> Result<(), String> {
     Ok(())
 }
 
-fn embedded_files() -> [(&'static str, &'static str); 3] {
+fn embedded_files() -> [(&'static str, &'static str); 4] {
     [
         ("SKILL.md", BUILTIN_SKILL_MD),
         ("references/plugins.md", BUILTIN_PLUGINS_REFERENCE),
         ("references/control-cli.md", BUILTIN_CONTROL_CLI_REFERENCE),
+        ("references/docker.md", BUILTIN_DOCKER_REFERENCE),
     ]
 }
 
@@ -139,7 +142,7 @@ fn builtin_dir_matches(dir: &Path) -> bool {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name != "plugins.md" && name != "control-cli.md" {
+        if name != "plugins.md" && name != "control-cli.md" && name != "docker.md" {
             return false;
         }
     }
@@ -208,7 +211,7 @@ fn write_builtin_skill_dir(dir: &Path) -> Result<(), String> {
     remove_dir_entries_except(dir, &["SKILL.md", "references"])?;
     remove_dir_entries_except(
         &dir.join("references"),
-        &["plugins.md", "control-cli.md"],
+        &["plugins.md", "control-cli.md", "docker.md"],
     )?;
     Ok(())
 }
@@ -495,6 +498,11 @@ mod tests {
                 .expect("read control CLI reference"),
             BUILTIN_CONTROL_CLI_REFERENCE
         );
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("references/docker.md"))
+                .expect("read docker reference"),
+            BUILTIN_DOCKER_REFERENCE
+        );
 
         let managed = skill_store::get_managed_skills(&state)
             .await
@@ -582,6 +590,11 @@ mod tests {
                 .expect("read restored control CLI reference"),
             BUILTIN_CONTROL_CLI_REFERENCE
         );
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("references/docker.md"))
+                .expect("read restored docker reference"),
+            BUILTIN_DOCKER_REFERENCE
+        );
         assert!(
             !skill_dir.join("references/stale.md").exists(),
             "stale files must be cleaned up"
@@ -625,6 +638,37 @@ mod tests {
         assert!(should_skip_host_builtin_sync(true, Some("/data")));
         assert!(should_skip_host_builtin_sync(false, None));
         assert!(should_skip_host_builtin_sync(false, Some("/data")));
+    }
+
+    #[test]
+    fn docker_reference_is_embedded_and_hashed() {
+        let files = embedded_files();
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().any(|(relative_path, content)| {
+            *relative_path == "references/docker.md" && *content == BUILTIN_DOCKER_REFERENCE
+        }));
+        assert!(BUILTIN_DOCKER_REFERENCE.contains("AI_TOOLBOX_CONTROL_API_MODE"));
+
+        let hash_for = |entries: &[(&str, &str)]| {
+            let mut hasher = Sha256::new();
+            hasher.update(BUILTIN_AI_TOOLBOX_VERSION.as_bytes());
+            for (relative_path, content) in entries {
+                hasher.update(relative_path.as_bytes());
+                hasher.update([0]);
+                hasher.update(content.as_bytes());
+                hasher.update([0]);
+            }
+            hex::encode(hasher.finalize())
+        };
+
+        assert_eq!(hash_for(&files), builtin_content_hash());
+        let without_docker: Vec<(&str, &str)> = files
+            .iter()
+            .copied()
+            .filter(|(relative_path, _)| *relative_path != "references/docker.md")
+            .collect();
+        assert_eq!(without_docker.len(), 3);
+        assert_ne!(hash_for(&without_docker), builtin_content_hash());
     }
 
     #[cfg(not(feature = "desktop"))]

@@ -1,0 +1,231 @@
+name: CI Verify
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+
+jobs:
+  web-and-guards:
+    name: Web, Guards and Static Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run tests and guards
+        run: pnpm test
+
+      - name: Build desktop frontend
+        run: pnpm run build
+
+      - name: Build web frontend
+        run: pnpm run build:web
+
+      - name: Check i18n keys
+        run: pnpm run i18n:check
+
+      - name: Check version consistency
+        run: node scripts/check-versions.mjs
+
+  desktop-cross-platform-check:
+    name: Desktop Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+          - ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - name: Cargo check desktop Tauri crate
+        run: cargo check --manifest-path tauri/Cargo.toml
+
+      - name: Run aitoolbox CLI tests
+        run: cargo test --manifest-path cli/Cargo.toml
+
+  headless-server-linux:
+    name: Headless Server, RPC and Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test RPC macro crate
+        run: cargo test --manifest-path tauri/Cargo.toml -p ai-toolbox-rpc-macros
+
+      - name: Test headless server crate
+        run: cargo test --manifest-path tauri/Cargo.toml -p ai-toolbox-server
+
+      - name: Test headless RPC dispatcher
+        run: "cargo test --manifest-path tauri/Cargo.toml --no-default-features --features headless --lib rpc::"
+
+      - name: Verify server dependency tree has no GUI crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --manifest-path tauri/Cargo.toml -p ai-toolbox-server \
+            | awk '{ for (i = 1; i <= NF; i++) if ($i == "v" && i > 1) { print $(i - 1); break } }' \
+            | sort -u > /tmp/ai-toolbox-server-crates.txt
+          if grep -Eq '^(tauri|tauri-build|tauri-.*|wry|wry-.*|tao|tao-.*|gtk|gtk-.*|gdk.*|glib.*|gio.*|webkit2gtk.*|javascriptcore.*|soup3.*|muda|tray-icon|ayatana.*|libappindicator.*)$' /tmp/ai-toolbox-server-crates.txt; then
+            echo "::error::ai-toolbox-server dependency tree contains GUI crates:"
+            grep -E '^(tauri|tauri-build|tauri-.*|wry|wry-.*|tao|tao-.*|gtk|gtk-.*|gdk.*|glib.*|gio.*|webkit2gtk.*|javascriptcore.*|soup3.*|muda|tray-icon|ayatana.*|libappindicator.*)$' /tmp/ai-toolbox-server-crates.txt
+            exit 1
+          fi
+          echo "ai-toolbox-server dependency tree has no GUI crates."
+
+  docker-build-and-smoke:
+    name: Docker Build, Smoke and linux/arm64 Cross Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          tags: ai-toolbox:ci
+          load: true
+          push: false
+
+      - name: Start container and wait until healthy
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name ai-toolbox-ci \
+            -p 37123:37123 \
+            -e AI_TOOLBOX_IS_DOCKER=1 \
+            ai-toolbox:ci
+          healthy=false
+          for attempt in $(seq 1 90); do
+            state=$(docker inspect --format '{{.State.Status}}' ai-toolbox-ci 2>/dev/null || true)
+            health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ai-toolbox-ci 2>/dev/null || true)
+            if [ "$state" = "running" ] && [ "$health" = "healthy" ]; then
+              healthy=true
+              break
+            fi
+            if [ "$state" = "exited" ] || [ "$health" = "unhealthy" ]; then
+              docker logs ai-toolbox-ci || true
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$healthy" != "true" ]; then
+            echo "::error::Container did not become healthy in time"
+            docker logs ai-toolbox-ci || true
+            exit 1
+          fi
+          docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' ai-toolbox-ci
+
+      - name: Verify fresh panel reports uninitialized
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS http://127.0.0.1:37123/api/panel/status -o /tmp/panel-status.json
+          cat /tmp/panel-status.json
+          jq -e '.initialized == false' /tmp/panel-status.json >/dev/null
+
+      - name: Verify gateway rejects missing API key with 401
+        shell: bash
+        run: |
+          set -euo pipefail
+          http_status=$(curl -sS -o /tmp/models-response.json -w '%{http_code}' \
+            http://127.0.0.1:37123/plugin/model-router/v1/models)
+          cat /tmp/models-response.json || true
+          if [ "$http_status" != "401" ]; then
+            echo "::error::Expected HTTP 401 without an API key, got $http_status"
+            exit 1
+          fi
+
+      - name: Verify pinned Bun version in container
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun_version=$(docker exec ai-toolbox-ci bun --version)
+          echo "bun --version => $bun_version"
+          if [ "$bun_version" != "1.4.2" ]; then
+            echo "::error::Expected Bun 1.4.2, got $bun_version"
+            exit 1
+          fi
+
+      - name: Verify aitoolbox CLI status command in container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec ai-toolbox-ci aitoolbox status --json
+
+      - name: Stop container gracefully
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker stop -t 65 ai-toolbox-ci
+
+      - name: Remove smoke container
+        if: always()
+        shell: bash
+        run: docker rm -f ai-toolbox-ci >/dev/null 2>&1 || true
+
+      - name: Cross-compile linux/arm64 rust-builder stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/arm64 \
+            --target rust-builder \
+            --output type=cacheonly \
+            .
